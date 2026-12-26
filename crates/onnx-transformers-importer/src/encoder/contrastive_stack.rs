@@ -80,7 +80,7 @@ pub(crate) fn bind_pre_norm_layers(
     bind_pre_norm_layers_at(
         roles,
         &format!("{prefix}encoder.layers"),
-        count,
+        0..count,
         hidden,
         intermediate,
     )
@@ -89,11 +89,11 @@ pub(crate) fn bind_pre_norm_layers(
 pub(super) fn bind_pre_norm_layers_at(
     roles: &mut Roles<'_>,
     layers: &str,
-    count: usize,
+    indices: std::ops::Range<usize>,
     hidden: usize,
     intermediate: usize,
 ) -> Result<Vec<Seq2SeqLayer>> {
-    (0..count)
+    indices
         .map(|i| {
             let key = |role| format!("{layers}.{i}.{role}");
             Ok(Seq2SeqLayer {

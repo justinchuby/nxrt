@@ -6,9 +6,10 @@ use onnx_transformers_importer::{
 };
 
 #[test]
-fn sam3_lite_text_rejects_repmixer_in_transformer_only_route() {
+fn sam3_lite_text_rejects_even_repmixer_kernel() {
     let root = tempfile::tempdir().unwrap();
-    let config = json!({"model_type":"sam3_lite_text","text_config":{"use_repmixer_blocks":true}});
+    let config = json!({"model_type":"sam3_lite_text","text_config":{
+        "use_repmixer_blocks":true,"repmixer_kernel_size":2}});
     fs::write(root.path().join("config.json"), config.to_string()).unwrap();
     let error = import_sam3_lite_text_encoder_checkpoint(
         root.path(),
@@ -16,8 +17,128 @@ fn sam3_lite_text_rejects_repmixer_in_transformer_only_route() {
         ImportOptions::default(),
     )
     .err()
-    .expect("RepMixer must not be interpreted as a transformer");
-    assert!(error.to_string().contains("RepMixer blocks"), "{error:#}");
+    .expect("even RepMixer kernel cannot preserve token length");
+    assert!(
+        error
+            .to_string()
+            .contains("repmixer_kernel_size=2 must be an odd"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn sam3_lite_text_single_repmixer_applies_both_scaled_residuals_once() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3_lite_text_text_model","vocab_size":3,"hidden_size":2,
+        "intermediate_size":2,"projection_dim":1,"num_hidden_layers":1,"num_attention_heads":1,
+        "max_position_embeddings":3,"layer_norm_eps":0.25,"hidden_act":"relu",
+        "use_repmixer_blocks":true,"repmixer_kernel_size":3});
+    let mut tensors = Vec::new();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: key.into(),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    add(
+        "embeddings.token_embedding.weight",
+        &[3, 2],
+        &[1., -1., 2., -2., 3., -3.],
+    );
+    add(
+        "embeddings.position_embedding.position_embedding",
+        &[1, 1, 3, 2],
+        &[0.; 6],
+    );
+    add("final_layer_norm.weight", &[2], &[1.; 2]);
+    add("final_layer_norm.bias", &[2], &[0.; 2]);
+    add("projection.weight", &[1, 2], &[1., 0.]);
+    for (role, gamma, mean, bias) in [
+        ("token_mixer.mixer.batchnorm_conv", 1., 0.5, 0.2),
+        ("token_mixer.mixer.batchnorm_skip", 2., 0., 0.),
+        ("token_mixer.reference_batchnorm", 0.5, 0., 0.1),
+        ("conv_feed_forward.depthwise_batchnorm", 1.5, 0.2, 0.3),
+    ] {
+        let name = format!("layers.0.{role}");
+        add(&format!("{name}.weight"), &[2], &[gamma; 2]);
+        add(&format!("{name}.bias"), &[2], &[bias, -bias]);
+        add(&format!("{name}.running_mean"), &[2], &[mean, -mean]);
+        add(&format!("{name}.running_var"), &[2], &[1.; 2]);
+    }
+    add(
+        "layers.0.token_mixer.mixer.conv.weight",
+        &[2, 1, 1, 3],
+        &[-0.5, 0., 1., -0.5, 0., 1.],
+    );
+    add("layers.0.token_mixer.layer_scale", &[2, 1, 1], &[0.5; 2]);
+    add(
+        "layers.0.conv_feed_forward.depthwise_conv.weight",
+        &[2, 1, 1, 3],
+        &[0.5, 0.25, 0., 0.5, 0.25, 0.],
+    );
+    add(
+        "layers.0.conv_feed_forward.mlp.fc1.weight",
+        &[2, 2, 1, 1],
+        &[1., 0., 1., 0.],
+    );
+    add("layers.0.conv_feed_forward.mlp.fc1.bias", &[2], &[0.; 2]);
+    add(
+        "layers.0.conv_feed_forward.mlp.fc2.weight",
+        &[2, 2, 1, 1],
+        &[1., 0., 0., -1.],
+    );
+    add("layers.0.conv_feed_forward.mlp.fc2.bias", &[2], &[0.; 2]);
+    add("layers.0.layer_scale", &[2, 1, 1], &[0.75; 2]);
+    let counter = "layers.0.token_mixer.reference_batchnorm.num_batches_tracked";
+    tensors.push(SourceTensor {
+        name: counter.into(),
+        shape: vec![],
+        dtype: "I64",
+        bytes: 8i64.to_le_bytes().to_vec(),
+    });
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_lite_text_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(m.weights.named_initializer(counter).is_none());
+    let ids = Tensor::from_i64(&[1, 3], &[0, 1, 2]).unwrap();
+    let mask = Tensor::from_i64(&[1, 3], &[1, 0, 1]).unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[("input_ids", &ids), ("attention_mask", &mask)])
+        .unwrap();
+    let bn =
+        |x: f32, gamma: f32, mean: f32, bias: f32| gamma * (x - mean) / 1.00001f32.sqrt() + bias;
+    let x = [1., 2., 3.];
+    let mixed: [f32; 3] = std::array::from_fn(|i| {
+        let prev = if i > 0 { x[i - 1] } else { 0. };
+        let next = x.get(i + 1).copied().unwrap_or(0.);
+        x[i] + 0.5
+            * (bn(next - 0.5 * prev, 1., 0.5, 0.2) + bn(x[i], 2., 0., 0.) - bn(x[i], 0.5, 0., 0.1))
+    });
+    let expected = (0..3)
+        .map(|i| {
+            let prev = if i > 0 { mixed[i - 1] } else { 0. };
+            let ff = bn(0.5 * prev + 0.25 * mixed[i], 1.5, 0.2, 0.3).max(0.);
+            let y = mixed[i] + 0.75 * ff;
+            y / (y * y + 0.25).sqrt()
+        })
+        .collect::<Vec<_>>();
+    near(
+        &out[0].to_vec_f32(),
+        &expected.iter().flat_map(|&x| [x, -x]).collect::<Vec<_>>(),
+        "LiteText RepMixer normalization and unmasked convolution",
+    );
+    near(
+        &out[1].to_vec_f32(),
+        &[expected[2]],
+        "LiteText RepMixer pooled output",
+    );
 }
 
 #[test]

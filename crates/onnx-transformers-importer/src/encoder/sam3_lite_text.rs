@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+use nxrt_mobius::models::text_repmixer::{TextMixerBatchNorm, TextMixerEdges, TextRepMixer};
 use nxrt_mobius::{
     models::absolute_seq2seq::{
         AbsolutePositions, AbsoluteSequence, EncoderStack, StackNormalization, TokenInput,
@@ -79,6 +80,7 @@ struct TextConfig {
     layer_norm_eps: f32,
     hidden_act: String,
     use_repmixer_blocks: bool,
+    repmixer_kernel_size: usize,
 }
 
 impl Default for TextConfig {
@@ -95,6 +97,7 @@ impl Default for TextConfig {
             layer_norm_eps: 1e-5,
             hidden_act: "gelu".into(),
             use_repmixer_blocks: true,
+            repmixer_kernel_size: 11,
         }
     }
 }
@@ -107,7 +110,7 @@ pub struct ImportedSam3LiteTextEncoder {
     pub projection_width: usize,
 }
 
-/// Import the transformer-only Float32 SAM3 LiteText text tower from a
+/// Import the Float32 SAM3 LiteText text tower from a
 /// standalone or image checkpoint. Feed Int64 `input_ids` and binary Int64
 /// `attention_mask`, both `[batch, tokens]` with at least one token.
 pub fn import_sam3_lite_text_encoder_checkpoint(
@@ -144,9 +147,10 @@ pub fn import_sam3_lite_text_encoder_checkpoint(
     if let Some(header) = &config.header {
         header.check(TEXT_TYPE, "Sam3LiteTextTextModel")?;
     }
+    let kernel = config.repmixer_kernel_size;
     ensure!(
-        !config.use_repmixer_blocks,
-        "SAM3 LiteText RepMixer blocks are not supported by the transformer-only text route; use an original checkpoint with use_repmixer_blocks=false"
+        !config.use_repmixer_blocks || (kernel % 2 == 1 && i64::try_from(kernel).is_ok()),
+        "SAM3 LiteText repmixer_kernel_size={kernel} must be an odd ONNX Int64 value to preserve token length"
     );
     let hidden = config.hidden_size;
     let heads = config.num_attention_heads;
@@ -198,10 +202,34 @@ pub fn import_sam3_lite_text_encoder_checkpoint(
             output: norm(&mut roles, &name("final_layer_norm"), hidden)?,
         },
     };
+    let layer_count = config.num_hidden_layers;
+    let (layers, mixers) = if config.use_repmixer_blocks {
+        let last = layer_count - 1;
+        let first = bind_mixer(&mut roles, &name("layers.0"), &config, activation)?;
+        let last_mixer = (last != 0)
+            .then(|| {
+                bind_mixer(
+                    &mut roles,
+                    &name(&format!("layers.{last}")),
+                    &config,
+                    activation,
+                )
+            })
+            .transpose()?;
+        (
+            1..last.max(1),
+            Some(TextMixerEdges {
+                first,
+                last: last_mixer,
+            }),
+        )
+    } else {
+        (0..layer_count, None)
+    };
     let layers = bind_pre_norm_layers_at(
         &mut roles,
         &name("layers"),
-        config.num_hidden_layers,
+        layers,
         hidden,
         config.intermediate_size,
     )?;
@@ -221,6 +249,7 @@ pub fn import_sam3_lite_text_encoder_checkpoint(
     let graph = sequence
         .build_bidirectional_pooled_text(
             &EncoderStack { input, layers },
+            mixers.as_ref(),
             TokenPool::GreatestTokenId,
             &projection,
             options.graph_limits,
@@ -238,5 +267,74 @@ pub fn import_sam3_lite_text_encoder_checkpoint(
         vocab_size: vocab,
         position_rows: rows,
         projection_width,
+    })
+}
+
+fn bind_mixer(
+    roles: &mut Roles<'_>,
+    stem: &str,
+    config: &TextConfig,
+    activation: Activation,
+) -> Result<TextRepMixer> {
+    let hidden = config.hidden_size;
+    let inner = config.intermediate_size;
+    let name = |role: &str| format!("{stem}.{role}");
+    let depthwise = [hidden, 1, 1, config.repmixer_kernel_size];
+    Ok(TextRepMixer {
+        mixer_conv: roles.take_parameter(&name("token_mixer.mixer.conv.weight"), &depthwise)?,
+        mixer_conv_norm: bind_batchnorm(roles, &name("token_mixer.mixer.batchnorm_conv"), hidden)?,
+        mixer_skip_norm: bind_batchnorm(roles, &name("token_mixer.mixer.batchnorm_skip"), hidden)?,
+        mixer_reference_norm: bind_batchnorm(
+            roles,
+            &name("token_mixer.reference_batchnorm"),
+            hidden,
+        )?,
+        mixer_scale: roles.take_parameter(&name("token_mixer.layer_scale"), &[hidden, 1, 1])?,
+        ffn_conv: roles
+            .take_parameter(&name("conv_feed_forward.depthwise_conv.weight"), &depthwise)?,
+        ffn_norm: bind_batchnorm(
+            roles,
+            &name("conv_feed_forward.depthwise_batchnorm"),
+            hidden,
+        )?,
+        ffn_up: [
+            roles.take_parameter(
+                &name("conv_feed_forward.mlp.fc1.weight"),
+                &[inner, hidden, 1, 1],
+            )?,
+            roles.take_parameter(&name("conv_feed_forward.mlp.fc1.bias"), &[inner])?,
+        ],
+        ffn_down: [
+            roles.take_parameter(
+                &name("conv_feed_forward.mlp.fc2.weight"),
+                &[hidden, inner, 1, 1],
+            )?,
+            roles.take_parameter(&name("conv_feed_forward.mlp.fc2.bias"), &[hidden])?,
+        ],
+        ffn_scale: roles.take_parameter(&name("layer_scale"), &[hidden, 1, 1])?,
+        activation,
+    })
+}
+
+fn bind_batchnorm(
+    roles: &mut Roles<'_>,
+    name: &str,
+    channels: usize,
+) -> Result<TextMixerBatchNorm> {
+    let counter = format!("{name}.num_batches_tracked");
+    if let Some(tensor) = roles.source.remove(counter.as_str()) {
+        ensure!(
+            tensor.dtype == DataType::Int64 && tensor.shape.is_empty(),
+            "SAM3 LiteText {counter} must be an original scalar Int64 training counter"
+        );
+    }
+    let mut param = |p| roles.take_parameter(&format!("{name}.{p}"), &[channels]);
+    Ok(TextMixerBatchNorm {
+        parameters: [
+            param("weight")?,
+            param("bias")?,
+            param("running_mean")?,
+            param("running_var")?,
+        ],
     })
 }
