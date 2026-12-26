@@ -606,6 +606,42 @@ for mode in 1 0; do
 done
 ```
 
+#### Visibility for flattened replica queries
+
+The [length tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+append two tokens after one committed row. Both queries reference a single
+frozen page table. The first sees length 2 and the second length 3. For a
+two-key window the expected values come from [1,3] and [3,9]. The test uses
+one uniform and one nonuniform query head with scale 0.25 and softcap 1.
+It checks both contexts of each reader against scalar math (absolute
+tolerance 0.00003) and checks the committed version remains unchanged.
+
+|Reader policy, capacity 32|Successful Host uploads to the visibility binding|
+|---|---:|
+|Two readers with the same window|2 × 8 = 16 bytes per batch|
+|Two different windows using explicit rows|2 × 2 × 32 = 128 bytes per batch|
+
+These are binding counters on Native CPU and Drift Metal, Apple M5 Ultra,
+macOS 27.2.1, debug build, ORT disabled. The cases exercise different
+visibility policies. The byte counts exclude Q, page updates, provider
+packing and score workspace. They do not establish a latency improvement.
+The previous Boolean ABI would also require 128 bytes for equal windows.
+With shared bounds the length vector grows only with query count.
+
+Use the Metal environment and lock above, with timing disabled. Repeat the
+first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control.
+
+```sh
+cargo test --locked -p nxrt-engine --test state_kv_pages -- \
+    --ignored replica::dispatch::lengths::metal_ --test-threads=1
+cargo test --locked -p nxrt-ep-drift --no-default-features --lib -- \
+    --ignored --exact attention::indexed::tests::metal_rebinds_across_invalid_and_negative_tables
+```
+
+The latter test requires the indexed kernel directly. It rejects invalid
+lengths and block indices, reuses the kernel with new valid lengths and
+checks the result against the selected physical rows.
+
 ## Streaming convolution across sessions
 
 [The fixture](../../../crates/nxrt-mobius/src/state/tests/conformance/stream.rs)

@@ -1646,11 +1646,12 @@ a provider permission to mutate or publish any of these results.
   pair is checked against its own capacity. Other tensor computation remains
   intact. Use `nxrt_ir::state::recognize_kv` to probe without consuming the graph.
   This recognizes chains of paired Concats, with or without a full Attention
-  reader, and noncausal Attention with both past inputs and both present outputs.
+  reader, and aligned Attention with both past inputs and both present outputs.
   The latter keeps the fused source node while describing the same two logical
   operations. Fixed-bank updates can use [contiguous writes](#linear-and-circular-kv-snapshots)
-  or [whole-row assignments](#noncontiguous-kv-rows). Causal masking, score outputs and custom scales require separate
-  proofs. A miss leaves ordinary execution available. Names never establish identity.
+  or [whole-row assignments](#noncontiguous-kv-rows). See the [alignment
+  rules](#sharing-a-history-with-a-standard-onnx-graph) for causal and windowed
+  reads. A miss leaves ordinary execution available. Names never establish identity.
 - `StateSession::run` checks actual bindings before provider execution. One
   session can service unrelated histories. Passing returned tensors to another
   session requires compatible model semantics and an explicit caller choice.
@@ -1813,8 +1814,9 @@ explicit mask or decline. The CPU row path iterates the clipped range.
 Tensor export shares a `Shape` / `Expand` length vector [B] per observed
 version for bounded or causal reads. This supplies ONNX Attention's
 `nonpad_kv_seqlen` so a projected full cache has the correct query offset.
-Neither path requires a generated [B,1,U,L] mask. A replica reader with
-a fixed tensor mask ABI still fills that binding at its boundary.
+Neither path requires a generated [B,1,U,L] mask. The synchronous
+[replica reader](#run-the-reader-before-publication) also accepts compact
+lengths when one compiled window covers the readers.
 
 #### Scores and padding
 
@@ -2765,8 +2767,8 @@ past [A, B] + append C ─── candidate [A, B, C]
                           commit keeps A, B, C
 ```
 
-Each slice is a contiguous Bool [1,1,1,P+1] with bytes 0 or 1 and at
-least one visible key. The mask applies to every head of that reader.
+Each slice is a contiguous Bool [1,1,1,P+1] with bytes 0 or 1. The mask
+applies to every head of that reader. A fully hidden row yields zero.
 The CPU scores and reduces only visible positions in logical order,
 reusing score scratch across heads. Hidden positions contribute no
 borrowed KV bytes. The store still requires a complete history because
@@ -2961,8 +2963,21 @@ separate from the synchronous Rust EP row callback.
 
 The contract covers one FP32 layer, a fixed total query count and
 independent output readers. Use `stage` for one position per lineage or
-`stage_chunks` for different counts. Each reader receives its own Boolean
-visibility intersected with the live length at that position.
+`stage_chunks` for different counts. All readers share the compiled scale
+and softcap. Use `InvocationSession` if those attributes differ.
+
+Each flattened query sees the prefix ending at that token. When no reader
+takes a mask and all agree on the left extent, the adapter supplies ONNX
+`nonpad_kv_seqlen` as one INT64 per query. Right bounds cannot exclude any
+additional keys. Persistent bindings upload this vector once per batch.
+For explicit masks or different windows, each reader gets a Boolean row
+intersected with its own bounds and live prefix. Drift can index the
+replica pages directly with either representation.
+
+For example, a three-token chunk appended after 15 rows binds
+`[16,17,18]`, even though all three queries reference the same final
+page table. The first query cannot read a future token in that table.
+
 The runtime holds the tickets and private sequences until all synchronous
 reads return. A binding, capacity, append, dispatch or completion error
 releases the entire attempt. After staging returns, cancellation can still
@@ -3010,12 +3025,12 @@ for chunk in chunks {
 
 Validate all rows before forking. Append to one private sequence per
 ticket, then repeat its block table references for the queries. Only
-the table, pools, Q and mask enter the read graph. A query at position
+the table, pools, Q and visibility enter the read graph. A query at position
 `p` can see at most positions `0..=p`, even when the final page contains
 later values. A dense reader may multiply hidden values by zero, so reject
 nonfinite K/V after the first position in a chunk and use sequential
-dispatch for such inputs. The table and masks grow with the query count
-and capacity. A tensor-only provider may materialize dense gathered rows.
+dispatch for such inputs. The table and explicit masks grow with the query count
+and capacity. Compact lengths grow only with the query count. A tensor-only provider may materialize dense gathered rows.
 Size this path for bounded verification batches.
 
 Contexts follow ticket, token and graph output order. The same
@@ -3037,7 +3052,7 @@ private forks → one placement for the batch
                   ├─ changed K/V slots via one page-component scratch buffer
                   └─ changed spans of the local INT32 table
                                    ↓
-            each Q + mask → same read graph → completed Host context
+            Q + lengths or mask → same read graph → completed Host context
                                    ↓
                          return pending steps
 ```
