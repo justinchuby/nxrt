@@ -70,6 +70,22 @@ pub fn import_lxmert_encoder_checkpoint(
 }
 
 impl EncoderConfig {
+    pub(super) fn vocab(&self) -> usize {
+        self.vocab_size.map_or(30522, NonZeroUsize::get)
+    }
+
+    pub(super) fn activation(&self) -> Result<Activation> {
+        Ok(match self.hidden_act.as_deref().unwrap_or("gelu") {
+            "gelu" => Activation::GeluErf,
+            "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
+            "relu" => Activation::Relu,
+            "silu" | "swish" => Activation::Silu,
+            other => anyhow::bail!(
+                "LXMERT hidden_act={other:?} is unsupported; use a GELU, ReLU, or SiLU checkpoint"
+            ),
+        })
+    }
+
     pub(super) fn positions(&self) -> usize {
         self.max_position_embeddings.map_or(512, NonZeroUsize::get)
     }
@@ -80,7 +96,7 @@ impl EncoderConfig {
         source: &AdmittedSafeTensors,
     ) -> Result<CoupledRegionEncoder> {
         let (hidden, features, boxes) = common.geometry();
-        let vocab = self.vocab_size.map_or(30522, NonZeroUsize::get);
+        let vocab = self.vocab();
         let positions = self.positions();
         let segments = self.type_vocab_size.map_or(2, NonZeroUsize::get);
         let intermediate = self.intermediate_size.map_or(3072, NonZeroUsize::get);
@@ -103,15 +119,7 @@ impl EncoderConfig {
             l.saturating_add(r).saturating_add(x) <= 512,
             "LXMERT l_layers={l}, r_layers={r}, x_layers={x} exceed the 512-block import limit"
         );
-        let activation = match self.hidden_act.as_deref().unwrap_or("gelu") {
-            "gelu" => Activation::GeluErf,
-            "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
-            "relu" => Activation::Relu,
-            "silu" | "swish" => Activation::Silu,
-            other => anyhow::bail!(
-                "LXMERT hidden_act={other:?} is unsupported; use a GELU, ReLU, or SiLU checkpoint"
-            ),
-        };
+        let activation = self.activation()?;
         let mut roles = region_roles(source)?;
         let region = bind_embeddings(&mut roles, hidden, features, boxes)?;
         let words = roles.take_parameter("embeddings.word_embeddings.weight", &[vocab, hidden])?;
