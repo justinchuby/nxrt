@@ -1,4 +1,5 @@
 use super::*;
+use onnx_transformers_importer::import_sam3_tracker_video_mask_override_checkpoint;
 #[path = "sam3_video_replay.rs"]
 mod video_replay;
 use nxrt_mobius::models::two_way_spatial_attention::TwoWayGuidance;
@@ -3303,6 +3304,71 @@ fn check_sam3_video_mask_feedback(
             );
         }
     }
+}
+
+#[test]
+fn sam3_tracker_video_override_uses_external_mask_presence_and_learned_pointer_input() {
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type":"sam3_tracker_video", "image_size":8,
+        "prompt_encoder_config":{"patch_size":8}
+    });
+    let mut kernel = [0_f32; 16];
+    kernel[0] = 3.;
+    kernel[15] = -2.;
+    let weights = [
+        SourceTensor {
+            name: "tracker_model.mask_downsample.weight".into(),
+            shape: vec![1, 1, 4, 4],
+            dtype: "F32",
+            bytes: kernel.into_iter().flat_map(f32::to_le_bytes).collect(),
+        },
+        SourceTensor {
+            name: "tracker_model.mask_downsample.bias".into(),
+            shape: vec![1],
+            dtype: "F32",
+            bytes: 0.25_f32.to_le_bytes().to_vec(),
+        },
+    ];
+    write_checkpoint(root.path(), &config, &weights, true);
+    let m = import_sam3_tracker_video_mask_override_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let stroke = [0., 0., 0., 0., 1., 1., 1., 1.];
+    let input = Tensor::from_f32(
+        &[2, 1, 8, 8],
+        &[[0.; 64].to_vec(), stroke.repeat(8)].concat(),
+    )
+    .unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[("input_masks", &input)])
+        .unwrap();
+    let [low, high, iou, score, pointer] = out.as_slice() else {
+        panic!("expected five override outputs")
+    };
+    assert_eq!(low.shape, [2, 1, 4, 4]);
+    assert_eq!(high.shape, [2, 1, 8, 8]);
+    assert_eq!(iou.shape, [2, 1]);
+    assert_eq!(score.shape, [2, 1, 1]);
+    assert_eq!(pointer.shape, [2, 1, 2, 2]);
+    near(
+        &low.to_vec_f32(),
+        &[vec![-10.; 16], [-10., -7.5, 7.5, 10.].repeat(4)].concat(),
+        "override low-resolution antialiasing",
+    );
+    assert_eq!(
+        high.to_vec_f32(),
+        [vec![-10.; 64], stroke.map(|x| x * 20. - 10.).repeat(8)].concat()
+    );
+    assert_eq!(iou.to_vec_f32(), [1., 1.]);
+    assert_eq!(score.to_vec_f32(), [-10., 10.]);
+    assert_eq!(
+        pointer.to_vec_f32(),
+        [0.25, 0.25, 0.25, 0.25, 0.25, 1.25, 0.25, 1.25]
+    );
 }
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {

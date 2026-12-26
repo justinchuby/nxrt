@@ -336,6 +336,9 @@ pub use vision::sam3::{
     import_sam3_tracker_video_mask_feedback_checkpoint, import_sam3_tracker_video_masks_checkpoint,
 };
 pub use vision::sam3::{
+    ImportedSam3TrackerMaskOverride, import_sam3_tracker_video_mask_override_checkpoint,
+};
+pub use vision::sam3::{
     ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerMemoryAttention,
     ImportedSam3TrackerMemoryEncoder, ImportedSam3TrackerMemoryMask,
     ImportedSam3TrackerPointerStage, ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,
