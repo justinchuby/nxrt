@@ -616,6 +616,56 @@ impl Mask<'_> {
         data[Self::offset(shape, b, h, i, j)] != 0
     }
 
+    /// Restrict one batch of storage bounds in place. Removed keys are
+    /// provably hidden, even if a later row still needs the bias callback.
+    fn tighten_boolean(
+        data: &[u8],
+        shape: &[usize],
+        b: usize,
+        rows: &mut [(usize, usize)],
+    ) -> bool {
+        let limit = shape.last().copied().unwrap_or(usize::MAX);
+        if shape
+            .iter()
+            .rev()
+            .nth(1)
+            .is_none_or(|&queries| queries == 1)
+        {
+            // Causal and window endpoints are monotone within a batch.
+            // Prove the broadcast padding run once over their union.
+            let lo = rows[0].0;
+            let hi = rows[rows.len() - 1].1.min(limit);
+            if lo >= hi {
+                rows.fill((0, 0));
+                return true;
+            }
+            if let Some((start, end)) = Self::boolean_run(data, shape, b, 0, lo, hi) {
+                for (lo, hi) in rows {
+                    *lo = (*lo).clamp(start, end);
+                    *hi = (*hi).clamp(start, end);
+                }
+                return true;
+            }
+            // With a common start the final row sees the hole. Sliding
+            // windows may still each contain a single visible run.
+            if rows[rows.len() - 1].0 == lo {
+                return false;
+            }
+        }
+        for (i, range) in rows.iter_mut().enumerate() {
+            let (lo, hi) = *range;
+            let hi = hi.min(limit);
+            if lo >= hi {
+                *range = (0, 0);
+            } else if let Some(run) = Self::boolean_run(data, shape, b, i, lo, hi) {
+                *range = run;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Resolve the broadcast axes once per row. A hole requires the full
     /// bias hook. Only a scalar mask broadcasts over the entire key axis.
     fn boolean_run(
@@ -630,7 +680,7 @@ impl Mask<'_> {
             return Some(if data[0] == 0 { (0, 0) } else { (lo, hi) });
         }
         let base = Self::offset(shape, b, 0, i, 0);
-        boolean_span(&data[base + lo..base + hi]).map(|(start, end)| (lo + start, lo + end))
+        boolean_span(&data[base..], lo, hi)
     }
 
     /// Row-major offset into a mask broadcastable to `[b, h, i, j]`. The mask
@@ -652,12 +702,13 @@ impl Mask<'_> {
 
 /// Prove a single contiguous run, including an empty one. A hole
 /// inside the run needs an explicit mask.
-pub(crate) fn boolean_span(row: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn boolean_span(row: &[u8], lo: usize, hi: usize) -> Option<(usize, usize)> {
+    let row = &row[lo..hi];
     let Some(end) = nonzero_end(row) else {
-        return Some((0, 0));
+        return Some((lo, lo));
     };
     let start = row[..end].iter().position(|&x| x != 0)?;
-    (!row[start..end].contains(&0)).then_some((start, end))
+    (!row[start..end].contains(&0)).then_some((lo + start, lo + end))
 }
 
 /// Skip fixed-capacity padding in cache-line chunks.
@@ -1165,40 +1216,10 @@ impl AttentionKernel {
             storage_bounds_exact = match &mask {
                 Mask::None => true,
                 Mask::Bool { data, shape } if shape.len() < 3 || shape[shape.len() - 3] == 1 => {
-                    // Tighten each `(b, i)` range against a head-broadcast boolean mask
-                    // (e.g. causal or sliding-window mask). When every row's active
-                    // region is a single contiguous `true` run, `bounds` completely
-                    // captures all masking so `sdpa_storage` can skip `bias.at()`.
-                    let mut all_contiguous = true;
-                    let mut tightened = bounds.clone();
-                    let last_dim = shape.last().copied().unwrap_or(total_seq);
-                    let row_limit = if !shape.is_empty() && last_dim < total_seq {
-                        last_dim
-                    } else {
-                        total_seq
-                    };
-                    for b in 0..batch {
-                        for i in 0..q_seq {
-                            let (lo, hi) = tightened[b * q_seq + i];
-                            let hi = hi.min(row_limit);
-                            if lo >= hi {
-                                tightened[b * q_seq + i] = (0, 0);
-                                continue;
-                            }
-                            let Some(run) = Mask::boolean_run(data, shape, b, i, lo, hi) else {
-                                all_contiguous = false;
-                                break;
-                            };
-                            tightened[b * q_seq + i] = run;
-                        }
-                        if !all_contiguous {
-                            break;
-                        }
-                    }
-                    if all_contiguous {
-                        bounds = tightened;
-                    }
-                    all_contiguous
+                    bounds
+                        .chunks_exact_mut(q_seq)
+                        .enumerate()
+                        .all(|(b, rows)| Mask::tighten_boolean(data, shape, b, rows))
                 }
                 _ => false,
             };
@@ -1693,6 +1714,54 @@ mod tests {
         assert_eq!(Mask::boolean_run(&data, &[2, 256], 0, 1, 1, 256), None);
         assert_eq!(Mask::boolean_run(&[1], &[], 0, 1, 8, 90), Some((8, 90)));
         assert_eq!(Mask::boolean_run(&[0], &[], 0, 1, 8, 90), Some((0, 0)));
+    }
+
+    #[test]
+    fn tightened_storage_bounds_match_explicit_visibility() {
+        // Include short masks, holes that split only the union, queries
+        // preceding the first key, and entirely hidden windows.
+        for width in 0..=7 {
+            for bits in 0..(1 << width) {
+                let data = (0..width)
+                    .map(|i| ((bits >> i) & 1) as u8)
+                    .collect::<Vec<_>>();
+                for left in [None, Some(0), Some(1), Some(4)] {
+                    let window = AttentionWindow { left, right: None };
+                    let original =
+                        std::array::from_fn::<_, 9, _>(|i| window.key_range(i as i64 - 2, 7, true));
+                    let mut rows = original;
+                    let exact = Mask::tighten_boolean(&data, &[1, 1, 1, width], 0, &mut rows);
+                    let mut contiguous = true;
+                    for ((lo, hi), (start, end)) in original.into_iter().zip(rows) {
+                        let visible = |j: usize| data.get(j) == Some(&1);
+                        let expected = (lo..hi).filter(|&j| visible(j)).collect::<Vec<_>>();
+                        contiguous &= expected.windows(2).all(|pair| pair[0] + 1 == pair[1]);
+                        let actual = (start..end).filter(|&j| exact || visible(j));
+                        assert!(actual.eq(expected));
+                    }
+                    assert_eq!(exact, contiguous);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn padding_proofs_are_local_to_each_batch_and_preserve_late_holes() {
+        let data = [0, 1, 1, 0, 1, 0, 1, 1];
+        let mut rows = [(0, 3), (0, 4)];
+        assert!(Mask::tighten_boolean(&data, &[2, 1, 1, 4], 0, &mut rows));
+        assert_eq!(rows, [(1, 3), (1, 3)]);
+        let mut rows = [(0, 3), (0, 4)];
+        assert!(!Mask::tighten_boolean(&data, &[2, 1, 1, 4], 1, &mut rows));
+        assert_eq!(rows, [(0, 3), (0, 4)]);
+        // A late hole keeps the bias callback. Previously narrowed rows
+        // still contain every visible key.
+        assert!(!Mask::tighten_boolean(&data, &[2, 4], 0, &mut rows));
+        assert_eq!(rows, [(1, 3), (0, 4)]);
+        let mut long = [1; 8192];
+        long[7000] = 0;
+        assert_eq!(boolean_span(&long, 8157, 8192), Some((8157, 8192)));
+        assert_eq!(boolean_span(&long, 0, 8192), None);
     }
 
     #[test]
