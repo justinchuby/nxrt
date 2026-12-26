@@ -810,6 +810,12 @@ For new tracks initialized from detector masks, opt in to
 external mask as the prediction and its `pointer_mask_input` as the
 mask-only multimask decoder prompt. Reuse the frame readout to project the
 selected token, then gate the pointer with the **external** object score.
+`import_sam3_tracker_video_external_mask_checkpoint` composes those stages
+into one graph over `input_masks` and the raw tracker image embeddings
+and skip maps. Its outputs are the external low- and high-resolution
+mask logits, IoUs, object scores, and the gated `object_pointer`.
+Encode the high-resolution logits with raw frame features in sigmoid
+mode before committing the new memory entry.
 The tracker prompt, decoder, memory, pointer, and frame-bank imports also
 accept the nested `tracker_config` and original `tracker_model.*` weights
 from a built-in `Sam3VideoModel` checkpoint.

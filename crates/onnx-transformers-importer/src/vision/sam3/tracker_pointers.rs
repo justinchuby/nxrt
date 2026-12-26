@@ -87,7 +87,7 @@ pub fn import_sam3_tracker_frame_readout_checkpoint(
     })
 }
 
-fn bind_pointer_projection(
+pub(super) fn bind_pointer_projection(
     source: &AdmittedSafeTensors,
     width: usize,
 ) -> Result<SpatialPointerProjection> {

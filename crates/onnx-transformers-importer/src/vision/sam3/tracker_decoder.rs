@@ -1,7 +1,9 @@
 use super::{
     geometry::{linear, norm},
     pyramid::PyramidConfig,
+    tracker_mask_override::{ImportedSam3TrackerMaskOverride, bind_mask_override},
     tracker_memory::tracker_video_config,
+    tracker_pointers::bind_pointer_projection,
     tracker_prompts::{
         Sam3TrackerSparsePrompts, bind_image_fourier, read_prompt_config, read_prompt_config_for,
     },
@@ -310,6 +312,43 @@ pub fn import_sam3_tracker_video_mask_feedback_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMaskDecoder> {
     import_mask_feedback(directory, admission, mode, multimask_output, options, true)
+}
+
+/// Initialize a track from an external binary mask and prepared raw image maps.
+/// Returns mask logits and scores from the supplied mask plus its decoded,
+/// presence-gated `object_pointer`. This graph does not publish frame state.
+pub fn import_sam3_tracker_video_external_mask_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMaskOverride> {
+    let bytes = tracker_video_config(directory, options)?;
+    let config = read_config_for(&bytes, true)?;
+    let prompt_config = read_prompt_config_for(&bytes, true)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let prompts = prompt_config.bind_sparse(&source)?;
+    let dense = prompt_config.bind_dense(&source)?;
+    let (decoder, _, _) = config.bind_masks(&source, Some(true))?;
+    let projection = bind_pointer_projection(&source, prompts.width)?;
+    let (side, logits_side, downsample) = bind_mask_override(&bytes, &source)?;
+    let graph = sparse_prompt_mask_pipeline::build_external_mask(
+        (&prompts, &dense),
+        &decoder,
+        &projection,
+        (side, logits_side, &downsample),
+        options.graph_limits,
+    )
+    .context("compose SAM3 Tracker Video external prediction and pointer")?;
+    let (artifact, weights) = bind_component(
+        "sam3_tracker_video_external_mask",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3TrackerMaskOverride {
+        graph: artifact.into_parts().0,
+        weights,
+    })
 }
 
 fn import_mask_feedback(
