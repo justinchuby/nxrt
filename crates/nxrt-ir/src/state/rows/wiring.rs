@@ -5,7 +5,8 @@ use super::*;
 /// Source IDs for the host operations around a complete KV row region.
 pub struct KvRowWiring {
     pub history: ValueId,
-    pub successor: ValueId,
+    /// Absent for a borrow of an incoming version.
+    pub successor: Option<ValueId>,
     /// In kernel result order, including rows only consumed by a replacement.
     pub contexts: Vec<ValueId>,
     /// Bind only the operands consumed by this reader group.
@@ -74,7 +75,7 @@ impl<'g> KvRowPartition<'g> {
         }
         let mut results = HashSet::new();
         for group in &groups {
-            for &id in group.successor.ports() {
+            for &id in group.successor.iter().flat_map(KvSource::ports) {
                 if !public.contains(&id) {
                     return None;
                 }

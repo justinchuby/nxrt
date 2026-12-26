@@ -1999,7 +1999,8 @@ impl WorkspaceUpgradeAttempts {
 
 /// The core EP interface. Every backend crate implements this.
 pub trait ExecutionProvider: Send + Sync {
-    /// Optional whole-region compiler for a synchronous FP32 KV row step.
+    /// Optional synchronous FP32 KV row compiler. Probe the declared access
+    /// and decline unsupported borrows or appends before compilation.
     /// Tensor kernels and legacy plugin capabilities imply no such support.
     fn kv_row_compiler(
         &self,

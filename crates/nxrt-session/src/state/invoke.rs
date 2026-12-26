@@ -32,7 +32,7 @@ pub use slots::{
     SlotTrajectory, StateSlots,
 };
 mod value;
-pub use value::{ExactKvPrefixes, KvOwner, KvRowStore, RowAppend, StateValue, StoredKv};
+pub use value::{ExactKvPrefixes, KvOwner, KvRowStore, RowAppend, RowRead, StateValue, StoredKv};
 
 #[derive(Debug, Clone)]
 pub enum StateRequirements {

@@ -79,11 +79,7 @@ fn row_claim_covers_all_nodes_or_declines() -> anyhow::Result<()> {
             .collect::<Vec<_>>();
         let admitted = NativeStateGraph::new(g, &roots).map_err(anyhow::Error::msg)?;
         let part = admitted.partition_kv_rows();
-        if parent {
-            assert!(part.is_none(), "an incoming version has another reader");
-            continue;
-        }
-        let part = part.expect("independent appends");
+        let part = part.expect("independent appends and optional parent read");
         assert!(std::ptr::eq(
             part.plan.as_ref(),
             admitted.plan().kv().unwrap()
@@ -92,8 +88,22 @@ fn row_claim_covers_all_nodes_or_declines() -> anyhow::Result<()> {
         let prefix = part.waves[0].projections.as_ref().unwrap();
         assert_eq!(prefix.nodes().len(), 1);
         assert_eq!(prefix.outputs().len(), 1);
-        assert_eq!(part.regions.len(), 2);
+        assert_eq!(part.regions.len(), 2 + usize::from(parent));
+        assert_eq!(
+            part.regions
+                .iter()
+                .filter(|(_, w)| w.successor.is_none())
+                .count(),
+            usize::from(parent)
+        );
         for (region, w) in &part.regions {
+            assert_eq!(region.appends(), w.successor.is_some());
+            if !region.appends() {
+                assert_eq!(w.history, roots[1].input);
+                assert!(w.projections.is_empty());
+                assert_eq!(region.plan().operations().len(), 2);
+                continue;
+            }
             assert_eq!(w.projections.len(), 1);
             assert_eq!(w.projections[0].1, prefix.outputs()[0]);
             assert_eq!(region.plan().operations().len(), 2 + region.readers());

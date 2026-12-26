@@ -16,7 +16,7 @@ enum Fault {
     AfterAppend,
     MissingReader,
     QueryWidth,
-    MissingAppend,
+    MissingAccess,
     Duplicate,
     SecondTensorRead,
 }
@@ -133,10 +133,10 @@ impl StateCompiler<KvRowRegion> for Mock {
 impl StateKernel<KvRowRegion> for Fault {
     fn run(&self, call: &mut KvRowDispatch<'_>) -> EpResult<Vec<Vec<f32>>> {
         let outputs = vec![vec![0.; 4]; 2];
-        if matches!(self, Self::MissingAppend) {
+        if matches!(self, Self::MissingAccess) {
             return Ok(outputs);
         }
-        let reader = call.append()?;
+        let reader = call.acquire()?;
         if matches!(self, Self::QueryWidth) {
             return Ok(outputs);
         }
@@ -145,7 +145,7 @@ impl StateKernel<KvRowRegion> for Fault {
             Self::AfterAppend => Err(EpError::KernelFailed("injected dispatch failure".into())),
             Self::MissingReader => Ok(vec![vec![0.; 4]]),
             Self::Duplicate => {
-                assert!(call.append().is_err());
+                assert!(call.acquire().is_err());
                 // A faulty provider may try to suppress the second error.
                 Ok(outputs)
             }
@@ -223,7 +223,7 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
     for fault in [
         Fault::AfterAppend,
         Fault::MissingReader,
-        Fault::MissingAppend,
+        Fault::MissingAccess,
         Fault::Duplicate,
     ] {
         ep.fault = fault;
@@ -391,7 +391,7 @@ struct Pause {
 }
 impl StateKernel<KvRowRegion> for Pause {
     fn run(&self, call: &mut KvRowDispatch<'_>) -> EpResult<Vec<Vec<f32>>> {
-        let view = call.append()?;
+        let view = call.acquire()?;
         self.started.send(()).unwrap();
         self.released
             .lock()
@@ -574,4 +574,85 @@ pub(super) fn fail_upload_after_copy(
         fail_upload: Some(armed),
         pause: None,
     }))
+}
+
+#[test]
+fn a_borrow_requires_one_acquisition_and_cannot_stage_a_write() -> anyhow::Result<()> {
+    use nxrt_ep_api::state_region::{KvRowReader, KvRowWriter};
+    use nxrt_ir::state::NativeKvInput;
+    struct Bank;
+    impl KvRowReader for Bank {
+        fn key(&self, _: usize, _: usize) -> EpResult<&[f32]> {
+            Ok(&[1., 2.])
+        }
+        fn value(&self, _: usize, _: usize) -> EpResult<&[f32]> {
+            Ok(&[3., 4.])
+        }
+    }
+    impl KvRowWriter for Bank {
+        fn append(&mut self, _: [&[f32]; 2]) -> EpResult<&dyn KvRowReader> {
+            panic!("a borrowed region attempted to append")
+        }
+    }
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let bank = g.kv_state_input("bank")?;
+    let q = g.input(
+        "q",
+        DataType::Float32,
+        vec![1.into(), 2.into(), 1.into(), 2.into()],
+    )?;
+    for name in ["a", "b"] {
+        let y = bank.attention(&mut g.ops(), &q, None)?;
+        g.output(name, &y)?;
+    }
+    let graph = g.finish()?;
+    let proof = || {
+        KvRowRegion::native(
+            &graph,
+            NativeKvInput {
+                input: graph.inputs()[0],
+                capacity: 2.try_into().unwrap(),
+            },
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let cpu = CpuExecutionProvider::new()?;
+    let feeds = [("q", &[0.; 4][..])];
+    let inputs = KvRowInputs::unmasked(&feeds);
+    let program = StateProgram::select(proof(), &[&cpu])?.program.unwrap();
+    assert!(!program.region().appends());
+    let rows = program
+        .region()
+        .bind(2, 1, 2, 2, inputs)
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(rows.read_len(), 2);
+    assert!(rows.step().is_none());
+    let wrong = program
+        .dispatch(KvRowDispatch::for_append(&rows, &mut Bank))
+        .unwrap_err();
+    assert!(wrong.to_string().contains("proven effect"), "{wrong}");
+    let result = program.dispatch(KvRowDispatch::for_read(&rows, &Bank))?;
+    assert_eq!(result, vec![vec![3., 4., 3., 4.]; 2]);
+    for fault in [Fault::MissingAccess, Fault::Duplicate] {
+        let ep = Mock {
+            inner: CpuExecutionProvider::new()?,
+            fault,
+            fail_upload: None,
+            pause: None,
+        };
+        let program = StateProgram::select(proof(), &[&ep])?.program.unwrap();
+        let rows = program
+            .region()
+            .bind(2, 1, 2, 2, inputs)
+            .map_err(anyhow::Error::msg)?;
+        let error = program
+            .dispatch(KvRowDispatch::for_read(&rows, &Bank))
+            .unwrap_err();
+        assert!(error.to_string().contains("one history borrow"), "{error}");
+    }
+    Ok(())
 }
