@@ -305,7 +305,8 @@ pub use vision::qwen4_vision::{
     import_qwen4_vision_checkpoint,
 };
 pub use vision::sam3::{
-    ImportedSam3Vision, ImportedSam3Vit, ImportedSam3VitPatchStem, import_sam3_vision_checkpoint,
+    ImportedSam3BoxEmbedding, ImportedSam3Vision, ImportedSam3Vit, ImportedSam3VitPatchStem,
+    import_sam3_box_embedding_checkpoint, import_sam3_vision_checkpoint,
     import_sam3_vit_checkpoint, import_sam3_vit_patch_stem_checkpoint,
 };
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};

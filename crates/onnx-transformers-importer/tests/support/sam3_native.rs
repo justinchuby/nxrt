@@ -1,4 +1,5 @@
 use super::*;
+use onnx_transformers_importer::import_sam3_box_embedding_checkpoint;
 use onnx_transformers_importer::{
     import_sam3_lite_text_encoder_checkpoint, import_sam3_lite_text_prompt_checkpoint,
 };
@@ -317,6 +318,94 @@ fn sam3_lite_text_interpolates_positions_and_pools_first_maximum_token() {
         &out[1].to_vec_f32(),
         &expected,
         "LiteText detector token projections and biases",
+    );
+}
+
+#[test]
+fn sam3_box_embeddings_use_batched_unaligned_regions_and_yx_positions() {
+    let root = tempfile::tempdir().unwrap();
+    let config =
+        json!({"model_type":"sam3","geometry_encoder_config":{"hidden_size":4,"roi_size":1}});
+    let mut weights = Vec::new();
+    let mut add = |role: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        weights.push(SourceTensor {
+            name: format!("geometry_encoder.{role}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    let mut direct = [0.; 16];
+    direct[0] = 1.;
+    let mut pooled = [0.; 16];
+    pooled[4] = 1.;
+    let mut positions = [0.; 24];
+    positions[12] = 1.;
+    positions[16] = 1.;
+    positions[18 + 2] = 1.;
+    add("boxes_direct_project.weight", &[4, 4], &direct);
+    add("boxes_direct_project.bias", &[4], &[0.; 4]);
+    add("boxes_pool_project.weight", &[4, 4, 1, 1], &pooled);
+    add("boxes_pool_project.bias", &[4], &[0.; 4]);
+    add("boxes_pos_enc_project.weight", &[4, 6], &positions);
+    add("boxes_pos_enc_project.bias", &[4], &[0.; 4]);
+    add("vision_layer_norm.weight", &[4], &[1.; 4]);
+    add("vision_layer_norm.bias", &[4], &[0.; 4]);
+    add(
+        "label_embed.weight",
+        &[2, 4],
+        &[0., 0., 0., 0., 1., 2., 3., 4.],
+    );
+    write_checkpoint(root.path(), &config, &weights, true);
+    let model = import_sam3_box_embedding_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut pixels = [0.; 32];
+    pixels[..4].copy_from_slice(&[1., 1., 1., -1.]);
+    pixels[16..20].copy_from_slice(&[-1.; 4]);
+    let feature = Tensor::from_f32(&[2, 4, 2, 2], &pixels).unwrap();
+    let boxes = Tensor::from_f32(
+        &[2, 2, 4],
+        &[
+            0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 0.5, 0.5, 0.25, 0.25, 0.5, 0.5, 0.75, 0.25, 0.5, 0.5,
+        ],
+    )
+    .unwrap();
+    let labels = Tensor::from_i64(&[2, 2], &[0, 1, 1, 0]).unwrap();
+    let out = session(model.graph, model.weights, "none")
+        .run(&[
+            ("boxes", &boxes),
+            ("box_labels", &labels),
+            ("vision_features", &feature),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 2, 4]);
+    let v = 0.75 / (0.1875f32 + 1e-5).sqrt();
+    near(
+        &out[0].to_vec_f32(),
+        &[
+            0.25,
+            v * 0.5,
+            1.5,
+            1.,
+            1.75,
+            2. - v,
+            2.5,
+            3.,
+            1.25,
+            2. - v,
+            4.5,
+            5.,
+            0.75,
+            -v,
+            1.5,
+            -1.,
+        ],
+        "SAM3 region offset, batch indices, y/x positions and labels",
     );
 }
 

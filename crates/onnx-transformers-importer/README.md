@@ -636,6 +636,12 @@ on `Sam3LiteTextModel`. It returns the same `last_hidden_state`, but
 `import_sam3_prompt_checkpoint` provides the same tokenwise detector
 interface for `Sam3Model`, using its causal CLIP text tower.
 
+`import_sam3_box_embedding_checkpoint` imports the box embedding stage of
+`Sam3Model`. Feed normalized Float32 `boxes` in center-x, center-y, width,
+height order, Int64 `box_labels` (0 or 1), and the last detector pyramid
+level as `vision_features`. It returns `box_embeddings` before CLS
+insertion, prompt masking, and the geometry transformer.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,

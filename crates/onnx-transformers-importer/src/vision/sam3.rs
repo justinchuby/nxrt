@@ -11,7 +11,9 @@ use nxrt_mobius::models::tiled_patch_stem::TiledPatchStem;
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
+mod geometry;
 mod pyramid;
+pub use geometry::{ImportedSam3BoxEmbedding, import_sam3_box_embedding_checkpoint};
 mod tower;
 pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
 pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};
