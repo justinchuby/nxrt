@@ -1,0 +1,405 @@
+//! Select complete workflow versions, including caller-defined tensor cells,
+//! LSTM (H,C), explicit Philox words, a pending draw and two opaque KV slots.
+use super::*;
+use nxrt_engine::{PipelineTensors, managed::ManagedWorkflowState};
+use nxrt_mobius::state::{
+    HiddenStateSpec, RecurrentCell, RecurrentDirection, RecurrentInputs, RecurrentLayout,
+    RecurrentOptions, RngDistribution, StateNames,
+};
+use serde_json::json;
+
+fn graph_builder() -> GraphBuilder {
+    GraphBuilder::new(Limits {
+        max_nodes: 1000,
+        max_inline_bytes: 4096,
+    })
+}
+
+fn cell() -> anyhow::Result<Graph> {
+    let mut g = graph_builder();
+    let x = g.input(
+        "x",
+        DataType::Float32,
+        vec![1.into(), 1.into(), 1.into(), 2.into()],
+    )?;
+    let past = g.hidden_state_input(
+        StateNames {
+            group: "pair",
+            input: "h",
+            output: "h1",
+        },
+        HiddenStateSpec {
+            cell: RecurrentCell::Lstm,
+            batch: 1.into(),
+            width: NonZeroUsize::MIN,
+            dtype: DataType::Float32,
+            layout: RecurrentLayout::TimeMajor,
+        },
+        Some(("c", "c1")),
+    )?;
+    let mut op = g.ops();
+    let x = op.reshape_to(&x, &[1, 1, 2])?;
+    // Three sigmoid gates are 1/2. The candidate depends on X and previous H.
+    let mut constant = |width, data: &[f32]| {
+        op.constant(&nxrt_ir::TensorData::from_raw(
+            DataType::Float32,
+            vec![1, 4, width],
+            data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ))
+    };
+    let w = constant(2, &[0., 0., 0., 0., 0., 0., 0.25, 0.])?;
+    let r = constant(1, &[0., 0., 0., 0.25])?;
+    let result = op.recurrent(
+        RecurrentInputs {
+            sequence: &x,
+            input_weights: &w,
+            recurrent_weights: &r,
+            bias: None,
+            sequence_lens: None,
+            peepholes: None,
+        },
+        &past,
+        RecurrentOptions {
+            direction: RecurrentDirection::Forward,
+            sequence_output: false,
+            attributes: &[],
+        },
+    )?;
+    g.hidden_state_output(&past, &result.next)?;
+    Ok(g.finish_component()?.into_parts().0)
+}
+
+fn sampler() -> anyhow::Result<Graph> {
+    let mut g = graph_builder();
+    let stream = g.rng_input("sampler", "stream", "next")?;
+    let (draw, next) = g.ops().rng_draw(&stream, &[4], RngDistribution::Raw)?;
+    g.output("draw", &draw)?;
+    g.rng_output(&stream, &next)?;
+    Ok(g.finish_component()?.into_parts().0)
+}
+
+// Observe model outputs without exporting the worker's private state cells.
+fn readout() -> anyhow::Result<Graph> {
+    let mut g = graph_builder();
+    let h = g.input("h", DataType::Float32, vec![1.into(); 3])?;
+    let c = g.input("c", DataType::Float32, vec![1.into(); 3])?;
+    let last = g.input("last", DataType::Uint32, vec![4.into()])?;
+    let next = g.input("next", DataType::Uint32, vec![4.into()])?;
+    let score = g.ops().add(&h, &c)?;
+    let tag = g
+        .ops()
+        .onnx("BitwiseXor", &[(&last).into(), (&next).into()], &[])?;
+    g.output("score", &score)?;
+    g.output("tag", &tag)?;
+    Ok(g.finish()?)
+}
+
+fn spec() -> anyhow::Result<WorkflowSpec> {
+    let mut w = serde_json::to_value(workflow()?)?;
+    let scalar = json!({"dtype":"float32","shape":[1,1,1]});
+    let stream = json!({"dtype":"uint32","shape":[6]});
+    let draw = json!({"dtype":"uint32","shape":[4]});
+    let inputs = &mut w["inputs"];
+    inputs["count"]["default"] = json!(1);
+    for (name, ty) in [("model", "bool"), ("draws", "int64")] {
+        inputs[name] = json!({"contract":{"dtype":ty,"shape":[]},
+            "source":{"kind":"application","name":name},"role":{"kind":"opaque"}});
+    }
+    for (name, contract) in [
+        ("hidden", &scalar),
+        ("cell", &scalar),
+        ("rng", &stream),
+        ("pending", &draw),
+    ] {
+        let init = format!("initial_{name}");
+        w["inputs"][&init] = json!({"contract":contract,"role":{"kind":"opaque"},
+            "source":{"kind":"application","name":init}});
+        w["state"][name] = json!({"contract":contract, "scope":"session","initializer":init,
+            "recurrence":{"kind":"invariant"},"management":"runtime","release_boundary":"session"});
+    }
+    w["components"]["readout"] = json!({"implementation":{"kind":"graph"},
+        "ports":{"inputs":{"h":scalar,"c":scalar,"last":draw,"next":draw},
+        "outputs":{"score":scalar,"tag":draw}}});
+    let steps = w["steps"].as_array_mut().unwrap();
+    steps.push(json!({"kind":"invoke","component":"sample","inputs":{"stream":"rng"},"outputs":{"draw":"preview","next":"unused"}}));
+    steps.push(json!({"kind":"invoke","component":"readout",
+        "inputs":{"h":"hidden","c":"cell","last":"pending","next":"preview"},
+        "outputs":{"score":"result","tag":"check"}}));
+    for (name, value, contract) in [
+        ("score", "result", &scalar),
+        ("tag", "check", &draw),
+        ("preview_draw", "preview", &draw),
+    ] {
+        w["outputs"][name] = json!({"contract":contract,"role":"tensor","stage":"pre_adapter"});
+        w["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"kind":"emit","value":value,"output":name,"mode":"replace"}));
+    }
+    let vector = w["inputs"]["increment"]["contract"].clone();
+    w["components"]["cell_graph"] = json!({"implementation":{"kind":"graph"},
+        "ports":{"inputs":{"x":vector,"h":scalar,"c":scalar},"outputs":{"h1":scalar,"c1":scalar}}});
+    let step = &mut w["steps"][0];
+    step["continue_when"] = json!("model");
+    for (cell, next) in [("hidden", "new_h"), ("cell", "new_c")] {
+        step["carried"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"cell":cell,"next":next}));
+    }
+    step["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"invoke","component":"cell_graph",
+        "inputs":{"x":"increment","h":"hidden","c":"cell"},"outputs":{"h1":"new_h","c1":"new_c"}}));
+    w["components"]["sample"] = json!({"implementation":{"kind":"graph"},
+        "ports":{"inputs":{"stream":stream},"outputs":{"next":stream,"draw":draw}}});
+    w["steps"].as_array_mut().unwrap().insert(
+        1,
+        json!({
+        "kind":"loop","continue_when":"again","max_iterations":"draws",
+        "carried":[{"cell":"rng","next":"next_rng"},{"cell":"pending","next":"next_draw"}],
+        "steps":[{"kind":"invoke","component":"sample","inputs":{"stream":"rng"},
+            "outputs":{"next":"next_rng","draw":"next_draw"}}]}),
+    );
+    Ok(serde_json::from_value(w)?)
+}
+
+fn program(owner: &KvOwner) -> anyhow::Result<ManagedWorkflow> {
+    fn tensor(graph: Graph) -> anyhow::Result<InferenceSession> {
+        Ok(InferenceSession::from_graph_with_provider(
+            graph,
+            Arc::new(nxrt_loader::WeightStore::new()),
+            std::path::Path::new("."),
+            Arc::new(CpuExecutionProvider::new()?),
+            None,
+        )?)
+    }
+    ManagedWorkflow::bind(
+        spec()?.view(),
+        BTreeMap::from([
+            ("populate".into(), pair(owner)?),
+            ("inspect".into(), reader_session(owner.clone())?),
+        ]),
+        BTreeMap::from([
+            ("sum".into(), tensor(sum_graph()?)?),
+            ("cell_graph".into(), tensor(cell()?)?),
+            ("sample".into(), tensor(sampler()?)?),
+            ("readout".into(), tensor(readout()?)?),
+        ]),
+        HostTensorAllocator::standalone(),
+        ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+    )
+}
+
+fn step_inputs(delta: Option<f32>, draws: i64) -> anyhow::Result<PipelineTensors> {
+    use nxrt_model_io::DataType as Dtype;
+    let mut args = request(delta.unwrap_or(0.))?.inputs;
+    args.insert(
+        "model".into(),
+        Value::from_raw_bytes(vec![u8::from(delta.is_some())], &[], Dtype::Bool)?,
+    );
+    args.insert("draws".into(), Value::from_slice_i64(&[draws], &[])?);
+    for name in ["initial_hidden", "initial_cell"] {
+        args.insert(name.into(), Value::from_slice_f32(&[0.], &[1, 1, 1])?);
+    }
+    for (name, n) in [("initial_rng", 6), ("initial_pending", 4)] {
+        args.insert(
+            name.into(),
+            Value::from_raw_bytes(vec![0; n * 4], &[n as i64], Dtype::Uint32)?,
+        );
+    }
+    Ok(args)
+}
+
+fn history(state: &ManagedWorkflowState, values: &[f32]) -> anyhow::Result<()> {
+    for slot in ["left", "right"] {
+        for t in state.export_kv(slot)? {
+            assert_eq!(
+                t.to_vec_f32(),
+                values.iter().flat_map(|x| [*x; 2]).collect::<Vec<_>>()
+            );
+        }
+    }
+    Ok(())
+}
+
+// Philox4x32-10, zero key and little-endian block counters 0..=6.
+// Pin both the pending draw and the next draw independently of the workflow.
+const BLOCKS: [[u32; 4]; 7] = [
+    [0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8],
+    [0xf8e4cca4, 0x5cb200db, 0xb1a574eb, 0x097eff67],
+    [0x04faa329, 0x51c732a6, 0x241513ad, 0x459135e4],
+    [0xc990ef29, 0x6a4474a6, 0x9ac9134f, 0x6d413e04],
+    [0xef3dc354, 0xb193f16e, 0xf12f66bc, 0xeabefd5a],
+    [0x734893fb, 0x071a9632, 0xab97539a, 0x5affd9e7],
+    [0xb6af4bf8, 0xceb08c33, 0xd462db1c, 0x08d74fa0],
+];
+
+fn words(bytes: &[u8]) -> [u32; 4] {
+    assert_eq!(bytes.len(), 16);
+    std::array::from_fn(|i| u32::from_ne_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()))
+}
+
+fn check_output(
+    out: &nxrt_engine::pipeline::PipelineOutputs,
+    deltas: &[f32],
+    counter: usize,
+) -> anyhow::Result<()> {
+    let (mut h, mut c) = (0.0_f32, 0.0_f32);
+    for &x in deltas {
+        c = 0.5 * c + 0.5 * (0.25 * (x + h)).tanh();
+        h = 0.5 * c.tanh();
+    }
+    let score = out["score"].to_vec_f32()?[0];
+    assert!(
+        (score - (h + c)).abs() < 2e-5,
+        "score {score}, expected {} for {deltas:?}",
+        h + c
+    );
+    let next = words(out["preview_draw"].as_raw_bytes()?);
+    assert_eq!(next, BLOCKS[counter]);
+    let tag = words(out["tag"].as_raw_bytes()?);
+    let pending = std::array::from_fn(|i| tag[i] ^ next[i]);
+    assert_eq!(
+        pending,
+        if counter == 0 {
+            [0; 4]
+        } else {
+            BLOCKS[counter - 1]
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn mixed_attempt_selects_the_decision_turn() -> anyhow::Result<()> {
+    let store = pool(64)?;
+    for owner in [
+        KvOwner::dense(12.try_into()?),
+        KvOwner::with_store(12.try_into()?, Arc::new(store.clone())),
+    ] {
+        let mut p = program(&owner)?;
+        let mut base = p.start(&[])?;
+        check_output(
+            &p.run_tensors(&mut base, step_inputs(Some(1.), 0)?)?,
+            &[1.],
+            0,
+        )?;
+        let proposals = [1., 2., 4., 8.];
+        for (accepted, counter) in [2, 3, 4, 5, 5].into_iter().enumerate() {
+            let mut state = p.fork(&base)?;
+            let control = GenerationControl::new();
+            let mut attempt = p.attempt(&mut state, 5.try_into()?, control.clone())?;
+            for x in proposals {
+                attempt = attempt.advance(&mut p, step_inputs(Some(x), 1)?)?;
+            }
+            assert_eq!(attempt.turns(), 4);
+            let preview = attempt.inspect(NonZeroUsize::MIN, "preview_draw")?;
+            assert_eq!(preview.shape, [4]);
+            assert_eq!(preview.dtype, DataType::Uint32);
+            assert_eq!(words(preview.bytes), BLOCKS[1]);
+            // Rejection consumes one failed check and a replacement. Full
+            // acceptance draws just the bonus. Neither advances model state.
+            let draws = if accepted < 4 { 2 } else { 1 };
+            let out = attempt
+                .rewind(accepted)?
+                .advance(&mut p, step_inputs(None, draws)?)?
+                .publish((accepted + 1).try_into()?)?;
+            assert!(!control.cancel());
+            assert_eq!(out.len(), accepted + 1);
+            assert_eq!(state.turn(), accepted as u64 + 2);
+            let mut deltas = vec![1.];
+            for i in 0..accepted {
+                deltas.push(proposals[i]);
+                check_output(&out[i], &deltas, i + 1)?;
+            }
+            check_output(&out[accepted], &deltas, counter)?;
+            let mut totals = vec![1., 2., 4., 8., 16.];
+            totals.truncate(accepted + 1);
+            history(&state, &totals)?;
+            // Resume from the selected H/C, pending draw, accumulator and KV.
+            deltas.push(3.);
+            totals.push(totals.last().unwrap() + 3.);
+            let resumed = p.run_tensors(&mut state, step_inputs(Some(3.), 1)?)?;
+            check_output(&resumed, &deltas, counter + 1)?;
+            history(&state, &totals)?;
+            history(&base, &[1.])?;
+        }
+        drop(base);
+        assert_eq!(store.live_page_counts()?, (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_failure_and_discard_release_private_cuts() -> anyhow::Result<()> {
+    let store = pool(64)?;
+    let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
+    let mut p = program(&owner)?;
+    let mut state = p.start(&[])?;
+    p.run_tensors(&mut state, step_inputs(Some(1.), 0)?)?;
+    let live = store.live_page_counts()?;
+    let control = GenerationControl::new();
+    let cancel = control.clone();
+    let control = control.with_checkpoint(move |at| {
+        if at == GenerationBoundary::BeforeSemanticCommit {
+            assert!(cancel.cancel());
+        }
+        Ok(())
+    });
+    let attempt = p
+        .attempt(&mut state, 2.try_into()?, control)?
+        .advance(&mut p, step_inputs(Some(1.), 1)?)?
+        .advance(&mut p, step_inputs(None, 2)?)?;
+    let error = attempt.publish(2.try_into()?).err().unwrap();
+    assert!(error.is::<nxrt_engine::GenerationCancelled>(), "{error:#}");
+    assert_eq!(store.live_page_counts()?, live);
+    fn staged<'a>(
+        p: &mut ManagedWorkflow,
+        state: &'a mut ManagedWorkflowState,
+        limit: usize,
+    ) -> anyhow::Result<nxrt_engine::managed::WorkflowAttempt<'a>> {
+        p.attempt(state, limit.try_into()?, GenerationControl::new())?
+            .advance(p, step_inputs(Some(9.), 1)?)
+    }
+    drop(staged(&mut p, &mut state, 2)?);
+    let mut foreign = program(&owner)?;
+    assert!(
+        staged(&mut p, &mut state, 2)?
+            .advance(&mut foreign, step_inputs(Some(1.), 1)?)
+            .is_err()
+    );
+    assert!(
+        staged(&mut p, &mut state, 2)?
+            .advance(&mut p, PipelineTensors::new())
+            .is_err()
+    );
+    assert!(
+        staged(&mut p, &mut state, 1)?
+            .advance(&mut p, step_inputs(Some(1.), 1)?)
+            .is_err()
+    );
+    assert!(
+        staged(&mut p, &mut state, 2)?
+            .publish(2.try_into()?)
+            .is_err()
+    );
+    assert_eq!(state.turn(), 1);
+    history(&state, &[1.])?;
+    assert_eq!(store.live_page_counts()?, live);
+    let out = p
+        .attempt(&mut state, 2.try_into()?, GenerationControl::new())?
+        .advance(&mut p, step_inputs(Some(2.), 1)?)?
+        .advance(&mut p, step_inputs(Some(8.), 1)?)?
+        .publish(NonZeroUsize::MIN)?;
+    assert_eq!(out.len(), 1);
+    check_output(&out[0], &[1., 2.], 1)?;
+    history(&state, &[1., 3.])?;
+    let resumed = p.run_tensors(&mut state, step_inputs(Some(3.), 1)?)?;
+    check_output(&resumed, &[1., 2., 3.], 2)?;
+    history(&state, &[1., 3., 6.])?;
+    drop(state);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}

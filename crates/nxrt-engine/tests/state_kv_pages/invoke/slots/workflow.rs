@@ -248,6 +248,10 @@ fn managed_workflow_refuses_ambiguous_ownership_and_wrong_ports() -> anyhow::Res
     let mut b = bind(&spec, &owner)?;
     let mut state = a.start(&[])?;
     assert!(a.fork(&state).is_err());
+    assert!(
+        a.attempt(&mut state, NonZeroUsize::MIN, GenerationControl::new())
+            .is_err()
+    );
     assert!(b.run(&mut state, request(1.)?).is_err());
     assert!(
         a.run(&mut state, request(1.)?.with_session_id("other"))
@@ -266,3 +270,6 @@ fn managed_workflow_refuses_ambiguous_ownership_and_wrong_ports() -> anyhow::Res
 
 #[path = "workflow/branch.rs"]
 mod branch;
+
+#[path = "workflow/attempt.rs"]
+mod attempt;

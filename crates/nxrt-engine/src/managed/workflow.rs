@@ -1,6 +1,8 @@
 //! Host an authored workflow with explicitly supplied graph executors.
 //! The existing interpreter owns control flow, tensor carries and publication.
 use super::*;
+mod attempt;
+pub use attempt::{ProvisionalTensor, WorkflowAttempt};
 mod package;
 use crate::pipeline::{
     self, ManagedPlan, PipelineGenerateRequest, PipelineOutputs, WorkflowNodeHost,
@@ -51,6 +53,14 @@ impl ManagedWorkflowState {
 enum Driver {
     Explicit,
     Engine,
+}
+
+fn tensor_request(inputs: pipeline::PipelineTensors) -> PipelineGenerateRequest {
+    let mut request = PipelineGenerateRequest::new(crate::GenerateRequest::new(
+        crate::GeneratePrompt::TokenIds(Vec::new()),
+    ));
+    request.inputs = inputs;
+    request
 }
 
 impl ManagedWorkflow {
@@ -321,11 +331,7 @@ impl ManagedWorkflow {
         state: &mut ManagedWorkflowState,
         inputs: pipeline::PipelineTensors,
     ) -> Result<PipelineOutputs> {
-        let mut request = PipelineGenerateRequest::new(crate::GenerateRequest::new(
-            crate::GeneratePrompt::TokenIds(Vec::new()),
-        ));
-        request.inputs = inputs;
-        self.run(state, request)
+        self.run(state, tensor_request(inputs))
     }
 
     /// Execute one complete workflow turn. The state object selects the
