@@ -7,10 +7,15 @@ use anyhow::{Context, Result};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::{
-    spatial_memory_pointers::{SpatialPointerPacking, SpatialPointerProjection},
-    spatial_tracking_readout,
-    two_way_spatial_attention::SpatialFeedForward,
+use nxrt_mobius::{
+    builder::Parameter,
+    models::{
+        spatial_memory_pointers::{
+            SpatialPointerPacking, SpatialPointerProjection, build_pointer_gate,
+        },
+        spatial_tracking_readout,
+        two_way_spatial_attention::SpatialFeedForward,
+    },
 };
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
@@ -99,13 +104,39 @@ fn bind_pointer_projection(
         output: linear(&mut roles, "proj_out", width, width)?,
     };
     check_roles(&roles, &namespace)?;
+    let absent = bind_absent_pointer(source, &namespace, width)?;
+    Ok(SpatialPointerProjection { projection, absent })
+}
+
+/// Apply external mask presence to the candidate pointer from video readout.
+/// Feed its Float32 `object_pointer` as `decoded_object_pointer`, and the
+/// override preparation's `object_score_logits`. A positive override score
+/// preserves the candidate, including any previous decoder absence decision.
+pub fn import_sam3_tracker_video_override_pointer_gate_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerPointerStage> {
+    import_pointer_stage(directory, admission, options, |config, source| {
+        let width = config.width();
+        let namespace = memory_namespace(source, "object_pointer_proj")?;
+        let absent = bind_absent_pointer(source, &namespace, width.get())?;
+        let graph = build_pointer_gate(width, &absent, options.graph_limits)
+            .context("build SAM3 Tracker Video external-mask pointer gate")?;
+        Ok((graph, width.get(), "sam3_tracker_override_pointer_gate"))
+    })
+}
+
+fn bind_absent_pointer(
+    source: &AdmittedSafeTensors,
+    namespace: &str,
+    width: usize,
+) -> Result<Parameter> {
     let prefix = namespace
         .strip_suffix("object_pointer_proj.")
         .context("resolve absent pointer namespace")?;
     let name = format!("{prefix}no_object_pointer");
-    let absent =
-        Roles::new(source, &name, Some(DataType::Float32))?.take_parameter(&name, &[1, width])?;
-    Ok(SpatialPointerProjection { projection, absent })
+    Roles::new(source, &name, Some(DataType::Float32))?.take_parameter(&name, &[1, width])
 }
 
 /// Pack selected Float32 `frame_pointers` `[frames, batch, width]` into

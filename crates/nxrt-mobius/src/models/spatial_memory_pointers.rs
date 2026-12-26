@@ -42,14 +42,49 @@ impl SpatialPointerProjection {
         score: &Value,
     ) -> Result<Value> {
         let token = self.projection.forward(op, token)?;
-        let visible = op.onnx("Greater", &[score.into(), Input::F32(0.)], &[])?;
-        let visible = op.cast(&visible, FLOAT)?;
-        let invisible = op.onnx("Sub", &[Input::F32(1.), (&visible).into()], &[])?;
-        let absent = read_parameter(op, &self.absent, FLOAT)?;
-        let actual = op.mul(&visible, &token)?;
-        let fallback = op.mul(&invisible, &absent)?;
-        op.add(&actual, &fallback)
+        apply_presence(op, &token, score, &self.absent)
     }
+}
+
+/// Apply an independent mask-derived presence decision to a projected pointer.
+pub fn build_pointer_gate(
+    width: NonZeroUsize,
+    absent: &Parameter,
+    limits: Limits,
+) -> Result<Graph> {
+    let mut graph = GraphBuilder::new(limits);
+    graph.set_name("spatial_pointer_gate");
+    let batch = graph.symbol("batch")?;
+    let pointer = graph.input(
+        "decoded_object_pointer",
+        FLOAT,
+        vec![batch, width.get().into()],
+    )?;
+    let score = graph.input(
+        "object_score_logits",
+        FLOAT,
+        vec![batch, 1.into(), 1.into()],
+    )?;
+    let mut op = graph.ops();
+    let score = op.onnx("Squeeze", &[(&score).into(), Input::Ints(&[1])], &[])?;
+    let pointer = apply_presence(&mut op, &pointer, &score, absent)?;
+    graph.output("object_pointer", &pointer)?;
+    graph.finish()
+}
+
+fn apply_presence(
+    op: &mut OpBuilder<'_>,
+    pointer: &Value,
+    score: &Value,
+    absent: &Parameter,
+) -> Result<Value> {
+    let visible = op.onnx("Greater", &[score.into(), Input::F32(0.)], &[])?;
+    let visible = op.cast(&visible, FLOAT)?;
+    let invisible = op.onnx("Sub", &[Input::F32(1.), (&visible).into()], &[])?;
+    let absent = read_parameter(op, absent, FLOAT)?;
+    let actual = op.mul(&visible, pointer)?;
+    let fallback = op.mul(&invisible, &absent)?;
+    op.add(&actual, &fallback)
 }
 
 pub struct SpatialPointerPacking {

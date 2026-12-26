@@ -76,6 +76,7 @@ pub use tracker_pointers::{
     ImportedSam3TrackerPointerStage, import_sam3_tracker_frame_readout_checkpoint,
     import_sam3_tracker_pointer_packing_checkpoint,
     import_sam3_tracker_pointer_projection_checkpoint,
+    import_sam3_tracker_video_override_pointer_gate_checkpoint,
 };
 pub use tracker_prompts::{
     ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,

@@ -768,7 +768,15 @@ This is not the external mask override path.
 `import_sam3_tracker_video_mask_override_checkpoint` prepares a supplied
 binary mask as the prediction. It returns mask logits and presence scores
 without using the decoder's prediction, and returns the checkpoint's
-learned downsampled mask input for separate pointer decoding.
+learned downsampled mask input for separate pointer decoding. For that
+decode, use the raw coarse map, no sparse prompts, and multimask selection
+with `import_sam3_tracker_video_mask_feedback_checkpoint`. Run the normal
+frame readout on the decoder outputs, then pass its pointer and the
+override preparation's scores to
+`import_sam3_tracker_video_override_pointer_gate_checkpoint`. Encode memory
+from the override's high-resolution logits, with `mask_from_points=false`,
+and commit the gated pointer. If occlusion is enabled, squeeze the
+override object scores to `[batch, 1]` for memory encoding.
 For the initial conditioning frame, use
 `import_sam3_tracker_video_initial_masks_checkpoint` with the raw coarse
 map instead. It adds the learned no-memory embedding when `num_maskmem`
