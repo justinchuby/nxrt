@@ -558,6 +558,37 @@ impl crate::PipelineAssets {
         entrypoint: Option<&str>,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> Result<(Self, nxrt_loader::PackageRoot)> {
+        Self::select_entrypoint(root, entrypoint, limits, false)?
+            .ok_or_else(|| ModelIoError::InvalidArgument("missing workflow declaration".into()))
+    }
+
+    /// Recognize explicit single-file packages and ordinary directories whose
+    /// root workflow declares managed slots. Other sources keep their existing
+    /// admission path. Once selected, an invalid closure is a hard load error.
+    pub fn discover_managed(
+        root: &Path,
+        limits: &nxrt_loader::OnnxLoadLimits,
+    ) -> Result<Option<(Self, nxrt_loader::PackageRoot)>> {
+        if root.is_file() {
+            if root.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("nxpkg") || e.eq_ignore_ascii_case("nxrtpackage")
+            }) {
+                return Self::load_entrypoint(root, None, limits).map(Some);
+            }
+            return Ok(None);
+        }
+        if !root.is_dir() || find_metadata_path(root).is_none() {
+            return Ok(None);
+        }
+        Self::select_entrypoint(root, None, limits, true)
+    }
+
+    fn select_entrypoint(
+        root: &Path,
+        entrypoint: Option<&str>,
+        limits: &nxrt_loader::OnnxLoadLimits,
+        managed_only: bool,
+    ) -> Result<Option<(Self, nxrt_loader::PackageRoot)>> {
         use crate::package_members::Members;
         use nxrt_loader::{PackageMembers, PackageRoot};
         use std::io::Read;
@@ -642,6 +673,14 @@ impl crate::PipelineAssets {
             Path::new(name).extension().and_then(|s| s.to_str()),
         )
         .map_err(|e| invalid(format!("{name}: {e}")))?;
+        if managed_only
+            && metadata
+                .pipeline
+                .as_ref()
+                .is_none_or(|p| p.workflow.slot_groups.is_empty())
+        {
+            return Ok(None);
+        }
         nxrt_metadata::validate_metadata(&metadata)
             .map_err(|errors| invalid(format!("{name}: {}", errors.join(", "))))?;
         let pipeline = metadata
@@ -757,7 +796,7 @@ impl crate::PipelineAssets {
         };
         let mut assets = Self::hosted(directory, *limits, tokenizer);
         assets.prompt_template = prompt_template;
-        Ok((assets, package))
+        Ok(Some((assets, package)))
     }
 }
 

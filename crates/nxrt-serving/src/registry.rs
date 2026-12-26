@@ -54,13 +54,9 @@ pub struct ModelHandle {
     /// admission; it is not used to rediscover or guess a protocol.
     pub tool_protocol_metadata_path: Option<PathBuf>,
     pub model_max_context: Option<usize>,
-    /// The model author's declared generation defaults (`do_sample`,
-    /// `temperature`, `top_p`, `top_k`), or `None` when the package declares
-    /// none or is a pipeline (whose sampling is governed by its plan, not a
-    /// single decoder's `search` block). Resolved into every request's
-    /// `GenerateOptions` so a model that ships `do_sample: true` samples by
-    /// default instead of being forced greedy, matching the CLI.
-    pub generation_defaults: Option<GenerationDefaults>,
+    /// Deployment defaults and author-controlled override contracts have
+    /// distinct request semantics.
+    pub generation_policy: Option<GenerationPolicy>,
     pub fim_config: Option<FimConfig>,
     /// Declared image/audio input contracts, or `None` for a single decoder
     /// graph. Shared with the CLI so both front ends admit the same inputs.
@@ -113,7 +109,7 @@ pub struct ModelHandleParts {
     pub tool_protocol: Option<ToolProtocol>,
     pub tool_protocol_metadata_path: Option<PathBuf>,
     pub model_max_context: Option<usize>,
-    pub generation_defaults: Option<GenerationDefaults>,
+    pub generation_policy: Option<GenerationPolicy>,
     pub fim_config: Option<FimConfig>,
     pub multimodal: Option<MultimodalSpecs>,
     pub speech: Option<crate::speech::SpeechCapability>,
@@ -121,7 +117,22 @@ pub struct ModelHandleParts {
     pub world_model: Option<crate::world_model::WorldModelSpec>,
 }
 
+/// A preset supplies fallbacks. A package also limits which controls a
+/// caller can override. Never project the latter down to defaults at load.
+pub enum GenerationPolicy {
+    Preset(GenerationDefaults),
+    Package(nxrt_metadata::GenerationContract),
+}
+
 impl ModelHandle {
+    /// Advertised defaults for inspection. Requests use the full policy.
+    pub fn generation_defaults(&self) -> Option<&GenerationDefaults> {
+        match self.generation_policy.as_ref()? {
+            GenerationPolicy::Preset(defaults) => Some(defaults),
+            GenerationPolicy::Package(contract) => contract.defaults.as_ref(),
+        }
+    }
+
     pub fn new(parts: ModelHandleParts) -> Self {
         let ModelHandleParts {
             id,
@@ -134,7 +145,7 @@ impl ModelHandle {
             tool_protocol,
             tool_protocol_metadata_path,
             model_max_context,
-            generation_defaults,
+            generation_policy,
             fim_config,
             multimodal,
             speech,
@@ -157,7 +168,7 @@ impl ModelHandle {
             tool_protocol,
             tool_protocol_metadata_path,
             model_max_context,
-            generation_defaults,
+            generation_policy,
             fim_config,
             multimodal,
             speech,
@@ -3449,7 +3460,7 @@ mod tests {
             tool_protocol: None,
             tool_protocol_metadata_path: None,
             model_max_context: None,
-            generation_defaults: None,
+            generation_policy: None,
             fim_config: None,
             multimodal: None,
             speech: None,
@@ -3491,7 +3502,7 @@ mod tests {
             tool_protocol: None,
             tool_protocol_metadata_path: None,
             model_max_context: None,
-            generation_defaults: None,
+            generation_policy: None,
             fim_config: None,
             multimodal: None,
             speech: None,
@@ -4054,7 +4065,7 @@ mod phase_d_multi_model_tests {
             tool_protocol: None,
             tool_protocol_metadata_path: None,
             model_max_context: None,
-            generation_defaults: None,
+            generation_policy: None,
             fim_config: None,
             multimodal: None,
             speech: None,

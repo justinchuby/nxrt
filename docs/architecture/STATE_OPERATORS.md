@@ -376,6 +376,10 @@ Cancellation or validation failure before commit leaves that head unchanged.
 A disconnected consumer after commit cannot roll back the turn. For
 explicit initial values or a fork use the managed workflow API above.
 Tensor-only checkpoints cannot capture a managed generation session.
+Slot capacity limits storage even if the graph selects its own tokens.
+Only an explicit deployment context ceiling requires the runtime to
+measure a generation clock. The [server](../genai/MODEL_PACKAGE.md#serving-the-root-workflow)
+moves the inspected package to the ordinary owner thread.
 
 The [generation test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
 uses a three-token prefill and one-token feedback. Changing logit bias

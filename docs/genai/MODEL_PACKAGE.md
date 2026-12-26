@@ -317,6 +317,31 @@ limit and resolves declared special token spellings. The application owns
 message rendering. The [generation API](../architecture/STATE_OPERATORS.md#generating-with-opaque-state)
 accepts the resulting prompt just like any other text or token request.
 
+#### Serving the root workflow
+
+For managed text generation, point the ordinary server at the self-contained
+archive or its expanded directory. The server accepts both `.nxpkg` and
+`.nxrtpackage` as archive filenames.
+
+```sh
+nxrt-server --model assistant.nxpkg --model-id assistant
+```
+
+The root workflow declares `slot_groups`, the generation loop and the
+token output. Include a tokenizer and `model.max_sequence_length`, or set
+a deployment context limit for the latter. Include `package.prompt_template`
+for message rendering. Both `/v1/completions` and `/v1/chat/completions`
+use the ordinary driver. An optional `generation` contract controls the
+sampling defaults and permitted sampling overrides. Preset defaults cannot
+replace it. The model declares its tool protocol in `package.tool_protocol`.
+
+The loader passes the selected archive to the worker without reopening it.
+Keep the package immutable. The service currently admits one Native CPU
+owner and one sequence per turn. Concurrent clients queue independently.
+The [loopback tests](../../crates/nxrt-server/src/tests/managed_package.rs)
+cover restart, request isolation, SSE, disconnect during selection, tool
+calls and failure before publication when a declared member is missing.
+
 ### 3.2 Example directory
 
 ```text

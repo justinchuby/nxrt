@@ -79,10 +79,7 @@ pub(crate) async fn props(
     }
     let handle = queried_model(&state, &query).await?;
     let mut options = GenerateOptions::default();
-    options.resolve_sampling_defaults(
-        handle.generation_defaults.as_ref(),
-        &SamplingOverrides::default(),
-    );
+    options.resolve_sampling_defaults(handle.generation_defaults(), &SamplingOverrides::default());
     let modalities = handle.multimodal.as_ref();
     let params = json!({
                 "n_predict": state.runtime.config.max_output_tokens,
