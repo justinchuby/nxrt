@@ -7,7 +7,7 @@ mod rotary;
 use super::*;
 use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
 pub(super) use hidden::Origins;
-pub(super) use key_bias::per_key;
+pub(super) use key_bias::{KeyBias, per_key};
 
 #[derive(Debug, Clone)]
 pub(super) enum Projection {

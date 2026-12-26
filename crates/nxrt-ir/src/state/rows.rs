@@ -190,9 +190,7 @@ impl KvRowRegion {
         let mask_ports = reads
             .iter()
             .filter_map(|op| match op {
-                KvOp::Attention { mask: Some(id), .. } if plan.key_scale(*id).is_none() => {
-                    Some(*id)
-                }
+                KvOp::Attention { mask: Some(id), .. } => plan.score_input(*id),
                 _ => None,
             })
             .collect::<HashSet<_>>();
@@ -360,10 +358,9 @@ impl KvRowRegion {
 
     /// Distinguish an FP32 score operand from a query or append row.
     pub fn is_mask(&self, name: &str) -> bool {
-        self.queries.iter().any(|reader| {
-            matches!(&reader.score,
-            ScoreSource::Mask {name: id, ..} if id == name)
-        })
+        self.queries
+            .iter()
+            .any(|reader| reader.score.input() == Some(name))
     }
 
     pub fn mask_inputs(&self) -> usize {
@@ -554,7 +551,18 @@ impl KvRowRegion {
                 .map(|reader| {
                     let score = match &reader.score {
                         ScoreSource::Plain => KvScore::Plain,
-                        ScoreSource::Linear(slopes) => KvScore::Linear(slopes),
+                        ScoreSource::Linear { slopes, visible } => {
+                            let visible = visible
+                                .as_deref()
+                                .map(|name| match mask_data(name) {
+                                    Some(KvRowMask::Boolean(shape, data)) => Ok((*shape, *data)),
+                                    _ => Err(error(format!(
+                                        "supply Boolean visibility {name:?} for this key bias"
+                                    ))),
+                                })
+                                .transpose()?;
+                            KvScore::Linear { slopes, visible }
+                        }
                         ScoreSource::Mask { name, .. } => {
                             KvScore::Mask(*mask_data(name).ok_or_else(|| {
                                 error(format!(

@@ -1913,6 +1913,31 @@ while applying their own visibility, scale and cap. The loop reads the
 visible K/V rows and keeps score scratch for one row. It needs neither
 a history export nor a [1,Hq,1,L] allocation.
 
+The same bias can be restricted by Boolean visibility. Express both
+operands with a standard ONNX selection on the same version.
+
+```text
+keys → Shape → Range → Cast → Mul(slopes) ───┐
+                                              ├→ Where(keep, bias, −∞) → KVAttention
+valid [B,L] → Cast → Unsqueeze → keep ───────┘
+```
+
+The visibility can also be a public rank-four Boolean input with
+broadcast axes. Check its key length independently. A singleton key
+axis cannot authorize a longer history. For a paged read the tensor
+stage owns only the visibility projection. A reader advertising
+`MaskedLinear` consumes that Boolean operand and the slopes separately.
+It skips hidden keys before loading K/V and adds the original key term
+after softcap. With shared padding this needs L Boolean elements per
+lane and Hq slopes, independent of query length. A reader that only
+implements `Linear` cannot claim the combination.
+
+For example, visibility [1,0,1] retains the bias terms at 0 and 2.
+Use a different position expression if the model renumbers visible
+keys. A finite negative constant in the false branch is also a different
+operation. It still contributes to softmax when all keys are hidden.
+Such a graph cannot use this selection proof.
+
 Admission ties the range to this exact version's key axis and a unit
 step. Tensor recognition also follows the projected key through its
 Identity view. An equal length on a different version proves nothing.

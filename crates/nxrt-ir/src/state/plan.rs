@@ -43,7 +43,7 @@ enum Source {
     },
     Produced(Option<String>),
     // The complete chronological range is proven against the reader's version.
-    KeyBias(ValueId),
+    KeyBias(projection::KeyBias),
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +60,7 @@ enum Role {
     Visibility,
     Row,
     Computed,
-    KeyBias(ValueId),
+    KeyBias(projection::KeyBias),
 }
 
 /// A public feed and the axis corresponding to appended KV rows.
@@ -182,11 +182,16 @@ impl KvPlan {
         ids
     }
 
-    pub(super) fn key_scale(&self, id: ValueId) -> Option<ValueId> {
+    pub(super) fn key_bias(&self, id: ValueId) -> Option<projection::KeyBias> {
         match self.ports.get(&id)?.source {
-            Source::KeyBias(scale) => Some(scale),
+            Source::KeyBias(bias) => Some(bias),
             _ => None,
         }
+    }
+
+    /// A fused key term consumes only the optional visibility operand.
+    pub(super) fn score_input(&self, id: ValueId) -> Option<ValueId> {
+        self.key_bias(id).map_or(Some(id), |bias| bias.visible)
     }
 
     pub(super) fn reads_feed(&self, id: ValueId) -> bool {
@@ -245,7 +250,7 @@ impl KvPlan {
                         .ok_or_else(|| error(format!("unnamed operand {id:?}")))?;
                     Source::Feed(name, dtype)
                 }
-                (Role::KeyBias(scale), false) => Source::KeyBias(scale),
+                (Role::KeyBias(bias), false) => Source::KeyBias(bias),
                 (Role::Visibility, false) => Source::Projected {
                     proof: projection::padding(g, id, shape).ok_or_else(|| error(format!(
                         "KVAttention mask {id:?} needs a public Boolean mask or [B,L] padding expanded on axes 1 and 2 after an optional integer-to-Boolean Cast"
@@ -331,10 +336,13 @@ impl KvPlan {
                             }
                         };
                         if dtype == DataType::Float32 && !g.value(mask).is_graph_input() {
-                            let scale = projection::per_key(g, mask, state).ok_or_else(|| error(format!(
-                                "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias or derive the range from this version"
+                            let bias = projection::per_key(g, mask, state).ok_or_else(|| error(format!(
+                                "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias or derive the range from this version with optional Where(visibility, bias, -inf)"
                             )))?;
-                            add(mask, dtype, Role::KeyBias(scale))?;
+                            if let Some(keep) = bias.visible {
+                                add(keep, DataType::Bool, Role::Visibility)?;
+                            }
+                            add(mask, dtype, Role::KeyBias(bias))?;
                         } else if dtype == DataType::Bool {
                             add(mask, dtype, Role::Visibility)?;
                         } else {
@@ -804,10 +812,21 @@ impl KvPlan {
                     if let Some((id, _)) = scores {
                         verify(id, &self.ports[&id], [q[0], q[1], q[2], k[2]], &mut symbols)?;
                     }
-                    if let Some(id) = mask {
+                    // Where(keep, bias, -inf) has two shape obligations.
+                    // Bind the public visibility first. Its singleton axes
+                    // can broadcast even when declared with dynamic symbols.
+                    let keep = mask.and_then(|id| self.key_bias(id)?.visible);
+                    for id in keep.into_iter().chain(mask) {
                         // A singleton batch, head or query axis broadcasts. Keep
                         // the key axis exact because short masks pad missing keys.
-                        let supplied = facts[&id];
+                        let supplied = if keep.is_some() && Some(id) == mask {
+                            self.ports[&id].shape.map(|dim| match dim {
+                                Dim::Static(n) => Some(n),
+                                Dim::Symbolic(s) => symbols.get(&s).copied(),
+                            })
+                        } else {
+                            facts[&id]
+                        };
                         let mut expected = [q[0], q[1], q[2], k[2]];
                         for (i, axis) in expected.iter_mut().enumerate() {
                             if i != 3 && supplied[i] == Some(1) {

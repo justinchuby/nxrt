@@ -507,9 +507,13 @@ reads. Share the resulting value among readers with identical slopes.
 ```rust
 let bias = nxrt_mobius::nn::LinearDistanceBias::new(slopes)?
     .for_history(op, &next)?;
+let keep = op.kv_padding(&valid)?;
+let bias = nxrt_mobius::nn::PositionMaskValue::restrict_bias(op, bias, Some(&keep))?;
 let context = next.attention_with_options(op, &q, causal_options, Some(&bias))?;
 ```
 
+Omit the restriction for unpadded calls. Share `keep` across layers but
+derive each key range from the version that layer actually reads.
 The [bias contract](STATE_OPERATORS.md#scores-and-padding) explains the
 broadcast shape and the limits of dropping a row-wise constant.
 
