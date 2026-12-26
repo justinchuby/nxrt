@@ -759,11 +759,18 @@ jobs:
           bash scripts/test_step_test.sh
 
       # Keep these builds separate so workspace feature unification cannot hide errors.
-      - name: Check the native backend compiles
+      # The minimal production graph has no CUDA dependency. Building all
+      # targets also compiles the test-only CUDA EP, which needs one explicit
+      # bindings version even when no GPU backend is enabled.
+      - name: Check minimal Native production targets
+        run: >-
+          cargo check --locked --lib --bins --no-default-features
+          -p nxrt-engine -p nxrt-serving -p nxrt-server
+      - name: Check Native targets with non-default CUDA test bindings
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets
           -p nxrt-engine -p nxrt-serving -p nxrt-server
-          --no-default-features
+          --no-default-features --features nxrt-engine/cuda-12060
           -- -D warnings
 
       - name: Check the default features compile clean
