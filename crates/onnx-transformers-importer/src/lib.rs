@@ -320,7 +320,8 @@ pub use vision::sam3::{
     import_sam3_text_prompted_image_checkpoint,
 };
 pub use vision::sam3::{
-    ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
+    ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,
+    import_sam3_tracker_mask_prompt_checkpoint, import_sam3_tracker_prompts_checkpoint,
 };
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{

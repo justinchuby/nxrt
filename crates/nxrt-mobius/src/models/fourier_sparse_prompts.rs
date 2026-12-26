@@ -146,21 +146,7 @@ impl FourierSparsePrompts {
             &[coordinates.into(), Input::F32(self.image_side as f32)],
             &[],
         )?;
-        let coords = op.onnx("Mul", &[(&coords).into(), Input::F32(2.)], &[])?;
-        let coords = op.onnx("Sub", &[(&coords).into(), Input::F32(1.)], &[])?;
-        let phases = op.matmul(&coords, matrix)?;
-        let phases = op.onnx(
-            "Mul",
-            &[(&phases).into(), Input::F32(std::f32::consts::TAU)],
-            &[],
-        )?;
-        let sin = op.unary("Sin", &phases)?;
-        let cos = op.unary("Cos", &phases)?;
-        let encoded = op.onnx(
-            "Concat",
-            &[(&sin).into(), (&cos).into()],
-            &[("axis", Attribute::Int(-1))],
-        )?;
+        let encoded = encode_fourier(op, &coords, matrix)?;
         let label_is = |op: &mut OpBuilder<'_>, label| {
             let v = op.onnx("Equal", &[labels.into(), Input::I64(label)], &[])?;
             unsqueeze(op, &v, &[-1])
@@ -188,6 +174,28 @@ impl FourierSparsePrompts {
         )?;
         op.add(&encoded, &offset)
     }
+}
+
+pub(super) fn encode_fourier(
+    op: &mut OpBuilder<'_>,
+    coords: &Value,
+    matrix: &Value,
+) -> Result<Value> {
+    let coords = op.onnx("Mul", &[coords.into(), Input::F32(2.)], &[])?;
+    let coords = op.onnx("Sub", &[(&coords).into(), Input::F32(1.)], &[])?;
+    let phases = op.matmul(&coords, matrix)?;
+    let phases = op.onnx(
+        "Mul",
+        &[(&phases).into(), Input::F32(std::f32::consts::TAU)],
+        &[],
+    )?;
+    let sin = op.unary("Sin", &phases)?;
+    let cos = op.unary("Cos", &phases)?;
+    op.onnx(
+        "Concat",
+        &[(&sin).into(), (&cos).into()],
+        &[("axis", Attribute::Int(-1))],
+    )
 }
 
 fn shift(op: &mut OpBuilder<'_>, coords: &Value) -> Result<Value> {

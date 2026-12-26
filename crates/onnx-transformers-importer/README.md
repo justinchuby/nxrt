@@ -643,6 +643,12 @@ is `[batch, sets, points]` (0/1, -1 for no point, -10 for padding), and
 prompt tokens and a dense no-mask embedding. This does not decode masks
 or update tracker memory.
 
+`import_sam3_tracker_mask_prompt_checkpoint` consumes a Float32
+`input_masks` tensor shaped `[batch, 1, mask_side, mask_side]`. It returns
+`dense_embeddings` at the tracker image grid and `image_positions`
+from the checkpoint's separate image-wide Fourier table. The latter
+has a singleton batch dimension for broadcasting.
+
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
 When configured, RepMixer blocks replace the first and last attention
