@@ -412,6 +412,17 @@ mod oracle {
     }
 }
 
+// The scalar oracle rounds both current and cached rows before attention.
+fn oracle_kv_dtype() -> i32 {
+    match nxrt_engine::GgufImportPolicy::default().kv_storage {
+        nxrt_engine::ImportedKvStorage::Float16 => DataType::Float16,
+        nxrt_engine::ImportedKvStorage::Float32 => DataType::Float32,
+        nxrt_engine::ImportedKvStorage::Bfloat16 => DataType::BFloat16,
+        other => panic!("unsupported scalar oracle KV storage {other:?}"),
+    }
+    .to_onnx()
+}
+
 fn config() -> EngineConfig {
     // Retain the default converter configuration, including no caller cache
     // configuration. A required intermediate publication cannot use Disk quota.
@@ -473,7 +484,7 @@ fn greedy(fixture: &oracle::Fixture, prompt: &[u32], count: usize) -> Vec<u32> {
     let mut history = prompt.iter().map(|&id| id as usize).collect::<Vec<_>>();
     let mut output = Vec::new();
     for _ in 0..count {
-        let expected = fixture.reference(&history, 1., DataType::Float32.to_onnx());
+        let expected = fixture.reference(&history, 1., oracle_kv_dtype());
         let last = &expected["logits"][(history.len() - 1) * fixture.vocab..];
         assert!(last.iter().all(|value| value.is_finite()));
         let next = (1..last.len()).fold(0, |best, index| {
@@ -540,7 +551,7 @@ fn raw_gguf_native_engine_readonly_source_no_disk_matches_logits_and_generated_t
     let _readonly = ReadOnlySource::new(root.path())?;
     let mut engine = Engine::from_dir(&path, config())?;
     let prompt = [1, 3, 2];
-    let expected = fixture.reference(&[1, 3, 2], 1., DataType::Float32.to_onnx());
+    let expected = fixture.reference(&[1, 3, 2], 1., oracle_kv_dtype());
     let native = engine
         .native_decode_session_mut()
         .context("explicit Native Engine owns decoder")?;
@@ -668,7 +679,7 @@ fn qwen2_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_toke
         Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
     let mut engine = Engine::from_prepared(prepared, config)?;
     let prompt = [1, 3, 2];
-    let expected = fixture.reference(&[1, 3, 2], 1., DataType::Float32.to_onnx());
+    let expected = fixture.reference(&[1, 3, 2], 1., oracle_kv_dtype());
     let native = engine
         .native_decode_session_mut()
         .context("explicit Native Engine owns decoder")?;
@@ -682,7 +693,7 @@ fn qwen2_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_toke
         "fixture must actually produce input-dependent logits"
     );
     // A real cached step must use the prefill K/V and split-half rotary positions.
-    let expected_decode = fixture.reference(&[1, 3, 2, 5], 1., DataType::Float32.to_onnx());
+    let expected_decode = fixture.reference(&[1, 3, 2, 5], 1., oracle_kv_dtype());
     let decoded = native.decode(&[5], prompt.len())?;
     let actual_decode = decoded.iter().flatten().copied().collect::<Vec<_>>();
     drop(decoded);
@@ -797,7 +808,7 @@ fn qwen3_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_toke
         Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
     let mut engine = Engine::from_prepared(prepared, config)?;
     let prompt = [1, 3, 2];
-    let expected = fixture.reference(&[1, 3, 2], 1., DataType::Float32.to_onnx());
+    let expected = fixture.reference(&[1, 3, 2], 1., oracle_kv_dtype());
     let native = engine
         .native_decode_session_mut()
         .context("explicit Native Engine owns decoder")?;
@@ -811,7 +822,7 @@ fn qwen3_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_toke
         "fixture must actually produce input-dependent logits"
     );
     // A real cached step must use the prefill K/V and split-half rotary positions.
-    let expected_decode = fixture.reference(&[1, 3, 2, 5], 1., DataType::Float32.to_onnx());
+    let expected_decode = fixture.reference(&[1, 3, 2, 5], 1., oracle_kv_dtype());
     let decoded = native.decode(&[5], prompt.len())?;
     let actual_decode = decoded.iter().flatten().copied().collect::<Vec<_>>();
     drop(decoded);
@@ -926,7 +937,7 @@ fn gemma_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_toke
         Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
     let mut engine = Engine::from_prepared(prepared, config)?;
     let prompt = [1, 3, 2];
-    let expected = fixture.reference(&[1, 3, 2], 1., DataType::Float32.to_onnx());
+    let expected = fixture.reference(&[1, 3, 2], 1., oracle_kv_dtype());
     let native = engine
         .native_decode_session_mut()
         .context("explicit Native Engine owns decoder")?;
@@ -940,7 +951,7 @@ fn gemma_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_toke
         "fixture must actually produce input-dependent logits"
     );
     // A real cached step must use the prefill K/V and split-half rotary positions.
-    let expected_decode = fixture.reference(&[1, 3, 2, 5], 1., DataType::Float32.to_onnx());
+    let expected_decode = fixture.reference(&[1, 3, 2, 5], 1., oracle_kv_dtype());
     let decoded = native.decode(&[5], prompt.len())?;
     let actual_decode = decoded.iter().flatten().copied().collect::<Vec<_>>();
     drop(decoded);
@@ -1061,7 +1072,7 @@ fn qwen3moe_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_t
     assert_eq!(rendered, "a c b");
     let mut engine = Engine::from_prepared(prepared, config)?;
     let prompt = [1, 3, 2];
-    let expected = fixture.reference(&[1, 3, 2], 1., DataType::Float32.to_onnx());
+    let expected = fixture.reference(&[1, 3, 2], 1., oracle_kv_dtype());
     let native = engine
         .native_decode_session_mut()
         .context("explicit Native Engine owns decoder")?;
@@ -1080,7 +1091,7 @@ fn qwen3moe_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_t
     for token in [5u32, 4] {
         let offset = history.len();
         history.push(token as usize);
-        let expected_decode = fixture.reference(&history, 1., DataType::Float32.to_onnx());
+        let expected_decode = fixture.reference(&history, 1., oracle_kv_dtype());
         let decoded = native.decode(&[token], offset)?;
         let actual_decode = decoded.iter().flatten().copied().collect::<Vec<_>>();
         drop(decoded);
@@ -1365,7 +1376,7 @@ fn starcoder2_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and
     assert_eq!(rendered, "a c b");
     let mut engine = Engine::from_prepared(prepared, config)?;
     let prompt = [1, 3, 2];
-    let expected = fixture.reference(&[1, 3, 2], 1., DataType::Float32.to_onnx());
+    let expected = fixture.reference(&[1, 3, 2], 1., oracle_kv_dtype());
     let native = engine
         .native_decode_session_mut()
         .context("explicit Native Engine owns decoder")?;
@@ -1384,7 +1395,7 @@ fn starcoder2_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and
     for token in [5u32, 4] {
         let offset = history.len();
         history.push(token as usize);
-        let expected_decode = fixture.reference(&history, 1., DataType::Float32.to_onnx());
+        let expected_decode = fixture.reference(&history, 1., oracle_kv_dtype());
         let decoded = native.decode(&[token], offset)?;
         let actual_decode = decoded.iter().flatten().copied().collect::<Vec<_>>();
         drop(decoded);
@@ -1685,6 +1696,23 @@ fn qwen4_mixed_prepared_native_public_text_after_forward_cancel_restores_then_re
 #[test]
 fn qwen4_unequal_prepared_native_engine_readonly_cached_state_and_public_text() -> anyhow::Result<()>
 {
+    check_unequal(config())
+}
+
+#[cfg(unix)]
+#[test]
+fn qwen4_unequal_float_activation_chunk_logits() -> anyhow::Result<()> {
+    // Q8 activation rounding can amplify a reduction-order difference across
+    // chunks. Isolate the cache comparison with float activations, keeping
+    // the same packed weights, FP16 KV and chunk schedule.
+    let mut config = config();
+    config.gguf_import.packed_activation_arithmetic = nxrt_engine::ArithmeticPreference::FLOAT32;
+    check_unequal(config)
+}
+
+#[cfg(unix)]
+fn check_unequal(config: EngineConfig) -> anyhow::Result<()> {
+    let arithmetic = config.gguf_import.packed_activation_arithmetic;
     let root = tempfile::tempdir()?;
     let path = root.path().join("original-unequal-source");
     std::fs::write(
@@ -1693,7 +1721,6 @@ fn qwen4_unequal_prepared_native_engine_readonly_cached_state_and_public_text() 
     )?;
     let before = tree(root.path())?;
     let _readonly = ReadOnlySource::new(root.path())?;
-    let config = config();
     let prepared =
         Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
     let rendered = prepared
@@ -1739,7 +1766,25 @@ fn qwen4_unequal_prepared_native_engine_readonly_cached_state_and_public_text() 
         assert_eq!(native.current_len(), offset);
     }
     assert_eq!(offset, ids.len());
-    near(&all, &observed);
+    assert_eq!(observed.len(), all.len());
+    assert!(observed.iter().all(|v| v.is_finite()));
+    let greedy_id = |row: &[f32]| {
+        (0..row.len())
+            .max_by(|&a, &b| row[a].total_cmp(&row[b]))
+            .unwrap()
+    };
+    for (one, split) in all.chunks_exact(7).zip(observed.chunks_exact(7)) {
+        assert_eq!(greedy_id(one), greedy_id(split));
+    }
+    if arithmetic == nxrt_engine::ArithmeticPreference::FLOAT32 {
+        near(&all, &observed);
+    } else {
+        // Guard every Q8 logit as well as its rank. This synthetic fixture
+        // showed a maximum absolute chunk delta of 0.000262 on arm64.
+        for (index, (a, b)) in all.iter().zip(&observed).enumerate() {
+            assert!((a - b).abs() <= 0.0005, "Q8 logit {index}: {a} vs {b}");
+        }
+    }
     let mut probes = Vec::new();
     for engine in [&mut whole, &mut chunked] {
         let native = engine.native_decode_session_mut().unwrap();
