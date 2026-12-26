@@ -129,17 +129,17 @@ pub(super) fn try_build_ordered_host_cover(
     {
         return Ok(None);
     }
-    // A whole-only strict Device already declined and cannot offer Host
-    // regions or source kernels. A Device that can still offer cuts keeps
-    // its place in discovery so Host recovery cannot displace those cuts.
+    // A strict Device that cannot offer cuts already had its whole attempt
+    // and cannot contribute Host regions or source kernels. Otherwise keep
+    // its slot so Host recovery cannot displace its Device cuts.
     let mut providers = Vec::with_capacity(slots.len());
     for slot in requested {
-        if let Some(plugin) = slot
-            .provider
-            .as_any()
-            .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
+        if let Some(plugin) = resident_device_plugin(slot.provider.as_ref())
             && !plugin.spec().contract().allows_cpu_fallback()
-            && matches!(plugin.device_placement()?, Some(DevicePlacement::Whole))
+            && matches!(
+                plugin.device_placement()?,
+                None | Some(DevicePlacement::Whole)
+            )
         {
             continue;
         }
