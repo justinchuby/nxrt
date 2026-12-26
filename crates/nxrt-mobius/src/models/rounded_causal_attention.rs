@@ -3,13 +3,14 @@ use super::{
     clipped_swiglu::ClippedSwiGlu,
     head_gated_readout::HeadGatedReadout,
     normalized_qkv::{NormalizedQkv, SplitRotary},
+    ordered_experts::OrderedExperts,
 };
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::ComponentArtifact,
     models::grid_rotary_vision::round_source,
-    nn::{RmsNorm, SlidingWindowMask, WindowInputs},
+    nn::{CorrectedSigmoidRouter, RmsNorm, SlidingWindowMask, WindowInputs},
     state::{KvCache, KvSpec},
 };
 use nxrt_ir::{Attribute, DataType};
@@ -24,12 +25,21 @@ pub struct RoundedCausalAttention {
     pub window: Option<NonZeroUsize>,
 }
 
-pub struct OffsetRmsDenseBlock<'a> {
+pub struct OffsetRmsBlock<'a> {
     pub attention_norm: Parameter,
     pub ffn_norm: Parameter,
     pub epsilon: f32,
     pub scale_offset: f32,
-    pub ffn: &'a ClippedSwiGlu,
+    pub ffn: OffsetRmsFfn<'a>,
+}
+
+pub enum OffsetRmsFfn<'a> {
+    Dense(&'a ClippedSwiGlu),
+    Routed {
+        shared: &'a ClippedSwiGlu,
+        router: &'a CorrectedSigmoidRouter,
+        experts: &'a OrderedExperts,
+    },
 }
 
 impl RoundedCausalAttention {
@@ -105,12 +115,12 @@ impl RoundedCausalAttention {
         self.build_projected_graph(qkv, rotary, readout, None, layer, limits)
     }
 
-    pub fn build_dense_block(
+    pub fn build_block(
         &self,
         qkv: &NormalizedQkv,
         rotary: &SplitRotary,
         readout: &HeadGatedReadout,
-        block: OffsetRmsDenseBlock<'_>,
+        block: OffsetRmsBlock<'_>,
         layer: usize,
         limits: Limits,
     ) -> Result<ComponentArtifact> {
@@ -122,7 +132,7 @@ impl RoundedCausalAttention {
         qkv: &NormalizedQkv,
         rotary: &SplitRotary,
         readout: &HeadGatedReadout,
-        block: Option<OffsetRmsDenseBlock<'_>>,
+        block: Option<OffsetRmsBlock<'_>>,
         layer: usize,
         limits: Limits,
     ) -> Result<ComponentArtifact> {
@@ -203,7 +213,19 @@ impl RoundedCausalAttention {
         if let Some((block, (_, norm))) = block.zip(norms) {
             let residual = op.add(&hidden, &out)?;
             let x = normalize(op, &norm, &residual)?;
-            let out = op.with_scope("ffn", |op| block.ffn.forward(op, x))?;
+            let out = op.with_scope("ffn", |op| match block.ffn {
+                OffsetRmsFfn::Dense(ffn) => ffn.forward(op, x),
+                OffsetRmsFfn::Routed {
+                    shared,
+                    router,
+                    experts,
+                } => {
+                    let [ids, weights] = router.forward(op, x.clone())?;
+                    let routed = experts.forward(op, x.clone(), ids, weights)?;
+                    let shared = shared.forward(op, x)?;
+                    op.add(&routed, &shared)
+                }
+            })?;
             let out = op.add(&residual, &out)?;
             g.output("layer_output", &out)?;
         } else {

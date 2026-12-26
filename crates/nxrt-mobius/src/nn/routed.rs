@@ -17,20 +17,6 @@ pub fn build_corrected_sigmoid_router(
     dtype: DataType,
     limits: crate::builder::Limits,
 ) -> Result<Graph> {
-    if router.dtype != DataType::Float32
-        || !(1..=router.output_width()).contains(&selected)
-        || correction.binding().logical_shape != [router.output_width()]
-        || !scale.is_finite()
-        || scale <= 0.
-        || !epsilon.is_finite()
-        || epsilon <= 0.
-        || !matches!(dtype, DataType::BFloat16 | DataType::Float32)
-    {
-        return Err(invalid(
-            "corrected sigmoid routing requires a Float32 router, one correction per expert, valid top-k and positive finite scale and epsilon",
-        ));
-    }
-    let k = i64::try_from(selected).map_err(|_| invalid("router top-k must fit Int64"))?;
     let mut graph = crate::builder::GraphBuilder::new(limits);
     let batch = graph.symbol("batch")?;
     let tokens = graph.symbol("tokens")?;
@@ -39,29 +25,66 @@ pub fn build_corrected_sigmoid_router(
         dtype,
         vec![batch, tokens, router.input_width().into()],
     )?;
-    let op = &mut graph.ops();
-    let x = op.cast(&x, DataType::Float32)?;
-    let logits = router.forward(op, x)?;
-    let prob = op.unary("Sigmoid", &logits)?;
-    let bias = read_parameter(op, &correction, DataType::Float32)?;
-    let scores = op.add(&prob, &bias)?;
-    let [_, ids] = topk_descending(op, &scores, k)?;
-    let weights = op.onnx(
-        "GatherElements",
-        &[(&prob).into(), (&ids).into()],
-        &[("axis", Attribute::Int(-1))],
-    )?;
-    let sum = op.onnx(
-        "ReduceSum",
-        &[(&weights).into(), Input::Ints(&[-1])],
-        &[("keepdims", Attribute::Int(1))],
-    )?;
-    let denominator = op.onnx("Add", &[(&sum).into(), epsilon.into()], &[])?;
-    let weights = op.div(&weights, &denominator)?;
-    let weights = op.onnx("Mul", &[(&weights).into(), scale.into()], &[])?;
+    let [ids, weights] = CorrectedSigmoidRouter {
+        router,
+        correction,
+        selected,
+        scale,
+        epsilon,
+    }
+    .forward(&mut graph.ops(), x)?;
     graph.output("selected_experts", &ids)?;
     graph.output("routing_weights", &weights)?;
     graph.finish()
+}
+
+pub struct CorrectedSigmoidRouter {
+    pub router: Linear,
+    pub correction: Parameter,
+    pub selected: usize,
+    pub scale: f32,
+    pub epsilon: f32,
+}
+
+impl CorrectedSigmoidRouter {
+    pub fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<[Value; 2]> {
+        if self.router.dtype != DataType::Float32
+            || !(1..=self.router.output_width()).contains(&self.selected)
+            || self.correction.binding().logical_shape != [self.router.output_width()]
+            || !self.scale.is_finite()
+            || self.scale <= 0.
+            || !self.epsilon.is_finite()
+            || self.epsilon <= 0.
+            || !op
+                .type_info(&x)?
+                .is_some_and(|info| matches!(info.dtype, DataType::BFloat16 | DataType::Float32))
+        {
+            return Err(invalid(
+                "corrected sigmoid routing requires floating input, a Float32 router, one correction per expert, valid top-k and positive finite scale and epsilon",
+            ));
+        }
+        let k = i64::try_from(self.selected).map_err(|_| invalid("router top-k must fit Int64"))?;
+        let x = op.cast(&x, DataType::Float32)?;
+        let logits = self.router.forward(op, x)?;
+        let prob = op.unary("Sigmoid", &logits)?;
+        let bias = read_parameter(op, &self.correction, DataType::Float32)?;
+        let scores = op.add(&prob, &bias)?;
+        let [_, ids] = topk_descending(op, &scores, k)?;
+        let weights = op.onnx(
+            "GatherElements",
+            &[(&prob).into(), (&ids).into()],
+            &[("axis", Attribute::Int(-1))],
+        )?;
+        let sum = op.onnx(
+            "ReduceSum",
+            &[(&weights).into(), Input::Ints(&[-1])],
+            &[("keepdims", Attribute::Int(1))],
+        )?;
+        let denominator = op.onnx("Add", &[(&sum).into(), self.epsilon.into()], &[])?;
+        let weights = op.div(&weights, &denominator)?;
+        let weights = op.onnx("Mul", &[(&weights).into(), self.scale.into()], &[])?;
+        Ok([ids, weights])
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

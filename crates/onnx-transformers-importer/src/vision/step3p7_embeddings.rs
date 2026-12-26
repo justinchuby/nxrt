@@ -15,9 +15,9 @@ use nxrt_mobius::models::{
     normalized_qkv::{NormalizedQkv, SplitRotary},
     ordered_experts::OrderedExperts,
     rms_lm_readout::build_rms_lm_readout,
-    rounded_causal_attention::{OffsetRmsDenseBlock, RoundedCausalAttention},
+    rounded_causal_attention::{OffsetRmsBlock, OffsetRmsFfn, RoundedCausalAttention},
 };
-use nxrt_mobius::nn::{Linear, build_corrected_sigmoid_router};
+use nxrt_mobius::nn::{CorrectedSigmoidRouter, Linear, build_corrected_sigmoid_router};
 use serde::Deserialize;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
@@ -372,7 +372,7 @@ pub fn import_step3p7_attention_checkpoint(
     options: ImportOptions,
     layer: usize,
 ) -> Result<(crate::ComponentArtifact, Arc<WeightStore>)> {
-    import_attention_or_dense_block(directory, admission, options, layer, false)
+    import_attention_or_block(directory, admission, options, layer, None)
 }
 
 /// Import one non-routed decoder layer, including norms, residuals and KV feedback.
@@ -383,15 +383,25 @@ pub fn import_step3p7_dense_block_checkpoint(
     options: ImportOptions,
     layer: usize,
 ) -> Result<(crate::ComponentArtifact, Arc<WeightStore>)> {
-    import_attention_or_dense_block(directory, admission, options, layer, true)
+    import_attention_or_block(directory, admission, options, layer, Some(false))
 }
 
-fn import_attention_or_dense_block(
+/// Import a complete MoE decoder layer with its shared and routed expert branches.
+pub fn import_step3p7_routed_block_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
     layer: usize,
-    dense: bool,
+) -> Result<(crate::ComponentArtifact, Arc<WeightStore>)> {
+    import_attention_or_block(directory, admission, options, layer, Some(true))
+}
+
+fn import_attention_or_block(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+    routed_block: Option<bool>,
 ) -> Result<(crate::ComponentArtifact, Arc<WeightStore>)> {
     let cfg = Config::read(directory)?;
     let text = &cfg.text_config;
@@ -408,17 +418,27 @@ fn import_attention_or_dense_block(
         .chain(READOUT_KEYS)
         .map(|key| format!("{prefix}{key}"))
         .collect();
-    let ffn = dense.then(|| text.ffn_geometry(layer)).transpose()?;
+    let ffn = routed_block.map(|_| text.ffn_geometry(layer)).transpose()?;
     let parent = format!("model.layers.{layer}.");
     let attn_norm = format!("{parent}input_layernorm.weight");
     let ffn_norm = format!("{parent}post_attention_layernorm.weight");
+    let moe = format!("{parent}moe.");
     if let Some((_, _, routed)) = ffn {
         ensure!(
-            !routed,
-            "Step3.7 layer {layer} uses routed experts; dense block import requires a non-MoE layer"
+            Some(routed) == routed_block,
+            "Step3.7 layer {layer} routed={routed}; select the corresponding dense or routed block importer"
         );
-        names.extend(FFN_KEYS.map(|key| format!("{parent}mlp.{key}")));
-        names.extend([attn_norm.clone(), ffn_norm.clone()]);
+        let branch = if routed { "share_expert" } else { "mlp" };
+        names.extend(FFN_KEYS.map(|key| format!("{parent}{branch}.{key}")));
+        names.extend([attn_norm, ffn_norm]);
+        if routed {
+            names.extend(
+                FFN_KEYS
+                    .into_iter()
+                    .chain(ROUTER_KEYS)
+                    .map(|key| format!("{moe}{key}")),
+            );
+        }
     }
     let source = open_text_shards(
         directory,
@@ -438,24 +458,43 @@ fn import_attention_or_dense_block(
     let readout = bind_attention_readout(&mut roles, hidden, heads, width)?;
     let rotary = text.rotary(layer, width, local.is_some())?;
     let attention = text.attention_context([heads, kv, width], local.is_some(), dtype, options)?;
-    let (artifact, name) = if let Some((inner, clip, _)) = ffn {
-        let mlp_prefix = format!("{parent}mlp.");
+    let (artifact, name) = if let Some((inner, clip, routed)) = ffn {
+        let branch = if routed { "share_expert" } else { "mlp" };
+        let mlp_prefix = format!("{parent}{branch}.");
         let mut mlp_roles = Roles::in_namespace(&source, &mlp_prefix, FFN_KEYS[0], Some(dtype))?;
         let ffn = bind_ffn(&mut mlp_roles, hidden, inner, clip)?;
         let mut scales =
             Roles::in_namespace(&source, &parent, "input_layernorm.weight", Some(dtype))?;
-        let block = OffsetRmsDenseBlock {
+        let routed = routed
+            .then(|| -> Result<_> {
+                let (router, _) = bind_router(text, &source, &moe, hidden, Some(dtype))?;
+                let (experts, _) = bind_experts(text, layer, &source, &moe, hidden, Some(dtype))?;
+                Ok((router, experts))
+            })
+            .transpose()?;
+        let block = OffsetRmsBlock {
             attention_norm: scales.take_parameter("input_layernorm.weight", &[hidden])?,
             ffn_norm: scales.take_parameter("post_attention_layernorm.weight", &[hidden])?,
             epsilon: text.rms_norm_eps.unwrap_or(1e-5),
             scale_offset: 1.,
-            ffn: &ffn,
+            ffn: match &routed {
+                Some((router, experts)) => OffsetRmsFfn::Routed {
+                    shared: &ffn,
+                    router,
+                    experts,
+                },
+                None => OffsetRmsFfn::Dense(&ffn),
+            },
         };
         (
             attention
-                .build_dense_block(&qkv, &rotary, &readout, block, layer, options.graph_limits)
-                .context("build Step3.7 dense decoder block with append KV feedback")?,
-            "step3p7_dense_block",
+                .build_block(&qkv, &rotary, &readout, block, layer, options.graph_limits)
+                .context("build Step3.7 decoder block with append KV feedback")?,
+            if routed.is_some() {
+                "step3p7_routed_block"
+            } else {
+                "step3p7_dense_block"
+            },
         )
     } else {
         (
@@ -763,44 +802,21 @@ pub fn import_step3p7_router_checkpoint(
         text.routed_layer(layer)?.1,
         "Step3.7 layer {layer} is dense and has no expert router"
     );
-    ensure!(
-        text.need_fp32_gate == Some(true)
-            && text.use_moe_router_bias == Some(true)
-            && text.moe_router_activation.as_deref() == Some("sigmoid"),
-        "Step3.7 router import requires Float32 gate arithmetic and the released corrected sigmoid policy"
-    );
     let hidden = text.geometry()?.1;
-    let experts = text
-        .moe_num_experts
-        .context("Step3.7 router requires moe_num_experts")?
-        .get();
-    let selected = text
-        .moe_top_k
-        .context("Step3.7 router requires moe_top_k")?
-        .get();
-    ensure!(
-        selected <= experts && i64::try_from(experts).is_ok(),
-        "Step3.7 moe_top_k={selected} must fit moe_num_experts={experts} and Int64 geometry"
-    );
     let prefix = format!("model.layers.{layer}.moe.");
-    let gate = format!("{prefix}gate.weight");
-    let bias = format!("{prefix}router_bias");
-    let source = open_text_shards(directory, &[&gate, &bias], admission.clone())?;
-    let mut roles = Roles::new(&source, &gate, cfg.dtype()?)?;
-    let dtype = roles.dtype;
-    let gate = Linear::new(
-        roles.take_parameter(&gate, &[experts, hidden])?,
-        None,
-        DataType::Float32,
+    let names = ROUTER_KEYS.map(|key| format!("{prefix}{key}"));
+    let source = open_text_shards(
+        directory,
+        &names.each_ref().map(String::as_str),
+        admission.clone(),
     )?;
-    let correction =
-        Roles::new(&source, &bias, Some(DataType::Float32))?.take_parameter(&bias, &[experts])?;
+    let (router, dtype) = bind_router(text, &source, &prefix, hidden, cfg.dtype()?)?;
     let graph = build_corrected_sigmoid_router(
-        gate,
-        correction,
-        selected,
-        text.moe_router_scaling_factor.unwrap_or(1.),
-        1e-20,
+        router.router,
+        router.correction,
+        router.selected,
+        router.scale,
+        router.epsilon,
         dtype,
         options.graph_limits,
     )
@@ -816,6 +832,55 @@ pub fn import_step3p7_router_checkpoint(
         weights,
         dtype,
     })
+}
+
+const ROUTER_KEYS: [&str; 2] = ["gate.weight", "router_bias"];
+
+fn bind_router(
+    text: &Text,
+    source: &AdmittedSafeTensors,
+    prefix: &str,
+    hidden: usize,
+    dtype: Option<DataType>,
+) -> Result<(CorrectedSigmoidRouter, DataType)> {
+    ensure!(
+        text.need_fp32_gate == Some(true)
+            && text.use_moe_router_bias == Some(true)
+            && text.moe_router_activation.as_deref() == Some("sigmoid"),
+        "Step3.7 router import requires Float32 gate arithmetic and the released corrected sigmoid policy"
+    );
+    let experts = text
+        .moe_num_experts
+        .context("Step3.7 router requires moe_num_experts")?
+        .get();
+    let selected = text
+        .moe_top_k
+        .context("Step3.7 router requires moe_top_k")?
+        .get();
+    ensure!(
+        selected <= experts && i64::try_from(experts).is_ok(),
+        "Step3.7 moe_top_k={selected} must fit moe_num_experts={experts} and Int64 geometry"
+    );
+    let [gate, bias] = ROUTER_KEYS.map(|key| format!("{prefix}{key}"));
+    let mut roles = Roles::new(source, &gate, dtype)?;
+    let dtype = roles.dtype;
+    let gate = Linear::new(
+        roles.take_parameter(&gate, &[experts, hidden])?,
+        None,
+        DataType::Float32,
+    )?;
+    let correction =
+        Roles::new(source, &bias, Some(DataType::Float32))?.take_parameter(&bias, &[experts])?;
+    Ok((
+        CorrectedSigmoidRouter {
+            router: gate,
+            correction,
+            selected,
+            scale: text.moe_router_scaling_factor.unwrap_or(1.),
+            epsilon: 1e-20,
+        },
+        dtype,
+    ))
 }
 
 pub struct ImportedStep3p7Experts {
@@ -865,12 +930,46 @@ pub fn import_step3p7_experts_checkpoint(
     );
     let cfg = Config::read(directory)?;
     let text = &cfg.text_config;
+    let hidden = text.geometry()?.1;
+    let prefix = format!("model.layers.{layer}.moe.");
+    let names = FFN_KEYS.map(|key| format!("{prefix}{key}"));
+    let source = open_text_shards(
+        directory,
+        &names.each_ref().map(String::as_str),
+        admission.clone(),
+    )?;
+    let (bank, experts) = bind_experts(text, layer, &source, &prefix, hidden, cfg.dtype()?)?;
+    let graph = bank
+        .build(options.graph_limits)
+        .context("build Step3.7 ordered routed-expert execution")?;
+    let (artifact, weights) = bind_component(
+        "step3p7_experts",
+        crate::ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedStep3p7Experts {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype: bank.dtype,
+        experts,
+        selected: bank.selected,
+    })
+}
+
+fn bind_experts(
+    text: &Text,
+    layer: usize,
+    source: &AdmittedSafeTensors,
+    prefix: &str,
+    hidden: usize,
+    dtype: Option<DataType>,
+) -> Result<(OrderedExperts, NonZeroUsize)> {
     let (depth, routed) = text.routed_layer(layer)?;
     ensure!(
         routed,
         "Step3.7 layer {layer} is dense and has no routed expert bank"
     );
-    let hidden = text.geometry()?.1;
     let experts = text
         .moe_num_experts
         .context("Step3.7 expert bank requires moe_num_experts")?;
@@ -891,39 +990,20 @@ pub fn import_step3p7_experts_checkpoint(
             limits[layer].filter(|x| *x != 0.)
         }
     };
-    let prefix = format!("model.layers.{layer}.moe.");
-    let keys = ["gate_proj.weight", "up_proj.weight", "down_proj.weight"];
-    let names = keys.map(|name| format!("{prefix}{name}"));
-    let source = open_text_shards(
-        directory,
-        &names.each_ref().map(String::as_str),
-        admission.clone(),
-    )?;
-    let mut roles = Roles::in_namespace(&source, &prefix, keys[0], cfg.dtype()?)?;
+    let keys = FFN_KEYS;
+    let mut roles = Roles::in_namespace(source, prefix, keys[0], dtype)?;
     let dtype = roles.dtype;
-    let graph = OrderedExperts {
-        gate: roles.take_parameter(keys[0], &[experts.get(), inner, hidden])?,
-        up: roles.take_parameter(keys[1], &[experts.get(), inner, hidden])?,
-        down: roles.take_parameter(keys[2], &[experts.get(), hidden, inner])?,
-        selected,
-        dtype,
-        clip,
-    }
-    .build(options.graph_limits)
-    .context("build Step3.7 ordered routed-expert execution")?;
-    let (artifact, weights) = bind_component(
-        "step3p7_experts",
-        crate::ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedStep3p7Experts {
-        graph: artifact.into_parts().0,
-        weights,
-        dtype,
+    Ok((
+        OrderedExperts {
+            gate: roles.take_parameter(keys[0], &[experts.get(), inner, hidden])?,
+            up: roles.take_parameter(keys[1], &[experts.get(), inner, hidden])?,
+            down: roles.take_parameter(keys[2], &[experts.get(), hidden, inner])?,
+            selected,
+            dtype,
+            clip,
+        },
         experts,
-        selected,
-    })
+    ))
 }
 
 pub struct ImportedStep3p7Embeddings {

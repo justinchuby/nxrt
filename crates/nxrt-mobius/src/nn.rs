@@ -843,11 +843,11 @@ impl Module for XIeluMlp {
 mod routed;
 mod split_routed;
 pub use routed::{
-    ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement, RouterScore,
+    CorrectedSigmoidRouter, ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing,
+    SelectedNormalization, build_corrected_sigmoid_router,
 };
 pub use routed::{
-    ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing, SelectedNormalization,
-    build_corrected_sigmoid_router,
+    ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement, RouterScore,
 };
 pub(crate) use split_routed::{SplitExpert, SplitRoutedMlp};
 
