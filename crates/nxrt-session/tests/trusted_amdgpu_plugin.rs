@@ -860,18 +860,26 @@ fn check_governed_rocm_ordered_private_symbols(
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_selects_unpinned_custom_source_cover() -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_rocm_unpinned_custom_source_cover(false)
+    check_governed_rocm_unpinned_custom_source_cover(false, false)
 }
 
 #[test]
 #[ignore = "requires ROCm, mixed placement, and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_recovers_unpinned_custom_source_after_host_first_declines()
 -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_rocm_unpinned_custom_source_cover(true)
+    check_governed_rocm_unpinned_custom_source_cover(true, false)
+}
+
+#[test]
+#[ignore = "requires ROCm, mixed placement, and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_keeps_authored_unsqueeze_before_a_custom_host_tail()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_unpinned_custom_source_cover(true, true)
 }
 
 fn check_governed_rocm_unpinned_custom_source_cover(
     requires_device_offer: bool,
+    authored: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::EpId;
     use nxrt_ir::{DeviceId, linalg_ops::TORCH_ATEN_DOMAIN};
@@ -893,14 +901,30 @@ fn check_governed_rocm_unpinned_custom_source_cover(
     let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
     let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
     let mut graph = Graph::new();
-    graph.set_opset_import("", 29);
+    let opset = if authored { 11 } else { 29 };
+    graph.set_opset_import("", opset);
     graph.set_opset_import(TORCH_ATEN_DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
-    let magnitude = graph.create_named_value("magnitude", DataType::Float32, static_shape([2, 2]));
-    let y = graph.create_named_value("inverse", DataType::Float32, static_shape([2, 2]));
+    let (operand, shape, unsqueeze) = if authored {
+        let shape = static_shape([1, 2, 2]);
+        let expanded = graph.create_named_value("expanded", DataType::Float32, shape.clone());
+        let mut node = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+        node.attributes
+            .insert("axes".into(), Attribute::Ints(vec![0]));
+        (expanded, shape, Some(graph.insert_node(node)))
+    } else {
+        (x, static_shape([2, 2]), None)
+    };
+    let magnitude = graph.create_named_value("magnitude", DataType::Float32, shape.clone());
+    let y = graph.create_named_value("inverse", DataType::Float32, shape);
     graph.set_inputs(vec![x]);
     graph.set_outputs(vec![y, magnitude]);
-    let abs = graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![magnitude]));
+    let abs = graph.insert_node(Node::new(
+        NodeId(0),
+        "Abs",
+        vec![Some(operand)],
+        vec![magnitude],
+    ));
     let mut inv = Node::new(NodeId(0), "linalg_inv", vec![Some(magnitude)], vec![y]);
     inv.set_domain(TORCH_ATEN_DOMAIN);
     let inv = graph.insert_node(inv);
@@ -915,18 +939,30 @@ fn check_governed_rocm_unpinned_custom_source_cover(
         .model_graph(graph, weights)
         .execution_providers(ExecutionProviderOrder::new(host).then(device))
         .option("optimization", "none")
+        .option("opset_conversion", if authored { "none" } else { "auto" })
         .placement_control(PlacementControl::new())
         .build()?;
     assert!(!session.placement_plan().unwrap().selected_by_region_cost);
     let plan = session
         .heterogeneous_plan()
         .expect("expected an unpinned Device/Host cover");
-    let [device, host] = plan.partitions.as_slice() else {
-        panic!("expected a ROCm region and a Native CPU inverse region");
-    };
+    let (host, device_regions) = plan
+        .partitions
+        .split_last()
+        .expect("ROCm and Native CPU cover");
+    let device_nodes: Vec<_> = unsqueeze.into_iter().chain([abs]).collect();
     assert_eq!(
-        (device.ep, device.device, device.nodes.as_slice()),
-        (EpId(1), DeviceId::new(DeviceType::Rocm, 0), &[abs][..])
+        device_regions
+            .iter()
+            .flat_map(|region| region.nodes.iter().copied())
+            .collect::<Vec<_>>(),
+        device_nodes
+    );
+    let device_id = DeviceId::new(DeviceType::Rocm, 0);
+    assert!(
+        device_regions
+            .iter()
+            .all(|region| region.ep == EpId(1) && region.device == device_id)
     );
     assert_eq!(
         (host.ep, host.device, host.nodes.as_slice()),
@@ -937,9 +973,17 @@ fn check_governed_rocm_unpinned_custom_source_cover(
     };
     assert_eq!(
         (edge.value, edge.from_ep, edge.to_ep),
-        (magnitude, device.ep, host.ep)
+        (magnitude, EpId(1), host.ep)
     );
+    assert_eq!((edge.from, edge.to), (device_id, host.device));
     assert_eq!(session.graph().node(inv).domain(), TORCH_ATEN_DOMAIN);
+    assert_eq!(session.graph().opset_import(""), Some(opset));
+    assert_eq!(session.graph().opset_import(TORCH_ATEN_DOMAIN), Some(1));
+    if let Some(unsqueeze) = unsqueeze {
+        let node = session.graph().node(unsqueeze);
+        assert_eq!(node.inputs(), &[Some(x)]);
+        assert!(matches!(node.attr("axes"), Some(Attribute::Ints(axes)) if axes == &[0]));
+    }
 
     let before_runs = ledger.used(Tier::Device);
     let mut lane = session.execution_lane();
@@ -952,6 +996,8 @@ fn check_governed_rocm_unpinned_custom_source_cover(
         let expected = reference.run(&[("x", &x)])?;
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs.len(), expected.len());
+        let expected_shape: &[usize] = if authored { &[1, 2, 2] } else { &[2, 2] };
+        assert!(outputs.iter().all(|output| output.shape == expected_shape));
         assert_eq!(outputs[0].to_vec_f32(), expected_inverse);
         assert_eq!(outputs[1].to_vec_f32(), input.map(f32::abs));
         for (device, cpu) in outputs.iter().zip(&expected) {
