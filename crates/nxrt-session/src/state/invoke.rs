@@ -7,8 +7,8 @@ use crate::ExecutionProviderOrder;
 use nxrt_ir::{
     Shape, ValueId,
     state::{
-        self, KvHistory, KvOp, KvPlan, KvRequirements, KvRowInputs, KvRowRegion, KvSource,
-        NativeKvInput,
+        self, KvHistory, KvPlan, KvRequirements, KvRowInputs, KvRowRegion, NativeKvInput,
+        NativeStateVersion,
     },
 };
 use std::{
@@ -48,7 +48,7 @@ pub struct InvocationPort {
     pub name: String,
     pub kind: InvocationType,
     id: ValueId,
-    root: Option<ValueId>,
+    lineage: Option<NativeStateVersion>,
 }
 
 #[derive(Default)]
@@ -94,7 +94,7 @@ pub struct InvocationSession {
 fn ports(
     graph: &Graph,
     ids: &[ValueId],
-    roots: &HashMap<ValueId, ValueId>,
+    lineage: &HashMap<ValueId, NativeStateVersion>,
     plan: &KvPlan,
     owners: &HashMap<ValueId, KvOwner>,
 ) -> Result<Vec<InvocationPort>> {
@@ -110,8 +110,9 @@ fn ports(
                         "give public graph port {id:?} a name before invocation"
                     ))
                 })?;
-            let root = roots.get(&id).copied();
-            let kind = if let Some(input) = root {
+            let lineage = lineage.get(&id).copied();
+            let kind = if let Some(version) = lineage {
+                let input = version.root;
                 let ty = value
                     .declared_type
                     .as_ref()
@@ -138,7 +139,7 @@ fn ports(
                 id,
                 name,
                 kind,
-                root,
+                lineage,
             })
         })
         .collect()
@@ -235,23 +236,10 @@ impl InvocationSession {
         plan: &KvPlan,
         owners: &HashMap<ValueId, KvOwner>,
     ) -> Result<(Vec<InvocationPort>, Vec<InvocationPort>)> {
-        let mut roots = owners
-            .keys()
-            .map(|&input| (input, input))
-            .collect::<HashMap<_, _>>();
-        for op in plan.source_operations() {
-            if let KvOp::Update {
-                past: KvSource::Native(parent),
-                next: KvSource::Native(child),
-                ..
-            } = op
-            {
-                roots.insert(child, roots[&parent]);
-            }
-        }
+        let lineage = plan.native_lineage();
         Ok((
-            ports(graph, graph.inputs(), &roots, plan, owners)?,
-            ports(graph, graph.outputs(), &roots, plan, owners)?,
+            ports(graph, graph.inputs(), &lineage, plan, owners)?,
+            ports(graph, graph.outputs(), &lineage, plan, owners)?,
         ))
     }
 
@@ -281,7 +269,7 @@ impl InvocationSession {
             Execution::Tensor(_) => true,
         }
     }
-    fn state_input(&self, name: &str) -> Result<(ValueId, KvRequirements, &KvOwner)> {
+    fn state_input(&self, name: &str) -> Result<(&InvocationPort, KvRequirements, &KvOwner)> {
         let port = self
             .by_name
             .get(name)
@@ -292,7 +280,7 @@ impl InvocationSession {
                 "{name:?} expects a tensor, supply a KVCache input name"
             )));
         };
-        Ok((port.id, requirements, &self.owners[&port.id]))
+        Ok((port, requirements, &self.owners[&port.id]))
     }
 
     /// Request an empty version only when the graph proves its geometry.
@@ -375,7 +363,7 @@ impl InvocationSession {
                     "duplicate input {name:?}, bind each port once"
                 )));
             }
-            let (id, requirements, owner) = self.state_input(name)?;
+            let (port, requirements, owner) = self.state_input(name)?;
             if !owner.owns(value) {
                 return Err(rejected(format!(
                     "foreign KVCache owner for {name:?}, explicitly bind the same owner in both sessions"
@@ -387,7 +375,7 @@ impl InvocationSession {
                     value.history()
                 )));
             }
-            values.insert(id, value);
+            values.insert(port.id, value);
         }
         if let Some(missing) = self.inputs.iter().find(|p| !seen.contains(p.name.as_str())) {
             return Err(rejected(format!(

@@ -121,35 +121,118 @@ fn inputs(delta: f32) -> anyhow::Result<nxrt_engine::PipelineTensors> {
 #[test]
 fn moved_package_matches_explicit_calls_and_shares_external_weights() -> anyhow::Result<()> {
     for zipped in [false, true] {
-        compare_packaged_calls(zipped, false)?;
-        compare_packaged_calls(zipped, true)?;
+        compare_packaged_calls(zipped, Fixture::ExternalLiteral)?;
+        compare_packaged_calls(zipped, Fixture::ExternalAsset)?;
+        compare_packaged_calls(zipped, Fixture::Assembled)?;
     }
     Ok(())
 }
 
-fn artifact_seed(root: &Path, doc: &mut serde_json::Value) -> anyhow::Result<()> {
+enum Fixture {
+    ExternalLiteral,
+    ExternalAsset,
+    Assembled,
+}
+
+fn declare_seed(doc: &mut serde_json::Value) -> Vec<u8> {
     let seed = &mut doc["pipeline"]["workflow"]["inputs"]["seed"];
     seed["source"] = json!({"kind":"artifact","path":"initial.f32"});
     seed["required"] = json!(true);
     seed.as_object_mut().unwrap().remove("default");
-    fs::write(
-        root.join("initial.f32"),
-        [3f32, 4.]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect::<Vec<_>>(),
-    )?;
+    [3f32, 4.].into_iter().flat_map(f32::to_le_bytes).collect()
+}
+
+fn artifact_seed(root: &Path, doc: &mut serde_json::Value) -> anyhow::Result<()> {
+    fs::write(root.join("initial.f32"), declare_seed(doc))?;
     save(root, doc)
 }
 
-fn compare_packaged_calls(zip: bool, artifact: bool) -> anyhow::Result<()> {
+fn assemble_accumulator(
+    root: &Path,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> anyhow::Result<()> {
+    let mut doc = json!({"schema_version":"v1","pipeline":{"workflow":workflow()?}});
+    for (id, component) in doc["pipeline"]["workflow"]["components"]
+        .as_object_mut()
+        .unwrap()
+    {
+        component["implementation"] = json!({"kind":"onnx","artifact":format!("{id}.onnx")});
+    }
+    let seed = declare_seed(&mut doc);
+    edit(&mut doc);
+    workflow_package::publish(
+        root,
+        doc,
+        vec![
+            ("sum", sum_graph()?),
+            ("populate", pair_graph()?),
+            ("inspect", reader_graph()?),
+        ],
+        vec![("initial.f32", seed)],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn assembly_rejects_wrong_slot_program_before_publication() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("bad");
+    for (case, expected) in [
+        ("missing", "without a slot"),
+        ("wrong_type", "expects pkg.nxrt.state::WindowState"),
+        ("read_only", "select an explicit successor"),
+        ("unknown", "requires opaque port"),
+        ("crossed", "descended from input"),
+        ("additional", "descended from input"),
+        ("template", "package.prompt_template"),
+    ] {
+        let error = assemble_accumulator(&root, |doc| {
+            if case == "template" {
+                doc["package"] = json!({"prompt_template":"missing.jinja"});
+                return;
+            }
+            let mut program = &mut doc["pipeline"]["workflow"];
+            if case == "additional" {
+                let mut other = program.clone();
+                other.as_object_mut().unwrap().remove("components");
+                doc["pipeline"]["additional_workflows"] = json!({"other":other});
+                program = &mut doc["pipeline"]["additional_workflows"]["other"];
+            }
+            let slots = &mut program["slot_groups"]["history"]["binding"]["slots"];
+            match case {
+                "missing" => {
+                    slots.as_object_mut().unwrap().remove("right");
+                }
+                "wrong_type" => slots["left"]["value_type"]["name"] = json!("WindowState"),
+                "read_only" => slots["left"]["bindings"]["populate"]["successor"] = json!(null),
+                "unknown" => slots["left"]["bindings"]["inspect"]["input"] = json!("unknown"),
+                _ => {
+                    slots["left"]["bindings"]["populate"]["successor"] = json!("b_out");
+                    slots["right"]["bindings"]["populate"]["successor"] = json!("a_out");
+                }
+            }
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
+        assert!(!root.exists());
+    }
+    Ok(())
+}
+
+fn compare_packaged_calls(zip: bool, fixture: Fixture) -> anyhow::Result<()> {
     let source = tempfile::tempdir()?;
     let clean = tempfile::tempdir()?;
     let root = clean.path().join("moved");
     let original = source.path().join("original");
-    let mut doc = write_package(&original)?;
-    if artifact {
-        artifact_seed(&original, &mut doc)?;
+    let external = !matches!(fixture, Fixture::Assembled);
+    let artifact = !matches!(fixture, Fixture::ExternalLiteral);
+    if external {
+        let mut doc = write_package(&original)?;
+        if artifact {
+            artifact_seed(&original, &mut doc)?;
+        }
+    } else {
+        assemble_accumulator(&original, |_| {})?;
     }
     let root = if zip {
         let target = root.with_extension("nxpkg");
@@ -168,7 +251,7 @@ fn compare_packaged_calls(zip: bool, artifact: bool) -> anyhow::Result<()> {
         KvOwner::with_store(16.try_into()?, Arc::new(pool.clone())),
     );
     let mut program = ManagedWorkflow::open_package(&root, None, opts)?;
-    assert_eq!(grants.0.load(Ordering::Relaxed), 1);
+    assert_eq!(grants.0.load(Ordering::Relaxed), usize::from(external));
     let mut state = program.start(&[])?;
     if artifact {
         if !zip {
@@ -193,11 +276,12 @@ fn compare_packaged_calls(zip: bool, artifact: bool) -> anyhow::Result<()> {
     let mut b = writer.empty("b")?;
     let query = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
     let mut acc = [3., 4.];
+    let [dx, dy] = if external { [0.5, 1.] } else { [0., 0.] };
     for delta in [1., 2., -1.] {
         for _ in 0..2 {
-            acc[0] += delta + 0.5;
-            acc[1] += delta + 1.;
-            let x = Tensor::from_f32(&[1, 1, 1, 2], &[acc[0] + 0.5, acc[1] + 1.])?;
+            acc[0] += delta + dx;
+            acc[1] += delta + dy;
+            let x = Tensor::from_f32(&[1, 1, 1, 2], &[acc[0] + dx, acc[1] + dy])?;
             let out = writer.invoke(&[("x", &x)], &[("a", &a), ("b", &b)])?;
             a = out.state("a_out")?.clone();
             b = out.state("b_out")?.clone();
@@ -218,7 +302,14 @@ fn compare_packaged_calls(zip: bool, artifact: bool) -> anyhow::Result<()> {
     assert_eq!(state.turn(), 3);
     let mut fresh = program.start(&[])?;
     program.run_tensors(&mut fresh, inputs(1.)?)?;
-    assert_eq!(fresh.export_kv("right")?[1].to_vec_f32(), [5., 7., 6.5, 9.]);
+    assert_eq!(
+        fresh.export_kv("right")?[1].to_vec_f32(),
+        if external {
+            [5., 7., 6.5, 9.]
+        } else {
+            [4., 5., 5., 6.]
+        }
+    );
     drop(fresh);
     assert_eq!(fs::read_dir(clean.path())?.count(), 1);
     drop(state);

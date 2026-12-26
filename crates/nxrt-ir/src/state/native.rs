@@ -92,9 +92,69 @@ pub fn uses_state_domain(g: &Graph) -> bool {
         })
 }
 
+/// A proven native version refers to the graph input it descends from.
+/// A read alone never creates a new version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeStateVersion {
+    pub root: ValueId,
+    pub updated: bool,
+}
+
+impl KvPlan {
+    /// Project graph-local lineage from the same validated effects used for
+    /// execution. Tensor-only histories have no native graph value identity.
+    pub fn native_lineage(&self) -> HashMap<ValueId, NativeStateVersion> {
+        let mut versions = HashMap::new();
+        for op in self.source_operations() {
+            match op {
+                KvOp::Import {
+                    state: KvSource::Native(root),
+                    ..
+                } => {
+                    versions.insert(
+                        root,
+                        NativeStateVersion {
+                            root,
+                            updated: false,
+                        },
+                    );
+                }
+                KvOp::Update {
+                    past: KvSource::Native(parent),
+                    next: KvSource::Native(child),
+                    ..
+                } => {
+                    let previous = versions.get_mut(&parent).expect("validated source order");
+                    previous.updated = true;
+                    let root = previous.root;
+                    versions.insert(
+                        child,
+                        NativeStateVersion {
+                            root,
+                            updated: false,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        versions
+    }
+}
+
 /// Check an author's graph before a request or capacity policy exists.
 /// Only the ONNX dimension range applies here. No executable plan escapes.
 pub fn validate_kv_schema(graph: &Graph) -> Result<(), String> {
+    inspect_kv_schema(graph).map(drop)
+}
+
+/// Check an authored graph and return the version relationships for binding
+/// validation without choosing a runtime capacity or lowering the graph.
+pub fn kv_schema_lineage(graph: &Graph) -> Result<HashMap<ValueId, NativeStateVersion>, String> {
+    Ok(inspect_kv_schema(graph)?.native_lineage())
+}
+
+fn inspect_kv_schema(graph: &Graph) -> Result<KvPlan, String> {
     let inputs = graph
         .inputs()
         .iter()
@@ -110,7 +170,7 @@ pub fn validate_kv_schema(graph: &Graph) -> Result<(), String> {
             })
         })
         .collect::<Vec<_>>();
-    inspect_kv(graph, &inputs).map(drop)
+    inspect_kv(graph, &inputs)
 }
 
 /// Resolve the native graph without rewriting any operators or ports.

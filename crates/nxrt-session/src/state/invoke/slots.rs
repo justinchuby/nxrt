@@ -177,17 +177,6 @@ impl InvocationSession {
         let mut inputs = HashMap::new();
         let mut selected = HashSet::new();
         let mut resolved = Vec::with_capacity(bindings.len());
-        let updated = self
-            .plan()
-            .source_operations()
-            .filter_map(|op| match op {
-                KvOp::Update {
-                    past: KvSource::Native(id),
-                    ..
-                } => Some(id),
-                _ => None,
-            })
-            .collect::<HashSet<_>>();
         let outputs = self
             .outputs
             .iter()
@@ -209,7 +198,8 @@ impl InvocationSession {
                     "bindings {first} and {i} both target slot {slot:?}, bind it once"
                 )));
             }
-            let (root, _, _) = self.state_input(input)?;
+            let (source, _, _) = self.state_input(input)?;
+            let root = source.id;
             if let Some(first) = inputs.insert(root, i) {
                 return Err(rejected(format!(
                     "bindings {first} and {i} both use state input {input:?}, bind it once"
@@ -218,14 +208,14 @@ impl InvocationSession {
             if let Some(name) = successor {
                 let Some(port) = outputs
                     .get(name)
-                    .filter(|p| p.root == Some(root) && p.id != root)
+                    .filter(|p| p.lineage.is_some_and(|v| v.root == root) && p.id != root)
                 else {
                     return Err(rejected(format!(
                         "slot {slot:?} cannot publish {name:?}, choose a state output descended from input {input:?}"
                     )));
                 };
                 selected.insert(port.id);
-            } else if updated.contains(&root) {
+            } else if source.lineage.is_some_and(|v| v.updated) {
                 return Err(rejected(format!(
                     "slot {slot:?} advances input {input:?}, select an explicit successor or use raw invocation"
                 )));
@@ -239,7 +229,7 @@ impl InvocationSession {
         if let Some(p) = self
             .inputs
             .iter()
-            .find(|p| p.root.is_some() && !inputs.contains_key(&p.id))
+            .find(|p| p.lineage.is_some() && !inputs.contains_key(&p.id))
         {
             return Err(rejected(format!(
                 "missing slot for state input {:?}, bind every state input",
