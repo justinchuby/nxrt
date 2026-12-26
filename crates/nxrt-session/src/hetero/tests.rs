@@ -19368,7 +19368,7 @@ fn ordered_host_cover_recovers_later_fork_before_querying_another_provider() {
             provider: Arc::new(provider),
         }
     };
-    for exclusive in [false, true] {
+    for (exclusive, disjoint_tail) in [(false, false), (true, false), (true, true)] {
         let first_fork = slot(
             1,
             vec![offer(&nodes[1..3])],
@@ -19381,11 +19381,22 @@ fn ordered_host_cover_recovers_later_fork_before_querying_another_provider() {
             None,
             exclusive,
         );
+        let trailing_offers = if disjoint_tail {
+            (vec![offer(&nodes[2..])], None)
+        } else {
+            (vec![offer(&nodes[3..])], Some(vec![]))
+        };
+        let mut registration = AcceleratorEp::new(vec![]);
+        registration.device = DeviceId::cpu();
+        registration.exclusive_host = exclusive;
         let providers = [
             slot(0, vec![offer(&nodes[..1]), offer(&nodes[..2])], None, false),
             cpu_slot(1),
-            cpu_slot(2),
-            slot(3, vec![offer(&nodes[3..])], Some(vec![]), false),
+            ProviderPlacement {
+                ep: EpId(2),
+                provider: Arc::new(registration),
+            },
+            slot(3, trailing_offers.0, trailing_offers.1, false),
         ];
         let trailing = std::cell::Cell::new(0);
         let regions = discover_ordered_host_cover_with_compilers(
@@ -19399,7 +19410,10 @@ fn ordered_host_cover_recovers_later_fork_before_querying_another_provider() {
             &|index| {
                 Ok(Some(match index {
                     1 => &first_fork,
-                    2 => &second_fork,
+                    2 => {
+                        assert!(!exclusive, "an exclusive fork cannot join retained work");
+                        &second_fork
+                    }
                     3 => {
                         trailing.set(trailing.get() + 1);
                         &providers[3]
@@ -19415,7 +19429,9 @@ fn ordered_host_cover_recovers_later_fork_before_querying_another_provider() {
             .map(|region| (region.ep, region.nodes.len()))
             .collect::<Vec<_>>();
         assignments.sort_unstable();
-        if exclusive {
+        if disjoint_tail {
+            assert_eq!(assignments, [(EpId(0), 1), (EpId(1), 1), (EpId(3), 3)]);
+        } else if exclusive {
             assert_eq!(assignments, [(EpId(0), 1), (EpId(1), 2), (EpId(3), 2)]);
         } else {
             assert_eq!(
@@ -19425,6 +19441,63 @@ fn ordered_host_cover_recovers_later_fork_before_querying_another_provider() {
         }
         assert_eq!(trailing.get(), usize::from(exclusive));
     }
+}
+
+#[test]
+fn ordered_host_cover_skips_exclusive_slot_without_unlocking_prefix_recovery() {
+    let graph = build_chain(&["Neg", "Abs", "Relu"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes = view.nodes().collect::<Vec<_>>();
+    let offer = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |node| members.contains(&node))
+    };
+    let compiler = |ep, offers| {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(offers);
+        ProviderPlacement {
+            ep: EpId(ep),
+            provider: Arc::new(provider),
+        }
+    };
+    let mut exclusive = AcceleratorEp::new(vec![]);
+    exclusive.device = DeviceId::cpu();
+    exclusive.exclusive_host = true;
+    let providers = [
+        compiler(
+            0,
+            vec![offer(&nodes[..2]), offer(&nodes[..1]), offer(&nodes[1..])],
+        ),
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::new(exclusive),
+        },
+        compiler(2, vec![offer(&nodes[2..])]),
+    ];
+    let regions = discover_ordered_host_cover_with_compilers(
+        &graph,
+        &providers,
+        &weights(),
+        &OnnxLoadLimits::default(),
+        None,
+        1,
+        None,
+        &|index| {
+            assert_ne!(index, 1);
+            Ok(Some(&providers[index]))
+        },
+    )
+    .unwrap()
+    .expect("the installed tail can complete the original prefix");
+    assert_eq!(
+        regions
+            .iter()
+            .map(|region| (region.ep, region.nodes.len()))
+            .collect::<Vec<_>>(),
+        [(EpId(0), 2), (EpId(2), 1)]
+    );
 }
 
 #[test]
