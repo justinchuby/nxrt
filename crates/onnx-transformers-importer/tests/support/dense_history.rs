@@ -26,6 +26,80 @@ fn global_and_windowed_layers_share_unmasked_inputs_across_branches() -> anyhow:
     replay(model, cfg, "F32", "float32")
 }
 
+#[test]
+fn one_padding_feed_covers_full_and_local_history_without_changing_appends() -> anyhow::Result<()> {
+    let mut cfg = qwen_config(false, false);
+    cfg["use_sliding_window"] = json!(true);
+    cfg["sliding_window"] = json!(2);
+    cfg["layer_types"] = json!(["full_attention", "sliding_attention"]);
+    let mut model = oracle::qwen(false, false);
+    model.layer_windows = Some(vec![None, Some(2)]);
+    let dir = tempfile::tempdir()?;
+    let tensors = hf_tensors(&model, !model.rotary_split_half, "F32");
+    write_checkpoint(dir.path(), &cfg, &tensors, true);
+    let imported = import_dense_with_history_checkpoint(
+        dir.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        None,
+        Some("valid_keys"),
+    )?;
+    let graph = &imported.graph;
+    let masks = graph
+        .nodes()
+        .values()
+        .filter(|n| n.op_type == "KVAttention")
+        .map(|n| n.inputs()[2].unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(masks.len(), LAYERS);
+    assert!(masks.iter().all(|&id| id == masks[0]));
+    assert_eq!(
+        &graph.value(masks[0]).tensor_shape().unwrap()[1..3],
+        &[1.into(), 1.into()]
+    );
+    let owner = KvOwner::dense(16.try_into()?);
+    let mut session = InvocationSession::new(
+        imported.graph,
+        imported.weights,
+        ExecutionProviderOrder::new(cpu_allocator()),
+        &[("past.0", owner.clone()), ("past.1", owner)],
+    )?;
+    let mut past = empty_history(&session, &model)?;
+    // Ignore the first two physical keys. Logical positions of the other
+    // tokens agree with a separate replay that never sees the padding.
+    for (start, end) in [(0, 4), (4, 5)] {
+        let ids = Tensor::from_i64(&[1, end - start], &[6, 5, 1, 3, 2][start..end])?;
+        let positions = Tensor::from_i64(&[1, end - start], &[0, 0, 0, 1, 2][start..end])?;
+        let mask = Tensor::from_i64(&[1, end], &[0, 0, 1, 1, 1][..end])?;
+        let out = session.invoke(
+            &[
+                ("input_ids", &ids),
+                ("position_ids", &positions),
+                ("valid_keys", &mask),
+            ],
+            &[("past.0", &past[0]), ("past.1", &past[1])],
+        )?;
+        let reference = model.reference_positions(
+            &[1, 3, 2][..end - 2],
+            &[0, 1, 2][..end - 2],
+            1.,
+            DataType::Float32.to_onnx(),
+        );
+        let first = start.max(2);
+        near(
+            &out.tensor("logits")?.to_vec_f32()[(first - start) * model.vocab..],
+            &reference["logits"][(first - 2) * model.vocab..],
+            "unpadded logits",
+        );
+        past = [
+            out.state("present.0")?.clone(),
+            out.state("present.1")?.clone(),
+        ];
+        assert!(past.iter().all(|v| v.history().unwrap().length == end));
+    }
+    Ok(())
+}
+
 fn replay(
     mut fixture: oracle::Fixture,
     mut cfg: Value,
@@ -49,6 +123,7 @@ fn replay(
             ..Default::default()
         },
         None,
+        None,
     )?;
     assert_eq!(imported.max_sequence_length, capacity.get());
     assert_windows(&imported.weights, &tensors, &windows, &admission, 2, false);
@@ -64,6 +139,7 @@ pub(super) fn check_key_bias(
         directory,
         Arc::new(Admission::default()),
         options,
+        None,
         None,
     )?;
     let graph = &imported.graph;
@@ -120,17 +196,7 @@ fn run_history(
             ("past.1", KvOwner::dense(capacity)),
         ],
     )?;
-    let history = |i: usize| KvHistory {
-        batch: 1,
-        heads: fixture.kv_heads,
-        length: 0,
-        key_width: fixture.head_dims[i],
-        value_width: fixture.head_dims[i],
-    };
-    let empty = [
-        session.empty_with("past.0", history(0))?,
-        session.empty_with("past.1", history(1))?,
-    ];
+    let empty = empty_history(&session, fixture)?;
     let mut run = |past: &[StateValue; 2], ids: &[i64]| -> anyhow::Result<[StateValue; 2]> {
         let start = past[0].history()?.length;
         let end = ids.len();
@@ -183,4 +249,21 @@ fn run_history(
     run(&prefix, &[1, 3, 6])?;
     run(&branch, &[1, 3, 2, 5, 4])?;
     Ok(())
+}
+
+fn empty_history(
+    session: &InvocationSession,
+    fixture: &oracle::Fixture,
+) -> anyhow::Result<[StateValue; 2]> {
+    let history = |i: usize| KvHistory {
+        batch: 1,
+        heads: fixture.kv_heads,
+        length: 0,
+        key_width: fixture.head_dims[i],
+        value_width: fixture.head_dims[i],
+    };
+    Ok([
+        session.empty_with("past.0", history(0))?,
+        session.empty_with("past.1", history(1))?,
+    ])
 }

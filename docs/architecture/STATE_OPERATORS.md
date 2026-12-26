@@ -1748,7 +1748,8 @@ returns six FP32 normalizers (24 bytes) and retains one row of score
 scratch. It visits the same keys and values once per query row.
 
 Batch, head counts, widths and query length must be positive. Use a public
-mask input or a [proven key bias](#scores-and-padding). Indexed banks and quantized caches use standard tensor
+mask input, [projected padding or a proven key bias](#scores-and-padding).
+Indexed banks and quantized caches use standard tensor
 paths. Linear attention, causal convolution, forward recurrent cells,
 streaming windows and Philox streams use the [bundle contract](#fixed-tensor-bundles) with standard tensor export.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
@@ -1866,6 +1867,24 @@ then applies the reader's window. The input shape matters even when
 the element counts match. For Hq = U = 2, [1,2,1,L] varies by head
 and [1,1,2,L] varies by query. Both cost 2L elements. Neither requires
 expansion to [1,2,2,L] or an export of the KV history.
+
+For key padding, the graph can instead take one [B,L] matrix. The following
+projection has a known size before dispatch. Each reader checks L against
+its own version, including the new keys if it reads an append.
+
+```text
+INT32/INT64 [B,L] → Cast(BOOL) ─┐
+BOOL [B,L] ─────────────────────┴→ Unsqueeze(1,2) → [B,1,1,L]
+                                                   ├→ full reader
+                                                   └→ windowed reader
+```
+
+The native and recognized tensor plans check the actual producer, constant
+axes and public dimensions. A tensor stage computes the projection once
+and keeps it until the last reader. Only B × L Boolean elements are needed
+for the projected mask. Nonzero integers select visible keys. Boolean
+inputs must already contain canonical bytes. Padding changes visibility
+only. It never skips appends, changes positions or authorizes eviction.
 
 For a shared Boolean [1,1,1,L], the CPU clips a contiguous visible run
 once per reader and preserves any holes. False and additive negative
