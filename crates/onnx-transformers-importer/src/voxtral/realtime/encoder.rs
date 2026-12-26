@@ -4,7 +4,9 @@ use nxrt_mobius::{
         clipped_swiglu::ClippedSwiGlu,
         normalized_qkv::SplitRotary,
         rounded_causal_attention::RoundedCausalAttention,
-        streaming_frame_encoder::{StreamingFrameLayer, build_streaming_frame_encoder},
+        streaming_frame_encoder::{
+            StreamingFrameEncoder, StreamingFrameLayer, build_streaming_audio_encoder,
+        },
     },
     nn::{Linear, Projection3},
 };
@@ -58,6 +60,25 @@ pub fn import_voxtral_realtime_encoder_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<(ComponentArtifact, Arc<WeightStore>)> {
+    import_audio(directory, admission, options, false)
+}
+
+/// Import the complete one-stream Realtime audio path. Feed whole mel groups
+/// and the absolute encoder-frame offset for each chunk; replay both state families.
+pub fn import_voxtral_realtime_audio_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<(ComponentArtifact, Arc<WeightStore>)> {
+    import_audio(directory, admission, options, true)
+}
+
+fn import_audio(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    compose: bool,
+) -> Result<(ComponentArtifact, Arc<WeightStore>)> {
     ensure!(
         options.context_limit.is_none(),
         "Voxtral Realtime frame encoder uses audio_config.sliding_window, not a text context_limit"
@@ -107,18 +128,21 @@ pub fn import_voxtral_realtime_encoder_checkpoint(
     };
     let (q, kv) = (wide(heads)?, wide(kv_heads)?);
     let rotary = SplitRotary::new(width, rope.rope_theta, None)?;
-    let prefix = |has: &mut dyn FnMut(&str) -> bool| -> Result<&'static str> {
-        let mut found = ["audio_tower.", "model.audio_tower."]
-            .into_iter()
-            .filter(|p| has(&format!("{p}norm.weight")));
-        match (found.next(), found.next()) {
-            (Some(p), None) => Ok(p),
-            _ => anyhow::bail!(
-                "Voxtral Realtime frame encoder requires exactly one original audio tower norm namespace"
-            ),
-        }
-    };
-    let (source, name) = if directory
+    let prefixes =
+        |has: &mut dyn FnMut(&str) -> bool| -> Result<(&'static str, Option<&'static str>)> {
+            let mut found = ["audio_tower.", "model.audio_tower."]
+                .into_iter()
+                .filter(|p| has(&format!("{p}norm.weight")));
+            match (found.next(), found.next()) {
+                (Some(p), None) => {
+                    Ok((p, compose.then(|| projector_prefix(&mut *has)).transpose()?))
+                }
+                _ => anyhow::bail!(
+                    "Voxtral Realtime frame encoder requires exactly one original audio tower norm namespace"
+                ),
+            }
+        };
+    let (source, (name, projector)) = if directory
         .join(INDEX)
         .try_exists()
         .context("inspect Voxtral Realtime SafeTensors index")?
@@ -129,25 +153,30 @@ pub fn import_voxtral_realtime_encoder_checkpoint(
             64 * 1024 * 1024,
         )?)
         .context("read the original Voxtral Realtime SafeTensors index")?;
-        let name = prefix(&mut |key| index.weight_map.contains_key(key))?;
-        let keys = std::iter::once(format!("{name}norm.weight"))
+        let prefixes = prefixes(&mut |key| index.weight_map.contains_key(key))?;
+        let (name, projector) = prefixes;
+        let mut keys = std::iter::once(format!("{name}norm.weight"))
             .chain(
                 (0..count)
                     .flat_map(|i| LAYER_KEYS.map(move |key| format!("{name}layers.{i}.{key}"))),
             )
             .collect::<Vec<_>>();
+        if let Some(projector) = projector {
+            keys.extend(STEM_KEYS.map(|key| format!("{name}embedder.{key}")));
+            keys.extend(PROJECTION_KEYS.map(|key| format!("{projector}{key}")));
+        }
         (
             index.open_selected(
                 directory,
                 keys.iter().map(String::as_str),
                 admission.clone(),
             )?,
-            name,
+            prefixes,
         )
     } else {
         let source = open_checkpoint_weights(directory, admission.clone())?;
-        let name = prefix(&mut |key| source.tensors().any(|(name, _)| name == key))?;
-        (source, name)
+        let prefixes = prefixes(&mut |key| source.tensors().any(|(name, _)| name == key))?;
+        (source, prefixes)
     };
     let mut roles = Roles::in_namespace(&source, name, "norm.weight", cfg.dtype()?)?;
     let dtype = roles.dtype;
@@ -201,14 +230,38 @@ pub fn import_voxtral_realtime_encoder_checkpoint(
         context_limit: window,
         window: Some(window),
     };
-    let artifact = build_streaming_frame_encoder(
-        &attention,
-        &rotary,
-        fields.rms_norm_eps.unwrap_or(1e-5),
-        &layers,
-        &final_norm,
-        options.graph_limits,
-    )
-    .context("build the Voxtral Realtime frame Transformer with bounded typed KV feedback")?;
-    bind_component("voxtral_realtime_encoder", artifact, &source, admission)
+    let encoder = StreamingFrameEncoder {
+        attention: &attention,
+        rotary: &rotary,
+        epsilon: fields.rms_norm_eps.unwrap_or(1e-5),
+        layers: &layers,
+        final_norm: &final_norm,
+    };
+    let (component, artifact) = if let Some(projector) = projector {
+        let (stem, _) = bind_stem(&source, &format!("{name}embedder."), Some(dtype), &cfg)?;
+        let (_, inner, output) = cfg.projector_geometry()?;
+        let (up, down, _) = bind_projector(&source, projector, Some(dtype), inner, output)?;
+        cfg.validate_projector_dtype(dtype)?;
+        let activation = projector_activation(cfg.projector_hidden_act.as_deref())?;
+        (
+            "voxtral_realtime_audio",
+            build_streaming_audio_encoder(
+                &stem,
+                &encoder,
+                (up, down, activation),
+                options.graph_limits,
+            )
+            .context(
+                "compose the Voxtral Realtime mel stem, frame Transformer and audio projector",
+            )?,
+        )
+    } else {
+        (
+            "voxtral_realtime_encoder",
+            encoder.build(options.graph_limits).context(
+                "build the Voxtral Realtime frame Transformer with bounded typed KV feedback",
+            )?,
+        )
+    };
+    bind_component(component, artifact, &source, admission)
 }

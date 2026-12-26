@@ -843,6 +843,14 @@ frame count, not the retained KV length. Initialize the per-layer Float32
 typed KV ports with zero sequence length and replay the returned successors,
 which keep at most `sliding_window - 1` frames. Group `audio_hidden_states`
 into complete frame groups for the separate projector.
+`import_voxtral_realtime_audio_checkpoint` composes all three stages for one
+stream. Feed checkpoint-dtype `input_features` shaped
+`[1, mel_bins, audio_tokens, 2 * downsample_factor]`, with complete mel
+groups and no padding between groups, plus an Int64 scalar `position_offset`.
+Start the offset at zero and advance it by `audio_tokens * downsample_factor`
+encoder frames each call. Replay both convolution histories and all layer KV
+successors. `audio_embeds` is `[1, audio_tokens, text_width]`; the component
+does not perform waveform preprocessing or run the text decoder.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as
