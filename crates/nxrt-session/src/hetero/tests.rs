@@ -4544,21 +4544,18 @@ fn authored_compile_only_host_pin_can_use_an_ordinary_native_cpu() {
             .placement_control(control)
             .build()
     };
-    let pin = crate::RegionSelector::Nodes([expand].into());
-    let control = PlacementControl::new().pin_region(pin.clone(), EpId(1));
-    let shadowed = control.clone().phase_override(
-        crate::PhaseKind::General,
-        crate::PhasePlacementOverride {
-            pinned_regions: vec![(pin, EpId(0))],
-            ..Default::default()
-        },
-    );
-    let planner = PlacementPlanner::new(vec![
-        EpCandidate::from_provider(EpId(0), cpu.clone()),
-        EpCandidate::from_provider(EpId(1), head.clone()),
-    ])
-    .with_control(shadowed.clone());
-    assert!(!planner.authored_host_pin_requires_cover(&graph).unwrap());
+    let shadowed = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([expand].into()), EpId(1))
+        .phase_override(
+            crate::PhaseKind::General,
+            crate::PhasePlacementOverride {
+                pinned_regions: vec![(
+                    crate::RegionSelector::TopologicalSlice { start: 0, end: 1 },
+                    EpId(0),
+                )],
+                ..Default::default()
+            },
+        );
     let mut shadowed = build(shadowed).expect("the effective pin is to the ordinary CPU");
     assert!(
         !shadowed
@@ -4573,40 +4570,62 @@ fn authored_compile_only_host_pin_can_use_an_ordinary_native_cpu() {
         shadowed.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
         [0., 3.]
     );
-    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    let result = build(control);
-    if !crate::session_build::hetero_placement_env_enabled(true) {
-        let error = result
-            .err()
-            .expect("the pinned Host cannot cover Relu alone");
-        assert!(
-            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+    let workload = PlacementControl::new().pin_region(
+        crate::RegionSelector::Workload(nxrt_cost_model::WorkloadClass::ElementwiseOrNorm),
+        EpId(1),
+    );
+    let error = build(workload)
+        .err()
+        .expect("authored workload pins keep legacy placement");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot satisfy PlacementControl::pin_region(Workload")
+    );
+    assert_eq!(compiled.load(Ordering::SeqCst), 0);
+    for (index, selector) in [
+        crate::RegionSelector::TopologicalSlice { start: 0, end: 1 },
+        crate::RegionSelector::ValueRegion(x),
+        crate::RegionSelector::Nodes([expand].into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+        let result = build(PlacementControl::new().pin_region(selector, EpId(1)));
+        if !crate::session_build::hetero_placement_env_enabled(true) {
+            let error = result
+                .err()
+                .expect("the pinned Host cannot cover Relu alone");
+            assert!(
+                matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
                 if placement_summary.contains("no compatible closed Host offer")
                     && placement_summary.contains("ai.onnx::Relu")),
-            "{error}"
+                "{error}"
+            );
+            assert_eq!(compiled.load(Ordering::SeqCst), 0);
+            continue;
+        }
+        let mut session = result.expect("the requested Host pin requires a compiled split");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(expand, EpId(1)), (relu, EpId(0))])
         );
-        assert_eq!(compiled.load(Ordering::SeqCst), 0);
-        return;
+        assert_eq!(plan.transfers.len(), 1);
+        assert!(Arc::ptr_eq(session.exec.allocation_provider(), &cpu));
+        assert_eq!(session.graph().opset_import(""), Some(11));
+        assert!(
+            matches!(session.graph().node(expand).attr("axes"), Some(Attribute::Ints(axes)) if axes == &[0])
+        );
+        assert_eq!(session.graph().node(expand).inputs(), &[Some(x)]);
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+        assert_eq!(compiled.load(Ordering::SeqCst), index + 1);
+        let outputs = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(outputs[0].shape, [1, 2]);
+        assert_eq!(outputs[0].to_vec_f32(), [0., 3.]);
     }
-    let mut session = result.expect("the requested Host pin requires a compiled split");
-    let plan = session.heterogeneous_plan().unwrap();
-    assert!(plan.is_compiled_host_cover());
-    assert_eq!(
-        plan.node_placement,
-        HashMap::from([(expand, EpId(1)), (relu, EpId(0))])
-    );
-    assert_eq!(plan.transfers.len(), 1);
-    assert!(Arc::ptr_eq(session.exec.allocation_provider(), &cpu));
-    assert_eq!(session.graph().opset_import(""), Some(11));
-    assert!(
-        matches!(session.graph().node(expand).attr("axes"), Some(Attribute::Ints(axes)) if axes == &[0])
-    );
-    assert_eq!(session.graph().node(expand).inputs(), &[Some(x)]);
-    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
-    assert_eq!(compiled.load(Ordering::SeqCst), 1);
-    let outputs = session.run(&[("x", &input)]).unwrap();
-    assert_eq!(outputs[0].shape, [1, 2]);
-    assert_eq!(outputs[0].to_vec_f32(), [0., 3.]);
 }
 
 #[test]

@@ -35,9 +35,9 @@ leaves the graph as received after ingress. External plugins need no ABI change.
   Explicit placement can select closed covers on that authored source when
   the eligible Host providers are compile-only. Excluded standalone Host
   providers do not take part. On eligible flat standard Host graphs, an
-  effective source-node pin to a compile-only provider can also use a
-  compiler fork from an ordinary Host peer. Required private lowering does
-  not change the source imports.
+  node, value, or topological pin resolved against the original source can
+  require a compile-only provider and use a compiler fork from an ordinary
+  Host peer. Required private lowering does not change the source imports.
 - `opset_conversion=strict` requires `optimization=all`. The session checks
   conversion against the configured providers before placement and fails
   the build if it cannot complete the upgrade. Subsequent passes keep those
