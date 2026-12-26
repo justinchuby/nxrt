@@ -112,11 +112,15 @@ pub struct GridResidual {
     pub shortcut: Option<GridNormConv>,
 }
 
-pub struct DilatedSpatialGrid {
+pub struct DilatedSpatialBackbone {
     pub channels: usize,
     pub stem: Vec<GridNormConv>,
     pub trunk: Vec<GridResidual>,
     pub bridges: Vec<Vec<GridNormConv>>,
+}
+
+pub struct DilatedSpatialGrid {
+    pub backbone: DilatedSpatialBackbone,
     pub join: GridNormConv,
     pub refine: GridNormConv,
     pub output: GridConv,
@@ -124,6 +128,58 @@ pub struct DilatedSpatialGrid {
 
 impl DilatedSpatialGrid {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let (mut graph, input) = self.backbone.graph(limits)?;
+        let op = &mut graph.ops();
+        let hidden = self.backbone.trunk(op, input)?;
+        let features = self
+            .backbone
+            .bridges
+            .iter()
+            .map(|branch| bridge(op, branch, &hidden))
+            .collect::<Result<Vec<_>>>()?;
+        let args = features.iter().map(Input::Value).collect::<Vec<_>>();
+        let merged = op.onnx("Concat", &args, &[("axis", Attribute::Int(1))])?;
+        let joined = self.join.forward(op, &merged)?;
+        let refined = self.refine.forward(op, &joined)?;
+        let grid = self.output.forward(op, &refined)?;
+        graph.output("last_hidden_state", &grid)?;
+        graph.finish()
+    }
+}
+
+fn bridge(op: &mut OpBuilder<'_>, branch: &[GridNormConv], x: &Value) -> Result<Value> {
+    branch
+        .iter()
+        .try_fold(x.clone(), |y, layer| layer.forward(op, &y))
+}
+
+impl DilatedSpatialBackbone {
+    /// Stage 0 is the common residual trunk; later stages are independent bridges.
+    pub fn build(&self, limits: Limits, stages: &[usize]) -> Result<Graph> {
+        if stages.is_empty()
+            || stages.windows(2).any(|p| p[0] >= p[1])
+            || stages
+                .last()
+                .is_some_and(|&stage| stage > self.bridges.len())
+        {
+            return Err(MobiusError::InvalidArgument(
+                "dilated backbone needs nonempty, increasing feature stages within the available bridges".into(),
+            ));
+        }
+        let (mut graph, input) = self.graph(limits)?;
+        let hidden = self.trunk(&mut graph.ops(), input)?;
+        for &stage in stages {
+            let out = if stage == 0 {
+                hidden.clone()
+            } else {
+                bridge(&mut graph.ops(), &self.bridges[stage - 1], &hidden)?
+            };
+            graph.output(&format!("feature_map_{stage}"), &out)?;
+        }
+        graph.finish()
+    }
+
+    fn graph(&self, limits: Limits) -> Result<(GraphBuilder, Value)> {
         if self.channels == 0
             || self.stem.is_empty()
             || self.bridges.is_empty()
@@ -139,12 +195,15 @@ impl DilatedSpatialGrid {
             graph.symbol("height")?,
             graph.symbol("width")?,
         );
-        let mut x = graph.input(
+        let x = graph.input(
             "pixel_values",
             F32,
             vec![batch, self.channels.into(), rows, cols],
         )?;
-        let op = &mut graph.ops();
+        Ok((graph, x))
+    }
+
+    fn trunk(&self, op: &mut OpBuilder<'_>, mut x: Value) -> Result<Value> {
         for layer in &self.stem {
             x = layer.forward(op, &x)?;
         }
@@ -159,21 +218,6 @@ impl DilatedSpatialGrid {
             let y = op.add(&y, &residual)?;
             x = op.unary("Relu", &y)?;
         }
-        let features = self
-            .bridges
-            .iter()
-            .map(|branch| {
-                branch
-                    .iter()
-                    .try_fold(x.clone(), |y, layer| layer.forward(op, &y))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let args = features.iter().map(Input::Value).collect::<Vec<_>>();
-        let merged = op.onnx("Concat", &args, &[("axis", Attribute::Int(1))])?;
-        let joined = self.join.forward(op, &merged)?;
-        let refined = self.refine.forward(op, &joined)?;
-        let grid = self.output.forward(op, &refined)?;
-        graph.output("last_hidden_state", &grid)?;
-        graph.finish()
+        Ok(x)
     }
 }

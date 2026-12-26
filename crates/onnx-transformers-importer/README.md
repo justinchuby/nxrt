@@ -702,6 +702,11 @@ from original Float32 checkpoint tensors. Feed prepared Float32 NCHW
 output has two coordinate channels; each spatial dimension is the input
 dimension ceiling-divided by `grid_stride`. Preprocessing and image
 resampling are not part of the graph.
+`import_uvdoc_backbone_checkpoint` accepts a standalone backbone checkpoint
+and returns selected `feature_map_N` outputs. Stage 0 is the common
+residual trunk; each higher stage is an independent dilated bridge of the
+same trunk. The importer checks `out_indices` against `out_features` when
+both are present and does not execute unselected bridges.
 
 `import_cohere_compass_vision_checkpoint` composes the full Compass vision
 tower for a parent or standalone checkpoint. Feed flattened Float32
