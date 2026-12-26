@@ -35,7 +35,31 @@ pub fn import_cohere_asr_v2_boundary_checkpoint(
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let cfg = Config::parse(&bytes)?;
-    let alignment = serde_json::from_slice::<AlignmentConfig>(&bytes)
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let (layer, head) = bind_boundary(&bytes, &cfg, &source, options.graph_limits.max_nodes)?;
+    let graph = head
+        .build(cfg.encoder_config.num_mel_bins, options.graph_limits)
+        .context("build Cohere ASR v2 word-boundary logits")?;
+    let (artifact, weights) = bind_component(
+        "cohere_asr_v2_boundary",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedCohereAsrV2Boundary {
+        graph: artifact.into_parts().0,
+        weights,
+        encoder_layer: layer,
+    })
+}
+
+pub(super) fn bind_boundary(
+    bytes: &[u8],
+    cfg: &Config,
+    source: &AdmittedSafeTensors,
+    max_nodes: usize,
+) -> Result<(usize, FrameBoundary)> {
+    let alignment = serde_json::from_slice::<AlignmentConfig>(bytes)
         .context("read original Cohere ASR v2 boundary configuration")?
         .alignment_head_config;
     let enc = &cfg.encoder_config;
@@ -50,7 +74,7 @@ pub fn import_cohere_asr_v2_boundary_checkpoint(
             && layer < depth
             && kernel % 2 == 1
             && !alignment.word_boundary_dilations.is_empty()
-            && alignment.word_boundary_dilations.len() <= options.graph_limits.max_nodes,
+            && alignment.word_boundary_dilations.len() <= max_nodes,
         "Cohere ASR v2 boundary head needs the original alignment configuration, layer {layer} within depth {depth}, an odd kernel, and nonempty dilations within the graph budget"
     );
     let activation = match alignment.hidden_act.as_deref().unwrap_or("gelu") {
@@ -59,9 +83,8 @@ pub fn import_cohere_asr_v2_boundary_checkpoint(
             "unsupported Cohere ASR v2 boundary activation {other:?}; use the original GELU config"
         ),
     };
-    let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut roles = Roles::in_namespace(
-        &source,
+        source,
         "aux_ctc.boundary_head.",
         "enc_proj.weight",
         cfg.dtype()?,
@@ -101,26 +124,16 @@ pub fn import_cohere_asr_v2_boundary_checkpoint(
         "unexpected Cohere ASR v2 boundary tensor {:?}; restore the original boundary head",
         roles.source.keys().next()
     );
-    let graph = FrameBoundary {
-        encoder_projection: projection,
-        subframes,
-        mel_projection,
-        blocks,
-        activation,
-        classifier,
-        input_dtype: roles.dtype,
-    }
-    .build(enc.num_mel_bins, options.graph_limits)
-    .context("build Cohere ASR v2 word-boundary logits")?;
-    let (artifact, weights) = bind_component(
-        "cohere_asr_v2_boundary",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedCohereAsrV2Boundary {
-        graph: artifact.into_parts().0,
-        weights,
-        encoder_layer: layer,
-    })
+    Ok((
+        layer,
+        FrameBoundary {
+            encoder_projection: projection,
+            subframes,
+            mel_projection,
+            blocks,
+            activation,
+            classifier,
+            input_dtype: roles.dtype,
+        },
+    ))
 }
