@@ -61,6 +61,24 @@ pub struct KvRowRegion {
     required_rows: Option<NonZeroUsize>,
 }
 
+/// Only tensor readers proven by recognition can own the extent nodes.
+/// Collect in reader order so shared lengths enter a region exactly once.
+fn reader_extents(g: &Graph, contexts: &[ValueId]) -> Vec<NodeId> {
+    let mut seen = HashSet::new();
+    contexts
+        .iter()
+        .filter_map(|&id| {
+            let n = g.node(g.value(id).producer()?);
+            if n.op_type != "Attention" || n.inputs().len() != 7 {
+                return None;
+            }
+            recognize::full_lengths(g, n)
+        })
+        .flatten()
+        .filter(|&id| seen.insert(id))
+        .collect()
+}
+
 impl KvRowRegion {
     /// Probe an external tensor graph with an explicit caller binding.
     pub fn probe(g: &Graph, binding: KvBinding) -> Option<Self> {
@@ -223,7 +241,8 @@ impl KvRowRegion {
             Some(KvSource::Tensors([k, v])) if g.value(k).producer() == g.value(v).producer() => 0,
             Some(KvSource::Tensors(_)) => 2,
         };
-        if nodes.len() != append_nodes + reads.len()
+        let extents = reader_extents(g, &outputs[..reads.len()]);
+        if nodes.len() != append_nodes + reads.len() + extents.len()
             || inputs.len()
                 != past.len() + step.map_or(0, |s| s.len()) + query_ports.len() + mask_ports.len()
         {
