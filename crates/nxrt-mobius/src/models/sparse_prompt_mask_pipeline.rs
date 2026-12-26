@@ -63,6 +63,7 @@ pub fn build(
     prompts: &FourierSparsePrompts,
     mode: Option<SparsePrompts>,
     image_fourier: &Parameter,
+    no_memory: Option<&Parameter>,
     decoder: &TwoWayMaskDecoder,
     selection: MaskSelection,
     limits: Limits,
@@ -71,6 +72,11 @@ pub fn build(
     let mut graph = GraphBuilder::new(limits);
     graph.set_name("sparse_prompt_mask_pipeline");
     let [image, fine, middle] = prepared_image(&mut graph, prompts, decoder)?;
+    let image = if let Some(bias) = no_memory {
+        add_no_memory(&mut graph.ops(), &image, bias, prompts.width)?
+    } else {
+        image
+    };
     let [sparse, dense, positions] =
         MaskPrompts::Sparse(mode, image_fourier).embed(&mut graph, prompts, &image)?;
     decoder.finish(
@@ -154,18 +160,27 @@ pub fn build_from_pixels(
             prompts.grid_side
         )));
     }
-    let c = i64::try_from(prompts.width).map_err(|_| {
-        MobiusError::InvalidArgument("tracker hidden width exceeds ONNX Int64".into())
-    })?;
-    let bias = read_parameter(&mut op, no_memory, DataType::Float32)?;
-    let bias = op.reshape_to(&bias, &[1, c, 1, 1])?;
-    let image = op.add(&image, &bias)?;
+    let image = add_no_memory(&mut op, &image, no_memory, prompts.width)?;
     let [sparse, dense, positions] = mode.embed(&mut graph, prompts, &image)?;
     decoder.finish(
         graph,
         selection,
         [image, dense, positions, sparse, fine, middle],
     )
+}
+
+fn add_no_memory(
+    op: &mut crate::builder::OpBuilder<'_>,
+    image: &Value,
+    bias: &Parameter,
+    width: usize,
+) -> Result<Value> {
+    let c = i64::try_from(width).map_err(|_| {
+        MobiusError::InvalidArgument("tracker hidden width exceeds ONNX Int64".into())
+    })?;
+    let bias = read_parameter(op, bias, DataType::Float32)?;
+    let bias = op.reshape_to(&bias, &[1, c, 1, 1])?;
+    op.add(image, &bias)
 }
 
 fn validate(prompts: &FourierSparsePrompts, decoder: &TwoWayMaskDecoder) -> Result<()> {
