@@ -9,8 +9,8 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef,
     state::{
-        BoundKvRows, KvAttentionOptions, KvRowInputs, KvRowMask, KvRowRegion, KvScore, KvScoreKind,
-        KvVisibility,
+        BoundKvRows, KvAttentionOptions, KvQueryRow, KvRowInputs, KvRowMask, KvRowRegion, KvScore,
+        KvScoreKind, KvVisibility,
     },
     static_shape,
 };
@@ -40,7 +40,7 @@ struct RowReader {
 
 #[derive(Clone, Copy, PartialEq)]
 struct Policy {
-    masked: bool,
+    mask: Option<(DataType, usize)>,
     attention: KvAttentionOptions,
 }
 
@@ -52,16 +52,24 @@ impl Policy {
                 !rule.log_normalizer,
                 "the compiled replica cannot return log normalizers, use InvocationSession"
             );
-            ensure!(
-                matches!(rule.score, None | Some(KvScoreKind::SharedVisibility)),
-                "the compiled replica supports only head-shared Boolean masks, use InvocationSession for other score operands"
-            );
-            let masked = rule.score.is_some();
+            let heads = |shared| if shared { 1 } else { region.query_heads() };
+            let mask = match rule.score {
+                None => None,
+                Some(KvScoreKind::Visibility { shared_heads }) => {
+                    Some((DataType::Bool, heads(shared_heads)))
+                }
+                Some(KvScoreKind::Additive { shared_heads }) => {
+                    Some((DataType::Float32, heads(shared_heads)))
+                }
+                Some(kind) => anyhow::bail!(
+                    "the compiled replica cannot evaluate {kind:?}, use InvocationSession for computed score rules"
+                ),
+            };
             let mut attention = rule.attention;
             // The flattened query is always last in its own prefix. A length
             // plus a static left extent suffices even for different windows.
             // Explicit holes already intersect the window in Host staging.
-            attention.visibility = if masked {
+            attention.visibility = if mask.is_some() {
                 KvVisibility::default()
             } else {
                 KvVisibility {
@@ -70,7 +78,7 @@ impl Policy {
                     right: None,
                 }
             };
-            policies.push(Policy { masked, attention });
+            policies.push(Policy { mask, attention });
         }
         ensure!(
             !policies.is_empty(),
@@ -88,7 +96,7 @@ impl Policy {
 pub(super) enum Operand {
     Lengths,
     Query(usize),
-    Mask(usize),
+    Mask { index: usize, heads: usize },
 }
 
 pub(super) struct Staged {
@@ -98,7 +106,7 @@ pub(super) struct Staged {
 }
 
 impl Staged {
-    fn fill(&mut self, rows: &[BoundKvRows<'_>], base: usize, capacity: usize) -> Result<()> {
+    fn fill(&mut self, rows: &[BoundKvRows<'_>], base: usize) -> Result<()> {
         if matches!(self.source, Operand::Lengths) && base != 0 {
             return Ok(());
         }
@@ -117,25 +125,50 @@ impl Staged {
                     }
                 }
             }
-            Operand::Mask(index) => {
-                for (dst, row) in bytes.chunks_exact_mut(capacity).zip(rows) {
-                    let query = row.queries()[base + index];
-                    let (lo, hi) = nxrt_ep_api::attention_window::AttentionWindow::kv_range(
-                        query.options.visibility,
-                        row.prefix() + 1,
-                        1,
-                    );
-                    let KvScore::Mask(KvRowMask::Boolean(_, visible)) = query.score else {
-                        anyhow::bail!("expected Boolean key visibility, rebuild the paged reader");
-                    };
-                    dst[..lo].fill(0);
-                    dst[lo..hi].copy_from_slice(&visible[lo..hi]);
-                    dst[hi..].fill(0);
+            Operand::Mask { index, heads } => {
+                let row_bytes = bytes.len() / rows.len();
+                for (dst, row) in bytes.chunks_exact_mut(row_bytes).zip(rows) {
+                    fill_mask(dst, heads, row.prefix() + 1, row.queries()[base + index])?;
                 }
             }
         }
         Ok(())
     }
+}
+
+/// Write the intersection directly into the reusable binding. A symbolic
+/// head axis reserves all heads, but a token may provide one broadcast row.
+fn fill_mask(dst: &mut [u8], heads: usize, length: usize, query: KvQueryRow<'_>) -> Result<()> {
+    let (lo, hi) = nxrt_ep_api::attention_window::AttentionWindow::kv_range(
+        query.options.visibility,
+        length,
+        1,
+    );
+    let rows = dst.chunks_exact_mut(dst.len() / heads);
+    match query.score {
+        KvScore::Mask(KvRowMask::Boolean(_, visible)) => {
+            for (out, src) in rows.zip(visible.chunks_exact(length).cycle()) {
+                out[..lo].fill(0);
+                out[lo..hi].copy_from_slice(&src[lo..hi]);
+                out[hi..].fill(0);
+            }
+        }
+        KvScore::Mask(KvRowMask::Additive(_, bias)) => {
+            // Zero is neutral. Only -inf excludes future tokens, padding
+            // and expired keys, including on reuse after a longer prefix.
+            let hidden = f32::NEG_INFINITY.to_le_bytes();
+            for (out, src) in rows.zip(bias.chunks_exact(length).cycle()) {
+                let (words, _) = out.as_chunks_mut::<4>();
+                words[..lo].fill(hidden);
+                for (word, value) in words[lo..hi].iter_mut().zip(&src[lo..hi]) {
+                    *word = value.to_le_bytes();
+                }
+                words[hi..].fill(hidden);
+            }
+        }
+        _ => anyhow::bail!("expected a Boolean or FP32 mask, rebuild the paged reader"),
+    }
+    Ok(())
 }
 
 enum Storage {
@@ -418,7 +451,6 @@ impl RowReader {
         pending: &mut [PendingPagedChunk],
     ) -> Result<ReplicaWrites> {
         let session = &mut self.session;
-        let capacity = self.capacity;
         let heads = rows[0].region().query_heads();
         // Flatten queries onto the graph batch axis. Repeat only the table
         // references. Replica placement deduplicates the physical pages.
@@ -450,7 +482,7 @@ impl RowReader {
                 chunk.ticket.ensure_active()?;
             }
             for port in &mut self.staging {
-                port.fill(rows, base, capacity)?;
+                port.fill(rows, base)?;
             }
             let result;
             let failure = || {
@@ -554,7 +586,7 @@ fn reader_graph(
                 vec![blocks, size, kv, width],
             )
         });
-    let lengths = policies.iter().any(|p| !p.masked).then(|| {
+    let lengths = policies.iter().any(|p| p.mask.is_none()).then(|| {
         ports.stages.push(Operand::Lengths);
         input("lengths".into(), DataType::Int64, vec![batch])
     });
@@ -570,13 +602,9 @@ fn reader_graph(
                 vec![batch, heads, 1, layer.key_width],
             )
         });
-        let mask = policy.masked.then(|| {
-            ports.stages.push(Operand::Mask(i));
-            input(
-                port_name("mask", i),
-                DataType::Bool,
-                vec![batch, 1, 1, time],
-            )
+        let mask = policy.mask.map(|(dtype, heads)| {
+            ports.stages.push(Operand::Mask { index: i, heads });
+            input(port_name("mask", i), dtype, vec![batch, heads, 1, time])
         });
         readers.push((q, mask, policy.attention));
     }

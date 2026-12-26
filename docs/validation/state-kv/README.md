@@ -725,6 +725,15 @@ The extra context binding costs 32 bytes here. The binding budget
 includes pages and the block table, excluding provider packing and
 workspace. These figures do not establish a latency improvement.
 
+The same fixture compares two explicit readers with sequential CPU
+attention on a fork. It alternates broadcast and per-head inputs across
+tokens and calls, including fully hidden heads. A large positive bias
+outside the second query's window must have no effect. Per two-query
+dispatch the Boolean input uses 128 bytes. The FP32 bias uses 256 bytes
+with a declared singleton head axis and 512 with a symbolic axis. The
+binding totals are 1,264 and 1,520 bytes respectively. Both limits admit
+the reader and one byte less fails. These counts include no length port.
+
 Use the Metal environment and lock above, with timing disabled. Repeat the
 first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control.
 
