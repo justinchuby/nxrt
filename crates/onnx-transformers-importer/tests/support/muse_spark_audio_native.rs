@@ -1,7 +1,6 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear};
 use half::bf16;
-use nxrt_ir::DataType;
-use nxrt_metadata::{LiteralValue, ScalarValue, TensorDimension};
+use nxrt_ir::{DataType, Dim, state::NativeStateGraph};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_muse_spark_audio_checkpoint};
 use serde_json::json;
@@ -267,7 +266,13 @@ fn muse_spark_audio_preserves_waveform_features_and_chronological_chunk_history(
         assert!(stateless.artifact.state_groups().is_empty());
         let graph = streaming.artifact.graph();
         assert_eq!(graph.opset_import(""), Some(29));
-        assert!(graph.nodes().values().all(|n| n.is_default_domain()));
+        assert!(streaming.artifact.state_groups().is_empty());
+        assert!(graph.model_metadata_props.is_empty());
+        let flat = NativeStateGraph::new(graph.clone(), &[])
+            .unwrap()
+            .lower()
+            .unwrap();
+        assert!(flat.graph.nodes().values().all(|n| n.is_default_domain()));
         assert!(
             streaming
                 .weights
@@ -295,13 +300,46 @@ fn muse_spark_audio_preserves_waveform_features_and_chronological_chunk_history(
             .map(|p| reference(&fixture, p, dtype))
             .collect();
         let all: Vec<_> = trace.iter().flat_map(|b| b.rows.iter().copied()).collect();
-        let ports: Vec<_> = streaming
-            .artifact
-            .state_groups()
+        // The tensor session receives exactly the projected fields from the
+        // source ports. Keep the per-stage correspondence explicit.
+        let projected = |name: &str, ids: &[nxrt_ir::ValueId]| {
+            let id = *ids
+                .iter()
+                .find(|&&id| graph.value(id).name.as_deref() == Some(name))
+                .unwrap();
+            let spec = flat.plan.schema().bundle_spec(id).unwrap();
+            let [field] = spec.fields.as_slice() else {
+                panic!("expected one history field")
+            };
+            assert_eq!(field.name, "history");
+            assert_eq!(field.dtype, dtype);
+            let shape = field
+                .shape
+                .iter()
+                .map(|&d| match d {
+                    Dim::Symbolic(_) => BATCH,
+                    Dim::Static(n) => n,
+                })
+                .collect::<Vec<_>>();
+            let &[port] = flat.bundle_ports[&id].as_slice() else {
+                panic!("expected one projection")
+            };
+            (flat.graph.value(port).name.clone().unwrap(), shape)
+        };
+        let ports = WIDTH
             .iter()
-            .flat_map(|g| &g.ports)
-            .collect();
-        assert_eq!(ports.len(), WIDTH.len());
+            .enumerate()
+            .map(|(stage, &width)| {
+                let (input, shape) = projected(&format!("past_waveform.{stage}.0"), graph.inputs());
+                let (output, successor) =
+                    projected(&format!("present_waveform.{stage}.0"), graph.outputs());
+                assert_eq!(shape, [BATCH, width, KERNEL - 1]);
+                assert_eq!(successor, shape);
+                (input, output, shape)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(graph.inputs().len(), ports.len() + 1);
+        assert_eq!(graph.outputs().len(), ports.len() + 1);
         for optimization in ["none", "all"] {
             let make_session = |graph, weights| {
                 InferenceSession::builder()
@@ -320,25 +358,10 @@ fn muse_spark_audio_preserves_waveform_features_and_chronological_chunk_history(
             let y = plain.run(&[("input_values", &input)]).unwrap();
             assert_eq!(y[0].shape, [BATCH, 4, OUTPUT]);
             close(&y[0], &all, dtype);
-            let mut session = make_session(graph.clone(), streaming.weights.clone());
+            let mut session = make_session(flat.graph.clone(), streaming.weights.clone());
             let mut carries: Vec<_> = ports
                 .iter()
-                .map(|p| {
-                    let init = p.initializer.as_ref().unwrap();
-                    assert_eq!(init.value, LiteralValue::Scalar(ScalarValue::Float(0.)));
-                    let shape: Vec<_> = init
-                        .contract
-                        .shape
-                        .iter()
-                        .map(|d| match d {
-                            TensorDimension::Symbol(_) => BATCH,
-                            TensorDimension::Fixed(d) => usize::try_from(*d).unwrap(),
-                            _ => panic!("unexpected waveform history shape: {d:?}"),
-                        })
-                        .collect();
-                    let zero = vec![0.; shape.iter().product()];
-                    Tensor::from_raw(dtype, shape, &encode(&zero, dtype)).unwrap()
-                })
+                .map(|(_, _, shape)| Tensor::zeros(dtype, shape.clone()).unwrap())
                 .collect();
             let mut start = 0;
             for samples in [6, 12, 6] {
@@ -354,7 +377,7 @@ fn muse_spark_audio_preserves_waveform_features_and_chronological_chunk_history(
                         ports
                             .iter()
                             .zip(&carries)
-                            .map(|(p, t)| (p.input.as_str(), t)),
+                            .map(|((input, _, _), t)| (input.as_str(), t)),
                     )
                     .collect();
                 let out = session.run(&inputs).unwrap();
@@ -372,7 +395,7 @@ fn muse_spark_audio_preserves_waveform_features_and_chronological_chunk_history(
                 assert_eq!(hidden.shape, [BATCH, samples / 6, OUTPUT]);
                 close(hidden, &expected, dtype);
                 for (stage, (&width, span)) in WIDTH.iter().zip([2, 6]).enumerate() {
-                    let state = &named[format!("present_waveform.{stage}.0").as_str()];
+                    let state = &named[ports[stage].1.as_str()];
                     assert_eq!(state.shape, [BATCH, width, KERNEL - 1]);
                     let raw_tail: Vec<_> = trace
                         .iter()
@@ -390,7 +413,7 @@ fn muse_spark_audio_preserves_waveform_features_and_chronological_chunk_history(
                 }
                 carries = ports
                     .iter()
-                    .map(|p| named[p.output.as_str()].clone())
+                    .map(|(_, output, _)| named[output.as_str()].clone())
                     .collect();
                 start = end;
             }

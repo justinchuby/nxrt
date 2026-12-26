@@ -795,8 +795,8 @@ impl NemoChonk {
         for (state, next) in outputs {
             match (state, next) {
                 (LayerPast::Gdp { conv, delta }, LayerNext::Gdp(next_conv, next_delta)) => {
-                    graph.conv_history_output(&conv, &next_conv)?;
-                    graph.recurrent_state_output(&delta, &next_delta)?;
+                    graph.tensor_conv_history_output(&conv, &next_conv)?;
+                    graph.tensor_recurrent_state_output(&delta, &next_delta)?;
                 }
                 (LayerPast::Mqa(mqa), LayerNext::Mqa(cache, indexer)) => {
                     mqa.bind(&mut graph, &cache, indexer)?;

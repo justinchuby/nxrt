@@ -645,7 +645,7 @@ impl HybridBackbone {
         for state in &input.states {
             match &state.mixer {
                 MixerState::GatedDelta(s) => {
-                    let (history, matrix) = s.operands();
+                    let (history, matrix) = s.operands()?;
                     op.type_info(history)?;
                     op.type_info(matrix)?;
                 }
@@ -690,7 +690,7 @@ impl HybridBackbone {
         for (layer, state) in self.layers.iter().zip(&input.states) {
             match (&layer.mixer.inner, &state.mixer) {
                 (Mixer::GatedDelta { module, config }, MixerState::GatedDelta(state)) => {
-                    let (history, matrix) = state.operands();
+                    let (history, matrix) = state.operands()?;
                     tensor(
                         history,
                         DataType::Float32,

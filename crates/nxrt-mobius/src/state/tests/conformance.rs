@@ -241,9 +241,10 @@ fn audio_convolution_and_linear_recurrence_match_chronological_oracle() {
             .unwrap();
         let conv_names = names("conv", "history", "present_history");
         let history = if module {
-            conv.history_input(&mut g, conv_names, 1.into()).unwrap()
+            conv.tensor_history_input(&mut g, conv_names, 1.into())
+                .unwrap()
         } else {
-            g.conv_history_input(
+            g.tensor_conv_history_input(
                 conv_names,
                 ConvHistorySpec {
                     batch: 1.into(),
@@ -256,7 +257,7 @@ fn audio_convolution_and_linear_recurrence_match_chronological_oracle() {
             .unwrap()
         };
         let state = g
-            .recurrent_state_input(
+            .tensor_recurrent_state_input(
                 names("matrix", "matrix", "present_matrix"),
                 RecurrentStateSpec {
                     batch: 1.into(),
@@ -299,8 +300,10 @@ fn audio_convolution_and_linear_recurrence_match_chronological_oracle() {
         if let Some(trajectory) = &result.trajectory {
             g.output("trace", trajectory).unwrap();
         }
-        g.conv_history_output(&history, &next_history).unwrap();
-        g.recurrent_state_output(&state, &result.next).unwrap();
+        g.tensor_conv_history_output(&history, &next_history)
+            .unwrap();
+        g.tensor_recurrent_state_output(&state, &result.next)
+            .unwrap();
         let (mut graph, groups) = g.finish_component().unwrap().into_parts();
         assert_eq!(groups.len(), 2);
         assert_replacement(&groups[0]);
@@ -794,6 +797,121 @@ fn stochastic_denoising_advances_explicit_stream_and_replays_checkpoint() {
 }
 
 #[test]
+fn a_history_cannot_cross_tensor_and_native_bindings() -> Result<()> {
+    let mut g = builder();
+    let conv = CausalDepthwiseConv::new(
+        Parameter::new(TensorBinding {
+            name: "taps".into(),
+            storage_dtype: DataType::Float32,
+            storage_shape: vec![1, 1, 1],
+            logical_shape: vec![1, 1, 1],
+            packed_format: None,
+        }),
+        None,
+        DataType::Float32,
+        ShortConvActivation::None,
+        1,
+    )?;
+    let x = g.input(
+        "chunk",
+        DataType::Float32,
+        vec![1.into(), 1.into(), 2.into()],
+    )?;
+    let history = conv.history_input(&mut g, "raw", 1.into())?;
+    let explicit =
+        conv.tensor_history_input(&mut g, names("external", "samples", "tail"), 1.into())?;
+    let (filtered, next) = conv.forward_with_history(&mut g.ops(), &x, &history)?;
+    let (_, tensor_next) = conv.forward_with_history(&mut g.ops(), &x, &explicit)?;
+    assert!(g.conv_history_output("invalid", &tensor_next).is_err());
+    assert!(g.tensor_conv_history_output(&explicit, &next).is_err());
+    assert!(g.conv_history_output("invalid", &history).is_err());
+    let (_, last) = conv.forward_with_history(&mut g.ops(), &filtered, &next)?;
+    g.conv_history_output("final", &last)?;
+    g.tensor_conv_history_output(&explicit, &tensor_next)?;
+    let (graph, groups) = g.finish_component()?.into_parts();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "external");
+    let plan = nxrt_ir::state::native_schema(&graph).unwrap();
+    let root = graph.inputs()[1];
+    assert_eq!(plan.version(graph.outputs()[0]).unwrap().root, root);
+    assert_eq!(
+        plan.bundle_spec(root).unwrap().fields[0].shape,
+        vec![1.into(), 1.into(), 0.into()]
+    );
+    Ok(())
+}
+
+#[test]
+fn sequence_fields_reject_incompatible_geometry() -> Result<()> {
+    let mut g = builder();
+    let matrix = RecurrentStateSpec {
+        batch: 1.into(),
+        heads: nz(1),
+        key_width: nz(1),
+        value_width: nz(2),
+        dtype: DataType::Float32,
+    };
+    assert!(
+        g.recurrent_state_input(
+            "matrix",
+            RecurrentStateSpec {
+                dtype: DataType::Int32,
+                ..matrix
+            }
+        )
+        .is_err()
+    );
+    let state = g.recurrent_state_input("matrix", matrix)?;
+    let x = g.input("x", DataType::Float32, vec![1.into(); 3])?;
+    assert!(
+        g.ops()
+            .linear_attention(
+                LinearAttentionInputs {
+                    query: &x,
+                    key: &x,
+                    value: &x,
+                    update: LinearAttentionUpdate::Linear
+                },
+                &state,
+                LinearAttentionOptions {
+                    query_heads: nz(1),
+                    key_heads: nz(1),
+                    value_heads: None,
+                    scale: 1.,
+                    trajectory: false
+                }
+            )
+            .is_err()
+    );
+    let history = ConvHistorySpec {
+        batch: 1.into(),
+        channels: nz(1),
+        kernel: nz(3),
+        dilation: nz(2),
+        dtype: DataType::Float32,
+    };
+    assert!(
+        g.conv_history_input(
+            "history",
+            ConvHistorySpec {
+                kernel: nz(usize::MAX),
+                dilation: nz(usize::MAX),
+                ..history
+            }
+        )
+        .is_err()
+    );
+    let history = g.conv_history_input("history", history)?;
+    let wrong = constant(&mut g.ops(), &[1, 1, 2], &[1., 1.]);
+    assert!(
+        g.ops()
+            .causal_conv(&x, &history, &wrong, None, ShortConvActivation::None)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn narrow_linear_attention_output_does_not_round_the_recurrence_or_cut() {
     let mut g = builder();
     let time = g.symbol("time").unwrap();
@@ -805,7 +923,7 @@ fn narrow_linear_attention_output_does_not_round_the_recurrence_or_cut() {
         .unwrap();
     let state = g
         .recurrent_state_input(
-            names("matrix", "matrix", "next_matrix"),
+            "matrix",
             RecurrentStateSpec {
                 batch: 1.into(),
                 heads: nz(1),
@@ -839,8 +957,9 @@ fn narrow_linear_attention_output_does_not_round_the_recurrence_or_cut() {
     g.output("readout", &result.output).unwrap();
     g.output("cut", result.trajectory.as_ref().unwrap())
         .unwrap();
-    g.recurrent_state_output(&state, &result.next).unwrap();
-    let mut session = session(g.finish_component().unwrap().into_parts().0);
+    g.recurrent_state_output("next_matrix", &result.next)
+        .unwrap();
+    let mut session = session(export_carry(g, 1, ""));
     let run = |s: &mut InferenceSession, n, past: &Tensor| {
         s.run(&[
             ("qk", &float(&[1, n, 1], &vec![1.; n])),
@@ -930,7 +1049,7 @@ fn speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws() -> Result<
     let past = g.symbol("past")?;
     let t = g.symbol("tokens")?;
     let kv = g.kv_input("kv", 0, spec(), past)?;
-    let matrix = g.recurrent_state_input(
+    let matrix = g.tensor_recurrent_state_input(
         names("linear", "m", "next_m"),
         RecurrentStateSpec {
             batch: 1.into(),
@@ -976,20 +1095,20 @@ fn speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws() -> Result<
     g.output("linear_output", &linear.output)?;
     g.kv_output(&kv, &next)?;
     assert!(
-        g.recurrent_state_output(&matrix, &matrix)
+        g.tensor_recurrent_state_output(&matrix, &matrix)
             .unwrap_err()
             .to_string()
             .contains("successor")
     );
     assert!(
-        g.recurrent_state_output(&linear.next, &linear.next)
+        g.tensor_recurrent_state_output(&linear.next, &linear.next)
             .unwrap_err()
             .to_string()
             .contains("original input")
     );
-    g.recurrent_state_output(&matrix, &linear.next)?;
+    g.tensor_recurrent_state_output(&matrix, &linear.next)?;
     assert!(
-        g.recurrent_state_output(&matrix, &linear.next)
+        g.tensor_recurrent_state_output(&matrix, &linear.next)
             .unwrap_err()
             .to_string()
             .contains("feedback producer")

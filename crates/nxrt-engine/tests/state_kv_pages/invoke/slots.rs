@@ -447,3 +447,6 @@ mod hidden;
 
 #[path = "slots/framing.rs"]
 mod framing;
+
+#[path = "slots/sequence.rs"]
+mod sequence;

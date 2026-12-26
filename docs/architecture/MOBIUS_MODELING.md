@@ -284,8 +284,8 @@ together, where they go and what the runtime may do with them.
 | Example | Operator or subgraph | State contract across calls |
 |---|---|---|
 | LSTM | Gates and cell equations | H and C share one [opaque successor](STATE_OPERATORS.md#forward-recurrent-state) |
-| Linear attention | Matrix update and readout | Matrix port, shape recurrence and seed |
-| Causal convolution | Kernel and dilation determine history width | Actual history tensor and replacement |
+| Linear attention | Matrix update and readout | One [matrix](STATE_OPERATORS.md#linear-attention-and-causal-convolution) with invariant geometry |
+| Causal convolution | Kernel and dilation determine history width | Chronological raw input history, including zero width |
 | Philox | Counter advancement and word order | [Versioned stream](STATE_OPERATORS.md#stochastic-workloads) with one caller-supplied UINT32[6] field |
 | Audio framing | Hop, padding and end-of-stream logic | Overlap, cursor, origin and EOS form one [checkpoint](STATE_OPERATORS.md#stream-checkpoints) |
 | Sliding KV | Mask and position calculation | Optional `retention` describes the window and pinned prefix |

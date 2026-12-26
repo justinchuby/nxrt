@@ -1535,13 +1535,13 @@ impl DsaMhcDecoder {
                 Feedback::Kv(input, next) => graph.kv_output(input, &next)?,
                 Feedback::Kda(input, next) => {
                     for (past, present) in input.convolution.iter().zip(&next.convolution) {
-                        graph.conv_history_output(past, present)?;
+                        graph.tensor_conv_history_output(past, present)?;
                     }
-                    graph.recurrent_state_output(&input.matrix, &next.matrix)?;
+                    graph.tensor_recurrent_state_output(&input.matrix, &next.matrix)?;
                 }
                 Feedback::Mamba2(input, next) => {
-                    graph.conv_history_output(&input.convolution, &next.convolution)?;
-                    graph.recurrent_state_output(&input.recurrent, &next.recurrent)?;
+                    graph.tensor_conv_history_output(&input.convolution, &next.convolution)?;
+                    graph.tensor_recurrent_state_output(&input.recurrent, &next.recurrent)?;
                 }
             }
         }

@@ -9,7 +9,7 @@ use crate::{
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Value},
     component::{ComponentArtifact, LinearWeights, TensorBinding},
     nn::{Activation, ShortConvActivation, read_parameter},
-    state::{ConvHistorySpec, StateNames, emit_causal_conv},
+    state::{ConvHistorySpec, emit_causal_conv},
 };
 use nxrt_ir::DataType;
 use std::{collections::BTreeMap, num::NonZeroUsize};
@@ -91,11 +91,7 @@ impl PatchAudioEncoder {
                 let name = format!("waveform_conv.{i}.{j}");
                 let history = if streaming && self.kernel.get() > 1 {
                     Some(graph.conv_history_input(
-                        StateNames {
-                            group: &name,
-                            input: &format!("past_waveform.{i}.{j}"),
-                            output: &format!("present_waveform.{i}.{j}"),
-                        },
+                        &format!("past_waveform.{i}.{j}"),
                         ConvHistorySpec {
                             batch,
                             channels: stage.width,
@@ -143,8 +139,8 @@ impl PatchAudioEncoder {
                     Ok((op.add(&x, &update)?, next))
                 })?;
                 x = out;
-                if let (Some(history), Some(next)) = (history, next) {
-                    graph.conv_history_output(&history, &next)?;
+                if let Some(next) = next {
+                    graph.conv_history_output(&format!("present_waveform.{i}.{j}"), &next)?;
                 }
             }
         }

@@ -337,7 +337,7 @@ impl GatedDeltaMixer {
         valid_prefix: Option<GatedDeltaValidPrefix<'_>>,
         record_trajectory: bool,
     ) -> Result<GatedDeltaMixerStep> {
-        let (history, matrix) = state.operands();
+        let (history, matrix) = state.operands()?;
         self.validate_inputs(op, &hidden, Some(history), Some(matrix))?;
         let step = self.forward_step(
             op,

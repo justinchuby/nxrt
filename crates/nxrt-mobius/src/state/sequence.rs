@@ -1,7 +1,7 @@
 mod qsa;
 pub(crate) use qsa::{CompressionTail, PooledKeyTable, QsaIndexHistory};
 
-use super::{Edge, Port, group, invalid};
+use super::{BundleField, BundleSpec, Edge, Port, StateBundle, group, invalid};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, OpBuilder, Value},
@@ -234,6 +234,72 @@ fn compute_dtype(dtype: DataType) -> Result<()> {
     }
 }
 
+/// The operator is independent of how a caller exposes its one field.
+/// Only explicit tensor contracts may split fields from a larger tuple.
+#[derive(Clone, Debug)]
+enum SequenceEdge {
+    Native(StateBundle),
+    Tensor(Edge<1>),
+}
+
+impl SequenceEdge {
+    fn native(&self) -> Result<&StateBundle> {
+        match self {
+            Self::Native(state) => Ok(state),
+            Self::Tensor(_) => Err(invalid(
+                "tensor feedback requires binding the declared input to its successor, use the tensor output API",
+            )),
+        }
+    }
+
+    fn tensor(&self) -> Result<&Edge<1>> {
+        match self {
+            Self::Tensor(edge) => Ok(edge),
+            Self::Native(_) => Err(invalid(
+                "opaque state has no tensor feedback binding, expose the successor on a named state output",
+            )),
+        }
+    }
+
+    fn read(&self, op: &mut OpBuilder<'_>) -> Result<Value> {
+        match self {
+            Self::Native(state) => {
+                let [value]: [Value; 1] = state
+                    .read(op)?
+                    .try_into()
+                    .map_err(|_| invalid("sequence state requires a single field"))?;
+                Ok(value)
+            }
+            Self::Tensor(edge) => {
+                op.builder.check_write(edge)?;
+                Ok(edge.values[0].clone())
+            }
+        }
+    }
+
+    fn replace(&self, op: &mut OpBuilder<'_>, value: Value) -> Result<Self> {
+        Ok(match self {
+            Self::Native(state) => {
+                Self::Native(state.replace(op, &[(&state.spec().fields[0].name, &value)])?)
+            }
+            Self::Tensor(edge) => Self::Tensor(edge.successor([value])),
+        })
+    }
+}
+
+fn sequence_port(field: BundleField, names: StateNames<'_>, layer: Option<usize>) -> Port {
+    let mut port = fixed_port(
+        names.input,
+        names.output,
+        field.dtype,
+        field.shape,
+        Some(0),
+        Some(ScalarValue::Float(0.)),
+    );
+    port.layer = layer;
+    port
+}
+
 /// Float recurrence matrix `[B,Hv,Dk,Dv]`. State storage precision does not
 /// change the Float32 arithmetic inside one LinearAttention invocation.
 #[derive(Clone, Copy, Debug)]
@@ -246,26 +312,25 @@ pub struct RecurrentStateSpec {
 }
 
 #[derive(Clone, Debug)]
-pub struct RecurrentState(Edge<1>);
+pub struct RecurrentState(SequenceEdge);
 
 impl RecurrentStateSpec {
-    fn port(self, names: StateNames<'_>, layer: Option<usize>) -> Result<Port> {
+    fn field(self) -> Result<BundleField> {
         compute_dtype(self.dtype)?;
-        let mut port = fixed_port(
-            names.input,
-            names.output,
-            self.dtype,
-            vec![
+        Ok(BundleField {
+            name: "matrix".into(),
+            dtype: self.dtype,
+            shape: vec![
                 self.batch,
                 self.heads.get().into(),
                 self.key_width.get().into(),
                 self.value_width.get().into(),
             ],
-            Some(0),
-            Some(ScalarValue::Float(0.)),
-        );
-        port.layer = layer;
-        Ok(port)
+        })
+    }
+
+    fn port(self, names: StateNames<'_>, layer: Option<usize>) -> Result<Port> {
+        Ok(sequence_port(self.field()?, names, layer))
     }
 }
 
@@ -340,22 +405,21 @@ impl ConvHistorySpec {
         history_width(self.kernel.get(), self.dilation.get())
     }
 
-    fn port(self, names: StateNames<'_>, layer: Option<usize>) -> Result<Port> {
+    fn field(self) -> Result<BundleField> {
         compute_dtype(self.dtype)?;
-        let mut port = fixed_port(
-            names.input,
-            names.output,
-            self.dtype,
-            vec![
+        Ok(BundleField {
+            name: "history".into(),
+            dtype: self.dtype,
+            shape: vec![
                 self.batch,
                 self.channels.get().into(),
                 self.history_width()?.into(),
             ],
-            Some(0),
-            Some(ScalarValue::Float(0.)),
-        );
-        port.layer = layer;
-        Ok(port)
+        })
+    }
+
+    fn port(self, names: StateNames<'_>, layer: Option<usize>) -> Result<Port> {
+        Ok(sequence_port(self.field()?, names, layer))
     }
 }
 
@@ -369,7 +433,7 @@ pub(crate) fn history_width(kernel: usize, dilation: usize) -> Result<usize> {
 /// Chronological raw samples `[B,C,dilation*(K-1)]`, independent of output activation.
 #[derive(Clone, Debug)]
 pub struct ConvHistory {
-    edge: Edge<1>,
+    edge: SequenceEdge,
     spec: ConvHistorySpec,
 }
 
@@ -391,7 +455,7 @@ pub struct PleState {
 impl PleState {
     fn tuple(&self) -> Result<Edge<2>> {
         let tokens = &self.tokens.edge;
-        let conv = &self.convolution.edge;
+        let conv = self.convolution.edge.tensor()?;
         if tokens.anchor != conv.anchor || tokens.is_input != conv.is_input {
             return Err(invalid(
                 "PLE feedback requires token and convolution histories from the same declaration; supply both inputs or both successors",
@@ -478,14 +542,17 @@ pub struct MambaState {
 fn feedback_operands<'a>(
     conv: &'a ConvHistory,
     recurrent: &'a RecurrentState,
-) -> (&'a Value, &'a Value) {
-    (&conv.edge.values[0], &recurrent.0.values[0])
+) -> Result<(&'a Value, &'a Value)> {
+    Ok((
+        &conv.edge.tensor()?.values[0],
+        &recurrent.0.tensor()?.values[0],
+    ))
 }
 
 fn feedback_tuple(conv: &ConvHistory, recurrent: &RecurrentState, mixer: &str) -> Result<Edge<2>> {
-    let (history, matrix) = feedback_operands(conv, recurrent);
-    let conv = &conv.edge;
-    let recurrent = &recurrent.0;
+    let conv = conv.edge.tensor()?;
+    let recurrent = recurrent.0.tensor()?;
+    let [history, matrix] = [&conv.values[0], &recurrent.values[0]];
     if conv.anchor != recurrent.anchor || conv.is_input != recurrent.is_input {
         return Err(invalid(format!(
             "{mixer} feedback requires convolution and recurrence from the same declaration; supply both inputs or both successors"
@@ -495,7 +562,7 @@ fn feedback_tuple(conv: &ConvHistory, recurrent: &RecurrentState, mixer: &str) -
 }
 
 impl GatedDeltaState {
-    pub(crate) fn operands(&self) -> (&Value, &Value) {
+    pub(crate) fn operands(&self) -> Result<(&Value, &Value)> {
         feedback_operands(&self.convolution, &self.recurrent)
     }
 
@@ -505,7 +572,7 @@ impl GatedDeltaState {
 }
 
 impl MambaState {
-    pub(crate) fn operands(&self) -> (&Value, &Value) {
+    pub(crate) fn operands(&self) -> Result<(&Value, &Value)> {
         feedback_operands(&self.convolution, &self.recurrent)
     }
 
@@ -527,7 +594,9 @@ impl ConvHistory {
         dilation: NonZeroUsize,
         dtype: DataType,
     ) -> Result<()> {
-        op.builder.check_write(&self.edge)?;
+        if let SequenceEdge::Tensor(edge) = &self.edge {
+            op.builder.check_write(edge)?;
+        }
         if self.spec.channels.get() != channels
             || self.spec.kernel.get() != kernel
             || self.spec.dilation != dilation
@@ -583,7 +652,28 @@ impl GraphBuilder {
         self.bind(&input.edge, &next.0)
     }
 
+    /// A metadata-free checkpoint. The caller supplies the initial value.
     pub fn recurrent_state_input(
+        &mut self,
+        name: &str,
+        spec: RecurrentStateSpec,
+    ) -> Result<RecurrentState> {
+        let edge = SequenceEdge::Native(self.bundle_input(
+            name,
+            BundleSpec {
+                schema: "pkg.nxrt.linear_attention.bhkv.v1".into(),
+                fields: vec![spec.field()?],
+            },
+        )?);
+        Ok(RecurrentState(edge))
+    }
+
+    pub fn recurrent_state_output(&mut self, name: &str, next: &RecurrentState) -> Result<()> {
+        self.bundle_output(name, next.0.native()?)
+    }
+
+    /// Declare an explicit tensor feedback contract for a tensor workflow.
+    pub fn tensor_recurrent_state_input(
         &mut self,
         names: StateNames<'_>,
         spec: RecurrentStateSpec,
@@ -599,18 +689,35 @@ impl GraphBuilder {
     ) -> Result<RecurrentState> {
         let group = replacement(names.group);
         self.declare(group, [spec.port(names, layer)?])
-            .map(RecurrentState)
+            .map(|edge| RecurrentState(SequenceEdge::Tensor(edge)))
     }
 
-    pub fn recurrent_state_output(
+    pub fn tensor_recurrent_state_output(
         &mut self,
         input: &RecurrentState,
         next: &RecurrentState,
     ) -> Result<()> {
-        self.bind(&input.0, &next.0)
+        self.bind(input.0.tensor()?, next.0.tensor()?)
     }
 
-    pub fn conv_history_input(
+    /// A metadata-free checkpoint. The caller supplies the initial value.
+    pub fn conv_history_input(&mut self, name: &str, spec: ConvHistorySpec) -> Result<ConvHistory> {
+        let edge = SequenceEdge::Native(self.bundle_input(
+            name,
+            BundleSpec {
+                schema: "pkg.nxrt.causal_conv.bct.v1".into(),
+                fields: vec![spec.field()?],
+            },
+        )?);
+        Ok(ConvHistory { edge, spec })
+    }
+
+    pub fn conv_history_output(&mut self, name: &str, next: &ConvHistory) -> Result<()> {
+        self.bundle_output(name, next.edge.native()?)
+    }
+
+    /// Declare an explicit tensor feedback contract for a tensor workflow.
+    pub fn tensor_conv_history_input(
         &mut self,
         names: StateNames<'_>,
         spec: ConvHistorySpec,
@@ -626,11 +733,18 @@ impl GraphBuilder {
     ) -> Result<ConvHistory> {
         let group = replacement(names.group);
         let edge = self.declare(group, [spec.port(names, layer)?])?;
-        Ok(ConvHistory { edge, spec })
+        Ok(ConvHistory {
+            edge: SequenceEdge::Tensor(edge),
+            spec,
+        })
     }
 
-    pub fn conv_history_output(&mut self, input: &ConvHistory, next: &ConvHistory) -> Result<()> {
-        self.bind(&input.edge, &next.edge)
+    pub fn tensor_conv_history_output(
+        &mut self,
+        input: &ConvHistory,
+        next: &ConvHistory,
+    ) -> Result<()> {
+        self.bind(input.edge.tensor()?, next.edge.tensor()?)
     }
 
     pub(crate) fn declare_ple_state(
@@ -676,7 +790,7 @@ impl GraphBuilder {
                 eos,
             },
             convolution: ConvHistory {
-                edge: edge.with_values([history], true),
+                edge: SequenceEdge::Tensor(edge.with_values([history], true)),
                 spec: convolution,
             },
         })
@@ -759,10 +873,10 @@ impl GraphBuilder {
         let [history, matrix] = edge.values.clone();
         Ok((
             ConvHistory {
-                edge: edge.with_values([history], true),
+                edge: SequenceEdge::Tensor(edge.with_values([history], true)),
                 spec: convolution,
             },
-            RecurrentState(edge.with_values([matrix], true)),
+            RecurrentState(SequenceEdge::Tensor(edge.with_values([matrix], true))),
         ))
     }
 
@@ -828,12 +942,12 @@ impl OpBuilder<'_> {
         state: &RecurrentState,
         options: LinearAttentionOptions,
     ) -> Result<LinearAttentionOutput> {
-        self.builder.check_write(&state.0)?;
+        let past = state.0.read(self)?;
         let (output, present, trajectory) =
-            emit_linear_attention(self, input, Some(&state.0.values[0]), options)?;
+            emit_linear_attention(self, input, Some(&past), options)?;
         Ok(LinearAttentionOutput {
             output,
-            next: RecurrentState(state.0.successor([present])),
+            next: RecurrentState(state.0.replace(self, present)?),
             trajectory,
         })
     }
@@ -860,8 +974,7 @@ impl OpBuilder<'_> {
         activation: ShortConvActivation,
         prefix_history_indices: Option<&Value>,
     ) -> Result<(Value, ConvHistory)> {
-        self.builder.check_write(&history.edge)?;
-        let past = &history.edge.values[0];
+        let past = &history.edge.read(self)?;
         let (output, present) = emit_causal_conv(
             self,
             input,
@@ -890,7 +1003,7 @@ impl OpBuilder<'_> {
         Ok((
             output,
             ConvHistory {
-                edge: history.edge.successor([present]),
+                edge: history.edge.replace(self, present)?,
                 spec: history.spec,
             },
         ))
