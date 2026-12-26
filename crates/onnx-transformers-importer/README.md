@@ -796,6 +796,9 @@ configured per-layer split-half RoPE to Q and K, leaving V unchanged.
 explicit Float32 append KV feedback. It returns checkpoint-dtype
 `attention_context` for the head-gated readout. Sliding layers mask earlier
 keys; the returned feedback retains full history up to the context limit.
+`import_step3p7_attention_checkpoint` combines normalized QKV projection,
+rotary, causal attention and the head-gated output projection. It accepts
+already normalized `hidden_states`, `position_ids`, and the layer's prior KV.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as

@@ -1,4 +1,8 @@
 //! Grouped causal attention with eager checkpoint-precision boundaries.
+use super::{
+    head_gated_readout::HeadGatedReadout,
+    normalized_qkv::{NormalizedQkv, SplitRotary},
+};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Value},
@@ -22,7 +26,7 @@ pub struct RoundedCausalAttention {
 impl RoundedCausalAttention {
     /// Q/K/V use BSNH layout. Feedback uses the generic Float32 append KV ABI,
     /// carrying the exact checkpoint-representable key and value numbers.
-    pub fn build(&self, layer: usize, limits: Limits) -> Result<ComponentArtifact> {
+    fn validate(&self) -> Result<()> {
         if !self.heads.get().is_multiple_of(self.kv_heads.get())
             || self
                 .heads
@@ -35,6 +39,11 @@ impl RoundedCausalAttention {
                 "rounded causal attention requires compatible grouped heads and Float32 or BFloat16 inputs".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub fn build(&self, layer: usize, limits: Limits) -> Result<ComponentArtifact> {
+        self.validate()?;
         let mut g = GraphBuilder::new(limits);
         let batch = g.symbol("batch")?;
         let tokens = g.symbol("tokens")?;
@@ -71,6 +80,67 @@ impl RoundedCausalAttention {
         )?;
         let (out, next) = self.forward(&mut g.ops(), [q, k, v], &state)?;
         g.output("attention_context", &out)?;
+        g.kv_output(&state, &next)?;
+        g.finish_component()
+    }
+
+    /// Wire projection, rotary, typed cache feedback and the gated readout in one graph.
+    pub fn build_projected(
+        &self,
+        qkv: &NormalizedQkv,
+        rotary: &SplitRotary,
+        readout: &HeadGatedReadout,
+        layer: usize,
+        limits: Limits,
+    ) -> Result<ComponentArtifact> {
+        self.validate()?;
+        if !qkv.check_attention_geometry(
+            self.heads.get(),
+            self.kv_heads.get(),
+            self.width.get(),
+            self.dtype,
+        ) || !readout.matches(
+            qkv.input_width(),
+            self.heads.get(),
+            self.width.get(),
+            self.dtype,
+        ) || !rotary.fits(self.width.get())
+        {
+            return Err(MobiusError::InvalidArgument(
+                "projected attention requires matching QKV, rotary, cache and head-gate geometry"
+                    .into(),
+            ));
+        }
+        let mut g = GraphBuilder::new(limits);
+        let batch = g.symbol("batch")?;
+        let tokens = g.symbol("tokens")?;
+        let past = g.symbol("past_tokens")?;
+        let hidden = g.input(
+            "hidden_states",
+            self.dtype,
+            vec![batch, tokens, qkv.input_width().into()],
+        )?;
+        let positions = g.input("position_ids", DataType::Int64, vec![batch, tokens])?;
+        let state = g.kv_input(
+            "attention_kv",
+            layer,
+            KvSpec {
+                batch,
+                heads: self.kv_heads,
+                key_width: self.width,
+                value_width: self.width,
+                capacity: self.context_limit,
+            },
+            past,
+        )?;
+        let op = &mut g.ops();
+        let p = op.with_scope("qkv", |op| qkv.forward(op, hidden.clone()))?;
+        let p = op.with_scope("rotary", |op| rotary.forward(op, p, &positions, self.dtype))?;
+        let (context, next) = op.with_scope("attention", |op| {
+            self.forward(op, [p.query, p.key, p.value], &state)
+        })?;
+        let out = op.with_scope("readout", |op| readout.forward(op, hidden, context))?;
+        g.output("attention_output", &out)?;
         g.kv_output(&state, &next)?;
         g.finish_component()
     }

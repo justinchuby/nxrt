@@ -112,29 +112,50 @@ pub fn import_step3p7_attention_context_checkpoint(
     let dtype = cfg
         .dtype()?
         .context("Step3.7 attention context requires the original text dtype declaration")?;
-    let released_limit = text
-        .max_position_embeddings
-        .context("Step3.7 attention context requires max_position_embeddings")?;
-    let context_limit = options
-        .context_limit
-        .map_or(released_limit, |n| n.min(released_limit));
-    let window = local
-        .map(|_| {
-            text.sliding_window
-                .context("Step3.7 sliding attention requires a positive sliding_window")
-        })
-        .transpose()?;
-    RoundedCausalAttention {
-        heads,
-        kv_heads,
-        width,
-        dtype,
-        context_limit,
-        window,
-    }
-    .build(layer, options.graph_limits)
-    .context("build Step3.7 causal attention with typed append KV feedback")
+    text.attention_context([heads, kv_heads, width], local.is_some(), dtype, options)?
+        .build(layer, options.graph_limits)
+        .context("build Step3.7 causal attention with typed append KV feedback")
 }
+
+impl Text {
+    fn attention_context(
+        &self,
+        [heads, kv_heads, width]: [NonZeroUsize; 3],
+        local: bool,
+        dtype: DataType,
+        options: ImportOptions,
+    ) -> Result<RoundedCausalAttention> {
+        let released_limit = self
+            .max_position_embeddings
+            .context("Step3.7 attention context requires max_position_embeddings")?;
+        let context_limit = options
+            .context_limit
+            .map_or(released_limit, |n| n.min(released_limit));
+        let window = local
+            .then(|| {
+                self.sliding_window
+                    .context("Step3.7 sliding attention requires a positive sliding_window")
+            })
+            .transpose()?;
+        Ok(RoundedCausalAttention {
+            heads,
+            kv_heads,
+            width,
+            dtype,
+            context_limit,
+            window,
+        })
+    }
+}
+
+const QKV_KEYS: [&str; 5] = [
+    "q_proj.weight",
+    "k_proj.weight",
+    "v_proj.weight",
+    "q_norm.weight",
+    "k_norm.weight",
+];
+const READOUT_KEYS: [&str; 2] = ["g_proj.weight", "o_proj.weight"];
 
 /// Import one layer's Q/K/V projections and offset RMS on Q and K.
 /// Feed already normalized `hidden_states`; outputs are in batch/token/head/lane order.
@@ -174,58 +195,22 @@ fn import_qkv(
     let hidden = text.geometry()?.1;
     let (heads, width, local) = text.head_geometry(layer)?;
     let kv = text.kv_heads(local)?;
-    ensure!(
-        heads.get().is_multiple_of(kv.get()),
-        "Step3.7 query heads {heads} must be divisible by KV heads {kv}"
-    );
-    let q = heads
-        .get()
-        .checked_mul(width.get())
-        .filter(|&w| i64::try_from(w).is_ok())
-        .context("Step3.7 query width must fit Int64")?;
-    let kv = kv.get() * width.get();
     let prefix = format!("model.layers.{layer}.self_attn.");
-    let keys = [
-        "q_proj.weight",
-        "k_proj.weight",
-        "v_proj.weight",
-        "q_norm.weight",
-        "k_norm.weight",
-    ];
-    let names = keys.map(|key| format!("{prefix}{key}"));
+    let names = QKV_KEYS.map(|key| format!("{prefix}{key}"));
     let source = open_text_shards(
         directory,
         &names.each_ref().map(String::as_str),
         admission.clone(),
     )?;
-    let mut roles = Roles::in_namespace(&source, &prefix, keys[0], cfg.dtype()?)?;
-    ensure!(
-        ![
-            "q_proj.bias",
-            "k_proj.bias",
-            "v_proj.bias",
-            "q_norm.bias",
-            "k_norm.bias"
-        ]
-        .iter()
-        .any(|key| roles.source.contains_key(key)),
-        "Step3.7 QKV requires original biasless projections and RMS scales"
-    );
+    let mut roles = Roles::in_namespace(&source, &prefix, QKV_KEYS[0], cfg.dtype()?)?;
     let dtype = roles.dtype;
-    let qkv = NormalizedQkv::new(
-        [
-            roles.take_parameter(keys[0], &[q, hidden])?,
-            roles.take_parameter(keys[1], &[kv, hidden])?,
-            roles.take_parameter(keys[2], &[kv, hidden])?,
-        ],
-        [
-            roles.take_parameter(keys[3], &[width.get()])?,
-            roles.take_parameter(keys[4], &[width.get()])?,
-        ],
+    let qkv = bind_qkv(
+        &mut roles,
+        hidden,
+        heads,
+        kv,
         width,
         text.rms_norm_eps.unwrap_or(1e-5),
-        1.,
-        dtype,
     )?;
     let graph = if rotate {
         qkv.build_with_rotary(
@@ -247,6 +232,55 @@ fn import_qkv(
         weights,
         dtype,
     })
+}
+
+fn bind_qkv(
+    roles: &mut Roles<'_>,
+    hidden: usize,
+    heads: NonZeroUsize,
+    kv: NonZeroUsize,
+    width: NonZeroUsize,
+    epsilon: f32,
+) -> Result<NormalizedQkv> {
+    ensure!(
+        heads.get().is_multiple_of(kv.get()),
+        "Step3.7 query heads {heads} must be divisible by KV heads {kv}"
+    );
+    let q = heads
+        .get()
+        .checked_mul(width.get())
+        .filter(|&w| i64::try_from(w).is_ok())
+        .context("Step3.7 query width must fit Int64")?;
+    let kv = kv.get() * width.get();
+    let keys = QKV_KEYS;
+    ensure!(
+        ![
+            "q_proj.bias",
+            "k_proj.bias",
+            "v_proj.bias",
+            "q_norm.bias",
+            "k_norm.bias"
+        ]
+        .iter()
+        .any(|key| roles.source.contains_key(key)),
+        "Step3.7 QKV requires original biasless projections and RMS scales"
+    );
+    let dtype = roles.dtype;
+    Ok(NormalizedQkv::new(
+        [
+            roles.take_parameter(keys[0], &[q, hidden])?,
+            roles.take_parameter(keys[1], &[kv, hidden])?,
+            roles.take_parameter(keys[2], &[kv, hidden])?,
+        ],
+        [
+            roles.take_parameter(keys[3], &[width.get()])?,
+            roles.take_parameter(keys[4], &[width.get()])?,
+        ],
+        width,
+        epsilon,
+        1.,
+        dtype,
+    )?)
 }
 
 pub struct ImportedStep3p7AttentionReadout {
@@ -278,13 +312,8 @@ pub fn import_step3p7_attention_readout_checkpoint(
         text.use_head_wise_attn_gate == Some(true),
         "Step3.7 attention readout requires use_head_wise_attn_gate=true"
     );
-    let width = heads
-        .get()
-        .checked_mul(head_width.get())
-        .filter(|&n| i64::try_from(n).is_ok())
-        .context("Step3.7 attention context width must fit Int64")?;
     let prefix = format!("model.layers.{layer}.self_attn.");
-    let keys = ["g_proj.weight", "o_proj.weight"];
+    let keys = READOUT_KEYS;
     let names = keys.map(|key| format!("{prefix}{key}"));
     let source = open_text_shards(
         directory,
@@ -292,19 +321,10 @@ pub fn import_step3p7_attention_readout_checkpoint(
         admission.clone(),
     )?;
     let mut roles = Roles::in_namespace(&source, &prefix, keys[0], cfg.dtype()?)?;
-    ensure!(
-        !roles.source.contains_key("g_proj.bias") && !roles.source.contains_key("o_proj.bias"),
-        "Step3.7 attention readout requires the original biasless gate and output projection"
-    );
     let dtype = roles.dtype;
-    let graph = HeadGatedReadout::new(
-        roles.take_parameter(keys[0], &[heads.get(), hidden])?,
-        roles.take_parameter(keys[1], &[hidden, width])?,
-        head_width,
-        dtype,
-    )?
-    .build(options.graph_limits)
-    .context("build Step3.7 head-wise sigmoid gate and output projection")?;
+    let graph = bind_attention_readout(&mut roles, hidden, heads, head_width)?
+        .build(options.graph_limits)
+        .context("build Step3.7 head-wise sigmoid gate and output projection")?;
     let (artifact, weights) = bind_component(
         "step3p7_attention_readout",
         crate::ComponentArtifact::from_graph(graph),
@@ -318,6 +338,77 @@ pub fn import_step3p7_attention_readout_checkpoint(
         heads,
         head_width,
     })
+}
+
+fn bind_attention_readout(
+    roles: &mut Roles<'_>,
+    hidden: usize,
+    heads: NonZeroUsize,
+    head_width: NonZeroUsize,
+) -> Result<HeadGatedReadout> {
+    let width = heads
+        .get()
+        .checked_mul(head_width.get())
+        .filter(|&n| i64::try_from(n).is_ok())
+        .context("Step3.7 attention context width must fit Int64")?;
+    ensure!(
+        !roles.source.contains_key("g_proj.bias") && !roles.source.contains_key("o_proj.bias"),
+        "Step3.7 attention readout requires the original biasless gate and output projection"
+    );
+    let dtype = roles.dtype;
+    Ok(HeadGatedReadout::new(
+        roles.take_parameter(READOUT_KEYS[0], &[heads.get(), hidden])?,
+        roles.take_parameter(READOUT_KEYS[1], &[hidden, width])?,
+        head_width,
+        dtype,
+    )?)
+}
+
+/// Import one complete gated attention branch, without input norm or residual.
+/// Pass normalized `hidden_states`, positions, and the layer's append KV inputs.
+pub fn import_step3p7_attention_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+) -> Result<(crate::ComponentArtifact, Arc<WeightStore>)> {
+    let cfg = Config::read(directory)?;
+    let text = &cfg.text_config;
+    let hidden = text.geometry()?.1;
+    let (heads, width, local) = text.head_geometry(layer)?;
+    let kv = text.kv_heads(local)?;
+    ensure!(
+        text.use_head_wise_attn_gate == Some(true),
+        "Step3.7 attention requires use_head_wise_attn_gate=true"
+    );
+    let prefix = format!("model.layers.{layer}.self_attn.");
+    let names: Vec<_> = QKV_KEYS
+        .into_iter()
+        .chain(READOUT_KEYS)
+        .map(|key| format!("{prefix}{key}"))
+        .collect();
+    let source = open_text_shards(
+        directory,
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        admission.clone(),
+    )?;
+    let mut roles = Roles::in_namespace(&source, &prefix, QKV_KEYS[0], cfg.dtype()?)?;
+    let dtype = roles.dtype;
+    let qkv = bind_qkv(
+        &mut roles,
+        hidden,
+        heads,
+        kv,
+        width,
+        text.rms_norm_eps.unwrap_or(1e-5),
+    )?;
+    let readout = bind_attention_readout(&mut roles, hidden, heads, width)?;
+    let rotary = text.rotary(layer, width, local.is_some())?;
+    let artifact = text
+        .attention_context([heads, kv, width], local.is_some(), dtype, options)?
+        .build_projected(&qkv, &rotary, &readout, layer, options.graph_limits)
+        .context("build Step3.7 composed gated attention with append KV feedback")?;
+    bind_component("step3p7_attention", artifact, &source, admission)
 }
 
 impl Text {
