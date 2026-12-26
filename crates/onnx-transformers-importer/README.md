@@ -605,6 +605,11 @@ Feed prepared NCHW `pixel_values` at the configured image shape. Positions
 repeat along each patch-grid axis, without interpolation or a class token.
 This component returns `patch_embeddings`, not attention features or masks.
 
+`import_sam3_vit_checkpoint` runs the standalone Float32 vision tower at
+its configured square resolution. It returns raster `last_hidden_state`
+after the local-window and global axial rotary attention blocks. The
+feature pyramid and mask heads are not included.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,

@@ -5,14 +5,17 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::tiled_patch_stem::TiledPatchStem;
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
-pub(crate) const VIT: FamilyRegistration = FamilyRegistration::new("sam3_vit_model")
-    .with_explicit_component("import_sam3_vit_patch_stem_checkpoint");
+mod tower;
+pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};
+
+pub(crate) const VIT: FamilyRegistration =
+    FamilyRegistration::new("sam3_vit_model").with_explicit_component("import_sam3_vit_checkpoint");
 
 #[derive(Deserialize)]
 struct Config {
@@ -41,6 +44,30 @@ pub fn import_sam3_vit_patch_stem_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3VitPatchStem> {
+    let (config, _) = read_config(directory, options)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let builder = config.bind_stem(&source)?;
+    let image_shape = builder.image;
+    let [_, h, w] = image_shape;
+    let p = builder.patch.get();
+    let graph = builder
+        .build(options.graph_limits)
+        .context("build SAM3 ViT tiled patch embeddings")?;
+    let (artifact, weights) = bind_component(
+        "sam3_vit_patch_stem",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3VitPatchStem {
+        graph: artifact.into_parts().0,
+        weights,
+        image_shape,
+        patch_grid: [h / p, w / p],
+    })
+}
+
+fn read_config(directory: &Path, options: ImportOptions) -> Result<(Config, Vec<u8>)> {
     let bytes = vision_config(directory, options)?;
     ensure!(
         resolver::checkpoint_identity(&bytes)?.model_type == "sam3_vit_model",
@@ -60,66 +87,58 @@ pub fn import_sam3_vit_patch_stem_checkpoint(
         dtype.is_none_or(|d| d == DataType::Float32),
         "SAM3 ViT patch stem does not support {dtype:?}; supply original Float32 weights"
     );
-    let [h, w] = match c.image_size.unwrap_or(Size::Scalar(1008)) {
-        Size::Scalar(n) => [n; 2],
-        Size::Pair(hw) => hw,
-    };
-    let patch = c.patch_size.unwrap_or(NonZeroUsize::new(14).unwrap());
-    let channels = c.num_channels.map_or(3, NonZeroUsize::get);
-    let hidden = c.hidden_size.map_or(1024, NonZeroUsize::get);
-    let p = patch.get();
-    let pretrain = c.pretrain_image_size.map_or(336, NonZeroUsize::get);
-    let side = NonZeroUsize::new(pretrain / p).with_context(|| {
-        format!("SAM3 ViT pretrain_image_size={pretrain} must accommodate patch_size={p}")
-    })?;
-    let position_rows = side
-        .get()
-        .checked_mul(side.get())
-        .context("SAM3 ViT learned position grid is too large")?;
-    let patch_grid = [h / p, w / p];
-    ensure!(
-        patch_grid.into_iter().all(|n| n > 0)
-            && [h, w, p, channels, hidden, position_rows]
-                .into_iter()
-                .all(|n| i64::try_from(n).is_ok()),
-        "SAM3 ViT image {h}x{w}, patch {p}, and channel widths must yield a positive Int64 patch grid"
-    );
-    let source = open_checkpoint_weights(directory, admission.clone())?;
-    let mut roles = Roles::in_namespace(
-        &source,
-        "embeddings.",
-        "patch_embeddings.projection.weight",
-        Some(DataType::Float32),
-    )?;
-    let image_shape = [channels, h, w];
-    let builder = TiledPatchStem {
-        image: image_shape,
-        patch,
-        position_side: side,
-        weight: roles.take_parameter(
-            "patch_embeddings.projection.weight",
-            &[hidden, channels, p, p],
-        )?,
-        positions: roles.take_parameter("position_embeddings", &[1, position_rows, hidden])?,
-    };
-    if let Some(role) = roles.source.keys().next() {
-        anyhow::bail!(
-            "unexpected SAM3 ViT embedding tensor {role:?}; restore the original bias-free patch stem and position table"
+    Ok((c, bytes))
+}
+
+impl Config {
+    fn bind_stem(&self, source: &AdmittedSafeTensors) -> Result<TiledPatchStem> {
+        let [h, w] = match self.image_size.as_ref() {
+            None => [1008; 2],
+            Some(Size::Scalar(n)) => [*n; 2],
+            Some(Size::Pair(hw)) => *hw,
+        };
+        let patch = self.patch_size.unwrap_or(NonZeroUsize::new(14).unwrap());
+        let channels = self.num_channels.map_or(3, NonZeroUsize::get);
+        let hidden = self.hidden_size.map_or(1024, NonZeroUsize::get);
+        let p = patch.get();
+        let pretrain = self.pretrain_image_size.map_or(336, NonZeroUsize::get);
+        let side = NonZeroUsize::new(pretrain / p).with_context(|| {
+            format!("SAM3 ViT pretrain_image_size={pretrain} must accommodate patch_size={p}")
+        })?;
+        let position_rows = side
+            .get()
+            .checked_mul(side.get())
+            .context("SAM3 ViT learned position grid is too large")?;
+        let patch_grid = [h / p, w / p];
+        ensure!(
+            patch_grid.into_iter().all(|n| n > 0)
+                && [h, w, p, channels, hidden, position_rows]
+                    .into_iter()
+                    .all(|n| i64::try_from(n).is_ok()),
+            "SAM3 ViT image {h}x{w}, patch {p}, and channel widths must yield a positive Int64 patch grid"
         );
+        let mut roles = Roles::in_namespace(
+            source,
+            "embeddings.",
+            "patch_embeddings.projection.weight",
+            Some(DataType::Float32),
+        )?;
+        let image_shape = [channels, h, w];
+        let builder = TiledPatchStem {
+            image: image_shape,
+            patch,
+            position_side: side,
+            weight: roles.take_parameter(
+                "patch_embeddings.projection.weight",
+                &[hidden, channels, p, p],
+            )?,
+            positions: roles.take_parameter("position_embeddings", &[1, position_rows, hidden])?,
+        };
+        if let Some(role) = roles.source.keys().next() {
+            anyhow::bail!(
+                "unexpected SAM3 ViT embedding tensor {role:?}; restore the original bias-free patch stem and position table"
+            );
+        }
+        Ok(builder)
     }
-    let graph = builder
-        .build(options.graph_limits)
-        .context("build SAM3 ViT tiled patch embeddings")?;
-    let (artifact, weights) = bind_component(
-        "sam3_vit_patch_stem",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedSam3VitPatchStem {
-        graph: artifact.into_parts().0,
-        weights,
-        image_shape,
-        patch_grid,
-    })
 }
