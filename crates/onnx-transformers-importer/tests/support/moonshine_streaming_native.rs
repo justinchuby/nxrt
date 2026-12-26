@@ -1,4 +1,103 @@
 use super::*;
+use onnx_transformers_importer::import_moonshine_streaming_decoder_checkpoint;
+
+#[test]
+fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = json!({"model_type":"moonshine_streaming",
+        "hidden_size":4,"encoder_config":{"hidden_size":4},"max_position_embeddings":4,
+        "vocab_size":4,"num_hidden_layers":1,"num_attention_heads":1,"intermediate_size":2,
+        "rope_parameters":{"partial_rotary_factor":0.5}});
+    let identity = [
+        1f32, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+    ];
+    let mut tensors = Vec::new();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        tensors.push(SourceTensor {
+            name: key.into(),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    let ns = "model.decoder.";
+    add(&format!("{ns}embed_tokens.weight"), &[4, 4], &identity);
+    add(&format!("{ns}pos_emb.weight"), &[4, 4], &[0.25; 16]);
+    add("proj_out.weight", &[4, 4], &identity);
+    add(&format!("{ns}norm.weight"), &[4], &[1.; 4]);
+    let layer = format!("{ns}layers.0");
+    for norm in [
+        "input_layernorm",
+        "post_attention_layernorm",
+        "final_layernorm",
+    ] {
+        add(&format!("{layer}.{norm}.weight"), &[4], &[1.; 4]);
+    }
+    for kind in ["self_attn", "encoder_attn"] {
+        for projection in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            add(
+                &format!("{layer}.{kind}.{projection}.weight"),
+                &[4, 4],
+                &identity,
+            );
+        }
+    }
+    add(&format!("{layer}.mlp.fc1.weight"), &[4, 4], &[0.; 16]);
+    add(&format!("{layer}.mlp.fc1.bias"), &[4], &[2., -1., 0.5, 1.]);
+    add(
+        &format!("{layer}.mlp.fc2.weight"),
+        &[4, 2],
+        &[1., 0., 0., 1., 0., 0., 0., 0.],
+    );
+    add(&format!("{layer}.mlp.fc2.bias"), &[4], &[0.; 4]);
+    write_checkpoint(dir.path(), &config, &tensors, true);
+    let model = import_moonshine_streaming_decoder_checkpoint(
+        dir.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut run = session(model.graph, model.weights, "none");
+    let decode = |run: &mut InferenceSession, ids: &[i64], audio: &[f32]| {
+        let ids = Tensor::from_i64(&[1, 2], ids).unwrap();
+        let text_mask = Tensor::from_i64(&[1, 2], &[1, 1]).unwrap();
+        let audio = Tensor::from_f32(&[1, 2, 4], audio).unwrap();
+        let audio_mask = Tensor::from_raw(DataType::Bool, vec![1, 2], &[1, 0]).unwrap();
+        let out = run
+            .run(&[
+                ("input_ids", &ids),
+                ("attention_mask", &text_mask),
+                ("encoder_hidden_states", &audio),
+                ("encoder_attention_mask", &audio_mask),
+            ])
+            .unwrap();
+        assert_eq!(out[0].shape, [1, 2, 4]);
+        out[0].to_vec_f32()
+    };
+    let baseline = decode(&mut run, &[0, 1], &[0., 1., 0., 0., 0., 0., 0., 0.]);
+    let changed = decode(&mut run, &[0, 2], &[0., 1., 0., 0., 0., 0., 9., 0.]);
+    near(
+        &baseline[..4],
+        &changed[..4],
+        "causal prefix ignores later text and masked audio",
+    );
+    assert!((baseline[5] - changed[5]).abs() > 0.01);
+    let gate = |x: f32| x / (1. + (-x).exp());
+    let a = 0.75f32 / (0.1875f32 + 1e-5).sqrt();
+    let x = [
+        1. + a + 0.25 + 2. * gate(0.5),
+        -a / 3. + 1.25 - gate(1.),
+        -a / 3. + 0.25,
+        -a / 3. + 0.25,
+    ];
+    let mean = x.iter().sum::<f32>() / 4.;
+    let s = (x.iter().map(|a| (a - mean).powi(2)).sum::<f32>() / 4. + 1e-5).sqrt();
+    near(
+        &baseline[..4],
+        &x.map(|a| (a - mean) / s),
+        "decoder value-before-gate projection order",
+    );
+}
 use onnx_transformers_importer::{
     import_moonshine_streaming_encoder_checkpoint, import_moonshine_streaming_frontend_checkpoint,
     import_moonshine_streaming_memory_checkpoint,

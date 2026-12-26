@@ -1,0 +1,265 @@
+use super::{
+    memory::{bind_memory, decoder_roles, memory_geometry},
+    read_config_and_bytes,
+};
+use crate::{ComponentArtifact, ImportOptions, Roles, bind_component, open_checkpoint_weights};
+use anyhow::{Context, Result, ensure};
+use nxrt_ir::{DataType, Graph};
+use nxrt_loader::WeightStore;
+use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+use nxrt_mobius::{
+    models::{
+        dense::{Rotary, RotaryLayout},
+        rotary_cross_decoder::{DecoderAttention, RotaryCrossBlock, RotaryCrossDecoder},
+    },
+    nn::{Activation, LayerNorm, Linear, ProjectionPair},
+};
+use serde::Deserialize;
+use std::{num::NonZeroUsize, path::Path, sync::Arc};
+
+#[derive(Deserialize)]
+struct DecoderConfig {
+    architectures: Option<Vec<String>>,
+    vocab_size: Option<NonZeroUsize>,
+    num_hidden_layers: Option<NonZeroUsize>,
+    num_attention_heads: Option<NonZeroUsize>,
+    num_key_value_heads: Option<NonZeroUsize>,
+    head_dim: Option<NonZeroUsize>,
+    intermediate_size: Option<NonZeroUsize>,
+    attention_bias: Option<bool>,
+    hidden_act: Option<String>,
+    rope_parameters: Option<RotaryConfig>,
+    pad_head_dim_to_multiple_of: Option<NonZeroUsize>,
+    tie_word_embeddings: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RotaryConfig {
+    rope_type: Option<String>,
+    rope_theta: Option<f64>,
+    partial_rotary_factor: Option<f64>,
+}
+
+pub struct ImportedMoonshineStreamingDecoder {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub max_sequence_length: usize,
+    pub max_audio_frames: usize,
+    pub encoder_width: usize,
+}
+
+/// Import Moonshine Streaming text logits for a whole prefix, without a KV cache.
+/// Feed Int64 `input_ids` and binary Int64 `attention_mask`, plus Float32
+/// `encoder_hidden_states` and Boolean `encoder_attention_mask` from the acoustic encoder.
+pub fn import_moonshine_streaming_decoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedMoonshineStreamingDecoder> {
+    let (config, bytes) = read_config_and_bytes(directory)?;
+    let [positions, encoder_width, hidden] = memory_geometry(&config)?;
+    let cfg: DecoderConfig =
+        serde_json::from_slice(&bytes).context("read Moonshine Streaming text decoder geometry")?;
+    ensure!(
+        cfg.architectures.as_deref().is_none_or(
+            |a| matches!(a, [name] if name == "MoonshineStreamingForConditionalGeneration")
+        ),
+        "Moonshine Streaming logits require a conditional-generation checkpoint, got {:?}",
+        cfg.architectures
+    );
+    let query_heads = cfg
+        .num_attention_heads
+        .unwrap_or(NonZeroUsize::new(8).unwrap());
+    let kv_heads = cfg.num_key_value_heads.unwrap_or(query_heads);
+    ensure!(
+        query_heads.get().is_multiple_of(kv_heads.get()),
+        "Moonshine Streaming decoder num_attention_heads={query_heads} must be divisible by num_key_value_heads={kv_heads}"
+    );
+    let head_dim = cfg
+        .head_dim
+        .map_or(hidden / query_heads.get(), NonZeroUsize::get);
+    ensure!(
+        cfg.pad_head_dim_to_multiple_of
+            .is_none_or(|n| head_dim.is_multiple_of(n.get())),
+        "Moonshine Streaming decoder head padding changes the attention geometry; supply a checkpoint with unpadded heads"
+    );
+    let width = |heads: NonZeroUsize| {
+        heads.get().checked_mul(head_dim)
+        .filter(|&w| w > 0 && i64::try_from(w).is_ok())
+        .context("Moonshine Streaming decoder head geometry must give a positive Int64 projection width")
+    };
+    let [q, kv] = [width(query_heads)?, width(kv_heads)?];
+    let (base, fraction) = if let Some(r) = cfg.rope_parameters {
+        ensure!(
+            r.rope_type.as_deref().is_none_or(|kind| kind == "default"),
+            "Moonshine Streaming decoder requires default RoPE, got {:?}",
+            r.rope_type
+        );
+        (
+            r.rope_theta.unwrap_or(10_000.),
+            r.partial_rotary_factor.unwrap_or(1.),
+        )
+    } else {
+        (10_000., 0.8)
+    };
+    let rotary_width = (head_dim as f64 * fraction) as usize;
+    ensure!(
+        fraction.is_finite()
+            && fraction > 0.
+            && fraction <= 1.
+            && rotary_width > 0
+            && rotary_width.is_multiple_of(2),
+        "Moonshine Streaming partial_rotary_factor={fraction} must select a positive even prefix of head_dim={head_dim}"
+    );
+    ensure!(
+        (rotary_width / 2)
+            .checked_mul(4)
+            .is_some_and(|n| n <= options.graph_limits.max_inline_bytes),
+        "Moonshine Streaming rotary width {rotary_width} exceeds the graph inline byte limit; use the original geometry or raise that limit"
+    );
+    let rotary = Rotary::new(
+        rotary_width,
+        base,
+        1.,
+        RotaryLayout::AdjacentPairs,
+        None,
+        1.,
+    )?;
+    let activation = match cfg.hidden_act.as_deref().unwrap_or("silu") {
+        "silu" | "swish" => Activation::Silu,
+        "gelu" => Activation::GeluErf,
+        "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
+        "relu" => Activation::Relu,
+        other => anyhow::bail!(
+            "Moonshine Streaming decoder hidden_act={other:?} is unsupported; use SiLU, GELU, or ReLU"
+        ),
+    };
+    let inner = cfg.intermediate_size.map_or(1280, NonZeroUsize::get);
+    let fused = inner
+        .checked_mul(2)
+        .filter(|&n| i64::try_from(n).is_ok())
+        .context("Moonshine Streaming decoder fused MLP width must fit Int64")?;
+    let depth = cfg.num_hidden_layers.map_or(6, NonZeroUsize::get);
+    let vocab = cfg.vocab_size.map_or(32768, NonZeroUsize::get);
+    ensure!(
+        depth <= 512 && i64::try_from(vocab).is_ok(),
+        "Moonshine Streaming decoder needs at most 512 layers and an Int64 vocabulary size"
+    );
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let mut roles = decoder_roles(&source)?;
+    let memory = bind_memory(&mut roles, positions, encoder_width, hidden)?;
+    let words = roles.take_parameter("embed_tokens.weight", &[vocab, hidden])?;
+    let final_norm = norm(&mut roles, "norm", hidden)?;
+    let bias = cfg.attention_bias.unwrap_or(false);
+    let attention = |roles: &mut Roles<'_>, root: &str| -> Result<DecoderAttention> {
+        Ok(DecoderAttention {
+            query: linear(roles, &format!("{root}.q_proj"), q, hidden, bias)?,
+            key: linear(roles, &format!("{root}.k_proj"), kv, hidden, bias)?,
+            value: linear(roles, &format!("{root}.v_proj"), kv, hidden, bias)?,
+            output: linear(roles, &format!("{root}.o_proj"), hidden, q, false)?,
+        })
+    };
+    let layers = (0..depth)
+        .map(|i| {
+            let stem = format!("layers.{i}");
+            Ok(RotaryCrossBlock {
+                self_norm: norm(&mut roles, &format!("{stem}.input_layernorm"), hidden)?,
+                self_attention: attention(&mut roles, &format!("{stem}.self_attn"))?,
+                cross_norm: norm(
+                    &mut roles,
+                    &format!("{stem}.post_attention_layernorm"),
+                    hidden,
+                )?,
+                cross_attention: attention(&mut roles, &format!("{stem}.encoder_attn"))?,
+                mlp_norm: norm(&mut roles, &format!("{stem}.final_layernorm"), hidden)?,
+                value_gate: ProjectionPair::concatenated(
+                    linear(&mut roles, &format!("{stem}.mlp.fc1"), fused, hidden, true)?,
+                    [inner, inner],
+                )?,
+                mlp_down: linear(&mut roles, &format!("{stem}.mlp.fc2"), hidden, inner, true)?,
+                activation,
+            })
+        })
+        .collect::<Result<_>>()?;
+    if let Some(role) = roles.source.keys().next() {
+        anyhow::bail!(
+            "unexpected Moonshine Streaming decoder tensor {role:?}; restore the weights matching the original decoder configuration"
+        );
+    }
+    let key = "proj_out.weight";
+    let output = if source.tensors().any(|(name, _)| name == key) {
+        let mut output = Roles::new(&source, key, Some(DataType::Float32))?;
+        let stored = output.take_parameter(key, &[vocab, hidden])?;
+        if cfg.tie_word_embeddings.unwrap_or(false) {
+            let table = &words.binding().name;
+            ensure!(
+                source
+                    .tensor_bytes(key)
+                    .context("missing Moonshine output projection bytes")?
+                    == source
+                        .tensor_bytes(table)
+                        .context("missing Moonshine word embedding bytes")?,
+                "Moonshine Streaming tied projection differs from {table:?}; restore the original tensor alias"
+            );
+            words.clone()
+        } else {
+            stored
+        }
+    } else {
+        ensure!(
+            cfg.tie_word_embeddings.unwrap_or(false),
+            "Moonshine Streaming untied decoder is missing proj_out.weight; restore the original output projection"
+        );
+        words.clone()
+    };
+    let graph = RotaryCrossDecoder {
+        words,
+        memory,
+        query_heads,
+        kv_heads,
+        rotary,
+        layers,
+        final_norm,
+        logits: Linear::new(output, None, DataType::Float32)?,
+    }
+    .build(options.graph_limits)
+    .context("build the Moonshine Streaming decoder logits graph")?;
+    let (artifact, weights) = bind_component(
+        "moonshine_streaming_decoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedMoonshineStreamingDecoder {
+        graph: artifact.into_parts().0,
+        weights,
+        max_audio_frames: positions,
+        encoder_width,
+        max_sequence_length: options
+            .context_limit
+            .map_or(positions, |n| n.get().min(positions)),
+    })
+}
+
+fn linear(
+    roles: &mut Roles<'_>,
+    stem: &str,
+    out: usize,
+    input: usize,
+    bias: bool,
+) -> Result<Linear> {
+    let weight = roles.take_parameter(&format!("{stem}.weight"), &[out, input])?;
+    let bias = bias
+        .then(|| roles.take_parameter(&format!("{stem}.bias"), &[out]))
+        .transpose()?;
+    Ok(Linear::new(weight, bias, DataType::Float32)?)
+}
+
+fn norm(roles: &mut Roles<'_>, stem: &str, hidden: usize) -> Result<LayerNorm> {
+    Ok(LayerNorm::new(
+        roles.take_parameter(&format!("{stem}.weight"), &[hidden])?,
+        None,
+        1e-5,
+        DataType::Float32,
+    )?)
+}

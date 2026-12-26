@@ -145,7 +145,11 @@ pub(crate) fn key_visibility(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Val
     unsqueeze(op, &keep, &[1, 2])
 }
 
-fn causal_visibility(op: &mut OpBuilder<'_>, query: &Value, key: &Value) -> Result<Value> {
+pub(crate) fn causal_visibility(
+    op: &mut OpBuilder<'_>,
+    query: &Value,
+    key: &Value,
+) -> Result<Value> {
     let query = unsqueeze(op, query, &[1])?;
     let key = unsqueeze(op, key, &[0])?;
     let keep = op.onnx("LessOrEqual", &[(&key).into(), (&query).into()], &[])?;
