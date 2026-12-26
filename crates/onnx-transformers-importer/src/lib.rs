@@ -208,8 +208,9 @@ pub use vision::siglip2_vision::{
     import_siglip2_image_classification_checkpoint, import_siglip2_vision_checkpoint,
 };
 pub use vision::step3p7_embeddings::{
-    ImportedStep3p7Embeddings, ImportedStep3p7Experts, ImportedStep3p7FeedForward,
-    ImportedStep3p7Readout, ImportedStep3p7Router, import_step3p7_embeddings_checkpoint,
+    ImportedStep3p7AttentionReadout, ImportedStep3p7Embeddings, ImportedStep3p7Experts,
+    ImportedStep3p7FeedForward, ImportedStep3p7Readout, ImportedStep3p7Router,
+    import_step3p7_attention_readout_checkpoint, import_step3p7_embeddings_checkpoint,
     import_step3p7_experts_checkpoint, import_step3p7_feed_forward_checkpoint,
     import_step3p7_readout_checkpoint, import_step3p7_router_checkpoint,
 };
