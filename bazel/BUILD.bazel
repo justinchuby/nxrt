@@ -2,6 +2,7 @@ load(":settings.bzl", "bool_setting", "features_flag")
 
 exports_files([
     "model_test.rs",
+    "ring_windows_aarch64_clang_cl.patch",
     "rules_rust_msvc_ldflags.patch",
 ])
 

@@ -182,6 +182,14 @@ and model fixtures into each test directory without invoking a shell.
 The [rules_rust patch](rules_rust_msvc_ldflags.patch) preserves MSVC library
 paths with spaces when passing `LDFLAGS` to C build scripts. Remove it once the pinned rules_rust release handles that quoting.
 
+CI doesn't cover Windows ARM64 hosts. On them, also install the Visual Studio
+*C++ Clang Compiler for Windows* component, because ring compiles its C code
+with Clang on that target. Build scripts receive the MSVC toolchain's
+cl.exe-style `CFLAGS`, which ring 0.17's GNU-style `clang` rejects
+([briansmith/ring#2215](https://github.com/briansmith/ring/issues/2215)). The
+[ring patch](ring_windows_aarch64_clang_cl.patch) makes ring use clang-cl in
+place of cl.exe. Remove it once the locked ring release no longer needs it.
+
 ## CI
 
 The [Bazel workflow](../.github/workflows/bazel.yml) checks the inventory and
