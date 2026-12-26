@@ -32,6 +32,8 @@ mod cohere_compass;
 mod fun_asr_nano;
 #[path = "support/learned_decoder_native.rs"]
 mod learned_decoder;
+#[path = "support/lilt_native.rs"]
+mod lilt;
 #[path = "support/llava_onevision15_native.rs"]
 mod llava_onevision15;
 #[path = "support/mistral_large4_indexer_native.rs"]

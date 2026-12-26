@@ -599,6 +599,15 @@ intact. Tokenization and selecting spans from the logits are caller-owned.
 
 ## Specialized feature components
 
+`import_lilt_embeddings_checkpoint` imports LiLT's paired text and
+bounding-box embeddings from base or task checkpoints with original
+Float32 weights. Feed Int64 `input_ids`, `token_type_ids`, and
+`[batch, sequence, 4]` `bbox` in left/top/right/bottom order. IDs and box
+coordinates must be nonnegative and within the original table ranges;
+left must not exceed right and top must not exceed bottom. The outputs are
+`text_embeddings` and `layout_embeddings`. The coupled encoder and task
+heads are not part of this route.
+
 These entry points keep each model's original input contract instead of
 substituting a text or image-classifier graph:
 

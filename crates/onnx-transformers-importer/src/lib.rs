@@ -23,6 +23,7 @@ mod higgs_audio;
 mod idefics3;
 mod jev_head;
 mod lfm3;
+mod lilt;
 mod minimax_m3_projector;
 mod mistral_large4_indexer;
 pub use cohere_asr_v2::{
@@ -196,6 +197,7 @@ pub use higgs_audio::{
 pub use idefics3::{ImportedIdefics3Connector, import_idefics3_connector_checkpoint};
 pub use jev_head::{ImportedJevDecisionHead, import_jev_decision_head_checkpoint};
 pub use lfm3::import_lfm3_checkpoint;
+pub use lilt::{ImportedLiltEmbeddings, import_lilt_embeddings_checkpoint};
 pub use minimax_m3_projector::{
     ImportedMiniMaxM3Projector, import_minimax_m3_projector_checkpoint,
 };
@@ -686,11 +688,12 @@ impl Roles<'_> {
         positions: usize,
     ) -> Result<()> {
         if let Some(tensor) = self.source.remove(name) {
+            let name = format!("{}{name}", self.namespace);
             ensure!(
                 tensor.dtype == DataType::Int64 && tensor.shape == [1, positions],
                 "legacy position buffer {name:?} must have original Int64 shape [1, {positions}]; restore the checkpoint's canonical buffer"
             );
-            let bytes = source.tensor_bytes(name).with_context(|| {
+            let bytes = source.tensor_bytes(&name).with_context(|| {
                 format!("missing mapped bytes for {name:?}; restore the checkpoint's original position buffer")
             })?;
             ensure!(
