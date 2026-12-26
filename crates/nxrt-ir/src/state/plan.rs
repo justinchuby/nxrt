@@ -42,6 +42,8 @@ enum Source {
         index: usize,
     },
     Produced(Option<String>),
+    // The complete chronological range is proven against the reader's version.
+    KeyBias(ValueId),
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +59,7 @@ enum Role {
     Input,
     Row,
     Computed,
+    KeyBias(ValueId),
 }
 
 /// A public feed and the axis corresponding to appended KV rows.
@@ -178,6 +181,13 @@ impl KvPlan {
         ids
     }
 
+    pub(super) fn key_scale(&self, id: ValueId) -> Option<ValueId> {
+        match self.ports.get(&id)?.source {
+            Source::KeyBias(scale) => Some(scale),
+            _ => None,
+        }
+    }
+
     pub(super) fn reads_feed(&self, id: ValueId) -> bool {
         self.ports
             .get(&id)
@@ -234,6 +244,7 @@ impl KvPlan {
                         .ok_or_else(|| error(format!("unnamed operand {id:?}")))?;
                     Source::Feed(name, dtype)
                 }
+                (Role::KeyBias(scale), false) => Source::KeyBias(scale),
                 (Role::Computed, false) => {
                     Source::Produced(v.name.clone().filter(|_| v.is_graph_output()))
                 }
@@ -313,10 +324,10 @@ impl KvPlan {
                             }
                         };
                         if dtype == DataType::Float32 && !g.value(mask).is_graph_input() {
-                            projection::per_key(g, mask, state).ok_or_else(|| error(format!(
+                            let scale = projection::per_key(g, mask, state).ok_or_else(|| error(format!(
                                 "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias or derive the range from this version"
                             )))?;
-                            add(mask, dtype, Role::Computed)?;
+                            add(mask, dtype, Role::KeyBias(scale))?;
                         } else {
                             add(mask, dtype, Role::Input)?;
                         }
@@ -556,7 +567,7 @@ impl KvPlan {
                     ),
                     Source::Projected { proof, .. } => proof.binding(&p.shape),
                     Source::Field { .. } => ("bundle field", DataType::Float32, p.shape.as_slice()),
-                    Source::Produced(_) => {
+                    Source::Produced(_) | Source::KeyBias(_) => {
                         facts.insert(id, shape);
                         continue;
                     }

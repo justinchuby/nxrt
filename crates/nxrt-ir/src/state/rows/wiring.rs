@@ -209,6 +209,13 @@ impl<'g> KvRowPartition<'g> {
         let covered = stages
             .flat_map(|s| s.input_ids().iter().chain(s.initializers()))
             .copied()
+            .chain(
+                regions
+                    .iter()
+                    .flat_map(|(region, _)| region.nodes().iter())
+                    .flat_map(|&id| g.node(id).input_values())
+                    .filter(|id| g.is_initializer(*id)),
+            )
             .collect::<HashSet<_>>();
         if claimed.len() != g.num_nodes()
             || g.initializers().keys().any(|id| !covered.contains(id))

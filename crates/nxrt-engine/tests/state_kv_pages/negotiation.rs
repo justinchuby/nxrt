@@ -147,6 +147,7 @@ impl ExecutionProvider for Mock {
 impl StateCompiler<KvRowRegion> for Mock {
     fn probe(&self, region: &KvRowRegion) -> StateSupport {
         if region.mask_inputs() != 0
+            || region.has_key_bias()
             || region
                 .attention_options()
                 .any(|rule| rule != Default::default())

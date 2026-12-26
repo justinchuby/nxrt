@@ -3,8 +3,9 @@
 use super::*;
 
 /// Prove [1,H,1,L] from a broadcast parameter and Range(0,L,1).
-/// Keep all arithmetic in the tensor graph, including the signed slopes.
-pub(in crate::state) fn per_key(g: &Graph, mask: ValueId, state: KvSource) -> Option<()> {
+/// Return the parameter ID so a row provider can opt into this exact rule.
+/// The tensor fallback retains the arithmetic and original parameter.
+pub(in crate::state) fn per_key(g: &Graph, mask: ValueId, state: KvSource) -> Option<ValueId> {
     let mul = node(g, mask, "Mul")?;
     let [Some(indices), Some(scale)] = mul.inputs() else {
         return None;
@@ -84,5 +85,6 @@ pub(in crate::state) fn per_key(g: &Graph, mask: ValueId, state: KvSource) -> Op
             let alias = node(g, *key, "Identity")?;
             (alias.attributes.is_empty() && alias.inputs() == [Some(k)]).then_some(())
         }
-    }
+    }?;
+    Some(*scale)
 }
