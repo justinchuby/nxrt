@@ -762,6 +762,10 @@ memory-conditioned image features using the video checkpoint's own mask
 decoder and raw skip maps. Pass `None` for propagation without new prompts.
 This graph returns selected mask logits, IoUs, tokens, and object scores;
 it does not publish state or turn raw masks into video predictions.
+For the initial conditioning frame, use
+`import_sam3_tracker_video_initial_masks_checkpoint` with the raw coarse
+map instead. It adds the learned no-memory embedding when `num_maskmem`
+is nonzero; it does not read the frame bank.
 Use `import_sam3_tracker_frame_readout_checkpoint` to select the best
 candidate by IoU, gate absent objects, resize mask logits to the video
 input size, and project the corresponding token into a frame pointer.

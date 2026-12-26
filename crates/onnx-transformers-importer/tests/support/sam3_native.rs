@@ -36,7 +36,8 @@ use onnx_transformers_importer::{
 use onnx_transformers_importer::{
     import_sam3_tracker_image_masks_checkpoint, import_sam3_tracker_mask_decoder_checkpoint,
     import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
-    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_masks_checkpoint,
+    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_initial_masks_checkpoint,
+    import_sam3_tracker_video_masks_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_tracker_pointer_packing_checkpoint,
@@ -2917,7 +2918,17 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
     video["image_size"] = json!(4);
     video["mask_decoder_config"]["model_type"] = json!("sam3_tracker_video_mask_decoder");
     video["prompt_encoder_config"]["model_type"] = json!("sam3_tracker_video_prompt_encoder");
-    write_checkpoint(&video_path, &video, &tensors, true);
+    let mut video_weights = tensors.clone();
+    video_weights.push(SourceTensor {
+        name: "no_memory_embedding".into(),
+        shape: vec![1, 1, 8],
+        dtype: "F32",
+        bytes: [0.5_f32, 0., 0., 0., 0., 0., 0., 0.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+    });
+    write_checkpoint(&video_path, &video, &video_weights, true);
     let video_no_points = Tensor::from_f32(&[2, 1, 1, 2], &[0.; 4]).unwrap();
     let video_no_labels = Tensor::from_i64(&[2, 1, 1], &[-1; 2]).unwrap();
     let mut video_points = shared.to_vec();
@@ -2949,6 +2960,48 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
             &b.to_vec_f32(),
             "video implicit no-point prompts",
         );
+    }
+    let mut biased_data = [0.; 64];
+    biased_data[..4].fill(0.5);
+    biased_data[32..36].fill(0.5);
+    let biased = Tensor::from_f32(&[2, 8, 2, 2], &biased_data).unwrap();
+    let mut biased_points = video_points.clone();
+    biased_points[0] = ("image_embeddings", &biased);
+    let mode = Sam3TrackerSparsePrompts::Points;
+    let with_bias = run_video(Some(mode), &biased_points);
+    assert!(
+        (with_bias[2].to_vec_f32()[0] - no_prompt[2].to_vec_f32()[0]).abs() > 1e-3,
+        "fixture must distinguish raw and biased frame features"
+    );
+    for (enabled, expected) in [(true, &with_bias), (false, &no_prompt)] {
+        video["num_maskmem"] = json!(if enabled { 7 } else { 0 });
+        fs::write(video_path.join("config.json"), video.to_string()).unwrap();
+        let model = import_sam3_tracker_video_initial_masks_checkpoint(
+            &video_path,
+            Arc::new(Admission::default()),
+            mode,
+            false,
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(
+            model
+                .weights
+                .named_initializer("no_memory_embedding")
+                .is_some(),
+            enabled
+        );
+        let out = session(model.graph, model.weights, "none")
+            .run(&video_points)
+            .unwrap();
+        for (actual, expected) in out.iter().zip(expected) {
+            assert_eq!(actual.shape, expected.shape);
+            near(
+                &actual.to_vec_f32(),
+                &expected.to_vec_f32(),
+                "video first-frame conditioning",
+            );
+        }
     }
     let (mut backbone, tower) = windowed_tower();
     backbone["image_size"] = json!(4);
