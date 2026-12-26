@@ -18,12 +18,17 @@ const WEIGHT: &str = "visual.patch_embed.proj.weight";
 mod block;
 mod merger;
 mod prelude;
+mod tower;
 pub use block::import_llava_onevision15_frame_block_checkpoint;
 pub use merger::import_llava_onevision15_merger_checkpoint;
 pub use prelude::import_llava_onevision15_frame_prelude_checkpoint;
+pub use tower::{
+    ImportedLlavaOnevision15Vision, LlavaOnevision15VisionInputs,
+    import_llava_onevision15_vision_checkpoint,
+};
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("llava_onevision1_5")
-    .with_explicit_component("import_llava_onevision15_patch_stem_checkpoint");
+    .with_explicit_component("import_llava_onevision15_vision_checkpoint");
 
 #[derive(Deserialize)]
 struct Parent {
@@ -43,10 +48,15 @@ struct Vision {
     spatial_merge_size: Option<NonZeroUsize>,
     out_hidden_size: Option<NonZeroUsize>,
     layer_norm_eps: Option<f32>,
+    #[serde(alias = "num_attention_heads")]
     num_heads: Option<NonZeroUsize>,
+    #[serde(alias = "num_hidden_layers")]
     depth: Option<NonZeroUsize>,
     intermediate_size: Option<NonZeroUsize>,
     hidden_act: Option<String>,
+    head_dim: Option<NonZeroUsize>,
+    rope_parameters: Option<tower::Rope>,
+    rope_theta: Option<f64>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }
@@ -72,9 +82,26 @@ pub fn import_llava_onevision15_patch_stem_checkpoint(
         "LLaVA OneVision 1.5 patch projection does not use a text context_limit"
     );
     let cfg = Parent::read(directory)?;
-    let v = &cfg.vision_config;
     let source = open_component(directory, NAMESPACE, &[WEIGHT], admission.clone())?;
-    let mut roles = Roles::in_namespace(&source, NAMESPACE, "weight", cfg.dtype()?)?;
+    let (stem, patch_shape) = bind_stem(&cfg, &source)?;
+    let graph = stem
+        .build(options.graph_limits)
+        .context("build LLaVA OneVision 1.5 patch embeddings with ONNX opset 29")?;
+    let (graph, weights) = bind_graph("llava_onevision15_patch_stem", graph, &source, admission)?;
+    Ok(ImportedLlavaOnevision15PatchStem {
+        graph,
+        weights,
+        dtype: stem.dtype(),
+        patch_shape,
+    })
+}
+
+fn bind_stem(
+    cfg: &Parent,
+    source: &AdmittedSafeTensors,
+) -> Result<(VideoPatchProjection, [usize; 3])> {
+    let v = &cfg.vision_config;
+    let mut roles = Roles::in_namespace(source, NAMESPACE, "weight", cfg.dtype()?)?;
     let patch = v.patch_size.get();
     let patch_shape = [v.in_channels.get(), patch, patch];
     let weight = roles.take_parameter(
@@ -86,17 +113,7 @@ pub fn import_llava_onevision15_patch_stem_checkpoint(
         "unexpected LLaVA OneVision 1.5 patch tensor {:?}; restore the original biasless projection",
         roles.source.keys().next()
     );
-    let stem = VideoPatchProjection::spatial(weight)?;
-    let graph = stem
-        .build(options.graph_limits)
-        .context("build LLaVA OneVision 1.5 patch embeddings with ONNX opset 29")?;
-    let (graph, weights) = bind_graph("llava_onevision15_patch_stem", graph, &source, admission)?;
-    Ok(ImportedLlavaOnevision15PatchStem {
-        graph,
-        weights,
-        dtype: stem.dtype(),
-        patch_shape,
-    })
+    Ok((VideoPatchProjection::spatial(weight)?, patch_shape))
 }
 
 impl Parent {

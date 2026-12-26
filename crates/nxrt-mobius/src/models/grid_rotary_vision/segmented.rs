@@ -85,6 +85,33 @@ pub(super) fn same_segment(op: &mut OpBuilder<'_>, ids: &Value) -> Result<Value>
     op.onnx("Equal", &[(&column).into(), ids.into()], &[])
 }
 
+pub(super) fn axial_factors(
+    op: &mut OpBuilder<'_>,
+    positions: &Value,
+    head: usize,
+    theta: f64,
+) -> Result<(Value, Value)> {
+    let quarter = head / 4;
+    op.check_inline_budget(
+        quarter
+            .checked_mul(4)
+            .ok_or_else(|| invalid("rotary table size overflows"))?,
+    )?;
+    let freq = TensorData::from_raw(
+        F32,
+        vec![quarter],
+        (0..quarter)
+            .flat_map(|i| (theta.powf(-(i as f64) / quarter as f64) as f32).to_le_bytes())
+            .collect(),
+    );
+    let freq = op.constant(&freq)?;
+    let positions = op.cast(positions, F32)?;
+    let positions = unsqueeze(op, &positions, &[-1])?;
+    let phase = op.mul(&positions, &freq)?;
+    let phase = op.reshape_to(&phase, &[-1, dim(head / 2)?])?;
+    Ok((op.unary("Cos", &phase)?, op.unary("Sin", &phase)?))
+}
+
 pub struct SegmentedAxialBlock {
     pub attention_norm: AxialRmsNorm,
     pub qkv: Linear,
@@ -129,7 +156,7 @@ impl SegmentedAxialTower {
                 "segmented axial tower head width must be a positive multiple of four",
             ));
         }
-        let (h, d, g) = (dim(width)?, dim(head)?, dim(self.merger.group)?);
+        let (h, g) = (dim(width)?, dim(self.merger.group)?);
         let mut graph = GraphBuilder::new(limits);
         let rows = graph.symbol("packed_patches")?;
         let merged = graph.symbol("merged_patches")?;
@@ -147,26 +174,9 @@ impl SegmentedAxialTower {
         let x = self.stem.forward(op, pixels)?;
         let x = gather(op, &x, (&perm).into(), 0)?;
         let mut x = op.cast(&x, F32)?;
-        let quarter = head / 4;
-        op.check_inline_budget(
-            quarter
-                .checked_mul(4)
-                .ok_or_else(|| invalid("rotary table size overflows"))?,
-        )?;
-        let freq = TensorData::from_raw(
-            F32,
-            vec![quarter],
-            (0..quarter)
-                .flat_map(|i| (self.theta.powf(-(i as f64) / quarter as f64) as f32).to_le_bytes())
-                .collect(),
-        );
-        let freq = op.constant(&freq)?;
-        let positions = op.cast(&positions, F32)?;
-        let positions = unsqueeze(op, &positions, &[-1])?;
-        let phase = op.mul(&positions, &freq)?;
-        let phase = op.reshape_to(&phase, &[1, -1, d / 2])?;
-        let cos = op.unary("Cos", &phase)?;
-        let sin = op.unary("Sin", &phase)?;
+        let (cos, sin) = axial_factors(op, &positions, head, self.theta)?;
+        let cos = unsqueeze(op, &cos, &[0])?;
+        let sin = unsqueeze(op, &sin, &[0])?;
         let frame_mask = self
             .blocks
             .iter()

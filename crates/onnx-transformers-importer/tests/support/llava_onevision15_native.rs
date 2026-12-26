@@ -2,8 +2,197 @@ use super::*;
 use onnx_transformers_importer::{
     import_llava_onevision15_frame_block_checkpoint,
     import_llava_onevision15_frame_prelude_checkpoint, import_llava_onevision15_merger_checkpoint,
-    import_llava_onevision15_patch_stem_checkpoint,
+    import_llava_onevision15_patch_stem_checkpoint, import_llava_onevision15_vision_checkpoint,
 };
+
+#[test]
+fn llava_onevision15_vision_matches_stages_for_unequal_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type": "llava_onevision1_5", "torch_dtype": "bfloat16",
+        "vision_config": {"model_type": "rice_vit", "hidden_size": 4, "num_heads": 1, "depth": 2,
+            "intermediate_size": 3, "in_channels": 4, "patch_size": 1, "layer_norm_eps": 0.25,
+            "spatial_merge_size": 2, "out_hidden_size": 3}
+    });
+    let mut tensors = Vec::new();
+    let mut add = |role: &str, shape: &[usize], data: &[f32]| {
+        let i = tensors.len();
+        tensors.push(SourceTensor {
+            name: format!("visual.{role}"),
+            shape: shape.to_vec(),
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(data),
+        });
+        tensors.push(SourceTensor {
+            name: format!("model.unrelated.{i}"),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: vec![0; 2],
+        });
+    };
+    let vals = |n, seed| {
+        (0..n)
+            .map(|i| ((i * 7 + seed) % 11 - 5) as f32 / 16.)
+            .collect::<Vec<_>>()
+    };
+    add("patch_embed.proj.weight", &[4, 4, 1, 1], &vals(16, 0));
+    add("class_embedding", &[4], &[0.5, -1., 2., 0.25]);
+    add("class_pos_emb", &[1, 2], &[0.375, -0.5]);
+    add("pre_layernorm.weight", &[4], &[1., 0.5, 1.5, 0.75]);
+    add("pre_layernorm.bias", &[4], &[0.5, 0., 0.25, -0.25]);
+    for layer in 0..2 {
+        for (role, shape, len) in [
+            ("norm1.weight", &[4][..], 4),
+            ("norm1.bias", &[4], 4),
+            ("attn.qkv.weight", &[12, 4], 48),
+            ("attn.qkv.bias", &[12], 12),
+            ("attn.proj.weight", &[4, 4], 16),
+            ("attn.proj.bias", &[4], 4),
+            ("norm2.weight", &[4], 4),
+            ("norm2.bias", &[4], 4),
+            ("mlp.fc1.weight", &[3, 4], 12),
+            ("mlp.fc1.bias", &[3], 3),
+            ("mlp.fc2.weight", &[4, 3], 12),
+            ("mlp.fc2.bias", &[4], 4),
+        ] {
+            add(
+                &format!("blocks.{layer}.{role}"),
+                shape,
+                &vals(len, 2 + 3 * layer),
+            );
+        }
+    }
+    add("merger.ln_q.weight", &[4], &[1., 1., 0.5, 1.]);
+    add("merger.ln_q.bias", &[4], &[0., 0.25, 0., -0.25]);
+    for (role, shape, n) in [
+        ("mlp.0.weight", &[16, 16][..], 256),
+        ("mlp.0.bias", &[16], 16),
+        ("mlp.2.weight", &[3, 16], 48),
+        ("mlp.2.bias", &[3], 3),
+    ] {
+        add(&format!("merger.{role}"), shape, &vals(n, 1));
+    }
+    write_checkpoint(root.path(), &config, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let admission = Arc::new(Admission::default());
+    let options = ImportOptions::default();
+    let tower = import_llava_onevision15_vision_checkpoint(root.path(), admission.clone(), options)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
+    let grid = [[1, 2, 4], [1, 2, 2]];
+    let err = tower.prepare_inputs([12, 4], &grid, 195).err().unwrap();
+    assert!(err.to_string().contains("14 class and patch rows"));
+    let plan = tower.prepare_inputs([12, 4], &grid, 196).unwrap();
+    assert_eq!(
+        plan.frame_pack,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10, 11, 12]
+    );
+    assert_eq!(plan.patch_rows, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13]);
+    assert_eq!(plan.frame_ids, [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1]);
+    assert_eq!(
+        plan.position_yx,
+        [
+            [0, 0],
+            [0, 1],
+            [1, 0],
+            [1, 1],
+            [0, 2],
+            [0, 3],
+            [1, 2],
+            [1, 3],
+            [0, 0],
+            [0, 1],
+            [1, 0],
+            [1, 1]
+        ]
+    );
+    let ints = |shape, data: &[i64]| {
+        Tensor::from_raw(
+            DataType::Int64,
+            shape,
+            &data
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let pos = ints(vec![12, 2], plan.position_yx.as_flattened());
+    let pack = ints(vec![14], &plan.frame_pack);
+    let frames = ints(vec![14], &plan.frame_ids);
+    let patch_rows = ints(vec![12], &plan.patch_rows);
+    let pixels = Tensor::from_f32(&[12, 4], &vals(48, 3)).unwrap();
+    let output = session(tower.graph, tower.weights, "none")
+        .run(&[
+            ("pixel_values", &pixels),
+            ("position_yx", &pos),
+            ("frame_pack", &pack),
+            ("frame_ids", &frames),
+            ("patch_rows", &patch_rows),
+        ])
+        .unwrap();
+    let stem =
+        import_llava_onevision15_patch_stem_checkpoint(root.path(), admission.clone(), options)
+            .unwrap();
+    let patches = session(stem.graph, stem.weights, "none")
+        .run(&[("pixel_values", &pixels)])
+        .unwrap();
+    let coords = plan.position_yx.as_flattened();
+    let cs = |f: fn(f32) -> f32| {
+        Tensor::from_f32(
+            &[12, 2],
+            &coords.iter().map(|&x| f(x as f32)).collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let (graph, weights) =
+        import_llava_onevision15_frame_prelude_checkpoint(root.path(), admission.clone(), options)
+            .unwrap();
+    let prelude = session(graph, weights, "none")
+        .run(&[
+            ("patch_hidden_states", &patches[0]),
+            ("patch_rotary_cos", &cs(f32::cos)),
+            ("patch_rotary_sin", &cs(f32::sin)),
+            ("frame_pack", &pack),
+        ])
+        .unwrap();
+    let mut hidden =
+        Tensor::from_raw(DataType::BFloat16, vec![14, 4], prelude[0].as_bytes()).unwrap();
+    for layer in 0..2 {
+        let (graph, weights) = import_llava_onevision15_frame_block_checkpoint(
+            root.path(),
+            layer,
+            admission.clone(),
+            options,
+        )
+        .unwrap();
+        let next = session(graph, weights, "none")
+            .run(&[
+                ("hidden_states", &hidden),
+                ("rotary_cos", &prelude[1]),
+                ("rotary_sin", &prelude[2]),
+                ("frame_ids", &frames),
+            ])
+            .unwrap();
+        assert_ne!(hidden.as_bytes(), next[0].as_bytes());
+        hidden = Tensor::from_raw(DataType::BFloat16, vec![14, 4], next[0].as_bytes()).unwrap();
+    }
+    let patch_bytes = plan
+        .patch_rows
+        .iter()
+        .flat_map(|&row| hidden.as_bytes()[row as usize * 8..][..8].iter().copied())
+        .collect::<Vec<_>>();
+    assert_eq!(output[0].shape, [12, 4]);
+    assert_eq!(output[0].as_bytes(), patch_bytes);
+    let merge_rows = Tensor::from_raw(DataType::BFloat16, vec![3, 4, 4], &patch_bytes).unwrap();
+    let (graph, weights) =
+        import_llava_onevision15_merger_checkpoint(root.path(), admission, options).unwrap();
+    let pooled = session(graph, weights, "none")
+        .run(&[("patch_hidden_states", &merge_rows)])
+        .unwrap();
+    assert_eq!(output[1].shape, [3, 3]);
+    assert_eq!(output[1].as_bytes(), pooled[0].as_bytes());
+}
 
 #[test]
 fn llava_onevision15_patch_stem_keeps_original_spatial_kernel_and_row_order() {

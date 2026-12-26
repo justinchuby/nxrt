@@ -1,7 +1,7 @@
 use super::*;
 use nxrt_mobius::models::grid_rotary_vision::frame_prelude::PackedFramePrelude;
 
-const KEYS: [&str; 4] = [
+pub(super) const KEYS: [&str; 4] = [
     "visual.class_embedding",
     "visual.class_pos_emb",
     "visual.pre_layernorm.weight",
@@ -21,6 +21,18 @@ pub fn import_llava_onevision15_frame_prelude_checkpoint(
         "LLaVA OneVision 1.5 frame prelude does not use a text context_limit"
     );
     let cfg = Parent::read(directory)?;
+    let source = open_component(directory, "visual.pre_layernorm.", &KEYS, admission.clone())?;
+    let model = bind_prelude(&cfg, &source)?;
+    let graph = model
+        .build(options.graph_limits)
+        .context("build the LLaVA OneVision 1.5 frame prelude")?;
+    bind_graph("llava_onevision15_frame_prelude", graph, &source, admission)
+}
+
+pub(super) fn bind_prelude(
+    cfg: &Parent,
+    source: &AdmittedSafeTensors,
+) -> Result<PackedFramePrelude> {
     let v = &cfg.vision_config;
     let width = v.hidden_size.get();
     let heads = v
@@ -34,8 +46,7 @@ pub fn import_llava_onevision15_frame_prelude_checkpoint(
         "Rice-ViT hidden_size {width} and num_heads {heads} must give a head width divisible by four; restore the original axial rotary geometry"
     );
     let half_head = width / heads / 2;
-    let source = open_component(directory, "visual.pre_layernorm.", &KEYS, admission.clone())?;
-    let mut roles = Roles::in_namespace(&source, "visual.", "class_embedding", cfg.dtype()?)?;
+    let mut roles = Roles::in_namespace(source, "visual.", "class_embedding", cfg.dtype()?)?;
     let model = PackedFramePrelude {
         class_token: roles.take_parameter("class_embedding", &[width])?,
         class_angles: roles.take_parameter("class_pos_emb", &[1, half_head])?,
@@ -53,8 +64,5 @@ pub fn import_llava_onevision15_frame_prelude_checkpoint(
             .any(|key| key.starts_with("pre_layernorm.")),
         "unexpected Rice-ViT pre_layernorm tensor; restore the original affine checkpoint parameters"
     );
-    let graph = model
-        .build(options.graph_limits)
-        .context("build the LLaVA OneVision 1.5 frame prelude")?;
-    bind_graph("llava_onevision15_frame_prelude", graph, &source, admission)
+    Ok(model)
 }

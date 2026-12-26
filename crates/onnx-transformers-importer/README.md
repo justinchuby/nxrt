@@ -696,6 +696,15 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_llava_onevision15_vision_checkpoint` composes the full Rice-ViT
+vision tower from its Transformers parent. Feed Float32 flattened
+`pixel_values` in processor merge order with `position_yx`, `frame_pack`,
+`frame_ids`, and `patch_rows` from `prepare_inputs`. The planner validates
+`grid_thw` and checks the dense attention budget including CLS rows. The
+tower removes CLS rows before returning `last_hidden_state` and applies the
+original merger to produce `pooler_output`. This route takes prepared
+patches, not images, and does not run the language model.
+
 `import_llava_onevision15_patch_stem_checkpoint` imports the biasless
 Rice-ViT patch projection from a LLaVA OneVision 1.5 Transformers parent.
 Pass Float32 `pixel_values` rows flattened in channel/height/width order
