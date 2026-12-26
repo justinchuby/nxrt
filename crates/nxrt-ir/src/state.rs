@@ -9,7 +9,7 @@ pub use tensor_loop::validate_tensor_loop_body;
 mod conv;
 mod effects;
 mod visibility;
-pub use visibility::{KvAttentionOptions, KvVisibility};
+pub use visibility::{KvAttentionOptions, KvScoreMode, KvVisibility};
 mod fixed_prefix;
 mod lower;
 pub use lower::{KvTensorGraph, NativeStateGraph, StateTensorGraph, lower_kv};
@@ -135,6 +135,7 @@ pub enum KvOp<S> {
         query: ValueId,
         mask: Option<ValueId>,
         options: KvAttentionOptions,
+        scores: Option<(ValueId, KvScoreMode)>,
         output: ValueId,
     },
 }

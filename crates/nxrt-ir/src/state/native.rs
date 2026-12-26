@@ -290,7 +290,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
         }
         let malformed = || {
             error(format!(
-                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use KVRead(state) with two distinct FP32 outputs or KVAppend(state,K,V) or KVAttention(Q,state,mask?) with one output. Only KVAttention accepts visibility and score attributes",
+                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use KVRead(state) with two distinct FP32 outputs or KVAppend(state,K,V) or KVAttention(Q,state,mask?) returning context and optional scores. Only KVAttention accepts visibility and score attributes",
                 n.op_type
             ))
         };
@@ -323,10 +323,13 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
             });
             continue;
         }
-        let [Some(output)] = n.outputs() else {
-            return Err(malformed());
+        let (output, scores) = match n.outputs() {
+            [Some(y)] => (*y, None),
+            [Some(y), Some(scores)] if n.op_type == "KVAttention" && y != scores => {
+                (*y, Some(*scores))
+            }
+            _ => return Err(malformed()),
         };
-        let output = *output;
         let op = match (n.op_type.as_str(), n.inputs()) {
             ("KVAppend", [Some(parent), Some(k), Some(v)]) => {
                 let past = read(*parent)?;
@@ -342,12 +345,19 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
                 }
             }
             ("KVAttention", [Some(q), Some(state), tail @ ..]) if tail.len() <= 1 => {
+                let (options, mode) =
+                    KvAttentionOptions::parse(n).map_err(|reason| format!("{id:?} {reason}"))?;
+                if scores.is_none() && n.attributes.contains_key("qk_matmul_output_mode") {
+                    return Err(error(format!(
+                        "{id:?} qk_matmul_output_mode requires a second KVAttention output"
+                    )));
+                }
                 KvOp::Attention {
                     state: read(*state)?,
                     query: *q,
                     mask: tail.first().copied().flatten(),
-                    options: KvAttentionOptions::parse(n)
-                        .map_err(|reason| format!("{id:?} {reason}"))?,
+                    options,
+                    scores: scores.map(|s| (s, mode)),
                     output,
                 }
             }

@@ -69,21 +69,16 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             && versions.resolve(g, [*pk, *pv])?
         {
             let past = [*pk, *pv];
-            let [Some(output), Some(nk), Some(nv)] = n.outputs() else {
+            let [Some(output), Some(nk), Some(nv), score @ ..] = n.outputs() else {
                 return None;
             };
             let next = [*nk, *nv];
-            if !n.overload.is_empty() || n.has_runtime_artifact() || !full_attention(n) {
-                return None;
-            }
+            // Past-based ONNX aligns queries with the first step key.
+            // Native attention aligns their *ends*. These agree for U=T.
+            let aligned = sequence_axis(g, *query)? == sequence_axis(g, *k)?;
+            let reader = attention(n, next, *query, *mask, *output, score, aligned)?;
             versions.update(past, [*k, *v], next, KvWrite::Append)?;
-            versions.ops.push(KvOp::Attention {
-                state: KvSource::Tensors(next),
-                query: *query,
-                mask: *mask,
-                options: KvAttentionOptions::default(),
-                output: *output,
-            });
+            versions.ops.push(reader);
             continue;
         }
         let [Some(query), Some(k), Some(v), tail @ ..] = n.inputs() else {
@@ -95,22 +90,30 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
         if !versions.resolve(g, state)? || versions.indexed.contains(&state) {
             continue;
         }
-        let [Some(output)] = n.outputs() else {
-            return None;
+        let (output, score) = match n.outputs() {
+            [Some(y)] => (*y, &[][..]),
+            [Some(y), None, None, rest @ ..] => (*y, rest),
+            _ => return None,
         };
-        if tail.len() > 1 || !full_attention(n) || producer(g, *output, "Attention").ok()? != id {
-            return None;
-        }
+        let aligned = if tail.len() <= 1 {
+            sequence_axis(g, *query)? == sequence_axis(g, *k)?
+        } else {
+            full_lengths(g, n)?;
+            true
+        };
+        let reader = attention(
+            n,
+            state,
+            *query,
+            tail.first().copied().flatten(),
+            output,
+            score,
+            aligned,
+        )?;
         if let Some(seen) = versions.read_only.get_mut(&state) {
             *seen = true;
         }
-        versions.ops.push(KvOp::Attention {
-            state: KvSource::Tensors(state),
-            query: *query,
-            mask: tail.first().copied().flatten(),
-            options: KvAttentionOptions::default(),
-            output: *output,
-        });
+        versions.ops.push(reader);
     }
     if versions.read_only.values().any(|seen| !seen) {
         return None;
@@ -286,8 +289,71 @@ fn same_width(g: &Graph, [k, v]: Pair) -> bool {
     width(k).is_some_and(|d| Some(d) == width(v))
 }
 
-pub(super) fn full_attention(n: &Node) -> bool {
-    n.attributes
-        .iter()
-        .all(|(k, a)| k == "is_causal" && a.as_int() == Some(0))
+fn sequence_axis(g: &Graph, id: ValueId) -> Option<Dim> {
+    g.value(id).tensor_shape()?.get(2).copied()
+}
+
+fn attention(
+    n: &Node,
+    state: Pair,
+    query: ValueId,
+    mask: Option<ValueId>,
+    output: ValueId,
+    score: &[Option<ValueId>],
+    aligned: bool,
+) -> Option<KvOp<KvSource>> {
+    if !n.is_default_domain() || !n.overload.is_empty() || n.has_runtime_artifact() {
+        return None;
+    }
+    let (options, mode) = KvAttentionOptions::parse(n).ok()?;
+    if !aligned && options.visibility != KvVisibility::default() {
+        return None;
+    }
+    let scores = match score {
+        [] if !n.attributes.contains_key("qk_matmul_output_mode") => None,
+        [Some(id)] => Some((*id, mode)),
+        _ => return None,
+    };
+    Some(KvOp::Attention {
+        state: KvSource::Tensors(state),
+        query,
+        mask,
+        options,
+        output,
+        scores,
+    })
+}
+
+/// Only the exact full-length vector for this key provides bottom-right
+/// alignment without changing which keys exist. A caller-supplied length
+/// vector can describe padding and must never be silently dropped.
+pub(super) fn full_lengths(g: &Graph, n: &Node) -> Option<[NodeId; 3]> {
+    let [Some(_), Some(key), Some(_), _, None, None, Some(lengths)] = n.inputs() else {
+        return None;
+    };
+    let expand = producer(g, *lengths, "Expand").ok()?;
+    let [Some(l), Some(b)] = g.node(expand).inputs() else {
+        return None;
+    };
+    let vector = |id: ValueId, dim: Dim| {
+        let v = g.value(id);
+        v.tensor_dtype() == Some(DataType::Int64)
+            && v.tensor_shape().is_some_and(|s| s.as_slice() == [dim])
+    };
+    if !g.node(expand).attributes.is_empty()
+        || !vector(*lengths, *g.value(*key).tensor_shape()?.first()?)
+    {
+        return None;
+    }
+    let axis = |id, axis| {
+        let node = producer(g, id, "Shape").ok()?;
+        let shape = g.node(node);
+        (vector(id, Dim::Static(1))
+            && shape.inputs() == [Some(*key)]
+            && shape.attributes.len() == 2
+            && shape.attr("start")?.as_int()? == axis
+            && shape.attr("end")?.as_int()? == axis + 1)
+            .then_some(node)
+    };
+    Some([axis(*l, 2)?, axis(*b, 0)?, expand])
 }

@@ -48,6 +48,34 @@ fn compact_additive_bias_survives_tensor_fallback_after_softcap() -> anyhow::Res
     compare(DataType::Float32, [1; 4])
 }
 
+fn projected(graph: Graph, owner: KvOwner) -> anyhow::Result<InvocationSession> {
+    use nxrt_ir::state::{NativeKvInput, lower_kv};
+    use nxrt_session::state::TensorKvBinding;
+    let input = graph.inputs()[0];
+    let flat = lower_kv(
+        graph,
+        &[NativeKvInput {
+            input,
+            capacity: owner.capacity(),
+        }],
+    )
+    .map_err(anyhow::Error::msg)?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&flat.graph))?;
+    let flat = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    let past = [flat.inputs()[0], flat.inputs()[1]];
+    Ok(InvocationSession::from_tensor_kv(
+        flat,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        cpu()?,
+        &[TensorKvBinding {
+            input: "kv_tensor_0",
+            past,
+            present: None,
+            owner,
+        }],
+    )?)
+}
+
 fn compare(dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
     let graph = graph(dtype)?;
     let compact = dtype == DataType::Bool;
@@ -64,11 +92,12 @@ fn compare(dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
         &[1., 0., 1., 0., 1., 0., -1., 0., -1., 0., -1., 0.],
     )?;
     let keys = [-8., 2., 3., 7.];
-    for (paged, owner) in [
-        (true, KvOwner::with_store(cap, counts.observe(pool(4)?))),
-        (false, KvOwner::dense(cap)),
+    let owner = KvOwner::with_store(cap, counts.observe(pool(4)?));
+    for (paged, mut s) in [
+        (true, session(graph.clone(), cpu()?, &owner)?),
+        (false, session(graph.clone(), cpu()?, &KvOwner::dense(cap))?),
+        (true, projected(graph, owner)?),
     ] {
-        let mut s = session(graph.clone(), cpu()?, &owner)?;
         let history = s.initial(
             "kv_tensor_0",
             [
@@ -112,6 +141,190 @@ fn compare(dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
             }
         }
     }
-    assert_eq!(counts.exported_bytes(), if compact { 0 } else { 64 });
+    assert_eq!(counts.exported_bytes(), if compact { 0 } else { 128 });
+    Ok(())
+}
+
+#[test]
+fn requested_score_stage_survives_projection_without_present_outputs() -> anyhow::Result<()> {
+    use nxrt_ir::state::KvScoreMode;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(4)?));
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 4,
+        max_inline_bytes: 0,
+    });
+    let past = g.kv_state_input("kv_tensor_0")?;
+    let q = g.input(
+        "q",
+        DataType::Float32,
+        vec![1.into(), 1.into(), 2.into(), 2.into()],
+    )?;
+    let options = KvAttentionOptions {
+        visibility: KvVisibility {
+            causal: true,
+            ..Default::default()
+        },
+        scale: Some(0.5),
+        softcap: Some(1.),
+    };
+    let modes = [
+        KvScoreMode::Raw,
+        KvScoreMode::Capped,
+        KvScoreMode::Masked,
+        KvScoreMode::Probabilities,
+    ];
+    for (i, mode) in modes.into_iter().enumerate() {
+        let [y, scores] = past.attention_with_scores(&mut g.ops(), &q, options, None, mode)?;
+        g.output(&format!("y{i}"), &y)?;
+        g.output(&format!("s{i}"), &scores)?;
+    }
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    for mut s in [
+        session(graph.clone(), cpu()?, &owner)?,
+        projected(graph, owner)?,
+    ] {
+        assert!(s.row_provider().is_none());
+        let matrix = |values: &[f32]| Tensor::from_f32(&[1, 1, 2, 2], values);
+        let prior = s.initial(
+            "kv_tensor_0",
+            [matrix(&[2., 0., -2., 0.])?, matrix(&[1., 0., 0., 1.])?],
+        )?;
+        let query = matrix(&[1., 0., -1., 0.])?;
+        let out = s.invoke(&[("q", &query)], &[("kv_tensor_0", &prior)])?;
+        let cap = 1f32.tanh();
+        let a = 1. / (1. + (2. * cap).exp());
+        let probs = [1., 0., a, 1. - a];
+        let expected = [
+            [1., -1., -1., 1.],
+            [cap, -cap, -cap, cap],
+            [cap, f32::NEG_INFINITY, -cap, cap],
+            probs,
+        ];
+        for (i, stage) in expected.into_iter().enumerate() {
+            for (name, want) in [("y", probs), ("s", stage)] {
+                let tensor = out.tensor(&format!("{name}{i}"))?;
+                assert_eq!(tensor.shape, [1, 1, 2, 2]);
+                for (actual, expected) in tensor.to_vec_f32().into_iter().zip(want) {
+                    assert!(
+                        actual == expected || (actual - expected).abs() < 1e-6,
+                        "{name}{i}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(counts.exported_bytes(), 64);
+    Ok(())
+}
+
+#[test]
+fn never_infer_a_full_cache_from_a_different_extent() -> anyhow::Result<()> {
+    use nxrt_ir::state::{KvBinding, NativeKvInput, lower_kv, recognize_kv};
+    let g = graph(DataType::Bool)?;
+    let input = g.inputs()[0];
+    let capacity = 8.try_into()?;
+    let flat = lower_kv(g, &[NativeKvInput { input, capacity }]).map_err(anyhow::Error::msg)?;
+    let binding = KvBinding {
+        past: flat.ports[&input],
+        present: None,
+        capacity,
+    };
+    let mut graph = flat.graph;
+    assert!(recognize_kv(&graph, &[binding]).is_some());
+    let id = graph
+        .nodes()
+        .iter()
+        .find(|(_, n)| {
+            n.op_type == "Shape" && n.attr("start").and_then(nxrt_ir::Attribute::as_int) == Some(2)
+        })
+        .unwrap()
+        .0;
+    // Returning the head count instead of L is well typed but changes the frontier.
+    let mut node = graph.node_mut(id);
+    node.attributes_mut()
+        .insert("start".into(), nxrt_ir::Attribute::Int(1));
+    node.attributes_mut()
+        .insert("end".into(), nxrt_ir::Attribute::Int(2));
+    assert!(recognize_kv(&graph, &[binding]).is_none());
+    Ok(())
+}
+
+#[test]
+fn long_chunk_reuses_one_length_vector_for_two_windows() -> anyhow::Result<()> {
+    const L: usize = 8192;
+    const U: usize = 32;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(L.try_into()?, counts.observe(pool(L / 2)?));
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let past = g.kv_state_input("kv_tensor_0")?;
+    let q = g.input(
+        "q",
+        DataType::Float32,
+        vec![1.into(), 1.into(), U.into(), 2.into()],
+    )?;
+    for (name, left) in [("self_only", 0), ("local", 3)] {
+        let options = KvAttentionOptions {
+            visibility: KvVisibility {
+                causal: true,
+                left: Some(left),
+                right: None,
+            },
+            ..Default::default()
+        };
+        let y = past.attention_with_options(&mut g.ops(), &q, options, None)?;
+        g.output(name, &y)?;
+    }
+    let graph = g.finish()?;
+    let input = graph.inputs()[0];
+    let flat = nxrt_ir::state::lower_kv(
+        graph.clone(),
+        &[nxrt_ir::state::NativeKvInput {
+            input,
+            capacity: owner.capacity(),
+        }],
+    )
+    .map_err(anyhow::Error::msg)?;
+    // Two Attention nodes share exactly two Shape slices and one Expand.
+    assert_eq!(flat.graph.num_nodes(), 5);
+    assert_eq!(flat.graph.inputs().len(), 3);
+    assert_eq!(
+        flat.graph
+            .nodes()
+            .values()
+            .filter(|node| node.op_type == "Attention" && node.inputs()[3].is_none())
+            .count(),
+        2
+    );
+    let query = Tensor::zeros(DataType::Float32, vec![1, 1, U, 2])?;
+    let native = session(graph.clone(), cpu()?, &owner)?;
+    let values = (0..L).flat_map(|i| [i as f32, 1.]).collect::<Vec<_>>();
+    let prior = native.initial(
+        "kv_tensor_0",
+        [
+            Tensor::zeros(DataType::Float32, vec![1, 1, L, 2])?,
+            Tensor::from_f32(&[1, 1, L, 2], &values)?,
+        ],
+    )?;
+    for mut s in [native, projected(graph, owner)?] {
+        let result = s.invoke(&[("q", &query)], &[("kv_tensor_0", &prior)])?;
+        assert!(!s.has_tensor_projection());
+        for (name, delta) in [("self_only", 0.), ("local", 1.5)] {
+            for (i, row) in result
+                .tensor(name)?
+                .to_vec_f32()
+                .chunks_exact(2)
+                .enumerate()
+            {
+                assert_eq!(row, [(L - U + i) as f32 - delta, 1.]);
+            }
+        }
+    }
+    assert_eq!(counts.exported_bytes(), 0);
+    assert_eq!(prior.history()?.length, L);
     Ok(())
 }

@@ -270,6 +270,7 @@ impl KvPlan {
                 KvOp::Attention {
                     query,
                     mask,
+                    scores,
                     output,
                     ..
                 } => {
@@ -286,6 +287,9 @@ impl KvPlan {
                         add(mask, dtype, Role::Input)?;
                     }
                     add(output, DataType::Float32, Role::Output)?;
+                    if let Some((id, _)) = scores {
+                        add(id, DataType::Float32, Role::Output)?;
+                    }
                 }
             }
         }
@@ -718,6 +722,7 @@ impl KvPlan {
                     state,
                     query,
                     mask,
+                    scores,
                     output,
                     ..
                 } => {
@@ -740,6 +745,9 @@ impl KvPlan {
                         [q[0], q[1], q[2], v[3]],
                         &mut symbols,
                     )?;
+                    if let Some((id, _)) = scores {
+                        verify(id, &self.ports[&id], [q[0], q[1], q[2], k[2]], &mut symbols)?;
+                    }
                     if let Some(id) = mask {
                         // A singleton batch, head or query axis broadcasts. Keep
                         // the key axis exact because short masks pad missing keys.
