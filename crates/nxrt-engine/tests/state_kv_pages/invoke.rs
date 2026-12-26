@@ -511,3 +511,6 @@ use counts::StoreCounts;
 
 #[path = "invoke/projected.rs"]
 mod projected;
+
+#[path = "invoke/multiple.rs"]
+mod multiple;

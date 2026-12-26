@@ -8,8 +8,9 @@ pub struct KvRowWiring {
     pub successor: ValueId,
     /// In kernel result order, including rows only consumed by a replacement.
     pub contexts: Vec<ValueId>,
-    /// Each public tuple successor maps to its ordered tensor operands.
-    pub replacements: HashMap<ValueId, Vec<KvRowOperand>>,
+    /// Bind only the operands consumed by this reader group.
+    pub feeds: Vec<String>,
+    pub projections: Vec<(String, usize)>,
 }
 
 /// Where to fetch a replacement field after a successful dispatch.
@@ -32,20 +33,14 @@ pub struct KvRowField {
     pub name: String,
 }
 
-/// The tensor producer and tuple wiring remain outside the complete EP
-/// claim. The source and row boundary use the same validated effect plan.
+/// All row programs in one graph share a single guard and publication boundary.
 pub struct KvRowPartition {
-    pub region: KvRowRegion,
-    pub wiring: KvRowWiring,
-    pub projections: Option<KvRowProjections>,
-}
-
-pub struct KvRowProjections {
-    /// Ordinary tensor program returning each projected operand once.
-    pub graph: Graph,
-    /// Inputs consumed solely by this program. A feed used by both an Add
-    /// and a direct reader must also reach the row kernel.
-    pub private_inputs: HashSet<String>,
+    pub plan: Arc<KvPlan>,
+    pub regions: Vec<(KvRowRegion, KvRowWiring)>,
+    /// Each public tuple successor maps to its ordered tensor operands.
+    pub replacements: HashMap<ValueId, Vec<KvRowOperand>>,
+    /// Execute shared producers once before staging the first append.
+    pub projections: Option<Graph>,
 }
 
 impl NativeStateGraph {
@@ -56,54 +51,28 @@ impl NativeStateGraph {
         let plan = self.plan();
         let kv = plan.kv.clone()?;
         let projected = kv.projected_rows();
-        if plan.bundle_ops().is_empty() && projected.is_empty() {
-            return None;
-        }
-        let mut ops = kv.source_operations();
-        let KvOp::Import {
-            state: KvSource::Native(history),
-            ..
-        } = ops.next()?
-        else {
-            return None;
-        };
-        let KvOp::Update {
-            next: KvSource::Native(successor),
-            ..
-        } = ops.next()?
-        else {
-            return None;
-        };
-        let mut contexts = Vec::new();
-        for op in ops {
-            let KvOp::Attention { output, .. } = op else {
-                return None;
-            };
-            contexts.push(output);
-        }
-        let mut inputs: Vec<_> = g
+        let groups = independent::Independent::split(&kv)?;
+        let mut names = g
             .inputs()
-            .iter()
-            .copied()
-            .filter(|&id| plan.schema().bundle_spec(id).is_none())
-            .collect();
-        let mut names = inputs
             .iter()
             .filter_map(|&id| g.value(id).name.as_deref())
             .collect::<HashSet<_>>();
         let mut sources = HashMap::new();
-        for &id in &inputs {
-            if id != history {
-                sources.insert(id, KvRowOperand::Feed(g.value(id).name.clone()?));
+        let public = g.outputs().iter().copied().collect::<HashSet<_>>();
+        let mut results = HashSet::new();
+        for group in &groups {
+            if !public.contains(&group.successor) {
+                return None;
+            }
+            results.insert(group.successor);
+            for &id in &group.contexts {
+                sources.insert(id, KvRowOperand::Context(id));
+                results.insert(id);
             }
         }
-        for &id in &contexts {
-            sources.insert(id, KvRowOperand::Context(id));
-        }
-        let mut fields = Vec::new();
         let mut read = HashSet::new();
         let mut replacements = HashMap::new();
-        let mut host = HashSet::new();
+        let mut claimed = HashSet::new();
         // Only the existing geometry proof can authorize a projected
         // operand. Follow its actual producers, never its name or rank.
         let prefix = g.nodes_between(g.inputs(), &projected);
@@ -114,7 +83,7 @@ impl NativeStateGraph {
             if !node.is_default_domain() {
                 return None;
             }
-            host.insert(id);
+            claimed.insert(id);
             for value in node.input_values() {
                 if g.value(value).is_graph_input() {
                     source_inputs.insert(value);
@@ -126,14 +95,21 @@ impl NativeStateGraph {
         if weights.len() != g.initializers().len() {
             return None;
         }
-        inputs.retain(|id| !source_inputs.contains(id) || kv.reads_feed(*id));
+        for &id in g.inputs() {
+            if plan.schema().version(id).is_some() {
+                continue;
+            }
+            if !source_inputs.contains(&id) && !kv.reads_feed(id) {
+                return None;
+            }
+            sources.insert(id, KvRowOperand::Feed(g.value(id).name.clone()?));
+        }
         for (index, &id) in projected.iter().enumerate() {
             let name = g.value(id).name.as_deref()?;
             if name.is_empty() || !names.insert(name) {
                 return None;
             }
             sources.insert(id, KvRowOperand::Projection(index));
-            inputs.push(id);
         }
         for op in plan.bundle_ops() {
             match op {
@@ -145,7 +121,7 @@ impl NativeStateGraph {
                     if !g.inputs().contains(state) || !read.insert(*state) {
                         return None;
                     }
-                    host.insert(*node);
+                    claimed.insert(*node);
                     for (index, &operand) in outputs.iter().enumerate() {
                         sources.insert(
                             operand,
@@ -161,12 +137,6 @@ impl NativeStateGraph {
                         if name.is_empty() || !names.insert(name) {
                             return None;
                         }
-                        fields.push(KvRowField {
-                            root: *state,
-                            index,
-                            name: name.into(),
-                        });
-                        inputs.push(operand);
                     }
                 }
                 BundleOp::Replace {
@@ -175,10 +145,11 @@ impl NativeStateGraph {
                     next,
                     values,
                 } => {
-                    if !g.inputs().contains(state) || !g.outputs().contains(next) {
+                    if !g.inputs().contains(state) || !public.contains(next) {
                         return None;
                     }
-                    host.insert(*node);
+                    claimed.insert(*node);
+                    results.insert(*next);
                     replacements.insert(
                         *next,
                         values
@@ -191,48 +162,35 @@ impl NativeStateGraph {
         }
         // All other computation, even an unobserved node, defeats the proof.
         // Forwarding may reuse an operand or a context more than once.
-        if !g.outputs().contains(&successor)
-            || g.outputs().iter().any(|&id| {
-                id != successor && !contexts.contains(&id) && !replacements.contains_key(&id)
-            })
-        {
+        if !public.is_subset(&results) {
             return None;
         }
-        let mut outputs = contexts.clone();
-        outputs.push(successor);
-        let region = KvRowRegion::prove(g, kv, &inputs, &outputs, &host, fields)?;
+        let regions = groups
+            .into_iter()
+            .map(|group| group.prove(g, &kv, &mut claimed, &sources))
+            .collect::<Option<_>>()?;
+        if claimed.len() != g.num_nodes() {
+            return None;
+        }
         let projections = if projected.is_empty() {
             None
         } else {
-            Some(KvRowProjections::extract(
-                g,
-                &prefix,
-                &source_inputs,
-                projected,
-                region.plan(),
-            )?)
+            Some(Self::extract(g, &prefix, &source_inputs, projected)?)
         };
         Some(KvRowPartition {
-            region,
+            plan: kv,
+            regions,
             projections,
-            wiring: KvRowWiring {
-                history,
-                successor,
-                contexts,
-                replacements,
-            },
+            replacements,
         })
     }
-}
 
-impl KvRowProjections {
     fn extract(
         g: &Graph,
         prefix: &[NodeId],
         inputs: &HashSet<ValueId>,
         outputs: Vec<ValueId>,
-        plan: &KvPlan,
-    ) -> Option<Self> {
+    ) -> Option<Graph> {
         // Preserve symbols, metadata and shared weight identities. Remove
         // consumers first so the old state edges are collected as orphans.
         let keep: HashSet<_> = prefix.iter().copied().collect();
@@ -251,14 +209,6 @@ impl KvRowProjections {
         if uses_state_domain(&graph) || graph.validate().is_err() {
             return None;
         }
-        let private_inputs = inputs
-            .iter()
-            .filter(|&&id| !plan.reads_feed(id))
-            .map(|&id| g.value(id).name.clone())
-            .collect::<Option<_>>()?;
-        Some(Self {
-            graph,
-            private_inputs,
-        })
+        Some(graph)
     }
 }

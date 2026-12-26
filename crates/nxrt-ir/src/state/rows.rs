@@ -1,8 +1,9 @@
 //! Whole, single-row attention regions with one functional append.
+mod independent;
 mod wiring;
 use super::*;
 use std::sync::Arc;
-pub use wiring::{KvRowField, KvRowOperand, KvRowPartition, KvRowProjections, KvRowWiring};
+pub use wiring::{KvRowField, KvRowOperand, KvRowPartition, KvRowWiring};
 
 /// Named, contiguous inputs for one append. Masks use canonical Boolean bytes
 /// (0 hidden, 1 visible) over the post-append length, independent of capacity.
@@ -79,7 +80,7 @@ impl KvRowRegion {
             plan,
             g.inputs(),
             g.outputs(),
-            &HashSet::new(),
+            g.topological_order().ok()?,
             Vec::new(),
         )
     }
@@ -89,7 +90,7 @@ impl KvRowRegion {
         plan: Arc<KvPlan>,
         inputs: &[ValueId],
         outputs: &[ValueId],
-        host: &HashSet<NodeId>,
+        nodes: Vec<NodeId>,
         fields: Vec<KvRowField>,
     ) -> Option<Self> {
         let mut dynamic = false;
@@ -192,7 +193,7 @@ impl KvRowRegion {
             KvSource::Tensors([k, v]) if g.value(k).producer() == g.value(v).producer() => 0,
             KvSource::Tensors(_) => 2,
         };
-        if g.num_nodes() != host.len() + append_nodes + reads.len()
+        if nodes.len() != append_nodes + reads.len()
             || inputs.len() != past.len() + 2 + query_ports.len() + mask_ports.len()
         {
             return None;
@@ -212,12 +213,7 @@ impl KvRowRegion {
         };
         let step = [name(step[0])?, name(step[1])?];
         Some(Self {
-            nodes: g
-                .topological_order()
-                .ok()?
-                .into_iter()
-                .filter(|id| !host.contains(id))
-                .collect(),
+            nodes,
             fields,
             dynamic,
             plan,

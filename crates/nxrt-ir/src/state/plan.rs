@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 /// Validated logical operations and their binding requirements.
 /// IDs refer to this plan's source graph only. It carries no mutable history.
@@ -10,13 +11,13 @@ pub struct KvPlan {
     offsets: HashMap<ValueId, (String, Dim)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Port {
     shape: [Dim; 4],
     source: Source,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Source {
     Feed(String, DataType),
     Projected {
@@ -90,6 +91,29 @@ impl KvPlan {
             };
             Some((past, next, [feed(k)?, feed(v)?]))
         })
+    }
+
+    /// Restrict an admitted plan to a closed append and its readers. Reuse
+    /// the source proofs, including field ordinals and projection geometry.
+    /// The full plan still guards shared dimensions across regions.
+    pub(super) fn row_slice(
+        self: &Arc<Self>,
+        root: ValueId,
+        ops: Vec<KvOp<KvSource>>,
+        tensors: impl Iterator<Item = ValueId>,
+    ) -> Option<Arc<Self>> {
+        if self.operations().len() == ops.len() {
+            return Some(self.clone());
+        }
+        let ports = tensors
+            .map(|id| Some((id, self.ports.get(&id)?.clone())))
+            .collect::<Option<_>>()?;
+        Some(Arc::new(Self {
+            effects: KvEffects::resolve(ops).ok()?,
+            requirements: Box::new([(root, self.requirements(root)?)]),
+            ports,
+            offsets: HashMap::new(),
+        }))
     }
 
     pub(super) fn projected_rows(&self) -> Vec<ValueId> {
