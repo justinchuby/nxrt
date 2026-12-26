@@ -2611,6 +2611,7 @@ pub(crate) enum CausalAttentionMask<'a> {
     },
     Chunked {
         mask: &'a ChunkedAttentionMask,
+        keep: Option<&'a Value>,
     },
 }
 /// Format-independent causal Attention and logical cache outputs.
@@ -2726,17 +2727,20 @@ fn lower_causal_attention<'a, C>(
             None,
             0,
         ),
-        CausalAttentionMask::Chunked { mask } => (
-            Some(mask.forward(
+        CausalAttentionMask::Chunked { mask, keep } => {
+            let same = mask.forward(
                 op,
                 WindowInputs {
                     query: query.clone(),
                     past_key: cache.operands()[0].clone(),
                 },
-            )?),
-            None,
-            1,
-        ),
+            )?;
+            (
+                Some(nn::PositionMaskValue::restrict_visibility(op, same, keep)?),
+                None,
+                1,
+            )
+        }
     };
     let mut attributes = vec![
         ("is_causal", Attribute::Int(is_causal)),
@@ -3279,7 +3283,7 @@ impl LayerHistory for KvCache {
                                 }
                             }
                             ResolvedCausalMask::Chunked(mask) => {
-                                CausalAttentionMask::Chunked { mask }
+                                CausalAttentionMask::Chunked { mask, keep: input.attention_mask.as_ref() }
                             }
                         },
                     },
@@ -3296,21 +3300,6 @@ impl LayerHistory for KvState {
         [query, key, value]: [Value; 3],
         input: &BlockInputs<Self>,
     ) -> Result<(Value, Self)> {
-        let (window, bias) = match &layer.mask {
-            ResolvedCausalMask::AppendOrder { window } => (window.as_ref(), None),
-            ResolvedCausalMask::AppendLinearBias(bias) => (None, Some(bias)),
-            _ => {
-                return Err(invalid(
-                    "opaque KV history",
-                    "only append-order queries have an implicit causal frontier",
-                ));
-            }
-        };
-        let rule = nxrt_ir::state::KvVisibility {
-            causal: true,
-            left: window.map(SlidingWindowMask::left_extent),
-            right: None,
-        };
         let extent = |n| {
             i64::try_from(n).map_err(|_| invalid("head geometry", "reshape extents must fit INT64"))
         };
@@ -3323,22 +3312,39 @@ impl LayerHistory for KvState {
         let k = split(&key, layer.kv_heads, layer.width)?;
         let v = split(&value, layer.kv_heads, layer.value_width)?;
         let next = self.append(op, &k, &v)?;
+        let keep = input.attention_mask.as_ref();
+        let (left, score) = match &layer.mask {
+            ResolvedCausalMask::AppendOrder { window } => {
+                (window.as_ref().map(SlidingWindowMask::left_extent), None)
+            }
+            ResolvedCausalMask::AppendLinearBias(bias) => {
+                let bias = bias.for_history(op, &next)?;
+                (
+                    None,
+                    Some(nn::PositionMaskValue::restrict_bias(op, bias, keep)?),
+                )
+            }
+            ResolvedCausalMask::Chunked(chunk) => (
+                None,
+                Some(chunk.same_chunk_for_history(op, &q, &next, keep)?),
+            ),
+            _ => {
+                return Err(invalid(
+                    "opaque KV history",
+                    "only append-order queries have an implicit causal frontier",
+                ));
+            }
+        };
         let options = nxrt_ir::state::KvAttentionOptions {
-            visibility: rule,
+            visibility: nxrt_ir::state::KvVisibility {
+                causal: true,
+                left,
+                right: None,
+            },
             scale,
             softcap: layer.attention_softcap,
         };
-        let key_bias = if let Some(bias) = bias {
-            let bias = bias.for_history(op, &next)?;
-            Some(nn::PositionMaskValue::restrict_bias(
-                op,
-                bias,
-                input.attention_mask.as_ref(),
-            )?)
-        } else {
-            None
-        };
-        let mask = key_bias.as_ref().or(input.attention_mask.as_ref());
+        let mask = score.as_ref().or(keep);
         let read = if let Some(sinks) = &layer.sinks {
             let [context, scores] = next.attention_with_scores(
                 op,
@@ -4345,11 +4351,12 @@ impl DenseDecoder {
     }
 
     /// True when every causal attention layer uses append-order attention
-    /// (full, sliding-window or linear bias) without position history, so an optional
+    /// (full, sliding-window, chunked or linear bias) without position history, so an optional
     /// standard ONNX `attention_mask` (`Int64 [batch, total_tokens]`) can be
     /// broadcast to `Bool [batch, 1, 1, total_tokens]` and passed to
     /// `Attention(input 3)` alongside `is_causal = 1`. For linear bias
     /// the mask selects the original chronological term or negative infinity.
+    /// Chunk membership intersects the same key visibility.
     pub fn supports_attention_mask(&self) -> bool {
         self.uses_append_order()
     }
@@ -4361,7 +4368,7 @@ impl DenseDecoder {
                 matches!(
                     &self.blocks[i].attention,
                     AttentionModule::Causal(layer)
-                        if matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. } | ResolvedCausalMask::AppendLinearBias(_))
+                        if matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. } | ResolvedCausalMask::AppendLinearBias(_) | ResolvedCausalMask::Chunked(_))
                 )
             })
     }
@@ -5578,6 +5585,50 @@ mod tests {
                 .count(),
             2
         );
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_membership_uses_the_observed_version_in_both_decoder_graphs() -> Result<()> {
+        let mut def = definition();
+        let AttentionDefinition::Causal(layer) = &mut def.layers[0].attention else {
+            unreachable!()
+        };
+        layer.mask = CausalMaskPolicy::Chunked { chunk_size: 3 };
+        let module = DenseDecoder::new(resolve(def, 4, 64)?, 4096)?;
+        assert!(module.supports_attention_mask());
+        assert!(module.validate_attention_inputs(true, false).is_err());
+        let limits = Limits {
+            max_nodes: 1024,
+            max_inline_bytes: 4096,
+        };
+        for keep in [None, Some("keep")] {
+            let flat = CausalLMTask::default().build_with_inputs(&module, limits, None, keep)?;
+            let native = CausalLMTask::default().build_with_history(&module, limits, keep)?;
+            for (g, kind, slot) in [(&flat.graph, "Attention", 3), (&native, "KVAttention", 2)] {
+                let reader = g.nodes().values().find(|n| n.op_type == kind).unwrap();
+                assert_eq!(
+                    reader.attr("is_causal").and_then(Attribute::as_int),
+                    Some(1)
+                );
+                let mask = g.value(reader.inputs()[slot].unwrap());
+                assert_eq!(mask.tensor_dtype(), Some(DataType::Bool));
+                if keep.is_some() {
+                    assert_eq!(g.node(mask.producer().unwrap()).op_type, "And");
+                }
+            }
+            let read = native
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "KVRead")
+                .unwrap();
+            let reader = native
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "KVAttention")
+                .unwrap();
+            assert_eq!(read.inputs()[0], reader.inputs()[1]);
+        }
         Ok(())
     }
 

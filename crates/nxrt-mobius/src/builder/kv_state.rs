@@ -149,6 +149,18 @@ impl KvState {
 }
 
 impl OpBuilder<'_> {
+    pub(crate) fn axis_extent(&mut self, tensor: &Value, axis: i64) -> Result<Value> {
+        let shape = self.onnx(
+            "Shape",
+            &[tensor.into()],
+            &[
+                ("start", nxrt_ir::Attribute::Int(axis)),
+                ("end", nxrt_ir::Attribute::Int(axis + 1)),
+            ],
+        )?;
+        self.onnx("Squeeze", &[(&shape).into(), Input::Ints(&[0])], &[])
+    }
+
     /// Project [B,L] key validity to [B,1,1,L] once for all readers.
     /// Nonzero integers mean visible. Each reader keeps its own window.
     pub fn kv_padding(&mut self, input: &Value) -> Result<Value> {

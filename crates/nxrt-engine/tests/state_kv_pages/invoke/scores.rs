@@ -1,5 +1,7 @@
 //! One padding row serves every query and head. Float masks carry additive
 //! terms after score capping. Verify both against independent scalar scores.
+#[path = "scores/chunk.rs"]
+mod chunk;
 #[path = "scores/normalizer.rs"]
 mod normalizer;
 
@@ -455,8 +457,8 @@ fn compare_linear(axes: Option<[usize; 2]>) -> anyhow::Result<()> {
 #[test]
 fn shared_bias_on_a_private_append_keeps_each_readers_window_and_softcap() -> anyhow::Result<()> {
     let mut g = GraphBuilder::new(Limits {
-        max_nodes: 16,
-        max_inline_bytes: 256,
+        max_nodes: 40,
+        max_inline_bytes: 512,
     });
     let past = g.kv_state_input("kv_tensor_0")?;
     let t = g.symbol("tokens")?;
@@ -481,6 +483,23 @@ fn shared_bias_on_a_private_append_keeps_each_readers_window_and_softcap() -> an
         let y = next.attention_with_options(&mut g.ops(), &q, options, Some(&bias))?;
         g.output(name, &y)?;
     }
+    let chunk = nxrt_mobius::nn::ChunkedAttentionMask::new(4)?.same_chunk_for_history(
+        &mut g.ops(),
+        &q,
+        &next,
+        None,
+    )?;
+    let options = KvAttentionOptions {
+        visibility: KvVisibility {
+            causal: true,
+            left: Some(2),
+            right: None,
+        },
+        scale: Some(0.5),
+        softcap: Some(1.25),
+    };
+    let y = next.attention_with_options(&mut g.ops(), &q, options, Some(&chunk))?;
+    g.output("chunk", &y)?;
     g.kv_state_output("next", &next)?;
     let g = g.finish()?;
     let cap = 16.try_into()?;
@@ -507,7 +526,7 @@ fn shared_bias_on_a_private_append_keeps_each_readers_window_and_softcap() -> an
         let feeds = [("q", &q), ("k", &k), ("v", &v)];
         let actual = paged.invoke(&feeds, &[("kv_tensor_0", &a)])?;
         let expected = dense.invoke(&feeds, &[("kv_tensor_0", &b)])?;
-        for name in ["local", "all"] {
+        for name in ["local", "all", "chunk"] {
             let got = actual.tensor(name)?;
             let want = expected.tensor(name)?;
             assert_eq!(got.shape, want.shape);
@@ -523,7 +542,7 @@ fn shared_bias_on_a_private_append_keeps_each_readers_window_and_softcap() -> an
     assert_eq!(counts.calls(), (1, 0, 3));
     assert_eq!(counts.exported_bytes(), 0);
     // No reader may swallow an observable intermediate.
-    for producer in ["KVRead", "Mul"] {
+    for producer in ["KVRead", "Mul", "Equal"] {
         let mut exposed = g.clone();
         let id = exposed
             .nodes()

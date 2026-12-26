@@ -2,12 +2,12 @@
 //! projection. Follow shape-preserving axes to a concrete public input.
 //! This proof grants no permission to remove or execute the producer.
 mod hidden;
-mod key_bias;
 mod rotary;
+mod score;
 use super::*;
 use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
 pub(super) use hidden::Origins;
-pub(super) use key_bias::{KeyBias, per_key};
+pub(super) use score::{ScoreRule, ScoreTerm, per_key, same_chunk};
 
 #[derive(Debug, Clone)]
 pub(super) enum Projection {

@@ -70,6 +70,10 @@ pub enum KvScoreKind {
     Linear,
     /// Linear bias restricted by a broadcast Boolean visibility operand.
     MaskedLinear,
+    /// Chronological keys in the trailing query's own chunk.
+    SameChunk,
+    /// Same-chunk membership intersected with Boolean visibility.
+    MaskedChunk,
 }
 
 /// Checked score operand. A linear term uses one slope or one per query head.
@@ -77,10 +81,19 @@ pub enum KvScoreKind {
 pub enum KvScore<'a> {
     Plain,
     Mask(KvRowMask<'a>),
+    SameChunk {
+        size: NonZeroUsize,
+        visible: Option<([usize; 4], &'a [u8])>,
+    },
     Linear {
         slopes: &'a [f32],
         visible: Option<([usize; 4], &'a [u8])>,
     },
+}
+
+pub(super) enum RowTerm {
+    Linear(Box<[f32]>),
+    SameChunk(NonZeroUsize),
 }
 
 pub(super) enum ScoreSource {
@@ -89,8 +102,8 @@ pub(super) enum ScoreSource {
         name: String,
         kind: KvScoreKind,
     },
-    Linear {
-        slopes: Box<[f32]>,
+    Rule {
+        term: RowTerm,
         visible: Option<String>,
     },
 }
@@ -100,17 +113,19 @@ impl ScoreSource {
         match self {
             Self::Plain => None,
             Self::Mask { kind, .. } => Some(*kind),
-            Self::Linear { visible: None, .. } => Some(KvScoreKind::Linear),
-            Self::Linear {
-                visible: Some(_), ..
-            } => Some(KvScoreKind::MaskedLinear),
+            Self::Rule { term, visible } => Some(match (term, visible.is_some()) {
+                (RowTerm::Linear(_), false) => KvScoreKind::Linear,
+                (RowTerm::Linear(_), true) => KvScoreKind::MaskedLinear,
+                (RowTerm::SameChunk(_), false) => KvScoreKind::SameChunk,
+                (RowTerm::SameChunk(_), true) => KvScoreKind::MaskedChunk,
+            }),
         }
     }
 
     pub(super) fn input(&self) -> Option<&str> {
         match self {
             Self::Mask { name, .. } => Some(name),
-            Self::Linear { visible, .. } => visible.as_deref(),
+            Self::Rule { visible, .. } => visible.as_deref(),
             Self::Plain => None,
         }
     }
@@ -125,7 +140,7 @@ impl ScoreSource {
         let Some(id) = mask else {
             return Some(Self::Plain);
         };
-        let Some(bias) = plan.key_bias(id) else {
+        let Some(rule) = plan.score_rule(id) else {
             if !inputs.contains(&id) {
                 return None;
             }
@@ -143,9 +158,23 @@ impl ScoreSource {
                 kind,
             });
         };
+        let visible = match rule.visible {
+            Some(id) if inputs.contains(&id) => Some(g.value(id).name.clone()?),
+            Some(_) => return None,
+            None => None,
+        };
+        let scale = match rule.term {
+            projection::ScoreTerm::SameChunk(size) => {
+                return Some(Self::Rule {
+                    term: RowTerm::SameChunk(size.try_into().ok()?),
+                    visible,
+                });
+            }
+            projection::ScoreTerm::Linear(scale) => scale,
+        };
         // Only immutable inline parameters are available to this profile.
         // Mapped and converted weights keep their tensor path.
-        let crate::WeightRef::Inline(w) = g.initializer(bias.scale)? else {
+        let crate::WeightRef::Inline(w) = g.initializer(scale)? else {
             return None;
         };
         let [1, count, 1, 1] = w.dims[..] else {
@@ -155,13 +184,8 @@ impl ScoreSource {
             return None;
         }
         let values = crate::read_vec_le::<f32>(&w.data).ok()?;
-        let visible = match bias.visible {
-            Some(id) if inputs.contains(&id) => Some(g.value(id).name.clone()?),
-            Some(_) => return None,
-            None => None,
-        };
-        values.iter().all(|x| x.is_finite()).then(|| Self::Linear {
-            slopes: values.into_boxed_slice(),
+        values.iter().all(|x| x.is_finite()).then(|| Self::Rule {
+            term: RowTerm::Linear(values.into_boxed_slice()),
             visible,
         })
     }
