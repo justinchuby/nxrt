@@ -44,6 +44,18 @@ fn norm(op: &mut OpBuilder<'_>, x: Value, scale: &Parameter) -> Result<Value> {
 
 impl WindowedWaveformEncoder {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let (x, mask) = self.forward(&mut graph, "attention_mask")?;
+        graph.output("last_hidden_state", &x)?;
+        graph.output("audio_attention_mask", &mask)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        graph: &mut GraphBuilder,
+        mask_name: &str,
+    ) -> Result<(Value, Value)> {
         let invalid = || {
             MobiusError::InvalidArgument(
             "windowed waveform attention needs positive Int64 query and KV head counts with exact grouping".into(),
@@ -54,8 +66,7 @@ impl WindowedWaveformEncoder {
         if query_heads % kv_heads != 0 {
             return Err(invalid());
         }
-        let mut graph = GraphBuilder::new(limits);
-        let (mut x, mask) = self.frontend.forward(&mut graph)?;
+        let (mut x, mask) = self.frontend.forward(graph, mask_name)?;
         let mut op = graph.ops();
         let frames = dimension(&mut op, &x, 1)?;
         let axis = op.onnx(
@@ -90,7 +101,7 @@ impl WindowedWaveformEncoder {
                     entry.insert(bias)
                 }
             };
-            x = op.with_scope(format!("layers/{i}"), |op| {
+            x = op.with_scope(format!("encoder/layers/{i}"), |op| {
                 let z = norm(op, x.clone(), &block.attention_scale)?;
                 let q = block.query.forward(op, z.clone())?;
                 let k = block.key.forward(op, z.clone())?;
@@ -118,8 +129,6 @@ impl WindowedWaveformEncoder {
             })?;
         }
         let x = norm(&mut op, x, &self.final_scale)?;
-        graph.output("last_hidden_state", &x)?;
-        graph.output("audio_attention_mask", &mask)?;
-        graph.finish()
+        Ok((x, mask))
     }
 }

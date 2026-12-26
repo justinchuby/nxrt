@@ -19,8 +19,9 @@ mod encoder;
 mod memory;
 pub use decoder::{
     ImportedMoonshineStreamingDecoder, ImportedMoonshineStreamingSelfAttention,
-    import_moonshine_streaming_decoder_checkpoint,
+    ImportedMoonshineStreamingWaveformLogits, import_moonshine_streaming_decoder_checkpoint,
     import_moonshine_streaming_self_attention_checkpoint,
+    import_moonshine_streaming_waveform_logits_checkpoint,
 };
 pub use encoder::{
     ImportedMoonshineStreamingEncoder, import_moonshine_streaming_encoder_checkpoint,
@@ -28,8 +29,8 @@ pub use encoder::{
 pub use memory::{ImportedMoonshineStreamingMemory, import_moonshine_streaming_memory_checkpoint};
 
 const ENTRY: &str = "import_moonshine_streaming_encoder_checkpoint";
-pub(crate) const MODEL: FamilyRegistration =
-    FamilyRegistration::new("moonshine_streaming").with_explicit_component(ENTRY);
+pub(crate) const MODEL: FamilyRegistration = FamilyRegistration::new("moonshine_streaming")
+    .with_explicit_component("import_moonshine_streaming_waveform_logits_checkpoint");
 pub(crate) const ENCODER: FamilyRegistration =
     FamilyRegistration::new("moonshine_streaming_encoder").with_explicit_component(ENTRY);
 

@@ -625,6 +625,12 @@ and a Boolean `encoder_attention_mask` from the acoustic encoder. The
 decoder already adds audio positions; pass encoder output, not prepared
 cross-attention memory. This route does not expose a KV cache.
 
+`import_moonshine_streaming_waveform_logits_checkpoint` connects the acoustic
+encoder and decoder in one graph. Feed Float32 `input_values`, an Int64
+`audio_sample_mask` matching the waveform, and Int64 `input_ids` and
+`attention_mask` for the text prefix. The graph feeds the downsampled audio
+mask into decoder cross-attention. It returns `logits`, not a transcript.
+
 `import_moonshine_streaming_self_attention_checkpoint` splits one decoder
 layer's self-attention at the projected Q/K/V rows. Its first graph applies
 the source normalization, projections and RoPE from `hidden_states` and
