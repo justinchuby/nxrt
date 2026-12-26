@@ -5571,7 +5571,26 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
             .build()
     };
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let cpu = cpu_slot(0).provider;
+    let mut authored = graph.clone();
+    authored.set_opset_import("", 17);
+    let authored = crate::InferenceSession::builder()
+        .model_graph(authored, weights.clone())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(cpu.clone()).then(provider("linalg_inv", false)),
+        )
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .placement_control(
+            PlacementControl::new().pin_region(crate::RegionSelector::Nodes([inv].into()), EpId(1)),
+        )
+        .build();
     if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(
+            matches!(authored, Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                if placement_summary.contains("no compatible closed Host offer")
+                    && placement_summary.contains("ai.onnx::Neg"))
+        );
         let error = build(PlacementControl::new())
             .err()
             .expect("the two partial offers cannot form a homogeneous cover");
@@ -5610,6 +5629,29 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
         return;
     }
 
+    let mut authored =
+        authored.expect("the ordinary CPU can compile the tail of the authored custom cover");
+    let plan = authored.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(inv, EpId(1)), (neg, EpId(0))])
+    );
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, inverse);
+    assert!(Arc::ptr_eq(authored.exec.allocation_provider(), &cpu));
+    let domain = nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN;
+    assert_eq!(authored.graph().node(inv).domain(), domain);
+    assert_eq!(authored.graph().opset_import(domain), Some(1));
+    assert_eq!(authored.graph().opset_import(""), Some(17));
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    assert_eq!(compiled.load(Ordering::SeqCst), 1);
+    let input = Tensor::from_f32(&[2, 2], &[2., 0., 0., 4.]).unwrap();
+    assert_eq!(
+        authored.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-0.5, 0., 0., -0.25]
+    );
+
     for (run, control) in [
         PlacementControl::new(),
         PlacementControl::new().pin_region(crate::RegionSelector::Nodes([inv].into()), EpId(0)),
@@ -5642,7 +5684,7 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
             session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
             [-0.5, 0., 0., -0.25]
         );
-        assert_eq!(compiled.load(Ordering::SeqCst), 2 * (run + 1));
+        assert_eq!(compiled.load(Ordering::SeqCst), 1 + 2 * (run + 1));
     }
 
     let mut recovered = crate::InferenceSession::builder()
@@ -5681,7 +5723,7 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
                 && placement_summary.contains("(pkg.torch.aten::linalg_inv) pinned to EpId(1)")),
         "{error}"
     );
-    assert_eq!(compiled.load(Ordering::SeqCst), 6);
+    assert_eq!(compiled.load(Ordering::SeqCst), 7);
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 }
 
