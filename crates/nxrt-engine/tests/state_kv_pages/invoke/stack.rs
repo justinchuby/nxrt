@@ -7,10 +7,14 @@ use nxrt_ir::{
 use nxrt_mobius::functional::{WeightOrientation, linear};
 use nxrt_session::state::{SlotBinding, StateSlots, WriteOutcome};
 
+#[path = "stack/embedded.rs"]
+mod embedded;
+
 enum Edges {
     Sequential,
     ReadBack,
     Join,
+    Embedded(DataType),
 }
 
 fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::WeightStore>)> {
@@ -27,7 +31,10 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
     let a = g.kv_state_input("a")?;
     let t = g.symbol("tokens")?;
     let l = g.symbol("length")?;
-    let mut x = g.input("hidden", DataType::Float32, vec![1.into(), t, 3.into()])?;
+    let input = match edges {
+        Edges::Embedded(dtype) => g.input("indices", dtype, vec![1.into(), t])?,
+        _ => g.input("hidden", DataType::Float32, vec![1.into(), t, 3.into()])?,
+    };
     let mask = g.input("visible", DataType::Bool, vec![1.into(), 1.into(), t, l])?;
     let mut op = g.ops();
     let mut weight = |dims: &[usize], data: &[f32]| {
@@ -40,11 +47,29 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
     let wq = weight(&[4, 3], &[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., -1., 0.])?;
     let wk = weight(&[3, 2], &[1., 0., 0., 1., 0., -1.])?;
     let wv = weight(&[2, 3], &[0., 1., 0., -1., 0., 2.])?;
+    let scale = matches!(edges, Edges::Embedded(_))
+        .then(|| weight(&[3], &[1., 0.5, 0.25]))
+        .transpose()?;
+    let mut x = if scale.is_some() {
+        nxrt_mobius::functional::embedding(&mut op, &wq, &input)?
+    } else {
+        input
+    };
     let mut layers = Vec::new();
     let mut branch = None;
     for history in [a, b, c].into_iter().chain(more.into_iter().rev()) {
+        let normalized = scale
+            .as_ref()
+            .map(|s| nxrt_mobius::functional::rms_norm(&mut op, &x, s, -1, 1e-5))
+            .transpose()?;
         let mut project = |w, orientation, heads| {
-            let z = linear(&mut op, &x, w, None, orientation)?;
+            let z = linear(
+                &mut op,
+                normalized.as_ref().unwrap_or(&x),
+                w,
+                None,
+                orientation,
+            )?;
             let split = op.reshape_to(&z, &[0, 0, heads, 2])?;
             op.transpose(&split, &[0, 2, 1, 3])
         };
@@ -57,7 +82,9 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
         let merged = op.reshape_to(&merged, &[0, 0, 4])?;
         let y = linear(&mut op, &merged, &wq, None, WeightOrientation::InputOutput)?;
         let residual = op.add(&x, &y)?;
-        if matches!(edges, Edges::Join) && layers.is_empty() {
+        if let Some(scale) = &scale {
+            x = embedded::feed_forward(&mut op, &residual, &wq, scale)?;
+        } else if matches!(edges, Edges::Join) && layers.is_empty() {
             branch = Some(residual);
         } else if let Some(left) = branch.take() {
             let sum = op.add(&left, &residual)?;

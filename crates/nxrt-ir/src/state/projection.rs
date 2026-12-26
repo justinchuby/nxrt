@@ -9,7 +9,30 @@ pub(super) use hidden::Origins;
 #[derive(Debug, Clone)]
 pub(super) enum Projection {
     RowBias(String),
-    Linear { input: String, shape: [Dim; 3] },
+    Linear {
+        input: String,
+        shape: [Dim; 3],
+    },
+    Indices {
+        input: String,
+        dtype: DataType,
+        shape: [Dim; 2],
+    },
+}
+
+impl Projection {
+    /// The original public binding determines the projected batch and time.
+    pub(super) fn binding<'a>(&'a self, row: &'a [Dim; 4]) -> (&'a str, DataType, &'a [Dim]) {
+        match self {
+            Self::RowBias(input) => (input, DataType::Float32, row),
+            Self::Linear { input, shape } => (input, DataType::Float32, shape),
+            Self::Indices {
+                input,
+                dtype,
+                shape,
+            } => (input, *dtype, shape),
+        }
+    }
 }
 
 fn immutable(g: &Graph, id: ValueId) -> Option<&WeightRef> {
@@ -169,10 +192,19 @@ fn linear(g: &Graph, id: ValueId, shape: [Dim; 4], origins: &mut Origins) -> Opt
     let root = origins.resolve(g, input)?;
     let x = g.value(root);
     origins.projected.insert(id, root);
-    Some(Projection::Linear {
-        input: x.name.clone()?,
-        shape: x.tensor_shape()?.as_slice().try_into().ok()?,
-    })
+    let input = x.name.clone()?;
+    match x.tensor_shape()?[..] {
+        [batch, time] => Some(Projection::Indices {
+            input,
+            dtype: x.tensor_dtype()?,
+            shape: [batch, time],
+        }),
+        [batch, time, width] => Some(Projection::Linear {
+            input,
+            shape: [batch, time, width],
+        }),
+        _ => None,
+    }
 }
 
 #[test]

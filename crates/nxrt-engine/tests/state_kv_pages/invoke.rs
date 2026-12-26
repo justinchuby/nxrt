@@ -394,6 +394,54 @@ fn one_graph_alternates_chunks_and_rows_and_keeps_each_version() -> anyhow::Resu
     Ok(())
 }
 
+#[test]
+fn row_selection_checks_each_query_and_write_length_separately() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let history = g.kv_state_input("kv_tensor_0")?;
+    let steps = g.symbol("writes")?;
+    let queries = g.symbol("queries")?;
+    let shape = |t| vec![1.into(), 1.into(), t, 2.into()];
+    let k = g.input("k", DataType::Float32, shape(steps))?;
+    let v = g.input("v", DataType::Float32, shape(steps))?;
+    let q = g.input("q", DataType::Float32, shape(queries))?;
+    let next = history.append(&mut g.ops(), &k, &v)?;
+    let context = next.attention(&mut g.ops(), &q, None)?;
+    g.kv_state_output("next", &next)?;
+    g.output("context", &context)?;
+    let counts = Arc::new(StoreCounts::default());
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?));
+    let mut s = session(g.finish()?, cpu()?, &owner)?;
+    assert!(s.row_provider().is_some());
+    let mut past = s.empty("kv_tensor_0")?;
+    for (writes, queries) in [(1, 2), (2, 1), (1, 1)] {
+        let q = Tensor::zeros(DataType::Float32, vec![1, 1, queries, 2])?;
+        let x = Tensor::zeros(DataType::Float32, vec![1, 1, writes, 2])?;
+        let (imports, exports, appends) = counts.calls();
+        let result = s.invoke(
+            &[("k", &x), ("v", &x), ("q", &q)],
+            &[("kv_tensor_0", &past)],
+        )?;
+        assert_eq!(result.tensor("context")?.shape, [1, 1, queries, 2]);
+        assert_eq!(
+            result.state("next")?.history()?.length,
+            past.history()?.length + writes
+        );
+        assert_eq!(
+            counts.calls(),
+            if writes == 1 && queries == 1 {
+                (imports, exports, appends + 1)
+            } else {
+                (imports + 1, exports + 1, appends)
+            }
+        );
+        past = result.state("next")?.clone();
+    }
+    Ok(())
+}
+
 fn one_page() -> anyhow::Result<PagedKvStore> {
     use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
     use nxrt_memory_api::Tier;

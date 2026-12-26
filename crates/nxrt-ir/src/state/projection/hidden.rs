@@ -57,6 +57,7 @@ impl Origins {
                     return None;
                 }
                 match (op.op_type.as_str(), op.inputs()) {
+                    ("Gather", _) => indices(g, op, [b, t], width)?,
                     ("Reshape", _) => {
                         let (split, dims) = reshape(g, id, 3)?;
                         let [0, 0, n] = dims[..] else {
@@ -109,7 +110,7 @@ impl Origins {
                         }
                         continue;
                     }
-                    ("Relu" | "Sigmoid" | "Tanh", [Some(x)]) if op.attributes.is_empty() => {
+                    (_, [Some(x), rest @ ..]) if preserves_hidden(g, op, rest, width) => {
                         if g.value(*x).tensor_shape()? != v.tensor_shape()? {
                             return None;
                         }
@@ -126,5 +127,61 @@ impl Origins {
         let root = origin?;
         self.hidden.extend(visited.into_iter().map(|id| (id, root)));
         Some(root)
+    }
+}
+
+/// Axis-zero Gather preserves both index axes and adds only the
+/// immutable table's feature dimension. Do not read index or table data.
+fn indices(g: &Graph, op: &Node, axes: [Dim; 2], width: usize) -> Option<ValueId> {
+    let [Some(table), Some(indices)] = op.inputs() else {
+        return None;
+    };
+    let table = immutable(g, *table)?;
+    let ids = g.value(*indices);
+    if !op
+        .attributes
+        .iter()
+        .all(|(name, v)| name == "axis" && matches!(v.as_int(), Some(0 | -2)))
+        || table.dtype() != DataType::Float32
+        || !matches!(table.dims(), [rows, d] if *rows > 0 && *d == width)
+        || !ids.is_graph_input()
+        || ids.producer().is_some()
+        || g.is_initializer(*indices)
+        || !matches!(ids.tensor_dtype(), Some(DataType::Int32 | DataType::Int64))
+        || ids.tensor_shape()?.as_slice() != axes
+    {
+        return None;
+    }
+    Some(*indices)
+}
+
+/// The result must retain every input axis. No feature parameter may
+/// expand the batch or time axes. Execution still uses the original node.
+fn preserves_hidden(g: &Graph, op: &Node, rest: &[Option<ValueId>], width: usize) -> bool {
+    match (op.op_type.as_str(), rest) {
+        ("Relu" | "Sigmoid" | "Tanh", []) => op.attributes.is_empty(),
+        ("Swish", []) => op
+            .attributes
+            .iter()
+            .all(|(k, v)| k == "alpha" && v.as_float().is_some()),
+        ("Gelu", []) => op
+            .attributes
+            .iter()
+            .all(|(k, v)| k == "approximate" && matches!(v.as_str(), Some("none" | "tanh"))),
+        ("RMSNormalization", [Some(_)]) | ("LayerNormalization", [Some(_)] | [Some(_), _]) => {
+            op.attributes.iter().all(|(key, v)| match key.as_str() {
+                "axis" => matches!(v.as_int(), Some(-1 | 2)),
+                "epsilon" => v.as_float().is_some_and(|e| e.is_finite() && e >= 0.),
+                "stash_type" => v.as_int() == Some(1),
+                _ => false,
+            }) && rest.iter().flatten().all(|&id| {
+                immutable(g, id).is_some_and(|w| {
+                    w.dtype() == DataType::Float32
+                        && (w.dims() == [width]
+                            || (op.op_type == "RMSNormalization" && w.dims().is_empty()))
+                })
+            })
+        }
+        _ => false,
     }
 }

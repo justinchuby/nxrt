@@ -1,6 +1,15 @@
 use super::*;
 use std::sync::Arc;
 
+/// Geometry resolved from a single binding of the source plan.
+#[derive(Debug, Default)]
+pub struct BoundKvTransitions {
+    pub successors: HashMap<ValueId, KvHistory>,
+    /// Every update and query has batch one and exactly one new row.
+    /// This describes the operands, independent of their producer ranks.
+    pub single_row: bool,
+}
+
 /// Validated logical operations and their binding requirements.
 /// IDs refer to this plan's source graph only. It carries no mutable history.
 #[derive(Debug)]
@@ -386,6 +395,7 @@ impl KvPlan {
             HashMap::new(),
             |_, _| {},
         )
+        .map(|_| ())
     }
 
     /// Validate the concrete logical history of each native input. No tensor
@@ -403,6 +413,7 @@ impl KvPlan {
             HashMap::new(),
             |_, _| {},
         )
+        .map(|_| ())
     }
 
     /// Check concrete operands and return the expected geometry of each
@@ -414,9 +425,9 @@ impl KvPlan {
         histories: impl Fn(ValueId) -> Option<KvHistory>,
         fields: impl Fn(ValueId, usize) -> Option<Binding<'a>>,
         symbols: HashMap<crate::SymbolId, usize>,
-    ) -> Result<HashMap<ValueId, KvHistory>, String> {
+    ) -> Result<BoundKvTransitions, String> {
         let mut outputs = HashMap::new();
-        self.check(
+        let single_row = self.check(
             inputs,
             histories,
             fields,
@@ -426,7 +437,10 @@ impl KvPlan {
                 outputs.insert(id, history);
             },
         )?;
-        Ok(outputs)
+        Ok(BoundKvTransitions {
+            successors: outputs,
+            single_row,
+        })
     }
 
     pub(super) fn check<'a>(
@@ -437,15 +451,16 @@ impl KvPlan {
         boundary: Boundary,
         mut symbols: HashMap<crate::SymbolId, usize>,
         mut successor: impl FnMut(ValueId, KvHistory),
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let bound = !matches!(boundary, Boundary::Static);
+        let mut single_row = true;
         type Shape = [Option<usize>; 4];
         let mut facts = HashMap::new();
         let mut masks = HashMap::new();
         for (&id, p) in &self.ports {
             let mut shape = p.shape.map(Dim::as_static);
             if bound {
-                let (name, dtype, declared): (&str, _, _) = match &p.source {
+                let (name, dtype, declared): (&str, _, &[Dim]) = match &p.source {
                     Source::Feed(name, dtype) => (name, *dtype, p.shape.as_slice()),
                     // The same operand is checked twice. At the graph boundary
                     // prove the source axes. At the kernel boundary bind the
@@ -459,14 +474,7 @@ impl KvPlan {
                         DataType::Float32,
                         p.shape.as_slice(),
                     ),
-                    Source::Projected {
-                        proof: projection::Projection::RowBias(name),
-                        ..
-                    } => (name, DataType::Float32, p.shape.as_slice()),
-                    Source::Projected {
-                        proof: projection::Projection::Linear { input, shape },
-                        ..
-                    } => (input, DataType::Float32, shape.as_slice()),
+                    Source::Projected { proof, .. } => proof.binding(&p.shape),
                     Source::Field { .. } => ("bundle field", DataType::Float32, p.shape.as_slice()),
                     Source::Produced(_) => {
                         facts.insert(id, shape);
@@ -577,6 +585,7 @@ impl KvPlan {
                 } => {
                     let (capacity, mut k, mut v) = versions[past.index()];
                     let (nk, nv) = pair(step, &facts)?;
+                    single_row &= nk[0] == Some(1) && nk[2] == Some(1);
                     if nk[2] == Some(0)
                         || nk[2].is_some_and(|t| t > capacity)
                         || ![0, 1, 3]
@@ -669,6 +678,7 @@ impl KvPlan {
                 } => {
                     let (_, k, v) = versions[state.index()];
                     let q = facts[&query];
+                    single_row &= q[0] == Some(1) && q[2] == Some(1);
                     if q.contains(&Some(0))
                         || k[2] == Some(0)
                         || !agree(q[0], k[0])
@@ -712,7 +722,7 @@ impl KvPlan {
                 }
             }
         }
-        Ok(())
+        Ok(single_row)
     }
 }
 

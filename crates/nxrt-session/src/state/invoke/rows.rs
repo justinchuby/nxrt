@@ -197,32 +197,6 @@ impl Rows {
             .any(|g| g.program.region().dynamic_rows())
     }
 
-    // The full source plan has already checked geometry, masks and capacity.
-    pub(super) fn accepts(
-        &self,
-        feeds: &HashMap<&str, Option<&Tensor>>,
-        states: &HashMap<ValueId, &StateValue>,
-    ) -> bool {
-        // A tensor used only after attention (e.g. a scalar index) does
-        // not determine row geometry.
-        self.groups
-            .iter()
-            .flat_map(|g| g.wiring.feeds.iter().map(String::as_str))
-            .chain(
-                self.waves
-                    .iter()
-                    .filter_map(|w| w.projections.as_ref())
-                    .flat_map(TensorStage::feed_names),
-            )
-            .map(|name| feeds[name].expect("row input"))
-            .chain(
-                self.groups
-                    .iter()
-                    .flat_map(|g| g.fields(states).map(|(_, t)| t)),
-            )
-            .all(|t| matches!(t.shape.as_slice(), [1, 1, _] | [1, _, 1, _]))
-    }
-
     pub(super) fn invoke(
         &mut self,
         outputs: &[InvocationPort],
