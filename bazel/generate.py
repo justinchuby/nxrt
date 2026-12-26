@@ -161,6 +161,7 @@ tracked_files = set(tracked)
 LITERAL = re.compile(r'"/?((?:\.\./)+\.?[^"\\\n{}./][^"\\\n{}]*)"')
 # A workspace-relative path such as "tests/fixtures/tiny-llm".
 ROOTED = re.compile(r'"((?:tests|docs|examples|scripts|models|python)/[^"\\\n{}]+)"')
+INCLUDE = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*"([^"\\\n]+)"\s*,?\s*\)')
 
 
 def package_sources(path):
@@ -242,6 +243,22 @@ def repository_data(path):
                     found.add(target)
                 elif target in tracked_dirs and target != ".":
                     found.add(target + "/**")
+    # Shared Rust test helpers can include sibling files outside the consuming
+    # crate. Resolve each literal relative to the file that contains it.
+    pending = [f for f in found if f.endswith(".rs")]
+    while pending:
+        source = pending.pop()
+        text = (root / source).read_text(encoding="utf-8", errors="replace")
+        for literal in INCLUDE.findall(text):
+            target = os.path.normpath(Path(source).parent / literal).replace("\\", "/")
+            if (
+                target in tracked_files
+                and target not in found
+                and not target.startswith(prefix)
+            ):
+                found.add(target)
+                if target.endswith(".rs"):
+                    pending.append(target)
     dirs = [d[: -len("/**")] for d in found if d.endswith("/**")]
     return sorted(
         f
