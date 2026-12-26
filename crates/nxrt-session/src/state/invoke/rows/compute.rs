@@ -20,35 +20,21 @@ impl TensorStage {
                 stage.outputs()
             ))
         })?;
-        let names = |ids: &[ValueId]| {
-            ids.iter()
-                .map(|&id| {
-                    graph
-                        .value(id)
-                        .name
-                        .clone()
-                        .expect("named tensor stage boundary")
-                })
-                .collect::<Vec<_>>()
-        };
-        let inputs = names(graph.inputs());
-        let outputs = names(graph.outputs());
         let ids = stage.outputs().to_vec();
-        let session = InferenceSession::builder()
-            .execution_providers(providers)
-            .model_graph(graph, weights)
-            .build()?;
-        crate::state::require_explicit_state(&session)?;
-        if !session.inputs().iter().map(|p| &p.name).eq(&inputs)
-            || !session.outputs().iter().map(|p| &p.name).eq(&outputs)
-        {
-            return Err(rejected(format!(
-                "tensor stage boundary changed during preparation, preserve inputs {inputs:?} and outputs {outputs:?} in order"
-            )));
-        }
+        let session = crate::state::prepare_tensor(
+            InferenceSession::builder().execution_providers(providers),
+            graph,
+            weights,
+        )?;
+        let inputs = session
+            .inputs()
+            .iter()
+            .map(|p| p.name.clone())
+            .zip(stage.inputs)
+            .collect();
         Ok(Self {
             session,
-            inputs: inputs.into_iter().zip(stage.inputs).collect(),
+            inputs,
             outputs: ids,
         })
     }
