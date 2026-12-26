@@ -218,6 +218,10 @@ pub struct DsaMoeSpec {
 }
 
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Dense weights are descriptors. Only the larger expert specification needs indirection."
+)]
 pub enum DsaLayerFfn {
     Dense {
         gate: LinearWeights,

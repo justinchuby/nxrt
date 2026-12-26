@@ -305,7 +305,7 @@ impl EncoderGeometry {
         ensure!(
             depth <= 512
                 && hidden.is_multiple_of(heads.get())
-                && (hidden / heads.get()).is_multiple_of(4)
+                && (hidden / heads).is_multiple_of(4)
                 && inner.is_finite()
                 && inner >= 1.
                 && inner < i64::MAX as f64

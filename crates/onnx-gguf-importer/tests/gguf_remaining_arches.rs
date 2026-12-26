@@ -908,30 +908,25 @@ fn muse_glimmer_matches_reference_graph_on_native_cpu() {
         );
         for (i, block_input) in hidden.iter_mut().enumerate() {
             let mut context = Vec::with_capacity(qh * d);
-            for head in 0..qh {
+            for (head, query) in q[i].iter().enumerate() {
                 let kv = head / (qh / kh);
                 let visible: Vec<usize> = (0..=i).filter(|&j| !sliding || i - j < window).collect();
                 let scores: Vec<f64> = visible
                     .iter()
                     .map(|&j| {
-                        q[i][head]
-                            .iter()
-                            .zip(&k[j][kv])
-                            .map(|(a, b)| a * b)
-                            .sum::<f64>()
+                        query.iter().zip(&k[j][kv]).map(|(a, b)| a * b).sum::<f64>()
                             / (d as f64).sqrt()
                     })
                     .collect();
                 let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
                 let total: f64 = scores.iter().map(|s| (s - max).exp()).sum();
-                for c in 0..d {
-                    context.push(
-                        visible
-                            .iter()
-                            .zip(&scores)
-                            .map(|(&j, s)| (s - max).exp() / total * v[j][kv][c])
-                            .sum(),
-                    );
+                let start = context.len();
+                context.resize(start + d, 0.0);
+                for (&j, score) in visible.iter().zip(&scores) {
+                    let prob = (score - max).exp() / total;
+                    for (result, value) in context[start..].iter_mut().zip(&v[j][kv]) {
+                        *result += prob * value;
+                    }
                 }
             }
             let gate = matvec(&format!("{s}.attn_gate"), &normed[i]);

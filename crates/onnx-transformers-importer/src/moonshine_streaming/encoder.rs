@@ -69,7 +69,7 @@ pub(super) fn bind_encoder(
         query_heads.get().is_multiple_of(kv_heads.get()),
         "Moonshine Streaming num_attention_heads={query_heads} must be a multiple of num_key_value_heads={kv_heads}"
     );
-    let head_dim = config.head_dim.unwrap_or(hidden / query_heads.get());
+    let head_dim = config.head_dim.unwrap_or(hidden / query_heads);
     let width = |count: NonZeroUsize| {
         count.get().checked_mul(head_dim)
         .filter(|&w| w > 0 && i64::try_from(w).is_ok())

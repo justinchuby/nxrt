@@ -473,7 +473,7 @@ impl AbsoluteSequence {
             .transpose()?;
         let heads = NonZeroUsize::new(decoder.input.heads)
             .ok_or_else(|| invalid("declare a positive decoder head count"))?;
-        let width = NonZeroUsize::new(self.hidden / heads.get())
+        let width = NonZeroUsize::new(self.hidden / heads)
             .ok_or_else(|| invalid("declare a positive decoder head width"))?;
         let spec = KvSpec {
             batch,

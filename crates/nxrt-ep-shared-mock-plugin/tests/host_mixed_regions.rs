@@ -30,6 +30,10 @@ impl nxrt_ir::graph_rewrite::InitializerResolver for InlineInitializers {
 }
 
 #[test]
+#[allow(
+    clippy::result_large_err,
+    reason = "The session builder and placement predicate both return SessionError by value."
+)]
 fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn std::error::Error>>
 {
     let path = nxrt_ort_testkit::find_plugin_cdylib(env!("CARGO_PKG_NAME"))

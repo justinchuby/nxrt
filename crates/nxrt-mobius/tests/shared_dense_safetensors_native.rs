@@ -421,7 +421,6 @@ fn fixed_dense_native_prefill_and_decode_preserve_unwritten_kv_rows() {
             .unwrap();
         let [logits, hidden, key, value]: [Tensor; 4] = outputs
             .try_into()
-            .ok()
             .expect("two model outputs and one K/V pair");
         for (output, name, width) in [
             (&logits, "logits", fixture.vocab),

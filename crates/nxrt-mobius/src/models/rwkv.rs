@@ -92,6 +92,10 @@ pub struct Rwkv7TimeMix {
 }
 
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Every layer of one model uses the same revision. Keep the common V7 descriptors inline."
+)]
 pub enum RwkvTimeMix {
     V6(Rwkv6TimeMix),
     V7(Rwkv7TimeMix),
