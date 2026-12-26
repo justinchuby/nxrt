@@ -437,7 +437,7 @@ fn image_and_ordered_video_pair_match_scalar_oracle() {
     let actual = run(&mapped, built, &[1, 3, height, width], &image);
     assert_close(
         &actual,
-        &reference(&weights, &[image.clone()], width, height),
+        &reference(&weights, std::slice::from_ref(&image), width, height),
         "image",
     );
 

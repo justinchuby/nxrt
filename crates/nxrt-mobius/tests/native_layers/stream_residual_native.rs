@@ -7,7 +7,7 @@ use nxrt_mobius::{
     component::TensorBinding,
     nn::{GatedResidual, GroupedRmsNorm, Linear, ScaleConvention, StreamGeometry, StreamMixer},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use std::collections::BTreeMap;
 
 struct Weights {
@@ -303,8 +303,7 @@ fn run_projection_case(
                 g.finish().unwrap(),
                 vec![KeyedWeightFile::safetensors(&path)],
             )
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let hyper = tensor(vec![b, s, n], &x, dtype);

@@ -131,7 +131,6 @@ fn assert_fixture(fixture: Fixture, factors: bool, cache_dtype: DataType) {
     let mut session = InferenceSession::builder()
         .model_graph(graph, store)
         .device(DevicePreference::Cpu)
-        .option("optimization", "none")
         .build()
         .unwrap();
     let expected = fixture.reference(

@@ -59,7 +59,6 @@ fn build(
         .device(DevicePreference::Cpu)
         .execution_provider(provider.clone())
         .weight_sharing_group(group)
-        .option("optimization", "none")
         .build()
         .unwrap();
     (provider, session)
@@ -416,7 +415,6 @@ fn paired_session(
         .model_graph(graph, Default::default())
         .execution_provider(provider.clone())
         .weight_sharing_group(group)
-        .option("optimization", "none")
         .build()
         .unwrap();
     (provider, session)

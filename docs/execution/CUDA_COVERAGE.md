@@ -524,7 +524,7 @@ host (`documented_cpu_only_gap_pairs_match_cpu_registry_minus_coverage_matrix`)
 and against `cpu_registry - build_cuda_registry` on CUDA hosts
 (`cuda_registry_census_is_bidirectional`). Note that `com.microsoft::Inverse`
 is conditionally lowered before EP handoff by `MicrosoftDomainLowering` to
-CUDA-covered `pkg.torch.aten::linalg_inv` under `OptimizationLevel::All` when
+CUDA-covered `pkg.torch.aten::linalg_inv` when
 `allow_opset_bump = true`, and remains in `com.microsoft` when optimization is
 `none`/`basic` or opset bumping is disabled (such as single-opset `EPContext`
 export). `DFT` was found by the re-measurement described above and has since

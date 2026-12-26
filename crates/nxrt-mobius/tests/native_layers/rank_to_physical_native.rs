@@ -4,7 +4,7 @@ use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Operator},
     nn::rank_to_physical::{RankToPhysical, RankToPhysicalInputs},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 fn limits() -> Limits {
     Limits {
         max_nodes: 100,
@@ -72,8 +72,7 @@ fn check(
 fn session(graph: Graph) -> InferenceSession {
     InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap()
 }

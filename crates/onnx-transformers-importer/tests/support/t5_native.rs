@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_encoder_decoder_checkpoint};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, num::NonZeroUsize, sync::Arc};
@@ -422,8 +422,7 @@ fn assert_native(config: &Value, weights: Weights, head: &str, scale: f32, dupli
             let (graph, weights, _) = &branches[index];
             InferenceSession::builder()
                 .model_graph(graph.clone(), weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap()
         };

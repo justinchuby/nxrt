@@ -1742,7 +1742,7 @@ mod softmax_first {
             let Fixture {
                 mut graph, banks, ..
             } = dynamic_softmax_fixture(2, formats);
-            // CPU provider preparation runs even at optimization=none. Keep
+            // CPU provider preparation runs even for the unfused reference. Keep
             // the complete Exp observable to pin this numeric projection
             // oracle independently of the configured-cache tests.
             let exponential = graph
@@ -1762,7 +1762,6 @@ mod softmax_first {
             assert_eq!(projection_count(&graph), 2);
             let mut staged = InferenceSession::builder()
                 .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
-                .option("optimization", "none")
                 .build()
                 .unwrap();
             assert_eq!(projection_count(staged.graph()), 2);

@@ -2,7 +2,7 @@ use super::{
     Admission, SourceTensor, Weights, add, gelu_exact, linear, norm, write_mapped_checkpoint,
 };
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_encoder_checkpoint};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -270,8 +270,7 @@ fn convbert_mixed_encoder_matches_scalar_at_padding_and_window_edges() {
     for optimization in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(graph.clone(), imported.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", optimization)
+            .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap();
         for (ids, types, mask) in [

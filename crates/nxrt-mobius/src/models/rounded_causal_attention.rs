@@ -401,7 +401,7 @@ impl RoundedCausalAttention {
             (k.clone(), v.clone())
         } else {
             let ids = op.onnx("Range", &[0i64.into(), heads.into(), 1i64.into()], &[])?;
-            let group = (self.heads.get() / self.kv_heads.get()) as i64;
+            let group = (self.heads.get() / self.kv_heads) as i64;
             let ids = op.onnx("Div", &[(&ids).into(), group.into()], &[])?;
             let mut gather = |x: &Value| {
                 op.onnx(

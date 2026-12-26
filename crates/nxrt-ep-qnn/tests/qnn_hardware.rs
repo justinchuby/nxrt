@@ -126,7 +126,6 @@ fn ml_one_hot_converts_and_runs_without_host_fallback_on_adreno() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -172,7 +171,6 @@ fn ml_one_hot_strict_categories_reject_unknown_values_on_adreno() {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -257,7 +255,6 @@ fn ml_feature_vectorizer_converts_and_runs_without_host_fallback_on_adreno() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -362,7 +359,6 @@ fn ml_array_feature_extractor_runs_exact_gather_without_host_fallback() {
             .execution_provider(Arc::new(QnnExecutionProvider::new(
                 config.with_library_dir(qnn_lib_dir()),
             )))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -414,7 +410,6 @@ fn gather_preserves_negative_runtime_int64_indices_on_adreno() {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import(""), Some(29));
@@ -481,7 +476,6 @@ fn group_norm_converts_float16_and_expands_affine_on_adreno() {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import(""), Some(29));
@@ -572,7 +566,6 @@ fn ml_tree_min_max_keep_sparse_targets_on_adreno() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert!(session.execution_provider_fallback_report().is_none());
@@ -605,7 +598,6 @@ fn ml_legacy_float64_tree_average_and_score_transforms_execute_on_adreno_without
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import(""), Some(29));
@@ -641,7 +633,6 @@ fn ml_constant_results_run_without_host_fallback_on_adreno() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -670,7 +661,6 @@ fn ml_tree_average_rounds_wide_votes_per_root_on_adreno() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert!(session.execution_provider_fallback_report().is_none());
@@ -701,7 +691,6 @@ fn ml_large_label_encoder_runs_without_host_fallback_on_qnn() {
             .execution_provider(Arc::new(QnnExecutionProvider::new(
                 config.with_library_dir(qnn_lib_dir()),
             )))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap_or_else(|error| {
                 panic!("{backend:?} could not build the large LabelEncoder: {error}")
@@ -734,7 +723,6 @@ fn ml_legacy_float64_classifier_selects_exact_labels_on_adreno() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -796,7 +784,6 @@ fn ml_linear_classifier_and_host_zip_map_run_without_fallback_on_adreno() {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -868,7 +855,6 @@ fn ml_svm_direct_classifier_converts_and_keeps_raw_label_threshold_on_adreno() {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -936,7 +922,6 @@ fn ml_int64_preprocessing_runs_without_narrowing_on_adreno() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -993,7 +978,6 @@ fn ml_svm_linear_support_votes_preserve_margin_precision_on_adreno() {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1083,7 +1067,6 @@ fn check_ml_svm_calibration_on_adreno(classes: usize) {
     let x = Tensor::from_f32(&[rows.len(), 1], &rows).unwrap();
     let expected = InferenceSession::builder()
         .model_graph(graph.clone(), Default::default())
-        .option("opset_conversion", "off")
         .build()
         .unwrap()
         .run(&[("x", &x)])
@@ -1093,7 +1076,6 @@ fn check_ml_svm_calibration_on_adreno(classes: usize) {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1163,7 +1145,6 @@ fn ml_svm_rbf_support_votes_use_centered_distances_on_adreno() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1226,7 +1207,6 @@ fn ml_regression_preserves_wide_numeric_features_on_adreno() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1276,7 +1256,6 @@ fn ml_float64_svm_rbf_uses_wide_distances_before_the_one_class_threshold() {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1323,7 +1302,6 @@ fn ml_float64_probit_preserves_center_and_tails_on_adreno() {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1418,7 +1396,6 @@ fn ml_float64_preprocessing_runs_without_host_fallback_on_adreno() {
     .unwrap();
     let expected = InferenceSession::builder()
         .model_graph(graph.clone(), Default::default())
-        .option("opset_conversion", "off")
         .build()
         .unwrap()
         .run(&[("x", &input)])
@@ -1428,7 +1405,6 @@ fn ml_float64_preprocessing_runs_without_host_fallback_on_adreno() {
     let mut actual = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(actual.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1492,7 +1468,6 @@ fn ml_linear_regressor_converts_and_runs_without_host_fallback_on_adreno() {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1546,7 +1521,6 @@ fn ml_svm_rbf_converts_and_runs_without_host_fallback_on_adreno() {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1647,7 +1621,6 @@ fn ml_label_encoder_matches_canonical_float_keys_on_adreno() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1694,7 +1667,6 @@ fn ml_label_encoder_converts_exact_int64_on_adreno() {
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1770,7 +1742,6 @@ fn ml_label_encoder_converts_and_runs_exact_int32_without_host_fallback() {
             .execution_provider(Arc::new(QnnExecutionProvider::new(
                 config.with_library_dir(qnn_lib_dir()),
             )))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap_or_else(|error| {
                 panic!("{backend:?} could not build converted LabelEncoder: {error}")
@@ -1813,7 +1784,6 @@ fn legacy_add_converts_and_runs_without_host_fallback() {
         let mut session = InferenceSession::builder()
             .model_graph(graph.clone(), Default::default())
             .execution_provider(Arc::new(ep))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap_or_else(|error| panic!("{backend:?} could not build converted Add: {error}"));
         assert_eq!(session.graph().opset_import(""), Some(29));

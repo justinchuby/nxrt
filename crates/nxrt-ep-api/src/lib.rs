@@ -68,6 +68,7 @@ pub mod routed_experts;
 pub mod shape_operands;
 pub mod shared_weights;
 pub mod slice;
+pub mod source_region;
 pub mod sources;
 pub mod standard_activation;
 pub mod standard_math;

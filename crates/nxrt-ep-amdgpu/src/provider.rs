@@ -393,7 +393,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         if self.governed.is_none() {
             return Ok(None);
         }
-        let current = nxrt_ep_ops::optimize::current_opset(source, self.name())?;
+        let current = nxrt_ep_ops::optimize::current_opset_with_ml(source, self.name())?;
         let mut graph = match current.into_graph() {
             std::borrow::Cow::Owned(graph) => graph,
             std::borrow::Cow::Borrowed(graph) => {
@@ -460,8 +460,14 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         nxrt_ep_ops::optimize::fold_and_fuse(graph, ctx)
     }
 
-    fn allows_weight_subgraph_precomputation(&self) -> bool {
-        self.governed.is_none()
+    fn prepare_weights(
+        &self,
+        _ctx: &nxrt_ir::graph_rewrite::PassContext,
+        fold: &mut nxrt_ep_api::provider::WeightFolder<'_>,
+    ) {
+        if self.governed.is_none() {
+            fold(nxrt_ep_api::provider::WeightFoldScope::EntireCandidate);
+        }
     }
 
     fn name(&self) -> &str {

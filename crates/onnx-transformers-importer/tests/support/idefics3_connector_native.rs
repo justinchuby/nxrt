@@ -1,6 +1,6 @@
 use super::{Admission, Weights, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_idefics3_connector_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -87,8 +87,7 @@ fn idefics3_connector_preserves_patch_order_and_original_dtype() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             for side in [2, 4] {

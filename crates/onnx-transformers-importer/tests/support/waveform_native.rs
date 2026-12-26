@@ -620,8 +620,7 @@ fn waveform_features_and_mask_match_scalar_oracle() {
             }
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph, imported.weights)
-                .device(DevicePreference::Cpu)
-                .option("optimization", "none")
+                .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
                 .build()
                 .unwrap();
             for (samples, valid_samples) in [(13, [8, 13]), (17, [9, 15])] {
@@ -901,8 +900,7 @@ fn waveform_classifiers_match_raw_tap_mixing_and_masked_mean() {
             for opt in ["none", "all"] {
                 let mut session = InferenceSession::builder()
                     .model_graph(imported.graph.clone(), imported.weights.clone())
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", opt)
+                    .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
                 let out = session.run(&feeds).unwrap();
@@ -1077,8 +1075,7 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             assert_eq!(session.outputs().len(), 1);
@@ -1386,8 +1383,7 @@ fn sew_restores_tail_and_classifies_source_weighted_taps() {
             for opt in ["none", "all"] {
                 let mut session = InferenceSession::builder()
                     .model_graph(graph.clone(), weights.clone())
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", opt)
+                    .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
                 assert_eq!(
@@ -1878,8 +1874,7 @@ fn sewd_preserves_signed_relative_scores_and_key_only_visibility() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(graph.clone(), weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             let outputs = session
@@ -2152,8 +2147,7 @@ fn waveform_xvector_uses_dilated_taps_and_source_sample_statistics() {
             for opt in ["none", "all"] {
                 let mut session = InferenceSession::builder()
                     .model_graph(imported.graph.clone(), imported.weights.clone())
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", opt)
+                    .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
                 assert_eq!(
@@ -2287,8 +2281,7 @@ fn wavlm_features_preserve_signed_buckets_and_per_layer_gates_on_a_shared_table(
     let mask = Tensor::from_i64(&[2, samples], &keep).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph(imported.graph, imported.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let out = session
@@ -2462,8 +2455,7 @@ fn higgs_nested_hubert_retains_original_namespace_and_both_hidden_taps() {
     );
     let mut session = InferenceSession::builder()
         .model_graph(m.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let wave: Vec<_> = (0..17).map(|i| (0.38 * i as f32).cos()).collect();

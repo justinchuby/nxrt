@@ -350,7 +350,6 @@ fn configured_impl(
     let session = crate::InferenceSession::builder()
         .model_graph(graph, Arc::new(WeightStore::new()))
         .execution_provider(cpu)
-        .option("optimization", "none")
         .build()
         .unwrap();
     (session, observation)
@@ -729,7 +728,6 @@ fn hardware_session(
         .external_weight_mapping_admission(Arc::new(
             ResourceMappingAdmission::new(funding).unwrap(),
         ))
-        .option("optimization", "none")
         .build()
         .unwrap();
     // The mapped store/catalog retain the source after the loader's files close.

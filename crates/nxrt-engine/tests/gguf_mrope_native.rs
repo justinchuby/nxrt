@@ -172,7 +172,6 @@ fn qwen2vl_mrope_prefill_logits_and_kv_continuation_match_scalar_reference() {
                 .model_graph_with_keyed_weights(built.graph, vec![weights])
                 .external_weight_mapping_admission(policy)
                 .device(DevicePreference::Cpu)
-                .option("optimization", "none")
                 .build()
                 .unwrap();
             let plan = ImageGridPlan::from_resized_dimensions((112, 84), 14, 2).unwrap();

@@ -1116,7 +1116,7 @@ impl DriftProvider {
 /// standard ONNX revision, so each private region is converted first. Per-node
 /// admission and kernels convert one node at a time with [`route`].
 fn current_opset(graph: &nxrt_ir::Graph) -> Result<std::borrow::Cow<'_, nxrt_ir::Graph>> {
-    nxrt_ep_ops::optimize::current_opset(graph, "ml_drift")
+    nxrt_ep_ops::optimize::current_opset_with_ml(graph, "ml_drift")
         .map(nxrt_ep_ops::optimize::CurrentOpset::into_graph)
         .map_err(|e| EpError::KernelFailed(e.to_string()))
 }

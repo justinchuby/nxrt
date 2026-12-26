@@ -2744,8 +2744,7 @@ fn check_whole_packed_moe(
             .unwrap();
     let mut builder = crate::InferenceSession::builder()
         .model_graph(graph.clone(), Arc::new(WeightStore::new()))
-        .execution_provider(ep)
-        .option("optimization", "basic");
+        .execution_provider(ep);
     builder = builder.execution_resources(resources);
     let mut target = builder.build().unwrap();
     assert_eq!(

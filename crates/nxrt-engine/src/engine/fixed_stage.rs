@@ -281,7 +281,6 @@ impl PreparedModel {
             .model_graph_with_keyed_weights(graph, model.keyed_files.clone())
             .external_weight_mapping_admission(model.mapping.clone())
             .load_limits(model.onnx_load_limits)
-            .option("optimization", "basic")
             .cpu_fallback_provider(cpu.clone())
             .runtime_policy(devices::session_runtime_policy());
         let mut shared = None;

@@ -4,7 +4,7 @@ use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module},
     nn::{GatedDeltaConfig, GatedDeltaCore, GatedDeltaInputs},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 const HK: usize = 2;
 const HV: usize = 4;
 const DK: usize = 3;
@@ -191,8 +191,7 @@ fn grouped_gated_delta_full_chunked_state_trajectory_zero_nearzero_match_scalar(
         .unwrap();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph.finish().unwrap(), vec![])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     for chunks in [vec![3], vec![1, 2], vec![2, 1]] {

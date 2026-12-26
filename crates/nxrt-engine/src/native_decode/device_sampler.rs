@@ -216,7 +216,6 @@ impl DeviceLogitsSampler {
         let session = InferenceSession::builder()
             .model_graph(graph, Arc::new(nxrt_loader::WeightStore::default()))
             .device(DevicePreference::Cpu)
-            .option("optimization", "basic")
             .execution_provider(ep)
             .runtime_policy(crate::native_decode_device::session_runtime_policy())
             .build()

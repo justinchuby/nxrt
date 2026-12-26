@@ -233,7 +233,7 @@ pub fn run_with_profile(
                 built.graph,
                 vec![KeyedWeightFile::gguf_source(source.clone())],
             )
-            .option("optimization", "none"),
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap()),
     );
     let mut start = 0;
     let mut hidden = Vec::new();

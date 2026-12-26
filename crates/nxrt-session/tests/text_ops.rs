@@ -226,29 +226,27 @@ fn equal_string_broadcasts_exact_values_across_the_opset_19_boundary() {
 
 #[test]
 fn equal_conversion_respects_the_source_operand_types() {
-    let build = |policy: &str, opset, dtype| {
-        InferenceSession::builder()
-            .model_graph(
-                equal_graph(opset, dtype),
-                std::sync::Arc::new(nxrt_loader::WeightStore::new()),
-            )
-            .option("opset_conversion", policy)
-            .build()
-            .map_err(Box::new)
-    };
-    let error = build("strict", 18, DataType::String)
-        .err()
-        .expect("string Equal requires opset 19");
-    let message = error.to_string();
+    let (_, report) = onnx_std::VersionConverter::new()
+        .convert_domain_graph_candidate(
+            &equal_graph(18, DataType::String),
+            onnx_std::OpsetDomain::Standard,
+            29,
+        )
+        .unwrap();
+    assert!(!report.is_success());
+    let message = report.diagnostics();
     assert!(
         message.contains("Equal") && message.contains("opset 19"),
         "{message}"
     );
-    // The CPU provider converts for itself even when the session keeps imports.
-    build("none", 18, DataType::String).unwrap();
-    // A blanket refusal to convert Equal would pass auto mode via fallback.
-    build("strict", 18, DataType::Float32).unwrap();
-    build("strict", 19, DataType::String).unwrap();
+    // The CPU provider can upgrade compatible operand types privately.
+    for (version, dtype) in [
+        (18, DataType::String),
+        (18, DataType::Float32),
+        (19, DataType::String),
+    ] {
+        InferenceSession::from_graph(equal_graph(version, dtype)).unwrap();
+    }
 }
 
 #[test]

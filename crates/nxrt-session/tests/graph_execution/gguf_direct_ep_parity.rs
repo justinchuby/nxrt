@@ -263,7 +263,7 @@ fn run_direct_and_inlined(
     // strictly inside the EP boundary without inlining its opset-29 fallback.
     let mut direct_session = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .expect("build direct CPU EP session");
 
@@ -289,7 +289,7 @@ fn run_direct_and_inlined(
     );
     let mut ref_session = InferenceSession::builder()
         .model_graph(inlined_graph, inlined_weights)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .expect("build inlined portable reference session");
 

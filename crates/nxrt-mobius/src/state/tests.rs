@@ -24,7 +24,6 @@ fn session(graph: Graph) -> InferenceSession {
     InferenceSession::builder()
         .model_graph(graph, Arc::new(WeightStore::new()))
         .device(DevicePreference::Cpu)
-        .option("optimization", "none")
         .build()
         .unwrap()
 }

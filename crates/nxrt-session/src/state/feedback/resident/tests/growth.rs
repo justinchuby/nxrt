@@ -134,7 +134,6 @@ fn build_plan(
         .model_graph(g, Default::default())
         .execution_provider(provider.clone())
         .weight_sharing_group(group)
-        .option("optimization", "none")
         .build()
         .unwrap();
     bind_pair(&provider, &session, spec, false)

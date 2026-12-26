@@ -958,12 +958,7 @@ fn symbolic_rocm_retained_flash_uses_distinct_typed_scratch_for_two_masks()
         .iter()
         .map(|&id| graph.value(id).name.as_ref().unwrap().to_string())
         .collect::<Vec<_>>();
-    let build = |g| {
-        InferenceSession::builder()
-            .model_graph(g, Default::default())
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
-    };
+    let build = |g| InferenceSession::builder().model_graph(g, Default::default());
     // SAFETY: Match this fixture to the trusted local strict Device cdylib.
     let spec = unsafe {
         StrictDevicePluginSpec::new(
@@ -1304,12 +1299,7 @@ fn symbolic_rocm_retained_q4_k_token_rows_feed_masked_flash()
         spec,
         Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
     )?);
-    let build = |g| {
-        InferenceSession::builder()
-            .model_graph(g, Default::default())
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
-    };
+    let build = |g| InferenceSession::builder().model_graph(g, Default::default());
     let gpu = build(graph.clone())
         .execution_provider(provider.clone())
         .build()?;
@@ -1611,12 +1601,7 @@ fn run_retained_logical_gather(project_logits: bool) -> Result<(), Box<dyn std::
         None
     };
     graph.validate().unwrap();
-    let build = |g| {
-        InferenceSession::builder()
-            .model_graph(g, Default::default())
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
-    };
+    let build = |g| InferenceSession::builder().model_graph(g, Default::default());
     // SAFETY: Load only this test's stage-matched trusted strict Device cdylib.
     let spec = unsafe {
         StrictDevicePluginSpec::new(
@@ -2252,12 +2237,7 @@ fn run_masked_flash_with_growing_cache(
         if packed {
             graph.refresh_model_function_specializations();
         }
-        let build = |g| {
-            InferenceSession::builder()
-                .model_graph(g, Default::default())
-                .option("optimization", "none")
-                .option("opset_conversion", "none")
-        };
+        let build = |g| InferenceSession::builder().model_graph(g, Default::default());
         if let Some(context) = internal_context.filter(|_| !residual_path) {
             let mut observed = graph.clone();
             observed.add_output(context);
@@ -3134,8 +3114,6 @@ fn symbolic_rocm_fp16_cache_attention_matches_explicit_casts()
             Ok(InferenceSession::builder()
                 .model_graph(g, Default::default())
                 .execution_provider(provider.clone())
-                .option("optimization", "none")
-                .option("opset_conversion", "none")
                 .build()?)
         };
         let fused = build(g)?;
@@ -3308,12 +3286,7 @@ fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
     let spec = symbolic_rocm_spec()?;
     for (batch, qh, kh, kd, vd) in [(2, 6, 3, 64, 64), (1, 4, 2, 137, 131)] {
         let (graph, [sequence, past, present]) = graph(batch, qh, kh, kd, vd, 0.17);
-        let builder = || {
-            InferenceSession::builder()
-                .model_graph(graph.clone(), Default::default())
-                .option("optimization", "none")
-                .option("opset_conversion", "none")
-        };
+        let builder = || InferenceSession::builder().model_graph(graph.clone(), Default::default());
         let mut cpu = builder().device(DevicePreference::Cpu).build()?;
         let cpu_provider = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?);
         let provider = Arc::new(PluginExecutionProvider::new(spec.clone(), cpu_provider)?);
@@ -3464,12 +3437,7 @@ fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
 fn symbolic_rocm_attention_keeps_large_finite_values_finite()
 -> Result<(), Box<dyn std::error::Error>> {
     let (graph, [sequence, past, present]) = graph(1, 2, 1, 1, 1, 0.17);
-    let builder = || {
-        InferenceSession::builder()
-            .model_graph(graph.clone(), Default::default())
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
-    };
+    let builder = || InferenceSession::builder().model_graph(graph.clone(), Default::default());
     let mut cpu = builder().device(DevicePreference::Cpu).build()?;
     let provider = Arc::new(PluginExecutionProvider::new(
         symbolic_rocm_spec()?,
@@ -3510,12 +3478,7 @@ fn symbolic_rocm_attention_keeps_large_finite_values_finite()
 fn symbolic_rocm_attention_matches_native_cpu_for_nonfinite_scores()
 -> Result<(), Box<dyn std::error::Error>> {
     let (graph, [sequence, past, present]) = graph(1, 1, 1, 1, 1, 1.0);
-    let builder = || {
-        InferenceSession::builder()
-            .model_graph(graph.clone(), Default::default())
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
-    };
+    let builder = || InferenceSession::builder().model_graph(graph.clone(), Default::default());
     let mut cpu = builder().device(DevicePreference::Cpu).build()?;
     let provider = Arc::new(PluginExecutionProvider::new(
         symbolic_rocm_spec()?,
@@ -3579,12 +3542,7 @@ fn symbolic_rocm_attention_matches_native_cpu_for_nonfinite_scores()
 fn symbolic_rocm_attention_applies_additive_causal_bias_to_future_scores()
 -> Result<(), Box<dyn std::error::Error>> {
     let (graph, [sequence, past, present]) = graph(1, 1, 1, 1, 1, 1.0);
-    let builder = || {
-        InferenceSession::builder()
-            .model_graph(graph.clone(), Default::default())
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
-    };
+    let builder = || InferenceSession::builder().model_graph(graph.clone(), Default::default());
     let mut cpu = builder().device(DevicePreference::Cpu).build()?;
     let provider = Arc::new(PluginExecutionProvider::new(
         symbolic_rocm_spec()?,

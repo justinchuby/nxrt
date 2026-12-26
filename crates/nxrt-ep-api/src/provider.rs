@@ -1997,6 +1997,18 @@ impl WorkspaceUpgradeAttempts {
     }
 }
 
+/// Consumers whose execution contract permits a materialized constant.
+pub enum WeightFoldScope<'a> {
+    /// The entire private candidate accepts precomputed weights.
+    EntireCandidate,
+    /// Query the provider's partitioner before and after tentative folding.
+    /// An empty set declines the rewrite. Both queries use stable consumer IDs.
+    Claimed(&'a dyn Fn(&Graph) -> std::collections::HashSet<NodeId>),
+}
+
+/// Bounded constant evaluation supplied to a provider during compilation.
+pub type WeightFolder<'a> = dyn FnMut(WeightFoldScope<'_>) + 'a;
+
 /// The core EP interface. Every backend crate implements this.
 pub trait ExecutionProvider: Send + Sync {
     /// Optional synchronous FP32 KV row compiler. Probe the declared access
@@ -2098,11 +2110,13 @@ pub trait ExecutionProvider: Send + Sync {
     fn device_type(&self) -> DeviceType;
     fn device_id(&self) -> DeviceId;
 
-    /// Permit the extra constant-weight evaluation pass used before accelerator
-    /// placement. Opt in independently of portable graph passes so a provider
-    /// can retain its authored weight program and fallback kernel selection.
-    fn allows_weight_subgraph_precomputation(&self) -> bool {
-        false
+    /// Optionally derive immutable weights after private graph preparation.
+    /// The default preserves authored weights. Fixed programs skip this hook.
+    fn prepare_weights(
+        &self,
+        _ctx: &nxrt_ir::graph_rewrite::PassContext,
+        _fold: &mut WeightFolder<'_>,
+    ) {
     }
 
     /// Return this only when ordinary Host allocations retain the reported

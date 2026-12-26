@@ -1072,7 +1072,6 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         let mut reference = InferenceSession::builder()
             .model_graph(reference_graph, store.clone())
             .execution_provider(cpu.clone())
-            .option("optimization", "none")
             .build()?;
         // Compare both graph encodings to the same explicit CPU reference.
         if gemm {
@@ -4322,9 +4321,8 @@ fn strict_group_normalization_with_low_stash_after_opset_conversion() -> anyhow:
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone())
-            .option("opset_conversion", "strict")
             .build()?;
-        assert_eq!(session.graph().opset_import(""), Some(29));
+        assert_eq!(session.graph().opset_import(""), Some(opset));
         assert!(session.execution_provider_fallback_report().is_none());
         let encode = |values: &[f32]| -> Vec<u8> {
             match dtype {
@@ -8950,7 +8948,6 @@ fn check_matrix_cpu_fallback(
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             // Compare strict rejection and fallback under the same import policy.
-            .option("opset_conversion", conversion)
             .execution_provider(fallback.clone())
             .build()?;
         let graph = session.graph();
@@ -11963,7 +11960,6 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
                 .model_bytes(encode_model(&Model::new(&graph))?)
                 .execution_provider(provider.clone())
                 // Exercise the serialized source schema before private EP conversion.
-                .option("opset_conversion", "none")
                 .build()?,
         )
     };
@@ -15305,7 +15301,7 @@ fn check_linear_regressor(
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_float64_regression() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let linear = |targets, coefficients, intercepts| {
         vec![
             ("targets", Attribute::Int(targets)),
@@ -16356,7 +16352,6 @@ fn check_svm_classifier(
     );
     let reference = InferenceSession::builder()
         .model_graph(graph.clone(), Default::default())
-        .option("opset_conversion", "off")
         .build()?
         .run(&[("x", &x)])?;
     let actual = build(graph)?.run(&[("x", &x)])?;
@@ -20952,29 +20947,20 @@ fn strict_padded_convolution_preserves_border_and_runtime_weights() -> anyhow::R
 }
 
 fn strict_test_builder() -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<InferenceSession>> {
-    strict_test_builder_with_ml_conversion(false)
-}
-
-fn strict_test_builder_with_ml_conversion(
-    convert: bool,
-) -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<InferenceSession>> {
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
     );
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let provider = strict_provider(&path, &device)?;
-    Ok(move |graph| {
+    Ok(move |graph: Graph| {
+        let authored = graph.opset_import("ai.onnx.ml");
         let builder = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone());
-        if convert {
-            let session = builder.option("opset_conversion", "strict").build()?;
-            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-            assert!(session.execution_provider_fallback_report().is_none());
-            Ok(session)
-        } else {
-            Ok(builder.build()?)
-        }
+        let session = builder.build()?;
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), authored);
+        assert!(session.execution_provider_fallback_report().is_none());
+        Ok(session)
     })
 }
 
@@ -20982,7 +20968,7 @@ fn strict_test_builder_with_ml_conversion(
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_float64_preserves_wide_comparison_membership_and_root_order() -> anyhow::Result<()>
 {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 5);
     let x = graph.create_named_value("x", DataType::Float64, static_shape([5, 2]));
@@ -21169,7 +21155,7 @@ fn strict_ml_tree_float64_probit_preserves_center_tails_and_endpoints() -> anyho
 }
 
 fn check_float64_tree_transform(transform: i64, raw_scores: &[[f64; 2]]) -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let targets = raw_scores.len();
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 5);
@@ -21264,7 +21250,7 @@ fn check_float64_tree_transform(transform: i64, raw_scores: &[[f64; 2]]) -> anyh
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_legacy_float64_scoring_casts_once_on_metal() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let threshold = 1.0f64.next_up();
     let above_midpoint = (1.0 + 2.0f64.powi(-24)).next_up();
     let negative_subnormal = -f64::from(f32::from_bits(1));
@@ -21452,7 +21438,7 @@ fn strict_float64_add_and_div_preserve_broadcast_and_ieee_rounding() -> anyhow::
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_legacy_float64_softmax_rounds_logits_before_normalizing() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let large = (1_u64 << 53) as f64;
     let graph = legacy_float64_tree_with_transform(
         "SOFTMAX",
@@ -21477,7 +21463,7 @@ fn strict_ml_tree_legacy_float64_softmax_rounds_logits_before_normalizing() -> a
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_legacy_float64_logistic_keeps_legacy_negative_tail() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let large = (1_u64 << 25) as f64;
     let graph = legacy_float64_tree_with_transform(
         "LOGISTIC",
@@ -21502,7 +21488,7 @@ fn strict_ml_tree_legacy_float64_logistic_keeps_legacy_negative_tail() -> anyhow
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_legacy_float64_probit_keeps_the_legacy_float32_center() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let graph = legacy_float64_tree_with_transform(
         "PROBIT",
         [f64::from(0.5f32.next_up()), 0.25, 0.5, 0.75],
@@ -21535,7 +21521,7 @@ fn strict_ml_tree_legacy_float64_probit_keeps_the_legacy_float32_center() -> any
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_legacy_float64_softmax_zero_masks_sparse_targets_after_cast() -> anyhow::Result<()>
 {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let midpoint = f64::from(1u32 << 24);
     let graph = legacy_float64_tree_with_transform(
         "SOFTMAX_ZERO",
@@ -21619,7 +21605,7 @@ fn legacy_float64_tree_with_transform(
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_average_rounds_wide_votes_per_root() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 5);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 1]));
@@ -21862,7 +21848,7 @@ fn strict_ml_tree_probit_maps_probability_edges_and_preserves_a_small_tail() -> 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_preprocessing_contracts() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     check_ml_preprocess(&build)?;
     check_ml_features(build)
 }
@@ -21870,7 +21856,7 @@ fn strict_ml_preprocessing_contracts() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_one_hot_encoder_after_opset_conversion() -> anyhow::Result<()> {
-    check_one_hot_encoder(strict_test_builder_with_ml_conversion(true)?)
+    check_one_hot_encoder(strict_test_builder()?)
 }
 
 #[test]
@@ -21878,7 +21864,7 @@ fn strict_ml_one_hot_encoder_after_opset_conversion() -> anyhow::Result<()> {
 fn strict_ml_drift_classifies_before_host_zip_map() -> anyhow::Result<()> {
     use nxrt_session::map_sequence::MapKeys;
 
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let mut graph = Graph::new();
     graph.set_opset_import("", 18);
     graph.set_opset_import("ai.onnx.ml", 1);
@@ -21922,7 +21908,7 @@ fn strict_ml_drift_classifies_before_host_zip_map() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_linear_score_transforms() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     check_linear_regressor(&build)?;
     check_linear_classifier(build)
 }
@@ -21930,7 +21916,7 @@ fn strict_ml_linear_score_transforms() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_float64_regression_transforms_before_cast() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let cutoff = nxrt_ep_ops::score_transform::SOFTMAX_ZERO_EPSILON;
     let large = (1_i64 << 53) as f64;
     for (op, transform, samples, coefficients, bias) in [
@@ -22034,7 +22020,7 @@ fn strict_ml_float64_regression_transforms_before_cast() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_float64_svm_rbf_keeps_distance_exponential_and_margin_wide() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     for (samples, support, coefficient, gamma, rho, expected_labels) in [
         (
             vec![16_777_217.0f64, 16_777_216.0, 16_777_218.0],
@@ -22085,7 +22071,7 @@ fn strict_ml_float64_svm_rbf_keeps_distance_exponential_and_margin_wide() -> any
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_float64_svm_sigmoid_preserves_tiny_surviving_margins() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let tiny = f64::from_bits(1);
     check_f64_svm_kernel(
         &build,
@@ -22190,7 +22176,7 @@ fn check_f64_svm_kernel(
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_float64_svm_poly_preserves_degree_and_ieee_cases() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     check_f64_svm_kernel(
         &build,
         "POLY",
@@ -22266,13 +22252,13 @@ fn strict_ml_float64_svm_poly_preserves_degree_and_ieee_cases() -> anyhow::Resul
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_svm_regression() -> anyhow::Result<()> {
-    check_svm_regressor(strict_test_builder_with_ml_conversion(true)?)
+    check_svm_regressor(strict_test_builder()?)
 }
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_svm_classification() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     check_svm_classifier(&build)?;
     check_svm_multiclass_calibration(build)
 }
@@ -22406,12 +22392,12 @@ fn strict_ml_tree_regression() -> anyhow::Result<()> {
             );
         }
         graph.insert_node(tree);
+        let authored = graph.opset_import("ai.onnx.ml");
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone())
-            .option("opset_conversion", "strict")
             .build()?;
-        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), authored);
         assert!(session.execution_provider_fallback_report().is_none());
         for rows in [3, 1, 3] {
             let input = Tensor::from_f32(&[rows, 2], &inputs[..rows * 2])?;
@@ -22492,7 +22478,7 @@ fn ml_classifier_graph(classes: Vec<i64>, ids: Vec<i64>, weights: Vec<f32>) -> (
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_legacy_float64_classifier_keeps_thresholds_and_exact_votes() -> anyhow::Result<()>
 {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     graph.set_opset_import("ai.onnx.ml", 3);
@@ -22605,7 +22591,7 @@ fn strict_ml_tree_legacy_float64_classifier_keeps_thresholds_and_exact_votes() -
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_legacy_float64_binary_preserves_probability_and_logistic_scores()
 -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     graph.set_opset_import("ai.onnx.ml", 3);
@@ -22814,12 +22800,12 @@ fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
             .repeat(repeats),
         ),
     ] {
+        let authored = graph.opset_import("ai.onnx.ml");
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone())
-            .option("opset_conversion", "strict")
             .build()?;
-        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), authored);
         assert!(session.execution_provider_fallback_report().is_none());
         let result = session.run(&[("x", input)])?;
         assert_eq!(result[0].to_vec_i64(), labels);
@@ -22887,8 +22873,15 @@ fn strict_ml_label_encoder_tensor_lookup() -> anyhow::Result<()> {
         .into_iter()
         .flat_map(i32::to_le_bytes)
         .collect::<Vec<_>>();
-    for (convert, version) in [(false, 4), (true, 5)] {
-        let mut session = strict_test_builder_with_ml_conversion(convert)?(graph.clone())?;
+    for version in [4, 5] {
+        let source = if version == 4 {
+            graph.clone()
+        } else {
+            onnx_std::pipeline::current_domain(&graph, onnx_std::OpsetDomain::Ml)?
+                .expect("legacy LabelEncoder")
+                .graph
+        };
+        let mut session = strict_test_builder()?(source)?;
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(version));
         assert!(session.execution_provider_fallback_report().is_none());
         let result = session.run(&[("x", &input)])?;
@@ -22904,7 +22897,7 @@ fn strict_ml_label_encoder_tensor_lookup() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_label_encoder_packs_int16_keys_and_values() -> anyhow::Result<()> {
-    let build = strict_test_builder_with_ml_conversion(true)?;
+    let build = strict_test_builder()?;
     let raw16 = |data: &[i16]| {
         data.iter()
             .flat_map(|x| x.to_le_bytes())
@@ -23671,7 +23664,6 @@ fn strict_session() -> anyhow::Result<()> {
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone())
             // Exercise the fixture's authored schema, not its conversion to opset 29.
-            .option("opset_conversion", "none")
             .build()
             .map_err(anyhow::Error::from)
     };

@@ -4,7 +4,7 @@ use nxrt_mobius::{
     component::TensorBinding,
     models::embedding::{self, SequenceAssembly},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use std::collections::BTreeMap;
 
 #[test]
@@ -65,8 +65,7 @@ fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_
                 artifact.into_parts().0,
                 vec![KeyedWeightFile::safetensors(&path).rename("original", "raw.table")],
             )
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let features = Tensor::from_f32(&[2, 2], &[101., 102., 201., 202.]).unwrap();

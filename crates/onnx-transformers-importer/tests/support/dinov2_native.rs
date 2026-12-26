@@ -3,7 +3,7 @@ use super::{
     vit::{CHANNELS, IMAGE, LABELS, PATCH, POSITIONS, fixture, reference_tokens},
     write_mapped_checkpoint,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -212,8 +212,7 @@ fn check_dinov2(with_registers: bool) {
             for opt in ["none", "all"] {
                 let mut runtime = InferenceSession::builder()
                     .model_graph(graph.clone(), mapped.clone())
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", opt)
+                    .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
                 assert_eq!(runtime.outputs()[0].name, name);

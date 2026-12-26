@@ -3038,7 +3038,6 @@ fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> 
             .model(&model)
             .execution_provider(plugin)
             .execution_resources(Arc::new(ExecutionResources::new(domain, scopes)?))
-            .option("optimization", "none")
             .build()?;
         let port =
             |input: &str, output: &str, dtype: &str, shape: &[i64], role: Option<StatePortRole>| {

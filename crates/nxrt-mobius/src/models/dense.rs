@@ -3576,6 +3576,10 @@ fn declare_sliding_groups(decoder: &mut nxrt_metadata::DecoderAbi, module: &Dens
         .collect();
 }
 #[derive(Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Layer assembly normally uses the feed-forward variant. Keep its modules inline."
+)]
 enum FinishModule {
     FeedForward {
         norm: Option<NormalizationModule>,

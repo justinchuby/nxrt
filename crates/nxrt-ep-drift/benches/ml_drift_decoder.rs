@@ -197,13 +197,7 @@ fn run_stage(
             )?,
             host,
         )?;
-        if require_full_ep {
-            builder
-                .option("optimization", "basic")
-                .execution_provider(Arc::new(provider))
-        } else {
-            builder.execution_provider(Arc::new(provider))
-        }
+        builder.execution_provider(Arc::new(provider))
     } else {
         builder.execution_provider(host)
     };

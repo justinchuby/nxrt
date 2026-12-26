@@ -126,7 +126,6 @@ fn native_session(
     let bytes = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph))?.encode_to_vec();
     let session = InferenceSession::builder()
         .model_bytes(bytes)
-        .option("optimization", "none")
         .cpu_fallback_provider(cpu)
         .execution_provider(plugin)
         .execution_resources(Arc::new(resources))

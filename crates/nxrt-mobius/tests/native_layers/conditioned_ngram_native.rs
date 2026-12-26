@@ -8,7 +8,7 @@ use nxrt_mobius::{
         ConditionedNGram, ConditionedNGramInputs, ConditionedNGramWeights, NGramConfig, NGramLookup,
     },
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use std::collections::BTreeMap;
 const H: usize = 2;
 const STREAMS: usize = 3;
@@ -323,8 +323,7 @@ fn case(foreign: bool, grouped: bool) {
             graph.finish().unwrap(),
             vec![KeyedWeightFile::safetensors(&path)],
         )
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     for chunks in [vec![8], vec![2, 1, 2, 3]] {

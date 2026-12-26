@@ -120,7 +120,6 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
     let mut cpu = compare_cpu
         .then(|| {
             InferenceSession::builder()
-                .option("optimization", "basic")
                 .model(MODEL)
                 .build()
         })
@@ -145,7 +144,6 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             Arc::new(CpuExecutionProvider::new()?),
         )?;
         let mut builder = InferenceSession::builder()
-            .option("optimization", "basic")
             .model(MODEL)
             .execution_provider(Arc::new(provider));
         for port in ports

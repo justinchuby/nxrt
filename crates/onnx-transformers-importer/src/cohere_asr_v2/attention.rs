@@ -86,7 +86,7 @@ pub(super) fn bind_attention(
         .or_else(|| {
             hidden
                 .is_multiple_of(heads.get())
-                .then(|| NonZeroUsize::new(hidden / heads.get()))
+                .then(|| NonZeroUsize::new(hidden / heads))
                 .flatten()
         })
         .context(

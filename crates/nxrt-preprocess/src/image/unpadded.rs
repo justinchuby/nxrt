@@ -71,7 +71,7 @@ mod tests {
     fn opencv_cubic_preserves_overshoot_and_channel_planes() {
         let image = RgbImage::from_raw(2, 1, vec![0, 100, 255, 255, 100, 0]).unwrap();
         let actual = bicubic_nchw(&image, (4, 1), |_, v| v / 255.0);
-        let expected = [-0.10546875, 0.2265625, 0.7734375, 1.10546875];
+        let expected = [-0.10546875, 0.2265625, 0.7734375, 283.0 / 256.0];
         for (i, value) in expected.into_iter().enumerate() {
             assert!((actual[i] - value).abs() < 1e-6);
             assert!((actual[4 + i] - 100.0 / 255.0).abs() < 1e-6);

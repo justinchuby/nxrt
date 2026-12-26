@@ -15,14 +15,6 @@ pub(crate) enum NativeModelSource {
     },
 }
 impl NativeModelSource {
-    /// Already loaded IR shares a fixed initializer-store identity. It must
-    /// never be folded/reindexed again when constructing another executor.
-    pub(crate) fn optimization_for(&self, requested: &'static str) -> &'static str {
-        match self {
-            Self::BoundGraph { .. } => "none",
-            Self::File(_) | Self::KeyedGraph(_) => requested,
-        }
-    }
     pub(crate) fn configure(
         self,
         builder: SessionBuilder,

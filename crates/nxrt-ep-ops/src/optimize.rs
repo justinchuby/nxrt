@@ -46,29 +46,62 @@ pub struct CurrentOpset<'a> {
 /// facts against the source ports. A structurally invalid source stays as
 /// given so the provider reports its own diagnostic.
 pub fn current_opset<'a>(source: &'a Graph, provider: &str) -> Result<CurrentOpset<'a>> {
+    private_opsets(source, provider, &[OpsetDomain::Standard])
+}
+
+/// For compilers that consume both the current standard and ML schemas.
+/// Keep each helper tied to its original source node across both conversions.
+pub fn current_opset_with_ml<'a>(source: &'a Graph, provider: &str) -> Result<CurrentOpset<'a>> {
+    private_opsets(source, provider, &[OpsetDomain::Standard, OpsetDomain::Ml])
+}
+
+fn private_opsets<'a>(
+    source: &'a Graph,
+    provider: &str,
+    domains: &[OpsetDomain],
+) -> Result<CurrentOpset<'a>> {
     if source.validate().is_err() {
         return Ok(CurrentOpset {
             source,
             converted: None,
         });
     }
-    let mut converted = onnx_std::pipeline::current_opset(source).map_err(|error| match error {
-        onnx_std::version::ConvertError::Rejected { .. }
-        | onnx_std::version::ConvertError::DowngradeUnsupported { .. } => {
-            OptimizerError::ProviderDeclined {
-                provider: provider.to_owned(),
-                reason: error.to_string(),
+    let mut converted: Option<onnx_std::pipeline::CurrentOpset> = None;
+    for &domain in domains {
+        let input = converted.as_ref().map_or(source, |prev| &prev.graph);
+        let next =
+            onnx_std::pipeline::current_domain(input, domain).map_err(|error| match error {
+                onnx_std::version::ConvertError::Rejected { .. }
+                | onnx_std::version::ConvertError::DowngradeUnsupported { .. } => {
+                    OptimizerError::ProviderDeclined {
+                        provider: provider.to_owned(),
+                        reason: error.to_string(),
+                    }
+                }
+                _ => OptimizerError::RequiredRewrite {
+                    provider: provider.to_owned(),
+                    requirement: format!(
+                        "the {} domain at opset {}",
+                        domain.name(),
+                        domain.latest()
+                    ),
+                    source: Box::new(error),
+                },
+            })?;
+        if let Some(mut next) = next {
+            if let Some(prev) = converted.take() {
+                for id in next.origins.values_mut() {
+                    *id = prev.origins.get(id).copied().unwrap_or(*id);
+                }
+                for (id, origin) in prev.origins {
+                    if next.graph.try_node(id).is_some() {
+                        next.origins.entry(id).or_insert(origin);
+                    }
+                }
             }
+            converted = Some(next);
         }
-        _ => OptimizerError::RequiredRewrite {
-            provider: provider.to_owned(),
-            requirement: format!(
-                "the standard ONNX domain at opset {}",
-                OpsetDomain::Standard.latest()
-            ),
-            source: Box::new(error),
-        },
-    })?;
+    }
     if let Some(current) = &mut converted {
         let decline = |reason| OptimizerError::ProviderDeclined {
             provider: provider.to_owned(),
@@ -138,7 +171,7 @@ pub fn current_opset<'a>(source: &'a Graph, provider: &str) -> Result<CurrentOps
 /// or a constraint. The caller must check the final exact port contract.
 pub fn lower_closed_region(source: &Graph, provider: &str) -> Result<Option<Graph>> {
     let std::borrow::Cow::Owned(mut graph) =
-        current_opset(source, provider)?.into_graph_with_static_shape_literals()
+        current_opset_with_ml(source, provider)?.into_graph_with_static_shape_literals()
     else {
         return Ok(None);
     };
@@ -670,6 +703,35 @@ mod tests {
             current.graph().value(output).tensor_shape(),
             Some(&original_shape)
         );
+    }
+
+    #[test]
+    fn ml_and_standard_upgrades_keep_claims_in_authored_coordinates() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 11);
+        g.set_opset_import("ai.onnx.ml", 1);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([2, 3, 4]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([2, 3, 4]));
+        let z = g.create_named_value("z", DataType::Float32, static_shape([2, 3, 4]));
+        g.add_input(x);
+        g.add_output(z);
+        let softmax = g.insert_node(Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]));
+        let mut scaler = Node::new(NodeId(1), "Scaler", vec![Some(y)], vec![z]);
+        scaler.set_domain("ai.onnx.ml");
+        scaler
+            .attributes
+            .insert("scale".into(), nxrt_ir::Attribute::Floats(vec![2.]));
+        let scale = g.insert_node(scaler);
+        let prepared = current_opset_with_ml(&g, "test").unwrap();
+        assert_eq!(prepared.graph().opset_import(""), Some(29));
+        assert_eq!(prepared.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert_eq!(
+            prepared.source_claims(prepared.graph().nodes().keys()),
+            [softmax, scale]
+        );
+        assert!(!prepared.source_claims([softmax]).contains(&softmax));
+        assert_eq!(g.opset_import(""), Some(11));
+        assert_eq!(g.opset_import("ai.onnx.ml"), Some(1));
     }
 
     #[test]

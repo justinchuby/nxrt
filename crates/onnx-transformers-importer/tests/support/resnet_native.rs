@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, linear, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -303,14 +303,12 @@ fn resnet_basic_and_bottleneck_classifiers_preserve_shortcut_geometry_at_two_ima
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             let mut feature_session = InferenceSession::builder()
                 .model_graph(feature.graph.clone(), feature.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             for (h, width) in [(9, 11), (12, 14)] {

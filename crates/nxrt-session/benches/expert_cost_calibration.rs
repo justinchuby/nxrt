@@ -860,8 +860,7 @@ fn session(c: &Config, files: &Files) -> Result<SessionCase> {
     let builder = InferenceSession::builder()
         .model(files.0.join("model.onnx"))
         .execution_provider(provider)
-        .external_weight_mapping_admission(Arc::new(ResourceMappingAdmission::new(funding)?))
-        .option("optimization", "none");
+        .external_weight_mapping_admission(Arc::new(ResourceMappingAdmission::new(funding)?));
     let mut session = builder.execution_resources(resources).build()?;
     // Explicit per-Session tracing-off contract for every timed owner.
     // The separate qualification Session replaces this with local Full.

@@ -2,7 +2,7 @@ use nxrt_ir::DataType;
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile};
 use nxrt_metadata::TensorDimension;
 use nxrt_mobius::builder::Limits;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_gguf_importer::causal_audio::{self, BuildOptions, EncoderSemantics};
 use std::collections::BTreeMap;
 
@@ -189,8 +189,7 @@ fn run(path: &std::path::Path, packed: bool) {
         .collect();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(original)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     projection_inventory::record(if packed { "encoder" } else { "fixture_encoder" }, &session);
@@ -415,8 +414,7 @@ fn run_codec(path: &std::path::Path, packed: bool) {
         .collect();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(original)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     projection_inventory::record(if packed { "codec" } else { "fixture_codec" }, &session);
@@ -758,8 +756,7 @@ fn run_depth(path: &std::path::Path, expected: Option<&BTreeMap<String, Vec<f32>
             built.pass.into_parts().0,
             vec![KeyedWeightFile::gguf_source(original.clone())],
         )
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     projection_inventory::record(
@@ -835,8 +832,7 @@ fn run_depth(path: &std::path::Path, expected: Option<&BTreeMap<String, Vec<f32>
             built.feedback.into_parts().0,
             vec![KeyedWeightFile::gguf_source(original)],
         )
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     projection_inventory::record(

@@ -575,8 +575,7 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
                     }
                     let mut session = InferenceSession::builder()
                         .model_graph_with_keyed_weights(built.graph, vec![file])
-                        .device(DevicePreference::Cpu)
-                        .option("optimization", "none")
+                        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
                         .build()
                         .unwrap();
                     let mut cache = BTreeMap::new();

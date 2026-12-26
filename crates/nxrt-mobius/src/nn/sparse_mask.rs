@@ -110,7 +110,6 @@ fn selected_future_keys_and_unselected_past_keys_stay_blocked() -> Result<()> {
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(g, vec![])
         .device(DevicePreference::Cpu)
-        .option("optimization", "none")
         .build()
         .unwrap();
     let past = Tensor::from_f32(&[1, 1, 1, 1], &[0.]).unwrap();

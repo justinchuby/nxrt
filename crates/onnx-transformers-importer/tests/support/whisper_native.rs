@@ -454,8 +454,7 @@ fn audioflamingo3_uses_prefix_key_lengths_and_pools_before_norm() {
         .collect();
     let mut session = InferenceSession::builder()
         .model_graph(imported.graph, imported.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let input = Tensor::from_f32(&[2, MEL, FRAMES], &features).unwrap();
@@ -585,8 +584,7 @@ fn audioflamingo3_projector_packs_valid_bf16_rows_in_batch_order() {
         .collect();
     let mut session = InferenceSession::builder()
         .model_graph(imported.graph, imported.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let run = |session: &mut InferenceSession, lengths| {
@@ -685,8 +683,7 @@ fn whisper_cached_decoder_matches_scalar_with_original_tied_or_independent_head(
         for optimization in ["none", "all"] {
             let mut decoder = InferenceSession::builder()
                 .model_graph(graph.clone(), imported.decoder_weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             assert!(
@@ -841,8 +838,7 @@ fn whisper_log_mel_graph_matches_multibatch_scalar_reference_and_original_ranges
     for optimization in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(imported.graph.clone(), imported.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", optimization)
+            .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap();
         let input = Tensor::from_f32(&[2, MEL, FRAMES], &features).unwrap();
@@ -971,8 +967,7 @@ fn moss_release_audio_tower_retains_bfloat16_weights_and_matches_log_mel_referen
     .unwrap();
     let output = InferenceSession::builder()
         .model_graph(imported.graph, imported.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap()
         .run(&[("input_features", &input)])
@@ -1089,8 +1084,7 @@ fn moss_projector_rounds_each_chunk_to_a_group_without_erasing_encoded_tail() {
         );
         let mut session = InferenceSession::builder()
             .model_graph(model.graph, model.weights)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let features = Tensor::from_f32(&[2, 4, 2], &input_rows).unwrap();
@@ -1174,8 +1168,7 @@ fn whisper_float16_retains_narrow_parameters_and_clips_overflow_before_final_nor
     .unwrap();
     let y = InferenceSession::builder()
         .model_graph(imported.graph, imported.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap()
         .run(&[("input_features", &tensor)])

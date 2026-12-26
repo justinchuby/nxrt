@@ -45,8 +45,6 @@ fn strict_rocm_cast_binary16_preserves_rounding_and_values()
         let session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(provider.clone())
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .build()?;
         assert!(session.execution_provider_fallback_report().is_none());
         assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
@@ -191,8 +189,6 @@ fn strict_rocm_pointwise_device_math_preserves_domains() -> Result<(), Box<dyn s
             let session = InferenceSession::builder()
                 .model_graph(graph, Default::default())
                 .execution_provider(provider.clone())
-                .option("optimization", "none")
-                .option("opset_conversion", "none")
                 .build()?;
             assert!(session.execution_provider_fallback_report().is_none());
             assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
@@ -304,8 +300,6 @@ fn check_resident_add(vector_on_left: Option<bool>) -> Result<(), Box<dyn std::e
     let session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(provider.clone())
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
         .build()?;
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);

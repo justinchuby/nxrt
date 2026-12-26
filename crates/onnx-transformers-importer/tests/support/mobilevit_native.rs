@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, linear, norm, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_image_classification_checkpoint, import_image_feature_checkpoint,
 };
@@ -416,8 +416,7 @@ fn mobilevit_logits_match_scalar_interleaved_patch_attention_and_fusion() {
         let expected = reference(&weights, pixels);
         let mut session = InferenceSession::builder()
             .model_graph(imported.graph, imported.weights)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let out = session.run(&[("pixel_values", &input)]).unwrap();

@@ -1028,22 +1028,16 @@ let report = converter.convert(&mut model, onnx_std::TARGET_OPSET)?;
 assert!(report.is_success(), "{}", report.diagnostics());
 ```
 
-Under full optimization, `opset_conversion=auto` permits each native provider
-to upgrade its own candidate inside `ExecutionProvider::optimize_graph`.
-CPU, CUDA and AMD GPU call the shared EP helper directly. A provider using the default sees the source
-graph. A declined conversion leaves that domain at the source version.
-A provider that implements only the current revision converts the standard
-domain itself: native CPU in the same hook, region compilers such as Drift,
-ANE and MLX on a private copy inside claim and compile. This conversion is
-required for the provider to execute, so it runs at every optimization level
-and under `opset_conversion=none`. Nothing in the host names the version.
-See [EP graph preparation](EP_GRAPH_PREPARATION.md) for placement and export rules.
-Automatic conversion accepts later operand types when the upgrade preserves
-semantics and the selected provider supports the result. For example, string
-`Equal` can run from opset 18. Type relationships, target restrictions and
-version-dependent behavior still apply. Explicit conversion and
-`opset_conversion=strict` retain source type checks. Neither replaces schema
-validation. Use `opset_conversion=none` to keep the authored versions.
+During inference each provider prepares its private candidate. Native CPU
+requires the current standard domain. Region compilers can convert a private
+copy inside claim and compile. The host keeps the authored graph for placement
+and retry. See [EP graph preparation](EP_GRAPH_PREPARATION.md).
+
+A runtime upgrade may admit a later operand type when operator semantics
+are unchanged and the candidate supports it, for example string `Equal`
+from opset 18. Use `VersionConverter::new()` for explicit conversion with
+source type checks. Validate the authored revision directly with
+`nxrt_loader::validate_model_for_native_execution` for Native operator checks.
 The standard domain targets 29 and the separately versioned `ai.onnx.ml`
 domain targets 5. Rust callers can choose `OpsetDomain::Ml` with
 `convert_domain`, and Python callers can specify `domain="ai.onnx.ml"`.

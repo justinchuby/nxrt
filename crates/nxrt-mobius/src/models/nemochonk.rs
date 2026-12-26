@@ -712,7 +712,7 @@ impl NemoChonk {
                             batch: 1.into(),
                             heads,
                             key_width: positive(self.def.state, "GDP key width")?,
-                            value_width: positive(self.def.inner / heads.get(), "GDP value width")?,
+                            value_width: positive(self.def.inner / heads, "GDP value width")?,
                             dtype: DataType::Float32,
                         },
                         Some(i),

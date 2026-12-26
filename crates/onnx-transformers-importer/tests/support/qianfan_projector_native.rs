@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear, norm};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_qianfan_ocr_projected_vision_checkpoint,
     import_qianfan_ocr_projector_checkpoint, import_qianfan_ocr_stem_checkpoint,
@@ -189,8 +189,7 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
     }
     let mut projector = InferenceSession::builder()
         .model_graph(output.graph, output.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let input = Tensor::from_raw(DataType::BFloat16, vec![2, 16, 2], &encode(&x)).unwrap();
@@ -271,8 +270,7 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
     }
     let mut session = InferenceSession::builder()
         .model_graph(stem.graph, stem.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let pixels = Tensor::from_f32(&[2, 3, 8, 8], &pixels).unwrap();
@@ -348,8 +346,7 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
     }
     let mut session = InferenceSession::builder()
         .model_graph(vision.graph, vision.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let result = session.run(&[("pixel_values", &pixels)]).unwrap();
@@ -384,8 +381,7 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
     assert!(combined.weights.named_initializer(EXTRA).is_none());
     let mut combined = InferenceSession::builder()
         .model_graph(combined.graph, combined.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let projected = combined.run(&[("pixel_values", &pixels)]).unwrap();

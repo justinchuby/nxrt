@@ -519,14 +519,12 @@ fn convnext_layer_scale_and_v2_response_normalization_match_native() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             let mut feature_session = InferenceSession::builder()
                 .model_graph(feature.graph.clone(), feature.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             for (h, width) in [(9, 13), (12, 14)] {

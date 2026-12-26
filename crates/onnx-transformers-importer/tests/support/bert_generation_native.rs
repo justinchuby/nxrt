@@ -2,7 +2,7 @@ use super::{
     Admission, HEADS, HIDDEN, INTERMEDIATE, LAYERS, POSITIONS, VOCAB, gelu_exact,
     reference_encoder, weights, write_mapped_checkpoint_with_positions,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
 };
@@ -75,8 +75,7 @@ fn bert_generation_imports_bidirectional_features_without_segment_ids() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             assert_eq!(

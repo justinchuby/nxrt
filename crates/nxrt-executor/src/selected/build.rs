@@ -977,8 +977,6 @@ pub struct SelectedBuildOptions {
     /// Cold initializer access and caller constraints for the selected EP.
     /// The EP's `optimize_graph` always runs with it.
     pub pass_context: nxrt_ir::graph_rewrite::PassContext,
-    /// Allow the extra accelerator weight pass only when the host and EP both opt in.
-    pub allow_weight_precomputation: bool,
     pub require_cuda: bool,
     pub log_growing_symbols: bool,
     pub ordered_probe: bool,
@@ -1128,8 +1126,6 @@ impl Executor {
             },
             SelectedBuildOptions {
                 preallocated_outputs: false,
-                allow_weight_precomputation: pass_context
-                    .is_none_or(|context| !context.required_only()),
                 pass_context: pass_context.cloned().unwrap_or_else(|| {
                     nxrt_ir::graph_rewrite::PassContext::new().with_required_only()
                 }),
@@ -3370,6 +3366,7 @@ fn fold_constant_weight_subgraphs(
     fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
     default_host_provider: Option<DefaultHostProvider>,
     limits: &nxrt_loader::OnnxLoadLimits,
+    scope: nxrt_ep_api::provider::WeightFoldScope<'_>,
 ) {
     if graph.num_nodes() < 4 || graph.initializers().is_empty() {
         return;
@@ -3490,9 +3487,34 @@ fn fold_constant_weight_subgraphs(
     // Drop single-op widening Cast(BF16/FP16/FP8 -> F32) nodes whose outputs
     // feed runtime nodes directly so HalfConv3d / TransposedHalfMatMul keep
     // compact 2-byte weights.
-    let mut folded_set = candidate_set;
+    if candidate_nodes.len() < 4 {
+        return;
+    }
+    use nxrt_ep_api::provider::WeightFoldScope;
+    let claimed = match scope {
+        WeightFoldScope::EntireCandidate => None,
+        WeightFoldScope::Claimed(query) => Some(query(graph)),
+    };
+    if claimed.as_ref().is_some_and(|ids| ids.is_empty()) {
+        return;
+    }
+    let mut folded_set = candidate_set.clone();
     loop {
         let before = folded_set.len();
+        // A fallback consumer vetoes its entire derivation, including shared
+        // prefixes. Repeat after pruning inputs or widening casts below.
+        if let Some(owned) = &claimed {
+            for &(id, _) in candidate_nodes.iter().rev() {
+                if graph.node(id).output_values().any(|out| {
+                    graph.consumers(out).iter().any(|consumer| {
+                        !folded_set.contains(consumer)
+                            && (candidate_set.contains(consumer) || !owned.contains(consumer))
+                    })
+                }) {
+                    folded_set.remove(&id);
+                }
+            }
+        }
         let next: HashSet<NodeId> = folded_set
             .iter()
             .copied()
@@ -3708,18 +3730,33 @@ fn fold_constant_weight_subgraphs(
 
     // Splice evaluated boundary tensors into `graph` as immutable initializers
     // and remove all folded constant nodes + dead source initializers.
-    graph.remove_nodes(&folded_nodes);
-    for (orig_vid, tensor) in boundary_values.into_iter().zip(tensors) {
+    // Replacing a producer by an initializer may change partition eligibility.
+    // Only mixed candidates need a transactional copy and a second claim.
+    let mut tentative = claimed.is_some().then(|| graph.clone());
+    let candidate = tentative.as_mut().unwrap_or(graph);
+    candidate.remove_nodes(&folded_nodes);
+    for (orig_vid, tensor) in boundary_values.iter().copied().zip(tensors) {
         let data = nxrt_ir::TensorData::from_raw(
             tensor.dtype,
             tensor.shape.clone(),
             tensor.as_bytes().to_vec(),
         );
-        graph.set_initializer(orig_vid, WeightRef::Inline(Arc::new(data)));
+        candidate.set_initializer(orig_vid, WeightRef::Inline(Arc::new(data)));
     }
     for dead in dead_inits {
-        if graph.consumers(dead).is_empty() {
-            graph.remove_initializer(dead);
+        if candidate.consumers(dead).is_empty() {
+            candidate.remove_initializer(dead);
+        }
+    }
+    if let (Some(candidate), WeightFoldScope::Claimed(query)) = (tentative, scope) {
+        let owned = query(&candidate);
+        if boundary_values.iter().all(|&value| {
+            candidate
+                .consumers(value)
+                .iter()
+                .all(|id| owned.contains(id))
+        }) {
+            *graph = candidate;
         }
     }
 }
@@ -3854,12 +3891,60 @@ mod constant_weight_fold_tests {
         g.add_output(y2);
 
         let weights = Arc::new(WeightStore::new());
+        use nxrt_ep_api::provider::WeightFoldScope;
+        // The accelerator declines a previously admitted Conv after its
+        // input becomes a literal. The original program must survive intact.
+        fold_constant_weight_subgraphs(
+            &mut g,
+            &weights,
+            None,
+            Some(auto_detect_cpu_ep),
+            &Default::default(),
+            WeightFoldScope::Claimed(&|candidate| {
+                if candidate.is_initializer(w_eff) {
+                    HashSet::new()
+                } else {
+                    candidate.nodes().keys().collect()
+                }
+            }),
+        );
+        assert!(!g.is_initializer(w_eff));
+        assert_eq!(g.num_nodes(), 9);
+
+        // One additional fallback reader prevents folding the shared weight.
+        let mut shared = g.clone();
+        let other = shared.create_value(DataType::Float32, static_shape([2, 2, 1]));
+        let fallback = shared.insert_node(Node::new(
+            NodeId(9),
+            "Identity",
+            vec![Some(w_eff)],
+            vec![other],
+        ));
+        shared.add_output(other);
+        fold_constant_weight_subgraphs(
+            &mut shared,
+            &weights,
+            None,
+            Some(auto_detect_cpu_ep),
+            &Default::default(),
+            WeightFoldScope::Claimed(&|candidate| {
+                candidate
+                    .nodes()
+                    .keys()
+                    .filter(|&id| id != fallback)
+                    .collect()
+            }),
+        );
+        assert!(!shared.is_initializer(w_eff));
+        assert_eq!(shared.num_nodes(), 10);
+
         fold_constant_weight_subgraphs(
             &mut g,
             &weights,
             None,
             Some(auto_detect_cpu_ep),
             &nxrt_loader::OnnxLoadLimits::default(),
+            WeightFoldScope::EntireCandidate,
         );
 
         // All 6 weight_norm nodes folded into `w_eff`; dead source initializers removed;

@@ -2,7 +2,7 @@ use super::{
     Admission, EPSILON, HEADS, HIDDEN, INTERMEDIATE, POSITIONS, SourceTensor, VOCAB, Weights, add,
     linear, norm, reference_blocks, tanh_gelu, weights, write_mapped_checkpoint,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, ImportedEncoderCheckpoint, import_albert_pretraining_checkpoint,
     import_encoder_checkpoint, import_masked_lm_checkpoint,
@@ -133,8 +133,7 @@ pub(super) fn check_native(
     for optimization in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(imported.model.graph.clone(), imported.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", optimization)
+            .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap();
         let outputs = session
@@ -274,8 +273,7 @@ fn albert_pretraining_keeps_group_sharing_and_original_sentence_order_logits() {
     for optimization in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(pretrain.model.graph.clone(), pretrain.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", optimization)
+            .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap();
         assert!(

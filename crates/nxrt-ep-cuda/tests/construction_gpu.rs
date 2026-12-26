@@ -1224,7 +1224,7 @@ fn split_constant_input_warms_and_captures() {
 fn split_runtime_sizes_with_resolved_outputs_warms_and_captures() {
     // The GatedDeltaNet decode Split (C3 of the GDN capture fix): a *runtime*
     // split-sizes input that is NOT flagged constant (its sizes come from a
-    // `Constant` node the default `OptimizationLevel::None` never folds into an
+    // `Constant` node that remains unfolded instead of being converted into an
     // initializer). The old path host-read the sizes and synchronized every
     // step, de-capturing the surrounding decode block. Because the executor
     // pre-allocates each output at its statically-inferred shape, the sizes are

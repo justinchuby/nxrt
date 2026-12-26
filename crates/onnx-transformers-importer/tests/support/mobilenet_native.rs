@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, linear, write_mapped_checkpoint};
 use nxrt_ir::Attribute;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -369,8 +369,7 @@ fn mobilenet_v1_features_and_classification_preserve_both_padding_modes() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(graph.clone(), weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             for (h, w) in [(34, 64), (35, 65)] {
@@ -509,14 +508,12 @@ fn mobilenet_v2_preserves_depthwise_logits_and_tensorflow_padding_at_odd_and_eve
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             let mut feature_session = InferenceSession::builder()
                 .model_graph(feature.graph.clone(), feature.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             for (h, w) in [(31, 33), (32, 34)] {

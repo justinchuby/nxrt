@@ -3,7 +3,7 @@ use super::{
     write_mapped_checkpoint,
 };
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_clip_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -171,8 +171,7 @@ fn clip_joint_normalizes_both_towers_and_scales_asymmetric_scores() {
     for opt in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(imported.graph.clone(), imported.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", opt)
+            .execution_provider(crate::cpu_for_test(opt))
             .build()
             .unwrap();
         assert_eq!(

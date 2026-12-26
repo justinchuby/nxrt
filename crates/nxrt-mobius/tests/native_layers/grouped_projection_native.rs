@@ -6,7 +6,7 @@ use nxrt_mobius::{
     component::TensorBinding,
     nn::{GroupedProjection, Linear},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 fn parameter(name: &str, shape: Vec<usize>) -> Parameter {
     Parameter::new(TensorBinding {
         name: name.into(),
@@ -94,8 +94,7 @@ fn grouped_original_affine_unequal_fields_multiple_prefixes_and_bias() {
     std::fs::write(&path, bytes).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let x = (0..24).map(|i| (i as f32 - 11.) / 13.).collect::<Vec<_>>();

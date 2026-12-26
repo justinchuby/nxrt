@@ -18,7 +18,7 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
      `onnx-gguf-importer`) or device-independent optimization passes.
 
 2. **Pre-EP lowering to standard ONNX.**
-   With `optimization=all`, session ingress runs
+   Session ingress runs
    `nxrt_optimizer::MicrosoftDomainLowering` before provider selection to
    rewrite eligible `com.microsoft` operators into exact standard `ai.onnx`
    (opset 17–29) operators—or `pkg.torch.aten` (opset 1, with a portable
@@ -56,7 +56,7 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
 ## 2. Pre-EP Lowering Table (`MicrosoftDomainLowering`)
 
 Ingress runs the lowering pass alone. Providers using the
-[shared native helper](EP_GRAPH_PREPARATION.md) at `optimization=all`
+[shared native helper](EP_GRAPH_PREPARATION.md)
 also run it on their private candidate in the following sequence.
 
 ```text
@@ -101,7 +101,7 @@ EP recovery, and any op whose attributes/outputs/shapes fall outside the
 standard ONNX schema — are left untouched and continue to dispatch to existing
 compatibility kernels. On CPU, direct contrib `Gelu` and lowered standard
 `Gelu` share one execution kernel; the exact-only contrib factory remains for
-opset-pinned graphs and `optimization=none`.
+graphs that cannot be lowered and direct CPU kernel tests.
 
 ### Legacy CPU gate/up projection fusion
 

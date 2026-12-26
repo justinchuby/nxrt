@@ -12,7 +12,7 @@ use nxrt_metadata::{
 };
 use nxrt_mobius::metadata;
 use nxrt_mobius::models::hybrid_causal::HybridExportExtras;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_gguf_importer as gguf;
 use onnx_gguf_importer::BuildOptions;
 use std::collections::{BTreeMap, BTreeSet};
@@ -331,8 +331,7 @@ fn run_with_qsa_profiles(
             built.graph,
             vec![KeyedWeightFile::gguf_source(source.clone())],
         )
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let mut start = 0;
@@ -603,8 +602,7 @@ fn qwen4exp_padded_prefix_preserves_gated_delta_and_ple_feedback_and_verify_trac
                 built.graph,
                 vec![KeyedWeightFile::gguf_source(source.clone())],
             )
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         (session, abi)
