@@ -762,7 +762,9 @@ search may retry discovery once around partial pins. A caller resource veto or e
 another discovery pass. The bounded search still gives unreached exact whole
 offers a trial if it exhausts its ordinary search.
 Bounded Host cover search counts identical offers from the same provider
-only once. Different ordered members, ports, or lowered-work estimates
+only once. Offers with incompatible boundary geometry do not consume
+trials, even if the provider supplies different work estimates for them.
+Different ordered members, ports, or lowered-work estimates
 remain alternatives for cost comparison. Priority-only Host search and
 searches allowing optional rewrites use one candidate per invocation.
 Unpriced last-provider completion and priority recovery do the same.

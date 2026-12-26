@@ -12454,6 +12454,87 @@ fn host_cover_search_counts_identical_offers_only_once() {
 }
 
 #[test]
+fn host_cover_search_keeps_invalid_symbolic_cuts_out_of_the_trial_budget() {
+    let (graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let claim = |members: &[NodeId]| {
+        let ids = members
+            .iter()
+            .map(|&node| view.node_index(node).unwrap())
+            .collect::<Vec<_>>();
+        SourceRegionClaim::from_membership(&view, &ids, |node| ids.contains(&node))
+    };
+    let invalid = claim(&[neg, nonzero]);
+    let mut bad_offers = vec![invalid; 80];
+    for (index, offer) in bad_offers.iter_mut().enumerate() {
+        offer.lowered_work = Some(Arc::from([KernelStructure::from_bytes(index as u64)]));
+    }
+    bad_offers.push(claim(&[shape]));
+    let candidate = |ep, offers| {
+        let mut fixture = AcceleratorEp::new(vec![]);
+        fixture.device = DeviceId::cpu();
+        fixture.host_model_paths = Some(ModelPathLog::default());
+        fixture.host_offers = Some(offers);
+        fixture.return_host_artifact = true;
+        fixture.inner = fixture.inner.with_host_region_compiler(Arc::new(
+            nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+        ));
+        EpCandidate::from_provider(ep, Arc::new(fixture))
+    };
+    let bad = candidate(EpId(0), bad_offers);
+    for (valid, admit) in [(true, true), (true, false), (false, false)] {
+        let mut candidates = vec![bad.clone()];
+        if valid {
+            candidates.push(candidate(
+                EpId(1),
+                vec![claim(&[neg]), claim(&[nonzero, shape])],
+            ));
+        }
+        let snapshot =
+            HostRegionOffers::query(&graph, weights.clone(), None, candidates, &limits).unwrap();
+        let mut admissions = 0;
+        let selected = snapshot.search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |plan| {
+                admissions += 1;
+                assert!(plan.partitions.iter().all(|part| part.ep == EpId(1)));
+                Ok(admit)
+            },
+        );
+        if admit {
+            let plan =
+                selected.expect("invalid cuts cannot exhaust the search before the valid cover");
+            assert_eq!(admissions, 1);
+            let mut session = plan.into_session().unwrap();
+            let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+            assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(), [1, 1]);
+        } else {
+            let error = selected.unwrap_err().to_string();
+            assert!(!error.contains("within its trial limit"), "{error}");
+            if valid {
+                assert!(
+                    error.contains("a complete Host cover did not meet the resource constraints"),
+                    "{error}"
+                );
+                assert!(!error.contains("(coords)"), "{error}");
+            } else {
+                assert!(
+                    error.contains("(ai.onnx::Neg)")
+                        && error.contains("Rejected boundary:")
+                        && error.contains("(coords) has unknown rank or symbolic shape"),
+                    "{error}"
+                );
+            }
+            assert_eq!(admissions, usize::from(valid));
+        }
+    }
+}
+
+#[test]
 fn host_cover_search_limits_resource_admission_trials() {
     let graph = primitive_add_relu_graph();
     let mut host = AcceleratorEp::new(vec!["Add", "Relu"]);
