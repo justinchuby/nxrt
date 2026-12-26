@@ -44,7 +44,9 @@ leaves the graph as received after ingress. External plugins need no ABI change.
   excluded registrations without renumbering provider slots. Exact pins
   can also fix every node to that compile-only Device/Host pair. If the
   Device declines a proposed grouping, it can offer smaller closed cuts
-  for the same pinned nodes within the existing probe budget. A fixed
+  for the same pinned nodes within the existing probe budget. Complete
+  pins still charge portable Host function expansion cumulatively and
+  exempt only Device calls whose native retention is verified. A fixed
   compile-only Device owner can offer a complete cover even when other
   registered providers have standalone kernels.
 - `opset_conversion=strict` requires `optimization=all`. The session checks

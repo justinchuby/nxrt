@@ -1534,7 +1534,8 @@ impl PlacementPlanner {
                     && resident_device_plugin(slot.provider.as_ref()).is_none()
             });
         if !unprepared_source
-            && (authored_device_pins || (authored_host_pins && !can_audit_host_function_source))
+            && ((authored_device_pins && !crate::hetero::is_unprepared_region_source(&source))
+                || (authored_host_pins && !can_audit_host_function_source))
         {
             return Ok(None);
         }
@@ -1666,11 +1667,15 @@ impl PlacementPlanner {
                     }
                 })
                 .collect();
+            let closed_cohort = assigned
+                .iter()
+                .all(|slot| slot.provider.requires_closed_source_regions());
             // Pin every live call before deciding which calls need portable
-            // expansion and which must be retained by the Device.
+            // expansion and which must be retained by the Device. A complete
+            // owner assignment does not replace that cumulative audit.
             let pinned_calls = (!whole_only
                 && !unprepared_source
-                && !fully_pinned
+                && (!fully_pinned || closed_cohort)
                 && hard.pins_use_source_node_ids())
             .then(|| pinned_live_functions(&source, &pinned))
             .flatten();
@@ -1681,9 +1686,7 @@ impl PlacementPlanner {
                 && hard.pins_use_source_node_ids()
                 && crate::hetero::is_unprepared_region_source(&source);
             let region_only = !whole_only
-                && assigned
-                    .iter()
-                    .all(|slot| slot.provider.requires_closed_source_regions())
+                && closed_cohort
                 && (unprepared_source || pinned_calls.is_some() || unpinned_portable_source);
             let defer_device_certification = unpinned && !context.compare_unpinned_covers;
             if (region_only || (fully_pinned && !authored_device_pins))
@@ -1709,13 +1712,16 @@ impl PlacementPlanner {
                         .iter()
                         .filter_map(|&(id, ep)| (ep == first_device.ep).then_some(id))
                         .collect();
-                    let portable_fits = !retained.is_empty()
+                    let portable_fits = (fully_pinned || !retained.is_empty())
                         && (retained.len() == calls.len()
                             || {
                                 match nxrt_executor::validate_portable_function_expansion_with_retained(
                             &source, limits, &retained,
                         ) {
                             Ok(()) => true,
+                            Err(error @ nxrt_executor::PreparationError::Load(
+                                nxrt_loader::LoaderError::LoadLimit { .. },
+                            )) if fully_pinned => return Err(error.into()),
                             Err(error) => {
                                 tracing::trace!(%error, "leaving live function expansion to compatibility placement");
                                 false
@@ -1723,14 +1729,15 @@ impl PlacementPlanner {
                         }
                             });
                     portable_fits
-                        && resident_device_plugin(first_device.provider.as_ref()).is_some_and(
-                            |plugin| {
-                                plugin.verifies_device_function_members(
-                                    &source,
-                                    retained.iter().copied(),
-                                )
-                            },
-                        )
+                        && (retained.is_empty()
+                            || resident_device_plugin(first_device.provider.as_ref()).is_some_and(
+                                |plugin| {
+                                    plugin.verifies_device_function_members(
+                                        &source,
+                                        retained.iter().copied(),
+                                    )
+                                },
+                            ))
                 } else {
                     !unpinned_portable_source
                         || crate::hetero::host_source_fits_function_expansion_budget(
@@ -1953,7 +1960,10 @@ impl PlacementPlanner {
                     // standalone alternative can repair a failed cut proof.
                     let attempt = if required {
                         crate::hetero::PinnedDeviceHostAssignment::Required(&assignment)
-                    } else if fully_pinned && region_only && unprepared_source {
+                    } else if fully_pinned
+                        && region_only
+                        && (unprepared_source || pinned_calls.is_some())
+                    {
                         crate::hetero::PinnedDeviceHostAssignment::FixedTrial(&assignment)
                     } else {
                         crate::hetero::PinnedDeviceHostAssignment::Trial {
