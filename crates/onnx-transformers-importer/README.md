@@ -758,6 +758,10 @@ owner and capacity to read a committed version before decoding the next
 frame. The reader takes only the selection inputs and produces no state
 successor. After inference, use `import_sam3_tracker_frame_writer_checkpoint`
 to replace one slot and return a successor without read inputs or weights.
+To publish a frame atomically, keep frame-to-slot metadata and all bundle
+versions in the same `nxrt_session::state::StateHandle` value. Reserve
+against the version used for inference and publish only after every
+staged write succeeds. Dropping the ticket leaves the prior snapshot intact.
 `import_sam3_tracker_video_masks_checkpoint` decodes prepared
 memory-conditioned image features using the video checkpoint's own mask
 decoder and raw skip maps. Pass `None` for propagation without new prompts.

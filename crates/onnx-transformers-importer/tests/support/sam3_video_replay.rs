@@ -1,7 +1,7 @@
 use super::*;
 use nxrt_session::{
     ExecutionProviderOrder,
-    state::{BundleOwner, InvocationSession},
+    state::{BundleOwner, InvocationSession, StateHandle, StateValue},
 };
 use onnx_transformers_importer::{
     import_sam3_tracker_frame_writer_checkpoint,
@@ -263,7 +263,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     };
     let mut writer = native(writer.graph, writer.weights);
     let mut reader = native(reader.graph, reader.weights);
-    let mut state = writer
+    let seed = writer
         .initial_fields(
             "prior_frames",
             vec![
@@ -296,10 +296,20 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
 
     let points = Tensor::from_f32(&[1, 1, 1, 2], &[0., 0.]).unwrap();
     let labels = Tensor::from_i64(&[1, 1, 1], &[1]).unwrap();
-    let conditioning = [Sam3TrackerStoredFrame { frame: 0, slot: 0 }];
-    let mut tracked = Vec::new();
+    struct Committed {
+        bank: StateValue,
+        conditioning: Vec<Sam3TrackerStoredFrame>,
+        tracked: Vec<Sam3TrackerStoredFrame>,
+    }
+    let state = StateHandle::new(Committed {
+        bank: seed,
+        conditioning: Vec::new(),
+        tracked: Vec::new(),
+    });
     let mut first_memory: Option<Tensor> = None;
     for frame in 0..3 {
+        let prior = state.pin().unwrap();
+        let committed = prior.get();
         let pixels = (0..16)
             .map(|pixel| 0.5 + frame as f32 * 0.25 + pixel as f32 * 0.0625)
             .collect::<Vec<_>>();
@@ -320,7 +330,13 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             initial_masks.run(&feeds).unwrap()
         } else {
             let plan = selector
-                .select(frame, false, None, &conditioning, &tracked)
+                .select(
+                    frame,
+                    false,
+                    None,
+                    &committed.conditioning,
+                    &committed.tracked,
+                )
                 .unwrap();
             let indices = |data: &[i64]| Tensor::from_i64(&[data.len()], data).unwrap();
             let history = reader
@@ -330,7 +346,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         ("relative_offsets", &indices(&plan.relative_offsets)),
                         ("read_pointer_slots", &indices(&plan.read_pointer_slots)),
                     ],
-                    &[("prior_frames", &state)],
+                    &[("prior_frames", &committed.bank)],
                 )
                 .unwrap();
             assert_eq!(plan.read_slots, (0..frame as i64).collect::<Vec<_>>());
@@ -430,30 +446,52 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             .unwrap();
         assert_eq!(encoded[0].shape, [4, 1, 4]);
         assert!(decoded[3].to_vec_f32()[0] > 0.);
-        let update = writer
-            .invoke(
+        let write = |writer: &mut InvocationSession, slot, bank: &StateValue| {
+            writer.invoke(
                 &[
-                    (
-                        "write_slot",
-                        &Tensor::from_i64(&[1], &[frame as i64]).unwrap(),
-                    ),
+                    ("write_slot", &Tensor::from_i64(&[1], &[slot]).unwrap()),
                     ("frame_features", &encoded[0]),
                     ("frame_positions", &encoded[1]),
                     ("frame_pointer", &selected[2]),
                 ],
-                &[("prior_frames", &state)],
+                &[("prior_frames", bank)],
             )
-            .unwrap();
-        state = update.state("next_frames").unwrap().clone();
+        };
+        let ticket = state.reserve(prior.version()).unwrap();
+        let update = write(&mut writer, frame as i64, &committed.bank).unwrap();
+        let mut next = Committed {
+            bank: update.state("next_frames").unwrap().clone(),
+            conditioning: committed.conditioning.clone(),
+            tracked: committed.tracked.clone(),
+        };
+        let stored = Sam3TrackerStoredFrame {
+            frame,
+            slot: frame as i64,
+        };
         if frame == 0 {
             first_memory = Some(encoded[0].clone());
+            next.conditioning.push(stored);
         } else {
-            tracked.push(Sam3TrackerStoredFrame {
-                frame,
-                slot: frame as i64,
-            });
+            next.tracked.push(stored);
         }
+        if frame == 1 {
+            assert!(write(&mut writer, 3, &next.bank).is_err());
+            drop(ticket);
+            let unchanged = state.pin().unwrap();
+            assert_eq!(unchanged.version(), prior.version());
+            assert!(unchanged.get().tracked.is_empty());
+            assert!(std::ptr::eq(unchanged.get(), committed));
+            state
+                .reserve(prior.version())
+                .unwrap()
+                .publish(next)
+                .unwrap();
+        } else {
+            ticket.publish(next).unwrap();
+        }
+        assert!(state.reserve(prior.version()).is_err());
     }
+    assert_eq!(state.pin().unwrap().get().tracked.len(), 2);
 
     fn vision_fixture() -> (serde_json::Value, Vec<SourceTensor>) {
         let (mut config, mut tensors) = pyramid_fixture(
