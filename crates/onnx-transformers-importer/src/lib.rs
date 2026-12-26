@@ -42,7 +42,8 @@ mod waveform;
 mod whisper;
 
 pub use voxtral::{
-    ImportedVoxtralProjector, import_voxtral_audio_checkpoint, import_voxtral_projector_checkpoint,
+    ImportedVoxtralProjector, ImportedVoxtralText, import_voxtral_audio_checkpoint,
+    import_voxtral_projector_checkpoint, import_voxtral_text_checkpoint,
 };
 
 use anyhow::{Context, Result, ensure};
