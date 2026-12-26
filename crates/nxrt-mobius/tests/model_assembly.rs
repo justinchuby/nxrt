@@ -611,41 +611,28 @@ fn explicit_random_state_is_not_given_a_legacy_zero_seed() {
         max_nodes: 512,
         max_inline_bytes: 4096,
     });
-    let input = builder
-        .rng_input("random", "rng_input", "rng_next")
-        .unwrap();
+    let input = builder.rng_input("rng_input").unwrap();
     let (samples, next) = builder
         .ops()
         .rng_draw(&input, &[4], RngDistribution::Raw)
         .unwrap();
     builder.output("samples", &samples).unwrap();
-    builder.rng_output(&input, &next).unwrap();
+    builder.rng_output("rng_next", &next).unwrap();
     let component = builder.finish_component().unwrap();
-    let decoder = nxrt_metadata::DecoderAbi {
-        state_groups: component.state_groups().to_vec(),
-        ..Default::default()
-    };
-    let error = nxrt_mobius::metadata::declare_decoder_metadata(
-        decoder,
-        0,
-        &component.graph_info().unwrap(),
-        nxrt_metadata::ComponentImplementation::Graph,
-        InferenceMetadata::default(),
-        &nxrt_metadata::TokenFacts::default(),
-    )
-    .err()
-    .unwrap();
-    assert!(error.to_string().contains("rng_input"));
-    assert!(
-        error
-            .to_string()
-            .contains("explicit caller or graph initializer")
-    );
     let model = ModelAssembly::new("random", component, Arc::new(WeightStore::new()))
         .finish()
         .unwrap();
-    let port = &model.single().unwrap().component().state_groups()[0].ports[0];
-    assert!(port.initializer.is_none());
+    let component = model.single().unwrap().component();
+    assert!(component.state_groups().is_empty());
+    let graph = component.graph();
+    let stream = graph.inputs()[0];
+    assert_eq!(graph.value(stream).name.as_deref(), Some("rng_input"));
+    assert!(!graph.is_initializer(stream));
+    let schema = nxrt_ir::state::native_schema(graph).unwrap();
+    assert_eq!(
+        schema.bundle_spec(stream).unwrap().schema,
+        nxrt_mobius::state::RngState::SCHEMA
+    );
     assert!(model.metadata().is_none());
 }
 
@@ -699,6 +686,27 @@ fn workflow_must_keep_authored_state_reuse_and_capabilities() {
         builder.finish_component().unwrap()
     };
     let component = build_component();
+    let mut decoder = nxrt_metadata::DecoderAbi {
+        state_groups: component.state_groups().to_vec(),
+        ..Default::default()
+    };
+    decoder.state_groups[0].ports[0].initializer = None;
+    let error = nxrt_mobius::metadata::declare_decoder_metadata(
+        decoder,
+        0,
+        &component.graph_info().unwrap(),
+        nxrt_metadata::ComponentImplementation::Graph,
+        InferenceMetadata::default(),
+        &nxrt_metadata::TokenFacts::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("past"));
+    assert!(
+        error
+            .to_string()
+            .contains("explicit caller or graph initializer")
+    );
     let authored = &component.state_groups()[0];
     let port = &authored.ports[0];
     let graph = component.graph();

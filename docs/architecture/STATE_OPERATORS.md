@@ -1262,8 +1262,8 @@ The fixture is a correctness check. It provides no evidence of GPU speedup.
 
 Each transition consumes an explicit input and produces a candidate. A
 caller may publish, branch or discard it. No model file carries live state.
-Mobius can express all six families as standard ONNX. For native FP32 KV,
-use the typed graph input and functional operations below.
+Mobius can express all six families as standard ONNX. Native FP32 KV and
+Philox streams use typed graph inputs and functional operations.
 
 |Mobius operation|What crosses the call boundary|What a reader can recover|
 |---|---|---|
@@ -1273,7 +1273,7 @@ use the typed graph input and functional operations below.
 |`linear_attention`|One matrix [B,Hv,Dk,Dv]|With trajectory enabled, cut k>0 uses entry k−1. Cut zero uses the input. Otherwise replay from a retained checkpoint.|
 |`causal_conv`|The last dilation × (kernel−1) raw samples per channel|After L samples, take [L,L+history) of the joined input. A zero-length chunk preserves history.|
 |`recurrent`|H for RNN or GRU, (H,C) together for LSTM|Respect per-lane sequence lengths. The streaming API rejects reverse and bidirectional cells. Use full-sequence ONNX for those.|
-|`rng_draw` and `rng_draw_like`|Six UINT32 words|Replay the same state or choose a separate stream. Consumption is measured in blocks.|
+|`rng_draw` and `rng_draw_like`|One opaque Philox stream with six UINT32 words|Replay the same state or choose a separate stream. Consumption is measured in blocks.|
 |`window_push`|Overlap, cursor, next origin and end flag|An empty push preserves the phase. A flush can produce a final frame.|
 
 For hybrid models, give each transition its own declaration. For example,
@@ -1493,11 +1493,20 @@ cover lane permutation, per-lane reset and rejected window checkpoints.
 
 ## Stochastic workloads
 
-A diffusion denoiser can stage a new latent and a new RNG tensor together.
+A diffusion denoiser can stage a new latent and a new RNG version together.
 Publish both after an accepted step. On rejection, keep both inputs. The
 next session can replay them without sharing any generator object.
 
-Mobius uses standard opset 29 for Philox4x32-10. The caller supplies six
+Use `rng_input` for an independent stream. Each draw reads one
+`opaque(pkg.nxrt.state, TensorBundle)` and returns a new version through
+`StateReplace`. The schema is `pkg.nxrt.philox4x32-10.v1` with one
+`stream` field of type UINT32[6]. Its name pins the profile even if some
+other generator uses the same storage. The schema identifies the data
+contract. The ordinary opset 29 graph defines the arithmetic. A provider
+must prove equivalence before replacing the computation.
+
+Bind the caller's `PhiloxSeed::root` or a child from `PhiloxSeed::split`
+with `initial_fields` using `RngState::FIELD`. The caller supplies six
 UINT32 words in low/high pairs for the block counter, stream label and seed.
 The root has counter and label zero. Splitting by unique nonzero logical
 labels starts independent counters and leaves the parent unchanged. Reusing
@@ -1508,15 +1517,24 @@ A diffusion graph can request a tensor with the latent's runtime shape.
 A fixed shape uses `rng_draw(&stream, &[1, 4, 64, 64], RngDistribution::Normal)`.
 
 ```rust,ignore
-let stream = g.rng_input("noise", "state", "next")?;
+let stream = g.rng_input("state")?;
 let (noise, next) = g.ops().rng_draw_like(&stream, &latent, RngDistribution::Normal)?;
 g.output("noise", &noise)?;
-g.rng_output(&stream, &next)?;
+g.rng_output("next", &next)?;
 ```
+
+Two draws from the same input can return separate successors. Chain the
+second draw from the first successor to advance sequentially. Only the
+caller decides which result to commit. The [CPU replay test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
+checks a session handoff, an empty draw and a retry from the original
+state. For a standard ONNX loop body or a field within a larger bundle,
+use `philox_draw` or `philox_draw_like` on the six words directly. Both
+paths share the same implementation. To export a complete native graph,
+use `NativeStateGraph::lower` and resolve its `bundle_ports` by source ID.
 
 |RngDistribution|Four output lanes per block|
 |---|---|
-|`Raw`|Raw UINT32 in Random123 order|
+|`Raw`|Raw UINT32 in [Random123 order](https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors)|
 |`Uniform`|Top 24 bits divided by 2^24, exact FP32 in [0,1)|
 |`Normal`|Map the top 23 bits to open bin midpoints. Apply Box-Muller to pairs (0,1) and (2,3), cosine then sine per pair.|
 

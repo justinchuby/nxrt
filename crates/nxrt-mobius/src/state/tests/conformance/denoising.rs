@@ -24,15 +24,15 @@ pub(super) fn model(mut g: GraphBuilder) -> Result<Vec<u8>, Box<dyn Error>> {
     let iter = g.input("iteration", DataType::Int64, vec![])?;
     g.input("running", DataType::Bool, vec![])?;
     let latent = g.input("latent", DataType::Float32, vec![4.into()])?;
-    let rng = g.rng_input("noise", "state", "next")?;
+    let rng = g.input("state", DataType::Uint32, vec![6.into()])?;
     let mut op = g.ops();
     // Stop after the second iteration even if the requested bound is higher.
     let keep = op.onnx("Less", &[(&iter).into(), Input::I64(1)], &[])?;
-    let (bits, next) = op.rng_draw(&rng, &[4], RngDistribution::Raw)?;
+    let (bits, next) = op.philox_draw(&rng, &[4], RngDistribution::Raw)?;
     let (denoised, _) = denoise(&mut op, &latent, &bits)?;
     g.output("keep", &keep)?;
     g.output("denoised", &denoised)?;
-    g.rng_output(&rng, &next)?;
+    g.output("next", &next)?;
     g.output("bits", &bits)?;
     let (body, _) = g.finish_component()?.into_parts();
 
