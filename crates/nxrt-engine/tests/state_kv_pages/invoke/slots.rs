@@ -441,3 +441,6 @@ mod workflow;
 
 #[path = "slots/chunk.rs"]
 mod chunk;
+
+#[path = "slots/hidden.rs"]
+mod hidden;

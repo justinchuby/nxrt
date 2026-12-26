@@ -30,13 +30,18 @@ Bind each returned successor with `kv_output`. Use
 mask needs actual prior coordinates. A self-contained invocation can start
 with `transient_kv` and has no persistent feedback ports.
 
-`state` declares graph-local versions. The runtime owns storage. Bind a typed input
-and its successor once, then use `finish_component` to retain the feedback
-contract alongside the actual ONNX inputs and outputs. The portable profiles
-include growing and indexed KV, read-only encoder KV, LinearAttention with
-optional per-step matrices, chronological causal convolution history, forward
-RNN/GRU/LSTM carries, caller-owned Philox streams for fixed and symbolic tensor draws, and single-stream audio
-framing. Fixed KV write offsets control `TensorScatter`, while separately
+`state` declares graph-local versions. The runtime owns storage.
+Use [native opaque state ports](../../docs/architecture/STATE_OPERATORS.md#named-invocation-without-a-manifest)
+for full-history FP32 KV, Philox streams and forward RNN, GRU and LSTM
+cells. Each LSTM step returns H and C together. The same batch symbol
+binds the input, lengths and hidden fields. Use `NativeStateGraph::lower`
+for explicit tensor export. Keep the port map for the projected fields.
+
+For declared tensor feedback, bind each successor once and call
+`finish_component` to retain the local contract. Examples include indexed
+KV, read-only encoder KV, LinearAttention with optional per-step matrices,
+chronological causal convolution history and single-stream audio framing.
+Fixed KV write offsets control `TensorScatter`, while separately
 declared valid lengths control which keys attention reads. Standard sequential
 gated-delta layers bind the causal-convolution history and grouped Float32
 LinearAttention matrix successors as one replacement group, including an empty
@@ -44,10 +49,7 @@ history for kernel width one. Sequential Mamba layers likewise bind convolution
 history and the gated (not gated-delta) LinearAttention matrix together. DSA
 Mamba-2 keeps its separately declared ports under the existing coalesced state
 group. Decision graphs still supply explicit zero Mamba state without publishing
-feedback ports. LSTM H and C are bound together. Standard ONNX 29 remains
-the default for tensor models. Bounded FP32 KV graphs can declare
-[native opaque state ports](../../docs/architecture/STATE_OPERATORS.md#named-invocation-without-a-manifest).
-The same artifact supports direct execution and on-demand tensor lowering.
+feedback ports. Standard ONNX 29 remains the default for tensor models.
 
 Sparse indexer history appends new index keys along the sequence axis. The
 same full key tensor feeds scoring and the declared history output.

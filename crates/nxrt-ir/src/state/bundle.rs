@@ -1,4 +1,4 @@
-//! Fixed tensor bundles. The field list belongs to a logical schema. No
+//! Shape-invariant tensor bundles. The field list belongs to a logical schema. No
 //! allocator identity, physical layout, initializer or feedback policy is
 //! encoded in a graph. Each replace defines one immutable version.
 use super::*;
@@ -20,7 +20,7 @@ pub(super) fn is_bundle(g: &Graph, id: ValueId) -> bool {
 pub struct BundleField {
     pub name: String,
     pub dtype: DataType,
-    pub shape: Vec<usize>,
+    pub shape: crate::Shape,
 }
 
 /// Logical identity includes the caller's versioned schema name, ordered
@@ -45,13 +45,19 @@ impl BundleSpec {
                 ));
             }
             let dtype = field.dtype;
-            let size = field.shape.iter().try_fold(dtype.byte_size(), |bytes, &n| {
-                i64::try_from(n).ok()?;
-                bytes.checked_mul(n)
-            });
+            let size = field
+                .shape
+                .iter()
+                .try_fold(dtype.byte_size(), |bytes, &dim| match dim {
+                    Dim::Static(n) => {
+                        i64::try_from(n).ok()?;
+                        bytes.checked_mul(n)
+                    }
+                    Dim::Symbolic(_) => Some(bytes),
+                });
             if dtype.byte_size() == 0 || size.is_none_or(|n| n > isize::MAX as usize) {
                 return Err(format!(
-                    "bundle {:?} field {:?} needs a byte-addressable tensor with representable fixed shape, got {dtype:?} {:?}",
+                    "bundle {:?} field {:?} needs a byte-addressable tensor with representable shape, got {dtype:?} {:?}",
                     self.schema, field.name, field.shape
                 ));
             }
@@ -59,7 +65,8 @@ impl BundleSpec {
         Ok(())
     }
 
-    /// Report the first differing part without dumping an entire model signature.
+    /// Compare signatures across graphs. Symbol IDs are local. Renaming must
+    /// preserve every equality, including those between different fields.
     pub fn check_compatible(&self, other: &Self) -> Result<(), String> {
         if self.schema != other.schema {
             return Err(format!(
@@ -74,8 +81,27 @@ impl BundleSpec {
                 other.fields.len()
             ));
         }
+        if self.fields == other.fields {
+            return Ok(());
+        }
+        let mut forward = HashMap::new();
+        let mut reverse = HashMap::new();
         for (index, (expected, actual)) in self.fields.iter().zip(&other.fields).enumerate() {
-            if expected != actual {
+            if expected.name != actual.name
+                || expected.dtype != actual.dtype
+                || expected.shape.len() != actual.shape.len()
+                || !expected
+                    .shape
+                    .iter()
+                    .zip(&actual.shape)
+                    .all(|(&a, &b)| match (a, b) {
+                        (Dim::Symbolic(x), Dim::Symbolic(y)) => {
+                            *forward.entry(x).or_insert(y) == y
+                                && *reverse.entry(y).or_insert(x) == x
+                        }
+                        _ => a == b,
+                    })
+            {
                 return Err(format!(
                     "field {index} requires {expected:?}, got {actual:?}"
                 ));
@@ -138,10 +164,10 @@ fn resolve(g: &Graph, n: &Node, ids: &[ValueId]) -> Result<BundleSpec, String> {
             .map_err(|_| "use UTF-8 field names")?
             .to_owned();
         let t = g.value(id);
-        let shape = t.tensor_shape().and_then(|s| crate::as_static_shape(s));
+        let shape = t.tensor_shape().cloned();
         let Some((dtype, shape)) = t.tensor_dtype().zip(shape) else {
             return Err(format!(
-                "field {name:?} at {id:?} requires a fixed typed tensor, declare complete ValueInfo"
+                "field {name:?} at {id:?} requires a ranked typed tensor, declare complete ValueInfo"
             ));
         };
         fields.push(BundleField { name, dtype, shape });
@@ -212,7 +238,13 @@ pub(super) fn inspect_op(
     };
     let spec = resolve(g, n, operands).map_err(|e| format!("{id:?} {}: {e}", n.op_type))?;
     if let Some(expected) = schema.specs.get(&root) {
-        if let Err(reason) = expected.check_compatible(&spec) {
+        if expected != &spec {
+            // Within one graph the IDs have meaning. A renamed symbol
+            // could detach a write from a caller's batch constraint.
+            let reason = expected
+                .check_compatible(&spec)
+                .err()
+                .unwrap_or_else(|| "preserve the original dimension symbols".into());
             return Err(format!(
                 "{id:?} {} changes the schema of {root:?}, {}",
                 n.op_type, reason
@@ -258,11 +290,7 @@ pub(super) fn project(
                         break name;
                     }
                 };
-                graph.create_named_value(
-                    name,
-                    f.dtype,
-                    crate::static_shape(f.shape.iter().copied()),
-                )
+                graph.create_named_value(name, f.dtype, f.shape.clone())
             })
             .collect::<Vec<_>>();
         ports.insert(id, fields);

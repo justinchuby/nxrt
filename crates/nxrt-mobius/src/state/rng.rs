@@ -93,7 +93,7 @@ impl GraphBuilder {
                 schema: RngState::SCHEMA.into(),
                 fields: vec![BundleField {
                     name: RngState::FIELD.into(),
-                    shape: vec![WORDS],
+                    shape: vec![WORDS.into()],
                     dtype: DataType::Uint32,
                 }],
             },

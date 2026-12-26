@@ -227,14 +227,8 @@ impl GraphBuilder {
         }
         Ok(())
     }
-    fn typed_source(&mut self, name: &str, dtype: DataType, shape: Shape) -> Result<Value> {
-        self.vacant(name)?;
-        if dtype == DataType::Undefined {
-            return Err(invalid(format!(
-                "source {name:?} needs its actual element type"
-            )));
-        }
-        for dim in &shape {
+    fn check_source_shape(&self, name: &str, shape: &[Dim]) -> Result<()> {
+        for dim in shape {
             match dim {
                 Dim::Static(n) if i64::try_from(*n).is_err() => {
                     return Err(invalid(format!(
@@ -249,6 +243,16 @@ impl GraphBuilder {
                 _ => {}
             }
         }
+        Ok(())
+    }
+    fn typed_source(&mut self, name: &str, dtype: DataType, shape: Shape) -> Result<Value> {
+        self.vacant(name)?;
+        if dtype == DataType::Undefined {
+            return Err(invalid(format!(
+                "source {name:?} needs its actual element type"
+            )));
+        }
+        self.check_source_shape(name, &shape)?;
         let facts = NodeIo::typed(TypeInfo::new(
             dtype,
             shape.iter().copied().map(DimExpr::from).collect(),

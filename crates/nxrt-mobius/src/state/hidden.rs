@@ -1,13 +1,9 @@
-use super::{
-    Edge, invalid,
-    sequence::{StateNames, fixed_port, replacement},
-};
+use super::{BundleField, BundleSpec, StateBundle, invalid};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, OpBuilder, Value},
 };
 use nxrt_ir::{Attribute, DataType, Dim};
-use nxrt_metadata::ScalarValue;
 use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,16 +54,10 @@ pub struct HiddenStateSpec {
     pub layout: RecurrentLayout,
 }
 
-#[derive(Clone, Debug)]
-enum HiddenEdge {
-    H(Edge<1>),
-    Hc(Edge<2>),
-}
-
 /// One H or one atomic (H,C) successor; an individual LSTM port cannot be bound.
 #[derive(Clone, Debug)]
 pub struct HiddenState {
-    edge: HiddenEdge,
+    edge: StateBundle,
     spec: HiddenStateSpec,
 }
 
@@ -95,12 +85,9 @@ pub struct RecurrentOutput {
 }
 
 impl GraphBuilder {
-    pub fn hidden_state_input(
-        &mut self,
-        names: StateNames<'_>,
-        spec: HiddenStateSpec,
-        cell_ports: Option<(&str, &str)>,
-    ) -> Result<HiddenState> {
+    /// Declare H or the complete LSTM (H,C) tuple. Use the same batch
+    /// symbol for the state, X and sequence lengths.
+    pub fn hidden_state_input(&mut self, name: &str, spec: HiddenStateSpec) -> Result<HiddenState> {
         if !matches!(
             spec.dtype,
             DataType::Float32 | DataType::Float64 | DataType::Float16 | DataType::BFloat16
@@ -118,43 +105,31 @@ impl GraphBuilder {
         let (_, _, batch_axis) = spec.layout.axes();
         let mut shape = vec![1.into(), 1.into(), spec.width.get().into()];
         shape[batch_axis] = spec.batch;
-        let port = |input, output| {
-            fixed_port(
-                input,
-                output,
-                spec.dtype,
-                shape.clone(),
-                Some(batch_axis),
-                Some(ScalarValue::Float(0.)),
-            )
+        let (cell, _, count) = spec.cell.contract();
+        let layout = match spec.layout {
+            RecurrentLayout::TimeMajor => "time_major",
+            RecurrentLayout::BatchMajor => "batch_major",
         };
-        let hidden = port(names.input, names.output);
-        let group = replacement(names.group);
-        let edge = match (spec.cell, cell_ports) {
-            (RecurrentCell::Lstm, Some((input, output))) => {
-                HiddenEdge::Hc(self.declare(group, [hidden, port(input, output)])?)
-            }
-            (RecurrentCell::Lstm, None) => {
-                return Err(invalid(
-                    "LSTM requires both H and C feedback ports; declare them as one pair",
-                ));
-            }
-            (_, Some(_)) => {
-                return Err(invalid("RNN or GRU carries only H; omit C feedback ports"));
-            }
-            (_, None) => HiddenEdge::H(self.declare(group, [hidden])?),
-        };
+        let edge = self.bundle_input(
+            name,
+            BundleSpec {
+                schema: format!("pkg.nxrt.{cell}.{layout}.v1"),
+                fields: ["h", "c"][..count]
+                    .iter()
+                    .map(|&name| BundleField {
+                        name: name.into(),
+                        dtype: spec.dtype,
+                        shape: shape.clone(),
+                    })
+                    .collect(),
+            },
+        )?;
         Ok(HiddenState { edge, spec })
     }
 
-    pub fn hidden_state_output(&mut self, input: &HiddenState, next: &HiddenState) -> Result<()> {
-        match (&input.edge, &next.edge) {
-            (HiddenEdge::H(a), HiddenEdge::H(b)) => self.bind(a, b),
-            (HiddenEdge::Hc(a), HiddenEdge::Hc(b)) => self.bind(a, b),
-            _ => Err(invalid(
-                "hidden state successor changes tuple arity; bind the original H or (H,C) declaration",
-            )),
-        }
+    /// Expose one candidate. The caller chooses which successor to publish.
+    pub fn hidden_state_output(&mut self, name: &str, next: &HiddenState) -> Result<()> {
+        self.bundle_output(name, &next.edge)
     }
 }
 
@@ -175,24 +150,10 @@ impl OpBuilder<'_> {
         let spec = state.spec;
         let (op, gates, carries) = spec.cell.contract();
         let (time_axis, batch_axis, state_batch) = spec.layout.axes();
-        let (hidden, cell) = match &state.edge {
-            HiddenEdge::H(edge) => {
-                self.builder.check_write(edge)?;
-                (&edge.values[0], None)
-            }
-            HiddenEdge::Hc(edge) => {
-                self.builder.check_write(edge)?;
-                (&edge.values[0], Some(&edge.values[1]))
-            }
-        };
         let x = tensor(self, input.sequence, 3, spec.dtype, "X")?;
-        let h = tensor(self, hidden, 3, spec.dtype, "H")?;
-        if differ(
-            x.shape[batch_axis].as_const(),
-            h.shape[state_batch].as_const(),
-        ) {
+        if x.shape[batch_axis] != spec.batch.into() {
             return Err(invalid(
-                "recurrent X batch does not match H; use the declared layout and lane mapping",
+                "recurrent X batch must use the H batch dimension, check the declared layout and lane mapping",
             ));
         }
         let width = spec.width.get() as i64;
@@ -225,10 +186,8 @@ impl OpBuilder<'_> {
             }
         }
         if let Some(lens) = input.sequence_lens
-            && differ(
-                tensor(self, lens, 1, DataType::Int32, "sequence_lens")?.shape[0].as_const(),
-                x.shape[batch_axis].as_const(),
-            )
+            && tensor(self, lens, 1, DataType::Int32, "sequence_lens")?.shape[0]
+                != x.shape[batch_axis]
         {
             return Err(invalid(
                 "sequence_lens must have one Int32 length per batch lane",
@@ -251,14 +210,15 @@ impl OpBuilder<'_> {
             }
             attrs.push((name, value.clone()));
         }
+        let fields = state.edge.read(self)?;
         let operands = [
             input.sequence.into(),
             input.input_weights.into(),
             input.recurrent_weights.into(),
             optional(input.bias),
             optional(input.sequence_lens),
-            hidden.into(),
-            optional(cell),
+            (&fields[0]).into(),
+            optional(fields.get(1)),
             optional(input.peepholes),
         ];
         let mut values = if options.sequence_output {
@@ -302,14 +262,12 @@ impl OpBuilder<'_> {
                 &[],
             )
         };
-        let next = match &state.edge {
-            HiddenEdge::H(edge) => {
-                HiddenEdge::H(edge.successor([preserve_inactive(&edge.values[0])?]))
-            }
-            HiddenEdge::Hc(edge) => HiddenEdge::Hc(edge.successor([
-                preserve_inactive(&edge.values[0])?,
-                preserve_inactive(&edge.values[1])?,
-            ])),
+        let h = preserve_inactive(&fields[0])?;
+        let next = if let Some(c) = fields.get(1) {
+            let c = preserve_inactive(c)?;
+            state.edge.replace(self, &[("h", &h), ("c", &c)])?
+        } else {
+            state.edge.replace(self, &[("h", &h)])?
         };
         Ok(RecurrentOutput {
             sequence: values.0,

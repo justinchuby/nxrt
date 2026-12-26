@@ -9,7 +9,7 @@ fn spec() -> BundleSpec {
     let carry = |name: &str| BundleField {
         name: name.into(),
         dtype: DataType::Float32,
-        shape: vec![1; 3],
+        shape: vec![1.into(); 3],
     };
     BundleSpec {
         schema: "example.lstm.philox.v1".into(),
@@ -19,7 +19,7 @@ fn spec() -> BundleSpec {
             BundleField {
                 name: "stream".into(),
                 dtype: DataType::Uint32,
-                shape: vec![6],
+                shape: vec![6.into()],
             },
         ],
     }
@@ -254,5 +254,92 @@ fn sibling_replacements_keep_repeated_fields_and_public_outputs() -> Result<()> 
         out.iter().map(|t| t.to_vec_f32()[0]).collect::<Vec<_>>(),
         [7., 2., 9., 9., 9.]
     );
+    Ok(())
+}
+
+#[test]
+fn symbolic_tuple_aliases_are_local_to_the_graph_and_invariant_across_versions() -> Result<()> {
+    let mut g = builder();
+    let a = g.symbol("batch")?;
+    let b = g.symbol("other")?;
+    let pair = |h, c| BundleSpec {
+        schema: "example.pair.v1".into(),
+        fields: [("h", h), ("c", c)]
+            .map(|(name, n)| BundleField {
+                name: name.into(),
+                dtype: DataType::Float32,
+                shape: vec![n],
+            })
+            .into(),
+    };
+    let spec = pair(a, a);
+    assert!(spec.check_compatible(&pair(b, b)).is_ok());
+    for incompatible in [pair(a, b), pair(b, a), pair(1.into(), 1.into())] {
+        assert!(spec.check_compatible(&incompatible).is_err());
+        assert!(incompatible.check_compatible(&spec).is_err());
+    }
+    let unknown = Dim::Symbolic(nxrt_ir::SymbolId(999));
+    assert!(g.bundle_input("prior", pair(unknown, unknown)).is_err());
+    let state = g.bundle_input("prior", spec)?;
+    let x = g.input("x", DataType::Float32, vec![b])?;
+    let mut op = g.ops();
+    let old = state.read(&mut op)?;
+    assert!(state.replace(&mut op, &[("h", &x), ("c", &x)]).is_err());
+    let next = state.replace(&mut op, &[("h", &old[0]), ("c", &old[1])])?;
+    g.bundle_output("next", &next)?;
+    let mut graph = reload(&g.finish()?);
+    let x = graph.inputs()[1];
+    let writer = graph.value(graph.outputs()[0]).producer().unwrap();
+    assert!(validate_native_schema(&graph).is_ok());
+    for i in [1, 2] {
+        graph.replace_input(writer, i, Some(x));
+    }
+    assert!(
+        validate_native_schema(&graph)
+            .unwrap_err()
+            .contains("original dimension symbols")
+    );
+    Ok(())
+}
+
+#[test]
+fn weight_binding_preserves_the_state_schema_and_returned_lineage() -> Result<()> {
+    // Each candidate is valid in isolation and has identical public names,
+    // IDs and nominal types. Only the schema or the chosen writer differs.
+    let build = |revision: &str, branch: usize| -> Result<Graph> {
+        let mut g = builder();
+        let mut signature = spec();
+        signature.schema = revision.to_owned();
+        let left = g.bundle_input("left", signature.clone())?;
+        let right = g.bundle_input("right", signature)?;
+        let mut op = g.ops();
+        let lhs = left.read(&mut op)?;
+        let rhs = right.read(&mut op)?;
+        let next = [&left, &right][branch].replace(
+            &mut op,
+            &[("h", &lhs[0]), ("c", &rhs[1]), ("stream", &lhs[2])],
+        )?;
+        g.bundle_output("next", &next)?;
+        g.finish()
+    };
+    for (revision, branch) in [("pair.v1", 0), ("pair.v2", 0), ("pair.v1", 1)] {
+        let original = build("pair.v1", 0)?;
+        let candidate = build(revision, branch)?;
+        assert_eq!(original.inputs(), candidate.inputs());
+        assert_eq!(original.outputs(), candidate.outputs());
+        let bound = ComponentArtifact::from_graph(original)
+            .bind_weights(|_| Ok::<_, MobiusError>((candidate, Arc::new(WeightStore::new()))));
+        if revision == "pair.v1" && branch == 0 {
+            bound?;
+        } else {
+            assert!(
+                bound
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("changed public port identity")
+            );
+        }
+    }
     Ok(())
 }

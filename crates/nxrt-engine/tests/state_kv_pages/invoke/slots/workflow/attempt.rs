@@ -4,7 +4,7 @@ use super::*;
 use nxrt_engine::{PipelineTensors, managed::ManagedWorkflowState};
 use nxrt_mobius::state::{
     HiddenStateSpec, RecurrentCell, RecurrentDirection, RecurrentInputs, RecurrentLayout,
-    RecurrentOptions, RngDistribution, StateNames,
+    RecurrentOptions, RngDistribution,
 };
 use serde_json::json;
 
@@ -23,11 +23,7 @@ fn cell() -> anyhow::Result<Graph> {
         vec![1.into(), 1.into(), 1.into(), 2.into()],
     )?;
     let past = g.hidden_state_input(
-        StateNames {
-            group: "pair",
-            input: "h",
-            output: "h1",
-        },
+        "pair",
         HiddenStateSpec {
             cell: RecurrentCell::Lstm,
             batch: 1.into(),
@@ -35,7 +31,6 @@ fn cell() -> anyhow::Result<Graph> {
             dtype: DataType::Float32,
             layout: RecurrentLayout::TimeMajor,
         },
-        Some(("c", "c1")),
     )?;
     let mut op = g.ops();
     let x = op.reshape_to(&x, &[1, 1, 2])?;
@@ -65,8 +60,22 @@ fn cell() -> anyhow::Result<Graph> {
             attributes: &[],
         },
     )?;
-    g.hidden_state_output(&past, &result.next)?;
-    Ok(g.finish_component()?.into_parts().0)
+    g.hidden_state_output("next", &result.next)?;
+    // This workflow observes H and C independently as ordinary tensor cells.
+    let graph = g.finish()?;
+    let ports = [
+        (graph.inputs()[1], ["h", "c"]),
+        (graph.outputs()[0], ["h1", "c1"]),
+    ];
+    let mut export = nxrt_ir::state::NativeStateGraph::new(graph, &[])
+        .and_then(|g| g.lower())
+        .map_err(anyhow::Error::msg)?;
+    for (id, names) in ports {
+        for (&port, name) in export.bundle_ports[&id].iter().zip(names) {
+            export.graph.value_mut(port).set_name(Some(name.into()));
+        }
+    }
+    Ok(export.graph)
 }
 
 fn sampler() -> anyhow::Result<Graph> {

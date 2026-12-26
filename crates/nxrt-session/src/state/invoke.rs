@@ -403,6 +403,7 @@ impl InvocationSession {
             }
             t.try_as_host_bytes()?;
         }
+        let mut symbols = HashMap::new();
         for &(name, value) in states {
             if feeds.insert(name, None).is_some() {
                 return Err(rejected(format!(
@@ -413,7 +414,31 @@ impl InvocationSession {
             binding
                 .validate(value)
                 .map_err(|e| rejected(format!("input {name:?}: {e}")))?;
+            if let Some(spec) = binding.bundle_spec() {
+                bundle::bind_symbols(spec, value.dense().expect("validated bundle"), &mut symbols)?;
+            }
             values.insert(port.id, value);
+        }
+        if !symbols.is_empty() {
+            for &(name, value) in tensors {
+                let InvocationType::Tensor {
+                    shape: Some(shape), ..
+                } = &self.inputs[self.by_name[name]].kind
+                else {
+                    continue;
+                };
+                for (axis, dim) in shape.iter().enumerate() {
+                    if let nxrt_ir::Dim::Symbolic(id) = dim
+                        && let Some(expected) = symbols.get(id)
+                        && value.shape.get(axis) != Some(expected)
+                    {
+                        return Err(rejected(format!(
+                            "input {name:?} axis {axis} must match state extent {expected} for {id:?}, got shape {:?}",
+                            value.shape
+                        )));
+                    }
+                }
+            }
         }
         if let Some(missing) = self
             .inputs
@@ -436,6 +461,14 @@ impl InvocationSession {
                     })
                 },
                 |id| values.get(&id).and_then(|v| v.history().ok()),
+                |root, index| {
+                    let t = values.get(&root)?.dense()?.get(index)?;
+                    Some(Binding {
+                        dtype: t.dtype,
+                        shape: &t.shape,
+                        data: None,
+                    })
+                },
             )
             .map_err(rejected)?
         } else {

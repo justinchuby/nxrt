@@ -156,7 +156,7 @@ mod tests {
                     .map(|name| BundleField {
                         name: name.into(),
                         dtype: DataType::Float32,
-                        shape: vec![1],
+                        shape: vec![1.into()],
                     })
                     .into(),
             },

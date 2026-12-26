@@ -20,9 +20,8 @@ struct Port {
 enum Source {
     Feed(String, DataType),
     Projected(projection::Projection),
-    // Exact static geometry from a validated read of an incoming bundle.
-    // The session binds this state separately from ordinary public feeds.
-    FixedField,
+    // Only a validated read of an incoming tuple can be bound this way.
+    Field { root: ValueId, index: usize },
     Produced(Option<String>),
 }
 
@@ -87,7 +86,7 @@ impl KvPlan {
     pub(super) fn new(
         g: &Graph,
         ops: Vec<KvOp<KvSource>>,
-        field_reads: &HashSet<ValueId>,
+        field_reads: &HashMap<ValueId, (ValueId, usize)>,
     ) -> Result<Self, String> {
         let mut ports = HashMap::new();
         let mut offsets = HashMap::new();
@@ -126,12 +125,15 @@ impl KvPlan {
                 (Role::Output, false) => {
                     Source::Produced(v.name.clone().filter(|_| v.is_graph_output()))
                 }
-                (Role::Row, false) if field_reads.contains(&id) => Source::FixedField,
                 (Role::Row, false) => {
-                    let proof = projection::prove(g, id, shape).ok_or_else(|| error(format!(
-                        "{id:?} needs a graph input, a fixed input field, an axis-preserving FP32 bias Add, or a proven FP32 Gemm projection with head split and transpose"
+                    if let Some(&(root, index)) = field_reads.get(&id) {
+                        Source::Field { root, index }
+                    } else {
+                        let proof = projection::prove(g, id, shape).ok_or_else(|| error(format!(
+                        "{id:?} needs a graph input, an input field, an axis-preserving FP32 bias Add, or a proven FP32 Gemm projection with head split and transpose"
                     )))?;
-                    Source::Projected(proof)
+                        Source::Projected(proof)
+                    }
                 }
                 _ => {
                     return Err(error(format!(
@@ -215,7 +217,7 @@ impl KvPlan {
             ports,
             offsets,
         };
-        plan.check(|_| None, |_| None, false, |_, _| {})?;
+        plan.check(|_| None, |_| None, |_, _| None, false, |_, _| {})?;
         Ok(plan)
     }
 
@@ -305,7 +307,7 @@ impl KvPlan {
     /// Resolve dynamic lengths, GQA geometry and mask visibility before a
     /// provider sees any inputs. Never infer a request identity from its shape.
     pub fn bind<'a>(&self, inputs: impl Fn(&str) -> Option<Binding<'a>>) -> Result<(), String> {
-        self.check(inputs, |_| None, true, |_, _| {})
+        self.check(inputs, |_| None, |_, _| None, true, |_, _| {})
     }
 
     /// Validate the concrete logical history of each native input. No tensor
@@ -315,7 +317,7 @@ impl KvPlan {
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
         histories: impl Fn(ValueId) -> Option<KvHistory>,
     ) -> Result<(), String> {
-        self.check(inputs, histories, true, |_, _| {})
+        self.check(inputs, histories, |_, _| None, true, |_, _| {})
     }
 
     /// Check concrete operands and return the expected geometry of each
@@ -324,9 +326,10 @@ impl KvPlan {
         &self,
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
         histories: impl Fn(ValueId) -> Option<KvHistory>,
+        fields: impl Fn(ValueId, usize) -> Option<Binding<'a>>,
     ) -> Result<HashMap<ValueId, KvHistory>, String> {
         let mut outputs = HashMap::new();
-        self.check(inputs, histories, true, |id, history| {
+        self.check(inputs, histories, fields, true, |id, history| {
             outputs.insert(id, history);
         })?;
         Ok(outputs)
@@ -336,6 +339,7 @@ impl KvPlan {
         &self,
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
         histories: impl Fn(ValueId) -> Option<KvHistory>,
+        fields: impl Fn(ValueId, usize) -> Option<Binding<'a>>,
         bound: bool,
         mut successor: impl FnMut(ValueId, KvHistory),
     ) -> Result<(), String> {
@@ -346,7 +350,7 @@ impl KvPlan {
         for (&id, p) in &self.ports {
             let mut shape = p.shape.map(Dim::as_static);
             if bound {
-                let (name, dtype, declared) = match &p.source {
+                let (name, dtype, declared): (&str, _, _) = match &p.source {
                     Source::Feed(name, dtype) => (name, *dtype, p.shape.as_slice()),
                     Source::Projected(projection::Projection::RowBias(name)) => {
                         (name, DataType::Float32, p.shape.as_slice())
@@ -354,13 +358,21 @@ impl KvPlan {
                     Source::Projected(projection::Projection::Linear { input, shape }) => {
                         (input, DataType::Float32, shape.as_slice())
                     }
-                    Source::FixedField | Source::Produced(_) => {
+                    Source::Field { .. } => ("bundle field", DataType::Float32, p.shape.as_slice()),
+                    Source::Produced(_) => {
                         facts.insert(id, shape);
                         continue;
                     }
                 };
-                let feed =
-                    inputs(name).ok_or_else(|| error(format!("missing binding for {name:?}")))?;
+                let feed = match p.source {
+                    Source::Field { root, index } => fields(root, index).ok_or_else(|| {
+                        error(format!(
+                            "missing field {index} of {root:?}, bind the incoming bundle"
+                        ))
+                    })?,
+                    _ => inputs(name)
+                        .ok_or_else(|| error(format!("missing binding for {name:?}")))?,
+                };
                 if feed.dtype != dtype || feed.shape.len() != declared.len() {
                     return Err(error(format!(
                         "{name:?} requires rank-{} {dtype:?}, got {:?} {:?}",
