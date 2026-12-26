@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::spatial_feature_pyramid::{
     self, PyramidConvolution, PyramidLevel, PyramidScale,
@@ -27,8 +27,8 @@ pub struct ImportedSam3Vision {
     pub image_shape: [usize; 3],
 }
 
-/// Import the Float32 SAM3 ViT and feature pyramid from a standalone vision
-/// or full image checkpoint. Detection and segmentation heads are not loaded.
+/// Import the Float32 SAM3 ViT and feature pyramid from a standalone vision,
+/// image, or tracker checkpoint. This does not run detection or tracking.
 pub fn import_sam3_vision_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -37,14 +37,18 @@ pub fn import_sam3_vision_checkpoint(
     let bytes = vision_config(directory, options)?;
     let root: Value =
         serde_json::from_slice(&bytes).context("read SAM3 vision checkpoint config")?;
-    let (config, namespace) = match root["model_type"].as_str() {
-        Some("sam3_vision_model") => (root, ""),
+    let (config, route) = match root["model_type"].as_str() {
+        Some("sam3_vision_model") => (root, VisionRoute::Standalone),
         Some("sam3") => {
             check_config(&root, "sam3", "Sam3Model")?;
-            (nested(&root, "vision_config"), "vision_encoder.")
+            (nested(&root, "vision_config"), VisionRoute::Image)
+        }
+        Some("sam3_tracker") => {
+            check_config(&root, "sam3_tracker", "Sam3TrackerModel")?;
+            (nested(&root, "vision_config"), VisionRoute::Tracker)
         }
         other => anyhow::bail!(
-            "model_type={other:?} does not provide a supported SAM3 vision pyramid; use a built-in Sam3VisionModel or Sam3Model checkpoint"
+            "model_type={other:?} does not provide a supported SAM3 vision pyramid; use a built-in Sam3VisionModel, Sam3Model, or Sam3TrackerModel checkpoint"
         ),
     };
     check_config(&config, "sam3_vision_model", "Sam3VisionModel")?;
@@ -59,7 +63,8 @@ pub fn import_sam3_vision_checkpoint(
     let c: TowerConfig =
         serde_json::from_value(backbone).context("read SAM3 ViT attention geometry")?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let tower = c.bind(&config, &source, &format!("{namespace}backbone."))?;
+    let [backbone, neck] = route.namespaces(&source)?;
+    let tower = c.bind(&config, &source, backbone)?;
     let width = profile.fpn_hidden_size.unwrap_or(256);
     ensure!(
         width > 0 && width.is_multiple_of(4),
@@ -73,10 +78,9 @@ pub fn import_sam3_vision_checkpoint(
         !scales.is_empty(),
         "SAM3 vision scale_factors must include at least one pyramid scale"
     );
-    let neck = format!("{namespace}neck.");
     let mut roles = Roles::in_namespace(
         &source,
-        &neck,
+        neck,
         "fpn_layers.0.proj1.weight",
         Some(DataType::Float32),
     )?;
@@ -123,6 +127,44 @@ pub fn import_sam3_vision_checkpoint(
         weights,
         image_shape: tower.stem.image,
     })
+}
+
+enum VisionRoute {
+    Standalone,
+    Image,
+    Tracker,
+}
+
+impl VisionRoute {
+    fn namespaces(self, source: &AdmittedSafeTensors) -> Result<[&'static str; 2]> {
+        const IMAGE: [&str; 2] = ["vision_encoder.backbone.", "vision_encoder.neck."];
+        const LEGACY_TRACKER: [&str; 2] = [
+            "tracker_model.detector_model.vision_encoder.backbone.",
+            "tracker_model.tracker_neck.",
+        ];
+        match self {
+            Self::Standalone => Ok(["backbone.", "neck."]),
+            Self::Image => Ok(IMAGE),
+            Self::Tracker => {
+                let mut present = [false; 4];
+                for (key, _) in source.tensors() {
+                    for (seen, prefix) in present
+                        .iter_mut()
+                        .zip(IMAGE.into_iter().chain(LEGACY_TRACKER))
+                    {
+                        *seen |= key.starts_with(prefix);
+                    }
+                }
+                match present {
+                    [true, true, false, false] => Ok(IMAGE),
+                    [false, false, true, true] => Ok(LEGACY_TRACKER),
+                    _ => anyhow::bail!(
+                        "SAM3 tracker vision requires one complete weight layout (canonical backbone/neck and legacy backbone/neck presence: {present:?}); restore a matching pair of original tower and neck namespaces without mixing layouts"
+                    ),
+                }
+            }
+        }
+    }
 }
 
 fn nested(config: &Value, name: &str) -> Value {

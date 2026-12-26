@@ -123,14 +123,63 @@ fn sam3_tower_pads_normalized_windows_and_restores_raster_order() {
 
 #[test]
 fn sam3_parent_vision_projects_all_four_scales_and_positions() {
+    check_sam3_pyramid(
+        "sam3",
+        "Sam3Model",
+        "vision_encoder.backbone.",
+        "vision_encoder.neck.",
+    );
+}
+
+#[test]
+fn sam3_tracker_vision_reads_canonical_and_wrapped_backbone_neck_pairs() {
+    for (backbone, neck) in [
+        ("vision_encoder.backbone.", "vision_encoder.neck."),
+        (
+            "tracker_model.detector_model.vision_encoder.backbone.",
+            "tracker_model.tracker_neck.",
+        ),
+    ] {
+        check_sam3_pyramid("sam3_tracker", "Sam3TrackerModel", backbone, neck);
+    }
+}
+
+#[test]
+fn sam3_tracker_vision_rejects_mixed_weight_layouts() {
     let root = tempfile::tempdir().unwrap();
+    let (config, tensors) = pyramid_fixture(
+        "sam3_tracker",
+        "Sam3TrackerModel",
+        "vision_encoder.backbone.",
+        "tracker_model.tracker_neck.",
+    );
+    write_checkpoint(root.path(), &config, &tensors, true);
+    let error = import_sam3_vision_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .err()
+    .expect("mixed tracker vision layouts must not bind");
+    assert!(
+        error.to_string().contains("without mixing layouts"),
+        "{error:#}"
+    );
+}
+
+fn pyramid_fixture(
+    model: &str,
+    architecture: &str,
+    backbone_prefix: &str,
+    neck_prefix: &str,
+) -> (serde_json::Value, Vec<SourceTensor>) {
     let (backbone, mut tensors) = windowed_tower();
     for weight in &mut tensors {
-        weight.name = format!("vision_encoder.backbone.{}", weight.name);
+        weight.name = format!("{backbone_prefix}{}", weight.name);
     }
     let mut add = |key: String, shape: &[usize], data: &[f32]| {
         tensors.push(SourceTensor {
-            name: format!("vision_encoder.neck.{key}"),
+            name: format!("{neck_prefix}{key}"),
             shape: shape.to_vec(),
             dtype: "F32",
             bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
@@ -161,9 +210,15 @@ fn sam3_parent_vision_projects_all_four_scales_and_positions() {
         add(format!("{stem}.proj2.weight"), &[4, 4, 3, 3], &w);
         add(format!("{stem}.proj2.bias"), &[4], &[0.; 4]);
     }
-    let cfg = json!({"model_type":"sam3","architectures":["Sam3Model"],"vision_config":{
+    let cfg = json!({"model_type":model,"architectures":[architecture],"vision_config":{
         "model_type":"sam3_vision_model","backbone_config":backbone,"fpn_hidden_size":4,
         "scale_factors":[4., 2., 1., 0.5]}});
+    (cfg, tensors)
+}
+
+fn check_sam3_pyramid(model: &str, architecture: &str, backbone: &str, neck: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let (cfg, tensors) = pyramid_fixture(model, architecture, backbone, neck);
     let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
     let m = import_sam3_vision_checkpoint(
         root.path(),
@@ -171,12 +226,16 @@ fn sam3_parent_vision_projects_all_four_scales_and_positions() {
         ImportOptions::default(),
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
-    let key = "vision_encoder.neck.fpn_layers.0.scale_layers.2.weight";
-    let weight = m.weights.named_initializer(key).unwrap();
-    let WeightRef::External { path, offset, .. } = weight.weight() else {
-        panic!("expected original neck range")
-    };
-    assert_eq!((path, *offset), (&windows[key].0, windows[key].1));
+    for key in [
+        format!("{backbone}embeddings.patch_embeddings.projection.weight"),
+        format!("{neck}fpn_layers.0.scale_layers.2.weight"),
+    ] {
+        let weight = m.weights.named_initializer(&key).unwrap();
+        let WeightRef::External { path, offset, .. } = weight.weight() else {
+            panic!("expected original checkpoint range for {key}")
+        };
+        assert_eq!((path, *offset), (&windows[&key].0, windows[&key].1));
+    }
     let input = Tensor::from_f32(
         &[2, 1, 3, 3],
         &[
