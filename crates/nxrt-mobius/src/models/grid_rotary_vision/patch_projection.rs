@@ -75,7 +75,7 @@ impl VideoPatchProjection {
         self.dtype
     }
 
-    pub(super) fn hidden_width(&self) -> usize {
+    pub(in crate::models) fn hidden_width(&self) -> usize {
         self.projection.output_width()
     }
 

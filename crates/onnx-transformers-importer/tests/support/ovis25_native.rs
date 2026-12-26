@@ -5,7 +5,8 @@ use onnx_transformers_importer::{
 };
 use onnx_transformers_importer::{
     import_ovis25_patch_stem_checkpoint, import_ovis25_positions_checkpoint,
-    import_ovis25_vision_block_checkpoint, import_ovis25_vision_encoder_checkpoint,
+    import_ovis25_vision_block_checkpoint, import_ovis25_vision_checkpoint,
+    import_ovis25_vision_encoder_checkpoint,
 };
 
 #[test]
@@ -496,6 +497,132 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         .collect::<Vec<_>>();
     assert_eq!(out[0].shape, [3, 4]);
     assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&normalized));
+    check_composed_vision(config, tensors);
+}
+
+fn check_composed_vision(mut config: Value, mut tensors: Vec<SourceTensor>) {
+    let root = tempfile::tempdir().unwrap();
+    config["visual_vocab_size"] = json!(7);
+    config["vit_config"]["hidden_stride"] = json!(2);
+    config["vit_config"]["image_size"] = json!(4);
+    config["vit_config"]["preserve_original_pe"] = json!(true);
+    let values = |len, seed| {
+        (0..len)
+            .map(|i| ((i * 7 + seed) % 13 - 6) as f32 / 16.)
+            .collect::<Vec<_>>()
+    };
+    for (name, shape, len, seed) in [
+        (
+            "vit.vision_model.embeddings.patch_embedding.weight",
+            vec![4, 3, 2, 2],
+            48,
+            0,
+        ),
+        (
+            "vit.vision_model.embeddings.patch_embedding.bias",
+            vec![4],
+            4,
+            1,
+        ),
+        (
+            "vit.vision_model.embeddings.position_embedding.weight",
+            vec![4, 4],
+            16,
+            2,
+        ),
+        ("head.0.weight", vec![3, 16], 48, 3),
+        ("head.1.weight", vec![3], 3, 4),
+        ("head.1.bias", vec![3], 3, 5),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("visual_tokenizer.{name}"),
+            shape,
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&values(len, seed)),
+        });
+    }
+    let checkpoint = tensors
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, t)| {
+            [
+                t,
+                SourceTensor {
+                    name: format!("llm.unrelated.{i}"),
+                    shape: vec![1],
+                    dtype: "BF16",
+                    bytes: vec![0; 2],
+                },
+            ]
+        })
+        .collect::<Vec<_>>();
+    write_checkpoint(root.path(), &config, &checkpoint, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let admission = Arc::new(Admission::default());
+    let options = ImportOptions::default();
+    let composed = import_ovis25_vision_checkpoint(root.path(), admission.clone(), options)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(composed.patch_shape, [3, 2, 2]);
+    assert!(
+        composed
+            .prepare_inputs([16, 12], [2, 2, 4], 64, 255)
+            .is_err()
+    );
+    assert!(
+        composed
+            .prepare_inputs([16, 12], [2, 2, 4], 63, 256)
+            .is_err()
+    );
+    let plan = composed
+        .prepare_inputs([16, 12], [2, 2, 4], 64, 256)
+        .unwrap();
+    let grid = Tensor::from_i64(&[2], &plan.positions.grid_hw).unwrap();
+    let order = Tensor::from_i64(&[16], &plan.positions.position_order).unwrap();
+    let coords = Tensor::from_i64(&[16, 2], plan.encoder.position_yx.as_flattened()).unwrap();
+    let frames = Tensor::from_i64(&[16], &plan.encoder.frame_ids).unwrap();
+    let pixels = Tensor::from_f32(&[16, 12], &values(192, 6)).unwrap();
+    let actual = session(composed.graph, composed.weights, "none")
+        .run(&[
+            ("pixel_values", &pixels),
+            ("grid_hw", &grid),
+            ("position_order", &order),
+            ("position_yx", &coords),
+            ("frame_ids", &frames),
+        ])
+        .unwrap();
+    let stem =
+        import_ovis25_patch_stem_checkpoint(root.path(), admission.clone(), options).unwrap();
+    let patches = session(stem.graph, stem.weights, "none")
+        .run(&[("pixel_values", &pixels)])
+        .unwrap();
+    let positions =
+        import_ovis25_positions_checkpoint(root.path(), admission.clone(), options).unwrap();
+    let positioned = session(positions.graph, positions.weights, "none")
+        .run(&[
+            ("patch_hidden_states", &patches[0]),
+            ("grid_hw", &grid),
+            ("position_order", &order),
+        ])
+        .unwrap();
+    let encoder =
+        import_ovis25_vision_encoder_checkpoint(root.path(), admission.clone(), options).unwrap();
+    let encoded = session(encoder.graph, encoder.weights, "none")
+        .run(&[
+            ("hidden_states", &positioned[0]),
+            ("position_yx", &coords),
+            ("frame_ids", &frames),
+        ])
+        .unwrap();
+    let (graph, weights) =
+        import_ovis25_visual_tokenizer_checkpoint(root.path(), admission, options).unwrap();
+    let tokens = session(graph, weights, "none")
+        .run(&[("pre_norm_hidden_states", &encoded[1])])
+        .unwrap();
+    assert_eq!(actual[0].shape, [4, 7]);
+    assert_eq!(actual[0].as_bytes(), tokens[0].as_bytes());
+    assert_eq!(actual[1].shape, [16, 4]);
+    assert_eq!(actual[1].as_bytes(), encoded[0].as_bytes());
 }
 
 #[test]
