@@ -3,7 +3,7 @@
 mod compute;
 use super::*;
 use crate::state::region::Offer;
-use compute::Producers;
+use compute::TensorStage;
 use nxrt_ir::state::{BoundKvRows, KvRowOperand, KvRowWiring};
 use smallvec::SmallVec;
 
@@ -11,7 +11,8 @@ pub(super) struct Rows {
     pub(super) plan: Arc<KvPlan>,
     groups: Vec<Group>,
     replacements: HashMap<ValueId, Vec<KvRowOperand>>,
-    producers: Option<Producers>,
+    producers: Option<TensorStage>,
+    consumers: Option<TensorStage>,
 }
 
 struct Group {
@@ -154,20 +155,24 @@ impl Rows {
                 wiring,
             })
             .collect();
-        let producers = partition
-            .projections
-            .map(|p| Producers::new(p, providers.clone(), weights.clone()))
-            .transpose()?;
+        let prepare = |stage| TensorStage::new(stage, providers.clone(), weights.clone());
+        let producers = partition.projections.map(prepare).transpose()?;
+        let consumers = partition.consumers.map(prepare).transpose()?;
         Ok(Some(Self {
             plan: partition.plan,
             groups,
             replacements: partition.replacements,
             producers,
+            consumers,
         }))
     }
 
     pub(super) fn provider(&self) -> &str {
         self.groups[0].program.provider()
+    }
+
+    pub(super) fn has_consumers(&self) -> bool {
+        self.consumers.is_some()
     }
 
     pub(super) fn dynamic_rows(&self) -> bool {
@@ -179,12 +184,16 @@ impl Rows {
     // The full source plan has already checked geometry, masks and capacity.
     pub(super) fn accepts(
         &self,
-        tensors: &[(&str, &Tensor)],
+        feeds: &HashMap<&str, Option<&Tensor>>,
         states: &HashMap<ValueId, &StateValue>,
     ) -> bool {
-        tensors
+        // A tensor used only after attention (e.g. a scalar index) does
+        // not determine row geometry.
+        self.groups
             .iter()
-            .map(|(_, t)| *t)
+            .flat_map(|g| g.wiring.feeds.iter().map(String::as_str))
+            .chain(self.producers.iter().flat_map(TensorStage::input_names))
+            .map(|name| feeds[name].expect("row input"))
             .chain(
                 self.groups
                     .iter()
@@ -201,10 +210,11 @@ impl Rows {
         expected: &HashMap<ValueId, KvHistory>,
         selected: Option<&HashSet<ValueId>>,
     ) -> Result<InvocationOutputs> {
+        let mut computed = HashMap::new();
         let projection_outputs = self
             .producers
             .as_mut()
-            .map(|p| p.run(feeds))
+            .map(|p| p.run(|op| operand(op, feeds, states, &[], &computed)))
             .transpose()?
             .unwrap_or_default();
         let args = self
@@ -220,7 +230,7 @@ impl Rows {
             .collect::<Result<SmallVec<[_; 1]>>>()?;
 
         let mut result = InvocationOutputs::default();
-        let mut computed = HashMap::new();
+        let direct = self.replacements.is_empty() && self.consumers.is_none();
         for (group, past, bound) in ready {
             let wiring = &group.wiring;
             let (next, contexts) =
@@ -236,15 +246,20 @@ impl Rows {
                 .zip(contexts)
             {
                 let tensor = Tensor::from_f32(&shape, &data)?;
-                if !self.replacements.is_empty() {
+                if !direct {
                     computed.insert(id, tensor);
                 } else if let Some(index) = port {
                     result.tensors.insert(outputs[*index].name.clone(), tensor);
                 }
             }
         }
-        if self.replacements.is_empty() {
+        if direct {
             return Ok(result);
+        }
+        if let Some(stage) = &mut self.consumers {
+            let values =
+                stage.run(|op| operand(op, feeds, states, &projection_outputs, &computed))?;
+            computed.extend(stage.outputs.iter().copied().zip(values));
         }
         // Detach retained fields from public tensors, prior state and each
         // other before handing any of them to the caller.
@@ -254,14 +269,9 @@ impl Rows {
             };
             let prior = states[&port.lineage.expect("tuple lineage").root];
             let binding = prior.bundle().expect("validated tuple");
-            let sources = operands.iter().map(|operand| match operand {
-                KvRowOperand::Context(id) => &computed[id],
-                KvRowOperand::Projection(index) => &projection_outputs[*index],
-                KvRowOperand::Field { root, index } => {
-                    &states[root].dense().expect("tuple")[*index]
-                }
-                KvRowOperand::Feed(name) => feeds[name.as_str()].expect("tensor feed"),
-            });
+            let sources = operands
+                .iter()
+                .map(|op| operand(op, feeds, states, &projection_outputs, &computed));
             if selected.is_some_and(|ids| !ids.contains(&port.id)) {
                 binding.check(sources, prior.dense())?;
             } else {
@@ -277,10 +287,25 @@ impl Rows {
             if port.lineage.is_none() {
                 result.tensors.insert(
                     port.name.clone(),
-                    computed.remove(&port.id).expect("proven context"),
+                    computed.remove(&port.id).expect("proven tensor result"),
                 );
             }
         }
         Ok(result)
+    }
+}
+
+fn operand<'a>(
+    op: &KvRowOperand,
+    feeds: &HashMap<&str, Option<&'a Tensor>>,
+    states: &HashMap<ValueId, &'a StateValue>,
+    projected: &'a [Tensor],
+    computed: &'a HashMap<ValueId, Tensor>,
+) -> &'a Tensor {
+    match op {
+        KvRowOperand::Computed(id) => &computed[id],
+        KvRowOperand::Projection(index) => &projected[*index],
+        KvRowOperand::Field { root, index } => &states[root].dense().expect("tuple")[*index],
+        KvRowOperand::Feed(name) => feeds[name.as_str()].expect("tensor feed"),
     }
 }

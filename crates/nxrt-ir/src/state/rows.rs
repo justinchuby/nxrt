@@ -1,7 +1,9 @@
 //! Whole, single-row attention regions with one functional append.
 mod independent;
+mod stage;
 mod wiring;
 use super::*;
+pub use stage::KvTensorStage;
 use std::sync::Arc;
 pub use wiring::{KvRowField, KvRowOperand, KvRowPartition, KvRowWiring};
 
@@ -375,6 +377,7 @@ impl KvRowRegion {
                 tensor(&field.name)
             },
             plan::Boundary::Rows,
+            HashMap::new(),
             |_, _| {},
         )?;
         let row =

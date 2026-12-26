@@ -13,7 +13,7 @@ pub struct KvRowWiring {
     pub projections: Vec<(String, usize)>,
 }
 
-/// Where to fetch a replacement field after a successful dispatch.
+/// Source of an ordinary stage input or replacement field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KvRowOperand {
     Feed(String),
@@ -23,7 +23,8 @@ pub enum KvRowOperand {
     },
     /// Index in the checked tensor producer's ordered outputs.
     Projection(usize),
-    Context(ValueId),
+    /// Source graph value produced by a reader or a later tensor stage.
+    Computed(ValueId),
 }
 
 /// A read of one immutable incoming field used as a row operand.
@@ -40,7 +41,9 @@ pub struct KvRowPartition {
     /// Each public tuple successor maps to its ordered tensor operands.
     pub replacements: HashMap<ValueId, Vec<KvRowOperand>>,
     /// Execute shared producers once before staging the first append.
-    pub projections: Option<Graph>,
+    pub projections: Option<KvTensorStage>,
+    /// Tensor results and replacement fields computed from private contexts.
+    pub consumers: Option<KvTensorStage>,
 }
 
 impl NativeStateGraph {
@@ -59,6 +62,26 @@ impl NativeStateGraph {
             .collect::<HashSet<_>>();
         let mut sources = HashMap::new();
         let public = g.outputs().iter().copied().collect::<HashSet<_>>();
+        if !g.subgraphs().is_empty() || !g.model_functions.is_empty() {
+            return None;
+        }
+        let mut claimed = HashSet::new();
+        for &id in g.inputs() {
+            if plan.schema().version(id).is_none() {
+                sources.insert(id, KvRowOperand::Feed(g.value(id).name.clone()?));
+            }
+        }
+        // Only a validated row proof can project data before an append.
+        let projections = if projected.is_empty() {
+            None
+        } else {
+            Some(KvTensorStage::extract(
+                g,
+                &sources,
+                &projected,
+                &mut claimed,
+            )?)
+        };
         let mut results = HashSet::new();
         for group in &groups {
             if !public.contains(&group.successor) {
@@ -66,44 +89,12 @@ impl NativeStateGraph {
             }
             results.insert(group.successor);
             for &id in &group.contexts {
-                sources.insert(id, KvRowOperand::Context(id));
+                sources.insert(id, KvRowOperand::Computed(id));
                 results.insert(id);
             }
         }
         let mut read = HashSet::new();
         let mut replacements = HashMap::new();
-        let mut claimed = HashSet::new();
-        // Only the existing geometry proof can authorize a projected
-        // operand. Follow its actual producers, never its name or rank.
-        let prefix = g.nodes_between(g.inputs(), &projected);
-        let mut source_inputs = HashSet::new();
-        let mut weights = HashSet::new();
-        for &id in &prefix {
-            let node = g.node(id);
-            if !node.is_default_domain() {
-                return None;
-            }
-            claimed.insert(id);
-            for value in node.input_values() {
-                if g.value(value).is_graph_input() {
-                    source_inputs.insert(value);
-                } else if g.is_initializer(value) {
-                    weights.insert(value);
-                }
-            }
-        }
-        if weights.len() != g.initializers().len() {
-            return None;
-        }
-        for &id in g.inputs() {
-            if plan.schema().version(id).is_some() {
-                continue;
-            }
-            if !source_inputs.contains(&id) && !kv.reads_feed(id) {
-                return None;
-            }
-            sources.insert(id, KvRowOperand::Feed(g.value(id).name.clone()?));
-        }
         for (index, &id) in projected.iter().enumerate() {
             let name = g.value(id).name.as_deref()?;
             if name.is_empty() || !names.insert(name) {
@@ -150,65 +141,68 @@ impl NativeStateGraph {
                     }
                     claimed.insert(*node);
                     results.insert(*next);
-                    replacements.insert(
-                        *next,
-                        values
-                            .iter()
-                            .map(|id| sources.get(id).cloned())
-                            .collect::<Option<Vec<_>>>()?,
-                    );
+                    replacements.insert(*next, values.as_slice());
                 }
             }
-        }
-        // All other computation, even an unobserved node, defeats the proof.
-        // Forwarding may reuse an operand or a context more than once.
-        if !public.is_subset(&results) {
-            return None;
         }
         let regions = groups
             .into_iter()
             .map(|group| group.prove(g, &kv, &mut claimed, &sources))
             .collect::<Option<_>>()?;
-        if claimed.len() != g.num_nodes() {
-            return None;
-        }
-        let projections = if projected.is_empty() {
+
+        // A result may be public, forwarded into several tuples, or both.
+        // Request it once and retain it until the last such use.
+        let mut pending = public.difference(&results).copied().collect::<Vec<_>>();
+        pending.extend(
+            replacements
+                .values()
+                .flat_map(|values| values.iter().copied())
+                .filter(|id| !sources.contains_key(id)),
+        );
+        pending.sort_unstable_by_key(|id| id.0);
+        pending.dedup();
+        let consumers = if pending.is_empty() {
             None
         } else {
-            Some(Self::extract(g, &prefix, &source_inputs, projected)?)
+            let stage = KvTensorStage::extract(g, &sources, &pending, &mut claimed)?;
+            for id in pending {
+                sources.insert(id, KvRowOperand::Computed(id));
+            }
+            Some(stage)
         };
+        let replacements = replacements
+            .into_iter()
+            .map(|(id, values)| {
+                let operands = values
+                    .iter()
+                    .map(|v| sources.get(v).cloned())
+                    .collect::<Option<_>>()?;
+                Some((id, operands))
+            })
+            .collect::<Option<_>>()?;
+
+        let stages = [projections.as_ref(), consumers.as_ref()];
+        if claimed.len() != g.num_nodes()
+            || g.initializers()
+                .keys()
+                .any(|id| !stages.iter().flatten().any(|s| s.graph.is_initializer(*id)))
+            || g.inputs().iter().any(|&id| {
+                plan.schema().version(id).is_none()
+                    && !kv.reads_feed(id)
+                    && !stages
+                        .iter()
+                        .flatten()
+                        .any(|s| s.graph.try_value(id).is_some_and(|v| v.is_graph_input()))
+            })
+        {
+            return None;
+        }
         Some(KvRowPartition {
             plan: kv,
             regions,
             projections,
+            consumers,
             replacements,
         })
-    }
-
-    fn extract(
-        g: &Graph,
-        prefix: &[NodeId],
-        inputs: &HashSet<ValueId>,
-        outputs: Vec<ValueId>,
-    ) -> Option<Graph> {
-        // Preserve symbols, metadata and shared weight identities. Remove
-        // consumers first so the old state edges are collected as orphans.
-        let keep: HashSet<_> = prefix.iter().copied().collect();
-        let mut graph = g.clone();
-        graph.set_outputs(outputs);
-        graph.retain_inputs(|id| inputs.contains(&id));
-        for id in g.topological_order().ok()?.into_iter().rev() {
-            if !keep.contains(&id) {
-                graph.remove_node(id);
-            }
-        }
-        for &id in g.inputs() {
-            graph.gc_value_if_orphan(id);
-        }
-        graph.remove_opset_import(DOMAIN);
-        if uses_state_domain(&graph) || graph.validate().is_err() {
-            return None;
-        }
-        Some(graph)
     }
 }

@@ -142,10 +142,10 @@ fn one_plan_proves_fixed_feeds_and_rejects_partial_or_malformed_claims() -> anyh
     assert_eq!(wiring.history, history);
     assert_eq!(wiring.successor, extended);
     assert_eq!(wiring.contexts, [y]);
-    use nxrt_ir::state::KvRowOperand::{Context, Feed};
+    use nxrt_ir::state::KvRowOperand::{Computed, Feed};
     assert_eq!(
         replacements[&next],
-        [Context(y), Feed("kv_tensor_0".into())]
+        [Computed(y), Feed("kv_tensor_0".into())]
     );
     let flat = admitted.lower().map_err(anyhow::Error::msg)?;
     assert!(!uses_state_domain(&flat.graph));
@@ -506,7 +506,7 @@ fn internal_context_and_unrelated_scalar_survive_dispatch_and_fallback() -> anyh
             &Default::default(),
         )?;
         let mut s = InvocationSession::new(graph, weights, cpu()?, &owners)?;
-        assert_eq!(s.row_provider().is_some(), !transform);
+        assert!(s.row_provider().is_some());
         let past = s.empty("history")?;
         for n in [1, 2, 1] {
             let shape = [1, 1, n, 2];
@@ -534,10 +534,7 @@ fn internal_context_and_unrelated_scalar_survive_dispatch_and_fallback() -> anyh
             assert_eq!(out.state("extended")?.history()?.length, n);
         }
         assert!(s.has_tensor_projection());
-        assert_eq!(
-            counts.calls(),
-            if transform { (4, 3, 0) } else { (2, 1, 2) }
-        );
+        assert_eq!(counts.calls(), (2, 1, 2));
     }
     Ok(())
 }

@@ -414,7 +414,11 @@ impl InvocationSession {
             }
             values.insert(port.id, value);
         }
-        if !symbols.is_empty() {
+        // A tensor stage sees only its own inputs. Join public dimensions
+        // before splitting the call, even when the only connection between
+        // two inputs is a shared symbol (e.g. mask width and gather count).
+        let split = matches!(&self.execution, Execution::Rows {rows, ..} if rows.has_consumers());
+        if split || !symbols.is_empty() {
             for &(name, value) in tensors {
                 let InvocationType::Tensor {
                     shape: Some(shape), ..
@@ -422,13 +426,21 @@ impl InvocationSession {
                 else {
                     continue;
                 };
-                for (axis, dim) in shape.iter().enumerate() {
-                    if let nxrt_ir::Dim::Symbolic(id) = dim
-                        && let Some(expected) = symbols.get(id)
-                        && value.shape.get(axis) != Some(expected)
-                    {
+                if shape.len() != value.shape.len() {
+                    return Err(rejected(format!(
+                        "input {name:?} requires rank {}, got {:?}, supply all declared axes",
+                        shape.len(),
+                        value.shape
+                    )));
+                }
+                for (axis, (&dim, &extent)) in shape.iter().zip(&value.shape).enumerate() {
+                    let expected = match dim {
+                        nxrt_ir::Dim::Static(n) => n,
+                        nxrt_ir::Dim::Symbolic(id) => *symbols.entry(id).or_insert(extent),
+                    };
+                    if extent != expected {
                         return Err(rejected(format!(
-                            "input {name:?} axis {axis} must match state extent {expected} for {id:?}, got shape {:?}",
+                            "input {name:?} axis {axis} must match state extent {expected} for {dim:?}, got shape {:?}, align the invocation inputs",
                             value.shape
                         )));
                     }
@@ -464,6 +476,7 @@ impl InvocationSession {
                         data: None,
                     })
                 },
+                symbols,
             )
             .map_err(rejected)?
         } else {
@@ -472,7 +485,7 @@ impl InvocationSession {
         match &mut self.execution {
             Execution::Rows { rows, wider } => {
                 if let Some(wider) = wider
-                    && !rows.accepts(tensors, &values)
+                    && !rows.accepts(&feeds, &values)
                 {
                     wider
                         .prepare()?

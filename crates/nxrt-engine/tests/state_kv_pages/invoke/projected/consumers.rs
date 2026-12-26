@@ -1,0 +1,243 @@
+//! Exercise tensor consumers around an opaque, page-backed invocation.
+use super::*;
+use nxrt_ir::state::KvRowOperand;
+use nxrt_session::state::{SlotBinding, StateSlots, WriteOutcome};
+
+fn open(readout: Readout, owner: KvOwner) -> anyhow::Result<InvocationSession> {
+    let (g, weights) = reload(readout)?;
+    Ok(InvocationSession::new(
+        g,
+        weights,
+        cpu()?,
+        &[("history", owner)],
+    )?)
+}
+
+#[test]
+fn shared_producers_and_public_context_reach_the_output_stage_once() -> anyhow::Result<()> {
+    let (g, _) = reload(Readout::Logits)?;
+    let input = NativeKvInput {
+        input: g.inputs()[0],
+        capacity: 8.try_into()?,
+    };
+    let admitted = NativeStateGraph::new(g, &[input]).map_err(anyhow::Error::msg)?;
+    let plan = admitted
+        .partition_kv_rows()
+        .expect("two closed tensor stages");
+    let prefix = plan.projections.unwrap().graph;
+    let tail = plan.consumers.unwrap();
+    assert!(!uses_state_domain(&tail.graph));
+    assert_eq!(
+        tail.graph.num_nodes() + prefix.num_nodes() + plan.regions[0].0.nodes().len(),
+        admitted.graph().num_nodes()
+    );
+    assert_eq!(tail.graph.outputs().len(), 2);
+    assert_eq!(tail.inputs.len(), 5);
+    assert_eq!(
+        tail.inputs
+            .iter()
+            .filter(|x| matches!(x, KvRowOperand::Computed(_)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        tail.inputs
+            .iter()
+            .filter(|x| matches!(x, KvRowOperand::Projection(_)))
+            .count(),
+        1
+    );
+    assert!(tail.inputs.contains(&KvRowOperand::Feed("hidden".into())));
+    assert!(tail.inputs.contains(&KvRowOperand::Feed("index".into())));
+    assert_eq!(
+        tail.graph
+            .initializers()
+            .keys()
+            .filter(|id| prefix.is_initializer(**id))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn logits_and_next_state_match_whole_tensor_execution() -> anyhow::Result<()> {
+    let counts = Arc::new(StoreCounts::default());
+    let mut direct = open(
+        Readout::Logits,
+        KvOwner::with_store(8.try_into()?, counts.observe(pool(12)?)),
+    )?;
+    let mut dense = open(Readout::Logits, KvOwner::dense(8.try_into()?))?;
+    assert!(direct.row_provider().is_some());
+    let mut past = direct.empty("history")?;
+    let mut control = dense.empty("history")?;
+    for (step, xs) in [
+        &[1., 2., 3.][..],
+        &[-2., 1., 0.],
+        &[0., 1., 0., 1., -1., -3.],
+        &[2., 3., -4.],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = xs.len() / 3;
+        let x = Tensor::from_f32(&[1, t, 3], xs)?;
+        let mask = visible(t, past.history()?.length)?;
+        let index = Tensor::from_i64(&[], &[step as i64])?;
+        let args = [("index", &index), ("visible", &mask), ("hidden", &x)];
+        let (i, e, a) = counts.calls();
+        let actual = direct.invoke(&args, &[("history", &past)])?;
+        let want = dense.invoke(&args, &[("history", &control)])?;
+        assert_eq!(
+            counts.calls(),
+            if t == 1 {
+                (i, e, a + 1)
+            } else {
+                (i + 1, e + 1, a)
+            }
+        );
+        assert_eq!(direct.has_tensor_projection(), step >= 2);
+        for name in ["global", "logits", "score"] {
+            let y = actual.tensor(name)?;
+            let z = want.tensor(name)?;
+            assert_eq!(y.shape, z.shape);
+            for (v, w) in y.to_vec_f32().into_iter().zip(z.to_vec_f32()) {
+                assert!((v - w).abs() < 3e-5, "{name} step {step}, {v} vs {w}");
+            }
+        }
+        for (values, score) in actual
+            .tensor("logits")?
+            .to_vec_f32()
+            .chunks_exact(4)
+            .zip(actual.tensor("score")?.to_vec_f32())
+        {
+            assert_eq!(values[step], score);
+        }
+        past = actual.state("extended")?.clone();
+        control = want.state("extended")?.clone();
+        for (v, w) in past.export()?.iter().zip(control.export()?) {
+            assert_eq!(v.as_bytes(), w.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn late_tensor_error_releases_private_append_and_allows_retry() -> anyhow::Result<()> {
+    let counts = Arc::new(StoreCounts::default());
+    let store = pool(4)?;
+    let s = open(
+        Readout::Logits,
+        KvOwner::with_store(8.try_into()?, counts.observe(store.clone())),
+    )?;
+    let head = StateSlots::start(&[("kv", s.empty("history")?)])?;
+    let mut bound = s.bind_slots(&[SlotBinding {
+        slot: "kv",
+        input: "history",
+        successor: Some("extended"),
+    }])?;
+    let base = head.pin()?;
+    let x = Tensor::from_f32(&[1, 1, 3], &[1., 2., 3.])?;
+    let mask = visible(1, 0)?;
+    for index in [4, 1] {
+        let ticket = head.reserve(base.version())?;
+        let receipt = ticket.receipt();
+        let which = Tensor::from_i64(&[], &[index])?;
+        let attempt = bound.run(
+            ticket,
+            &[("hidden", &x), ("visible", &mask), ("index", &which)],
+        );
+        if index == 4 {
+            let err = attempt.err().expect("invalid Gather index");
+            assert!(err.to_string().contains("out of range"), "{err:#}");
+            assert_eq!(counts.calls(), (1, 0, 1));
+            assert_eq!(store.live_page_counts()?, (0, 0));
+            assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+            assert_eq!(head.version()?, *base.version());
+        } else {
+            let step = attempt?;
+            assert_eq!(step.state.get().get("kv")?.history()?.length, 1);
+            assert_eq!(
+                step.outputs["score"].to_vec_f32(),
+                [step.outputs["logits"].to_vec_f32()[1]]
+            );
+            assert_eq!(counts.calls(), (1, 0, 2));
+        }
+        assert!(!bound.session().has_tensor_projection());
+    }
+    Ok(())
+}
+
+#[test]
+fn consumers_cannot_advance_an_implicit_rng() -> anyhow::Result<()> {
+    let err = open(
+        Readout::ImplicitRandom,
+        KvOwner::with_store(8.try_into()?, Arc::new(pool(4)?)),
+    )
+    .err()
+    .expect("private row dispatch requires explicit state");
+    assert!(err.to_string().contains("implicit node state"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn separate_tensor_stages_must_agree_on_shared_dimensions() -> anyhow::Result<()> {
+    // The mask and the Gather indices share a length, but neither of
+    // their individual programs sees both values.
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 0,
+    });
+    let history = g.kv_state_input("history")?;
+    let l = g.symbol("length")?;
+    let t = g.symbol("tokens")?;
+    let shape = vec![1.into(), 1.into(), t, 2.into()];
+    let q = g.input("q", DataType::Float32, shape.clone())?;
+    let k = g.input("k", DataType::Float32, shape.clone())?;
+    let v = g.input("v", DataType::Float32, shape)?;
+    let m = g.input("mask", DataType::Bool, vec![1.into(), 1.into(), t, l])?;
+    let indices = g.input("indices", DataType::Int64, vec![l])?;
+    let mut op = g.ops();
+    let next = history.append(&mut op, &k, &v)?;
+    let y = next.attention(&mut op, &q, Some(&m))?;
+    let selected = op.onnx(
+        "Gather",
+        &[(&y).into(), (&indices).into()],
+        &[("axis", nxrt_ir::Attribute::Int(3))],
+    )?;
+    g.output("selected", &selected)?;
+    g.kv_state_output("next", &next)?;
+    let counts = Arc::new(StoreCounts::default());
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(4)?));
+    let mut s = InvocationSession::new(
+        g.finish()?,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        cpu()?,
+        &[("history", owner)],
+    )?;
+    assert!(s.row_provider().is_some());
+    let past = s.empty("history")?;
+    let row = Tensor::from_f32(&[1, 1, 1, 2], &[3., 4.])?;
+    let mask = visible(1, 0)?;
+    let mut run = |ids: &Tensor| -> anyhow::Result<_> {
+        Ok(s.invoke(
+            &[
+                ("k", &row),
+                ("v", &row),
+                ("q", &row),
+                ("mask", &mask),
+                ("indices", ids),
+            ],
+            &[("history", &past)],
+        )?)
+    };
+    let err = run(&Tensor::from_i64(&[2], &[0, 1])?).err().unwrap();
+    assert!(err.to_string().contains("indices"), "{err:#}");
+    let err = run(&Tensor::from_i64(&[], &[0])?).err().unwrap();
+    assert!(err.to_string().contains("rank"), "{err:#}");
+    assert_eq!(counts.calls(), (1, 0, 0));
+    let valid = run(&Tensor::from_i64(&[1], &[1])?)?;
+    assert_eq!(valid.tensor("selected")?.to_vec_f32(), [4.]);
+    assert_eq!(counts.calls(), (1, 0, 1));
+    Ok(())
+}
