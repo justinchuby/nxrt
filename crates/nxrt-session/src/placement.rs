@@ -1268,30 +1268,50 @@ impl PlacementPlanner {
         Self::resolve_hard_constraints(&self.control, &known_eps)
     }
 
-    pub(super) fn authored_compile_only_host_cohort(
-        candidates: &[EpCandidate],
+    pub(super) fn controlled_compile_only_host_cohort<'a>(
+        providers: &'a crate::ExecutionProviderOrder,
         control: &PlacementControl,
-    ) -> Result<bool> {
-        // Leave Device placement and strict conversion outside the authored
-        // Host extension, including when a Device registration is excluded.
-        if candidates.iter().any(|candidate| {
-            !candidate.provider.device_id().is_host_accessible()
-                || resident_device_plugin(candidate.provider.as_ref()).is_some()
-        }) {
-            return Ok(false);
+        respect_primary_exclusivity: bool,
+    ) -> Result<Option<Vec<&'a dyn ExecutionProvider>>> {
+        let registered = std::iter::once(&providers.primary).chain(&providers.additional);
+        // Leave Device placement outside this Host-only extension, even
+        // when a Device registration is excluded.
+        if providers.additional.len() < 2
+            || control.require_exclusive.is_some()
+            || !Self::supports_region_cover_preferences(control)
+            || registered.clone().any(|provider| {
+                !provider.device_id().is_host_accessible()
+                    || resident_device_plugin(provider.as_ref()).is_some()
+            })
+        {
+            return Ok(None);
         }
-        let known_eps = candidates.iter().map(|candidate| candidate.ep).collect();
-        let constraints = Self::resolve_hard_constraints(control, &known_eps)?;
-        let mut eligible = candidates
-            .iter()
-            .filter(|candidate| constraints.allows_provider(candidate.ep))
-            .peekable();
-        // One eligible owner already uses the fixed-owner admission policy.
-        Ok(eligible
-            .next()
-            .is_some_and(|candidate| compile_only_host_compiler(candidate.provider.as_ref()))
-            && eligible.peek().is_some()
-            && eligible.all(|candidate| compile_only_host_compiler(candidate.provider.as_ref())))
+        let excluded = Self::effective_exclusions(control);
+        if excluded.is_empty()
+            || (respect_primary_exclusivity
+                && providers.primary.requires_exclusive_graph_claim()
+                && !excluded.contains(&EpId(0)))
+        {
+            return Ok(None);
+        }
+        let eligible: Vec<_> = registered
+            .clone()
+            .zip(0..)
+            .filter(|(_, index)| !excluded.contains(&EpId(*index)))
+            .map(|(provider, _)| provider.as_ref())
+            .collect();
+        // Keep the current fixed-owner and unfiltered admission decisions.
+        if eligible.len() < 2
+            || eligible.len() == providers.additional.len() + 1
+            || !eligible
+                .iter()
+                .all(|&provider| compile_only_host_compiler(provider))
+        {
+            return Ok(None);
+        }
+        let known_eps = registered.zip(0..).map(|(_, index)| EpId(index)).collect();
+        Self::resolve_hard_constraints(control, &known_eps)?;
+        Ok(Some(eligible))
     }
 
     pub(super) fn fixed_compile_only_host_owner<'a>(
@@ -1329,15 +1349,22 @@ impl PlacementPlanner {
         }))
     }
 
+    fn effective_exclusions(control: &PlacementControl) -> BTreeSet<EpId> {
+        let mut excluded = control.excluded_eps.clone();
+        if let Some(phase) = control.phase_overrides.get(&control.phase.kind()) {
+            excluded.extend(phase.excluded_eps.iter().copied());
+        }
+        excluded
+    }
+
     fn resolve_hard_constraints<'a>(
         control: &'a PlacementControl,
         known_eps: &BTreeSet<EpId>,
     ) -> Result<HardPlacementConstraints<'a>> {
         let phase_ov = control.phase_overrides.get(&control.phase.kind());
-        let mut excluded = control.excluded_eps.clone();
+        let excluded = Self::effective_exclusions(control);
         let mut pins: Vec<_> = control.pinned_regions.iter().collect();
         if let Some(ov) = phase_ov {
-            excluded.extend(ov.excluded_eps.iter().copied());
             pins.extend(&ov.pinned_regions);
         }
         let exclusive = control.require_exclusive;
