@@ -206,10 +206,10 @@ fn mask_end(graph: &mut Graph, positions: ValueId, zero: ValueId) -> ValueId {
     end
 }
 
-/// Restrict all fixed K/V reads and any causal mask to the last written
-/// position. The caller supplies a producer graph with one unpadded sequence
-/// and contiguous absolute positions. Storage and observable presents retain
-/// their full capacity. Validate every reader before mutating any of them.
+/// Restrict fixed K/V reads and their score operands to the last written
+/// position. The caller supplies one sequence with contiguous absolute writes.
+/// Visibility holes never shorten the written prefix. Storage and observable
+/// presents retain their full capacity. Verify all readers before mutation.
 pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Result<(), String> {
     if capacity == 0 || i64::try_from(capacity).is_err() {
         return Err(format!(
@@ -223,14 +223,32 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
         .map(|node| node.id())
         .collect::<Vec<_>>();
     if attention.is_empty() {
-        return Err("logical prefix requires fixed all-visible Attention".into());
+        return Err("logical prefix requires fixed causal Attention".into());
     }
     let mut verified = Vec::new();
     let mut shared = None;
     for id in attention {
         let node = graph.node(id);
         let prefix = match (node.inputs(), node.attr("is_causal")) {
-            ([Some(_), Some(_), Some(_), None, None, None, Some(end)], Some(Attribute::Int(1))) => {
+            (
+                [Some(_), Some(_), Some(_), operand, None, None, Some(end)],
+                Some(Attribute::Int(1)),
+            ) => {
+                // Lengths alone prove the frontier. Other operands can vary
+                // per reader, but their last axis must index the same bank.
+                if let Some(mask) = operand {
+                    let value = graph.value(*mask);
+                    if !matches!(
+                        value.tensor_dtype(),
+                        Some(DataType::Bool | DataType::Float32)
+                    ) || !matches!(value.tensor_shape().map(Vec::as_slice),
+                            Some([_, _, _, Dim::Static(n)]) if *n == capacity)
+                    {
+                        return Err(format!(
+                            "fixed Attention {id:?} needs a Boolean mask or FP32 bias with four axes ending in capacity {capacity} at {mask:?}. Use full reads for other broadcasts"
+                        ));
+                    }
+                }
                 Prefix::Lengths(*end)
             }
             ([Some(_), Some(_), Some(_), Some(mask)], None | Some(Attribute::Int(0))) => {
@@ -305,23 +323,26 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
         Prefix::Mask(_) => mask_end(graph, positions, zero),
     };
     let active = Dim::Symbolic(graph.create_symbol(None));
-    let slice = |graph: &mut Graph, value, axis_value, axis: usize| {
-        let input = graph.value(value);
-        let mut shape = input.shape().to_vec();
-        shape[axis] = active;
-        let output = graph.create_value(input.dtype(), shape);
-        append(graph, "Slice", &[value, zero, end, axis_value], output);
-        output
+    // Multiple readers of one version share the same projections, even
+    // when their windows and score operands differ.
+    let mut slices = std::collections::HashMap::new();
+    let mut slice = |graph: &mut Graph, value, axis_value, axis: usize| {
+        *slices.entry((value, axis)).or_insert_with(|| {
+            let input = graph.value(value);
+            let mut shape = input.shape().to_vec();
+            shape[axis] = active;
+            let output = graph.create_value(input.dtype(), shape);
+            append(graph, "Slice", &[value, zero, end, axis_value], output);
+            output
+        })
     };
-    let mask = match prefix {
-        Prefix::Mask(mask) => {
-            let axis = i64_vector(graph, &[3]);
-            Some(slice(graph, mask, axis, 3))
-        }
-        Prefix::Lengths(_) => None,
-    };
+    let mut score_axis = None;
     for (id, key, value) in verified {
         let mut node = graph.node(id).clone();
+        if let Some(operand) = node.inputs()[3] {
+            let axis = *score_axis.get_or_insert_with(|| i64_vector(graph, &[3]));
+            node.set_input(3, Some(slice(graph, operand, axis, 3)));
+        }
         for (slot, (cast, present, output)) in [(1, key), (2, value)] {
             let sliced = slice(graph, present, kv_axis, 2);
             let Some(cast) = cast else {
@@ -336,7 +357,6 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
                 .set_tensor_facts(DataType::Float32, shape);
             graph.replace_node(cast, cast_node);
         }
-        node.set_input(3, mask);
         graph.replace_node(id, node);
     }
     Ok(())

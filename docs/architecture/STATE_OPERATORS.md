@@ -2346,8 +2346,13 @@ tentative rows. Keep this commit cursor separate from the attention length.
 For a single sequence, `lower_fixed_attention_prefix` verifies the
 length comes from the same positions as the linear writes, then reuses it
 as the slice end for K/V before any storage casts. Full scatter outputs
-stay available to the next call. The pass also accepts a proved explicit
-slot mask. It checks all readers before modifying the graph.
+stay available to the next call. Each reader may also supply a rank-four
+Boolean mask or FP32 bias whose last dimension equals capacity. Slice
+only that axis, preserving broadcast axes and the reader's window. Readers
+of the same value share its slice. A key mask stays [1,1,1,L] for written
+length L even when several queries read the bank. The pass also accepts
+a proved explicit causal slot mask in place of lengths. It checks all
+readers before modifying the graph.
 
 ```text
 C = 5, start = 4, T = 2, oldest = 3, valid = 3
