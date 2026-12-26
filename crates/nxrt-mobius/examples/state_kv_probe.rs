@@ -9,13 +9,13 @@ use nxrt_session::{
 };
 use std::{error::Error, path::PathBuf, sync::Arc, time::Instant};
 
-fn feedback(g: &nxrt_ir::Graph) -> Result<nxrt_ir::state::KvFeedback, Box<dyn Error>> {
+fn feedback(g: &nxrt_ir::Graph) -> Result<nxrt_ir::state::KvBinding, Box<dyn Error>> {
     let ([k, v, _, _, _], [_, next_k, next_v]) = (g.inputs(), g.outputs()) else {
         return Err("expected state_kv portable.onnx input and output ports".into());
     };
-    Ok(nxrt_ir::state::KvFeedback {
+    Ok(nxrt_ir::state::KvBinding {
         past: [*k, *v],
-        present: [*next_k, *next_v],
+        present: Some([*next_k, *next_v]),
         capacity: 64.try_into()?,
     })
 }

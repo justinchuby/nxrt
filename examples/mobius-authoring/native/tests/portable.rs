@@ -126,9 +126,9 @@ fn hand_off_standard_feedback_to_a_guarded_session() {
     let (graph, weights) =
         nxrt_loader::load_model_ir_with_weights(dir.join("feedback.onnx"), &Default::default())
             .unwrap();
-    let feedback = nxrt_session::state::KvFeedback {
+    let feedback = nxrt_session::state::KvBinding {
         past: graph.inputs()[..2].try_into().unwrap(),
-        present: graph.outputs()[1..].try_into().unwrap(),
+        present: Some(graph.outputs()[1..].try_into().unwrap()),
         capacity: 2.try_into().unwrap(),
     };
     let mut decode = cpu().build_kv_graph(graph, weights, &[feedback]).unwrap();

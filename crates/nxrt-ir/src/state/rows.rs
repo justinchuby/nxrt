@@ -49,8 +49,8 @@ pub struct KvRowRegion {
 
 impl KvRowRegion {
     /// Probe an external tensor graph with an explicit caller binding.
-    pub fn probe(g: &Graph, feedback: KvFeedback) -> Option<Self> {
-        Self::closed(g, recognize_kv(g, &[feedback])?)
+    pub fn probe(g: &Graph, binding: KvBinding) -> Option<Self> {
+        Self::closed(g, recognize_kv(g, &[binding])?)
     }
 
     /// Validate graph-level state before offering the original region to an EP.

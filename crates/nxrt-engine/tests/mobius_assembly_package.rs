@@ -398,9 +398,9 @@ fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow:
     let identity = identities(&imported, &owner)?;
     let mut mappings = nxrt_loader::WeightStore::new();
     mappings.seed_shared_external_mappings_from(&owner);
-    let feedback = nxrt_ir::state::KvFeedback {
+    let feedback = nxrt_ir::state::KvBinding {
         past: imported.inputs()[..2].try_into().unwrap(),
-        present: imported.outputs()[1..].try_into().unwrap(),
+        present: Some(imported.outputs()[1..].try_into().unwrap()),
         capacity: 8.try_into().unwrap(),
     };
     let mut guarded = cpu().build_kv_graph(imported, owner, &[feedback])?;

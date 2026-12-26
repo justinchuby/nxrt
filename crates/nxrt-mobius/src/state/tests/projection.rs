@@ -4,7 +4,7 @@ use super::*;
 use crate::functional::{WeightOrientation, linear};
 use nxrt_ir::{
     TensorData,
-    state::{KvFeedback, recognize_kv},
+    state::{KvBinding, recognize_kv},
 };
 
 fn component() -> Result<ComponentArtifact> {
@@ -59,10 +59,10 @@ fn graph() -> Result<Graph> {
     Ok(component()?.into_parts().0)
 }
 
-fn feedback(g: &Graph) -> KvFeedback {
-    KvFeedback {
+fn feedback(g: &Graph) -> KvBinding {
+    KvBinding {
         past: g.inputs()[..2].try_into().unwrap(),
-        present: g.outputs()[1..].try_into().unwrap(),
+        present: Some(g.outputs()[1..].try_into().unwrap()),
         capacity: NonZeroUsize::new(4).unwrap(),
     }
 }
