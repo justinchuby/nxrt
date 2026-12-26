@@ -703,6 +703,11 @@ processor order and checkpoint precision. This component does not add
 learned positions or run the visual encoder or tokenizer.
 The explicit importer recognizes the released `auto_map` entries only
 as data; it never loads Python code.
+`import_ovis25_positions_checkpoint` adds the original learned position
+table to projected patch rows for one image or video grid per invocation.
+Build `grid_hw` and `position_order` with `prepare_inputs`; it checks the
+grid, projected row count and element budget. The graph uses half-pixel
+bicubic resize, then repeats and groups the positions in processor order.
 
 `import_llava_onevision15_vision_checkpoint` composes the full Rice-ViT
 vision tower from its Transformers parent. Feed Float32 flattened

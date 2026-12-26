@@ -1,5 +1,7 @@
 use super::*;
-use onnx_transformers_importer::import_ovis25_patch_stem_checkpoint;
+use onnx_transformers_importer::{
+    import_ovis25_patch_stem_checkpoint, import_ovis25_positions_checkpoint,
+};
 
 #[test]
 fn ovis25_patch_stem_preserves_original_affine_kernel_and_bias_rounding() {
@@ -108,4 +110,109 @@ fn ovis25_patch_stem_preserves_original_affine_kernel_and_bias_rounding() {
         })
         .collect::<Vec<_>>();
     assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&reference));
+}
+
+#[test]
+fn ovis25_positions_match_bicubic_resize_in_repeated_merge_order() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "ovis2_5", "architectures": ["Ovis2_5"], "torch_dtype": "bfloat16",
+        "vit_config": {"model_type": "siglip2_navit", "hidden_size": 2, "num_channels": 3,
+            "patch_size": 2, "num_patches": -1, "image_size": 4, "hidden_stride": 2, "preserve_original_pe": true}
+    });
+    let name = "visual_tokenizer.vit.vision_model.embeddings.position_embedding.weight";
+    let table = [[0.25, -3.], [4.5, 1.], [1.5, 5.], [-2., 0.5]];
+    let tensors = [
+        SourceTensor {
+            name: name.into(),
+            shape: vec![4, 2],
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(table.as_flattened()),
+        },
+        SourceTensor {
+            name: "model.unrelated.weight".into(),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: vec![0; 2],
+        },
+    ];
+    let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let admission = Arc::new(Admission::default());
+    let imported = import_ovis25_positions_checkpoint(
+        root.path(),
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
+    let initializer = imported.weights.named_initializer(name).unwrap();
+    let weight = initializer.weight();
+    let WeightRef::External {
+        path, offset, dims, ..
+    } = weight
+    else {
+        panic!("expected external original position table");
+    };
+    assert_eq!((path, *offset), (&windows[name].0, windows[name].1));
+    assert_eq!(dims, &[4, 2]);
+    assert_eq!(imported.weights.bytes(weight).unwrap(), tensors[0].bytes);
+
+    let grid = [2, 2, 4];
+    let err = imported.prepare_inputs([16, 2], grid, 31).err().unwrap();
+    assert!(err.to_string().contains("31-element budget"));
+    let plan = imported.prepare_inputs([16, 2], grid, 32).unwrap();
+    assert_eq!(plan.grid_hw, [2, 4]);
+    assert_eq!(
+        plan.position_order,
+        [0, 1, 4, 5, 2, 3, 6, 7, 0, 1, 4, 5, 2, 3, 6, 7]
+    );
+    let tall = imported.prepare_inputs([8, 2], [1, 4, 2], 16).unwrap();
+    let mut native = session(imported.graph, imported.weights, "none");
+    let cubic = |x: f32| {
+        let x = x.abs();
+        if x <= 1. {
+            (1.25 * x - 2.25) * x * x + 1.
+        } else if x < 2. {
+            ((-0.75 * x + 3.75) * x - 6.) * x + 3.
+        } else {
+            0.
+        }
+    };
+    for (plan, h, w) in [(plan, 2, 4), (tall, 4, 2)] {
+        let n = plan.position_order.len();
+        let states = (0..n * 2)
+            .map(|i| (i as f32 - 8.) / 16.)
+            .collect::<Vec<_>>();
+        let hidden =
+            Tensor::from_raw(DataType::BFloat16, vec![n, 2], &voxtral_bf16_bytes(&states)).unwrap();
+        let grid = Tensor::from_i64(&[2], &plan.grid_hw).unwrap();
+        let order = Tensor::from_i64(&[n], &plan.position_order).unwrap();
+        let output = native
+            .run(&[
+                ("patch_hidden_states", &hidden),
+                ("grid_hw", &grid),
+                ("position_order", &order),
+            ])
+            .unwrap();
+        assert_eq!(output[0].shape, [n, 2]);
+        let mut expected = Vec::new();
+        for (i, &raster) in plan.position_order.iter().enumerate() {
+            let y = (raster / w) as f32;
+            let x = (raster % w) as f32;
+            let y = (y + 0.5) * 2. / h as f32 - 0.5;
+            let x = (x + 0.5) * 2. / w as f32 - 0.5;
+            for lane in 0..2 {
+                let mut pos = 0.;
+                for iy in (y.floor() as i32 - 1)..=(y.floor() as i32 + 2) {
+                    for ix in (x.floor() as i32 - 1)..=(x.floor() as i32 + 2) {
+                        let p = (iy.clamp(0, 1) * 2 + ix.clamp(0, 1)) as usize;
+                        pos += cubic(y - iy as f32) * cubic(x - ix as f32) * table[p][lane];
+                    }
+                }
+                expected.push(states[i * 2 + lane] + half::bf16::from_f32(pos).to_f32());
+            }
+        }
+        assert_eq!(output[0].as_bytes(), voxtral_bf16_bytes(&expected));
+    }
 }

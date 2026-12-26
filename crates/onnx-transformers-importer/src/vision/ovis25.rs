@@ -19,6 +19,11 @@ const KEYS: [&str; 2] = [
     "visual_tokenizer.vit.vision_model.embeddings.patch_embedding.bias",
 ];
 
+mod positions;
+pub use positions::{
+    ImportedOvis25Positions, Ovis25PositionInputs, import_ovis25_positions_checkpoint,
+};
+
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("ovis2_5")
     .with_explicit_component("import_ovis25_patch_stem_checkpoint");
 
@@ -49,6 +54,9 @@ struct Vision {
     patch_size: NonZeroUsize,
     num_patches: i64,
     temporal_patch_size: Option<NonZeroUsize>,
+    image_size: Option<NonZeroUsize>,
+    hidden_stride: Option<NonZeroUsize>,
+    preserve_original_pe: Option<bool>,
 }
 
 pub struct ImportedOvis25PatchStem {
@@ -70,32 +78,9 @@ pub fn import_ovis25_patch_stem_checkpoint(
         options.context_limit.is_none(),
         "Ovis2.5 patch projection does not use a text context_limit; omit it"
     );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let cfg: Parent = serde_json::from_slice(&bytes)
-        .context("read original Ovis2.5 vit_config for the visual tokenizer patch projection")?;
-    ensure!(
-        cfg.model_type == "ovis2_5",
-        "Ovis2.5 patch projection needs the original ovis2_5 parent config"
-    );
-    ensure!(
-        cfg.auto_map
-            .as_ref()
-            .is_none_or(|map| map.config == "configuration_ovis2_5.Ovis2_5_Config"
-                && map.model == "modeling_ovis2_5.Ovis2_5"),
-        "Ovis2.5 auto_map differs from the published metadata; use the original checkpoint or a data-only config"
-    );
+    let cfg = Parent::read(directory)?;
     let v = &cfg.vit_config;
-    ensure!(
-        cfg.architectures
-            .as_deref()
-            .is_none_or(|a| a == ["Ovis2_5"])
-            && v.model_type == "siglip2_navit"
-            && v.num_patches <= 0
-            && v.temporal_patch_size.is_none_or(|n| n == NonZeroUsize::MIN),
-        "Ovis2.5 patch projection needs the original SigLIP2 NaViT Conv2d profile (num_patches <= 0 and one frame per patch)"
-    );
-    // The released nested backbone config says Float32, but the parent stores BF16 tensors.
-    let dtype = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
+    let dtype = cfg.dtype()?;
     let source = open_component_weights(directory, NAMESPACE, &KEYS, admission.clone())?;
     let mut roles = Roles::in_namespace(&source, NAMESPACE, "weight", dtype)?;
     let patch = v.patch_size.get();
@@ -124,4 +109,39 @@ pub fn import_ovis25_patch_stem_checkpoint(
         dtype: stem.dtype(),
         patch_shape: [channels, patch, patch],
     })
+}
+
+impl Parent {
+    fn read(directory: &Path) -> Result<Self> {
+        let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+        let cfg: Parent = serde_json::from_slice(&bytes).context(
+            "read original Ovis2.5 vit_config for the visual tokenizer patch projection",
+        )?;
+        ensure!(
+            cfg.model_type == "ovis2_5",
+            "Ovis2.5 patch projection needs the original ovis2_5 parent config"
+        );
+        ensure!(
+            cfg.auto_map
+                .as_ref()
+                .is_none_or(|map| map.config == "configuration_ovis2_5.Ovis2_5_Config"
+                    && map.model == "modeling_ovis2_5.Ovis2_5"),
+            "Ovis2.5 auto_map differs from the published metadata; use the original checkpoint or a data-only config"
+        );
+        let v = &cfg.vit_config;
+        ensure!(
+            cfg.architectures
+                .as_deref()
+                .is_none_or(|a| a == ["Ovis2_5"])
+                && v.model_type == "siglip2_navit"
+                && v.num_patches <= 0
+                && v.temporal_patch_size.is_none_or(|n| n == NonZeroUsize::MIN),
+            "Ovis2.5 patch projection needs the original SigLIP2 NaViT Conv2d profile (num_patches <= 0 and one frame per patch)"
+        );
+        Ok(cfg)
+    }
+    fn dtype(&self) -> Result<Option<DataType>> {
+        // The released nested backbone config says Float32, but the parent stores BF16 tensors.
+        declared_dtype(self.dtype.as_deref(), self.torch_dtype.as_deref())
+    }
 }

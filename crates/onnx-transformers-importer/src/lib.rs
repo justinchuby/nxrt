@@ -237,7 +237,10 @@ pub use vision::llava_onevision15::{
     import_llava_onevision15_patch_stem_checkpoint, import_llava_onevision15_vision_checkpoint,
 };
 pub use vision::mgp_str::{ImportedMgpStr, import_mgp_str_checkpoint};
-pub use vision::ovis25::{ImportedOvis25PatchStem, import_ovis25_patch_stem_checkpoint};
+pub use vision::ovis25::{
+    ImportedOvis25PatchStem, ImportedOvis25Positions, Ovis25PositionInputs,
+    import_ovis25_patch_stem_checkpoint, import_ovis25_positions_checkpoint,
+};
 pub use vision::qianfan_projector::{
     ImportedQianfanOcrProjector, import_qianfan_ocr_projector_checkpoint,
 };
