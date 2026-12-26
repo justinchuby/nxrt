@@ -2,13 +2,14 @@
 //! projection. Follow shape-preserving axes to a concrete public input.
 //! This proof grants no permission to remove or execute the producer.
 mod hidden;
+mod rotary;
 use super::*;
 use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
 pub(super) use hidden::Origins;
 
 #[derive(Debug, Clone)]
 pub(super) enum Projection {
-    RowBias(String),
+    Row(String),
     Linear {
         input: String,
         shape: [Dim; 3],
@@ -24,7 +25,7 @@ impl Projection {
     /// The original public binding determines the projected batch and time.
     pub(super) fn binding<'a>(&'a self, row: &'a [Dim; 4]) -> (&'a str, DataType, &'a [Dim]) {
         match self {
-            Self::RowBias(input) => (input, DataType::Float32, row),
+            Self::Row(input) => (input, DataType::Float32, row),
             Self::Linear { input, shape } => (input, DataType::Float32, shape),
             Self::Indices {
                 input,
@@ -51,7 +52,8 @@ fn node<'a>(g: &'a Graph, id: ValueId, op: &str) -> Option<&'a Node> {
     {
         return None;
     }
-    Some(g.node(producer(g, id, op).ok()?))
+    let n = g.node(value.producer()?);
+    (n.op_type == op && standard_output(n, id)).then_some(n)
 }
 
 /// Prove geometry, never ownership of computation. An immutable FP32
@@ -63,7 +65,15 @@ pub(super) fn prove(
     shape: [Dim; 4],
     origins: &mut Origins,
 ) -> Option<Projection> {
-    if let Some(add) = node(g, id, "Add") {
+    let row = rotary::input(g, id, shape, rotary::Layout::HeadMajor)?;
+    if row != id && g.value(row).is_graph_input() {
+        let x = g.value(row);
+        if x.producer().is_some() || g.is_initializer(row) {
+            return None;
+        }
+        return Some(Projection::Row(x.name.clone()?));
+    }
+    if let Some(add) = node(g, row, "Add") {
         let [Some(a), Some(b)] = add.inputs() else {
             return None;
         };
@@ -86,9 +96,9 @@ pub(super) fn prove(
         {
             return None;
         }
-        return Some(Projection::RowBias(x.name.clone()?));
+        return Some(Projection::Row(x.name.clone()?));
     }
-    linear(g, id, shape, origins)
+    linear(g, row, id, shape, origins)
 }
 
 fn broadcasts_to_row(bias: &[usize], shape: [Dim; 4]) -> bool {
@@ -162,8 +172,14 @@ fn gemm_input(g: &Graph, linear: ValueId, n: usize) -> Option<(ValueId, [Dim; 3]
 }
 
 /// Prove [B,T,I] x W -> [B,T,H*D] -> [B,T,H,D] -> [B,H,T,D].
-fn linear(g: &Graph, id: ValueId, shape: [Dim; 4], origins: &mut Origins) -> Option<Projection> {
-    let split = swap_time_and_heads(g, id)?;
+fn linear(
+    g: &Graph,
+    row: ValueId,
+    id: ValueId,
+    shape: [Dim; 4],
+    origins: &mut Origins,
+) -> Option<Projection> {
+    let split = swap_time_and_heads(g, row)?;
     let (z, dims) = reshape(g, split, 4)?;
     let [0, 0, h, d] = dims[..] else {
         return None;
@@ -173,6 +189,7 @@ fn linear(g: &Graph, id: ValueId, shape: [Dim; 4], origins: &mut Origins) -> Opt
     if n == 0 {
         return None;
     }
+    let z = rotary::input(g, z, shape, rotary::Layout::Packed)?;
     let linear = if let Some(add) = node(g, z, "Add") {
         let [Some(y), Some(bias)] = add.inputs() else {
             return None;

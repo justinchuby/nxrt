@@ -2376,6 +2376,31 @@ impl Rotary {
             sections: None,
         })
     }
+    /// Rotate a query and key with the same positions and frequency policy.
+    /// Each operand supplies its own head count. Positions are explicit graph
+    /// values, independent of cache length and state ownership.
+    pub fn rotate_pair(
+        &self,
+        op: &mut OpBuilder<'_>,
+        positions: &Value,
+        (query, query_heads): (&Value, usize),
+        (key, key_heads): (&Value, usize),
+    ) -> Result<(Value, Value)> {
+        for heads in [query_heads, key_heads] {
+            if heads == 0 || i64::try_from(heads).is_err() {
+                return Err(invalid(
+                    "rotary head count",
+                    format!("received {heads}, supply a positive Int64 count for each operand"),
+                ));
+            }
+        }
+        let (cos, sin) = self.phases(op, positions)?;
+        Ok((
+            self.rotate(op, query, &cos, &sin, query_heads)?,
+            self.rotate(op, key, &cos, &sin, key_heads)?,
+        ))
+    }
+
     pub(crate) fn phases(
         &self,
         op: &mut OpBuilder<'_>,
@@ -3189,10 +3214,12 @@ impl CausalBlock {
             }
             if let Some(rotary) = rotary {
                 (query, key) = op.with_scope("rotary_emb", |op| {
-                    let (cos, sin) = rotary.phases(op, &input.positions)?;
-                    let query = rotary.rotate(op, &query, &cos, &sin, self.query_heads)?;
-                    let key = rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
-                    Ok((query, key))
+                    rotary.rotate_pair(
+                        op,
+                        &input.positions,
+                        (&query, self.query_heads),
+                        (&key, self.kv_heads),
+                    )
                 })?;
             }
             if let Some(norm) = &self.post_rotary_qk_normalizer {
