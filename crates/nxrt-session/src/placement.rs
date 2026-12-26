@@ -2736,10 +2736,6 @@ impl PlacementPlanner {
                         slot.provider.device_id().is_host_accessible()
                             && resident_device_plugin(slot.provider.as_ref()).is_none()
                     })
-                    && !hard
-                        .pins
-                        .iter()
-                        .any(|(selector, _)| matches!(selector, RegionSelector::Workload(_)))
                     && hard.pins.iter().any(|(_, ep)| {
                         provider_slots.iter().any(|slot| {
                             slot.ep == *ep && compile_only_host_compiler(slot.provider.as_ref())
