@@ -209,22 +209,23 @@ done
 
 The [ONNX feedback discussion draft](onnx-feedback.md) gives a terminal-state
 counterexample, an opset-29 recovery graph and a reproducible comparison
-of 15 models and 128 Native CPU datasets. The draft identifies limitations
+of 16 models and 133 Native CPU datasets. The draft identifies limitations
 of the ONNX reference evaluator for empty scans and padded recurrent inputs.
 The [RNG example](onnx-rng.md) isolates the effects of changing draw boundaries.
 
 For KV specifically, run the [example and vector generator](../../architecture/STATE_OPERATORS.md#reproduce-the-checks).
 Each KV directory contains a model and five datasets ordered by graph input
 and output. Both growing-cache models use the same inputs. Expected outputs
-come from a separate FP64 softmax reference rounded to FP32. All four models,
-including [linear and circular replacement](../../architecture/STATE_OPERATORS.md#linear-and-circular-kv-snapshots),
+come from a separate FP64 softmax reference rounded to FP32. All five models,
+including [contiguous](../../architecture/STATE_OPERATORS.md#linear-and-circular-kv-snapshots) and
+[noncontiguous writes](../../architecture/STATE_OPERATORS.md#noncontiguous-kv-rows),
 run with the stock ONNX reference evaluator. Shape checks
 on standard models cannot enforce a caller's maximum history length.
 
 |Question|Existing representation|What this experiment adds|
 |---|---|---|
 |Which tensor comes back on the next call?|[State bindings proposal](https://github.com/onnx/onnx/issues/8973)|The caller supplies the pair and a bound. A declaration alone cannot authorize mutation of an old version.|
-|How do I overwrite a fixed bank?|[ONNX KV guidance](https://onnx.ai/onnx/technical/kv_cache.html)|KVUpdate proves paired TensorScatter writes and preserves unwritten slots. Append-only kernels decline this case.|
+|How do I overwrite a fixed bank?|[ONNX KV guidance](https://onnx.ai/onnx/technical/kv_cache.html)|The plan proves paired TensorScatter writes or whole-row ScatterElements assignments and preserves unwritten slots. Append-only kernels decline this case.|
 |How do two readers use one new history?|Standard Concat and Attention with shared SSA inputs|A typed version makes the shared transition explicit. A page implementation can keep the successor resident. Standard tensors still describe all observable results.|
 |How do I recover a prefix of a recurrence?|[Recurrent trajectory request](https://github.com/onnx/onnx/issues/8757)|The hybrid fixture replays from a checkpoint. The [trajectory example](onnx-feedback.md) uses LinearAttention-29 states and raw convolution inputs to recover each row directly.|
 

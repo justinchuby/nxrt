@@ -55,7 +55,14 @@ fn tensor_export(native: Graph) -> Result<Graph, Box<dyn Error>> {
     Ok(export.graph)
 }
 
-fn indexed(circular: bool) -> Result<Graph, Box<dyn Error>> {
+#[derive(Clone, Copy)]
+enum Address {
+    Linear,
+    Circular,
+    Positions,
+}
+
+fn indexed(address: Address) -> Result<Graph, Box<dyn Error>> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 64,
         max_inline_bytes: 1024,
@@ -67,6 +74,7 @@ fn indexed(circular: bool) -> Result<Graph, Box<dyn Error>> {
         value_width: NonZeroUsize::new(3).unwrap(),
         capacity: NonZeroUsize::new(5).unwrap(),
     };
+    let circular = matches!(address, Address::Circular);
     let storage = if circular {
         spec.circular_slots()
     } else {
@@ -89,10 +97,19 @@ fn indexed(circular: bool) -> Result<Graph, Box<dyn Error>> {
         DataType::Float32,
         vec![2.into(), 1.into(), t, 3.into()],
     )?;
-    let start = g.input("start", DataType::Int64, vec![2.into()])?;
+    let next = match address {
+        Address::Positions => {
+            let slots = g.input("positions", DataType::Int64, vec![2.into(), t])?;
+            g.ops()
+                .kv_indexed_update_positions(&cache, &k, &v, &slots)?
+        }
+        _ => {
+            let start = g.input("start", DataType::Int64, vec![2.into()])?;
+            g.ops().kv_indexed_update(&cache, &k, &v, &start)?
+        }
+    };
     let valid = g.input("valid", DataType::Int64, vec![2.into()])?;
     let mask = g.kv_visibility_input("mask", &q, &cache)?;
-    let next = g.ops().kv_indexed_update(&cache, &k, &v, &start)?;
     let oldest;
     let read = if circular {
         oldest = g.input("oldest", DataType::Int64, vec![2.into()])?;
@@ -125,8 +142,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let native = model()?;
     write("native.onnx", &native)?;
     write("portable.onnx", &tensor_export(native)?)?;
-    for (mode, circular) in [("linear", false), ("circular", true)] {
-        write(&format!("{mode}.onnx"), &indexed(circular)?)?;
+    for (mode, address) in [
+        ("linear", Address::Linear),
+        ("circular", Address::Circular),
+        ("positions", Address::Positions),
+    ] {
+        write(&format!("{mode}.onnx"), &indexed(address)?)?;
     }
     Ok(())
 }
