@@ -22370,7 +22370,7 @@ fn compile_only_host_covers_opt_out_child() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         controlled_device_host_cover_accepts_custom_source_offers();
-        authored_governed_device_cover_ignores_an_excluded_standalone_provider();
+        authored_governed_device_cover_respects_ownership_constraints();
         compile_only_host_placement_preserves_covers_without_exclusive_offers();
         partially_pinned_host_placement_can_select_a_whole_or_mixed_closed_cover();
         partially_pinned_device_cover_allows_a_standard_onnx_ml_host_region();
@@ -26578,7 +26578,7 @@ fn controlled_device_host_cover_accepts_custom_source_offers() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn authored_governed_device_cover_ignores_an_excluded_standalone_provider() {
+fn authored_governed_device_cover_respects_ownership_constraints() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "authored-device-cover-with-exclusion",
         "plugin_ordered_regions.c",
@@ -26614,24 +26614,47 @@ fn authored_governed_device_cover_ignores_an_excluded_standalone_provider() {
         Err(SessionError::UnsupportedOp { domain, op_type, .. })
             if domain == "fixture" && op_type == "Deferred"
     ));
+    let mixed = crate::session_build::hetero_placement_env_enabled(true);
+    let device_pin =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([writer].into()), EpId(2));
+    if mixed {
+        assert!(matches!(
+            build(device_pin.clone()),
+            Err(SessionError::UnsupportedOp { domain, op_type, .. })
+                if domain == "fixture" && op_type == "Deferred"
+        ));
+    }
     assert_eq!(stats()[3], 0);
     probes.lock().unwrap().clear();
     let scored_before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    let mixed = crate::session_build::hetero_placement_env_enabled(true);
-    for (run, control) in [
-        PlacementControl::new().exclude_ep(EpId(0)),
-        PlacementControl::new().phase_override(
-            crate::PhaseKind::General,
-            crate::PhasePlacementOverride {
-                excluded_eps: [EpId(0)].into(),
-                ..Default::default()
-            },
+    for (run, (excluded, control)) in [
+        (true, PlacementControl::new().exclude_ep(EpId(0))),
+        (
+            true,
+            PlacementControl::new().phase_override(
+                crate::PhaseKind::General,
+                crate::PhasePlacementOverride {
+                    excluded_eps: [EpId(0)].into(),
+                    ..Default::default()
+                },
+            ),
+        ),
+        (
+            false,
+            device_pin.pin_region(crate::RegionSelector::Nodes([relu].into()), EpId(1)),
         ),
     ]
     .into_iter()
     .enumerate()
     {
         let result = build(control);
+        if mixed || excluded {
+            assert_eq!(
+                crate::placement::SCORED_SOURCE_LEAF_PROBES.get(),
+                scored_before
+            );
+            assert!(probes.lock().unwrap().is_empty());
+        }
         if !mixed {
             assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
             assert_eq!(stats()[3], 0);
@@ -26660,11 +26683,6 @@ fn authored_governed_device_cover_ignores_an_excluded_standalone_provider() {
         assert_eq!(stats()[3], run + 1);
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
-    assert_eq!(
-        crate::placement::SCORED_SOURCE_LEAF_PROBES.get(),
-        scored_before
-    );
-    assert!(probes.lock().unwrap().is_empty());
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
