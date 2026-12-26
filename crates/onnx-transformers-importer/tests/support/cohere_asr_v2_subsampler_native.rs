@@ -2,6 +2,141 @@ use super::*;
 use onnx_transformers_importer::import_cohere_asr_v2_subsampler_checkpoint;
 
 #[test]
+fn cohere_asr_v2_decoder_replays_grouped_self_kv_with_fixed_encoder_memory() {
+    use onnx_transformers_importer::import_cohere_asr_v2_decoder_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "cohere_asr_v2", "dtype": "bfloat16",
+        "decoder_config": {"model_type": "cohere_asr_v2_decoder", "hidden_size": 4,
+            "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
+            "head_dim": 2, "vocab_size": 3, "intermediate_size": 5, "max_position_embeddings": 16,
+            "rope_parameters": {"rope_type":"default", "rope_theta":10000.0}}
+    });
+    let shapes = [
+        ("embedding.token_embedding.weight", vec![3, 4]),
+        ("final_norm.weight", vec![4]),
+        ("layers.0.self_norm.weight", vec![4]),
+        ("layers.0.cross_norm.weight", vec![4]),
+        ("layers.0.ffn_norm.weight", vec![4]),
+        ("layers.0.self_attention.q_proj.weight", vec![4, 4]),
+        ("layers.0.self_attention.k_proj.weight", vec![2, 4]),
+        ("layers.0.self_attention.v_proj.weight", vec![2, 4]),
+        ("layers.0.self_attention.o_proj.weight", vec![4, 4]),
+        ("layers.0.self_attention.q_norm.weight", vec![2]),
+        ("layers.0.self_attention.k_norm.weight", vec![2]),
+        ("layers.0.cross_attention.q_proj.weight", vec![4, 4]),
+        ("layers.0.cross_attention.k_proj.weight", vec![4, 4]),
+        ("layers.0.cross_attention.v_proj.weight", vec![4, 4]),
+        ("layers.0.cross_attention.o_proj.weight", vec![4, 4]),
+        ("layers.0.cross_attention.q_norm.weight", vec![2]),
+        ("layers.0.cross_attention.k_norm.weight", vec![2]),
+        ("layers.0.ffn.gate_proj.weight", vec![5, 4]),
+        ("layers.0.ffn.up_proj.weight", vec![5, 4]),
+        ("layers.0.ffn.down_proj.weight", vec![4, 5]),
+    ];
+    let tensors: Vec<_> = shapes
+        .into_iter()
+        .enumerate()
+        .map(|(p, (name, shape))| {
+            let data = (0..shape.iter().product::<usize>())
+                .map(|i| {
+                    let v = ((p * 3 + i * 5 + i / 3) % 17) as f32 / 16.;
+                    if name.ends_with("norm.weight") {
+                        0.5 + v
+                    } else {
+                        v - 0.5
+                    }
+                })
+                .collect::<Vec<_>>();
+            SourceTensor {
+                name: format!("transf_decoder._decoder.{name}"),
+                shape,
+                dtype: "BF16",
+                bytes: voxtral_bf16_bytes(&data),
+            }
+        })
+        .collect();
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let (artifact, weights) = import_cohere_asr_v2_decoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for t in tensors {
+        let w = weights.named_initializer(&t.name).unwrap();
+        assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let (graph, groups) = artifact.into_parts();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].update, Some(StateUpdate::Append));
+    let mut native = session(graph, weights, "none");
+    let empty = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap();
+    let mask = Tensor::from_raw(
+        DataType::Int32,
+        vec![1, 3],
+        &[1i32, 1, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut run = |start, n: usize, memory: &[f32], key: &Tensor, value: &Tensor| {
+        let ints = |v: &[i64]| {
+            Tensor::from_raw(
+                DataType::Int64,
+                vec![1, n],
+                &v.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let ids = ints(&[0, 1, 2][start..start + n]);
+        let pos = ints(&[0, 1, 2][start..start + n]);
+        let mem = Tensor::from_raw(
+            DataType::BFloat16,
+            vec![1, 3, 4],
+            &voxtral_bf16_bytes(memory),
+        )
+        .unwrap();
+        native
+            .run(&[
+                ("input_ids", &ids),
+                ("position_ids", &pos),
+                ("encoder_memory", &mem),
+                ("output_attention_mask", &mask),
+                ("past_key_values.0.key", key),
+                ("past_key_values.0.value", value),
+            ])
+            .unwrap()
+    };
+    let mem = [
+        0.5, 1., -0.25, 0.125, -0.5, 0.25, 1., -1., 31., -13., 21., 17.,
+    ];
+    let all = run(0, 3, &mem, &empty, &empty);
+    assert_eq!(all[0].shape, [1, 3, 3]);
+    assert_eq!(all[1].shape, [1, 1, 3, 2]);
+    let first = run(0, 2, &mem, &empty, &empty);
+    let next = run(2, 1, &mem, &first[1], &first[2]);
+    assert_eq!(
+        [first[0].as_bytes(), next[0].as_bytes()].concat(),
+        all[0].as_bytes()
+    );
+    assert_eq!(next[1].as_bytes(), all[1].as_bytes());
+    assert_eq!(next[2].as_bytes(), all[2].as_bytes());
+    let mut changed = mem;
+    changed[8..].fill(-61.);
+    assert_eq!(
+        run(0, 3, &changed, &empty, &empty)[0].as_bytes(),
+        all[0].as_bytes()
+    );
+    changed[..8].fill(0.);
+    assert_ne!(
+        run(0, 3, &changed, &empty, &empty)[0].as_bytes(),
+        all[0].as_bytes()
+    );
+}
+
+#[test]
 fn cohere_asr_v2_cross_attention_reads_projected_memory_and_int32_mask() {
     use onnx_transformers_importer::import_cohere_asr_v2_cross_attention_checkpoint;
     let root = tempfile::tempdir().unwrap();

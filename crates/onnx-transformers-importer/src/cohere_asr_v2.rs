@@ -18,9 +18,11 @@ use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 mod attention;
 mod cross_attention;
+mod decoder;
 mod encoder;
 pub use attention::import_cohere_asr_v2_attention_checkpoint;
 pub use cross_attention::import_cohere_asr_v2_cross_attention_checkpoint;
+pub use decoder::import_cohere_asr_v2_decoder_checkpoint;
 pub use encoder::{
     import_cohere_asr_v2_encoder_checkpoint, import_cohere_asr_v2_projected_encoder_checkpoint,
 };

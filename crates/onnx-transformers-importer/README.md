@@ -726,6 +726,12 @@ layer's cross-attention branch. Pass pre-normalized `hidden_states`, projected
 valid memory row per batch item. It returns `cross_attention_output` before
 residual addition. The graph projects memory each call and has no mutable state.
 
+`import_cohere_asr_v2_decoder_checkpoint` imports the tied decoder. Feed
+unpadded Int64 `input_ids` and chronological `position_ids` `[batch, tokens]`,
+projected `encoder_memory`, and its Int32 `output_attention_mask`. Initialize
+the Float32 self KV ports with zero sequence length and replay their append
+successors. Cross-attention projects the same encoder memory each call.
+
 `import_image_feature_checkpoint` accepts standalone Float32
 `InternVLVisionModel` checkpoints at their configured square image resolution.
 It returns the final CLS and patch rows as `hidden_states`, not the pooled
