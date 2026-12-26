@@ -1,0 +1,189 @@
+//! Embed labeled normalized boxes using coordinates, region features, and positions.
+
+use super::absolute_seq2seq::{dimension, unsqueeze};
+use crate::{
+    MobiusError, Result,
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    nn::{LayerNorm, Linear, read_parameter},
+};
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
+
+pub struct BoxPromptEmbedding {
+    pub width: usize,
+    pub roi_size: usize,
+    pub vision_norm: LayerNorm,
+    pub direct: Linear,
+    pub pooled: [Parameter; 2],
+    pub positional: Linear,
+    pub labels: Parameter,
+}
+
+impl BoxPromptEmbedding {
+    pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let width = i64::try_from(self.width)
+            .ok()
+            .filter(|w| *w > 0 && w % 4 == 0);
+        let roi = i64::try_from(self.roi_size).ok().filter(|&r| r > 0);
+        let (Some(width), Some(roi)) = (width, roi) else {
+            return Err(MobiusError::InvalidArgument(
+                "box prompt embedding requires positive ROI size and channel width divisible by four within Int64".into(),
+            ));
+        };
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let count = graph.symbol("boxes")?;
+        let h = graph.symbol("height")?;
+        let w = graph.symbol("width")?;
+        let boxes = graph.input("boxes", DataType::Float32, vec![batch, count, 4.into()])?;
+        let labels = graph.input("box_labels", DataType::Int64, vec![batch, count])?;
+        let vision = graph.input(
+            "vision_features",
+            DataType::Float32,
+            vec![batch, self.width.into(), h, w],
+        )?;
+        let mut op = graph.ops();
+        let axis = |op: &mut OpBuilder<'_>, i| {
+            op.onnx(
+                "Gather",
+                &[(&boxes).into(), Input::I64(i)],
+                &[("axis", Attribute::Int(2))],
+            )
+        };
+        let (cx, cy, bw, bh) = (
+            axis(&mut op, 0)?,
+            axis(&mut op, 1)?,
+            axis(&mut op, 2)?,
+            axis(&mut op, 3)?,
+        );
+        let h = dimension(&mut op, &vision, 2)?;
+        let w = dimension(&mut op, &vision, 3)?;
+        let h = op.cast(&h, DataType::Float32)?;
+        let w = op.cast(&w, DataType::Float32)?;
+        let half_w = op.onnx("Mul", &[(&bw).into(), Input::F32(0.5)], &[])?;
+        let half_h = op.onnx("Mul", &[(&bh).into(), Input::F32(0.5)], &[])?;
+        let xmin = op.sub(&cx, &half_w)?;
+        let xmax = op.add(&cx, &half_w)?;
+        let ymin = op.sub(&cy, &half_h)?;
+        let ymax = op.add(&cy, &half_h)?;
+        let corners = [
+            op.mul(&xmin, &w)?,
+            op.mul(&ymin, &h)?,
+            op.mul(&xmax, &w)?,
+            op.mul(&ymax, &h)?,
+        ];
+        let corners = columns(&mut op, &corners)?;
+        let corners = op.reshape_to(&corners, &[-1, 4])?;
+        let batch = dimension(&mut op, &boxes, 0)?;
+        let batch = op.onnx(
+            "Range",
+            &[Input::I64(0), (&batch).into(), Input::I64(1)],
+            &[],
+        )?;
+        let batch = unsqueeze(&mut op, &batch, &[1])?;
+        let leading = op.shape(&labels)?;
+        let batch = op.onnx("Expand", &[(&batch).into(), (&leading).into()], &[])?;
+        let batch = op.reshape_to(&batch, &[-1])?;
+        let vision = op.transpose(&vision, &[0, 2, 3, 1])?;
+        let vision = self.vision_norm.forward(&mut op, vision)?;
+        let vision = op.transpose(&vision, &[0, 3, 1, 2])?;
+        let patches = op.onnx(
+            "RoiAlign",
+            &[(&vision).into(), (&corners).into(), (&batch).into()],
+            &[
+                (
+                    "coordinate_transformation_mode",
+                    Attribute::String(b"output_half_pixel".to_vec()),
+                ),
+                ("output_height", Attribute::Int(roi)),
+                ("output_width", Attribute::Int(roi)),
+                ("sampling_ratio", Attribute::Int(0)),
+            ],
+        )?;
+        let kernel = read_parameter(&mut op, &self.pooled[0], DataType::Float32)?;
+        let bias = read_parameter(&mut op, &self.pooled[1], DataType::Float32)?;
+        let pooled = op.onnx(
+            "Conv",
+            &[(&patches).into(), (&kernel).into(), (&bias).into()],
+            &[],
+        )?;
+        let shape = op.onnx(
+            "Concat",
+            &[(&leading).into(), Input::Ints(&[width])],
+            &[("axis", Attribute::Int(0))],
+        )?;
+        let pooled = op.onnx("Reshape", &[(&pooled).into(), (&shape).into()], &[])?;
+        let [y, x] = sine_centers(&mut op, &cy, &cx, self.width / 2)?;
+        let bh = unsqueeze(&mut op, &bh, &[2])?;
+        let bw = unsqueeze(&mut op, &bw, &[2])?;
+        let pos = op.onnx(
+            "Concat",
+            &[(&y).into(), (&x).into(), (&bh).into(), (&bw).into()],
+            &[("axis", Attribute::Int(2))],
+        )?;
+        let pos = self.positional.forward(&mut op, pos)?;
+        let direct = self.direct.forward(&mut op, boxes)?;
+        let label_table = read_parameter(&mut op, &self.labels, DataType::Float32)?;
+        let label = op.onnx("Gather", &[(&label_table).into(), (&labels).into()], &[])?;
+        let embedded = op.add(&direct, &pooled)?;
+        let embedded = op.add(&embedded, &pos)?;
+        let embedded = op.add(&label, &embedded)?;
+        graph.output("box_embeddings", &embedded)?;
+        graph.finish()
+    }
+}
+
+fn columns(op: &mut OpBuilder<'_>, values: &[Value; 4]) -> Result<Value> {
+    let [a, b, c, d] = values;
+    let a = unsqueeze(op, a, &[2])?;
+    let b = unsqueeze(op, b, &[2])?;
+    let c = unsqueeze(op, c, &[2])?;
+    let d = unsqueeze(op, d, &[2])?;
+    op.onnx(
+        "Concat",
+        &[(&a).into(), (&b).into(), (&c).into(), (&d).into()],
+        &[("axis", Attribute::Int(2))],
+    )
+}
+
+fn sine_centers(op: &mut OpBuilder<'_>, y: &Value, x: &Value, width: usize) -> Result<[Value; 2]> {
+    let bytes = width.checked_mul(5).ok_or_else(|| {
+        MobiusError::InvalidArgument(
+            "box positions exceed the inline constant limit; reduce position width".into(),
+        )
+    })?;
+    op.check_inline_budget(bytes)?;
+    let frequencies = (0..width)
+        .flat_map(|i| {
+            10_000f32
+                .powf((2 * (i / 2)) as f32 / width as f32)
+                .to_le_bytes()
+        })
+        .collect();
+    let frequencies = op.constant(&TensorData::from_raw(
+        DataType::Float32,
+        vec![width],
+        frequencies,
+    ))?;
+    let even = op.constant(&TensorData::from_raw(
+        DataType::Bool,
+        vec![width],
+        (0..width).map(|i| u8::from(i % 2 == 0)).collect(),
+    ))?;
+    let encode = |op: &mut OpBuilder<'_>, value: &Value| {
+        let value = unsqueeze(op, value, &[2])?;
+        let phase = op.onnx(
+            "Mul",
+            &[(&value).into(), Input::F32(std::f32::consts::TAU)],
+            &[],
+        )?;
+        let phase = op.onnx("Div", &[(&phase).into(), (&frequencies).into()], &[])?;
+        let sin = op.unary("Sin", &phase)?;
+        let cos = op.unary("Cos", &phase)?;
+        op.onnx(
+            "Where",
+            &[(&even).into(), (&sin).into(), (&cos).into()],
+            &[],
+        )
+    };
+    Ok([encode(op, y)?, encode(op, x)?])
+}

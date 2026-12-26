@@ -11,6 +11,7 @@ pub mod axial_patch_encoder;
 pub mod axial_patch_stem;
 pub mod axial_vision_encoder;
 pub mod bounding_box_encoder;
+pub mod box_prompt_embedding;
 pub mod causal_audio;
 mod causal_stack;
 pub mod causal_waveform_embedder;
