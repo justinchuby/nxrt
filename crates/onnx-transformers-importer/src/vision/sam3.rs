@@ -15,7 +15,9 @@ mod detr_decoder;
 mod detr_encoder;
 pub use detr_decoder::{ImportedSam3DetrDecoder, import_sam3_detr_decoder_checkpoint};
 mod geometry;
+mod mask;
 pub use detr_encoder::{ImportedSam3DetrEncoder, import_sam3_detr_encoder_checkpoint};
+pub use mask::{ImportedSam3MaskDecoder, import_sam3_mask_decoder_checkpoint};
 mod pyramid;
 mod scoring;
 pub use geometry::{
