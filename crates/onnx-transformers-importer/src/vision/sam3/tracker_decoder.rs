@@ -1,4 +1,7 @@
-use super::geometry::{linear, norm};
+use super::{
+    geometry::{linear, norm},
+    tracker_prompts::{Sam3TrackerSparsePrompts, bind_image_fourier, read_prompt_config},
+};
 use crate::{
     ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
     open_checkpoint_weights, resolver::checkpoint_identity, vision::vision_config,
@@ -8,6 +11,7 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
+    sparse_prompt_mask_pipeline,
     spatial_prompt_encoder::PromptAttention,
     two_way_mask_decoder::{MaskSelection, TwoWayMaskDecoder},
     two_way_spatial_attention::{SpatialFeedForward, TwoWaySpatialAttention, TwoWaySpatialLayer},
@@ -89,105 +93,7 @@ fn import_masks(
     let bytes = vision_config(directory, options)?;
     let config = read_config(&bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let namespace = decoder_namespace(&source)?;
-    let transformer = config.bind(&source)?;
-    let width = transformer.width.get();
-    let count = config.num_multimask_outputs.map_or(3, NonZeroUsize::get);
-    let iou_width = config.iou_head_hidden_dim.map_or(256, NonZeroUsize::get);
-    let iou_depth = config.iou_head_depth.map_or(3, NonZeroUsize::get);
-    ensure!(
-        width.is_multiple_of(8)
-            && count < 64
-            && iou_depth <= 64
-            && i64::try_from(iou_width).is_ok(),
-        "SAM3 tracker mask decoder needs width divisible by eight, fewer than 64 multimasks, and an Int64 IoU width with at most 64 layers"
-    );
-    let count = count + 1;
-    let mut roles = Roles::in_namespace(
-        &source,
-        namespace,
-        "mask_tokens.weight",
-        Some(DataType::Float32),
-    )?;
-    let output_tokens = [
-        roles.take_parameter("obj_score_token.weight", &[1, width])?,
-        roles.take_parameter("iou_token.weight", &[1, width])?,
-        roles.take_parameter("mask_tokens.weight", &[count, width])?,
-    ];
-    let upscale = [
-        convolution(
-            &mut roles,
-            "upscale_conv1",
-            [width, width / 4, 2, 2],
-            width / 4,
-        )?,
-        convolution(
-            &mut roles,
-            "upscale_conv2",
-            [width / 4, width / 8, 2, 2],
-            width / 8,
-        )?,
-    ];
-    let skips = [
-        convolution(&mut roles, "conv_s0", [width / 8, width, 1, 1], width / 8)?,
-        convolution(&mut roles, "conv_s1", [width / 4, width, 1, 1], width / 4)?,
-    ];
-    let upscale_norm = LayerNorm::new(
-        roles.take_parameter("upscale_layer_norm.weight", &[width / 4])?,
-        Some(roles.take_parameter("upscale_layer_norm.bias", &[width / 4])?),
-        1e-6,
-        DataType::Float32,
-    )?;
-    let hypernetworks = (0..count)
-        .map(|i| {
-            feed_forward(
-                &mut roles,
-                &format!("output_hypernetworks_mlps.{i}"),
-                width,
-                width,
-                width / 8,
-                3,
-            )
-        })
-        .collect::<Result<_>>()?;
-    let component = TwoWayMaskDecoder {
-        transformer,
-        output_tokens,
-        upscale,
-        upscale_norm,
-        skips,
-        hypernetworks,
-        iou: feed_forward(
-            &mut roles,
-            "iou_prediction_head",
-            width,
-            iou_width,
-            count,
-            iou_depth,
-        )?,
-        object_score: feed_forward(&mut roles, "pred_obj_score_head", width, width, 1, 3)?,
-    };
-    if let Some(key) = roles
-        .source
-        .keys()
-        .find(|name| !name.starts_with("transformer."))
-    {
-        anyhow::bail!(
-            "unexpected SAM3 tracker mask decoder tensor {namespace}{key}; restore the weights matching the decoder config"
-        );
-    }
-    let (selection, mask_candidates) = match multimask_output {
-        None => (MaskSelection::All, count),
-        Some(true) => (MaskSelection::Multimask, count - 1),
-        Some(false) if config.dynamic_multimask_via_stability.unwrap_or(true) => (
-            MaskSelection::StableSingle {
-                delta: config.dynamic_multimask_stability_delta.unwrap_or(0.05),
-                threshold: config.dynamic_multimask_stability_thresh.unwrap_or(0.98),
-            },
-            1,
-        ),
-        Some(false) => (MaskSelection::Single, 1),
-    };
+    let (component, selection, mask_candidates) = config.bind_masks(&source, multimask_output)?;
     let graph = component
         .build_with_selection(selection, options.graph_limits)
         .context("build the SAM3 tracker mask candidate decoder")?;
@@ -200,9 +106,159 @@ fn import_masks(
     Ok(ImportedSam3TrackerMaskDecoder {
         graph: artifact.into_parts().0,
         weights,
-        width,
+        width: component.transformer.width.get(),
         mask_candidates,
     })
+}
+
+/// Decode masks from prepared tracker image maps and pixel-space point or
+/// box prompts, with no dense mask input. `image_embeddings` must already
+/// include the no-memory addition when using first-frame image features.
+pub fn import_sam3_tracker_sparse_mask_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: Sam3TrackerSparsePrompts,
+    multimask_output: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
+    let bytes = vision_config(directory, options)?;
+    let config = read_config(&bytes)?;
+    let prompts = read_prompt_config(&bytes)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let prompts = prompts.bind_sparse(&source)?;
+    let image_fourier = bind_image_fourier(&source, prompts.width)?;
+    let (decoder, selection, mask_candidates) =
+        config.bind_masks(&source, Some(multimask_output))?;
+    let graph = sparse_prompt_mask_pipeline::build(
+        &prompts,
+        mode,
+        &image_fourier,
+        &decoder,
+        selection,
+        options.graph_limits,
+    )
+    .context("compose SAM3 tracker sparse prompts and mask decoding")?;
+    let (artifact, weights) = bind_component(
+        "sam3_tracker_sparse_mask",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3TrackerMaskDecoder {
+        graph: artifact.into_parts().0,
+        weights,
+        width: prompts.width,
+        mask_candidates,
+    })
+}
+
+impl Decoder {
+    fn bind_masks(
+        &self,
+        source: &AdmittedSafeTensors,
+        multimask_output: Option<bool>,
+    ) -> Result<(TwoWayMaskDecoder, MaskSelection, usize)> {
+        let namespace = decoder_namespace(source)?;
+        let transformer = self.bind(source)?;
+        let width = transformer.width.get();
+        let count = self.num_multimask_outputs.map_or(3, NonZeroUsize::get);
+        let iou_width = self.iou_head_hidden_dim.map_or(256, NonZeroUsize::get);
+        let iou_depth = self.iou_head_depth.map_or(3, NonZeroUsize::get);
+        ensure!(
+            width.is_multiple_of(8)
+                && count < 64
+                && iou_depth <= 64
+                && i64::try_from(iou_width).is_ok(),
+            "SAM3 tracker mask decoder needs width divisible by eight, fewer than 64 multimasks, and an Int64 IoU width with at most 64 layers"
+        );
+        let count = count + 1;
+        let mut roles = Roles::in_namespace(
+            source,
+            namespace,
+            "mask_tokens.weight",
+            Some(DataType::Float32),
+        )?;
+        let output_tokens = [
+            roles.take_parameter("obj_score_token.weight", &[1, width])?,
+            roles.take_parameter("iou_token.weight", &[1, width])?,
+            roles.take_parameter("mask_tokens.weight", &[count, width])?,
+        ];
+        let upscale = [
+            convolution(
+                &mut roles,
+                "upscale_conv1",
+                [width, width / 4, 2, 2],
+                width / 4,
+            )?,
+            convolution(
+                &mut roles,
+                "upscale_conv2",
+                [width / 4, width / 8, 2, 2],
+                width / 8,
+            )?,
+        ];
+        let skips = [
+            convolution(&mut roles, "conv_s0", [width / 8, width, 1, 1], width / 8)?,
+            convolution(&mut roles, "conv_s1", [width / 4, width, 1, 1], width / 4)?,
+        ];
+        let upscale_norm = LayerNorm::new(
+            roles.take_parameter("upscale_layer_norm.weight", &[width / 4])?,
+            Some(roles.take_parameter("upscale_layer_norm.bias", &[width / 4])?),
+            1e-6,
+            DataType::Float32,
+        )?;
+        let hypernetworks = (0..count)
+            .map(|i| {
+                feed_forward(
+                    &mut roles,
+                    &format!("output_hypernetworks_mlps.{i}"),
+                    width,
+                    width,
+                    width / 8,
+                    3,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let component = TwoWayMaskDecoder {
+            transformer,
+            output_tokens,
+            upscale,
+            upscale_norm,
+            skips,
+            hypernetworks,
+            iou: feed_forward(
+                &mut roles,
+                "iou_prediction_head",
+                width,
+                iou_width,
+                count,
+                iou_depth,
+            )?,
+            object_score: feed_forward(&mut roles, "pred_obj_score_head", width, width, 1, 3)?,
+        };
+        if let Some(key) = roles
+            .source
+            .keys()
+            .find(|name| !name.starts_with("transformer."))
+        {
+            anyhow::bail!(
+                "unexpected SAM3 tracker mask decoder tensor {namespace}{key}; restore the weights matching the decoder config"
+            );
+        }
+        let (selection, mask_candidates) = match multimask_output {
+            None => (MaskSelection::All, count),
+            Some(true) => (MaskSelection::Multimask, count - 1),
+            Some(false) if self.dynamic_multimask_via_stability.unwrap_or(true) => (
+                MaskSelection::StableSingle {
+                    delta: self.dynamic_multimask_stability_delta.unwrap_or(0.05),
+                    threshold: self.dynamic_multimask_stability_thresh.unwrap_or(0.98),
+                },
+                1,
+            ),
+            Some(false) => (MaskSelection::Single, 1),
+        };
+        Ok((component, selection, mask_candidates))
+    }
 }
 
 fn convolution(

@@ -9,7 +9,7 @@ use crate::{
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     nn::{Activation, LayerNorm, read_parameter},
 };
-use nxrt_ir::{Attribute, DataType, Graph};
+use nxrt_ir::{Attribute, DataType, Dim, Graph};
 
 const FLOAT: DataType = DataType::Float32;
 
@@ -38,7 +38,74 @@ impl TwoWayMaskDecoder {
 
     pub fn build_with_selection(&self, selection: MaskSelection, limits: Limits) -> Result<Graph> {
         let width = self.transformer.width.get();
-        let c = i64::try_from(width)
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("two_way_mask_decoder");
+        let batch = graph.symbol("batch")?;
+        let sets = graph.symbol("prompt_sets")?;
+        let rows = graph.symbol("prompt_tokens")?;
+        let h = graph.symbol("height")?;
+        let w = graph.symbol("width")?;
+        let image = graph.input("image_embeddings", FLOAT, vec![batch, width.into(), h, w])?;
+        let dense = graph.input(
+            "dense_prompt_embeddings",
+            FLOAT,
+            vec![batch, width.into(), h, w],
+        )?;
+        let pos = graph.input("image_positions", FLOAT, vec![1.into(), width.into(), h, w])?;
+        let sparse = graph.input(
+            "sparse_prompt_embeddings",
+            FLOAT,
+            vec![batch, sets, rows, width.into()],
+        )?;
+        let [fine, middle] = self.skip_inputs(&mut graph, batch, None)?;
+        self.finish(graph, selection, [image, dense, pos, sparse, fine, middle])
+    }
+
+    pub(super) fn skip_inputs(
+        &self,
+        graph: &mut GraphBuilder,
+        batch: Dim,
+        fixed_side: Option<usize>,
+    ) -> Result<[Value; 2]> {
+        let width = self.transformer.width.get();
+        let mut shape = |scale: usize| -> Result<[Dim; 2]> {
+            if let Some(side) = fixed_side {
+                let extent = side
+                    .checked_mul(scale)
+                    .filter(|&v| i64::try_from(v).is_ok())
+                    .ok_or_else(|| {
+                        MobiusError::InvalidArgument("tracker skip grid exceeds ONNX Int64".into())
+                    })?;
+                Ok([extent.into(); 2])
+            } else {
+                Ok([
+                    graph.symbol(&format!("height_{scale}x"))?,
+                    graph.symbol(&format!("width_{scale}x"))?,
+                ])
+            }
+        };
+        let [h2, w2] = shape(2)?;
+        let [h4, w4] = shape(4)?;
+        let fine = graph.input(
+            "high_res_features.0",
+            FLOAT,
+            vec![batch, width.into(), h4, w4],
+        )?;
+        let middle = graph.input(
+            "high_res_features.1",
+            FLOAT,
+            vec![batch, width.into(), h2, w2],
+        )?;
+        Ok([fine, middle])
+    }
+
+    pub(super) fn finish(
+        &self,
+        mut graph: GraphBuilder,
+        selection: MaskSelection,
+        [image, dense, pos, sparse, fine, middle]: [Value; 6],
+    ) -> Result<Graph> {
+        let c = i64::try_from(self.transformer.width.get())
             .ok()
             .filter(|c| c % 8 == 0)
             .ok_or_else(|| {
@@ -54,36 +121,6 @@ impl TwoWayMaskDecoder {
                     "two-way mask decoder requires at least one mask hypernetwork".into(),
                 )
             })?;
-        let mut graph = GraphBuilder::new(limits);
-        graph.set_name("two_way_mask_decoder");
-        let batch = graph.symbol("batch")?;
-        let sets = graph.symbol("prompt_sets")?;
-        let rows = graph.symbol("prompt_tokens")?;
-        let h = graph.symbol("height")?;
-        let w = graph.symbol("width")?;
-        let h2 = graph.symbol("height_2x")?;
-        let w2 = graph.symbol("width_2x")?;
-        let h4 = graph.symbol("height_4x")?;
-        let w4 = graph.symbol("width_4x")?;
-        let shape = vec![batch, width.into(), h, w];
-        let image = graph.input("image_embeddings", FLOAT, shape.clone())?;
-        let dense = graph.input("dense_prompt_embeddings", FLOAT, shape)?;
-        let pos = graph.input("image_positions", FLOAT, vec![1.into(), width.into(), h, w])?;
-        let sparse = graph.input(
-            "sparse_prompt_embeddings",
-            FLOAT,
-            vec![batch, sets, rows, width.into()],
-        )?;
-        let fine = graph.input(
-            "high_res_features.0",
-            FLOAT,
-            vec![batch, width.into(), h4, w4],
-        )?;
-        let middle = graph.input(
-            "high_res_features.1",
-            FLOAT,
-            vec![batch, width.into(), h2, w2],
-        )?;
         let mut op = graph.ops();
         let sparse_shape = op.shape(&sparse)?;
         let leading = slice(&mut op, &sparse_shape, 0, 0, 2)?;
