@@ -354,6 +354,10 @@ pub use vision::sam3::{
     import_sam3_video_associator, import_sam3_video_detection_filter,
 };
 pub use vision::sam3::{
+    Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
+    import_sam3_video_frame_planner,
+};
+pub use vision::sam3::{
     Sam3VideoLifecycle, Sam3VideoLifecycleState, Sam3VideoLifecycleUpdate,
     import_sam3_video_lifecycle,
 };

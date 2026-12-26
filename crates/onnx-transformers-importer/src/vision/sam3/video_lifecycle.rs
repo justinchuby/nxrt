@@ -46,6 +46,12 @@ struct Track {
     misses: usize,
 }
 
+impl Sam3VideoLifecycleState {
+    pub(super) fn active_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tracks.keys().copied()
+    }
+}
+
 pub struct Sam3VideoLifecycleUpdate {
     pub next: Sam3VideoLifecycleState,
     pub removed: BTreeSet<usize>,
