@@ -9,7 +9,8 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     clipped_swiglu::ClippedSwiGlu, embedding::build_placeholder_embeddings,
-    ordered_experts::OrderedExperts, rms_lm_readout::build_rms_lm_readout,
+    head_gated_readout::HeadGatedReadout, ordered_experts::OrderedExperts,
+    rms_lm_readout::build_rms_lm_readout,
 };
 use nxrt_mobius::nn::{Linear, build_corrected_sigmoid_router};
 use serde::Deserialize;
@@ -47,8 +48,135 @@ struct Text {
     moe_router_scaling_factor: Option<f32>,
     moe_intermediate_size: Option<NonZeroUsize>,
     swiglu_limits: Option<Vec<Option<f32>>>,
+    num_attention_heads: Option<NonZeroUsize>,
+    head_dim: Option<NonZeroUsize>,
+    layer_types: Option<Vec<String>>,
+    attention_other_setting: Option<SlidingAttention>,
+    use_head_wise_attn_gate: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct SlidingAttention {
+    attention_type: Option<String>,
+    num_attention_heads: NonZeroUsize,
+}
+
+pub struct ImportedStep3p7AttentionReadout {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub dtype: DataType,
+    pub heads: NonZeroUsize,
+    pub head_width: NonZeroUsize,
+}
+
+/// Import a layer's head gate and output projection. Feed normalized
+/// `hidden_states` and pre-gate `attention_context` in checkpoint dtype,
+/// with the context flattened in head-major order within each token.
+pub fn import_step3p7_attention_readout_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+) -> Result<ImportedStep3p7AttentionReadout> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Step3.7 attention readout does not take context_limit"
+    );
+    let cfg = Config::read(directory)?;
+    let text = &cfg.text_config;
+    let hidden = text.geometry()?.1;
+    let (heads, head_width) = text.head_geometry(layer)?;
+    ensure!(
+        text.use_head_wise_attn_gate == Some(true),
+        "Step3.7 attention readout requires use_head_wise_attn_gate=true"
+    );
+    let width = heads
+        .get()
+        .checked_mul(head_width.get())
+        .filter(|&n| i64::try_from(n).is_ok())
+        .context("Step3.7 attention context width must fit Int64")?;
+    let prefix = format!("model.layers.{layer}.self_attn.");
+    let keys = ["g_proj.weight", "o_proj.weight"];
+    let names = keys.map(|key| format!("{prefix}{key}"));
+    let source = open_text_shards(
+        directory,
+        &names.each_ref().map(String::as_str),
+        admission.clone(),
+    )?;
+    let mut roles = Roles::in_namespace(&source, &prefix, keys[0], cfg.dtype()?)?;
+    ensure!(
+        !roles.source.contains_key("g_proj.bias") && !roles.source.contains_key("o_proj.bias"),
+        "Step3.7 attention readout requires the original biasless gate and output projection"
+    );
+    let dtype = roles.dtype;
+    let graph = HeadGatedReadout::new(
+        roles.take_parameter(keys[0], &[heads.get(), hidden])?,
+        roles.take_parameter(keys[1], &[hidden, width])?,
+        head_width,
+        dtype,
+    )?
+    .build(options.graph_limits)
+    .context("build Step3.7 head-wise sigmoid gate and output projection")?;
+    let (artifact, weights) = bind_component(
+        "step3p7_attention_readout",
+        crate::ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedStep3p7AttentionReadout {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype,
+        heads,
+        head_width,
+    })
+}
+
+impl Text {
+    fn head_geometry(&self, layer: usize) -> Result<(NonZeroUsize, NonZeroUsize)> {
+        let depth = self
+            .num_hidden_layers
+            .context("Step3.7 attention requires num_hidden_layers")?
+            .get();
+        ensure!(
+            depth <= 512 && layer < depth,
+            "Step3.7 attention layer {layer} must be inside num_hidden_layers={depth}, at most 512"
+        );
+        let schedule = self
+            .layer_types
+            .as_deref()
+            .context("Step3.7 attention requires the explicit layer_types schedule")?;
+        ensure!(
+            schedule.len() == depth
+                && schedule
+                    .iter()
+                    .all(|kind| matches!(kind.as_str(), "full_attention" | "sliding_attention")),
+            "Step3.7 layer_types must have {depth} full_attention or sliding_attention entries"
+        );
+        let heads = if schedule[layer] == "sliding_attention" {
+            let local = self
+                .attention_other_setting
+                .as_ref()
+                .context("Step3.7 sliding attention requires attention_other_setting")?;
+            ensure!(
+                local
+                    .attention_type
+                    .as_deref()
+                    .is_none_or(|kind| kind == "sliding_attention"),
+                "Step3.7 attention_other_setting must describe sliding_attention"
+            );
+            local.num_attention_heads
+        } else {
+            self.num_attention_heads
+                .context("Step3.7 full attention requires num_attention_heads")?
+        };
+        Ok((
+            heads,
+            self.head_dim
+                .context("Step3.7 attention requires explicit head_dim")?,
+        ))
+    }
+}
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum MoeLayers {
