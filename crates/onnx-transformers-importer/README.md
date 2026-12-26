@@ -774,6 +774,9 @@ crop rows before its global rows and supply one row per image placeholder.
 The routed language decoder is not part of this import.
 `import_step3p7_readout_checkpoint` takes checkpoint-dtype `hidden_states`
 before the final RMS normalization and returns vocabulary `logits`.
+`import_step3p7_feed_forward_checkpoint` selects a layer's dense SwiGLU or
+shared MoE expert. It takes normalized `hidden_states` in checkpoint dtype
+and returns `ffn_output` before adding the residual or routed expert output.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as

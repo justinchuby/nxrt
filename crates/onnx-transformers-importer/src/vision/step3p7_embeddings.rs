@@ -8,7 +8,8 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
-    embedding::build_placeholder_embeddings, rms_lm_readout::build_rms_lm_readout,
+    clipped_swiglu::ClippedSwiGlu, embedding::build_placeholder_embeddings,
+    rms_lm_readout::build_rms_lm_readout,
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
@@ -32,6 +33,123 @@ struct Text {
     dtype: Option<String>,
     torch_dtype: Option<String>,
     rms_norm_eps: Option<f32>,
+    num_hidden_layers: Option<NonZeroUsize>,
+    intermediate_size: Option<NonZeroUsize>,
+    share_expert_dim: Option<NonZeroUsize>,
+    moe_layers_enum: Option<MoeLayers>,
+    swiglu_limits_shared: Option<Vec<Option<f32>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MoeLayers {
+    Csv(String),
+    Indices(Vec<usize>),
+}
+
+pub struct ImportedStep3p7FeedForward {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub dtype: DataType,
+    pub shared_expert: bool,
+}
+
+/// Import the dense FFN of a non-MoE layer or the shared expert of a routed layer.
+/// Feed checkpoint-dtype `hidden_states` after the block's FFN input norm.
+/// `ffn_output` excludes the routed experts and the residual.
+pub fn import_step3p7_feed_forward_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+) -> Result<ImportedStep3p7FeedForward> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Step3.7 feed-forward does not take context_limit"
+    );
+    let cfg = Config::read(directory)?;
+    let text = &cfg.text_config;
+    let hidden = text.geometry()?.1;
+    let depth = text
+        .num_hidden_layers
+        .context("Step3.7 feed-forward requires num_hidden_layers")?
+        .get();
+    ensure!(
+        depth <= 512 && layer < depth,
+        "Step3.7 feed-forward requires layer {layer} inside num_hidden_layers={depth}, with at most 512 layers"
+    );
+    let routed = match &text.moe_layers_enum {
+        None => (1..depth).collect::<Vec<_>>(),
+        Some(MoeLayers::Indices(indices)) => indices.clone(),
+        Some(MoeLayers::Csv(csv)) => csv
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::parse::<usize>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("Step3.7 moe_layers_enum requires comma-separated layer indices")?,
+    };
+    ensure!(
+        routed.iter().all(|&i| i < depth),
+        "Step3.7 moe_layers_enum contains an index outside num_hidden_layers={depth}"
+    );
+    let shared_expert = routed.contains(&layer);
+    let inner = if shared_expert {
+        text.share_expert_dim
+    } else {
+        text.intermediate_size
+    }
+    .filter(|n| i64::try_from(n.get()).is_ok())
+    .context("Step3.7 feed-forward needs the original Int64 share_expert_dim or intermediate_size")?
+    .get();
+    let limit = match text.swiglu_limits_shared.as_deref() {
+        None | Some([]) => None,
+        Some(limits) => {
+            ensure!(
+                limits.len() == depth && limits.iter().flatten().all(|x| x.is_finite() && *x >= 0.),
+                "Step3.7 swiglu_limits_shared must have {depth} finite nonnegative or null layer entries"
+            );
+            limits[layer].filter(|x| *x != 0.)
+        }
+    };
+    let branch = if shared_expert { "share_expert" } else { "mlp" };
+    let prefix = format!("model.layers.{layer}.{branch}.");
+    let keys = ["gate_proj.weight", "up_proj.weight", "down_proj.weight"];
+    let names = keys.map(|key| format!("{prefix}{key}"));
+    let source = open_text_shards(
+        directory,
+        &names.each_ref().map(String::as_str),
+        admission.clone(),
+    )?;
+    let mut roles = Roles::in_namespace(&source, &prefix, keys[0], cfg.dtype()?)?;
+    let dtype = roles.dtype;
+    let module = ClippedSwiGlu::new(
+        roles.take_parameter(keys[0], &[inner, hidden])?,
+        roles.take_parameter(keys[1], &[inner, hidden])?,
+        roles.take_parameter(keys[2], &[hidden, inner])?,
+        dtype,
+        limit,
+    )?;
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected Step3.7 feed-forward weight {:?}; restore the original biasless projections",
+        roles.source.keys().next()
+    );
+    let graph = module
+        .build(options.graph_limits)
+        .context("build Step3.7 SwiGLU feed-forward")?;
+    let (artifact, weights) = bind_component(
+        "step3p7_ffn",
+        crate::ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedStep3p7FeedForward {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype,
+        shared_expert,
+    })
 }
 
 pub struct ImportedStep3p7Embeddings {
