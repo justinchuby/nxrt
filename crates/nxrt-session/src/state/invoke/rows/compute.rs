@@ -10,11 +10,16 @@ pub(super) struct TensorStage {
 
 impl TensorStage {
     pub(super) fn new(
-        stage: state::KvTensorStage,
+        stage: state::KvTensorStage<'_>,
         providers: ExecutionProviderOrder,
         weights: Arc<WeightStore>,
     ) -> Result<Self> {
-        let graph = stage.graph;
+        let graph = stage.materialize().map_err(|err| {
+            rejected(format!(
+                "cannot prepare tensor stage for source outputs {:?}: {err}",
+                stage.outputs()
+            ))
+        })?;
         let names = |ids: &[ValueId]| {
             ids.iter()
                 .map(|&id| {
@@ -28,7 +33,7 @@ impl TensorStage {
         };
         let inputs = names(graph.inputs());
         let outputs = names(graph.outputs());
-        let ids = graph.outputs().to_vec();
+        let ids = stage.outputs().to_vec();
         let session = InferenceSession::builder()
             .execution_providers(providers)
             .model_graph(graph, weights)

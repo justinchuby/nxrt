@@ -5,67 +5,84 @@ use group::RowGroup;
 
 /// Run the tensor stage once. Bind every region in the range before
 /// dispatching any of them. Every successor remains private.
-pub struct KvRowWave {
+pub struct KvRowWave<'g> {
     pub regions: std::ops::Range<usize>,
-    pub projections: Option<KvTensorStage>,
+    pub projections: Option<KvTensorStage<'g>>,
     /// Last uses of source tensors, excluding public and terminal results.
     pub release: Vec<ValueId>,
 }
 
 pub(super) fn batches(g: &Graph, groups: Vec<RowGroup>) -> Option<Vec<Vec<RowGroup>>> {
+    // Contract only the row programs. Keep ordinary tensor nodes in the
+    // dependency graph so a residual chain is traversed once, even if
+    // every later group uses the previous hidden input as a skip.
+    let count = groups.len();
+    let tensors = g
+        .nodes()
+        .values()
+        .filter(|n| n.is_default_domain())
+        .collect::<Vec<_>>();
     let mut writers = HashMap::new();
     for (index, group) in groups.iter().enumerate() {
         for &id in &group.contexts {
             writers.insert(id, index);
         }
     }
-    let mut dependents = vec![Vec::new(); groups.len()];
-    let mut remaining = Vec::with_capacity(groups.len());
-    let mut ready = Vec::new();
+    for (index, node) in tensors.iter().enumerate() {
+        for id in node.output_values() {
+            writers.insert(id, count + index);
+        }
+    }
+    let size = count + tensors.len();
+    let mut dependents = vec![Vec::new(); size];
+    let mut remaining = vec![0usize; size];
+    let mut link = |child: usize, value: ValueId| {
+        // Count and retire the same edge per input slot, including Add(x,x).
+        // Feeds, weights and incoming tuple fields are ready at entry.
+        if let Some(&parent) = writers.get(&value) {
+            dependents[parent].push(child);
+            remaining[child] += 1;
+        }
+    };
     for (index, group) in groups.iter().enumerate() {
-        let mut pending = group.inputs.clone();
-        let mut seen = HashSet::new();
-        let mut parents = HashSet::new();
-        while let Some(value) = pending.pop() {
-            if !seen.insert(value) {
-                continue;
-            }
-            if let Some(&parent) = writers.get(&value) {
-                if parents.insert(parent) {
-                    dependents[parent].push(index);
-                }
-            } else if let Some(node) = g.value(value).producer() {
-                // StateRead is an immutable input field. Any other
-                // uncovered state operation will fail the extraction.
-                if g.node(node).is_default_domain() {
-                    pending.extend(g.node(node).input_values());
-                }
-            }
-        }
-        remaining.push(parents.len());
-        if parents.is_empty() {
-            ready.push(index);
+        for &id in &group.inputs {
+            link(index, id);
         }
     }
-    let mut groups = groups.into_iter().map(Some).collect::<Vec<_>>();
+    for (index, node) in tensors.iter().enumerate() {
+        for id in node.input_values() {
+            link(count + index, id);
+        }
+    }
+
+    // Only crossing a row dispatch starts a new batch. Propagate the
+    // latest prerequisite at joins, independently of worklist ordering.
+    let mut batch = vec![0; size];
+    let mut ready = (0..size).filter(|&i| remaining[i] == 0).collect::<Vec<_>>();
+    while let Some(index) = ready.pop() {
+        let next = batch[index] + usize::from(index < count);
+        for &child in &dependents[index] {
+            batch[child] = batch[child].max(next);
+            remaining[child] -= 1;
+            if remaining[child] == 0 {
+                ready.push(child);
+            }
+        }
+    }
+    if remaining.iter().any(|&n| n != 0) {
+        return None;
+    }
     let mut batches = Vec::new();
-    while !ready.is_empty() {
-        let mut batch = Vec::with_capacity(ready.len());
-        for index in std::mem::take(&mut ready) {
-            batch.push(groups[index].take()?);
-            for &child in &dependents[index] {
-                remaining[child] -= 1;
-                if remaining[child] == 0 {
-                    ready.push(child);
-                }
-            }
+    for (group, index) in groups.into_iter().zip(batch) {
+        if index >= batches.len() {
+            batches.resize_with(index + 1, Vec::new);
         }
-        batches.push(batch);
+        batches[index].push(group);
     }
-    groups.iter().all(Option::is_none).then_some(batches)
+    Some(batches)
 }
 
-impl KvRowPartition {
+impl KvRowPartition<'_> {
     /// Compute liveness once. Private versions outlive temporary tensor
     /// programs. Intermediate contexts and residuals need not do so.
     pub(super) fn plan_releases(&mut self, public: &HashSet<ValueId>) {

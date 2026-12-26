@@ -397,6 +397,32 @@ pair with dense execution over one, one, two and one rows. Only the two-row
 call transfers full histories. Exhausting the third store after a successful
 call preserves the published version and both pools' live page counts.
 
+### Preparing tensor stages
+
+A stack with N layers can have N tensor stages plus a terminal stage.
+Cloning the whole source graph per stage and removing unrelated operations
+leaves the original arena slots allocated in every copy.
+
+1. Keep the tensor edges in the dependency graph when grouping row programs.
+   Count each input slot once, even if two slots read the same value. Only
+   a row dispatch advances the batch number. At a join, wait for the latest
+   prerequisite. This avoids walking the residual chain from every layer.
+2. [Plan each stage](../../crates/nxrt-ir/src/state/rows/stage.rs) as a
+   borrowed set of source nodes, weights and ordered ports. A declined EP
+   offer needs no executable stage graphs.
+3. After a provider accepts all groups, [materialize](../../crates/nxrt-ir/src/graph/compact.rs)
+   only the local nodes and values. Preserve optional input slots, symbol
+   identities and shared weight owners. The stage maps local ports back
+   to the source by position. Equal numeric IDs across graphs carry no
+   meaning.
+
+The [stack test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs)
+checks exact node and value arena occupancy at 3, 6 and 33 layers. Adding
+30 identical layers adds ten times the slots of adding three. This counts
+IR slots only. Each stage still retains graph-level symbol information and
+has its own prepared tensor session. Cold latency and total memory depend
+on the provider and model.
+
 ## Managed slots in memory
 
 A caller can also give a session the right to advance a specific slot.

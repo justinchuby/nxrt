@@ -33,21 +33,21 @@ pub struct KvRowField {
 }
 
 /// All row programs in one graph share a single guard and publication boundary.
-pub struct KvRowPartition {
+pub struct KvRowPartition<'g> {
     pub plan: Arc<KvPlan>,
     pub regions: Vec<(KvRowRegion, KvRowWiring)>,
     /// Each public tuple successor maps to its ordered tensor operands.
     pub replacements: HashMap<ValueId, Vec<KvRowOperand>>,
     /// Ordered batches of regions whose row inputs are ready together.
-    pub waves: Vec<KvRowWave>,
+    pub waves: Vec<KvRowWave<'g>>,
     /// Tensor results and replacement fields computed from private contexts.
-    pub consumers: Option<KvTensorStage>,
+    pub consumers: Option<KvTensorStage<'g>>,
 }
 
 impl NativeStateGraph {
     /// Partition without materializing a KV tensor. Execute any tensor
     /// producers before staging and validate all replacements before commit.
-    pub fn partition_kv_rows(&self) -> Option<KvRowPartition> {
+    pub fn partition_kv_rows(&self) -> Option<KvRowPartition<'_>> {
         let g = self.graph();
         let plan = self.plan();
         let kv = plan.kv.clone()?;
@@ -143,7 +143,7 @@ impl NativeStateGraph {
                 None
             } else {
                 let stage = KvTensorStage::extract(g, &sources, &needed, &mut claimed)?;
-                for &id in stage.graph.outputs() {
+                for &id in stage.outputs() {
                     sources.insert(id, KvRowOperand::Computed(id));
                 }
                 Some(stage)
@@ -198,16 +198,15 @@ impl NativeStateGraph {
             .iter()
             .filter_map(|w| w.projections.as_ref())
             .chain(consumers.iter());
+        // Account for graph boundaries once, including tied weights.
+        let covered = stages
+            .flat_map(|s| s.input_ids().iter().chain(s.initializers()))
+            .copied()
+            .collect::<HashSet<_>>();
         if claimed.len() != g.num_nodes()
-            || g.initializers()
-                .keys()
-                .any(|id| !stages.clone().any(|s| s.graph.is_initializer(*id)))
+            || g.initializers().keys().any(|id| !covered.contains(id))
             || g.inputs().iter().any(|&id| {
-                plan.schema().version(id).is_none()
-                    && !kv.reads_feed(id)
-                    && !stages
-                        .clone()
-                        .any(|s| s.graph.try_value(id).is_some_and(|v| v.is_graph_input()))
+                plan.schema().version(id).is_none() && !kv.reads_feed(id) && !covered.contains(&id)
             })
         {
             return None;

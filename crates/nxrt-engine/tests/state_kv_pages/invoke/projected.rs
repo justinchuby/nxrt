@@ -121,16 +121,17 @@ fn only_the_complete_producer_region_can_feed_the_row_kernel() -> anyhow::Result
     assert!(std::ptr::eq(region.plan(), admitted.plan().kv().unwrap()));
     assert_eq!(region.plan().direct_appends().count(), 0);
     assert_eq!(part.waves.len(), 1);
-    let prefix = &part.waves[0].projections.as_ref().unwrap().graph;
-    assert!(!uses_state_domain(prefix));
-    assert_eq!(prefix.inputs(), &g.inputs()[1..2]);
+    let prefix = part.waves[0].projections.as_ref().unwrap();
+    let local = prefix.materialize()?;
+    assert!(!uses_state_domain(&local));
+    assert_eq!(prefix.input_ids(), &g.inputs()[1..2]);
     assert_eq!(prefix.outputs().len(), 3);
-    assert_eq!(prefix.num_nodes() + region.nodes().len(), g.num_nodes());
+    assert_eq!(prefix.nodes().len() + region.nodes().len(), g.num_nodes());
     assert!(
         region
             .nodes()
             .iter()
-            .all(|&id| prefix.try_node(id).is_none())
+            .all(|&id| !prefix.nodes().contains(&id))
     );
     assert_eq!(wiring.feeds, ["visible"]);
     assert_eq!(prefix.initializers().len(), g.initializers().len());
