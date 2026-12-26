@@ -8,6 +8,9 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 
+mod visual_prompt;
+pub use visual_prompt::build_visual_token_prompt;
+
 /// Alternative inputs to an original vocabulary table.
 #[derive(Clone, Copy)]
 pub enum VocabularyInput {
@@ -21,6 +24,25 @@ pub fn build_vocabulary_projection(
     input: VocabularyInput,
     limits: Limits,
 ) -> Result<Graph> {
+    let (vocab, _, dtype) = vocabulary_geometry(table)?;
+    let mut graph = GraphBuilder::new(limits);
+    let rows = graph.symbol("token_rows")?;
+    let x = match input {
+        VocabularyInput::Probabilities => {
+            graph.input("token_probabilities", dtype, vec![rows, vocab.into()])?
+        }
+        VocabularyInput::TokenIds => graph.input("token_ids", DataType::Int64, vec![rows])?,
+    };
+    let op = &mut graph.ops();
+    let embedded = match input {
+        VocabularyInput::Probabilities => project_probabilities(op, table, &x, dtype)?,
+        VocabularyInput::TokenIds => nn::read_parameter_rows(op, table, &x, dtype)?,
+    };
+    graph.output("embeddings", &embedded)?;
+    graph.finish()
+}
+
+fn vocabulary_geometry(table: &Parameter) -> Result<(usize, usize, DataType)> {
     let binding = table.binding();
     let [vocab, hidden] = *binding.logical_shape.as_slice() else {
         return Err(MobiusError::InvalidArgument(
@@ -39,26 +61,19 @@ pub fn build_vocabulary_projection(
             "vocabulary projection requires an unmodified, nonempty Float32 or BFloat16 embedding table".into(),
         ));
     }
-    let mut graph = GraphBuilder::new(limits);
-    let rows = graph.symbol("token_rows")?;
-    let x = match input {
-        VocabularyInput::Probabilities => {
-            graph.input("token_probabilities", dtype, vec![rows, vocab.into()])?
-        }
-        VocabularyInput::TokenIds => graph.input("token_ids", DataType::Int64, vec![rows])?,
-    };
-    let op = &mut graph.ops();
-    let embedded = match input {
-        VocabularyInput::Probabilities => {
-            let table = nn::read_parameter(op, table, DataType::Float32)?;
-            let x = op.cast(&x, DataType::Float32)?;
-            let embedded = op.gemm(&x, &table)?;
-            op.cast(&embedded, dtype)?
-        }
-        VocabularyInput::TokenIds => nn::read_parameter_rows(op, table, &x, dtype)?,
-    };
-    graph.output("embeddings", &embedded)?;
-    graph.finish()
+    Ok((vocab, hidden, dtype))
+}
+
+fn project_probabilities(
+    op: &mut OpBuilder<'_>,
+    table: &Parameter,
+    x: &Value,
+    dtype: DataType,
+) -> Result<Value> {
+    let table = nn::read_parameter(op, table, DataType::Float32)?;
+    let x = op.cast(x, DataType::Float32)?;
+    let embedded = op.gemm(&x, &table)?;
+    op.cast(&embedded, dtype)
 }
 #[derive(Clone, Copy)]
 pub enum SequenceAssembly {
@@ -223,12 +238,25 @@ fn replace_masked_rows(
     embeddings: Value,
     features: &Value,
 ) -> Result<Value> {
+    let indices = mask_indices(op, mask)?;
+    replace_indexed_rows(op, embeddings, &indices, features)
+}
+
+fn mask_indices(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
     let indices = op.onnx("NonZero", &[mask.into()], &[])?;
-    let indices = op.transpose(&indices, &[1, 0])?;
+    op.transpose(&indices, &[1, 0])
+}
+
+fn replace_indexed_rows(
+    op: &mut OpBuilder<'_>,
+    embeddings: Value,
+    indices: &Value,
+    features: &Value,
+) -> Result<Value> {
     let features = op.cast(features, DataType::Float32)?;
     op.onnx(
         "ScatterND",
-        &[(&embeddings).into(), (&indices).into(), (&features).into()],
+        &[(&embeddings).into(), indices.into(), (&features).into()],
         &[],
     )
 }

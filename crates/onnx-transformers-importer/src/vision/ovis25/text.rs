@@ -6,7 +6,7 @@ use crate::{
 use nxrt_mobius::models::embedding::build_negative_marker_embeddings;
 
 const NAMESPACE: &str = "llm.";
-const VISUAL_MARKERS: [i64; 5] = [-300, -301, -302, -303, -304];
+pub(super) const VISUAL_MARKERS: [i64; 5] = [-300, -301, -302, -303, -304];
 
 pub struct ImportedOvis25Text {
     pub embeddings: Graph,
@@ -25,34 +25,7 @@ pub fn import_ovis25_text_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedOvis25Text> {
     let mut cfg = Parent::read(directory)?;
-    let mut llm_config = cfg
-        .llm_config
-        .take()
-        .context("missing Ovis2.5 llm_config; restore the original nested Qwen3 architecture")?;
-    ensure!(
-        llm_config
-            .get("model_type")
-            .and_then(serde_json::Value::as_str)
-            == Some("qwen3"),
-        "Ovis2.5 text needs the original nested Qwen3 llm_config"
-    );
-    let fields = llm_config
-        .as_object_mut()
-        .context("Ovis2.5 llm_config must be a Qwen3 configuration object")?;
-    ensure!(
-        fields
-            .remove("_attn_implementation_autoset")
-            .is_none_or(|value| value.is_boolean()),
-        "Ovis2.5 llm_config._attn_implementation_autoset must be Boolean; restore the original checkpoint metadata"
-    );
-    let text: config::Config = serde_json::from_value(llm_config)
-        .context("read original Ovis2.5 llm_config Qwen3 geometry")?;
-    ensure!(
-        cfg.hidden_size
-            .is_some_and(|width| width.get() == text.hidden_size),
-        "Ovis2.5 parent hidden_size must match llm_config.hidden_size {}; restore the original language embedding width",
-        text.hidden_size
-    );
+    let text = read_qwen_config(&mut cfg)?;
     let profile =
         registry::built_in("qwen3").context("built-in Qwen3 decoder profile is not registered")?;
     let geometry = text.geometry(profile)?;
@@ -108,4 +81,36 @@ pub fn import_ovis25_text_checkpoint(
         decoder,
         visual_markers: VISUAL_MARKERS,
     })
+}
+
+pub(super) fn read_qwen_config(cfg: &mut Parent) -> Result<config::Config> {
+    let mut llm_config = cfg
+        .llm_config
+        .take()
+        .context("missing Ovis2.5 llm_config; restore the original nested Qwen3 architecture")?;
+    ensure!(
+        llm_config
+            .get("model_type")
+            .and_then(serde_json::Value::as_str)
+            == Some("qwen3"),
+        "Ovis2.5 text needs the original nested Qwen3 llm_config"
+    );
+    let fields = llm_config
+        .as_object_mut()
+        .context("Ovis2.5 llm_config must be a Qwen3 configuration object")?;
+    ensure!(
+        fields
+            .remove("_attn_implementation_autoset")
+            .is_none_or(|value| value.is_boolean()),
+        "Ovis2.5 llm_config._attn_implementation_autoset must be Boolean; restore the original checkpoint metadata"
+    );
+    let text: config::Config = serde_json::from_value(llm_config)
+        .context("read original Ovis2.5 llm_config Qwen3 geometry")?;
+    ensure!(
+        cfg.hidden_size
+            .is_some_and(|width| width.get() == text.hidden_size),
+        "Ovis2.5 parent hidden_size must match llm_config.hidden_size {}; restore the original language embedding width",
+        text.hidden_size
+    );
+    Ok(text)
 }
