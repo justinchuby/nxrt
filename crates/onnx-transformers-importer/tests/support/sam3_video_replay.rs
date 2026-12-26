@@ -149,6 +149,19 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let vision = import_sam3_tracker_video_vision_checkpoint(&path, admission.clone(), options)
         .unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(vision.image_shape, [1, 4, 4]);
+    let path = root.join("wrapped_video_replay");
+    fs::create_dir(&path).unwrap();
+    for weight in &mut tensors {
+        if !weight.name.starts_with("vision_encoder.") {
+            weight.name = format!("tracker_model.{}", weight.name);
+        }
+    }
+    let config = json!({
+        "model_type": "sam3_video",
+        "architectures": ["Sam3VideoModel"],
+        "tracker_config": config,
+    });
+    write_checkpoint(&path, &config, &tensors, true);
     let mode = Sam3TrackerSparsePrompts::Points;
     let initial = import_sam3_tracker_video_initial_masks_checkpoint(
         &path,
@@ -195,6 +208,13 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let writer =
         import_sam3_tracker_frame_bank_checkpoint(&path, admission, slots, options).unwrap();
     let selector = import_sam3_tracker_frame_selector(&path, options).unwrap();
+    let mut invalid = config;
+    invalid["tracker_config"]["auto_map"] = json!({"AutoModel":"custom.Tracker"});
+    fs::write(path.join("config.json"), invalid.to_string()).unwrap();
+    let error = import_sam3_tracker_frame_selector(&path, options)
+        .err()
+        .expect("custom nested tracker config must be rejected");
+    assert!(format!("{error:#}").contains("auto_map"), "{error:#}");
     let owner = BundleOwner::new();
     let native = |graph, weights| {
         InvocationSession::new(

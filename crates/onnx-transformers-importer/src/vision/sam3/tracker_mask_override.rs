@@ -1,8 +1,8 @@
-use super::{tracker_memory::memory_namespace, tracker_prompts::read_prompt_config_for};
-use crate::{
-    ComponentArtifact, ImportOptions, Roles, bind_component, open_checkpoint_weights,
-    vision::vision_config,
+use super::{
+    tracker_memory::{memory_namespace, tracker_video_config},
+    tracker_prompts::read_prompt_config_for,
 };
+use crate::{ComponentArtifact, ImportOptions, Roles, bind_component, open_checkpoint_weights};
 use anyhow::{Context, Result};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
@@ -24,7 +24,7 @@ pub fn import_sam3_tracker_video_mask_override_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMaskOverride> {
-    let bytes = vision_config(directory, options)?;
+    let bytes = tracker_video_config(directory, options)?;
     let prompt = read_prompt_config_for(&bytes, true)?;
     let (image, patch, _) = prompt.geometry()?;
     let side = NonZeroUsize::new(image).filter(|side| side.get() >= 4)

@@ -16,6 +16,7 @@ use nxrt_mobius::{
     nn::{Activation, LayerNorm},
 };
 use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 #[derive(Deserialize)]
@@ -170,26 +171,56 @@ pub(super) fn read_video_config<T: DeserializeOwned>(
     directory: &Path,
     options: ImportOptions,
 ) -> Result<T> {
-    let bytes = vision_config(directory, options)?;
+    let bytes = tracker_video_config(directory, options)?;
+    serde_json::from_slice(&bytes).context("read tracker video component config")
+}
+
+/// Resolve the tracker subconfig without changing the checkpoint namespace.
+pub(super) fn tracker_video_config(directory: &Path, options: ImportOptions) -> Result<Vec<u8>> {
+    let mut bytes = vision_config(directory, options)?;
+    if checkpoint_identity(&bytes)?.model_type == "sam3_video" {
+        #[derive(Deserialize)]
+        struct Parent {
+            #[serde(flatten)]
+            header: Header,
+            tracker_config: Value,
+        }
+        let parent: Parent =
+            serde_json::from_slice(&bytes).context("read Sam3VideoModel tracker_config")?;
+        validate_header(&parent.header, "Sam3VideoModel")?;
+        let mut tracker = parent.tracker_config;
+        let fields = tracker.as_object_mut().context(
+            "Sam3VideoModel tracker_config must be a built-in tracker configuration object",
+        )?;
+        fields
+            .entry("model_type")
+            .or_insert(Value::String("sam3_tracker_video".into()));
+        bytes = serde_json::to_vec(&tracker).context("resolve nested Tracker Video config")?;
+    }
     ensure!(
         checkpoint_identity(&bytes)?.model_type == "sam3_tracker_video",
-        "SAM3 tracker memory encoding requires a built-in Sam3TrackerVideoModel checkpoint"
+        "SAM3 tracker stages require a built-in Sam3TrackerVideoModel or Sam3VideoModel tracker_config"
     );
     let config: Header =
         serde_json::from_slice(&bytes).context("read tracker video checkpoint header")?;
+    validate_header(&config, "Sam3TrackerVideoModel")?;
+    Ok(bytes)
+}
+
+fn validate_header(config: &Header, architecture: &str) -> Result<()> {
     ensure!(
         config
             .architectures
             .as_deref()
-            .is_none_or(|a| matches!(a, [name] if name == "Sam3TrackerVideoModel")),
-        "tracker video memory encoding requires the Sam3TrackerVideoModel architecture"
+            .is_none_or(|a| matches!(a, [name] if name == architecture)),
+        "tracker video stages require the built-in {architecture} architecture"
     );
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     ensure!(
         dtype.is_none_or(|dtype| dtype == DataType::Float32),
-        "tracker video memory encoding supports original Float32 weights, not {dtype:?}"
+        "tracker video stages support original Float32 weights, not {dtype:?}"
     );
-    serde_json::from_slice(&bytes).context("read tracker video component config")
+    Ok(())
 }
 
 pub(super) fn memory_namespace(source: &AdmittedSafeTensors, component: &str) -> Result<String> {
