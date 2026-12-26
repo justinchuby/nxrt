@@ -47,7 +47,8 @@ fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<(
             &q,
             &ring,
             IndexedKvRead::Prefix {
-                valid_lengths: &length
+                valid_lengths: &length,
+                options: Default::default()
             },
             None
         )

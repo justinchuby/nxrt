@@ -3104,7 +3104,7 @@ pub struct DenseOutputs<C = KvCache> {
     pub position_history: Option<PositionHistory>,
 }
 enum StackMask<'a> {
-    Indexed(usize),
+    Indexed,
     Padding(Option<&'a Value>),
     Attention(Option<Value>),
 }
@@ -3114,7 +3114,7 @@ struct BlockInputs<C> {
     cache: Option<C>,
     position_history: Option<Value>,
     attention_mask: Option<Value>,
-    fixed_write: Option<Value>,
+    fixed: Option<super::fixed_attention::Positions>,
 }
 struct BlockOutputs<C> {
     hidden: Value,
@@ -3302,21 +3302,26 @@ impl LayerHistory for KvCache {
         [query, key, value]: [Value; 3],
         input: &BlockInputs<Self>,
     ) -> Result<(Value, Self)> {
-        if let Some(write) = input.fixed_write.as_ref() {
-            let geometry = super::fixed_attention::Geometry {
+        if let Some(positions) = input.fixed.as_ref() {
+            let ResolvedCausalMask::AppendOrder { window } = &layer.mask else {
+                return Err(invalid(
+                    "fixed KV",
+                    "use append-order visibility for contiguous writes",
+                ));
+            };
+            super::fixed_attention::CausalReader {
                 heads: layer.query_heads,
                 kv_heads: layer.kv_heads,
                 head_width: layer.width,
-            };
-            let mask = input
-                .attention_mask
-                .as_ref()
-                .ok_or_else(|| invalid("fixed KV", "missing causal mask"))?;
-            geometry.forward_state(
+                value_width: layer.value_width,
+                left: window.as_ref().map(SlidingWindowMask::left_extent),
+                scale: layer.attention_scale,
+                softcap: layer.attention_softcap,
+            }
+            .forward_state(
                 op,
                 crate::nn::ProjectionValues { query, key, value },
-                write,
-                mask,
+                positions,
                 self,
             )
         } else {
@@ -4351,15 +4356,12 @@ impl DenseDecoder {
                         return false;
                     };
                     layer.sinks.is_none()
-                        && layer.width == layer.value_width
-                        && layer.attention_scale.is_none()
-                        && layer.attention_softcap.is_none()
-                        && matches!(layer.mask, ResolvedCausalMask::AppendOrder { window: None })
+                        && matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. })
                 });
             require(
                 "fixed KV",
                 supported && !masked,
-                "requires contiguous unpadded full attention with default scale and equal key/value width. Use the dynamic cache for this graph",
+                "requires contiguous unpadded append-order attention without learned sinks. Use the dynamic cache for this graph",
             )?;
         }
         if masked && !self.supports_attention_mask() {
@@ -4626,7 +4628,6 @@ impl DenseForward<'_> {
                 "supply INT64 [batch, tokens] positions matching the embeddings for contiguous indexed KV writes",
             )?;
         }
-        let fixed_capacity = fixed.then_some(self.capacity.get());
         if let Some(history) = &input.position_history {
             history.validate_caches(op, &input.caches)?;
         }
@@ -4634,9 +4635,10 @@ impl DenseForward<'_> {
             op,
             input,
             logits_indices,
-            match fixed_capacity {
-                Some(n) => StackMask::Indexed(n),
-                None => StackMask::Padding(attention_mask),
+            if fixed {
+                StackMask::Indexed
+            } else {
+                StackMask::Padding(attention_mask)
             },
             residuals,
             visual_residuals,
@@ -4694,11 +4696,13 @@ impl DenseForward<'_> {
             hidden = op.with_scope("embedding_norm", |op| emb_norm.forward(op, hidden))?;
         }
         let (fixed, attn_mask_4d) = match mask {
-            StackMask::Indexed(n) => {
-                let p = super::fixed_attention::Positions::new(op, &input.positions, n)?;
-                let mask = p.causal_mask.clone();
-                (Some(p), Some(mask))
-            }
+            StackMask::Indexed => (
+                Some(super::fixed_attention::Positions::new(
+                    op,
+                    &input.positions,
+                )?),
+                None,
+            ),
             StackMask::Padding(Some(mask)) => (None, Some(op.kv_padding(mask)?)),
             StackMask::Padding(None) => (None, None),
             StackMask::Attention(mask) => (None, mask),
@@ -4726,7 +4730,7 @@ impl DenseForward<'_> {
                             cache,
                             position_history: position_history.as_ref().map(|h| h.value().clone()),
                             attention_mask: attn_mask_4d.clone(),
-                            fixed_write: fixed.as_ref().map(|f| f.write_start.clone()),
+                            fixed: fixed.clone(),
                         },
                         rotary.as_ref(),
                     )
@@ -5789,6 +5793,16 @@ mod tests {
         let graph = CausalLMTask::default().build_with_history(&module, limits, None)?;
         assert!(graph.nodes().values().any(|n| n.op_type == "KVAttention"
             && n.attr("left_window_size").and_then(Attribute::as_int) == Some(3)));
+        let (fixed, _) =
+            CausalLMTask::default().build_fixed_with_residuals(&module, limits, None)?;
+        assert!(
+            fixed
+                .graph
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "Attention"
+                    && n.attr("left_window_size").and_then(Attribute::as_int) == Some(3))
+        );
         for (def, attr, expected) in [
             (scaled, "scale", 0.25),
             (zero, "scale", 1.),
@@ -5799,7 +5813,16 @@ mod tests {
             let graph = CausalLMTask::default().build_with_history(&module, limits, None)?;
             assert!(graph.nodes().values().any(|n| n.op_type == "KVAttention"
                 && n.attr(attr).and_then(Attribute::as_float) == Some(expected)));
-            assert!(module.validate_attention_inputs(true, false).is_err());
+            let (fixed, _) =
+                CausalLMTask::default().build_fixed_with_residuals(&module, limits, None)?;
+            assert!(
+                fixed
+                    .graph
+                    .nodes()
+                    .values()
+                    .any(|n| n.op_type == "Attention"
+                        && n.attr(attr).and_then(Attribute::as_float) == Some(expected))
+            );
         }
         Ok(())
     }
@@ -5836,7 +5859,7 @@ mod tests {
                 .count()
         };
         assert_eq!(count("TensorScatter"), 2);
-        assert_eq!(count("LessOrEqual"), 1);
+        assert_eq!(count("LessOrEqual"), 0);
         let group = &built.decoder.state_groups[0];
         assert_eq!(group.update, Some(StateUpdate::Replace));
         assert_eq!(group.aliasing, StateAliasing::Permitted);
@@ -5848,6 +5871,13 @@ mod tests {
             .values()
             .find(|n| n.op_type == "Attention")
             .unwrap();
+        assert_eq!(
+            attention.attr("is_causal").and_then(Attribute::as_int),
+            Some(1)
+        );
+        assert_eq!(attention.inputs()[3..6], [None; 3]);
+        let lengths = attention.inputs()[6].unwrap();
+        assert_eq!(graph.value(lengths).shape(), &[nxrt_ir::Dim::Static(1)]);
         for (port, read_slot) in group.ports.iter().zip([1, 2]) {
             assert_eq!(
                 port.contract.shape,
@@ -5882,14 +5912,31 @@ mod tests {
         assert_eq!(lowered.num_nodes(), graph.num_nodes());
         assert_eq!(lowered.node(attention.id()).inputs(), attention.inputs());
         let mut lowered = graph.clone();
+        let sum = graph.value(lengths).producer().unwrap();
+        let count = graph.node(sum).inputs()[1].unwrap();
+        let shape = graph.value(count).producer().unwrap();
+        lowered
+            .node_mut(shape)
+            .attributes_mut()
+            .insert("start".into(), Attribute::Int(0));
+        assert!(
+            lower(&mut lowered, 64)
+                .unwrap_err()
+                .contains("position count")
+        );
+        assert_eq!(lowered.num_nodes(), graph.num_nodes());
+        assert_eq!(lowered.node(attention.id()).inputs(), attention.inputs());
+        let mut lowered = graph.clone();
         lower(&mut lowered, 64).unwrap();
         assert_eq!(lowered.outputs(), graph.outputs());
-        for i in [1, 2, 3] {
+        assert_eq!(lowered.node(attention.id()).inputs()[6], Some(lengths));
+        for i in [1, 2] {
             let old = attention.inputs()[i].unwrap();
             let read = lowered.node(attention.id()).inputs()[i].unwrap();
             let slice = lowered.node(lowered.value(read).producer().unwrap());
             assert_eq!(slice.op_type, "Slice");
             assert_eq!(slice.inputs()[0], Some(old));
+            assert_eq!(slice.inputs()[2], Some(lengths));
             assert_eq!(lowered.value(old).shape(), graph.value(old).shape());
         }
         assert!(build(true, Some("mask")).is_err());
