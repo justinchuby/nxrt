@@ -92,6 +92,7 @@ pub mod streaming_frame_encoder;
 pub mod streaming_mel_stem;
 pub mod tapped_patch_encoder;
 pub mod temperature_indexer;
+pub mod tiled_patch_stem;
 pub mod trajectory_transformer;
 pub mod transducer_step;
 pub mod value_memory_encoder;
