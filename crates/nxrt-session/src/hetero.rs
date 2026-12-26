@@ -5207,11 +5207,12 @@ fn select_priority_regions<'a>(
         let is_requested_fork = !is_terminal
             && matches!(&prepare, Some(HostCandidatePreparation::Requested { .. }))
             && slot.provider.host_region_compiler().is_none();
-        // An exclusive provider can't add work to an existing split or
-        // participate in the recovery of one.
+        // An exclusive Host cannot join a split. A resident Device still
+        // interrupts Host recovery so its cuts keep their ordered priority.
         let skip_exclusive = !regions.is_empty()
             && ordered_host_discovery
-            && slot.provider.requires_exclusive_graph_claim();
+            && slot.provider.requires_exclusive_graph_claim()
+            && crate::plugin_provider::resident_device_plugin(slot.provider.as_ref()).is_none();
         let slot = match &prepare {
             Some(HostCandidatePreparation::Terminal(prepare)) if last && !skip_exclusive => {
                 if regions.is_empty() {
