@@ -44,7 +44,8 @@ mod whisper;
 pub use voxtral::{
     ImportedVoxtralProjector, ImportedVoxtralRealtimeProjector, ImportedVoxtralText,
     import_voxtral_audio_checkpoint, import_voxtral_projector_checkpoint,
-    import_voxtral_realtime_projector_checkpoint, import_voxtral_text_checkpoint,
+    import_voxtral_realtime_projector_checkpoint, import_voxtral_realtime_stem_checkpoint,
+    import_voxtral_text_checkpoint,
 };
 
 use anyhow::{Context, Result, ensure};

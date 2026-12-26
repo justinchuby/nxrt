@@ -1,4 +1,5 @@
 mod realtime;
+pub use realtime::import_voxtral_realtime_stem_checkpoint;
 mod text;
 
 pub use realtime::{
