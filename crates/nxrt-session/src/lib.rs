@@ -1273,7 +1273,10 @@ impl SessionBuilder {
     /// before requesting missing lowered-work estimates or pricing. It must
     /// not compile, mutate providers, or reserve resources for a trial cover.
     /// With partial pins, discovery may retry around the pinned nodes if no
-    /// complete cover reached `admit_resources`. A veto never starts a retry.
+    /// complete cover reached `admit_resources`. A veto never triggers
+    /// rediscovery. With mixing disabled, exhausting the trial budget reserves
+    /// at most one extra trial per eligible provider whose exact whole offer
+    /// has not been tried. Normal early stopping still applies.
     /// Inspect the result with `heterogeneous_plan` and `lowered_cover_cost`.
     pub fn compiled_host_placement(
         mut self,
