@@ -18,9 +18,11 @@ mod decoder;
 mod encoder;
 mod memory;
 pub use decoder::{
-    ImportedMoonshineStreamingDecoder, ImportedMoonshineStreamingSelfAttention,
-    ImportedMoonshineStreamingWaveformLogits, import_moonshine_streaming_decoder_checkpoint,
+    ImportedMoonshineStreamingDecoder, ImportedMoonshineStreamingProjectedDecoder,
+    ImportedMoonshineStreamingSelfAttention, ImportedMoonshineStreamingWaveformLogits,
+    import_moonshine_streaming_decoder_checkpoint,
     import_moonshine_streaming_decoder_with_history_checkpoint,
+    import_moonshine_streaming_projected_decoder_checkpoint,
     import_moonshine_streaming_self_attention_checkpoint,
     import_moonshine_streaming_waveform_logits_checkpoint,
 };
