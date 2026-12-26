@@ -28,6 +28,7 @@ pub mod dense;
 pub mod depthformer;
 pub mod dflash2;
 pub mod dilated_spatial_grid;
+pub mod document_embeddings;
 pub mod dsa_mhc;
 pub mod eagle3;
 pub mod embedding;
