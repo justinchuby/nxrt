@@ -25,14 +25,14 @@ fn shared_producers_and_public_context_reach_the_output_stage_once() -> anyhow::
         .partition_kv_rows()
         .expect("two closed tensor stages");
     assert_eq!(plan.waves.len(), 1);
-    let prefix = &plan.waves[0].projections.as_ref().unwrap().graph;
+    let prefix = plan.waves[0].projections.as_ref().unwrap();
     let tail = plan.consumers.unwrap();
-    assert!(!uses_state_domain(&tail.graph));
+    assert!(!uses_state_domain(&tail.materialize()?));
     assert_eq!(
-        tail.graph.num_nodes() + prefix.num_nodes() + plan.regions[0].0.nodes().len(),
+        tail.nodes().len() + prefix.nodes().len() + plan.regions[0].0.nodes().len(),
         admitted.graph().num_nodes()
     );
-    assert_eq!(tail.graph.outputs().len(), 2);
+    assert_eq!(tail.outputs().len(), 2);
     assert_eq!(tail.inputs.len(), 5);
     let values = tail
         .inputs
@@ -53,10 +53,9 @@ fn shared_producers_and_public_context_reach_the_output_stage_once() -> anyhow::
     assert!(tail.inputs.contains(&KvRowOperand::Feed("hidden".into())));
     assert!(tail.inputs.contains(&KvRowOperand::Feed("index".into())));
     assert_eq!(
-        tail.graph
-            .initializers()
-            .keys()
-            .filter(|id| prefix.is_initializer(**id))
+        tail.initializers()
+            .iter()
+            .filter(|id| prefix.initializers().contains(id))
             .count(),
         1
     );
