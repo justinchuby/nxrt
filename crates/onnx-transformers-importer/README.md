@@ -649,6 +649,14 @@ or update tracker memory.
 from the checkpoint's separate image-wide Fourier table. The latter
 has a singleton batch dimension for broadcasting.
 
+`import_sam3_tracker_two_way_checkpoint` updates prepared point tokens and
+raster image embeddings with the tracker decoder's two-way transformer.
+Use Float32 `[prompt_batch, rows, width]` inputs `point_embeddings`,
+`image_embeddings`, and `image_positions`; repeat image rows and positions
+per prompt set. Include the learned output tokens and dense prompt addition
+before calling. The two embedding outputs precede mask readouts, selection,
+and temporal memory updates. Target-guided attention is not included.
+
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
 When configured, RepMixer blocks replace the first and last attention
