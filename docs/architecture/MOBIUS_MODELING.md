@@ -581,6 +581,34 @@ Use ordinary tensor math between reads and replacements. The
 uses standard ONNX LSTM with the same stream primitive. See the
 [wire and execution limits](STATE_OPERATORS.md#fixed-tensor-bundles).
 
+## Appending observations
+
+Use one symbolic length for previous frames and another for the new
+observations. Give the joined tensor to every reader and to the state
+output. The builder checks the actual Concat at graph completion.
+
+```rust
+let p = g.symbol("past")?;
+let u = g.symbol("step")?;
+let history = g.bundle_input("previous", BundleSpec {
+    schema: "example.features.v1".into(),
+    fields: vec![BundleField {
+        name: "frames".into(), dtype: DataType::Float32, shape: vec![p, 2.into()],
+    }],
+})?;
+let step = g.input("features", DataType::Float32, vec![u, 2.into()])?;
+let mut op = g.ops();
+let old = history.read(&mut op)?;
+let all = op.onnx("Concat", &[(&old[0]).into(), (&step).into()],
+    &[("axis", nxrt_ir::Attribute::Int(0))])?;
+g.bundle_append_output("next", &history, 0, &all)?;
+let graph = g.finish()?;
+```
+
+Initialize the field explicitly, for example with shape [0,2]. Use a
+shared owner and compatible signatures for cross-session handoff.
+See [the transition contract](STATE_OPERATORS.md#appending-a-tensor-field).
+
 ## KV and fixed fields in one graph
 
 A recurrent block can use its last context as the next attention query.

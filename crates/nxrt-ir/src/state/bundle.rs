@@ -1,6 +1,6 @@
-//! Shape-invariant tensor bundles. The field list belongs to a logical schema. No
-//! allocator identity, physical layout, initializer or feedback policy is
-//! encoded in a graph. Each replace defines one immutable version.
+//! Tensor bundles with invariant shapes or explicit, proven appends.
+//! Each replacement defines an immutable version. Allocation, physical
+//! layout, initialization and feedback policy live outside the graph.
 use super::*;
 
 const BUNDLE: &str = "TensorBundle";
@@ -151,9 +151,10 @@ fn resolve(g: &Graph, n: &Node, ids: &[ValueId]) -> Result<BundleSpec, String> {
     ) else {
         return Err("declare a UTF-8 schema and ordered fields".into());
     };
-    if n.attributes.len() != 2 || names.len() != ids.len() {
+    let append = n.op_type == "StateReplace" && n.attr("append_axis").is_some();
+    if n.attributes.len() != 2 + usize::from(append) || names.len() != ids.len() {
         return Err(format!(
-            "expected only schema and fields, with one field per tensor, got {} fields for {} tensors",
+            "expected schema, fields and optional append_axis on StateReplace, with one field per tensor, got {} fields for {} tensors",
             names.len(),
             ids.len()
         ));
@@ -237,7 +238,34 @@ pub(super) fn inspect_op(
         BundleOp::Replace { values, .. } => values,
     };
     let spec = resolve(g, n, operands).map_err(|e| format!("{id:?} {}: {e}", n.op_type))?;
-    if let Some(expected) = schema.specs.get(&root) {
+    if let BundleOp::Replace { next, .. } = op {
+        if let Some(axis) = n.attr("append_axis") {
+            let fail = || {
+                format!(
+                    "{id:?} StateReplace append_axis requires one field from Concat(StateRead(input), public step) on the declared symbolic axis, with the same schema and unchanged other dimensions"
+                )
+            };
+            let axis = usize::try_from(axis.as_int().ok_or_else(fail)?).map_err(|_| fail())?;
+            let append = prove_append(
+                g,
+                state,
+                schema.bundle_spec(state).ok_or_else(fail)?,
+                &spec,
+                operands,
+                axis,
+            )
+            .ok_or_else(fail)?;
+            schema.appends.insert(next, append);
+            schema.specs.insert(next, spec);
+            return Ok(op);
+        }
+        if schema.bundle_append(state).is_some() {
+            return Err(format!(
+                "{id:?} cannot replace an appended tensor again, publish the new version and bind it to a subsequent invocation"
+            ));
+        }
+    }
+    if let Some(expected) = schema.bundle_spec(state) {
         if expected != &spec {
             // Within one graph the IDs have meaning. A renamed symbol
             // could detach a write from a caller's batch constraint.
@@ -254,6 +282,81 @@ pub(super) fn inspect_op(
         schema.specs.insert(root, spec);
     }
     Ok(op)
+}
+
+/// The step is an ordinary graph input. Its concrete extent determines
+/// how much this output version advances, independently of any KV readers.
+#[derive(Debug, Clone, Copy)]
+pub struct BundleAppend {
+    pub axis: usize,
+    pub step: ValueId,
+}
+
+// Admission is structural. A symbol change alone never authorizes growth.
+// A single direct append is enough for a whole batch of new observations.
+fn prove_append(
+    g: &Graph,
+    state: ValueId,
+    prior: &BundleSpec,
+    next: &BundleSpec,
+    values: &[ValueId],
+    axis: usize,
+) -> Option<BundleAppend> {
+    let [value] = values else { return None };
+    if !g.value(state).is_graph_input()
+        || g.value(*value).is_graph_input()
+        || g.is_initializer(*value)
+    {
+        return None;
+    }
+    let cat = g.node(producer(g, *value, "Concat").ok()?);
+    let [Some(old), Some(step)] = cat.inputs() else {
+        return None;
+    };
+    let input = g.value(*step);
+    if cat.attributes.len() != 1
+        || usize::try_from(cat.attr("axis")?.as_int()?).ok()? != axis
+        || !input.is_graph_input()
+        || input.producer().is_some()
+        || g.is_initializer(*step)
+        || g.value(*old).is_graph_input()
+        || g.is_initializer(*old)
+    {
+        return None;
+    }
+    let read = g.node(g.value(*old).producer()?);
+    if read.domain() != DOMAIN
+        || read.op_type != "StateRead"
+        || read.inputs() != [Some(state)]
+        || read.outputs() != [Some(*old)]
+    {
+        return None;
+    }
+    prior.check_compatible(next).ok()?;
+    let [field] = prior.fields.as_slice() else {
+        return None;
+    };
+    let after = &next.fields[0].shape;
+    let delta = input.tensor_shape()?;
+    let Dim::Symbolic(before) = *field.shape.get(axis)? else {
+        return None;
+    };
+    let Dim::Symbolic(total) = after[axis] else {
+        return None;
+    };
+    if total == before
+        || delta.len() != field.shape.len()
+        || input.tensor_dtype()? != field.dtype
+        || delta.contains(&Dim::Symbolic(total))
+        || field
+            .shape
+            .iter()
+            .enumerate()
+            .any(|(i, &dim)| i != axis && (dim != after[i] || dim != delta[i]))
+    {
+        return None;
+    }
+    Some(BundleAppend { axis, step: *step })
 }
 
 /// Identity edges preserve public names, repeated operands and earlier

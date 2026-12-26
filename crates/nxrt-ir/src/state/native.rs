@@ -90,6 +90,7 @@ pub fn validate_native_schema(graph: &Graph) -> Result<(), String> {
 pub struct NativeSchema {
     pub(super) lineage: HashMap<ValueId, NativeStateVersion>,
     pub(super) specs: HashMap<ValueId, BundleSpec>,
+    pub(super) appends: HashMap<ValueId, BundleAppend>,
 }
 
 impl NativeSchema {
@@ -98,7 +99,13 @@ impl NativeSchema {
     }
 
     pub fn bundle_spec(&self, id: ValueId) -> Option<&BundleSpec> {
-        self.specs.get(&self.version(id)?.root)
+        let root = self.version(id)?.root;
+        self.specs.get(&id).or_else(|| self.specs.get(&root))
+    }
+
+    /// A proved extent change on this particular output version.
+    pub fn bundle_append(&self, id: ValueId) -> Option<BundleAppend> {
+        self.appends.get(&id).copied()
     }
 }
 

@@ -2,7 +2,7 @@
 //! cannot prove that the length belongs to the version being read.
 mod coordinates;
 use super::*;
-pub(in crate::state) use coordinates::{Coordinates, PositionRule, coordinates};
+pub(in crate::state) use coordinates::{CoordinateSource, Coordinates, PositionRule, coordinates};
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::state) struct ScoreRule {
