@@ -55,7 +55,8 @@ provides the fallback diagnostics.
 
 Ordered Host placement can also retain live calls beside independent custom
 operators without pins when eligible compilers offer a complete cover after
-the same expansion audit. Provider order and whole-graph priority still apply.
+the same expansion audit. This includes a compile-only Host primary with a
+configured CPU fallback. Provider order and whole-graph priority still apply.
 
 All levels retain structural validation, required partition handling and
 provider-specific compilation. Ahead-of-time folding remains compatible with
