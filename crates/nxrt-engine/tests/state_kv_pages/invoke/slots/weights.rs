@@ -143,6 +143,17 @@ fn mapped_bias_runs_before_append_and_survives_the_source_session() -> anyhow::R
         root.path().join("model.onnx"),
         &Default::default(),
     )?;
+    use nxrt_ir::state::{NativeKvInput, NativeStateGraph};
+    let input = NativeKvInput {
+        input: graph.inputs()[0],
+        capacity: 8.try_into()?,
+    };
+    let admitted = NativeStateGraph::new(graph.clone(), &[input]).map_err(anyhow::Error::msg)?;
+    let plan = admitted.plan().kv().unwrap();
+    assert_eq!(plan.direct_appends().count(), 0);
+    let (_, _, feeds) = plan.prefix_appends().next().expect("immutable row bias");
+    assert_eq!(feeds.map(|f| (f.name, f.axis)), [("k", 2), ("v", 2)]);
+
     let counts = Arc::new(StoreCounts::default());
     let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?));
     let open = |providers| -> anyhow::Result<_> {
