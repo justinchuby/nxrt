@@ -347,6 +347,16 @@ fn run_or_defer(action: impl FnOnce() + Send + 'static, wait_for_pending: bool) 
     false
 }
 
+/// Capture exclusion is process-wide. A capture queued by another test
+/// between two workers entering their sections can strand a barrier.
+#[cfg(test)]
+pub(crate) fn serialized() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,19 +366,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
-
-    /// The gate is process-global and these tests deliberately contend on it, so
-    /// they must not run concurrently with each other.
-    fn test_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
-
-    fn serialized() -> std::sync::MutexGuard<'static, ()> {
-        test_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     fn wait_for_capture_waiter() {
         let deadline = Instant::now() + Duration::from_secs(2);
