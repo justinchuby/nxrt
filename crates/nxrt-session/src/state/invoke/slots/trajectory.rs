@@ -162,7 +162,7 @@ impl SlotTrajectory {
                 .get_key_value(binding.slot.as_str())
                 .expect("validated slot binding");
             let before = if result.states[name].exact_append().is_some() {
-                Before::Prefix(previous.history().length)
+                Before::Prefix(previous.history()?.length)
             } else {
                 if self.pins >= self.max_pins {
                     return Err(rejected(format!(

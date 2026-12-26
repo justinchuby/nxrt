@@ -207,7 +207,7 @@ fn compare_packaged_calls(zip: bool, fixture: Fixture) -> anyhow::Result<()> {
     let pool = pool(32)?;
     opts.owners.insert(
         "left".into(),
-        KvOwner::with_store(16.try_into()?, Arc::new(pool.clone())),
+        KvOwner::with_store(16.try_into()?, Arc::new(pool.clone())).into(),
     );
     let mut program = ManagedWorkflow::open_package(&root, None, opts)?;
     assert_eq!(grants.0.load(Ordering::Relaxed), usize::from(external));
@@ -382,7 +382,7 @@ fn explicit_entrypoint_limits_and_bad_bindings_fail_closed() -> anyhow::Result<(
     let mut wrong = opts()?;
     wrong
         .owners
-        .insert("unknown".into(), KvOwner::dense(8.try_into()?));
+        .insert("unknown".into(), KvOwner::dense(8.try_into()?).into());
     refuses(&root, None, wrong, "unknown");
     assert_eq!(grants.0.load(Ordering::Relaxed), 0);
     let mut selected = doc["pipeline"]["workflow"].clone();
@@ -591,3 +591,6 @@ mod generation;
 
 #[path = "package/branch.rs"]
 mod branch;
+
+#[path = "package/bundle.rs"]
+mod bundle;

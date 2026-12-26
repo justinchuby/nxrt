@@ -43,6 +43,11 @@ impl ManagedWorkflowState {
         Ok(self.slots.get(slot)?.export()?)
     }
 
+    /// Copy a complete committed fixed bundle in schema order.
+    pub fn export_fields(&self, slot: &str) -> Result<Vec<(String, Tensor)>> {
+        Ok(self.slots.get(slot)?.export_fields()?)
+    }
+
     /// Counts committed workflow turns, including read-only turns.
     pub fn turn(&self) -> u64 {
         self.runtime.session_turn_version(SESSION)
@@ -295,6 +300,16 @@ impl ManagedWorkflow {
         shared
             .initial(slot, pair)
             .with_context(|| format!("import initial KV for slot {slot:?}"))
+    }
+
+    /// Supply one complete initial value checked against all slot consumers.
+    pub fn initial_fields(&self, slot: &str, fields: Vec<(&str, Tensor)>) -> Result<StateValue> {
+        let (_, shared) = self.graphs.slots.get(slot).with_context(|| {
+            format!("unknown state slot {slot:?}, choose a declared bundle slot")
+        })?;
+        shared
+            .initial_fields(fields)
+            .with_context(|| format!("import initial fields for slot {slot:?}"))
     }
 
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedWorkflowState> {

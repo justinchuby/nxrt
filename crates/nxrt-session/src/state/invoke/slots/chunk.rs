@@ -30,7 +30,7 @@ impl BoundInvocation {
         {
             let appends = self
                 .session
-                .plan()
+                .kv_plan().ok_or_else(|| rejected("interior row cuts require a KV append graph, use whole invocation recovery for bundles".into()))?
                 .direct_appends()
                 .filter_map(|(past, next, inputs)| {
                     let (KvSource::Native(input), KvSource::Native(output)) = (past, next) else {
@@ -43,7 +43,8 @@ impl BoundInvocation {
                 if b.successor.is_none() {
                     continue;
                 }
-                let (port, _, owner) = self.session.state_input(&b.input)?;
+                let (port, shared) = self.session.state_input(&b.input)?;
+                let (owner, _) = shared.kv()?;
                 let Some(operands) = appends.get(&port.id) else {
                     return Err(rejected(format!(
                         "slot {:?} needs one direct append from graph inputs for interior cuts, use whole invocations or validated replay",
@@ -87,7 +88,7 @@ impl BoundInvocation {
                             b.slot
                         ))
                     })?;
-                starts.insert(slot.clone(), base.history().length);
+                starts.insert(slot.clone(), base.history()?.length);
             }
         }
         let rows = width.ok_or_else(|| rejected("no KV writer, use a pinned read".into()))?;
@@ -99,7 +100,7 @@ impl BoundInvocation {
                     "slot {slot:?} cannot provide the promised exact prefix, retain whole invocations"
                 )));
             }
-            if value.history().length.checked_sub(start) != Some(rows.get()) {
+            if value.history()?.length.checked_sub(start) != Some(rows.get()) {
                 return Err(rejected(format!(
                     "slot {slot:?} did not append the verified {rows} rows, discard this candidate"
                 )));

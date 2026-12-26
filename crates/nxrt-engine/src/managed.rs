@@ -275,10 +275,12 @@ impl ManagedComponents {
                         })?,
                     });
                 }
-                slots.insert(
-                    id.clone(),
-                    (slot.initializer, shared.context("missing slot binding")?),
+                let shared = shared.context("missing slot binding")?;
+                ensure!(
+                    slot.initializer == SlotInitializer::Required || shared.bundle_spec().is_none(),
+                    "slot {id:?} requires an explicit TensorBundle seed, set initializer to required"
                 );
+                slots.insert(id.clone(), (slot.initializer, shared));
             }
         }
         let mut components = BTreeMap::new();

@@ -107,7 +107,7 @@ impl KvOwner {
     }
 
     pub(super) fn owns(&self, value: &StateValue) -> bool {
-        Arc::ptr_eq(&self.0, &value.0.owner.0)
+        value.kv().is_ok_and(|kv| self.same_owner(&kv.owner))
     }
 
     pub(super) fn create(&self, history: KvHistory, tensors: [Tensor; 2]) -> Result<StateValue> {
@@ -125,11 +125,11 @@ impl KvOwner {
                 ]))
             }
         };
-        Ok(StateValue(Arc::new(Snapshot {
+        Ok(StateValue::from_kv(KvSnapshot {
             owner: self.clone(),
             history,
             backing,
-        })))
+        }))
     }
 }
 
@@ -142,13 +142,18 @@ enum Backing {
         appended: bool,
     },
 }
-struct Snapshot {
+struct KvSnapshot {
     owner: KvOwner,
     history: KvHistory,
     backing: Backing,
 }
 
-/// Clone pins the same immutable snapshot. It never copies or publishes KV.
+enum Snapshot {
+    Kv(KvSnapshot),
+    Bundle(BundleBinding, Box<[Tensor]>),
+}
+
+/// Clone pins the same immutable snapshot without copying or publishing it.
 #[derive(Clone)]
 pub struct StateValue(Arc<Snapshot>);
 
@@ -171,15 +176,61 @@ pub(super) fn check_pair(h: KvHistory, pair: &[Tensor; 2]) -> Result<()> {
 }
 
 impl StateValue {
-    pub(super) fn owner(&self) -> &KvOwner {
-        &self.0.owner
+    fn from_kv(kv: KvSnapshot) -> Self {
+        Self(Arc::new(Snapshot::Kv(kv)))
     }
-    pub fn history(&self) -> KvHistory {
-        self.0.history
+
+    fn kv(&self) -> Result<&KvSnapshot> {
+        match self.0.as_ref() {
+            Snapshot::Kv(kv) => Ok(kv),
+            Snapshot::Bundle(..) => Err(rejected(
+                "expected KVCache, use export_fields for TensorBundle".into(),
+            )),
+        }
+    }
+
+    pub(super) fn bundle(&self) -> Option<&BundleBinding> {
+        match self.0.as_ref() {
+            Snapshot::Bundle(binding, _) => Some(binding),
+            Snapshot::Kv(_) => None,
+        }
+    }
+
+    pub(super) fn from_bundle(binding: BundleBinding, fields: Box<[Tensor]>) -> Self {
+        Self(Arc::new(Snapshot::Bundle(binding, fields)))
+    }
+
+    /// Explicitly copy independent writable Host tensors in schema order.
+    pub fn export_fields(&self) -> Result<Vec<(String, Tensor)>> {
+        let Snapshot::Bundle(binding, fields) = self.0.as_ref() else {
+            return Err(rejected(
+                "expected TensorBundle, use export for KVCache".into(),
+            ));
+        };
+        binding
+            .spec
+            .fields
+            .iter()
+            .zip(fields)
+            .map(|(field, tensor)| {
+                Ok((
+                    field.name.clone(),
+                    tensor.host_tensor_allocator()?.copy_tensor(tensor)?,
+                ))
+            })
+            .collect()
+    }
+
+    pub(super) fn kv_owner(&self) -> Result<&KvOwner> {
+        Ok(&self.kv()?.owner)
+    }
+    pub fn history(&self) -> Result<KvHistory> {
+        Ok(self.kv()?.history)
     }
     /// Independent, writable Host tensors. Does not expose an alias of the state.
     pub fn export(&self) -> Result<[Tensor; 2]> {
-        let pair = match &self.0.backing {
+        let kv = self.kv()?;
+        let pair = match &kv.backing {
             Backing::Dense(pair) => {
                 let [k, v] = pair.as_ref();
                 [
@@ -189,18 +240,24 @@ impl StateValue {
             }
             Backing::Stored { value, .. } => value.export()?,
         };
-        check_pair(self.history(), &pair)?;
+        check_pair(kv.history, &pair)?;
         Ok(pair)
     }
 
-    pub(super) fn dense(&self) -> Option<&[Tensor; 2]> {
-        match &self.0.backing {
-            Backing::Dense(t) => Some(t),
-            Backing::Stored { .. } => None,
+    pub(super) fn dense(&self) -> Option<&[Tensor]> {
+        match self.0.as_ref() {
+            Snapshot::Bundle(_, fields) => Some(fields),
+            Snapshot::Kv(kv) => match &kv.backing {
+                Backing::Dense(t) => Some(t.as_ref()),
+                Backing::Stored { .. } => None,
+            },
         }
     }
     pub(super) fn exact_append(&self) -> Option<&dyn ExactKvPrefixes> {
-        match &self.0.backing {
+        let Snapshot::Kv(kv) = self.0.as_ref() else {
+            return None;
+        };
+        match &kv.backing {
             Backing::Stored {
                 value,
                 appended: true,
@@ -210,7 +267,10 @@ impl StateValue {
     }
 
     pub(super) fn has_exact_prefixes(&self) -> bool {
-        match &self.0.backing {
+        let Snapshot::Kv(kv) = self.0.as_ref() else {
+            return false;
+        };
+        match &kv.backing {
             Backing::Dense(_) => true,
             Backing::Stored { value, .. } => value.exact_prefixes().is_some(),
         }
@@ -234,7 +294,8 @@ impl StateValue {
     /// The caller proves the selected boundary from the graph or a chain
     /// of direct appends. Imported anchors never extend that chain.
     fn fork_prefix(&self, rows: usize) -> Result<Self> {
-        let history = self.history();
+        let kv = self.kv()?;
+        let history = kv.history;
         let unavailable = || {
             rejected(format!(
                 "cannot recover exact prefix of {rows} rows from {history:?}, retain the original version"
@@ -243,7 +304,7 @@ impl StateValue {
         if rows >= history.length {
             return Err(unavailable());
         }
-        let backing = match &self.0.backing {
+        let backing = match &kv.backing {
             Backing::Stored { value, .. } => Backing::Stored {
                 value: value
                     .exact_prefixes()
@@ -281,14 +342,14 @@ impl StateValue {
                 Backing::Dense(Box::new([copy(&pair[0])?, copy(&pair[1])?]))
             }
         };
-        Ok(Self(Arc::new(Snapshot {
-            owner: self.0.owner.clone(),
+        Ok(Self::from_kv(KvSnapshot {
+            owner: kv.owner.clone(),
             history: KvHistory {
                 length: rows,
                 ..history
             },
             backing,
-        })))
+        }))
     }
 
     pub(super) fn advance(
@@ -297,7 +358,8 @@ impl StateValue {
         rows: &BoundKvRows<'_>,
         history: KvHistory,
     ) -> Result<(Self, Vec<Vec<f32>>)> {
-        let Backing::Stored { value: source, .. } = &self.0.backing else {
+        let kv = self.kv()?;
+        let Backing::Stored { value: source, .. } = &kv.backing else {
             return Err(rejected(
                 "KV row execution requires a bound row store".into(),
             ));
@@ -311,14 +373,14 @@ impl StateValue {
         let contexts = result.ok_or_else(|| {
             rejected("KV store omitted dispatch, discard the candidate and check the store implementation".into())
         })?;
-        let value = Snapshot {
-            owner: self.0.owner.clone(),
+        let value = KvSnapshot {
+            owner: kv.owner.clone(),
             history,
             backing: Backing::Stored {
                 value: next,
                 appended: true,
             },
         };
-        Ok((Self(Arc::new(value)), contexts))
+        Ok((Self::from_kv(value), contexts))
     }
 }
