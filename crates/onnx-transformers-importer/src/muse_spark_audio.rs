@@ -292,7 +292,8 @@ pub struct ImportedMuseSparkAudio {
 
 /// Encode preprocessed mono waveforms in the retained checkpoint dtype. Streaming chunks must contain a
 /// nonzero whole multiple of `samples_per_token`. Use the artifact's typed
-/// histories for streaming; a stateless export pads its own beginning.
+/// histories for streaming. Seed each opaque history field with zeros at
+/// the requested batch size. A stateless export pads its own beginning.
 pub fn import_muse_spark_audio_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -334,8 +335,9 @@ pub fn import_muse_spark_audio_checkpoint(
         declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?.or(parent_dtype);
     let encoder = bind(c, g, &source, parent, declaration)?;
     let dtype = encoder.dtype;
-    let artifact = encoder.build(streaming, options.graph_limits)
-        .context("build the standard ONNX Muse Spark waveform tower; check the patch and convolution geometry")?;
+    let artifact = encoder
+        .build(streaming, options.graph_limits)
+        .context("build the Muse Spark waveform tower; check the patch and convolution geometry")?;
     let (artifact, weights) = bind_component("muse_spark_audio", artifact, &source, admission)?;
     Ok(ImportedMuseSparkAudio {
         artifact,

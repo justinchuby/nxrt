@@ -527,7 +527,9 @@ impl Lfm3 {
         for present in presents {
             match present {
                 LayerState::Kv { input, next } => graph.kv_output(&input, &next)?,
-                LayerState::Conv { input, next } => graph.conv_history_output(&input, &next)?,
+                LayerState::Conv { input, next } => {
+                    graph.tensor_conv_history_output(&input, &next)?
+                }
             }
         }
         let (graph, mut groups) = graph.finish_component()?.into_parts();

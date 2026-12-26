@@ -188,7 +188,7 @@ mod tests {
         let (output, next) = mixer
             .forward_with_state(&mut builder.ops(), first, &past)
             .unwrap();
-        let (history, matrix) = next.operands();
+        let (history, matrix) = next.operands().unwrap();
         builder.output("prefill_output", &output).unwrap();
         builder.output("prefill_history", history).unwrap();
         builder.output("prefill_matrix", matrix).unwrap();

@@ -32,12 +32,15 @@ with `transient_kv` and has no persistent feedback ports.
 
 `state` declares graph-local versions. The runtime owns storage.
 Use [native opaque state ports](../../docs/architecture/STATE_OPERATORS.md#named-invocation-without-a-manifest)
-for full-history FP32 KV, Philox streams, streaming windows and forward
-RNN, GRU and LSTM cells. Each LSTM step returns H and C together. The same batch symbol
+for full-history FP32 KV, Philox streams, streaming windows,
+[linear attention and causal convolution](../../docs/architecture/STATE_OPERATORS.md#linear-attention-and-causal-convolution)
+and forward RNN, GRU and LSTM cells. Each LSTM step returns H and C together.
+The same batch symbol
 binds the input, lengths and hidden fields. Use `NativeStateGraph::lower`
 for explicit tensor export. Keep the port map for the projected fields.
 
-For declared tensor feedback, bind each successor once and call
+For explicit tensor workflows use `tensor_recurrent_state_input` or
+`tensor_conv_history_input`, bind each successor once and call
 `finish_component` to retain the local contract. Examples include indexed
 KV, read-only encoder KV, LinearAttention with optional per-step matrices
 and chronological causal convolution history.

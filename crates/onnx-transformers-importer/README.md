@@ -1254,8 +1254,12 @@ the vision tower or text decoder.
 from standalone or parent SafeTensors. Pass preprocessed mono `input_values`
 as `[batch, samples]` in the returned Float32 or BFloat16 dtype. Every chunk
 must be a nonempty multiple of `samples_per_token`. The streaming graph
-returns the next raw convolution histories; the stateless graph supplies its
-own zero padding. Only waveform features are imported from a parent model.
+takes opaque `past_waveform.{stage}.{block}` ports and returns the matching
+`present_waveform.{stage}.{block}` successors for kernels wider than one.
+Seed each `history` field with zeros of the declared dtype and shape
+`[batch, channels, kernel - 1]`. Use `NativeStateGraph::lower` and its port
+map for tensor sessions. The stateless graph pads its own beginning.
+Only waveform features are imported from a parent model.
 
 `import_glm_image_vq_encoder_checkpoint` imports standalone `GlmImageVQVAE`
 latent encoding from original Float32 SafeTensors. Feed NCHW `hidden_states`

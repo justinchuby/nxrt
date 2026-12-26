@@ -7,7 +7,7 @@ use nxrt_mobius::{
     nn::ShortConvActivation,
     state::{
         ConvHistorySpec, LinearAttentionInputs, LinearAttentionOptions, LinearAttentionUpdate,
-        RecurrentStateSpec, StateNames,
+        RecurrentStateSpec,
     },
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
@@ -38,11 +38,7 @@ fn transition(trajectory: bool) -> Result<Graph> {
     let decay = g.input("decay", DataType::Float32, static_shape([2, t, 2]))?;
     let two = NonZeroUsize::new(2).unwrap();
     let history = g.conv_history_input(
-        StateNames {
-            group: "filter",
-            input: "history",
-            output: "next_history",
-        },
+        "history",
         ConvHistorySpec {
             batch: 2.into(),
             channels: two,
@@ -52,11 +48,7 @@ fn transition(trajectory: bool) -> Result<Graph> {
         },
     )?;
     let matrix = g.recurrent_state_input(
-        StateNames {
-            group: "attention",
-            input: "matrix",
-            output: "next_matrix",
-        },
+        "matrix",
         RecurrentStateSpec {
             batch: 2.into(),
             heads: two,
@@ -94,12 +86,30 @@ fn transition(trajectory: bool) -> Result<Graph> {
         },
     )?;
     g.output("readout", &step.output)?;
-    g.conv_history_output(&history, &next)?;
-    g.recurrent_state_output(&matrix, &step.next)?;
+    g.conv_history_output("next_history", &next)?;
+    g.recurrent_state_output("next_matrix", &step.next)?;
     if let Some(trace) = step.trajectory {
         g.output("trace", &trace)?;
     }
-    Ok(g.finish_component()?.into_parts().0)
+    // The selector consumes tensors. Project the authored graph once and
+    // name the single-field tensor ports after the corresponding state edges.
+    let graph = g.finish()?;
+    let ports = graph
+        .inputs()
+        .iter()
+        .chain(graph.outputs())
+        .map(|&id| (id, graph.value(id).name.clone()))
+        .collect::<Vec<_>>();
+    let mut export = nxrt_ir::state::NativeStateGraph::new(graph, &[])?.lower()?;
+    for (id, name) in ports {
+        if let Some(fields) = export.bundle_ports.get(&id) {
+            let &[field] = fields.as_slice() else {
+                return Err("selector requires one field per state port".into());
+            };
+            export.graph.value_mut(field).set_name(name);
+        }
+    }
+    Ok(export.graph)
 }
 
 // Accept a different prefix in each row. Guard before index arithmetic:
