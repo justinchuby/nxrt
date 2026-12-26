@@ -633,6 +633,13 @@ query, and `past.{layer}` states. Start with empty history and carry
 `present.{layer}` between calls. The decoder still projects acoustic memory
 each time; this route does not maintain incremental waveform state.
 
+`import_moonshine_streaming_projected_decoder_checkpoint` instead splits
+the acoustic projections from the chunk decoder. Run the memory graph once
+for a fixed acoustic sequence, then reuse its `cross.{layer}.key` and
+`cross.{layer}.value` tensors and the same acoustic mask across text chunks.
+Only the opaque self-attention histories advance. Recompute the projections
+if the encoder states change; they are not incremental waveform state.
+
 `import_moonshine_streaming_waveform_logits_checkpoint` connects the acoustic
 encoder and decoder in one graph. Feed Float32 `input_values`, an Int64
 `audio_sample_mask` matching the waveform, and Int64 `input_ids` and

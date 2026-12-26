@@ -50,11 +50,22 @@ impl DecoderAttention {
         } else {
             (q, k)
         };
+        self.attend(op, &q, &k, &v, context)
+    }
+
+    fn attend(
+        &self,
+        op: &mut OpBuilder<'_>,
+        q: &Value,
+        k: &Value,
+        v: &Value,
+        context: AttentionContext<'_>,
+    ) -> Result<Value> {
         let z = sdpa(
             op,
-            &q,
-            &k,
-            &v,
+            q,
+            k,
+            v,
             SdpaOptions {
                 layout: SdpaLayout::Packed {
                     query_heads: context.query_heads,
@@ -93,6 +104,63 @@ pub struct RotaryCrossDecoder {
 }
 
 impl RotaryCrossDecoder {
+    /// Project the acoustic memory once and use the resulting K/V tensors in
+    /// successive decoder chunks. Only self-attention history is mutable.
+    pub fn build_with_projected_memory(&self, limits: Limits) -> Result<[Graph; 2]> {
+        let mut project = GraphBuilder::new(limits);
+        let batch = project.symbol("batch")?;
+        let audio = project.symbol("audio_frames")?;
+        let memory = self.memory_input(&mut project, batch, audio)?;
+        let mut op = project.ops();
+        let memory = self.memory.forward(&mut op, memory)?;
+        let pairs = self
+            .layers
+            .iter()
+            .map(|layer| {
+                let attn = &layer.cross_attention;
+                Ok([
+                    attn.key.forward(&mut op, memory.clone())?,
+                    attn.value.forward(&mut op, memory.clone())?,
+                ])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (i, pair) in pairs.iter().enumerate() {
+            for (role, value) in ["key", "value"].into_iter().zip(pair) {
+                project.output(&format!("cross.{i}.{role}"), value)?;
+            }
+        }
+
+        let mut decode = GraphBuilder::new(limits);
+        let batch = decode.symbol("batch")?;
+        let audio = decode.symbol("audio_frames")?;
+        let text = text_inputs(&mut decode, batch, true)?;
+        let pairs = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, layer)| {
+                let attn = &layer.cross_attention;
+                Ok([
+                    decode.input(
+                        &format!("cross.{i}.key"),
+                        DataType::Float32,
+                        vec![batch, audio, attn.key.output_width().into()],
+                    )?,
+                    decode.input(
+                        &format!("cross.{i}.value"),
+                        DataType::Float32,
+                        vec![batch, audio, attn.value.output_width().into()],
+                    )?,
+                ])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mask = decode.input("encoder_attention_mask", DataType::Bool, vec![batch, audio])?;
+        Ok([
+            project.finish()?,
+            self.finish_logits(decode, text, AcousticMemory::Projected(pairs), mask)?,
+        ])
+    }
+
     /// Project, rotate and attend in one component. The runtime may place
     /// the tensor regions and opaque history operations independently.
     pub fn build_self_attention(&self, layer: usize, limits: Limits) -> Result<Graph> {
@@ -185,23 +253,27 @@ impl RotaryCrossDecoder {
     }
 
     fn build_decoder(&self, limits: Limits, history: bool) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let audio = graph.symbol("audio_frames")?;
+        let text = text_inputs(&mut graph, batch, history)?;
+        let memory = self.memory_input(&mut graph, batch, audio)?;
+        let audio_mask =
+            graph.input("encoder_attention_mask", DataType::Bool, vec![batch, audio])?;
+        self.finish_logits(graph, text, AcousticMemory::Raw(memory), audio_mask)
+    }
+
+    fn memory_input(&self, graph: &mut GraphBuilder, batch: Dim, audio: Dim) -> Result<Value> {
         let [_, memory_width] = self.memory.positions.binding().logical_shape.as_slice() else {
             return Err(MobiusError::InvalidArgument(
                 "cross-attention needs a [position, encoder_width] table".into(),
             ));
         };
-        let mut graph = GraphBuilder::new(limits);
-        let batch = graph.symbol("batch")?;
-        let audio = graph.symbol("audio_frames")?;
-        let text = text_inputs(&mut graph, batch, history)?;
-        let memory = graph.input(
+        graph.input(
             "encoder_hidden_states",
             DataType::Float32,
             vec![batch, audio, (*memory_width).into()],
-        )?;
-        let audio_mask =
-            graph.input("encoder_attention_mask", DataType::Bool, vec![batch, audio])?;
-        self.finish_logits(graph, text, memory, audio_mask)
+        )
     }
 
     /// Connect waveform encoder states and their Boolean mask directly to the decoder.
@@ -222,14 +294,14 @@ impl RotaryCrossDecoder {
         let (memory, mask) = encoder.forward(&mut graph, "audio_sample_mask")?;
         let batch = graph.symbol("batch")?;
         let text = text_inputs(&mut graph, batch, false)?;
-        self.finish_logits(graph, text, memory, mask)
+        self.finish_logits(graph, text, AcousticMemory::Raw(memory), mask)
     }
 
     fn finish_logits(
         &self,
         mut graph: GraphBuilder,
         text: TextInputs,
-        memory: Value,
+        memory: AcousticMemory,
         audio_mask: Value,
     ) -> Result<Graph> {
         let bad_heads = || {
@@ -270,7 +342,10 @@ impl RotaryCrossDecoder {
         };
         let keep = key_visibility(&mut op, &audio_mask)?;
         let audio_mask = additive_mask(&mut op, &keep)?;
-        let memory = self.memory.forward(&mut op, memory)?;
+        let memory = match memory {
+            AcousticMemory::Raw(x) => AcousticMemory::Raw(self.memory.forward(&mut op, x)?),
+            projected => projected,
+        };
         let mut x = read_parameter_rows(&mut op, &self.words, &ids, DataType::Float32)?;
         let cross_context = AttentionContext {
             query_heads: q_heads,
@@ -302,9 +377,17 @@ impl RotaryCrossDecoder {
                 };
                 let x = op.add(&x, &y)?;
                 let z = layer.cross_norm.forward(op, x.clone())?;
-                let y = layer
-                    .cross_attention
-                    .forward(op, z, Some(&memory), cross_context)?;
+                let attn = &layer.cross_attention;
+                let y = match &memory {
+                    AcousticMemory::Raw(memory) => {
+                        attn.forward(op, z, Some(memory), cross_context)?
+                    }
+                    AcousticMemory::Projected(pairs) => {
+                        let [k, v] = &pairs[i];
+                        let q = attn.query.forward(op, z)?;
+                        attn.attend(op, &q, k, v, cross_context)?
+                    }
+                };
                 let x = op.add(&x, &y)?;
                 let z = layer.mlp_norm.forward(op, x.clone())?;
                 let (value, gate) = layer.value_gate.forward(op, z)?;
@@ -322,6 +405,11 @@ impl RotaryCrossDecoder {
         }
         graph.finish()
     }
+}
+
+enum AcousticMemory {
+    Raw(Value),
+    Projected(Vec<[Value; 2]>),
 }
 
 struct TextInputs {

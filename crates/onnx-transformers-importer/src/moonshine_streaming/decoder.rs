@@ -111,6 +111,59 @@ fn import_decoder(
     })
 }
 
+pub struct ImportedMoonshineStreamingProjectedDecoder {
+    pub memory_graph: Graph,
+    pub memory_weights: Arc<WeightStore>,
+    pub decoder: ImportedMoonshineStreamingDecoder,
+}
+
+/// Import an acoustic projection graph and a chunked decoder that reuses its outputs.
+/// Run `memory_graph` once per `encoder_hidden_states` tensor. Supply all
+/// `cross.{layer}.key` and `cross.{layer}.value` outputs to every decoder
+/// invocation instead of the raw acoustic states. The acoustic mask, positions,
+/// causal mask, and opaque self-attention histories are unchanged.
+pub fn import_moonshine_streaming_projected_decoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedMoonshineStreamingProjectedDecoder> {
+    let BoundDecoder {
+        decoder,
+        source,
+        positions,
+        encoder_width,
+        ..
+    } = bind_decoder(directory, admission.clone(), options)?;
+    let [memory, incremental] = decoder
+        .build_with_projected_memory(options.graph_limits)
+        .context("build the Moonshine Streaming acoustic projections and chunk decoder")?;
+    let (memory, memory_weights) = bind_component(
+        "moonshine_streaming_acoustic_projections",
+        ComponentArtifact::from_graph(memory),
+        &source,
+        admission.clone(),
+    )?;
+    let (incremental, weights) = bind_component(
+        "moonshine_streaming_projected_decoder",
+        ComponentArtifact::from_graph(incremental),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedMoonshineStreamingProjectedDecoder {
+        memory_graph: memory.into_parts().0,
+        memory_weights,
+        decoder: ImportedMoonshineStreamingDecoder {
+            graph: incremental.into_parts().0,
+            weights,
+            max_audio_frames: positions,
+            encoder_width,
+            max_sequence_length: options
+                .context_limit
+                .map_or(positions, |n| n.get().min(positions)),
+        },
+    })
+}
+
 pub struct ImportedMoonshineStreamingWaveformLogits {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,

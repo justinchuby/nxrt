@@ -219,11 +219,12 @@ pub use mistral_large4_projector::{
 pub use moonshine_streaming::{
     ImportedMoonshineStreamingDecoder, ImportedMoonshineStreamingEncoder,
     ImportedMoonshineStreamingFrontend, ImportedMoonshineStreamingMemory,
-    ImportedMoonshineStreamingSelfAttention, ImportedMoonshineStreamingWaveformLogits,
-    import_moonshine_streaming_decoder_checkpoint,
+    ImportedMoonshineStreamingProjectedDecoder, ImportedMoonshineStreamingSelfAttention,
+    ImportedMoonshineStreamingWaveformLogits, import_moonshine_streaming_decoder_checkpoint,
     import_moonshine_streaming_decoder_with_history_checkpoint,
     import_moonshine_streaming_encoder_checkpoint, import_moonshine_streaming_frontend_checkpoint,
     import_moonshine_streaming_memory_checkpoint,
+    import_moonshine_streaming_projected_decoder_checkpoint,
     import_moonshine_streaming_self_attention_checkpoint,
     import_moonshine_streaming_waveform_logits_checkpoint,
 };
