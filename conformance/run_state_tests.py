@@ -20,6 +20,7 @@ CASES = {
     "kv_direct": 5,
     "kv_linear": 5,
     "kv_circular": 5,
+    "kv_positions": 5,
     "philox_block": 3,
     "philox_tensor": 6,
     "philox_loop": 5,

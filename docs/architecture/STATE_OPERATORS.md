@@ -1470,8 +1470,8 @@ a provider permission to mutate or publish any of these results.
   This recognizes chains of paired Concats, with or without a full Attention
   reader, and noncausal Attention with both past inputs and both present outputs.
   The latter keeps the fused source node while describing the same two logical
-  operations. Paired fixed-bank TensorScatter writes use the
-  [indexed profile](#linear-and-circular-kv-snapshots). Causal masking, score outputs and custom scales require separate
+  operations. Fixed-bank updates can use [contiguous writes](#linear-and-circular-kv-snapshots)
+  or [whole-row assignments](#noncontiguous-kv-rows). Causal masking, score outputs and custom scales require separate
   proofs. A miss leaves ordinary execution available. Names never establish identity.
 - `StateSession::run` checks actual bindings before provider execution. One
   session can service unrelated histories. Passing returned tensors to another
@@ -1684,7 +1684,7 @@ that supplies another KV append, see [dependent paged histories](#dependent-page
 
 Use `indexed_kv_input` for a pair of fixed-capacity tensors. A plain
 `KvSpec` selects linear addressing. Pass `spec.circular_slots()` for a ring.
-Both forms emit two standard [TensorScatter](https://onnx.ai/onnx/operators/onnx__TensorScatter.html)
+For contiguous writes, both forms emit two standard [TensorScatter](https://onnx.ai/onnx/operators/onnx__TensorScatter.html)
 writes on axis 2. Both return the full physical tensors as replacement
 feedback. The graph carries the address mode. The runtime has no ring
 layout to infer from a group name or a tensor shape.
@@ -1744,6 +1744,41 @@ key that a later write would evict, split the step before that write or
 retain the earlier version. A mask cannot recover overwritten data.
 The [portable example](../../crates/nxrt-mobius/examples/state_kv.rs)
 exercises both modes with unequal per-lane positions.
+
+### Noncontiguous KV rows
+
+An edit can replace several rows without changing the intervening keys
+or the bank length. For a linear bank, pass an Int64 `[B,T]` input to
+`op.kv_indexed_update_positions(&bank, &key, &value, &slots)`.
+The corresponding K and V rows use the same physical destinations.
+
+```text
+capacity 4       0   1   2   3
+old version      a   b   c   d
+slots [-1, 1]    a   y   c   x      writes [x, y]
+slots [-1, 3]    rejected           both would write slot 3
+```
+
+The [recognizer](../../crates/nxrt-ir/src/state/recognize.rs) checks two
+axis 2 (or −2) ScatterElements assignments with no reduction. Both use
+the same positions input, unsqueezed on axes 1 and 3 and expanded to the
+full shape of the updates. A shared grid requires equal widths. Separate
+grids support different K and V widths. The plan preserves ordinary tensor
+readers, public grids and both full results. Physical writes grant no
+assumptions about visibility, chronological order or append-only storage.
+
+On every guarded call, [validate the compact input](../../crates/nxrt-ir/src/state/plan/indices.rs)
+before dispatch. Check bounds in `[-C,C)`, normalize negative addresses for
+collision detection and require distinct slots within each batch lane.
+A lane can reuse a slot from a different lane. Scratch for collision
+detection scales with T and is unnecessary for a single row. The signed
+values seen by ONNX remain unchanged. A bare graph keeps ordinary ONNX
+semantics. Use explicit KV bindings to request these guards.
+
+The [CPU checks](../../crates/nxrt-mobius/src/state/tests/conformance/positions.rs)
+cover signed aliases, independent lanes, invalid maps and unchanged input
+banks. The [portable example](../../crates/nxrt-mobius/examples/state_kv.rs)
+also exercises masked attention over the updated physical slots.
 
 ## Linear attention and causal convolution
 

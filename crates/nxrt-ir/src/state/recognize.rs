@@ -54,10 +54,7 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
     // A masked read of the old bank may precede its first write. Establish
     // fixed bank lineage from the declared outputs before visiting readers.
     for present in bindings.iter().filter_map(|b| b.present) {
-        if matches!(
-            paired_write(g, present),
-            Some((_, _, _, KvWrite::Indexed { .. }))
-        ) {
+        if paired_write(g, present).is_some_and(|(_, _, _, write)| write.control().is_some()) {
             versions.resolve(g, present)?;
         }
     }
@@ -148,7 +145,7 @@ impl Versions {
             return None;
         }
         self.roots.insert(next, self.roots[&past]);
-        if matches!(write, KvWrite::Indexed { .. }) {
+        if write.control().is_some() {
             self.indexed.extend([past, next]);
         }
         self.ops.push(KvOp::Update {
@@ -181,8 +178,14 @@ impl Versions {
 }
 
 // One rule for author provenance and structural recognition. Both lanes
-// must write the same rows, including the exact start operand and mode.
+// must write the same rows, including the exact control operand and mode.
 pub(super) fn paired_write(g: &Graph, pair: Pair) -> Option<([NodeId; 2], Pair, Pair, KvWrite)> {
+    if g.try_value(pair[0])?
+        .producer()
+        .is_some_and(|id| g.node(id).op_type == "ScatterElements")
+    {
+        return position_write(g, pair);
+    }
     let lane = |output| {
         let n = g.node(g.try_value(output)?.producer()?);
         if !standard_output(n, output) {
@@ -223,6 +226,62 @@ pub(super) fn paired_write(g: &Graph, pair: Pair) -> Option<([NodeId; 2], Pair, 
     let (a, pk, k, write) = lane(pair[0])?;
     let (b, pv, v, other) = lane(pair[1])?;
     (a != b && write == other).then_some(([a, b], [pk, pv], [k, v], write))
+}
+
+/// An index grid must be a broadcast of one [B,T] map over H and D.
+/// Shape may come from the other lane only when its width is also proven
+/// equal. Binding separately checks B, H and T on both updates.
+fn position_write(g: &Graph, pair: Pair) -> Option<([NodeId; 2], Pair, Pair, KvWrite)> {
+    let lane = |output| {
+        let id = producer(g, output, "ScatterElements").ok()?;
+        let n = g.node(id);
+        let [Some(past), Some(indices), Some(step)] = n.inputs() else {
+            return None;
+        };
+        if !matches!(n.attr("axis"), Some(Attribute::Int(2 | -2)))
+            || !n
+                .attributes
+                .keys()
+                .all(|k| matches!(k.as_str(), "axis" | "reduction"))
+            || n.attr("reduction")
+                .is_some_and(|v| v.as_str() != Some("none"))
+        {
+            return None;
+        }
+        let expand = g.node(producer(g, *indices, "Expand").ok()?);
+        let [Some(view), Some(shape)] = expand.inputs() else {
+            return None;
+        };
+        if [*indices, *view, *shape]
+            .iter()
+            .any(|&id| g.value(id).is_graph_input() || g.is_initializer(id))
+        {
+            return None;
+        }
+        let rows = fixed_prefix::position_rows(g, *view).ok()?;
+        let shape = g.node(producer(g, *shape, "Shape").ok()?);
+        let [Some(source)] = shape.inputs() else {
+            return None;
+        };
+        if !expand.attributes.is_empty() || !shape.attributes.is_empty() {
+            return None;
+        }
+        Some((id, *past, *step, rows, *source))
+    };
+    let (a, pk, k, positions, ks) = lane(pair[0])?;
+    let (b, pv, v, other, vs) = lane(pair[1])?;
+    if a == b || positions != other || ![k, v].contains(&ks) || ![k, v].contains(&vs) {
+        return None;
+    }
+    if (ks != k || vs != v) && !same_width(g, [k, v]) {
+        return None;
+    }
+    Some(([a, b], [pk, pv], [k, v], KvWrite::Positions { positions }))
+}
+
+fn same_width(g: &Graph, [k, v]: Pair) -> bool {
+    let width = |id| g.value(id).tensor_shape()?.get(3).copied();
+    width(k).is_some_and(|d| Some(d) == width(v))
 }
 
 pub(super) fn full_attention(n: &Node) -> bool {

@@ -81,7 +81,24 @@ impl IndexedMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvWrite {
     Append,
-    Indexed { start: ValueId, mode: IndexedMode },
+    Indexed {
+        start: ValueId,
+        mode: IndexedMode,
+    },
+    /// Distinct physical slots per lane, supplied by a single Int64 [B,T] map.
+    Positions {
+        positions: ValueId,
+    },
+}
+
+impl KvWrite {
+    fn control(self) -> Option<ValueId> {
+        match self {
+            Self::Append => None,
+            Self::Indexed { start, .. } => Some(start),
+            Self::Positions { positions } => Some(positions),
+        }
+    }
 }
 
 /// KV edges use the source representation during proof and plan-local
