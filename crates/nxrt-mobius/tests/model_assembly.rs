@@ -72,8 +72,7 @@ fn materialize(
 fn evaluate(session: &mut InferenceSession, input: &Tensor) -> Tensor {
     let mut results = session.run(&[("x", input)]).unwrap();
     assert_eq!(results.len(), 1);
-    let result = results.remove(0);
-    result
+    results.remove(0)
 }
 
 fn memory_session(component: &ModelComponent<WeightStore>) -> InferenceSession {
@@ -97,6 +96,17 @@ fn directory_session(path: &Path) -> InferenceSession {
 
 #[test]
 fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
+    fn check_signature(graph: &Graph) {
+        assert!(!nxrt_ir::state::uses_state_domain(graph));
+        let names = |ports: &[nxrt_ir::ValueId]| {
+            ports
+                .iter()
+                .map(|&id| graph.value(id).name.as_deref().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(graph.inputs()), ["x"]);
+        assert_eq!(names(graph.outputs()), ["out"]);
+    }
     for bias in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("linear.safetensors");
@@ -119,6 +129,9 @@ fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
         assert!(model.metadata().is_none());
         assert!(model.assets().is_empty());
         let component = model.single().unwrap();
+        assert!(component.component().state_groups().is_empty());
+        assert!(component.component().kv_plan().unwrap().is_none());
+        check_signature(component.component().graph());
         assert!(weak.upgrade().is_some());
         let input = Tensor::from_f32(&[2, 3], &stateless_linear::INPUT).unwrap();
         let actual = evaluate(&mut memory_session(component), &input);
@@ -137,6 +150,7 @@ fn classifier_matches_in_memory_and_directory_with_original_safetensors() {
         drop(model);
         assert!(weak.upgrade().is_none());
         let reopened = nxrt_loader::load_model(&model_path, &Default::default()).unwrap();
+        check_signature(&reopened);
         assert!(
             reopened
                 .initializers()
