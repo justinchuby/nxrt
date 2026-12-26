@@ -15,8 +15,10 @@ use std::{num::NonZeroUsize, path::Path, sync::Arc};
 const NAMESPACE: &str = "visual.patch_embed.proj.";
 const WEIGHT: &str = "visual.patch_embed.proj.weight";
 
+mod block;
 mod merger;
 mod prelude;
+pub use block::import_llava_onevision15_frame_block_checkpoint;
 pub use merger::import_llava_onevision15_merger_checkpoint;
 pub use prelude::import_llava_onevision15_frame_prelude_checkpoint;
 
@@ -42,6 +44,9 @@ struct Vision {
     out_hidden_size: Option<NonZeroUsize>,
     layer_norm_eps: Option<f32>,
     num_heads: Option<NonZeroUsize>,
+    depth: Option<NonZeroUsize>,
+    intermediate_size: Option<NonZeroUsize>,
+    hidden_act: Option<String>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }

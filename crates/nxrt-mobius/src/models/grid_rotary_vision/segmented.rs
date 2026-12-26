@@ -12,6 +12,79 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 
+pub(super) struct PackedAttention {
+    pub width: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub dtype: DataType,
+    pub group_ids: Option<Value>,
+}
+
+impl PackedAttention {
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        qkv: &Value,
+        cos: &Value,
+        sin: &Value,
+        keep: &Value,
+    ) -> Result<Value> {
+        let head = self.width / self.heads;
+        let (h, d, heads, kv_heads) = (
+            dim(self.width)?,
+            dim(head)?,
+            dim(self.heads)?,
+            dim(self.kv_heads)?,
+        );
+        let kv_width = self.kv_heads * head;
+        let parts = split_last(op, qkv, &[self.width, kv_width, kv_width])?;
+        let rotate = |op: &mut OpBuilder<'_>, part: &Value, heads| {
+            let z = unsqueeze(op, part, &[0])?;
+            let z = Rotary::apply_phases(op, &z, cos, sin, heads, d, RotaryLayout::SplitHalves)?;
+            round_source(op, z, self.dtype)
+        };
+        let to_heads = |op: &mut OpBuilder<'_>, z: &Value, heads| {
+            let z = op.reshape_to(z, &[-1, heads, d])?;
+            op.transpose(&z, &[1, 0, 2])
+        };
+        let q = rotate(op, &parts[0], self.heads)?;
+        let k = rotate(op, &parts[1], self.kv_heads)?;
+        let q = to_heads(op, &q, heads)?;
+        let mut k = to_heads(op, &k, kv_heads)?;
+        let mut v = to_heads(op, &parts[2], kv_heads)?;
+        if let Some(ids) = &self.group_ids {
+            k = gather(op, &k, ids.into(), 0)?;
+            v = gather(op, &v, ids.into(), 0)?;
+        }
+        let k = op.transpose(&k, &[0, 2, 1])?;
+        let score = op.matmul(&q, &k)?;
+        let score = round_source(op, score, self.dtype)?;
+        let scale = (head as f64).sqrt().recip() as f32;
+        let score = op.onnx("Mul", &[(&score).into(), scale.into()], &[])?;
+        let score = round_source(op, score, self.dtype)?;
+        let score = op.onnx(
+            "Where",
+            &[keep.into(), (&score).into(), f32::NEG_INFINITY.into()],
+            &[],
+        )?;
+        let prob = op.onnx(
+            "Softmax",
+            &[(&score).into()],
+            &[("axis", Attribute::Int(-1))],
+        )?;
+        let prob = round_source(op, prob, self.dtype)?;
+        let y = op.matmul(&prob, &v)?;
+        let y = round_source(op, y, self.dtype)?;
+        let y = op.transpose(&y, &[1, 0, 2])?;
+        op.reshape_to(&y, &[-1, h])
+    }
+}
+
+pub(super) fn same_segment(op: &mut OpBuilder<'_>, ids: &Value) -> Result<Value> {
+    let column = unsqueeze(op, ids, &[1])?;
+    op.onnx("Equal", &[(&column).into(), ids.into()], &[])
+}
+
 pub struct SegmentedAxialBlock {
     pub attention_norm: AxialRmsNorm,
     pub qkv: Linear,
@@ -57,7 +130,6 @@ impl SegmentedAxialTower {
             ));
         }
         let (h, d, g) = (dim(width)?, dim(head)?, dim(self.merger.group)?);
-        let kv_width = self.kv_heads * head;
         let mut graph = GraphBuilder::new(limits);
         let rows = graph.symbol("packed_patches")?;
         let merged = graph.symbol("merged_patches")?;
@@ -95,10 +167,6 @@ impl SegmentedAxialTower {
         let phase = op.reshape_to(&phase, &[1, -1, d / 2])?;
         let cos = op.unary("Cos", &phase)?;
         let sin = op.unary("Sin", &phase)?;
-        let same_segment = |op: &mut OpBuilder<'_>, ids: &Value| {
-            let column = unsqueeze(op, ids, &[1])?;
-            op.onnx("Equal", &[(&column).into(), ids.into()], &[])
-        };
         let frame_mask = self
             .blocks
             .iter()
@@ -119,6 +187,13 @@ impl SegmentedAxialTower {
             let ids = op.onnx("Range", &[0i64.into(), heads.into(), 1i64.into()], &[])?;
             Some(op.onnx("Div", &[(&ids).into(), (heads / kv_heads).into()], &[])?)
         };
+        let attention = PackedAttention {
+            width,
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            dtype,
+            group_ids,
+        };
         for (i, b) in self.blocks.iter().enumerate() {
             let keep = if b.windowed {
                 &window_mask
@@ -131,54 +206,7 @@ impl SegmentedAxialTower {
             x = op.with_scope(format!("blocks/{i}"), |op| {
                 let z = b.attention_norm.forward_source(op, x.clone(), dtype)?;
                 let qkv = linear_source(op, &b.qkv, z, dtype)?;
-                let parts = split_last(op, &qkv, &[width, kv_width, kv_width])?;
-                let rotate = |op: &mut OpBuilder<'_>, part: &Value, heads| {
-                    let z = unsqueeze(op, part, &[0])?;
-                    let z = Rotary::apply_phases(
-                        op,
-                        &z,
-                        &cos,
-                        &sin,
-                        heads,
-                        d,
-                        RotaryLayout::SplitHalves,
-                    )?;
-                    round_source(op, z, dtype)
-                };
-                let to_heads = |op: &mut OpBuilder<'_>, z: &Value, heads| {
-                    let z = op.reshape_to(z, &[-1, heads, d])?;
-                    op.transpose(&z, &[1, 0, 2])
-                };
-                let q = rotate(op, &parts[0], self.heads)?;
-                let k = rotate(op, &parts[1], self.kv_heads)?;
-                let q = to_heads(op, &q, heads)?;
-                let mut k = to_heads(op, &k, kv_heads)?;
-                let mut v = to_heads(op, &parts[2], kv_heads)?;
-                if let Some(ids) = &group_ids {
-                    k = gather(op, &k, ids.into(), 0)?;
-                    v = gather(op, &v, ids.into(), 0)?;
-                }
-                let k = op.transpose(&k, &[0, 2, 1])?;
-                let score = op.matmul(&q, &k)?;
-                let score = round_source(op, score, dtype)?;
-                let scale = (head as f64).sqrt().recip() as f32;
-                let score = op.onnx("Mul", &[(&score).into(), scale.into()], &[])?;
-                let score = round_source(op, score, dtype)?;
-                let score = op.onnx(
-                    "Where",
-                    &[keep.into(), (&score).into(), f32::NEG_INFINITY.into()],
-                    &[],
-                )?;
-                let prob = op.onnx(
-                    "Softmax",
-                    &[(&score).into()],
-                    &[("axis", Attribute::Int(-1))],
-                )?;
-                let prob = round_source(op, prob, dtype)?;
-                let y = op.matmul(&prob, &v)?;
-                let y = round_source(op, y, dtype)?;
-                let y = op.transpose(&y, &[1, 0, 2])?;
-                let y = op.reshape_to(&y, &[-1, h])?;
+                let y = attention.forward(op, &qkv, &cos, &sin, keep)?;
                 let y = linear_source(op, &b.attention_out, y, dtype)?;
                 let x = op.add(&x, &y)?;
                 let x = round_source(op, x, dtype)?;
