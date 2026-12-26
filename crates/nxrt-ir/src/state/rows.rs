@@ -350,6 +350,12 @@ impl KvRowRegion {
         self.queries.len()
     }
 
+    /// Logical query sources in context output order. Equal names in a
+    /// region denote one binding even when the readers use different rules.
+    pub fn reader_queries(&self) -> impl Iterator<Item = &str> + '_ {
+        self.queries.iter().map(|q| q.query.as_str())
+    }
+
     /// One requirement per context output. A provider must implement the
     /// complete set, including any reduced score outputs.
     pub fn reader_options(&self) -> impl Iterator<Item = KvReaderOptions> + '_ {

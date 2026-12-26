@@ -9,7 +9,7 @@ use nxrt_ep_api::{
 use nxrt_ir::{DeviceId, DeviceType, Node, NodeId, Shape, TensorLayout};
 use nxrt_session::state::StateHandle;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Fault {
     Decline,
     Compile,
@@ -18,7 +18,7 @@ enum Fault {
     QueryWidth,
     MissingAccess,
     Duplicate,
-    SecondTensorRead,
+    SecondTensorRead(Arc<std::sync::atomic::AtomicUsize>),
     NoInventory,
     Rewrite(fn(&mut nxrt_ir::Graph)),
 }
@@ -104,8 +104,12 @@ impl ExecutionProvider for Mock {
         opset: u64,
     ) -> EpResult<Box<dyn Kernel>> {
         let kernel = self.inner.get_kernel(op, shapes, opset)?;
-        if op.op_type == "Attention" && matches!(self.fault, Fault::SecondTensorRead) {
-            return Ok(Box::new(FailSecondRead(kernel, Default::default())));
+        // A reader can be another launch of this kernel or another
+        // Attention node in the same graph. Count both in the same domain.
+        if op.op_type == "Attention"
+            && let Fault::SecondTensorRead(calls) = &self.fault
+        {
+            return Ok(Box::new(FailSecondRead(kernel, calls.clone())));
         }
         Ok(kernel)
     }
@@ -160,7 +164,7 @@ impl StateCompiler<KvRowRegion> for Mock {
         if let Some(pause) = &self.pause {
             return Ok(Box::new(pause.clone()));
         }
-        match self.fault {
+        match self.fault.clone() {
             Fault::Decline => panic!("declined profile reached compile"),
             Fault::Compile => Err(EpError::KernelFailed("injected compile failure".into())),
             f => Ok(Box::new(f)),
@@ -281,7 +285,7 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
         Fault::MissingAccess,
         Fault::Duplicate,
     ] {
-        ep.fault = fault;
+        ep.fault = fault.clone();
         let plan = PagedKvStep::new(
             StateProgram::select(proof(), &[&ep, &cpu])?
                 .program
@@ -617,7 +621,7 @@ pub(super) fn fail_after_append(
     Ok(StateProgram::select(proof, &[&ep])?.program.unwrap())
 }
 
-struct FailSecondRead(Box<dyn Kernel>, std::sync::atomic::AtomicUsize);
+struct FailSecondRead(Box<dyn Kernel>, Arc<std::sync::atomic::AtomicUsize>);
 
 impl Kernel for FailSecondRead {
     fn execute(
@@ -656,7 +660,7 @@ fn order(fault: Fault) -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
 pub(super) fn fail_second_tensor_read() -> anyhow::Result<Arc<dyn ExecutionProvider>> {
     Ok(Arc::new(Mock {
         inner: CpuExecutionProvider::new()?,
-        fault: Fault::SecondTensorRead,
+        fault: Fault::SecondTensorRead(Default::default()),
         fail_upload: None,
         pause: None,
     }))

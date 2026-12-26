@@ -28,7 +28,8 @@ fn setup_reader(
         batch: queries,
         ..LAYOUT
     };
-    let limit = 1920 + 120 * queries;
+    // Per row: two Q, two contexts, one table row, one mask and one length.
+    let limit = 1920 + (2 * 32 + 2 * 48 + 8 + 32 + 8) * queries;
     let cache = PagedKvCache::new_with_layer_tensor_configs(
         16,
         KvDType::F32,
@@ -194,9 +195,14 @@ fn exercise_dispatch(
             stats["blocks"].host_upload_bytes,
             16 + changes.index_bytes as u64
         );
-        assert_eq!(stats["q"].host_upload_bytes, 4 * 64);
-        assert_eq!(stats["mask"].host_upload_bytes, 4 * 64);
-        assert_eq!(stats["context"].host_download_bytes, 4 * 96);
+        for name in ["q", "q1"] {
+            assert_eq!(stats[name].host_upload_bytes, 2 * 64);
+        }
+        assert_eq!(stats["mask"].host_upload_bytes, 2 * 64);
+        assert_eq!(stats["lengths"].host_upload_bytes, 2 * 16);
+        for name in ["context", "context1"] {
+            assert_eq!(stats[name].host_download_bytes, 2 * 96);
+        }
         assert!(reader.capture_decline().is_some() || reader.captured_segments() > 0);
     } else {
         assert_eq!(reader.binding_transfers().count(), 0);
@@ -322,17 +328,35 @@ fn check_routed_reader(builder: nxrt_session::SessionBuilder) -> anyhow::Result<
 
 #[test]
 fn second_reader_failure_retires_both_private_forks_and_allows_retry() -> anyhow::Result<()> {
-    exercise_failure(false)?;
-    exercise_failure(true)
+    exercise_failure(false, false)?;
+    exercise_failure(true, false)
 }
 
-fn exercise_failure(bound: bool) -> anyhow::Result<()> {
+#[test]
+fn failure_inside_a_multi_output_graph_publishes_neither_context_nor_state() -> anyhow::Result<()> {
+    exercise_failure(false, true)?;
+    exercise_failure(true, true)
+}
+
+fn exercise_failure(bound: bool, mixed: bool) -> anyhow::Result<()> {
     let (store, cpu) = setup()?;
     let a = store.start()?;
     append(&cpu, &a, 1.)?;
     let b = a.pin()?.fork();
     let versions = [a.version()?, b.version()?];
-    let graph = fixture_with_geometry(64, 2)?;
+    let mut graph = fixture_with_geometry(64, 2)?;
+    if mixed {
+        let reader = graph
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Attention")
+            .unwrap()
+            .id();
+        graph
+            .node_mut(reader)
+            .attributes_mut()
+            .insert("scale".into(), Attribute::Float(0.25));
+    }
     let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
     let builder = InferenceSession::builder()
         .execution_provider(super::super::negotiation::fail_second_tensor_read()?);
@@ -351,6 +375,7 @@ fn exercise_failure(bound: bool) -> anyhow::Result<()> {
     ];
     let feed = KvRowInputs::unmasked(&rows);
     let batch = || vec![(reserve(&a), feed), (reserve(&b), feed)];
+    assert_eq!(session.graph().outputs().len(), if mixed { 2 } else { 1 });
     let err = session
         .stage(batch())
         .err()
