@@ -336,8 +336,7 @@ fn plan_ordered_with_host_compiler_forks(
         // ordinary live-function discovery.
         return Ok(None);
     }
-    // Before reaching the first fork, discovery uses the same installed
-    // providers and retained regions as the ordinary ordered pass.
+    // Keep the exact installed registrations when discovery needed no fork.
     match bind_discovered_host_cover(
         graph,
         regions,
