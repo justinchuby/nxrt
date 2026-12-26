@@ -1,5 +1,6 @@
 use super::{
     geometry::{linear, norm},
+    pyramid::PyramidConfig,
     tracker_prompts::{Sam3TrackerSparsePrompts, bind_image_fourier, read_prompt_config},
 };
 use crate::{
@@ -148,6 +149,91 @@ pub fn import_sam3_tracker_sparse_mask_checkpoint(
         graph: artifact.into_parts().0,
         weights,
         width: prompts.width,
+        mask_candidates,
+    })
+}
+
+pub struct ImportedSam3TrackerImageMasks {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub image_shape: [usize; 3],
+    pub prompt_image_side: usize,
+    pub mask_candidates: usize,
+}
+
+/// Import first-frame SAM3 Tracker masks from normalized NCHW `pixel_values`
+/// and pixel-space point or box prompts. Prompt coordinates use the tracker
+/// prompt encoder's `prompt_image_side`. No input mask or temporal state is used.
+pub fn import_sam3_tracker_image_masks_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: Sam3TrackerSparsePrompts,
+    multimask_output: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerImageMasks> {
+    #[derive(Deserialize)]
+    struct VisionSizes {
+        backbone_feature_sizes: Option<Vec<[usize; 2]>>,
+    }
+    #[derive(Deserialize)]
+    struct ImageConfig {
+        vision_config: Option<VisionSizes>,
+    }
+    let bytes = vision_config(directory, options)?;
+    let config = read_config(&bytes)?;
+    let prompts = read_prompt_config(&bytes)?;
+    let vision = PyramidConfig::read(&bytes)?;
+    let sizes = serde_json::from_slice::<ImageConfig>(&bytes)
+        .context("read tracker image feature sizes")?
+        .vision_config
+        .and_then(|c| c.backbone_feature_sizes)
+        .unwrap_or_else(|| vec![[288; 2], [144; 2], [72; 2]]);
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let pyramid = vision.bind(&source)?;
+    let prompts = prompts.bind_sparse(&source)?;
+    let levels: &[_; 3] = pyramid.levels.as_slice().try_into()
+        .context("tracker pixel decoding requires exactly three pyramid levels ordered 4x, 2x, then 1x relative to the prompt grid")?;
+    let image_shape = pyramid.tower.stem.image;
+    let patch_grid = image_shape[1] / pyramid.tower.stem.patch.get();
+    let actual_sizes = levels
+        .iter()
+        .map(|level| Ok([level.output_side(patch_grid)?; 2]))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        sizes == actual_sizes && pyramid.width == prompts.width,
+        "tracker declares feature sizes {sizes:?}, but its pyramid produces {actual_sizes:?} with width {} (prompt width {}); use a matching checkpoint",
+        pyramid.width,
+        prompts.width
+    );
+    let image_fourier = bind_image_fourier(&source, prompts.width)?;
+    let prefix = decoder_namespace(&source)?
+        .strip_suffix("mask_decoder.")
+        .context("resolve tracker no-memory weight namespace")?;
+    let key = format!("{prefix}no_memory_embedding");
+    let mut roles = Roles::new(&source, &key, Some(DataType::Float32))?;
+    let no_memory = roles.take_parameter(&key, &[1, 1, prompts.width])?;
+    let (decoder, selection, mask_candidates) =
+        config.bind_masks(&source, Some(multimask_output))?;
+    let graph = sparse_prompt_mask_pipeline::build_from_pixels(
+        (&pyramid.tower, levels),
+        &no_memory,
+        (&prompts, mode, &image_fourier),
+        &decoder,
+        selection,
+        options.graph_limits,
+    )
+    .context("compose SAM3 tracker first-frame image segmentation")?;
+    let (artifact, weights) = bind_component(
+        "sam3_tracker_image_masks",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3TrackerImageMasks {
+        graph: artifact.into_parts().0,
+        weights,
+        image_shape,
+        prompt_image_side: prompts.image_side,
         mask_candidates,
     })
 }
