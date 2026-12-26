@@ -16,6 +16,10 @@ pub struct TiledFp8Weight {
 }
 
 impl TiledFp8Weight {
+    pub(crate) fn shape(&self) -> [i64; 2] {
+        self.matrix
+    }
+
     /// `tile` is ordered `[weight_rows, weight_columns]`; the separate scale
     /// matrix uses those same axes, indexed by tile rather than element.
     pub fn new(weight: Parameter, scale: Parameter, tile: [NonZeroUsize; 2]) -> Result<Self> {
