@@ -65,7 +65,7 @@ impl PagedHistory {
     /// Keep this pin and use the same cut and chunk length for admission.
     /// Independently published steps each need a separate estimate.
     pub fn fork_cost(&self, cut: usize, append: NonZeroUsize) -> Result<PagedForkCost> {
-        let mut loan = self.store.borrow()?;
+        let loan = self.store.read()?;
         let cache = loan.cache();
         cache.validate_fork(self.sequence, cut)?;
         cache.validate_attention_cut(self.sequence, cut, 0, 0)?;

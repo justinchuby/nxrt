@@ -149,7 +149,7 @@ impl<C, I, R, F> SparsePagedLayers<'_, C, I, R, F> {
         history.trim(plan.direct())?;
         let bytes = Cell::new(0);
         if !plan.replay().is_empty() {
-            let mut loan = history.store.borrow()?;
+            let mut loan = history.store.write()?;
             let cache = loan.cache();
             for position in plan.replay() {
                 ticket.ensure_active()?;

@@ -110,7 +110,7 @@ impl BoundPools {
             !matches!(self.phase, Phase::Failed),
             "paged reader execution failed previously, rebuild the bound reader before retrying"
         );
-        let mut loan = store.borrow()?;
+        let loan = store.read()?;
         let cache = loan.cache();
         let plan = index_plan(store, cache, layout, inputs)?;
         let placement = Placement::build(cache, &plan, layout, self.resident.as_deref())?;

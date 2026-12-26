@@ -94,7 +94,7 @@ impl PagedKvStore {
             "paged row dispatch needs one table row per query, set batch and queries to the total token count"
         );
         let (layer, size) = {
-            let mut loan = self.borrow()?;
+            let loan = self.read()?;
             let cache = loan.cache();
             (geometry(cache)?, cache.page_table.page_size)
         };
@@ -211,7 +211,7 @@ impl ReplicaRowSession {
     ) -> Result<(Vec<PendingPagedChunk>, ReplicaWrites)> {
         let total = self.reader.layout.queries;
         let store = PagedKvStore(self.reader.store.upgrade().ok_or(StateConflict::Foreign)?);
-        let mut loan = store.borrow()?;
+        let mut loan = store.write()?;
         let cache = loan.cache();
         let capacity = self.reader.mask.shape[3];
         let mut rows = Vec::new();
