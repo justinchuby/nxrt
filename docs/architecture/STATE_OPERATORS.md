@@ -435,6 +435,16 @@ its private successor. The [three-layer test](../../crates/nxrt-engine/tests/sta
 alternates recognized tensor and native sessions and counts transfers at
 the store boundary.
 
+For raw invocations, sample `PagedKvStore::invocation_bytes_read()` before
+and after a synchronous call on an isolated pool. It counts FP32 bytes
+lent to the provider, including repeated reads by different heads. Each
+loan contributes once on return, even if a later stage fails. Concurrent
+calls sharing the pool contribute to the same cumulative counter. Other
+staging APIs report their own `bytes_read`. Track page copies separately
+with `KvTelemetry::page_traffic()`. The
+[32K decode check](../validation/state-kv/README.md#paged-decode-at-a-32k-boundary)
+also observes allocator requests during the whole invocation.
+
 ### Sharing a history with a standard ONNX graph
 
 Suppose one session appends to an opaque KVCache and another model exposes

@@ -145,10 +145,13 @@ fn late_tensor_error_releases_private_append_and_allows_retry() -> anyhow::Resul
         let ticket = head.reserve(base.version())?;
         let receipt = ticket.receipt();
         let which = Tensor::from_i64(&[], &[index])?;
+        let before = store.invocation_bytes_read();
         let attempt = bound.run(
             ticket,
             &[("hidden", &x), ("visible", &mask), ("index", &which)],
         );
+        // A failed downstream Gather cannot undo completed row borrows.
+        assert_eq!(store.invocation_bytes_read() - before, 2 * 2 * (2 + 2) * 4);
         if index == 4 {
             let err = attempt.err().expect("invalid Gather index");
             assert!(err.to_string().contains("out of range"), "{err:#}");
