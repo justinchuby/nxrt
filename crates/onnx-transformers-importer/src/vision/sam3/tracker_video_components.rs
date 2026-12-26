@@ -1,12 +1,15 @@
 use super::{
-    ImportedSam3TrackerFrameBank, ImportedSam3TrackerMaskDecoder,
+    ImportedSam3TrackerFrameBank, ImportedSam3TrackerMaskDecoder, ImportedSam3TrackerMaskOverride,
     ImportedSam3TrackerMemoryAttention, ImportedSam3TrackerMemoryEncoder,
     ImportedSam3TrackerPointerStage, ImportedSam3Vision, Sam3TrackerFrameSelector,
     Sam3TrackerSparsePrompts, import_sam3_tracker_frame_reader_checkpoint,
     import_sam3_tracker_frame_readout_checkpoint, import_sam3_tracker_frame_selector,
     import_sam3_tracker_frame_writer_checkpoint, import_sam3_tracker_memory_entry_checkpoint,
     import_sam3_tracker_pointer_packing_checkpoint,
-    import_sam3_tracker_video_initial_masks_checkpoint, import_sam3_tracker_video_masks_checkpoint,
+    import_sam3_tracker_video_initial_masks_checkpoint,
+    import_sam3_tracker_video_mask_feedback_checkpoint,
+    import_sam3_tracker_video_mask_override_checkpoint, import_sam3_tracker_video_masks_checkpoint,
+    import_sam3_tracker_video_override_pointer_gate_checkpoint,
     import_sam3_tracker_video_vision_checkpoint, tracker_memory_attention::import_attention_pair,
 };
 use crate::ImportOptions;
@@ -32,6 +35,44 @@ pub struct ImportedSam3TrackerVideoComponents {
     pub reader: ImportedSam3TrackerFrameBank,
     pub writer: ImportedSam3TrackerFrameBank,
     pub selector: Sam3TrackerFrameSelector,
+}
+
+/// Optional stages for initializing a video track from an external mask.
+/// Reuse `ImportedSam3TrackerVideoComponents::readout` to project the pointer
+/// decoder's selected token before applying `pointer_gate`.
+pub struct ImportedSam3TrackerVideoExternalMaskComponents {
+    pub prepare: ImportedSam3TrackerMaskOverride,
+    pub pointer_decoder: ImportedSam3TrackerMaskDecoder,
+    pub pointer_gate: ImportedSam3TrackerPointerStage,
+}
+
+/// Import the external mask preparation, mask-only multimask decoder, and
+/// pointer gate from one Tracker Video checkpoint.
+pub fn import_sam3_tracker_video_external_mask_components(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerVideoExternalMaskComponents> {
+    let prepare =
+        import_sam3_tracker_video_mask_override_checkpoint(directory, admission.clone(), options)?;
+    let pointer_decoder = import_sam3_tracker_video_mask_feedback_checkpoint(
+        directory,
+        admission.clone(),
+        None,
+        true,
+        options,
+    )?;
+    let pointer_gate =
+        import_sam3_tracker_video_override_pointer_gate_checkpoint(directory, admission, options)?;
+    ensure!(
+        pointer_decoder.width == pointer_gate.pointer_width,
+        "SAM3 Tracker Video external-mask decoder and pointer gate widths disagree; use the original matching tracker decoder and pointer configs"
+    );
+    Ok(ImportedSam3TrackerVideoExternalMaskComponents {
+        prepare,
+        pointer_decoder,
+        pointer_gate,
+    })
 }
 
 /// Import compatible tracker stages from one local video checkpoint.

@@ -350,7 +350,10 @@ pub use vision::sam3::{
     import_sam3_tracker_pointer_projection_checkpoint, import_sam3_tracker_prompts_checkpoint,
     import_sam3_tracker_video_override_pointer_gate_checkpoint,
 };
-pub use vision::sam3::{ImportedSam3TrackerVideoComponents, import_sam3_tracker_video_components};
+pub use vision::sam3::{
+    ImportedSam3TrackerVideoComponents, ImportedSam3TrackerVideoExternalMaskComponents,
+    import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_components,
+};
 pub use vision::sam3::{
     Sam3VideoAssociation, Sam3VideoAssociationDetection, Sam3VideoAssociationTrack,
     Sam3VideoAssociator, Sam3VideoDetection, Sam3VideoDetectionFilter,

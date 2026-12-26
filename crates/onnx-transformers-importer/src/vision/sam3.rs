@@ -40,7 +40,8 @@ mod tracker_memory_attention;
 mod tracker_pointers;
 mod tracker_video_components;
 pub use tracker_video_components::{
-    ImportedSam3TrackerVideoComponents, import_sam3_tracker_video_components,
+    ImportedSam3TrackerVideoComponents, ImportedSam3TrackerVideoExternalMaskComponents,
+    import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_components,
 };
 mod video_association;
 mod video_detections;

@@ -4,8 +4,8 @@ use nxrt_session::{
     state::{BundleOwner, InvocationSession, StateHandle, StateValue},
 };
 use onnx_transformers_importer::{
-    ImportedSam3TrackerVideoComponents, import_sam3_tracker_video_components,
-    import_sam3_tracker_video_override_pointer_gate_checkpoint,
+    ImportedSam3TrackerVideoComponents, ImportedSam3TrackerVideoExternalMaskComponents,
+    import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_components,
 };
 
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
@@ -216,23 +216,12 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             .named_initializer("detector_model.vision_encoder.neck.fpn_layers.0.proj2.bias")
             .is_none()
     );
-    let external =
-        import_sam3_tracker_video_mask_override_checkpoint(&path, admission.clone(), options)
-            .unwrap();
-    let external_masks = import_sam3_tracker_video_mask_feedback_checkpoint(
-        &path,
-        admission.clone(),
-        None,
-        true,
-        options,
-    )
-    .unwrap();
-    let gate = import_sam3_tracker_video_override_pointer_gate_checkpoint(
-        &path,
-        admission.clone(),
-        options,
-    )
-    .unwrap();
+    let ImportedSam3TrackerVideoExternalMaskComponents {
+        prepare: external,
+        pointer_decoder: external_masks,
+        pointer_gate: gate,
+    } = import_sam3_tracker_video_external_mask_components(&path, admission.clone(), options)
+        .unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(writer.graph.inputs().len(), 5);
     assert_eq!(writer.graph.outputs().len(), 1);
     let mut invalid = config;
