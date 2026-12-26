@@ -7,12 +7,12 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::keypoint_descriptor::DenseImageDescriptors;
+use nxrt_mobius::models::keypoint_descriptor::{DenseImageDescriptors, SparseImageDescriptors};
 use serde::Deserialize;
 use std::{path::Path, sync::Arc};
 
-pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("superpoint")
-    .with_explicit_component("import_superpoint_dense_checkpoint");
+pub(crate) const REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("superpoint").with_explicit_component("import_superpoint_checkpoint");
 
 #[derive(Deserialize)]
 struct Config {
@@ -23,6 +23,10 @@ struct Config {
     descriptor_decoder_dim: usize,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+    nms_radius: Option<i64>,
+    border_removal_distance: Option<i64>,
+    keypoint_threshold: Option<f32>,
+    max_keypoints: Option<i64>,
 }
 
 /// Import SuperPoint's dense maps before NMS and sparse descriptor sampling.
@@ -32,6 +36,25 @@ pub fn import_superpoint_dense_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    import_maps(directory, admission, options, false)
+}
+
+/// Import sparse SuperPoint keypoints and descriptors for a single prepared image.
+/// Returns relative `(x,y)` keypoints, scores, descriptors and an Int32 validity mask.
+pub fn import_superpoint_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    import_maps(directory, admission, options, true)
+}
+
+fn import_maps(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    sparse: bool,
 ) -> Result<(Graph, Arc<WeightStore>)> {
     let bytes = vision_config(directory, options)?;
     ensure!(
@@ -60,12 +83,36 @@ pub fn import_superpoint_dense_checkpoint(
             .is_none_or(|d| d == DataType::Float32),
         "SuperPoint dense maps require the original Float32 checkpoint; do not retype its tensors"
     );
+    let radius = cfg.nms_radius.unwrap_or(4);
+    let border = cfg.border_removal_distance.unwrap_or(4);
+    let threshold = cfg.keypoint_threshold.unwrap_or(0.005);
+    let cap = cfg.max_keypoints.unwrap_or(-1);
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let graph = bind_dense(cfg, &source)?
-        .build(options.graph_limits)
-        .context("build the SuperPoint dense score and descriptor maps")?;
+    let dense = bind_dense(cfg, &source)?;
+    let (graph, name) = if sparse {
+        let model = SparseImageDescriptors {
+            dense,
+            radius,
+            border,
+            threshold,
+            max_points: (cap >= 0).then_some(cap),
+        };
+        (
+            model
+                .build(options.graph_limits)
+                .context("build SuperPoint sparse keypoints and descriptors")?,
+            "superpoint",
+        )
+    } else {
+        (
+            dense
+                .build(options.graph_limits)
+                .context("build the SuperPoint dense score and descriptor maps")?,
+            "superpoint_dense",
+        )
+    };
     let (artifact, weights) = bind_component(
-        "superpoint_dense",
+        name,
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
