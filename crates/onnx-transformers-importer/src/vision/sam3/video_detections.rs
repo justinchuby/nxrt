@@ -27,16 +27,7 @@ pub fn import_sam3_video_detection_filter(
     directory: &Path,
     options: ImportOptions,
 ) -> Result<Sam3VideoDetectionFilter> {
-    let bytes = vision_config(directory, options)?;
-    ensure!(
-        checkpoint_identity(&bytes)?.model_type == "sam3_video",
-        "SAM3 Video detection filtering requires a Sam3VideoModel checkpoint"
-    );
-    let config: serde_json::Value =
-        serde_json::from_slice(&bytes).context("read SAM3 Video detection filter config")?;
-    check_config(&config, "sam3_video", "Sam3VideoModel")?;
-    let config: Config =
-        serde_json::from_value(config).context("read SAM3 Video detection thresholds")?;
+    let config: Config = read_video_policy(directory, options)?;
     let score_threshold = config.score_threshold_detection.unwrap_or(0.5);
     let nms_threshold = config.det_nms_thresh.unwrap_or(0.1);
     ensure!(
@@ -51,6 +42,21 @@ pub fn import_sam3_video_detection_filter(
         score_threshold,
         nms_threshold,
     })
+}
+
+pub(super) fn read_video_policy<T: serde::de::DeserializeOwned>(
+    directory: &Path,
+    options: ImportOptions,
+) -> Result<T> {
+    let bytes = vision_config(directory, options)?;
+    ensure!(
+        checkpoint_identity(&bytes)?.model_type == "sam3_video",
+        "SAM3 Video tracking policy requires a Sam3VideoModel checkpoint"
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&bytes).context("read SAM3 Video detection filter config")?;
+    check_config(&config, "sam3_video", "Sam3VideoModel")?;
+    serde_json::from_value(config).context("read SAM3 Video tracking policy")
 }
 
 impl Sam3VideoDetectionFilter {
@@ -105,7 +111,7 @@ impl Sam3VideoDetectionFilter {
     }
 }
 
-fn mask_overlap(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn mask_overlap(a: &[f32], b: &[f32]) -> f32 {
     let (mut intersection, mut union) = (0usize, 0usize);
     for (&a, &b) in a.iter().zip(b) {
         let (a, b) = (a > 0., b > 0.);

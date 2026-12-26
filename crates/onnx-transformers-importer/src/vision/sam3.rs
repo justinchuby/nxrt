@@ -38,6 +38,7 @@ mod tracker_mask_override;
 mod tracker_memory;
 mod tracker_memory_attention;
 mod tracker_pointers;
+mod video_association;
 mod video_detections;
 pub use tracker_frame_bank::{
     ImportedSam3TrackerFrameBank, import_sam3_tracker_frame_bank_checkpoint,
@@ -49,6 +50,10 @@ pub use tracker_frame_selection::{
 };
 pub use tracker_mask_override::{
     ImportedSam3TrackerMaskOverride, import_sam3_tracker_video_mask_override_checkpoint,
+};
+pub use video_association::{
+    Sam3VideoAssociation, Sam3VideoAssociationDetection, Sam3VideoAssociationTrack,
+    Sam3VideoAssociator, import_sam3_video_associator,
 };
 pub use video_detections::{
     Sam3VideoDetection, Sam3VideoDetectionFilter, import_sam3_video_detection_filter,
