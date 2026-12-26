@@ -832,6 +832,9 @@ using the prior occlusion times. Replace suppressed masks with logits of
 reconditioning, lifecycle, and occlusion for one frame. Start with a
 default `Sam3VideoFrameState`; publish its successor together with the
 matching frame-bank versions after running the planned updates.
+`Sam3VideoFramePlan::prepare_memory` prepares the batch for surviving
+existing tracks and records its row-to-object order and conditioning IDs.
+It leaves new-object initialization and state publication to the caller.
 After applying reconditioning and memory suppression, use
 `prepare_sam3_video_memory_masks` to apply the parent's per-prompt area
 rule and derive object score logits for the memory encoder.

@@ -4,11 +4,15 @@ use super::{
         import_sam3_video_associator,
     },
     video_lifecycle::{Sam3VideoLifecycle, Sam3VideoLifecycleState, import_sam3_video_lifecycle},
+    video_memory_masks::prepare_sam3_video_memory_masks,
     video_occlusion::{Sam3VideoOcclusionPolicy, import_sam3_video_occlusion_policy},
-    video_update::{Sam3VideoUpdatePlan, Sam3VideoUpdatePlanner, import_sam3_video_update_planner},
+    video_update::{
+        Sam3VideoReconditioningMask, Sam3VideoUpdatePlan, Sam3VideoUpdatePlanner,
+        import_sam3_video_update_planner,
+    },
 };
 use crate::ImportOptions;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
@@ -49,6 +53,101 @@ pub struct Sam3VideoFramePlan {
     pub hidden: BTreeSet<usize>,
     /// Replace these tracks' mask logits with `-10` before encoding memory.
     pub suppress_memory_masks: BTreeSet<usize>,
+}
+
+pub struct Sam3VideoMemoryBatch {
+    /// Existing objects in the supplied tracker order, excluding removed tracks.
+    pub object_ids: Vec<usize>,
+    /// Object-major logits, one raster per object.
+    pub mask_logits: Vec<f32>,
+    pub object_score_logits: Vec<f32>,
+    /// Mark these memory entries as conditioning frames when committing them.
+    pub reconditioned: BTreeSet<usize>,
+}
+
+impl Sam3VideoFramePlan {
+    /// Prepare a memory-encoder batch from the same tracks and detections
+    /// passed to the planner. Newly admitted objects use external-mask
+    /// initialization separately; hidden existing tracks still encode memory.
+    pub fn prepare_memory(
+        &self,
+        tracks: &[Sam3VideoAssociationTrack<'_>],
+        detections: &[Sam3VideoAssociationDetection<'_>],
+        pixels: NonZeroUsize,
+    ) -> Result<Sam3VideoMemoryBatch> {
+        let mut expected: BTreeSet<_> = self.next.lifecycle.active_ids().collect();
+        for object in &self.update.new_objects {
+            expected.remove(&object.object_id);
+        }
+        expected.extend(self.removed.iter().copied());
+        let mut object_ids = Vec::new();
+        let mut prompt_ids = Vec::new();
+        let mut mask_logits = Vec::new();
+        let mut reconditioned = BTreeSet::new();
+        for track in tracks {
+            let id = track.object_id;
+            ensure!(
+                expected.remove(&id),
+                "unexpected or duplicate memory track {id}; use the tracker inputs passed to the frame planner"
+            );
+            if self.removed.contains(&id) {
+                continue;
+            }
+            ensure!(
+                track.mask_logits.len() == pixels.get(),
+                "track {id} has {} logits; expected {pixels} on the common memory raster",
+                track.mask_logits.len()
+            );
+            object_ids.push(id);
+            prompt_ids.push(track.prompt_id);
+            let mask = match self.update.recondition.get(&id) {
+                Some(Sam3VideoReconditioningMask::Detection(index)) => {
+                    let detection = detections.get(*index)
+                        .with_context(|| format!("missing reconditioning detection {index} for track {id}; use the detections passed to the planner"))?;
+                    ensure!(
+                        detection.prompt_id == track.prompt_id
+                            && detection.mask_logits.len() == pixels.get(),
+                        "reconditioning detection {index} must share track {id}'s prompt and {pixels}-pixel raster"
+                    );
+                    ensure!(
+                        detection.mask_logits.iter().all(|x| !x.is_nan()),
+                        "reconditioning detection {index} contains NaN mask logits"
+                    );
+                    reconditioned.insert(id);
+                    mask_logits.extend(
+                        detection
+                            .mask_logits
+                            .iter()
+                            .map(|&x| if x >= 0.5 { 1. } else { 0. }),
+                    );
+                    continue;
+                }
+                Some(Sam3VideoReconditioningMask::Track) => {
+                    reconditioned.insert(id);
+                    // Reconditioning captures the original track mask before occlusion suppression.
+                    track.mask_logits
+                }
+                None if self.suppress_memory_masks.contains(&id) => {
+                    mask_logits.extend(std::iter::repeat_n(-10., pixels.get()));
+                    continue;
+                }
+                None => track.mask_logits,
+            };
+            mask_logits.extend_from_slice(mask);
+        }
+        ensure!(
+            expected.is_empty(),
+            "memory batch is missing planned track IDs {expected:?}"
+        );
+        let object_score_logits =
+            prepare_sam3_video_memory_masks(&mut mask_logits, &prompt_ids, pixels)?;
+        Ok(Sam3VideoMemoryBatch {
+            object_ids,
+            mask_logits,
+            object_score_logits,
+            reconditioned,
+        })
+    }
 }
 
 pub fn import_sam3_video_frame_planner(
@@ -191,5 +290,95 @@ mod tests {
         assert!(matched.hidden.is_empty());
         assert!(matched.update.recondition.contains_key(&0));
         assert!(planner.plan(&zero, second(&[])).is_err());
+    }
+
+    #[test]
+    fn sam3_video_frame_plan_wires_mask_sources_to_surviving_object_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"sam3_video","recondition_on_trk_masks":false,"high_iou_thresh":0.5,
+                "recondition_every_nth_frame":1,"hotstart_delay":2,"hotstart_dup_thresh":2,
+                "hotstart_unmatch_thresh":1}"#,
+        )
+        .unwrap();
+        let planner =
+            import_sam3_video_frame_planner(dir.path(), ImportOptions::default()).unwrap();
+        let pixels = NonZeroUsize::new(2).unwrap();
+        let detections = [
+            Sam3VideoAssociationDetection {
+                prompt_id: 7,
+                score: 0.95,
+                mask_logits: &[0.75, 0.25],
+            },
+            Sam3VideoAssociationDetection {
+                prompt_id: 8,
+                score: 0.95,
+                mask_logits: &[1., 1.],
+            },
+            Sam3VideoAssociationDetection {
+                prompt_id: 9,
+                score: 0.95,
+                mask_logits: &[1., 1.],
+            },
+        ];
+        let first = planner
+            .plan(
+                &Sam3VideoFrameState::default(),
+                Sam3VideoFrame {
+                    index: 0,
+                    reverse: false,
+                    streaming: false,
+                    pixels,
+                    detections: &detections,
+                    tracks: &[],
+                    tracker_scores: &BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        let tracks = [
+            Sam3VideoAssociationTrack {
+                object_id: 2,
+                prompt_id: 9,
+                mask_logits: &[0., -1.],
+            },
+            Sam3VideoAssociationTrack {
+                object_id: 1,
+                prompt_id: 8,
+                mask_logits: &[2., 3.],
+            },
+            Sam3VideoAssociationTrack {
+                object_id: 0,
+                prompt_id: 7,
+                mask_logits: &[2., 3.],
+            },
+        ];
+        let mut plan = planner
+            .plan(
+                &first.next,
+                Sam3VideoFrame {
+                    index: 1,
+                    reverse: false,
+                    streaming: false,
+                    pixels,
+                    detections: &detections[..1],
+                    tracks: &tracks,
+                    tracker_scores: &BTreeMap::from([(0, 2.), (1, 2.), (2, 2.)]),
+                },
+            )
+            .unwrap();
+        assert_eq!(plan.removed, BTreeSet::from([1]));
+        plan.suppress_memory_masks.insert(0);
+        let batch = plan
+            .prepare_memory(&tracks, &detections[..1], pixels)
+            .unwrap();
+        assert_eq!(batch.object_ids, [2, 0]);
+        assert_eq!(batch.mask_logits, [0., -1., 1., 0.]);
+        assert_eq!(batch.object_score_logits, [-10., 10.]);
+        assert_eq!(batch.reconditioned, BTreeSet::from([0]));
+        assert!(
+            plan.prepare_memory(&tracks[1..], &detections[..1], pixels)
+                .is_err()
+        );
     }
 }

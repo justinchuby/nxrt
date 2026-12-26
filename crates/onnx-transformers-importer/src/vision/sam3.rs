@@ -43,7 +43,7 @@ mod video_detections;
 mod video_frame_plan;
 pub use video_frame_plan::{
     Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
-    import_sam3_video_frame_planner,
+    Sam3VideoMemoryBatch, import_sam3_video_frame_planner,
 };
 mod video_lifecycle;
 mod video_memory_masks;
