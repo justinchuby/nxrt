@@ -8,9 +8,13 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
-    clipped_swiglu::ClippedSwiGlu, embedding::build_placeholder_embeddings,
-    head_gated_readout::HeadGatedReadout, normalized_qkv::NormalizedQkv,
-    ordered_experts::OrderedExperts, rms_lm_readout::build_rms_lm_readout,
+    clipped_swiglu::ClippedSwiGlu,
+    dense::WavelengthRamp,
+    embedding::build_placeholder_embeddings,
+    head_gated_readout::HeadGatedReadout,
+    normalized_qkv::{NormalizedQkv, SplitRotary},
+    ordered_experts::OrderedExperts,
+    rms_lm_readout::build_rms_lm_readout,
 };
 use nxrt_mobius::nn::{Linear, build_corrected_sigmoid_router};
 use serde::Deserialize;
@@ -54,8 +58,29 @@ struct Text {
     layer_types: Option<Vec<String>>,
     attention_other_setting: Option<SlidingAttention>,
     use_head_wise_attn_gate: Option<bool>,
+    rope_theta: Option<LayerValues<f64>>,
+    partial_rotary_factor: Option<f64>,
+    partial_rotary_factors: Option<Vec<f64>>,
+    rope_scaling: Option<RopeScaling>,
+    yarn_only_types: Option<Vec<String>>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LayerValues<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RopeScaling {
+    rope_type: String,
+    factor: f64,
+    original_max_position_embeddings: NonZeroUsize,
+    low_freq_factor: f64,
+    high_freq_factor: f64,
+}
 #[derive(Deserialize)]
 struct SlidingAttention {
     attention_type: Option<String>,
@@ -76,6 +101,27 @@ pub fn import_step3p7_qkv_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
     layer: usize,
+) -> Result<ImportedStep3p7Qkv> {
+    import_qkv(directory, admission, options, layer, false)
+}
+
+/// Import normalized QKV and apply layer-specific RoPE. Pass Int64
+/// `position_ids` alongside `hidden_states`. V is unrotated.
+pub fn import_step3p7_rotary_qkv_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+) -> Result<ImportedStep3p7Qkv> {
+    import_qkv(directory, admission, options, layer, true)
+}
+
+fn import_qkv(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+    rotate: bool,
 ) -> Result<ImportedStep3p7Qkv> {
     ensure!(
         options.context_limit.is_none(),
@@ -129,7 +175,7 @@ pub fn import_step3p7_qkv_checkpoint(
         "Step3.7 QKV requires original biasless projections and RMS scales"
     );
     let dtype = roles.dtype;
-    let graph = NormalizedQkv::new(
+    let qkv = NormalizedQkv::new(
         [
             roles.take_parameter(keys[0], &[q, hidden])?,
             roles.take_parameter(keys[1], &[kv, hidden])?,
@@ -143,9 +189,16 @@ pub fn import_step3p7_qkv_checkpoint(
         text.rms_norm_eps.unwrap_or(1e-5),
         1.,
         dtype,
-    )?
-    .build(options.graph_limits)
-    .context("build Step3.7 QKV projection and head normalization")?;
+    )?;
+    let graph = if rotate {
+        qkv.build_with_rotary(
+            &text.rotary(layer, width, local.is_some())?,
+            options.graph_limits,
+        )
+    } else {
+        qkv.build(options.graph_limits)
+    }
+    .context("build Step3.7 QKV projection, head normalization and optional rotary")?;
     let (artifact, weights) = bind_component(
         "step3p7_qkv",
         crate::ComponentArtifact::from_graph(graph),
@@ -231,6 +284,76 @@ pub fn import_step3p7_attention_readout_checkpoint(
 }
 
 impl Text {
+    fn rotary(&self, layer: usize, head: NonZeroUsize, local: bool) -> Result<SplitRotary> {
+        let depth = self
+            .num_hidden_layers
+            .context("Step3.7 rotary requires num_hidden_layers")?
+            .get();
+        let theta = match self.rope_theta.as_ref() {
+            None => 10_000.,
+            Some(LayerValues::One(theta)) => *theta,
+            Some(LayerValues::Many(values)) => {
+                ensure!(
+                    values.len() == depth,
+                    "Step3.7 rope_theta must contain {depth} entries"
+                );
+                values[layer]
+            }
+        };
+        let fraction = if let Some(values) = &self.partial_rotary_factors {
+            ensure!(
+                values.len() == depth,
+                "Step3.7 partial_rotary_factors must contain {depth} entries"
+            );
+            values[layer]
+        } else {
+            self.partial_rotary_factor.unwrap_or(1.)
+        };
+        let width = (head.get() as f64 * fraction) as usize;
+        ensure!(
+            theta.is_finite()
+                && theta > 0.
+                && fraction.is_finite()
+                && fraction > 0.
+                && fraction <= 1.
+                && width > 0
+                && width.is_multiple_of(2),
+            "Step3.7 layer {layer} needs positive finite theta and a positive even rotary width within head width {head}"
+        );
+        let kind = if local {
+            "sliding_attention"
+        } else {
+            "full_attention"
+        };
+        let scaled = self
+            .yarn_only_types
+            .as_ref()
+            .is_none_or(|types| types.is_empty() || types.iter().any(|t| t == kind));
+        let ramp = self
+            .rope_scaling
+            .as_ref()
+            .filter(|_| scaled)
+            .map(|r| {
+                ensure!(
+                    r.rope_type == "llama3",
+                    "Step3.7 rotary scaling requires llama3, got {:?}",
+                    r.rope_type
+                );
+                Ok(WavelengthRamp::new(
+                    r.original_max_position_embeddings,
+                    r.low_freq_factor,
+                    r.high_freq_factor,
+                    r.factor,
+                )?)
+            })
+            .transpose()?;
+        Ok(SplitRotary::new(
+            NonZeroUsize::new(width).context("Step3.7 rotary width must be positive")?,
+            theta,
+            ramp,
+        )?)
+    }
+
     fn head_geometry(
         &self,
         layer: usize,

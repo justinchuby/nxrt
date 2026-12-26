@@ -790,6 +790,8 @@ states and pre-gate attention context; it does not run attention or manage KV.
 `import_step3p7_qkv_checkpoint` projects normalized text states and applies
 per-head offset RMS to Q and K. Its `query`, `key`, and `value` outputs are
 checkpoint-dtype `[batch, tokens, heads, head_width]` tensors before rotary.
+`import_step3p7_rotary_qkv_checkpoint` also takes `position_ids` and applies the
+configured per-layer split-half RoPE to Q and K, leaving V unchanged.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as

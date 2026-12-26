@@ -1,10 +1,12 @@
 //! Biasless QKV projections with per-head offset RMS normalization.
+use super::dense::{Rotary, RotaryLayout, WavelengthRamp};
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Limits, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    models::grid_rotary_vision::round_source,
     nn::{Linear, Projection3, ProjectionValues, RmsNorm},
 };
-use nxrt_ir::{DataType, Graph};
+use nxrt_ir::{Attribute, DataType, Graph};
 use std::num::NonZeroUsize;
 
 pub struct NormalizedQkv {
@@ -13,6 +15,84 @@ pub struct NormalizedQkv {
     key_norm: RmsNorm,
     head_width: i64,
     dtype: DataType,
+}
+
+pub struct SplitRotary {
+    rotary: Rotary,
+    width: i64,
+}
+
+impl SplitRotary {
+    pub fn new(width: NonZeroUsize, theta: f64, ramp: Option<WavelengthRamp>) -> Result<Self> {
+        let w = width.get();
+        let rotary = if let Some(ramp) = ramp {
+            Rotary::new_wavelength_ramp(w, theta, 1., RotaryLayout::SplitHalves, ramp, 1.)?
+        } else {
+            Rotary::new(w, theta, 1., RotaryLayout::SplitHalves, None, 1.)?
+        };
+        Ok(Self {
+            rotary,
+            width: i64::try_from(w).map_err(|_| {
+                MobiusError::InvalidArgument("split rotary width exceeds Int64".into())
+            })?,
+        })
+    }
+
+    pub fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        p: ProjectionValues,
+        positions: &Value,
+        dtype: DataType,
+    ) -> Result<ProjectionValues> {
+        let (cos, sin) = self.rotary.phases(op, positions)?;
+        let mut phase = |x| {
+            let x = round_source(op, x, dtype)?;
+            op.onnx("Unsqueeze", &[(&x).into(), Input::Ints(&[2])], &[])
+        };
+        let cos = phase(cos)?;
+        let sin = phase(sin)?;
+        let mut rotate = |x: Value| {
+            let x = op.cast(&x, DataType::Float32)?;
+            let slice = |op: &mut OpBuilder<'_>, start, end| {
+                op.onnx(
+                    "Slice",
+                    &[
+                        (&x).into(),
+                        Input::Ints(&[start]),
+                        Input::Ints(&[end]),
+                        Input::Ints(&[-1]),
+                    ],
+                    &[],
+                )
+            };
+            let half = self.width / 2;
+            let left = slice(op, 0, half)?;
+            let right = slice(op, half, self.width)?;
+            let tail = slice(op, self.width, i64::MAX)?;
+            let mut product = |a: &Value, b: &Value| {
+                let x = op.mul(a, b)?;
+                round_source(op, x, dtype)
+            };
+            let lc = product(&left, &cos)?;
+            let rs = product(&right, &sin)?;
+            let rc = product(&right, &cos)?;
+            let ls = product(&left, &sin)?;
+            let left = op.sub(&lc, &rs)?;
+            let right = op.add(&rc, &ls)?;
+            let x = op.onnx(
+                "Concat",
+                &[(&left).into(), (&right).into(), (&tail).into()],
+                &[("axis", Attribute::Int(-1))],
+            )?;
+            op.cast(&x, dtype)
+        };
+        Ok(ProjectionValues {
+            query: rotate(p.query)?,
+            key: rotate(p.key)?,
+            value: p.value,
+        })
+    }
 }
 
 impl NormalizedQkv {
@@ -75,6 +155,19 @@ impl NormalizedQkv {
     }
 
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        self.build_graph(None, limits)
+    }
+
+    pub fn build_with_rotary(&self, rotary: &SplitRotary, limits: Limits) -> Result<Graph> {
+        if rotary.width > self.head_width {
+            return Err(MobiusError::InvalidArgument(
+                "split rotary width exceeds projected head width".into(),
+            ));
+        }
+        self.build_graph(Some(rotary), limits)
+    }
+
+    fn build_graph(&self, rotary: Option<&SplitRotary>, limits: Limits) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
         let tokens = graph.symbol("tokens")?;
@@ -83,7 +176,16 @@ impl NormalizedQkv {
             self.dtype,
             vec![batch, tokens, self.projection.input_width().into()],
         )?;
-        let p = self.forward(&mut graph.ops(), x)?;
+        let positions = rotary
+            .map(|_| graph.input("position_ids", DataType::Int64, vec![batch, tokens]))
+            .transpose()?;
+        let op = &mut graph.ops();
+        let p = self.forward(op, x)?;
+        let p = if let Some((rotary, positions)) = rotary.zip(positions) {
+            rotary.forward(op, p, &positions, self.dtype)?
+        } else {
+            p
+        };
         graph.output("query", &p.query)?;
         graph.output("key", &p.key)?;
         graph.output("value", &p.value)?;
