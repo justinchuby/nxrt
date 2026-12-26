@@ -1,6 +1,7 @@
+use super::ImageFamily;
 use crate::{
     ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
-    open_checkpoint_weights, resolver::checkpoint_identity, vision::vision_config,
+    open_checkpoint_weights, vision::vision_config,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
@@ -115,23 +116,25 @@ impl Geometry {
 }
 
 pub(super) fn read_geometry(bytes: &[u8]) -> Result<Geometry> {
-    ensure!(
-        checkpoint_identity(bytes)?.model_type == "sam3",
-        "SAM3 geometry requires a full built-in Sam3Model checkpoint"
-    );
+    let family = ImageFamily::read(bytes)?;
+    let geometry_type = match family {
+        ImageFamily::Standard => "sam3_geometry_encoder",
+        ImageFamily::LiteText => "sam3_lite_text_geometry_encoder",
+    };
     let config: Config = serde_json::from_slice(bytes).context("read SAM3 geometry config")?;
     let geometry = config.geometry_encoder_config.unwrap_or_default();
     ensure!(
         config
             .architectures
             .as_deref()
-            .is_none_or(|a| matches!(a,[n] if n == "Sam3Model"))
+            .is_none_or(|a| matches!(a,[n] if n == family.architecture()))
             && geometry
                 .model_type
                 .as_deref()
-                .is_none_or(|m| m == "sam3_geometry_encoder")
+                .is_none_or(|m| m == geometry_type)
             && geometry.auto_map.is_none(),
-        "SAM3 box embedding requires built-in Sam3Model and geometry configs without custom code"
+        "SAM3 box embedding requires built-in {} and {geometry_type} configs without custom code",
+        family.architecture()
     );
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     ensure!(

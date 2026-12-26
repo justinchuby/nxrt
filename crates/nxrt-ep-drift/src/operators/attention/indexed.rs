@@ -15,6 +15,7 @@ pub(crate) struct Plan {
     geometry: [i32; 16],
     mask: Option<[i32; 4]>,
     pages: Pages,
+    external_cache: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -50,7 +51,7 @@ impl Plan {
             mask: self.mask.is_some(),
             has_past: false,
             past: 0,
-            external_cache: false,
+            external_cache: self.external_cache,
             cache_length: self.geometry[4],
             pages: Some(self.pages),
         }))
@@ -173,7 +174,7 @@ fn group(g: &Graph, n: &Node) -> Option<(Vec<NodeId>, Node)> {
     let &[Some(q), Some(k), Some(v), ..] = n.inputs() else {
         return None;
     };
-    if spec.present || spec.has_past || spec.external_cache || spec.data_rank()? != 4 {
+    if spec.present || spec.has_past || spec.data_rank()? != 4 {
         return None;
     }
     let k = read(g, k)?;
@@ -199,6 +200,14 @@ fn group(g: &Graph, n: &Node) -> Option<(Vec<NodeId>, Node)> {
         inputs.push(shape(g, mask, dtype)?);
         ports.push(mask);
     }
+    // Geometry consumes ONNX positions. The fused kernel binds the
+    // present operands only, in shader order Q,K,V,[mask],[lengths],table.
+    if spec.external_cache {
+        let lengths = n.inputs()[6]?;
+        inputs.resize(6, Vec::new());
+        inputs.push(shape(g, lengths, DataType::Int64)?);
+        ports.push(lengths);
+    }
     let attention = spec.geometry(&inputs)?;
     let output = n.outputs()[0]?;
     let result = shape(g, output, DataType::Float32)?;
@@ -213,6 +222,9 @@ fn group(g: &Graph, n: &Node) -> Option<(Vec<NodeId>, Node)> {
         columns: table[1] as i32,
         boolean_mask,
     };
+    if spec.external_cache {
+        inputs.drain(3 + usize::from(spec.mask_present)..6);
+    }
     inputs[1] = k.physical;
     inputs[2] = v.physical;
     inputs.push(table);
@@ -231,6 +243,7 @@ fn group(g: &Graph, n: &Node) -> Option<(Vec<NodeId>, Node)> {
         geometry,
         mask,
         pages,
+        external_cache: spec.external_cache,
     }));
     let mut nodes = k.nodes;
     nodes.extend(v.nodes);
@@ -438,6 +451,42 @@ mod tests {
     }
 
     #[test]
+    fn indexed_lengths_require_one_int64_per_batch_member() {
+        for (dtype, count) in [
+            (DataType::Int64, 2),
+            (DataType::Int64, 1),
+            (DataType::Int32, 2),
+        ] {
+            for masked in [true, false] {
+                let mut g = graph();
+                let id = g.value(g.outputs()[0]).producer().unwrap();
+                let mut inputs = g.node(id).inputs().to_vec();
+                inputs.resize(6, None);
+                if masked {
+                    let mask = g.create_value(DataType::Bool, static_shape([2, 1, 1, 6]));
+                    g.add_input(mask);
+                    inputs[3] = Some(mask);
+                }
+                let lengths = g.create_value(dtype, static_shape([count]));
+                g.add_input(lengths);
+                inputs.push(Some(lengths));
+                g.set_node_inputs(id, inputs);
+                rewrite(&mut g);
+                if dtype == DataType::Int64 && count == 2 {
+                    assert_eq!(g.num_nodes(), 1);
+                    let n = g.nodes().values().next().unwrap();
+                    let plan = Plan::resolve(&g, n).unwrap();
+                    assert!(plan.external_cache);
+                    assert_eq!(plan.inputs.len(), 5 + usize::from(masked));
+                    assert_eq!(n.inputs()[3 + usize::from(masked)], Some(lengths));
+                } else {
+                    assert_eq!(g.node(id).op_type, "Attention");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn preserve_observable_or_unproven_reads() {
         for case in 0..7 {
             let mut g = graph();
@@ -515,7 +564,21 @@ mod tests {
     fn metal_rebinds_across_invalid_and_negative_tables() -> Result<()> {
         let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
         let backend = Arc::new(Backend::load(&path)?);
+        check_rebinding(backend.clone(), false)?;
+        check_rebinding(backend, true)
+    }
+
+    fn check_rebinding(backend: Arc<Backend>, external: bool) -> Result<()> {
         let mut g = graph();
+        if external {
+            let id = g.value(g.outputs()[0]).producer().unwrap();
+            let mut inputs = g.node(id).inputs().to_vec();
+            inputs.resize(6, None);
+            let lengths = g.create_value(DataType::Int64, static_shape([2]));
+            g.add_input(lengths);
+            inputs.push(Some(lengths));
+            g.set_node_inputs(id, inputs);
+        }
         rewrite(&mut g);
         let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
         let kernel = plan.prepare(backend)?;
@@ -523,33 +586,43 @@ mod tests {
         let k = [1_f32; 24];
         let v: Vec<_> = (0..6).flat_map(|x| [x as f32, 1., -1.]).collect();
         let host = DeviceId::cpu();
-        let run = |blocks: &[i32; 6]| -> Result<[f32; 12]> {
+        let run = |blocks: &[i32; 6], lengths: [i64; 2]| -> Result<[f32; 12]> {
             let mut out = [f32::NAN; 12];
+            let mut inputs = vec![
+                TensorView::new(
+                    DevicePtr(q.as_ptr().cast()),
+                    DataType::Float32,
+                    &[2, 2, 1, 4],
+                    &[8, 4, 4, 1],
+                    host,
+                ),
+                TensorView::new(
+                    DevicePtr(k.as_ptr().cast()),
+                    DataType::Float32,
+                    &[3, 2, 1, 4],
+                    &[8, 4, 4, 1],
+                    host,
+                ),
+                TensorView::new(
+                    DevicePtr(v.as_ptr().cast()),
+                    DataType::Float32,
+                    &[3, 2, 1, 3],
+                    &[6, 3, 3, 1],
+                    host,
+                ),
+            ];
+            if external {
+                inputs.push(TensorView::new(
+                    DevicePtr(lengths.as_ptr().cast()),
+                    DataType::Int64,
+                    &[2],
+                    &[1],
+                    host,
+                ));
+            }
+            inputs.push(table(blocks));
             kernel.execute(
-                &[
-                    TensorView::new(
-                        DevicePtr(q.as_ptr().cast()),
-                        DataType::Float32,
-                        &[2, 2, 1, 4],
-                        &[8, 4, 4, 1],
-                        host,
-                    ),
-                    TensorView::new(
-                        DevicePtr(k.as_ptr().cast()),
-                        DataType::Float32,
-                        &[3, 2, 1, 4],
-                        &[8, 4, 4, 1],
-                        host,
-                    ),
-                    TensorView::new(
-                        DevicePtr(v.as_ptr().cast()),
-                        DataType::Float32,
-                        &[3, 2, 1, 3],
-                        &[6, 3, 3, 1],
-                        host,
-                    ),
-                    table(blocks),
-                ],
+                &inputs,
                 &mut [TensorMut::new(
                     DevicePtrMut(out.as_mut_ptr().cast()),
                     DataType::Float32,
@@ -560,12 +633,24 @@ mod tests {
             )?;
             Ok(out)
         };
-        assert!(run(&[0, 0, 0, 1, 2, 3]).is_err());
+        assert!(run(&[0, 0, 0, 1, 2, 3], [6, 6]).is_err());
+        if external {
+            let blocks = [2, 0, 1, 1, 1, 1];
+            for invalid in [-1, 7] {
+                let err = run(&blocks, [2, invalid]).unwrap_err();
+                assert!(err.to_string().contains("nonpad_kv_seqlen[1]"));
+            }
+            let out = run(&blocks, [3, 1])?;
+            // First sequence sees values 4,5,0 and second sees only 2.
+            for (i, c) in out.chunks_exact(3).enumerate() {
+                assert!((c[0] - if i < 2 { 3. } else { 2. }).abs() < 1e-5, "{out:?}");
+            }
+        }
         for (blocks, means) in [
             ([-3, 0, 0, -1, 2, -1], [0.5, 4.5]),
             ([2, 0, 1, 1, 1, 1], [2.5, 2.5]),
         ] {
-            let out = run(&blocks)?;
+            let out = run(&blocks, [6, 6])?;
             for (i, chunk) in out.chunks_exact(3).enumerate() {
                 for (&x, y) in chunk.iter().zip([means[i / 2], 1., -1.]) {
                     assert!((x - y).abs() < 1e-5, "{out:?}");

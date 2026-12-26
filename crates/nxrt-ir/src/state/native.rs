@@ -65,7 +65,7 @@ impl KvPlan {
                     }
                     (next, versions[&past.anchor()].root)
                 }
-                KvOp::Attention { .. } => continue,
+                KvOp::Attention { .. } | KvOp::Read { .. } => continue,
             };
             for &id in state.ports() {
                 versions.insert(
@@ -290,7 +290,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
         }
         let malformed = || {
             error(format!(
-                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use KVAppend(state,K,V) or KVAttention(Q,state,mask?) with one output. Only KVAttention accepts visibility and score attributes",
+                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use KVRead(state) with two distinct FP32 outputs or KVAppend(state,K,V) or KVAttention(Q,state,mask?) returning context and optional scores. Only KVAttention accepts visibility and score attributes",
                 n.op_type
             ))
         };
@@ -301,10 +301,6 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
         {
             return Err(malformed());
         }
-        let [Some(output)] = n.outputs() else {
-            return Err(malformed());
-        };
-        let output = *output;
         let read = |value: ValueId| {
             if !versions.contains(&value) {
                 return Err(error(format!(
@@ -313,6 +309,26 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
                 )));
             }
             Ok(KvSource::Native(value))
+        };
+        if n.op_type == "KVRead" {
+            let ([Some(state)], [Some(k), Some(v)]) = (n.inputs(), n.outputs()) else {
+                return Err(malformed());
+            };
+            if k == v {
+                return Err(malformed());
+            }
+            ops.push(KvOp::Read {
+                state: read(*state)?,
+                outputs: [*k, *v],
+            });
+            continue;
+        }
+        let (output, scores) = match n.outputs() {
+            [Some(y)] => (*y, None),
+            [Some(y), Some(scores)] if n.op_type == "KVAttention" && y != scores => {
+                (*y, Some(*scores))
+            }
+            _ => return Err(malformed()),
         };
         let op = match (n.op_type.as_str(), n.inputs()) {
             ("KVAppend", [Some(parent), Some(k), Some(v)]) => {
@@ -329,12 +345,19 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
                 }
             }
             ("KVAttention", [Some(q), Some(state), tail @ ..]) if tail.len() <= 1 => {
+                let (options, mode) =
+                    KvAttentionOptions::parse(n).map_err(|reason| format!("{id:?} {reason}"))?;
+                if scores.is_none() && n.attributes.contains_key("qk_matmul_output_mode") {
+                    return Err(error(format!(
+                        "{id:?} qk_matmul_output_mode requires a second KVAttention output"
+                    )));
+                }
                 KvOp::Attention {
                     state: read(*state)?,
                     query: *q,
                     mask: tail.first().copied().flatten(),
-                    options: KvAttentionOptions::parse(n)
-                        .map_err(|reason| format!("{id:?} {reason}"))?,
+                    options,
+                    scores: scores.map(|s| (s, mode)),
                     output,
                 }
             }
@@ -430,6 +453,25 @@ fn resolve_geometry(
                         .reads_input = true;
                 }
                 (past, pair_dims(k, v))
+            }
+            KvOp::Read {
+                state,
+                outputs: [k, v],
+            } => {
+                let id = state.anchor();
+                let root = lineage[&id].root;
+                // Unlike attention, projecting an empty prefix is legal.
+                if id == root
+                    && [k, v]
+                        .iter()
+                        .any(|&port| dims(port)[2].as_static().is_some_and(|n| n > 0))
+                {
+                    geometry
+                        .get_mut(&root)
+                        .expect("validated input")
+                        .reads_input = true;
+                }
+                (id, pair_dims(k, v))
             }
             KvOp::Attention {
                 state,

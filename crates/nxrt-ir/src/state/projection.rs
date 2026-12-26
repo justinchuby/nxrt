@@ -2,17 +2,23 @@
 //! projection. Follow shape-preserving axes to a concrete public input.
 //! This proof grants no permission to remove or execute the producer.
 mod hidden;
+mod key_bias;
 mod rotary;
 use super::*;
 use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
 pub(super) use hidden::Origins;
+pub(super) use key_bias::per_key;
 
 #[derive(Debug, Clone)]
 pub(super) enum Projection {
-    Row(String),
+    Row {
+        input: String,
+        row_local: bool,
+    },
     Linear {
         input: String,
         shape: [Dim; 3],
+        row_local: bool,
     },
     Indices {
         input: String,
@@ -22,11 +28,28 @@ pub(super) enum Projection {
 }
 
 impl Projection {
+    /// Geometry alone does not prove prefix independence. Every data edge
+    /// must either be row-local from the feed or an immutable parameter.
+    pub(super) fn prefix_feed(&self) -> Option<(&str, usize)> {
+        match self {
+            Self::Row {
+                input,
+                row_local: true,
+            } => Some((input, 2)),
+            Self::Linear {
+                input,
+                row_local: true,
+                ..
+            } => Some((input, 1)),
+            _ => None,
+        }
+    }
+
     /// The original public binding determines the projected batch and time.
     pub(super) fn binding<'a>(&'a self, row: &'a [Dim; 4]) -> (&'a str, DataType, &'a [Dim]) {
         match self {
-            Self::Row(input) => (input, DataType::Float32, row),
-            Self::Linear { input, shape } => (input, DataType::Float32, shape),
+            Self::Row { input, .. } => (input, DataType::Float32, row),
+            Self::Linear { input, shape, .. } => (input, DataType::Float32, shape),
             Self::Indices {
                 input,
                 dtype,
@@ -109,7 +132,10 @@ pub(super) fn prove(
         if x.producer().is_some() || g.is_initializer(row) {
             return None;
         }
-        return Some(Projection::Row(x.name.clone()?));
+        return Some(Projection::Row {
+            input: x.name.clone()?,
+            row_local: false,
+        });
     }
     if let Some(add) = node(g, row, "Add") {
         let [Some(a), Some(b)] = add.inputs() else {
@@ -134,7 +160,10 @@ pub(super) fn prove(
         {
             return None;
         }
-        return Some(Projection::Row(x.name.clone()?));
+        return Some(Projection::Row {
+            input: x.name.clone()?,
+            row_local: row == id,
+        });
     }
     linear(g, row, id, shape, origins)
 }
@@ -217,6 +246,18 @@ fn linear(
     origins: &mut Origins,
 ) -> Option<Projection> {
     let split = swap_time_and_heads(g, row)?;
+    // A feature slice may already have the final [B,T,H,D] shape.
+    // In that case the builder elides both inverse reshapes.
+    if let Some(slice) = node(g, split, "Slice") {
+        let [b, h, t, d] = shape;
+        if g.value(split).tensor_shape()?.as_slice() != [b, t, h, d] {
+            return None;
+        }
+        let width = h.as_static()?.checked_mul(d.as_static()?)?;
+        let packed = hidden::grouped_features(g, slice, [b, t], width)?;
+        let root = origins.resolve(g, packed)?;
+        return origin_binding(g, origins, id, root, false);
+    }
     let (z, dims) = reshape(g, split, 4)?;
     let [0, 0, h, d] = dims[..] else {
         return None;
@@ -248,7 +289,9 @@ fn linear(
     } else {
         z
     };
-    let z = rotary::input(g, z, shape, rotary::Layout::Packed)?;
+    // Phase and position producers may depend on the rejected suffix.
+    let packed = z;
+    let z = rotary::input(g, packed, shape, rotary::Layout::Packed)?;
     let linear = if let Some(add) = node(g, z, "Add") {
         let [Some(y), Some(bias)] = add.inputs() else {
             return None;
@@ -260,11 +303,34 @@ fn linear(
     } else {
         z
     };
-    let (input, [b, t, _]) = gemm_input(g, linear, n)?;
-    if shape != [b, Dim::Static(h), t, Dim::Static(d)] {
+    // Fused projections can slice and clip the feature axis before the
+    // head split. Reuse the hidden-axis proof, which grants geometry only.
+    let [b, heads, t, width] = shape;
+    if [heads, width] != [Dim::Static(h), Dim::Static(d)] {
         return None;
     }
-    let root = origins.resolve(g, input)?;
+    let (root, row_local) = if let Some((input, [batch, time, _])) = gemm_input(g, linear, n) {
+        if [batch, time] != [b, t] {
+            return None;
+        }
+        let root = origins.resolve(g, input)?;
+        (root, row == id && z == packed && input == root)
+    } else {
+        if g.value(linear).tensor_shape()?.as_slice() != [b, t, Dim::Static(n)] {
+            return None;
+        }
+        (origins.resolve(g, linear)?, false)
+    };
+    origin_binding(g, origins, id, root, row_local)
+}
+
+fn origin_binding(
+    g: &Graph,
+    origins: &mut Origins,
+    id: ValueId,
+    root: ValueId,
+    row_local: bool,
+) -> Option<Projection> {
     let x = g.value(root);
     origins.projected.insert(id, root);
     let input = x.name.clone()?;
@@ -277,6 +343,7 @@ fn linear(
         [batch, time, width] => Some(Projection::Linear {
             input,
             shape: [batch, time, width],
+            row_local,
         }),
         _ => None,
     }

@@ -82,6 +82,10 @@ impl PyramidConfig {
                 check_config(&root, "sam3", "Sam3Model")?;
                 (nested(&root, "vision_config"), VisionRoute::Image)
             }
+            Some("sam3_lite_text") => {
+                check_config(&root, "sam3_lite_text", "Sam3LiteTextModel")?;
+                (nested(&root, "vision_config"), VisionRoute::Image)
+            }
             Some("sam3_tracker") => {
                 check_config(&root, "sam3_tracker", "Sam3TrackerModel")?;
                 (nested(&root, "vision_config"), VisionRoute::Tracker)

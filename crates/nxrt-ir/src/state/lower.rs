@@ -191,11 +191,31 @@ fn project_kv(
                 shapes.insert(next, dims);
                 ports.insert(next, pair);
             }
+            KvOp::Read {
+                state: KvSource::Native(state),
+                outputs,
+            } => {
+                let node = graph
+                    .value(outputs[0])
+                    .producer()
+                    .ok_or_else(|| error(format!("missing KVRead producer for {outputs:?}")))?;
+                // A shape-only key read does not need a second Identity for V.
+                // Subgraphs may capture V without an explicit consumer.
+                let v = graph.value(outputs[1]);
+                if graph.subgraphs().is_empty() && !v.is_graph_output() && v.consumers().is_empty()
+                {
+                    project_fields(graph, node, &ports[&state][..1], &outputs[..1]);
+                    graph.gc_value_if_orphan(outputs[1]);
+                } else {
+                    project_fields(graph, node, &ports[&state], &outputs);
+                }
+            }
             KvOp::Attention {
                 state: KvSource::Native(state),
                 query,
                 mask,
                 options,
+                scores,
                 output,
             } => {
                 let node = graph
@@ -212,11 +232,16 @@ fn project_kv(
                 }
                 let mut read = Node::new(NodeId(0), "Attention", inputs, vec![output]);
                 read.attributes = options.attributes()?;
+                if let Some((id, mode)) = scores {
+                    read.set_outputs(vec![Some(output), None, None, Some(id)]);
+                    read.attributes
+                        .insert("qk_matmul_output_mode".into(), Attribute::Int(mode as i64));
+                }
                 graph.replace_node(node, read);
             }
             _ => {
                 return Err(error(
-                    "expected native KVAppend and KVAttention during tensor export",
+                    "expected native KVAppend, KVRead or KVAttention during tensor export",
                 ));
             }
         }
@@ -257,4 +282,23 @@ fn finish(
         return Err("incomplete state lowering, check remaining opaque ports and nodes".into());
     }
     Ok(())
+}
+
+/// Use the projected version's existing tensor edges. Keep the original
+/// output IDs and names, including reads that are public graph outputs.
+pub(super) fn project_fields(
+    graph: &mut Graph,
+    node: NodeId,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+) {
+    debug_assert_eq!(inputs.len(), outputs.len());
+    for (i, (&input, &output)) in inputs.iter().zip(outputs).enumerate() {
+        let identity = Node::new(NodeId(0), "Identity", vec![Some(input)], vec![output]);
+        if i == 0 {
+            graph.replace_node(node, identity);
+        } else {
+            graph.insert_node(identity);
+        }
+    }
 }

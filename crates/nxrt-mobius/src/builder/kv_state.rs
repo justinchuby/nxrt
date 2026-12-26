@@ -2,27 +2,34 @@
 //! version can never be passed to an ordinary tensor builder by accident.
 use super::*;
 use crate::state::rank4;
-use nxrt_ir::state::{DOMAIN, KvAttentionOptions, VERSION, kv_cache_type};
+use nxrt_ir::state::{DOMAIN, KvAttentionOptions, KvScoreMode, VERSION, kv_cache_type};
 
 /// A graph-local immutable KVCache version. Cloning the handle names the
 /// same SSA edge. Only an append defines a successor.
 #[derive(Clone, Debug)]
 pub struct KvState {
     edge: Value,
-    value_width: DimExpr,
+    // B, Hkv, L, Dk, Dv. Reads of the same immutable version agree on L.
+    geometry: Arc<[DimExpr; 5]>,
 }
 
 impl GraphBuilder {
     /// Declare a native graph input. The caller supplies history at invocation.
     /// No sequence axis, capacity, storage type or group is required here.
     pub fn kv_state_input(&mut self, name: &str) -> Result<KvState> {
-        if self.graph.symbol_constraints.len() >= INFERENCE_FLOOR as usize {
-            return Err(invalid("too many declared symbols for KV value width"));
-        }
+        self.require_kv_symbols(5)?;
         let edge = self.opaque_input(name, kv_cache_type())?;
-        // A read of the original version may have no local V producer.
-        let value_width = Dim::Symbolic(self.graph.create_symbol(None)).into();
-        Ok(KvState { edge, value_width })
+        let geometry = Arc::new(std::array::from_fn(|_| {
+            Dim::Symbolic(self.graph.create_symbol(None)).into()
+        }));
+        Ok(KvState { edge, geometry })
+    }
+
+    fn require_kv_symbols(&self, count: usize) -> Result<()> {
+        if self.graph.symbol_constraints.len().saturating_add(count) > INFERENCE_FLOOR as usize {
+            return Err(invalid("too many declared symbols for KV geometry"));
+        }
+        Ok(())
     }
 
     /// Expose a successor directly. No implicit binding back to its parent.
@@ -36,13 +43,39 @@ impl KvState {
     /// Append rank-four FP32 K and V rows. Both this version and the returned
     /// one can be read, branched or retained as outputs.
     pub fn append(&self, op: &mut OpBuilder<'_>, key: &Value, value: &Value) -> Result<Self> {
-        rank4(op, key, "KVAppend key")?;
+        op.builder.require_kv_symbols(1)?;
+        let k = rank4(op, key, "KVAppend key")?;
         let v = rank4(op, value, "KVAppend value")?;
-        let edge = op.emit_kv("KVAppend", &[&self.edge, key, value], None, None)?;
+        let [edge] = op.emit_kv(
+            "KVAppend",
+            &[&self.edge, key, value],
+            [None],
+            HashMap::new(),
+        )?;
         Ok(Self {
             edge,
-            value_width: v.shape[3].clone(),
+            geometry: Arc::new([
+                k.shape[0].clone(),
+                k.shape[1].clone(),
+                Dim::Symbolic(op.builder.graph.create_symbol(None)).into(),
+                k.shape[3].clone(),
+                v.shape[3].clone(),
+            ]),
         })
+    }
+
+    /// Expose chronological FP32 [B, Hkv, L, Dk] and [B, Hkv, L, Dv].
+    /// This is a logical read. Tensor fallback can materialize the entire
+    /// prefix on paged stores. Prefer `attention` for a standard reader.
+    pub fn read(&self, op: &mut OpBuilder<'_>) -> Result<[Value; 2]> {
+        let outputs = [3, 4].map(|width| {
+            let shape = [0, 1, 2, width]
+                .map(|i| self.geometry[i].clone())
+                .into_iter()
+                .collect();
+            Some(TypeInfo::new(DataType::Float32, shape))
+        });
+        op.emit_kv("KVRead", &[&self.edge], outputs, HashMap::new())
     }
 
     /// Read exactly this version. An optional input restricts keys or adds a score bias.
@@ -64,61 +97,99 @@ impl KvState {
         options: KvAttentionOptions,
         mask: Option<&Value>,
     ) -> Result<Value> {
+        let (inputs, output) = self.attention_io(op, query, mask)?;
+        let [y] = op.emit_kv(
+            "KVAttention",
+            &inputs,
+            [Some(output)],
+            options.attributes().map_err(invalid)?,
+        )?;
+        Ok(y)
+    }
+
+    /// Also return [B,Hq,U,L] at one ONNX score stage. Only request this
+    /// when the graph consumes the matrix. It may force tensor execution.
+    pub fn attention_with_scores(
+        &self,
+        op: &mut OpBuilder<'_>,
+        query: &Value,
+        options: KvAttentionOptions,
+        mask: Option<&Value>,
+        mode: KvScoreMode,
+    ) -> Result<[Value; 2]> {
+        let (inputs, output) = self.attention_io(op, query, mask)?;
+        let mut scores = output.clone();
+        scores.shape[3] = self.geometry[2].clone();
+        let mut attrs = options.attributes().map_err(invalid)?;
+        attrs.insert("qk_matmul_output_mode".into(), Attribute::Int(mode as i64));
+        op.emit_kv("KVAttention", &inputs, [Some(output), Some(scores)], attrs)
+    }
+
+    fn attention_io<'a>(
+        &'a self,
+        op: &mut OpBuilder<'_>,
+        query: &'a Value,
+        mask: Option<&'a Value>,
+    ) -> Result<(Vec<&'a Value>, TypeInfo)> {
         let mut output = rank4(op, query, "KVAttention query")?;
-        output.shape[3] = self.value_width.clone();
+        output.shape[3] = self.geometry[4].clone();
         let mut inputs = vec![query, &self.edge];
         if let Some(mask) = mask {
             let id = op.builder.check(mask)?;
-            if !op.builder.graph.value(id).is_graph_input()
-                || !op.type_info(mask)?.is_some_and(|ty| {
-                    matches!(ty.dtype, DataType::Bool | DataType::Float32) && ty.rank() == 4
-                })
-            {
+            let feed = op.builder.graph.value(id).is_graph_input();
+            if !op.type_info(mask)?.is_some_and(|ty| {
+                ty.rank() == 4
+                    && (ty.dtype == DataType::Float32 || feed && ty.dtype == DataType::Bool)
+            }) {
                 return Err(invalid(
-                    "KVAttention mask requires a rank-four Boolean or FP32 graph input",
+                    "KVAttention mask requires a rank-four Boolean or FP32 graph input or a proven FP32 key bias",
                 ));
             }
             inputs.push(mask);
         }
-        op.emit_kv("KVAttention", &inputs, Some(output), Some(options))
+        Ok((inputs, output))
     }
 }
 
 impl OpBuilder<'_> {
-    fn emit_kv(
-        &mut self,
-        name: &str,
-        inputs: &[&Value],
-        tensor: Option<TypeInfo>,
-        options: Option<KvAttentionOptions>,
-    ) -> Result<Value> {
-        let inputs = inputs
-            .iter()
-            .map(|v| self.builder.check(v).map(Some))
-            .collect::<Result<Vec<_>>>()?;
+    fn require_kv_node(&self, name: &str) -> Result<()> {
         if self.builder.graph.num_nodes() >= self.builder.limits.max_nodes {
             return Err(invalid(format!(
                 "{DOMAIN}::{name} exceeds node construction limit, reduce graph expansion"
             )));
         }
-        let attrs = options
-            .map(KvAttentionOptions::attributes)
-            .transpose()
-            .map_err(invalid)?;
-        let id = self.builder.auto_value();
-        let mut node = Node::new(NodeId(0), name, inputs, vec![id]).with_domain(DOMAIN);
-        node.attributes = attrs.unwrap_or_default();
-        if let Some(ty) = tensor {
-            self.builder.facts.insert(id, NodeIo::typed(ty));
-        } else {
-            self.builder
-                .graph
-                .value_mut(id)
-                .set_declared_type(Some(kv_cache_type()));
-        }
+        Ok(())
+    }
+
+    fn emit_kv<const N: usize>(
+        &mut self,
+        name: &str,
+        inputs: &[&Value],
+        outputs: [Option<TypeInfo>; N],
+        attrs: HashMap<String, Attribute>,
+    ) -> Result<[Value; N]> {
+        let inputs = inputs
+            .iter()
+            .map(|v| self.builder.check(v).map(Some))
+            .collect::<Result<Vec<_>>>()?;
+        self.require_kv_node(name)?;
+        let ids = outputs.map(|tensor| {
+            let id = self.builder.auto_value();
+            if let Some(ty) = tensor {
+                self.builder.facts.insert(id, NodeIo::typed(ty));
+            } else {
+                self.builder
+                    .graph
+                    .value_mut(id)
+                    .set_declared_type(Some(kv_cache_type()));
+            }
+            id
+        });
+        let mut node = Node::new(NodeId(0), name, inputs, ids.to_vec()).with_domain(DOMAIN);
+        node.attributes = attrs;
         node.version = Some(VERSION as i64);
         node.name = self.next_node_name(name);
         self.builder.graph.insert_node(node);
-        Ok(self.builder.handle(id))
+        Ok(ids.map(|id| self.builder.handle(id)))
     }
 }

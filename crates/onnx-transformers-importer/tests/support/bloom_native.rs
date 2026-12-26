@@ -68,6 +68,7 @@ fn bloom_preserves_grouped_qkv_and_chronological_alibi_with_embedding_norm() {
             context_limit: NonZeroUsize::new(CONTEXT),
             ..Default::default()
         };
+        super::dense_history::check_key_bias(root.path(), options, &fixture).unwrap();
         let imported = import_checkpoint(root.path(), admission.clone(), options)
             .unwrap_or_else(|error| panic!("{error:#}"));
         assert_original(&imported, &tensors, &windows, &admission, 1, bare);

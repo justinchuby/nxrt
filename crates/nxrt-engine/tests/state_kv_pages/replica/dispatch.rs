@@ -1,5 +1,7 @@
 #[path = "dispatch/chunks.rs"]
 mod chunks;
+#[path = "dispatch/lengths.rs"]
+mod lengths;
 use super::*;
 use nxrt_session::state::WriteTicket;
 
@@ -108,7 +110,7 @@ fn exercise_dispatch(
                 reserve(&a),
                 KvRowInputs {
                     rows: &rows,
-                    masks: &[("visible", &[1; 16][..i + 1])],
+                    masks: &[("visible", KvRowMask::padding(&[1; 16][..i + 1]))],
                 },
             )?
             .publish()?;
@@ -132,11 +134,11 @@ fn exercise_dispatch(
     old[16..].fill(0);
     let a_feed = KvRowInputs {
         rows: &a_rows,
-        masks: &[("visible", &last)],
+        masks: &[("visible", KvRowMask::padding(&last))],
     };
     let b_feed = KvRowInputs {
         rows: &b_rows,
-        masks: &[("visible", &old[..17])],
+        masks: &[("visible", KvRowMask::padding(&old[..17]))],
     };
     let check = |head: &StateHandle<PagedHistory>, feed| -> anyhow::Result<_> {
         Ok(reference.stage(reserve(head), feed)?.contexts().to_vec())
@@ -176,7 +178,7 @@ fn exercise_dispatch(
     assert_eq!(held.get().rows(), 16);
     let next = KvRowInputs {
         rows: &a_rows,
-        masks: &[("visible", &old)],
+        masks: &[("visible", KvRowMask::padding(&old))],
     };
     let want = [check(&b, b_feed)?, check(&a, next)?];
     let (staged, changes) = reader.stage(vec![(reserve(&b), b_feed), (reserve(&a), next)])?;

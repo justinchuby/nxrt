@@ -42,6 +42,8 @@ enum Source {
         index: usize,
     },
     Produced(Option<String>),
+    // The complete chronological range is proven against the reader's version.
+    KeyBias(ValueId),
 }
 
 #[derive(Clone, Copy)]
@@ -56,7 +58,15 @@ pub(super) enum Boundary {
 enum Role {
     Input,
     Row,
-    Output,
+    Computed,
+    KeyBias(ValueId),
+}
+
+/// A public feed and the axis corresponding to appended KV rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvRowFeed<'a> {
+    pub name: &'a str,
+    pub axis: usize,
 }
 
 /// A borrowed tensor binding. Masks and write indices require contiguous Host bytes.
@@ -100,7 +110,30 @@ impl KvPlan {
     /// the new rows depends only on the corresponding input rows. This says
     /// nothing about a reader's outputs, which may see the entire append.
     pub fn direct_appends(&self) -> impl Iterator<Item = (KvSource, KvSource, [&str; 2])> {
-        self.source_operations().filter_map(|op| {
+        self.appends_with(|source| match source {
+            Source::Feed(name, _) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
+    /// A cut after row N cannot depend on later feed rows. This proof
+    /// applies only to the appended state, never to reader outputs.
+    pub fn prefix_appends(&self) -> impl Iterator<Item = (KvSource, KvSource, [KvRowFeed<'_>; 2])> {
+        self.appends_with(|source| match source {
+            Source::Feed(name, _) => Some(KvRowFeed { name, axis: 2 }),
+            Source::Projected { proof, .. } => {
+                let (name, axis) = proof.prefix_feed()?;
+                Some(KvRowFeed { name, axis })
+            }
+            _ => None,
+        })
+    }
+
+    fn appends_with<'a, T: 'a>(
+        &'a self,
+        operand: impl Fn(&'a Source) -> Option<T> + 'a,
+    ) -> impl Iterator<Item = (KvSource, KvSource, [T; 2])> + 'a {
+        self.source_operations().filter_map(move |op| {
             let KvOp::Update {
                 write: KvWrite::Append,
                 past,
@@ -110,10 +143,7 @@ impl KvPlan {
             else {
                 return None;
             };
-            let feed = |id| match &self.ports[&id].source {
-                Source::Feed(name, _) => Some(name.as_str()),
-                _ => None,
-            };
+            let feed = |id| operand(&self.ports[&id].source);
             Some((past, next, [feed(k)?, feed(v)?]))
         })
     }
@@ -149,6 +179,13 @@ impl KvPlan {
             .collect::<Vec<_>>();
         ids.sort_unstable_by_key(|id| id.0);
         ids
+    }
+
+    pub(super) fn key_scale(&self, id: ValueId) -> Option<ValueId> {
+        match self.ports.get(&id)?.source {
+            Source::KeyBias(scale) => Some(scale),
+            _ => None,
+        }
     }
 
     pub(super) fn reads_feed(&self, id: ValueId) -> bool {
@@ -207,7 +244,8 @@ impl KvPlan {
                         .ok_or_else(|| error(format!("unnamed operand {id:?}")))?;
                     Source::Feed(name, dtype)
                 }
-                (Role::Output, false) => {
+                (Role::KeyBias(scale), false) => Source::KeyBias(scale),
+                (Role::Computed, false) => {
                     Source::Produced(v.name.clone().filter(|_| v.is_graph_output()))
                 }
                 (Role::Row, false) => {
@@ -216,7 +254,7 @@ impl KvPlan {
                     } else {
                         let origins = origins.get_or_insert_with(|| projection::Origins::new(&ops));
                         let proof = projection::prove(g, id, shape, origins).ok_or_else(|| error(format!(
-                        "{id:?} needs a graph input, an input field, an axis-preserving FP32 bias Add, or a proven FP32 Gemm projection with head split and transpose"
+                        "{id:?} needs a graph input, an input field, an axis-preserving FP32 bias Add, or a proven FP32 projection with head split and transpose"
                     )))?;
                         Source::Projected {
                             proof,
@@ -258,13 +296,20 @@ impl KvPlan {
                     }
                     if let KvSource::Tensors(pair) = next {
                         for id in pair {
-                            add(id, DataType::Float32, Role::Output)?;
+                            add(id, DataType::Float32, Role::Computed)?;
                         }
                     }
                 }
+                KvOp::Read { outputs, .. } => {
+                    for id in outputs {
+                        add(id, DataType::Float32, Role::Computed)?;
+                    }
+                }
                 KvOp::Attention {
+                    state,
                     query,
                     mask,
+                    scores,
                     output,
                     ..
                 } => {
@@ -278,9 +323,19 @@ impl KvPlan {
                                 )));
                             }
                         };
-                        add(mask, dtype, Role::Input)?;
+                        if dtype == DataType::Float32 && !g.value(mask).is_graph_input() {
+                            let scale = projection::per_key(g, mask, state).ok_or_else(|| error(format!(
+                                "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias or derive the range from this version"
+                            )))?;
+                            add(mask, dtype, Role::KeyBias(scale))?;
+                        } else {
+                            add(mask, dtype, Role::Input)?;
+                        }
                     }
-                    add(output, DataType::Float32, Role::Output)?;
+                    add(output, DataType::Float32, Role::Computed)?;
+                    if let Some((id, _)) = scores {
+                        add(id, DataType::Float32, Role::Computed)?;
+                    }
                 }
             }
         }
@@ -373,7 +428,7 @@ impl KvPlan {
                         }
                     }
                 }
-                KvOp::Attention { .. } => {}
+                KvOp::Attention { .. } | KvOp::Read { .. } => {}
             }
         }
         if let Some(name) = pending.into_iter().next() {
@@ -512,7 +567,7 @@ impl KvPlan {
                     ),
                     Source::Projected { proof, .. } => proof.binding(&p.shape),
                     Source::Field { .. } => ("bundle field", DataType::Float32, p.shape.as_slice()),
-                    Source::Produced(_) => {
+                    Source::Produced(_) | Source::KeyBias(_) => {
                         facts.insert(id, shape);
                         continue;
                     }
@@ -699,10 +754,21 @@ impl KvPlan {
                     }
                     versions.push((capacity, k, v));
                 }
+                KvOp::Read {
+                    state,
+                    outputs: [key, value],
+                } => {
+                    let (_, k, v) = versions[state.index()];
+                    pair([key, value], &facts)?;
+                    for (id, expected) in [(key, k), (value, v)] {
+                        verify(id, &self.ports[&id], expected, &mut symbols)?;
+                    }
+                }
                 KvOp::Attention {
                     state,
                     query,
                     mask,
+                    scores,
                     output,
                     ..
                 } => {
@@ -725,12 +791,15 @@ impl KvPlan {
                         [q[0], q[1], q[2], v[3]],
                         &mut symbols,
                     )?;
+                    if let Some((id, _)) = scores {
+                        verify(id, &self.ports[&id], [q[0], q[1], q[2], k[2]], &mut symbols)?;
+                    }
                     if let Some(id) = mask {
                         // A singleton batch, head or query axis broadcasts. Keep
                         // the key axis exact because short masks pad missing keys.
                         let supplied = facts[&id];
-                        let bias =
-                            matches!(self.ports[&id].source, Source::Feed(_, DataType::Float32));
+                        let boolean =
+                            matches!(self.ports[&id].source, Source::Feed(_, DataType::Bool));
                         let mut expected = [q[0], q[1], q[2], k[2]];
                         for (i, axis) in expected.iter_mut().enumerate() {
                             if i != 3 && supplied[i] == Some(1) {
@@ -738,7 +807,7 @@ impl KvPlan {
                             }
                         }
                         verify(id, &self.ports[&id], expected, &mut symbols)?;
-                        if bound && !bias && checked_masks.insert(id) {
+                        if bound && boolean && checked_masks.insert(id) {
                             let (name, mask) = masks[&id];
                             let Some(width) = k[2] else {
                                 return Err(error("unresolved mask extent"));

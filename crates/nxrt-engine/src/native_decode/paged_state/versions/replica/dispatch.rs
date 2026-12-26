@@ -8,7 +8,10 @@ use super::{PagedHistory, PagedKvStore, PagedReplica, ReplicaLayout, ReplicaWrit
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef,
-    state::{BoundKvRows, KvRowInputs, KvRowRegion},
+    state::{
+        BoundKvRows, KvAttentionOptions, KvRowInputs, KvRowMask, KvRowRegion, KvScore, KvScoreKind,
+        KvVisibility,
+    },
     static_shape,
 };
 use nxrt_kv::{LayerKv, LayerTensorConfig};
@@ -31,7 +34,58 @@ struct RowReader {
     layout: ReplicaLayout,
     store: std::sync::Weak<std::sync::Mutex<super::super::Pool>>,
     query: Tensor,
-    mask: Tensor,
+    capacity: usize,
+    visibility: Visibility,
+    visibility_buffer: Tensor,
+}
+
+/// Each replica query is the last token in its own live prefix. A single
+/// length describes all unmasked readers with the same left extent. A
+/// shared fixed graph still needs explicit rows for holes or different windows.
+#[derive(Clone, Copy)]
+enum Visibility {
+    Lengths,
+    Mask,
+}
+
+impl Visibility {
+    fn resolve(region: &KvRowRegion) -> Result<(Self, KvAttentionOptions)> {
+        let (mut options, _) = region
+            .reader_options()
+            .next()
+            .context("paged replica requires a reader, use a direct append for write-only state")?;
+        let mut compact = true;
+        for (reader, score) in region.reader_options() {
+            ensure!(
+                matches!(score, None | Some(KvScoreKind::SharedVisibility)),
+                "the compiled replica supports only head-shared Boolean masks, use InvocationSession for other score operands"
+            );
+            ensure!(
+                reader.scale == options.scale && reader.softcap == options.softcap,
+                "paged replica readers must agree on scale and softcap for one compiled Attention, use InvocationSession for different score options"
+            );
+            compact &= score.is_none() && reader.visibility.left == options.visibility.left;
+        }
+        // Q has one row. The live length already excludes future rows.
+        // The explicit mask path intersects each reader's rule on the host.
+        options.visibility = if compact {
+            KvVisibility {
+                causal: true,
+                left: options.visibility.left,
+                right: None,
+            }
+        } else {
+            KvVisibility::default()
+        };
+        Ok((if compact { Self::Lengths } else { Self::Mask }, options))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lengths => "lengths",
+            Self::Mask => "mask",
+        }
+    }
 }
 
 enum Storage {
@@ -89,12 +143,7 @@ impl PagedKvStore {
             region.appends(),
             "paged replica steps require an append, use InvocationSession for read-only attention"
         );
-        ensure!(
-            region
-                .attention_options()
-                .all(|reader| reader.scale.is_none() && reader.softcap.is_none()),
-            "the replica reader uses default scale and no softcap. Use InvocationSession for per-reader score options"
-        );
+        let (visibility, options) = Visibility::resolve(&region)?;
         ensure!(
             layout.queries == layout.batch,
             "paged row dispatch needs one table row per query, set batch and queries to the total token count"
@@ -113,7 +162,6 @@ impl PagedKvStore {
         );
         let capacity = size * layout.blocks_per_sequence;
         let query_shape = [layout.batch, heads, 1, layer.key_width];
-        let mask_shape = [layout.batch, 1, 1, capacity];
         for shape in [
             query_shape,
             [layout.batch, layer.num_kv_heads, capacity, layer.key_width],
@@ -132,7 +180,7 @@ impl PagedKvStore {
                 "paged Attention shape {shape:?} exceeds addressable memory, reduce batch, heads or page capacity"
             );
         }
-        let (graph, ports) = reader_graph(layout, layer, size, heads);
+        let (graph, ports) = reader_graph(layout, layer, size, heads, visibility, options)?;
         let session = builder
             .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
             .build()
@@ -146,7 +194,9 @@ impl PagedKvStore {
                 layout,
                 session,
                 query: host.zeros(DataType::Float32, query_shape.to_vec())?,
-                mask: host.zeros(DataType::Bool, mask_shape.to_vec())?,
+                capacity,
+                visibility,
+                visibility_buffer: host.zeros(ports[1].1, ports[1].2.clone())?,
             },
         })
     }
@@ -219,7 +269,7 @@ impl ReplicaRowSession {
         let store = PagedKvStore(self.reader.store.upgrade().ok_or(StateConflict::Foreign)?);
         let mut loan = store.write()?;
         let cache = loan.cache();
-        let capacity = self.reader.mask.shape[3];
+        let capacity = self.reader.capacity;
         let mut rows = Vec::new();
         let mut members = Vec::new();
         // Validate the entire workload before the first fork. Every accepted
@@ -308,9 +358,9 @@ impl RowReader {
         pending: &mut [PendingPagedChunk],
     ) -> Result<ReplicaWrites> {
         let query_buffer = &mut self.query;
-        let mask_buffer = &mut self.mask;
+        let visibility_buffer = &mut self.visibility_buffer;
         let session = &mut self.session;
-        let capacity = mask_buffer.shape[3];
+        let capacity = self.capacity;
         let heads = rows[0].region().query_heads();
         // Flatten queries onto the graph batch axis. Repeat only the table
         // references. Replica placement deduplicates the physical pages.
@@ -337,9 +387,20 @@ impl RowReader {
             }
         };
         drop(inputs);
+        // One length vector serves every reader of this frozen batch. Always
+        // refresh it on a new batch, including the first call after rollback.
+        if let Visibility::Lengths = self.visibility {
+            let lengths = visibility_buffer.unique_host_bytes_mut()?;
+            for (dst, row) in lengths.chunks_exact_mut(8).zip(rows) {
+                // ReplicaLayout bounds each live prefix by i32::MAX.
+                dst.copy_from_slice(&((row.prefix() + 1) as i64).to_le_bytes());
+            }
+            if let Reader::Bindings(pools) = &mut program {
+                pools.upload_visibility(visibility_buffer)?;
+            }
+        }
         for reader in 0..rows[0].queries().len() {
             let q = query_buffer.unique_host_bytes_mut()?;
-            let mask = mask_buffer.unique_host_bytes_mut()?;
             for chunk in pending.iter() {
                 chunk.ticket.ensure_active()?;
             }
@@ -352,37 +413,46 @@ impl RowReader {
                 {
                     dst.copy_from_slice(&x.to_le_bytes());
                 }
-                let (live, padding) =
-                    mask[i * capacity..(i + 1) * capacity].split_at_mut(row.prefix() + 1);
-                // This tensor reader has an explicit one-row mask ABI.
-                // Intersect the rule with the supplied mask before padding.
-                let (lo, hi) = nxrt_ep_api::attention_window::AttentionWindow::kv_range(
-                    query.options.visibility,
-                    live.len(),
-                    1,
-                );
-                live[..lo].fill(0);
-                if let Some(visible) = query.mask {
-                    live[lo..hi].copy_from_slice(&visible[lo..hi]);
-                } else {
-                    live[lo..hi].fill(1);
+            }
+            if let Visibility::Mask = self.visibility {
+                let mask = visibility_buffer.unique_host_bytes_mut()?;
+                for (dst, row) in mask.chunks_exact_mut(capacity).zip(rows) {
+                    let query = row.queries()[reader];
+                    let length = row.prefix() + 1;
+                    let (lo, hi) = nxrt_ep_api::attention_window::AttentionWindow::kv_range(
+                        query.options.visibility,
+                        length,
+                        1,
+                    );
+                    dst[..lo].fill(0);
+                    match query.score {
+                        KvScore::Mask(KvRowMask::Boolean(_, visible)) => {
+                            dst[lo..hi].copy_from_slice(&visible[lo..hi])
+                        }
+                        KvScore::Plain => dst[lo..hi].fill(1),
+                        _ => anyhow::bail!(
+                            "unexpected score bias in Boolean replica, rebuild the row program"
+                        ),
+                    }
+                    dst[hi..].fill(0);
                 }
-                live[hi..].fill(0);
-                padding.fill(0);
+                if let Reader::Bindings(pools) = &mut program {
+                    pools.upload_visibility(visibility_buffer)?;
+                }
             }
             let result;
             let failure =
                 || format!("execute paged KV reader {reader}, discard tentative rows on failure");
             let context = match &mut program {
-                Reader::Bindings(pools) => pools
-                    .read(session, query_buffer, mask_buffer)
-                    .with_context(failure)?,
+                Reader::Bindings(pools) => {
+                    pools.read(session, query_buffer).with_context(failure)?
+                }
                 Reader::Tensors(view) => {
                     let [keys, values] = &view.layers[0];
                     result = session
                         .run(&[
                             ("q", &*query_buffer),
-                            ("mask", &*mask_buffer),
+                            (self.visibility.name(), &*visibility_buffer),
                             ("blocks", view.block_table),
                             ("keys", keys),
                             ("values", values),
@@ -418,13 +488,15 @@ impl RowReader {
 pub(super) type ReaderPorts = [(&'static str, DataType, Vec<usize>); 6];
 
 // Standard ONNX expresses the storage adapter. Both dense fallback and
-// provider-private indexed attention receive the same logical mask and Q.
+// provider-private indexed attention receive the same visibility and Q.
 fn reader_graph(
     layout: ReplicaLayout,
     layer: LayerTensorConfig,
     size: usize,
     heads: usize,
-) -> (Graph, ReaderPorts) {
+    visibility: Visibility,
+    options: KvAttentionOptions,
+) -> Result<(Graph, ReaderPorts)> {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let ReplicaLayout {
@@ -441,7 +513,10 @@ fn reader_graph(
             DataType::Float32,
             vec![batch, heads, 1, layer.key_width],
         ),
-        ("mask", DataType::Bool, vec![batch, 1, 1, cols * size]),
+        match visibility {
+            Visibility::Lengths => (visibility.name(), DataType::Int64, vec![batch]),
+            Visibility::Mask => (visibility.name(), DataType::Bool, vec![batch, 1, 1, time]),
+        },
         ("blocks", DataType::Int32, vec![batch, cols]),
         (
             "keys",
@@ -459,10 +534,10 @@ fn reader_graph(
             vec![batch, heads, 1, layer.value_width],
         ),
     ];
-    let [q, mask, table, keys, values, out] = shapes.each_ref().map(|(name, dtype, shape)| {
+    let [q, control, table, keys, values, out] = shapes.each_ref().map(|(name, dtype, shape)| {
         g.create_named_value(*name, *dtype, static_shape(shape.iter().copied()))
     });
-    for port in [q, mask, table, keys, values] {
+    for port in [q, control, table, keys, values] {
         g.add_input(port);
     }
     let [key, value] =
@@ -505,12 +580,14 @@ fn reader_graph(
             g.insert_node(transpose);
             out
         });
-    g.insert_node(Node::new(
-        NodeId(0),
-        "Attention",
-        vec![Some(q), Some(key), Some(value), Some(mask)],
-        vec![out],
-    ));
+    let mut inputs = vec![Some(q), Some(key), Some(value)];
+    match visibility {
+        Visibility::Lengths => inputs.extend([None, None, None, Some(control)]),
+        Visibility::Mask => inputs.push(Some(control)),
+    }
+    let mut attention = Node::new(NodeId(0), "Attention", inputs, vec![out]);
+    attention.attributes = options.attributes().map_err(anyhow::Error::msg)?;
+    g.insert_node(attention);
     g.add_output(out);
-    (g, shapes)
+    Ok((g, shapes))
 }

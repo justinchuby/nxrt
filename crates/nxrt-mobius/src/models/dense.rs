@@ -2771,15 +2771,7 @@ fn lower_causal_attention<'a, C>(
                 "canonical operator omitted qk scores for sinks",
             )
         })?;
-        let lse = op.onnx(
-            "ReduceLogSumExp",
-            &[Input::Value(&scores), Input::Ints(&[-1])],
-            &[("keepdims", Attribute::Int(1))],
-        )?;
-        let sink_logits = nn::read_parameter(op, sinks, DataType::Float32)?;
-        let sink_logits = op.reshape_to(&sink_logits, &[1, query_heads as i64, 1, 1])?;
-        let diff = op.sub(&lse, &sink_logits)?;
-        let gate = op.unary("Sigmoid", &diff)?;
+        let gate = sink_gate(op, &scores, sinks, query_heads)?;
         let gate = op.transpose(&gate, &[0, 2, 1, 3])?;
         let ctx_4d = op.reshape_to(&context, &[0, 0, query_heads as i64, -1])?;
         let gated = op.mul(&ctx_4d, &gate)?;
@@ -2788,6 +2780,26 @@ fn lower_causal_attention<'a, C>(
 
     Ok((context, cache))
 }
+
+/// A learned sink contributes to the normalizer but has zero value.
+/// Share the gate between merged and head-major context layouts.
+fn sink_gate(
+    op: &mut OpBuilder<'_>,
+    scores: &Value,
+    sinks: &Parameter,
+    query_heads: usize,
+) -> Result<Value> {
+    let lse = op.onnx(
+        "ReduceLogSumExp",
+        &[Input::Value(scores), Input::Ints(&[-1])],
+        &[("keepdims", Attribute::Int(1))],
+    )?;
+    let sink_logits = nn::read_parameter(op, sinks, DataType::Float32)?;
+    let sink_logits = op.reshape_to(&sink_logits, &[1, query_heads as i64, 1, 1])?;
+    let diff = op.sub(&lse, &sink_logits)?;
+    op.unary("Sigmoid", &diff)
+}
+
 fn apply_gain(op: &mut OpBuilder<'_>, value: Value, gain: f32) -> Result<Value> {
     if gain == 1. {
         Ok(value)
@@ -3285,15 +3297,19 @@ impl LayerHistory for KvState {
         [query, key, value]: [Value; 3],
         input: &BlockInputs<Self>,
     ) -> Result<(Value, Self)> {
-        let ResolvedCausalMask::AppendOrder { window } = &layer.mask else {
-            return Err(invalid(
-                "opaque KV history",
-                "only append-order queries have an implicit causal frontier",
-            ));
+        let (window, bias) = match &layer.mask {
+            ResolvedCausalMask::AppendOrder { window } => (window.as_ref(), None),
+            ResolvedCausalMask::AppendLinearBias(bias) => (None, Some(bias)),
+            _ => {
+                return Err(invalid(
+                    "opaque KV history",
+                    "only append-order queries have an implicit causal frontier",
+                ));
+            }
         };
         let rule = nxrt_ir::state::KvVisibility {
             causal: true,
-            left: window.as_ref().map(SlidingWindowMask::left_extent),
+            left: window.map(SlidingWindowMask::left_extent),
             right: None,
         };
         let extent = |n| {
@@ -3313,7 +3329,30 @@ impl LayerHistory for KvState {
             scale,
             softcap: layer.attention_softcap,
         };
-        let read = next.attention_with_options(op, &q, options, input.attention_mask.as_ref())?;
+        let key_bias = if let Some(bias) = bias {
+            require(
+                "append-order bias",
+                input.attention_mask.is_none(),
+                "append-order linear bias requires unpadded inputs without an external attention mask",
+            )?;
+            Some(bias.for_history(op, &next)?)
+        } else {
+            None
+        };
+        let mask = key_bias.as_ref().or(input.attention_mask.as_ref());
+        let read = if let Some(sinks) = &layer.sinks {
+            let [context, scores] = next.attention_with_scores(
+                op,
+                &q,
+                options,
+                mask,
+                nxrt_ir::state::KvScoreMode::Masked,
+            )?;
+            let gate = sink_gate(op, &scores, sinks, layer.query_heads)?;
+            op.mul(&context, &gate)?
+        } else {
+            next.attention_with_options(op, &q, options, mask)?
+        };
         let read = op.transpose(&read, &[0, 2, 1, 3])?;
         let width = layer
             .query_heads
@@ -4312,14 +4351,19 @@ impl DenseDecoder {
     /// `Attention(input 3)` alongside `is_causal = 1` (and opset-25
     /// `left_window_size` for sliding-window layers).
     pub fn supports_attention_mask(&self) -> bool {
+        self.uses_append_order() && self.cache_layers.iter().all(|&i| {
+            matches!(&self.blocks[i].attention, AttentionModule::Causal(layer) if layer.sinks.is_none() && matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. }))
+        })
+    }
+
+    fn uses_append_order(&self) -> bool {
         !self.position_history
             && !self.cache_layers.is_empty()
             && self.cache_layers.iter().all(|&i| {
                 matches!(
                     &self.blocks[i].attention,
                     AttentionModule::Causal(layer)
-                        if matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. })
-                            && layer.sinks.is_none()
+                        if matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. } | ResolvedCausalMask::AppendLinearBias(_))
                 )
             })
     }
@@ -4406,8 +4450,8 @@ impl DenseForward<'_> {
     ) -> Result<DenseOutputs<KvState>> {
         require(
             "opaque KV history",
-            self.decoder.supports_attention_mask() && input.position_history.is_none(),
-            "requires append-order attention without sinks or position history. Use the tensor task for other attention semantics",
+            self.decoder.uses_append_order() && input.position_history.is_none(),
+            "requires append-order attention without position history. Use the tensor task for other attention semantics",
         )?;
         let embeddings = self.validate_sequence(op, &input)?;
         if self.decoder.rotary_sections.is_none() {
@@ -5529,6 +5573,45 @@ mod tests {
                 .filter(|(_, n)| n.op_type == "TensorScatter")
                 .count(),
             2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_sink_only_requests_masked_logits_for_the_gate() -> Result<()> {
+        let mut def = definition();
+        let sinks = tensor(&mut def.tensors, "sink logits", &[4]);
+        let ext = LayerAttentionExtensions {
+            sinks: Some(sinks),
+            ..Default::default()
+        };
+        let model =
+            resolve_with_extensions(def, 4, 64, BTreeMap::new(), BTreeMap::from([(0, ext)]))?;
+        let module = DenseDecoder::new(model, 4096)?;
+        assert!(module.validate_attention_inputs(true, false).is_err());
+        let g = CausalLMTask::default().build_with_history(
+            &module,
+            Limits {
+                max_nodes: 1024,
+                max_inline_bytes: 4096,
+            },
+        )?;
+        let reader = g
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "KVAttention")
+            .unwrap();
+        assert_eq!(
+            reader
+                .attr("qk_matmul_output_mode")
+                .and_then(Attribute::as_int),
+            Some(2)
+        );
+        assert_eq!(reader.outputs().len(), 2);
+        assert!(
+            g.nodes()
+                .values()
+                .any(|n| n.op_type == "ReduceLogSumExp" && n.inputs()[0] == reader.outputs()[1])
         );
         Ok(())
     }

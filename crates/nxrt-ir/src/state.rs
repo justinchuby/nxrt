@@ -9,7 +9,7 @@ pub use tensor_loop::validate_tensor_loop_body;
 mod conv;
 mod effects;
 mod visibility;
-pub use visibility::{KvAttentionOptions, KvVisibility};
+pub use visibility::{KvAttentionOptions, KvScoreMode, KvVisibility};
 mod fixed_prefix;
 mod lower;
 pub use lower::{KvTensorGraph, NativeStateGraph, StateTensorGraph, lower_kv};
@@ -29,12 +29,12 @@ pub use conv::{ConvChainPlan, ConvChainRegion, ConvRegion, ConvSource};
 use effects::KvEffects;
 pub use effects::StateValueId;
 pub use fixed_prefix::lower_fixed_attention_prefix;
-pub use plan::{Binding, BoundKvTransitions, KvPlan};
+pub use plan::{Binding, BoundKvTransitions, KvPlan, KvRowFeed};
 pub use recognize::{KvBinding, recognize_kv};
 
 pub use rows::{
-    BoundKvRows, KvQueryRow, KvRowField, KvRowInputs, KvRowOperand, KvRowPartition, KvRowRegion,
-    KvRowWave, KvRowWiring, KvTensorStage,
+    BoundKvRows, KvQueryRow, KvRowField, KvRowInputs, KvRowMask, KvRowOperand, KvRowPartition,
+    KvRowRegion, KvRowWave, KvRowWiring, KvScore, KvScoreKind, KvTensorStage,
 };
 
 pub const DOMAIN: &str = "pkg.nxrt.state";
@@ -125,11 +125,17 @@ pub enum KvOp<S> {
         step: Pair,
         next: S,
     },
+    /// Read logical K and V in append order without advancing a version.
+    Read {
+        state: S,
+        outputs: Pair,
+    },
     Attention {
         state: S,
         query: ValueId,
         mask: Option<ValueId>,
         options: KvAttentionOptions,
+        scores: Option<(ValueId, KvScoreMode)>,
         output: ValueId,
     },
 }

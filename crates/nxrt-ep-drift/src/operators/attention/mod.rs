@@ -951,18 +951,16 @@ impl Kernel for AttentionKernel {
                 }
             }
         }
-        let normalized;
-        if let Some(pages) = self.pages {
-            let table = input(3 + usize::from(self.mask))
-                .filter(|view| view.dtype == DataType::Int32)
-                .ok_or_else(invalid)?;
-            // Gather must reject invalid indices even for fully masked blocks.
-            normalized = pages.indices(table)?;
-            sources.push(normalized.as_ptr().cast());
-        }
         let lengths;
         if self.external_cache {
-            let view = input(6)
+            // Indexed graphs omit empty ONNX slots. The table follows
+            // lengths in the backend graph built by compile_with_pages.
+            let port = if self.pages.is_some() {
+                3 + usize::from(self.mask)
+            } else {
+                6
+            };
+            let view = input(port)
                 .filter(|view| view.dtype == DataType::Int64)
                 .ok_or_else(invalid)?;
             let pointer = view.data_ptr::<i64>();
@@ -982,6 +980,15 @@ impl Kernel for AttentionKernel {
                 }
             }).collect::<Result<Vec<_>>>()?;
             sources.push(lengths.as_ptr().cast());
+        }
+        let normalized;
+        if let Some(pages) = self.pages {
+            let table = input(3 + usize::from(self.mask) + usize::from(self.external_cache))
+                .filter(|view| view.dtype == DataType::Int32)
+                .ok_or_else(invalid)?;
+            // Gather must reject invalid indices even for fully masked blocks.
+            normalized = pages.indices(table)?;
+            sources.push(normalized.as_ptr().cast());
         }
         if outputs.len() != self.outputs.len() {
             return Err(invalid());

@@ -57,6 +57,7 @@ fn mpt_exact_gelu_clipped_qkv_and_alibi_match_cached_scalar_outputs() {
             },
         });
         let files = write_checkpoint(root.path(), &config, &tensors, tied);
+        super::dense_history::check_key_bias(root.path(), Default::default(), &fixture).unwrap();
         let admission = Arc::new(Admission::default());
         let imported = import(root.path(), admission.clone());
         assert_original(

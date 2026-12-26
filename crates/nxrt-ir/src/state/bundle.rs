@@ -306,14 +306,7 @@ pub(super) fn project(
                 node, values, next, ..
             } => (*node, values, &ports[next]),
         };
-        for (i, (&input, &output)) in inputs.iter().zip(outputs).enumerate() {
-            let identity = Node::new(NodeId(0), "Identity", vec![Some(input)], vec![output]);
-            if i == 0 {
-                graph.replace_node(node, identity);
-            } else {
-                graph.insert_node(identity);
-            }
-        }
+        super::lower::project_fields(graph, node, inputs, outputs);
     }
     ports
 }

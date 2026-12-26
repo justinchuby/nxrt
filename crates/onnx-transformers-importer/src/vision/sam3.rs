@@ -31,8 +31,46 @@ pub use geometry::{
 };
 pub use scoring::{ImportedSam3QueryScoring, import_sam3_query_scoring_checkpoint};
 mod tower;
+mod tracker_decoder;
+mod tracker_prompts;
 pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
 pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};
+pub use tracker_decoder::{
+    ImportedSam3TrackerImageMasks, ImportedSam3TrackerMaskDecoder, ImportedSam3TrackerTwoWay,
+    import_sam3_tracker_image_mask_feedback_checkpoint, import_sam3_tracker_image_masks_checkpoint,
+    import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_mask_feedback_checkpoint,
+    import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
+    import_sam3_tracker_two_way_checkpoint,
+};
+pub use tracker_prompts::{
+    ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,
+    import_sam3_tracker_mask_prompt_checkpoint, import_sam3_tracker_prompts_checkpoint,
+};
+
+#[derive(Clone, Copy)]
+enum ImageFamily {
+    Standard,
+    LiteText,
+}
+
+impl ImageFamily {
+    fn read(bytes: &[u8]) -> Result<Self> {
+        match resolver::checkpoint_identity(bytes)?.model_type.as_str() {
+            "sam3" => Ok(Self::Standard),
+            "sam3_lite_text" => Ok(Self::LiteText),
+            name => anyhow::bail!(
+                "model_type={name:?} is not a built-in Sam3Model or Sam3LiteTextModel checkpoint"
+            ),
+        }
+    }
+
+    fn architecture(self) -> &'static str {
+        match self {
+            Self::Standard => "Sam3Model",
+            Self::LiteText => "Sam3LiteTextModel",
+        }
+    }
+}
 
 pub(crate) const VIT: FamilyRegistration =
     FamilyRegistration::new("sam3_vit_model").with_explicit_component("import_sam3_vit_checkpoint");

@@ -39,7 +39,7 @@ fn check(ep: Option<Arc<PluginExecutionProvider>>, bound: bool) -> anyhow::Resul
             reserve(&a),
             KvRowInputs {
                 rows: &inputs[0],
-                masks: &[("visible", &visible[..n])],
+                masks: &[("visible", KvRowMask::padding(&visible[..n]))],
             },
         )?
         .publish()?;
@@ -53,7 +53,9 @@ fn check(ep: Option<Arc<PluginExecutionProvider>>, bound: bool) -> anyhow::Resul
         mask[n - 1] = 1;
         mask
     });
-    let named = masks.each_ref().map(|m| [("visible", m.as_slice())]);
+    let named = masks
+        .each_ref()
+        .map(|m| [("visible", KvRowMask::padding(m.as_slice()))]);
     let feeds: [_; 7] = std::array::from_fn(|i| KvRowInputs {
         rows: &inputs[i + 1],
         masks: &named[i],
@@ -150,7 +152,7 @@ fn boundary(ep: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
             ("v", &v[..]),
         ]
     });
-    let masks: [_; 19] = std::array::from_fn(|i| [("visible", &[1; 19][..=i])]);
+    let masks: [_; 19] = std::array::from_fn(|i| [("visible", KvRowMask::padding(&[1; 19][..=i]))]);
     let feeds: [_; 19] = std::array::from_fn(|i| KvRowInputs {
         rows: &inputs[i],
         masks: &masks[i],
@@ -187,7 +189,7 @@ fn boundary(ep: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
                 reserve(&head),
                 KvRowInputs {
                     rows: &replacement,
-                    masks: &[("visible", &[1; 20][..=cut])],
+                    masks: &[("visible", KvRowMask::padding(&[1; 20][..=cut]))],
                 },
             )?
             .publish()?;

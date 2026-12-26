@@ -2,7 +2,7 @@
 use std::num::NonZeroUsize;
 
 /// Logical facts common to all descendants of one graph input. A graph
-/// that reads its input directly, updates a full bank, or declares a
+/// that applies attention to its input, updates a full bank, or declares a
 /// positive input length requires nonempty history at invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvRequirements {

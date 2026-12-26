@@ -3,6 +3,10 @@ use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
+use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
+use onnx_transformers_importer::{
+    Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
+};
 use onnx_transformers_importer::{
     import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
 };
@@ -12,6 +16,15 @@ use onnx_transformers_importer::{
 };
 use onnx_transformers_importer::{
     import_sam3_lite_text_encoder_checkpoint, import_sam3_lite_text_prompt_checkpoint,
+};
+use onnx_transformers_importer::{
+    import_sam3_tracker_image_mask_feedback_checkpoint,
+    import_sam3_tracker_mask_feedback_checkpoint,
+};
+use onnx_transformers_importer::{
+    import_sam3_tracker_image_masks_checkpoint, import_sam3_tracker_mask_decoder_checkpoint,
+    import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
+    import_sam3_tracker_two_way_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
@@ -1147,7 +1160,8 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(model.image_shape, [1, 3, 3]);
-    assert_eq!(model.max_sequence_length, 3);
+    assert_eq!(model.max_sequence_length, Some(3));
+    assert_eq!(model.position_rows, 3);
     assert!(
         model
             .weights
@@ -1246,6 +1260,802 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
             &text_only.to_vec_f32(),
             "zero geometry preserves image head outputs",
         );
+    }
+    cfg["model_type"] = json!("sam3_lite_text");
+    cfg["architectures"] = json!(["Sam3LiteTextModel"]);
+    for (section, model_type) in [
+        ("detr_encoder_config", "sam3_lite_text_detr_encoder"),
+        ("detr_decoder_config", "sam3_lite_text_detr_decoder"),
+        ("geometry_encoder_config", "sam3_lite_text_geometry_encoder"),
+        ("mask_decoder_config", "sam3_lite_text_mask_decoder"),
+    ] {
+        cfg[section]["model_type"] = json!(model_type);
+    }
+    cfg["text_config"]["model_type"] = json!("sam3_lite_text_text_model");
+    cfg["text_config"]["use_repmixer_blocks"] = json!(false);
+    for tensor in &mut tensors {
+        if let Some(role) = tensor.name.strip_prefix("text_encoder.text_model.") {
+            tensor.name = match role {
+                "embeddings.position_embedding.weight" => {
+                    tensor.shape = vec![1, 1, 3, 8];
+                    "text_encoder.embeddings.position_embedding.position_embedding".into()
+                }
+                _ => format!(
+                    "text_encoder.{}",
+                    role.strip_prefix("encoder.").unwrap_or(role)
+                ),
+            };
+        } else if tensor.name == "text_encoder.text_projection.weight" {
+            tensor.name = "text_encoder.projection.weight".into();
+        }
+    }
+    let path = root.join("lite-image");
+    fs::create_dir(&path).unwrap();
+    write_checkpoint(&path, &cfg, &tensors, true);
+    let model = import_sam3_text_and_box_prompted_image_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.max_sequence_length, None);
+    assert_eq!(model.position_rows, 3);
+    let ids = Tensor::from_i64(&[1, 4], &[0, 1, 2, 0]).unwrap();
+    let mask = Tensor::from_i64(&[1, 4], &[1, 1, 1, 0]).unwrap();
+    let lite = session(model.graph, model.weights, "none")
+        .run(&[
+            ("pixel_values", &img),
+            ("input_ids", &ids),
+            ("attention_mask", &mask),
+            ("input_boxes", &boxes),
+            ("input_boxes_labels", &labels),
+        ])
+        .unwrap();
+    for (standard, lite) in out.iter().zip(lite) {
+        assert_eq!(lite.shape, standard.shape);
+        near(
+            &lite.to_vec_f32(),
+            &standard.to_vec_f32(),
+            "LiteText mixed image readout",
+        );
+    }
+}
+
+#[test]
+fn sam3_tracker_sparse_prompts_distinguish_corners_absent_points_and_padding() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3_tracker","prompt_encoder_config":{
+        "image_size":4,"patch_size":2,"hidden_size":4}});
+    let namespace = "tracker_model.prompt_encoder.";
+    let tensors = [
+        (
+            "shared_embedding.positional_embedding",
+            vec![2, 2],
+            vec![0.5f32, 0., 0., 1.],
+        ),
+        (
+            "point_embed.weight",
+            vec![4, 4],
+            vec![
+                1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 15., 16.,
+            ],
+        ),
+        (
+            "not_a_point_embed.weight",
+            vec![1, 4],
+            vec![-1., -2., -3., -4.],
+        ),
+        ("no_mask_embed.weight", vec![1, 4], vec![1., -2., 3., -4.]),
+    ]
+    .map(|(key, shape, val)| SourceTensor {
+        name: format!("{namespace}{key}"),
+        shape,
+        dtype: "F32",
+        bytes: val.into_iter().flat_map(f32::to_le_bytes).collect(),
+    });
+    let ranges = write_checkpoint(root.path(), &cfg, &tensors, true);
+    let points = Tensor::from_f32(&[1, 1, 4, 2], &[0., 1., 1., 0., 2., 2., 3., 3.]).unwrap();
+    let labels = Tensor::from_i64(&[1, 1, 4], &[0, 1, -1, -10]).unwrap();
+    let boxes = Tensor::from_f32(&[1, 1, 4], &[0., 0., 2., 3.]).unwrap();
+    let encode = |x: f32, y: f32, label: usize| {
+        let a = ((x + 0.5) / 2. - 1.) * std::f32::consts::PI;
+        let b = ((y + 0.5) / 2. - 1.) * std::f32::consts::TAU;
+        [a.sin(), b.sin(), a.cos(), b.cos()]
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| value + (label * 4 + i + 1) as f32)
+            .collect::<Vec<_>>()
+    };
+    let absent = [-1., -2., -3., -4.];
+    let point_rows = [
+        encode(0., 1., 0),
+        encode(1., 0., 1),
+        absent.to_vec(),
+        vec![0.; 4],
+    ]
+    .concat();
+    let box_rows = [encode(0., 0., 2), encode(2., 3., 3), absent.to_vec()].concat();
+    for (mode, feeds, expected) in [
+        (
+            Sam3TrackerSparsePrompts::Points,
+            vec![("input_points", &points), ("input_labels", &labels)],
+            [point_rows.as_slice(), &absent].concat(),
+        ),
+        (
+            Sam3TrackerSparsePrompts::Boxes,
+            vec![("input_boxes", &boxes)],
+            box_rows.clone(),
+        ),
+        (
+            Sam3TrackerSparsePrompts::PointsAndBoxes,
+            vec![
+                ("input_points", &points),
+                ("input_labels", &labels),
+                ("input_boxes", &boxes),
+            ],
+            [point_rows.clone(), box_rows].concat(),
+        ),
+    ] {
+        let m = import_sam3_tracker_prompts_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            mode,
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let key = format!("{namespace}shared_embedding.positional_embedding");
+        let initializer = m.weights.named_initializer(&key).unwrap();
+        let WeightRef::External { path, offset, .. } = initializer.weight() else {
+            panic!("Fourier table must retain original range")
+        };
+        assert_eq!((path, *offset), (&ranges[&key].0, ranges[&key].1));
+        let out = session(m.graph, m.weights, "none").run(&feeds).unwrap();
+        assert_eq!(out[0].shape, [1, 1, expected.len() / 4, 4]);
+        assert_eq!(out[1].shape, [1, 4, 2, 2]);
+        near(
+            &out[0].to_vec_f32(),
+            &expected,
+            "SAM3 tracker sparse Fourier rows",
+        );
+        near(
+            &out[1].to_vec_f32(),
+            &[1.; 4]
+                .into_iter()
+                .chain([-2.; 4])
+                .chain([3.; 4])
+                .chain([-4.; 4])
+                .collect::<Vec<_>>(),
+            "SAM3 tracker no-mask grid",
+        );
+    }
+}
+
+#[test]
+fn sam3_tracker_mask_prompt_normalizes_each_pixel_and_uses_image_fourier_table() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3_tracker","prompt_encoder_config":{
+        "image_size":9,"patch_size":4,"hidden_size":4,"mask_input_channels":8,
+        "hidden_act":"relu","layer_norm_eps":0.25}});
+    let mut tensors = Vec::new();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: key.into(),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    let prefix = "prompt_encoder.mask_embed.";
+    let mut put =
+        |key: &str, shape: &[usize], data: &[f32]| add(&format!("{prefix}{key}"), shape, data);
+    put(
+        "conv1.weight",
+        &[2, 1, 2, 2],
+        &[1., 0., 0., 0., -1., 0., 0., 0.],
+    );
+    put("conv1.bias", &[2], &[0.; 2]);
+    let mut w = [0.; 64];
+    w[0] = 1.;
+    w[8] = -1.;
+    put("conv2.weight", &[8, 2, 2, 2], &w);
+    put("conv2.bias", &[8], &[0.; 8]);
+    let mut w = [0.; 32];
+    w[0] = 2.;
+    put("conv3.weight", &[4, 8, 1, 1], &w);
+    put("conv3.bias", &[4], &[0.5, 1., 2., 3.]);
+    for (i, n) in [(1, 2), (2, 8)] {
+        put(&format!("layer_norm{i}.weight"), &[n], &vec![1.; n]);
+        put(&format!("layer_norm{i}.bias"), &[n], &vec![0.; n]);
+    }
+    add(
+        "shared_image_embedding.positional_embedding",
+        &[2, 2],
+        &[0.5, 0., 0., 0.25],
+    );
+    add(
+        "prompt_encoder.shared_embedding.positional_embedding",
+        &[2, 2],
+        &[0.; 4],
+    );
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_tracker_mask_prompt_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!((m.mask_side, m.grid_side, m.width), (9, 2, 4));
+    assert!(
+        m.weights
+            .named_initializer("prompt_encoder.shared_embedding.positional_embedding")
+            .is_none()
+    );
+    let mut x = [100.; 162];
+    let inputs = [[0., 0.25, 0.5, 1.], [1., -1., 2., -2.]];
+    for (b, image) in inputs.iter().enumerate() {
+        for (i, &p) in image.iter().enumerate() {
+            x[b * 81 + i / 2 * 36 + i % 2 * 4] = p;
+        }
+    }
+    let x = Tensor::from_f32(&[2, 1, 9, 9], &x).unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[("input_masks", &x)])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 4, 2, 2]);
+    assert_eq!(out[1].shape, [1, 4, 2, 2]);
+    let expected = inputs
+        .into_iter()
+        .flat_map(|image| {
+            let first = image.map(|x: f32| {
+                let y = (x / (x * x + 0.25).sqrt()).max(0.);
+                0.5 + 2. * y / (0.25 * y * y + 0.25).sqrt()
+            });
+            [first, [1.; 4], [2.; 4], [3.; 4]].into_iter().flatten()
+        })
+        .collect::<Vec<_>>();
+    near(
+        &out[0].to_vec_f32(),
+        &expected,
+        "SAM3 tracker dense mask features",
+    );
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    near(
+        &out[1].to_vec_f32(),
+        &[-1., 1., -1., 1., -s, -s, s, s, 0., 0., 0., 0., s, s, s, s],
+        "SAM3 tracker image midpoint Fourier coordinates in x/y order",
+    );
+}
+
+#[test]
+fn sam3_tracker_two_way_first_layer_replaces_tokens_before_cross_attention() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3_tracker","mask_decoder_config":{
+        "hidden_size":2,"mlp_dim":2,"num_hidden_layers":1,"num_attention_heads":1,"attention_downsample_rate":1}});
+    let mut tensors = Vec::new();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: format!("mask_decoder.transformer.{key}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    for name in [
+        "layers.0.self_attn",
+        "layers.0.cross_attn_token_to_image",
+        "layers.0.cross_attn_image_to_token",
+        "final_attn_token_to_image",
+    ] {
+        for role in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            let w = if name.contains("cross_attn_token_to_image")
+                && matches!(role, "v_proj" | "o_proj")
+            {
+                [1., 0., 0., 1.]
+            } else {
+                [0.; 4]
+            };
+            add(&format!("{name}.{role}.weight"), &[2, 2], &w);
+            add(&format!("{name}.{role}.bias"), &[2], &[0.; 2]);
+        }
+    }
+    for name in ["layers.0.mlp.proj_in", "layers.0.mlp.proj_out"] {
+        add(&format!("{name}.weight"), &[2, 2], &[0.; 4]);
+        add(&format!("{name}.bias"), &[2], &[0.; 2]);
+    }
+    for name in [
+        "layers.0.layer_norm1",
+        "layers.0.layer_norm2",
+        "layers.0.layer_norm3",
+        "layers.0.layer_norm4",
+        "layer_norm_final_attn",
+    ] {
+        add(&format!("{name}.weight"), &[2], &[1.; 2]);
+        add(&format!("{name}.bias"), &[2], &[0.; 2]);
+    }
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let model = import_sam3_tracker_two_way_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let point = Tensor::from_f32(&[1, 2, 2], &[-0.5, 0.5, 0.2, -0.2]).unwrap();
+    let image = Tensor::from_f32(&[1, 3, 2], &[0.1, -0.1, -0.02, 0.02, 0.01, -0.01]).unwrap();
+    let pos = Tensor::from_f32(&[1, 3, 2], &[1., -2., 3., -4., -5., 6.]).unwrap();
+    let out = session(model.graph, model.weights, "none")
+        .run(&[
+            ("point_embeddings", &point),
+            ("image_embeddings", &image),
+            ("image_positions", &pos),
+        ])
+        .unwrap();
+    let norm = |x: f32| x / (x * x + 1e-5).sqrt();
+    let token = norm(norm(norm(0.03)));
+    assert_eq!(out[0].shape, [1, 2, 2]);
+    assert_eq!(out[1].shape, [1, 3, 2]);
+    near(
+        &out[0].to_vec_f32(),
+        &[token, -token, token, -token],
+        "SAM3 tracker first token-to-image update",
+    );
+    near(
+        &out[1].to_vec_f32(),
+        &[0.1, -0.02, 0.01]
+            .into_iter()
+            .flat_map(|x| [norm(x), -norm(x)])
+            .collect::<Vec<_>>(),
+        "SAM3 tracker image output keeps raster rows and excludes positions",
+    );
+}
+
+#[test]
+fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3_tracker","mask_decoder_config":{
+        "hidden_size":8,"mlp_dim":8,"num_hidden_layers":1,"num_attention_heads":1,
+        "attention_downsample_rate":2,"num_multimask_outputs":1,"iou_head_hidden_dim":8,
+        "iou_head_depth":2}});
+    let mut tensors = Vec::new();
+    let mut put = |name: String, shape: &[usize], value: f32| {
+        tensors.push(SourceTensor {
+            name: format!("mask_decoder.{name}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: value.to_le_bytes().repeat(shape.iter().product()),
+        });
+    };
+    let mut affine = |name: &str, shape: &[usize], bias: f32| {
+        let out = if name.starts_with("upscale_conv") {
+            shape[1]
+        } else {
+            shape[0]
+        };
+        put(format!("{name}.weight"), shape, 0.);
+        put(format!("{name}.bias"), &[out], bias);
+    };
+    for (name, width) in [
+        ("layers.0.self_attn", 8),
+        ("layers.0.cross_attn_token_to_image", 4),
+        ("layers.0.cross_attn_image_to_token", 4),
+        ("final_attn_token_to_image", 4),
+    ] {
+        for role in ["q_proj", "k_proj", "v_proj"] {
+            affine(&format!("transformer.{name}.{role}"), &[width, 8], 0.);
+        }
+        affine(&format!("transformer.{name}.o_proj"), &[8, width], 0.);
+    }
+    for role in ["proj_in", "proj_out"] {
+        affine(&format!("transformer.layers.0.mlp.{role}"), &[8, 8], 0.);
+    }
+    for (name, out, bias, middle) in [
+        ("iou_prediction_head", 2, 0., false),
+        ("pred_obj_score_head", 1, -2., true),
+        ("output_hypernetworks_mlps.0", 1, 1., true),
+        ("output_hypernetworks_mlps.1", 1, -2., true),
+    ] {
+        affine(&format!("{name}.proj_in"), &[8, 8], 0.);
+        if middle {
+            affine(&format!("{name}.layers.0"), &[8, 8], 0.);
+        }
+        affine(&format!("{name}.proj_out"), &[out, 8], bias);
+    }
+    affine("upscale_conv1", &[8, 2, 2, 2], 0.);
+    affine("upscale_conv2", &[2, 1, 2, 2], 0.);
+    affine("conv_s1", &[2, 8, 1, 1], 0.);
+    affine("conv_s0", &[1, 8, 1, 1], 0.);
+    tensors
+        .iter_mut()
+        .find(|x| x.name == "mask_decoder.conv_s0.weight")
+        .unwrap()
+        .bytes[..4]
+        .copy_from_slice(&1f32.to_le_bytes());
+    let mut put = |name: &str, shape: &[usize], value: f32| {
+        tensors.push(SourceTensor {
+            name: format!("mask_decoder.{name}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: value.to_le_bytes().repeat(shape.iter().product()),
+        });
+    };
+    for (name, width) in [
+        ("transformer.layers.0.layer_norm1", 8),
+        ("transformer.layers.0.layer_norm2", 8),
+        ("transformer.layers.0.layer_norm3", 8),
+        ("transformer.layers.0.layer_norm4", 8),
+        ("transformer.layer_norm_final_attn", 8),
+        ("upscale_layer_norm", 2),
+    ] {
+        put(&format!("{name}.weight"), &[width], 1.);
+        put(&format!("{name}.bias"), &[width], 0.);
+    }
+    put("obj_score_token.weight", &[1, 8], 0.);
+    put("iou_token.weight", &[1, 8], 0.);
+    put("mask_tokens.weight", &[2, 8], 0.);
+    let weight = |t: &mut SourceTensor, idx: usize, value: f32| {
+        t.bytes[idx * 4..idx * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    for t in &mut tensors {
+        if t.name
+            .starts_with("mask_decoder.transformer.layers.0.self_attn.")
+            && t.name.ends_with(".weight")
+        {
+            for i in 0..8 {
+                weight(t, 9 * i, 1.);
+            }
+        }
+        if t.name == "mask_decoder.mask_tokens.weight" {
+            weight(t, 2, 2.);
+            weight(t, 3, -2.);
+            weight(t, 8, 2.);
+            weight(t, 9, -2.);
+        }
+        if t.name == "mask_decoder.iou_prediction_head.proj_out.bias" {
+            weight(t, 1, 1.);
+        }
+    }
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_tracker_mask_decoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let image = Tensor::from_f32(&[2, 8, 1, 2], &[0.; 32]).unwrap();
+    let pos = Tensor::from_f32(&[1, 8, 1, 2], &[0.; 16]).unwrap();
+    let sparse = Tensor::from_f32(&[2, 3, 1, 8], &[0.; 48]).unwrap();
+    let mid = Tensor::from_f32(&[2, 8, 2, 4], &[0.; 128]).unwrap();
+    let mut fine = [0.; 512];
+    fine[..32].fill(0.025);
+    fine[256..288].fill(1.);
+    let fine = Tensor::from_f32(&[2, 8, 4, 8], &fine).unwrap();
+    let feeds = [
+        ("image_embeddings", &image),
+        ("dense_prompt_embeddings", &image),
+        ("image_positions", &pos),
+        ("sparse_prompt_embeddings", &sparse),
+        ("high_res_features.0", &fine),
+        ("high_res_features.1", &mid),
+    ];
+    let out = session(m.graph, m.weights, "none").run(&feeds).unwrap();
+    assert_eq!(
+        out.iter().map(|t| t.shape.as_slice()).collect::<Vec<_>>(),
+        [&[2, 3, 2, 4, 8][..], &[2, 3, 2], &[2, 3, 2, 8], &[2, 3, 1]]
+    );
+    let mut want = Vec::new();
+    for x in [0.012749313f32, 0.8413447] {
+        for _ in 0..3 {
+            want.extend([x; 32]);
+            want.extend([-2. * x; 32]);
+        }
+    }
+    near(
+        &out[0].to_vec_f32(),
+        &want,
+        "SAM3 tracker masks follow image and prompt set order",
+    );
+    near(
+        &out[1].to_vec_f32(),
+        &[0.5, 0.7310586].repeat(6),
+        "SAM3 tracker IoU sigmoid",
+    );
+    let tokens = out[2].to_vec_f32();
+    assert!(
+        (tokens[0] - tokens[8]).abs() > 1e-3,
+        "fixture must distinguish mask tokens"
+    );
+    near(
+        &out[3].to_vec_f32(),
+        &[-2.; 6],
+        "SAM3 tracker raw object scores",
+    );
+    for multimask in [false, true] {
+        let m = import_sam3_tracker_selected_masks_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            multimask,
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(m.mask_candidates, 1);
+        let selected = session(m.graph, m.weights, "none").run(&feeds).unwrap();
+        assert_eq!(selected[0].shape, [2, 3, 1, 4, 8]);
+        assert_eq!(selected[1].shape, [2, 3, 1]);
+        assert_eq!(selected[2].shape, [2, 3, 1, 8]);
+        let mut want_masks = Vec::new();
+        let mut want_scores = Vec::new();
+        let mut want_tokens = Vec::new();
+        for set in 0..6 {
+            let candidate = usize::from(multimask || set < 3);
+            let start = (2 * set + candidate) * 32;
+            want_masks.extend_from_slice(&want[start..start + 32]);
+            want_scores.push([0.5, 0.7310586][candidate]);
+            let start = (2 * set + usize::from(multimask)) * 8;
+            want_tokens.extend_from_slice(&tokens[start..start + 8]);
+        }
+        near(
+            &selected[0].to_vec_f32(),
+            &want_masks,
+            "selected tracker mask",
+        );
+        near(
+            &selected[1].to_vec_f32(),
+            &want_scores,
+            "selected tracker IoU",
+        );
+        near(
+            &selected[2].to_vec_f32(),
+            &want_tokens,
+            "single-mask fallback retains token zero",
+        );
+        near(
+            &selected[3].to_vec_f32(),
+            &[-2.; 6],
+            "selection leaves object scores unchanged",
+        );
+    }
+    let mut cfg = cfg;
+    cfg["prompt_encoder_config"] = json!({"hidden_size":8,"image_size":4,"patch_size":2});
+    for (name, shape, value) in [
+        (
+            "prompt_encoder.shared_embedding.positional_embedding",
+            &[2, 4][..],
+            0.,
+        ),
+        ("prompt_encoder.point_embed.weight", &[4, 8], 0.),
+        ("prompt_encoder.not_a_point_embed.weight", &[1, 8], 0.),
+        ("prompt_encoder.no_mask_embed.weight", &[1, 8], 0.),
+        ("shared_image_embedding.positional_embedding", &[2, 4], 0.),
+    ] {
+        tensors.push(SourceTensor {
+            name: name.into(),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: f32::to_le_bytes(value).repeat(shape.iter().product()),
+        });
+    }
+    let path = root.path().join("composed");
+    fs::create_dir(&path).unwrap();
+    write_checkpoint(&path, &cfg, &tensors, true);
+    let image = Tensor::from_f32(&[2, 8, 2, 2], &[0.; 64]).unwrap();
+    let fine = Tensor::from_f32(&[2, 8, 8, 8], &[0.025; 1024]).unwrap();
+    let mid = Tensor::from_f32(&[2, 8, 4, 4], &[0.; 256]).unwrap();
+    let points = Tensor::from_f32(&[2, 3, 1, 2], &[0.; 12]).unwrap();
+    let labels = Tensor::from_i64(&[2, 3, 1], &[-1; 6]).unwrap();
+    let sparse = Tensor::from_f32(&[2, 3, 2, 8], &[0.; 96]).unwrap();
+    let pos = Tensor::from_f32(&[1, 8, 2, 2], &[[0.; 16], [1.; 16]].concat()).unwrap();
+    let shared = [
+        ("image_embeddings", &image),
+        ("high_res_features.0", &fine),
+        ("high_res_features.1", &mid),
+    ];
+    let staged = import_sam3_tracker_selected_masks_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        false,
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let expected = session(staged.graph, staged.weights, "none")
+        .run(&[
+            shared[0],
+            shared[1],
+            shared[2],
+            ("dense_prompt_embeddings", &image),
+            ("image_positions", &pos),
+            ("sparse_prompt_embeddings", &sparse),
+        ])
+        .unwrap();
+    let model = import_sam3_tracker_sparse_mask_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        Sam3TrackerSparsePrompts::Points,
+        false,
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let actual = session(model.graph, model.weights, "none")
+        .run(&[
+            shared[0],
+            shared[1],
+            shared[2],
+            ("input_points", &points),
+            ("input_labels", &labels),
+        ])
+        .unwrap();
+    assert_eq!(actual.len(), 4);
+    for (a, b) in actual.iter().zip(&expected) {
+        assert_eq!(a.shape, b.shape);
+        near(
+            &a.to_vec_f32(),
+            &b.to_vec_f32(),
+            "composed tracker with point prompts",
+        );
+    }
+    let (mut backbone, tower) = windowed_tower();
+    backbone["image_size"] = json!(4);
+    cfg["vision_config"] = json!({"backbone_config":backbone,"fpn_hidden_size":8,
+        "scale_factors":[2.,1.,0.5],"backbone_feature_sizes":[[8,8],[4,4],[2,2]]});
+    tensors.extend(tower.into_iter().map(|mut role| {
+        role.name = format!("vision_encoder.backbone.{}", role.name);
+        role
+    }));
+    let mut put = |name: String, shape: &[usize], fill: f32| {
+        tensors.push(SourceTensor {
+            name,
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: fill.to_le_bytes().repeat(shape.iter().product()),
+        })
+    };
+    for (i, inner) in [2, 4, 4].into_iter().enumerate() {
+        let stem = format!("vision_encoder.neck.fpn_layers.{i}");
+        for (name, shape, bias) in [
+            ("proj1", vec![8, inner, 1, 1], 0.),
+            ("proj2", vec![8, 8, 3, 3], if i == 0 { 0.025 } else { 0. }),
+        ] {
+            put(format!("{stem}.{name}.weight"), &shape, 0.);
+            put(format!("{stem}.{name}.bias"), &[8], bias);
+        }
+        if i == 0 {
+            put(format!("{stem}.scale_layers.0.weight"), &[4, 2, 2, 2], 0.);
+            put(format!("{stem}.scale_layers.0.bias"), &[2], 0.);
+        }
+    }
+    put("no_memory_embedding".into(), &[1, 1, 8], 0.);
+    for (role, shape, value) in [
+        ("conv1.weight", &[4, 1, 2, 2][..], 0.),
+        ("conv1.bias", &[4], 0.),
+        ("conv2.weight", &[16, 4, 2, 2], 0.),
+        ("conv2.bias", &[16], 0.),
+        ("conv3.weight", &[8, 16, 1, 1], 0.),
+        ("conv3.bias", &[8], 0.25),
+        ("layer_norm1.weight", &[4], 1.),
+        ("layer_norm1.bias", &[4], 0.),
+        ("layer_norm2.weight", &[16], 1.),
+        ("layer_norm2.bias", &[16], 0.),
+    ] {
+        put(format!("prompt_encoder.mask_embed.{role}"), shape, value);
+    }
+    let path = root.path().join("pixels");
+    fs::create_dir(&path).unwrap();
+    write_checkpoint(&path, &cfg, &tensors, true);
+    let model = import_sam3_tracker_image_masks_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        Sam3TrackerSparsePrompts::Points,
+        false,
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.image_shape, [1, 4, 4]);
+    assert!(
+        model
+            .weights
+            .named_initializer("no_memory_embedding")
+            .is_some()
+    );
+    let pixels = Tensor::from_f32(&[2, 1, 4, 4], &[0.; 32]).unwrap();
+    let output = session(model.graph, model.weights, "none")
+        .run(&[
+            ("pixel_values", &pixels),
+            ("input_points", &points),
+            ("input_labels", &labels),
+        ])
+        .unwrap();
+    for (a, b) in output.iter().zip(expected) {
+        assert_eq!(a.shape, b.shape);
+        near(
+            &a.to_vec_f32(),
+            &b.to_vec_f32(),
+            "tracker first-frame pixel composition",
+        );
+    }
+    check_sam3_mask_feedback(&path, &pixels, &image, &fine, &mid, &pos);
+    cfg["vision_config"]["backbone_feature_sizes"][2] = json!([3, 3]);
+    fs::write(path.join("config.json"), cfg.to_string()).unwrap();
+    let error = import_sam3_tracker_image_masks_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        Sam3TrackerSparsePrompts::Points,
+        false,
+        ImportOptions::default(),
+    )
+    .err()
+    .expect("inconsistent grids must be rejected");
+    assert!(
+        error.to_string().contains("tracker declares feature sizes"),
+        "{error:#}"
+    );
+}
+
+fn check_sam3_mask_feedback(
+    path: &Path,
+    pixels: &Tensor,
+    image: &Tensor,
+    fine: &Tensor,
+    mid: &Tensor,
+    pos: &Tensor,
+) {
+    let admission = Arc::new(Admission::default());
+    let opts = ImportOptions::default();
+    let staged =
+        import_sam3_tracker_selected_masks_checkpoint(path, admission.clone(), false, opts)
+            .unwrap();
+    let sparse = Tensor::from_f32(&[2, 1, 2, 8], &[0.; 32]).unwrap();
+    let dense = Tensor::from_f32(&[2, 8, 2, 2], &[0.25; 64]).unwrap();
+    let shares = [
+        ("image_embeddings", image),
+        ("high_res_features.0", fine),
+        ("high_res_features.1", mid),
+    ];
+    let expected = session(staged.graph, staged.weights, "none")
+        .run(&[
+            shares[0],
+            shares[1],
+            shares[2],
+            ("dense_prompt_embeddings", &dense),
+            ("sparse_prompt_embeddings", &sparse),
+            ("image_positions", pos),
+        ])
+        .unwrap();
+    let m =
+        import_sam3_tracker_mask_feedback_checkpoint(path, admission.clone(), None, false, opts)
+            .unwrap();
+    assert!(
+        m.weights
+            .named_initializer("prompt_encoder.no_mask_embed.weight")
+            .is_none()
+    );
+    assert!(
+        m.weights
+            .named_initializer("prompt_encoder.mask_embed.conv3.weight")
+            .is_some()
+    );
+    let mut native = session(m.graph, m.weights, "none");
+    let model =
+        import_sam3_tracker_image_mask_feedback_checkpoint(path, admission, None, false, opts)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut pixel_graph = session(model.graph, model.weights, "none");
+    for shape in [[2, 1, 8, 8], [2, 1, 13, 17]] {
+        let input = Tensor::from_f32(&shape, &vec![0.5; shape.iter().product()]).unwrap();
+        let out = native
+            .run(&[shares[0], shares[1], shares[2], ("input_masks", &input)])
+            .unwrap();
+        let pixel_out = pixel_graph
+            .run(&[("pixel_values", pixels), ("input_masks", &input)])
+            .unwrap();
+        for (outputs, label) in [
+            (out, "tracker mask-only feedback"),
+            (pixel_out, "tracker first-frame pixel and mask feedback"),
+        ] {
+            assert_eq!(outputs.len(), expected.len());
+            for (actual, expected) in outputs.iter().zip(&expected) {
+                assert_eq!(actual.shape, expected.shape);
+                near(&actual.to_vec_f32(), &expected.to_vec_f32(), label);
+            }
+        }
     }
 }
 

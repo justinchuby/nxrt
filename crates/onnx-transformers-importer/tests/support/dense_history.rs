@@ -52,6 +52,47 @@ fn replay(
     )?;
     assert_eq!(imported.max_sequence_length, capacity.get());
     assert_windows(&imported.weights, &tensors, &windows, &admission, 2, false);
+    run_history(imported, &fixture, !fixture.rotary_split_half)
+}
+
+pub(super) fn check_key_bias(
+    directory: &std::path::Path,
+    options: ImportOptions,
+    fixture: &oracle::Fixture,
+) -> anyhow::Result<()> {
+    let imported = import_dense_with_history_checkpoint(
+        directory,
+        Arc::new(Admission::default()),
+        options,
+        None,
+    )?;
+    let graph = &imported.graph;
+    for reader in graph
+        .nodes()
+        .values()
+        .filter(|n| n.op_type == "KVAttention")
+    {
+        let mask = graph.value(reader.inputs()[2].unwrap());
+        let shape = mask.tensor_shape().unwrap();
+        assert_eq!(
+            &shape[..3],
+            &[
+                1.into(),
+                fixture.append_linear_bias.as_ref().unwrap().len().into(),
+                1.into()
+            ]
+        );
+        assert_eq!(reader.outputs().len(), 1);
+    }
+    run_history(imported, fixture, false)
+}
+
+fn run_history(
+    imported: onnx_transformers_importer::ImportedDenseHistory,
+    fixture: &oracle::Fixture,
+    hf_basis: bool,
+) -> anyhow::Result<()> {
+    let capacity = NonZeroUsize::new(imported.max_sequence_length).unwrap();
     for op in ["KVAppend", "KVAttention"] {
         assert_eq!(
             imported
@@ -79,16 +120,16 @@ fn replay(
             ("past.1", KvOwner::dense(capacity)),
         ],
     )?;
-    let history = KvHistory {
+    let history = |i: usize| KvHistory {
         batch: 1,
         heads: fixture.kv_heads,
         length: 0,
-        key_width: HEAD,
-        value_width: HEAD,
+        key_width: fixture.head_dims[i],
+        value_width: fixture.head_dims[i],
     };
     let empty = [
-        session.empty_with("past.0", history)?,
-        session.empty_with("past.1", history)?,
+        session.empty_with("past.0", history(0))?,
+        session.empty_with("past.1", history(1))?,
     ];
     let mut run = |past: &[StateValue; 2], ids: &[i64]| -> anyhow::Result<[StateValue; 2]> {
         let start = past[0].history()?.length;
@@ -125,7 +166,7 @@ fn replay(
             assert_eq!(state.history()?.length, end);
             let [k, v] = state.export()?;
             let mut keys = k.to_vec_f32();
-            if !fixture.rotary_split_half {
+            if hf_basis {
                 adjacent_keys(&mut keys);
             }
             near(&keys, &expected[&format!("present.{i}.key")], "key");

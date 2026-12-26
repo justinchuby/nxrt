@@ -420,7 +420,16 @@ declared pair  -> tensor recognition ┘                          └-> full ten
 ```
 
 Both paths validate concrete lengths, masks, symbols and capacity before a
-write. An EP may consume a single row from a closed append and its readers
+write. Recognition carries scale, softcap, Boolean masks, additive bias and
+optional score outputs. Causal and windowed reads require a proven alignment.
+For past/present Attention, the query count must equal the step key count.
+For standalone Attention, the query and key counts must agree unless the
+seventh input supplies the full length of that exact key via
+`Expand(Shape(K, 2:3), Shape(K, 0:1))`. The row proof can absorb those
+three extent nodes, even when multiple readers share them. A caller-supplied
+valid length can hide padding and cannot be assumed to equal the full length.
+
+An EP may consume a row or a chunk from a closed append and its readers
 without exporting the history. An extra tensor user of K or V requires
 full tensor execution. That path retains the original ONNX operators, including
 fused Attention, and gathers the two resulting lanes by their declared roles.
@@ -716,10 +725,23 @@ both private histories are released.
 
 When the choice is inside a single invocation, use `stage_kv_chunk` on
 `BoundInvocation` or `ManagedComponents`. Each selected successor must append
-public K/V rows directly to its bound input. The caller asserts that each
-row denotes the same decision across slots and batch lanes. The runtime
-checks one common positive width and keeps each slot's own starting length.
-Only the selected writes advance. Read-only slots keep their original pins.
+once to its bound input. The caller asserts that each row denotes the
+same decision across slots and batch lanes. The runtime checks one common
+positive width and keeps each slot's own starting length. Only the selected
+writes advance. Read-only slots keep their original pins.
+
+`KvPlan::prefix_appends` proves that later feed rows cannot influence earlier
+K/V rows. A direct K/V feed or a row plus immutable bias uses axis 2 of
+`[B,H,T,D]`. A linear projection of a public `[B,T,I]` feed with constant
+weights, optional bias, head split and transpose uses axis 1. Both K and V
+need a proof. The original producers still execute.
+
+For example, two layers can have identical shapes while only the first
+admits a cut. The second layer may project a context that already read
+the rejected suffix. Hidden origins and rotary phase producers with only
+geometry proofs require whole invocations or replay. See the
+[projection](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
+and [stack](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs) tests.
 
 ```rust,ignore
 let base = state.version()?;
@@ -1637,11 +1659,12 @@ a provider permission to mutate or publish any of these results.
   pair is checked against its own capacity. Other tensor computation remains
   intact. Use `nxrt_ir::state::recognize_kv` to probe without consuming the graph.
   This recognizes chains of paired Concats, with or without a full Attention
-  reader, and noncausal Attention with both past inputs and both present outputs.
+  reader, and aligned Attention with both past inputs and both present outputs.
   The latter keeps the fused source node while describing the same two logical
   operations. Fixed-bank updates can use [contiguous writes](#linear-and-circular-kv-snapshots)
-  or [whole-row assignments](#noncontiguous-kv-rows). Causal masking, score outputs and custom scales require separate
-  proofs. A miss leaves ordinary execution available. Names never establish identity.
+  or [whole-row assignments](#noncontiguous-kv-rows). See the [alignment
+  rules](#sharing-a-history-with-a-standard-onnx-graph) for causal and windowed
+  reads. A miss leaves ordinary execution available. Names never establish identity.
 - `StateSession::run` checks actual bindings before provider execution. One
   session can service unrelated histories. Passing returned tensors to another
   session requires compatible model semantics and an explicit caller choice.
@@ -1664,8 +1687,8 @@ sessions reject the domain before optimization, including a node missing
 its opset import and uses in nested graphs or local functions.
 For KV, state inputs, intermediate versions and returned successors have type
 `opaque(pkg.nxrt.state, KVCache)`. The caller supplies live values. The graph
-stores no pages, owners, capacities or initializers for these ports. Both
-operators have one result. Only KVAttention accepts visibility and score attributes. Reject v1, unknown state
+stores no pages, owners, capacities or initializers for these ports.
+Only KVAttention accepts visibility and score attributes. Reject v1, unknown state
 operators, local functions, extra domains and state overloads. The only
 supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop).
 Concrete shapes must agree with all declared symbols.
@@ -1674,11 +1697,38 @@ Concrete shapes must agree with all declared symbols.
 |---|---|---|
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
-|`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional rank-four Boolean mask or FP32 additive bias. Fully masked rows yield zero. Y [B,Hq,U,Dv].|Attention on complete K,V with matching visibility, scale and softcap|
+|`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Identity edges from that version. Flat graphs omit an unused V alias.|
+|`KVAttention(Q,S,mask?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional rank-four Boolean mask or FP32 additive bias. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
-Batch, head counts, widths and query length must be positive. Masks
-are public inputs. Indexed banks and quantized caches use standard tensor
+State defines what persists. Operators define what it means. EPs decide how to execute it.
+
+Use `KvState::read` to compose a custom score function, inspect intermediate
+scores or apply a tensor operator to an encoder bank. For example:
+
+```text
+past ── KVAppend(step) ── next ── KVRead ── K ── Transpose ── MatMul(Q, ·) ── Relu ─┐
+  └── KVRead → original K,V            └── V ────────────────────────────────── MatMul
+```
+
+Reading creates no new version. Reader windows and masks cannot shorten the
+logical history seen by other readers. A provider can fuse a read or expose
+views. The portable tensor fallback can export the full paged input, costing
+`4 × B × H × P × (D + Dv)` bytes before intermediate allocations. All readers
+of one version share its projected pair. Use `KVAttention` for standard
+attention so eligible graphs can run directly against pages.
+
+`attention_with_scores` selects the ONNX `qk_matmul_output_mode` stage.
+Mode 0 (default) returns scaled QKᵀ, 1 returns capped scores, 2 includes
+the mask and additive bias, and 3 returns softmax probabilities. A mode
+attribute requires a score output. The context is identical at all stages.
+For a learned zero-value sink, multiply the ordinary context by
+`sigmoid(logsumexp(masked_scores, -1) - sink_logit)` per head. The current
+fallback materializes `4 × B × Hq × U × L` score bytes when requested.
+Ordinary readers omit this output and keep the direct paged path when eligible.
+
+Batch, head counts, widths and query length must be positive. Use a public
+mask input or a [proven key bias](#scores-and-padding). Indexed banks and quantized caches use standard tensor
 paths. Linear attention, causal convolution, forward recurrent cells,
 streaming windows and Philox streams use the [bundle contract](#fixed-tensor-bundles) with standard tensor export.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
@@ -1777,8 +1827,9 @@ explicit mask or decline. The CPU row path iterates the clipped range.
 Tensor export shares a `Shape` / `Expand` length vector [B] per observed
 version for bounded or causal reads. This supplies ONNX Attention's
 `nonpad_kv_seqlen` so a projected full cache has the correct query offset.
-Neither path requires a generated [B,1,U,L] mask. A replica reader with
-a fixed tensor mask ABI still fills that binding at its boundary.
+Neither path requires a generated [B,1,U,L] mask. The synchronous
+[replica reader](#run-the-reader-before-publication) also accepts compact
+lengths when one compiled window covers the readers.
 
 #### Scores and padding
 
@@ -1789,13 +1840,47 @@ disables capping. A signed or zero source coefficient can be expressed
 by transforming Q before the read. An explicit native scale must be positive.
 
 Use a rank-four graph input broadcastable to [B,Hq,U,L] with exact L.
-A regular padded chunk can share a Boolean [B,1,1,L] across heads and
-queries. The CPU page reader clips a contiguous visible run once per
-reader and keeps holes when necessary. A Boolean [B,1,U,L] can vary by
-query. Head-specific masks and FP32 biases can use the tensor projection.
-For example a [1,Hq,1,L] bias is added directly by standard Attention.
+The single-lane CPU page reader borrows Boolean visibility and FP32
+additive terms directly. It selects one row by query head and token,
+then applies the reader's window. The input shape matters even when
+the element counts match. For Hq = U = 2, [1,2,1,L] varies by head
+and [1,1,2,L] varies by query. Both cost 2L elements. Neither requires
+expansion to [1,2,2,L] or an export of the KV history.
+
+For a shared Boolean [1,1,1,L], the CPU clips a contiguous visible run
+once per reader and preserves any holes. False and additive negative
+infinity exclude a key. A fully hidden row yields zero. A finite bias
+is added after softcap, using the original logical key index.
 All positions remain relative to the physical input sequence including
 padding. Use explicit visibility for other alignments.
+
+For append-order linear bias, all visible keys satisfy j ≤ i. The
+distance term `slope[h] * (j - i)` and the key term `slope[h] * j` give
+the same softmax over those keys. Only the key term is stored. The two
+expressions differ for raw masked scores and for a normalizer with an
+extra unshifted sink. Use the exact source formula in those cases.
+
+```text
+next ─ KVRead ─ K ─ Shape(axis 2) ─ Squeeze ─ Range(0,L,1) ─ Cast ─ × slopes
+  │                                                                    │
+  └────────────────────────── KVAttention(Q, next, bias) ◀──────────────┘
+```
+
+The CPU page reader folds this recipe into the score loop. It uses the
+query head's slope and the chronological key index, even inside a window.
+It adds the term after capping. The slope must be a finite inline FP32
+constant of shape [1,Hq,1,1] or [1,1,1,1]. Readers can share the recipe
+while applying their own visibility, scale and cap. The loop reads the
+visible K/V rows and keeps score scratch for one row. It needs neither
+a history export nor a [1,Hq,1,L] allocation.
+
+Admission ties the range to this exact version's key axis and a unit
+step. Tensor recognition also follows the projected key through its
+Identity view. An equal length on a different version proves nothing.
+An observable intermediate, a mapped slope or a provider lacking this
+rule keeps the tensor path available. There the FP32 bias costs
+`4 × Hq × L` bytes for distinct head slopes, independent of batch and
+query count. Materializing history can cost additional space.
 
 The [score tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs)
 compare two readers with different numerical rules against scalar evaluation.
@@ -2645,10 +2730,12 @@ logical size of every borrowed key and value row, including repeated
 reads. It excludes COW, storage traffic and explicit export.
 
 At dispatch the caller supplies a compatible sequence, FP32 page store and
-named contiguous rows. Batch, step and query length must be one, with
-default scaling. A reader can see the full history or supply its own
-Boolean visibility mask. Providers that require unrestricted attention
-decline during probing when `region.mask_inputs() != 0`.
+named contiguous rows. Batch, step and query length must be one.
+Probe `region.reader_options()` in context output order. Each item
+pairs visibility, scale and softcap with an optional `KvScoreKind`.
+Decline the region if any reader requires an unsupported combination.
+`mask_inputs()` only counts distinct explicit inputs. A linear term
+can apply even when this count is zero.
 The binding check runs before fork. A partial final page uses copy-on-write.
 Additional readers consume that same successor without appending twice.
 Only the explicit export via `materialize_sequence` gathers a full history.
@@ -2717,7 +2804,10 @@ port once, in any order.
 ```rust
 let inputs = KvRowInputs {
     rows: &feeds,
-    masks: &[("recent", &[0, 1, 1]), ("prefix", &[1, 1, 0])],
+    masks: &[
+        ("recent", KvRowMask::padding(&[0, 1, 1])),
+        ("prefix", KvRowMask::padding(&[1, 1, 0])),
+    ],
 };
 let staged = step.stage(&mut cache, parent, inputs)?;
 ```
@@ -2729,8 +2819,11 @@ past [A, B] + append C ─── candidate [A, B, C]
                           commit keeps A, B, C
 ```
 
-Each slice is a contiguous Bool [1,1,1,P+1] with bytes 0 or 1 and at
-least one visible key. The mask applies to every head of that reader.
+Here each slice is a contiguous Bool [1,1,1,P+1] shared by all heads.
+For per-head visibility use `KvRowMask::Boolean(shape, bytes)`. For FP32
+bias use `KvRowMask::Additive(shape, values)`. The binder checks the
+shape, dtype, length and canonical Boolean values before staging.
+A fully hidden row yields zero.
 The CPU scores and reduces only visible positions in logical order,
 reusing score scratch across heads. Hidden positions contribute no
 borrowed KV bytes. The store still requires a complete history because
@@ -2925,8 +3018,23 @@ separate from the synchronous Rust EP row callback.
 
 The contract covers one FP32 layer, a fixed total query count and
 independent output readers. Use `stage` for one position per lineage or
-`stage_chunks` for different counts. Each reader receives its own Boolean
-visibility intersected with the live length at that position.
+`stage_chunks` for different counts. All readers share the compiled scale
+and softcap. Use `InvocationSession` if those attributes differ.
+
+Each flattened query sees the prefix ending at that token. When no reader
+takes a mask and all agree on the left extent, the adapter supplies ONNX
+`nonpad_kv_seqlen` as one INT64 per query. Right bounds cannot exclude any
+additional keys. Persistent bindings upload this vector once per batch.
+For head-shared Boolean masks or different windows, each reader gets a Boolean row
+intersected with its own bounds and live prefix. Drift can index the
+replica pages directly with either representation. The replica compiler
+declines head-specific visibility and score biases before reserving
+storage. Use `InvocationSession` for those readers.
+
+For example, a three-token chunk appended after 15 rows binds
+`[16,17,18]`, even though all three queries reference the same final
+page table. The first query cannot read a future token in that table.
+
 The runtime holds the tickets and private sequences until all synchronous
 reads return. A binding, capacity, append, dispatch or completion error
 releases the entire attempt. After staging returns, cancellation can still
@@ -2974,12 +3082,12 @@ for chunk in chunks {
 
 Validate all rows before forking. Append to one private sequence per
 ticket, then repeat its block table references for the queries. Only
-the table, pools, Q and mask enter the read graph. A query at position
+the table, pools, Q and visibility enter the read graph. A query at position
 `p` can see at most positions `0..=p`, even when the final page contains
 later values. A dense reader may multiply hidden values by zero, so reject
 nonfinite K/V after the first position in a chunk and use sequential
-dispatch for such inputs. The table and masks grow with the query count
-and capacity. A tensor-only provider may materialize dense gathered rows.
+dispatch for such inputs. The table and explicit masks grow with the query count
+and capacity. Compact lengths grow only with the query count. A tensor-only provider may materialize dense gathered rows.
 Size this path for bounded verification batches.
 
 Contexts follow ticket, token and graph output order. The same
@@ -3001,7 +3109,7 @@ private forks → one placement for the batch
                   ├─ changed K/V slots via one page-component scratch buffer
                   └─ changed spans of the local INT32 table
                                    ↓
-            each Q + mask → same read graph → completed Host context
+            Q + lengths or mask → same read graph → completed Host context
                                    ↓
                          return pending steps
 ```

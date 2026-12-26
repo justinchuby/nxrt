@@ -45,17 +45,23 @@ impl<S> KvOp<S> {
                 step,
                 write,
             },
+            Self::Read { state, outputs } => KvOp::Read {
+                state: edge(state, Access::Read)?,
+                outputs,
+            },
             Self::Attention {
                 state,
                 query,
                 mask,
                 options,
+                scores,
                 output,
             } => KvOp::Attention {
                 state: edge(state, Access::Read)?,
                 query,
                 mask,
                 options,
+                scores,
                 output,
             },
         })
@@ -120,6 +126,7 @@ mod tests {
             query: ValueId(13),
             mask: None,
             options: Default::default(),
+            scores: None,
             output: ValueId(output),
         };
         vec![

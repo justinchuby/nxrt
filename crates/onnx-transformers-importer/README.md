@@ -40,7 +40,11 @@ Supply contiguous, unpadded chunks. The graph derives causal visibility
 from the history length independently of rotary position IDs. Each local
 layer additionally bounds the keys it reads. Both kinds of layer preserve
 the full history. There is no `attention_mask` feed. Per-layer scale and softcap
-travel with the read. Use `import_checkpoint` for other score policies or
+travel with the read. Append-order ALiBi uses a per-head bias broadcast
+across queries. The [MPT](tests/support/mpt_native.rs),
+[Falcon](tests/support/falcon_native.rs) and [BLOOM](tests/support/bloom_native.rs)
+tests compare branched native execution with independent scalar evaluation.
+Use `import_checkpoint` for other score policies or
 component-specific decoders.
 
 OpenAI GPT (`OpenAIGPTLMHeadModel`) uses learned absolute positions,
@@ -635,6 +639,67 @@ stored tensors. It returns
 in the configured scale order. It does not run prompt or mask heads or
 advance tracking memory.
 
+`import_sam3_tracker_prompts_checkpoint` imports point-only, box-only, or
+combined prompts from `Sam3TrackerModel` without an input mask. Use pixel
+coordinates: `input_points` is `[batch, sets, points, 2]`, `input_labels`
+is `[batch, sets, points]` (0/1, -1 for no point, -10 for padding), and
+`input_boxes` is `[batch, sets, 4]` in corner order. Outputs are sparse
+prompt tokens and a dense no-mask embedding. This does not decode masks
+or update tracker memory.
+
+`import_sam3_tracker_mask_prompt_checkpoint` consumes a Float32
+`input_masks` tensor shaped `[batch, 1, mask_side, mask_side]`. It returns
+`dense_embeddings` at the tracker image grid and `image_positions`
+from the checkpoint's separate image-wide Fourier table. The latter
+has a singleton batch dimension for broadcasting.
+
+`import_sam3_tracker_two_way_checkpoint` updates prepared point tokens and
+raster image embeddings with the tracker decoder's two-way transformer.
+Use Float32 `[prompt_batch, rows, width]` inputs `point_embeddings`,
+`image_embeddings`, and `image_positions`; repeat image rows and positions
+per prompt set. Include the learned output tokens and dense prompt addition
+before calling. The two embedding outputs precede mask readouts, selection,
+and temporal memory updates. Target-guided attention is not included.
+
+`import_sam3_tracker_mask_decoder_checkpoint` combines the two-way
+transformer with mask upsampling and readouts. Feed NCHW `image_embeddings`
+and `dense_prompt_embeddings`, singleton-batch NCHW `image_positions`,
+and `sparse_prompt_embeddings` as `[batch, sets, tokens, width]`.
+Supply NCHW `high_res_features.0` and `.1` at 4x and 2x the image grid,
+before skip projection. It returns all `pred_masks`, `iou_scores`,
+`mask_tokens`, and `object_score_logits` before mask selection or tracking.
+`import_sam3_tracker_selected_masks_checkpoint` accepts the same tensors.
+Multimask mode returns the alternative candidates. Single-mask mode uses
+the checkpoint's stability threshold when enabled, substituting the
+highest-IoU alternative for an unstable mask while retaining the primary
+mask token, as in Transformers.
+
+`import_sam3_tracker_sparse_mask_checkpoint` composes those selected outputs
+with point and/or box embedding, the no-mask embedding, and the learned
+image positions. Supply sparse prompts and the three prepared image feature
+maps. For first-frame features, include the no-memory addition in the
+coarsest `image_embeddings` map. Pixel encoding and temporal updates are
+not part of this graph.
+
+`import_sam3_tracker_image_masks_checkpoint` instead takes normalized NCHW
+`pixel_values` and sparse points and/or boxes, and runs the tracker vision
+tower, adds its learned first-frame no-memory embedding, and returns the
+same selected mask outputs. The checkpoint must have three matching 4x,
+2x, and 1x feature maps relative to the prompt grid. Use the returned
+`prompt_image_side` for prompt coordinates; it can differ from the
+pixel input side. Mask feedback and temporal state are not included.
+
+`import_sam3_tracker_mask_feedback_checkpoint` uses the three prepared
+image feature maps and a Float32 `input_masks` tensor `[batch, 1, height, width]`.
+It accepts mask-only input or additional sparse prompts, resizes masks
+to the configured prompt resolution with antialiased bilinear sampling,
+and returns selected masks and scores. Feedback is explicit: callers
+pass the mask to use on each invocation.
+`import_sam3_tracker_image_mask_feedback_checkpoint` accepts the same mask
+and optional sparse prompts, but computes first-frame image maps from
+normalized NCHW `pixel_values` and applies the checkpoint's no-memory
+embedding. It does not propagate video state.
+
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
 When configured, RepMixer blocks replace the first and last attention
@@ -702,10 +767,13 @@ Outputs are raw final-layer `pred_masks`, normalized corner-form
 Image, text, and box prompt preparation remain separate.
 
 For text-only prompts, `import_sam3_text_prompted_image_checkpoint` runs the
-complete `Sam3Model` image graph from prepared NCHW `pixel_values`, Int64
+`Sam3Model` or `Sam3LiteTextModel` image graph from prepared NCHW `pixel_values`, Int64
 `input_ids`, and binary Int64 `attention_mask`. It returns the same five
 raw image-head outputs. Image preprocessing, tokenization, box prompts,
 and mask postprocessing are not part of this graph.
+The result reports `position_rows` for both families. `max_sequence_length`
+is set only for CLIP; LiteText interpolates positions to the input length
+and runs its configured RepMixer blocks.
 
 For combined prompts, `import_sam3_text_and_box_prompted_image_checkpoint`
 also takes Float32 `input_boxes` of shape `[batch, boxes, 4]` in normalized

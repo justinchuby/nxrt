@@ -1,7 +1,10 @@
-use super::geometry::{activation, bind_layers, validate_layers};
+use super::{
+    ImageFamily,
+    geometry::{activation, bind_layers, validate_layers},
+};
 use crate::{
     ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
-    open_checkpoint_weights, resolver::checkpoint_identity, vision::vision_config,
+    open_checkpoint_weights, vision::vision_config,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
@@ -72,23 +75,25 @@ pub(super) fn bind(
     bytes: &[u8],
     source: &AdmittedSafeTensors,
 ) -> Result<PromptConditionedVisionEncoder> {
-    ensure!(
-        checkpoint_identity(bytes)?.model_type == "sam3",
-        "SAM3 DETR encoder requires a full built-in Sam3Model checkpoint"
-    );
+    let family = ImageFamily::read(bytes)?;
+    let encoder_type = match family {
+        ImageFamily::Standard => "sam3_detr_encoder",
+        ImageFamily::LiteText => "sam3_lite_text_detr_encoder",
+    };
     let config: Config = serde_json::from_slice(bytes).context("read SAM3 DETR encoder config")?;
     let encoder = config.detr_encoder_config.unwrap_or_default();
     ensure!(
         config
             .architectures
             .as_deref()
-            .is_none_or(|a| matches!(a, [name] if name == "Sam3Model"))
+            .is_none_or(|a| matches!(a, [name] if name == family.architecture()))
             && encoder
                 .model_type
                 .as_deref()
-                .is_none_or(|name| name == "sam3_detr_encoder")
+                .is_none_or(|name| name == encoder_type)
             && encoder.auto_map.is_none(),
-        "SAM3 DETR encoder requires built-in Sam3Model and DETR encoder configs without custom code"
+        "SAM3 DETR encoder requires built-in {} and {encoder_type} configs without custom code",
+        family.architecture()
     );
     let root_dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     let dtype = declared_dtype(encoder.dtype.as_deref(), encoder.torch_dtype.as_deref())?;

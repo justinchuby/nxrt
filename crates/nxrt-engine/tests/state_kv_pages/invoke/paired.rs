@@ -195,3 +195,30 @@ fn a_read_only_bank_can_borrow_the_result_of_another_graph() -> anyhow::Result<(
     assert_eq!(counts.reads(), 1);
     Ok(())
 }
+
+#[test]
+fn causal_fused_chunk_uses_step_alignment_and_keeps_its_parent() -> anyhow::Result<()> {
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(6)?));
+    let (mut g, b) = fused(owner, false);
+    let id = g.value(g.outputs()[1]).producer().unwrap();
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
+    let mut s = open(g, b)?;
+    let zeros = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?;
+    let prior = s.initial("bank", [zeros, Tensor::from_f32(&[1, 1, 1, 2], &[2., 1.])?])?;
+    let chunk = Tensor::zeros(DataType::Float32, vec![1, 1, 2, 2])?;
+    let v = Tensor::from_f32(&chunk.shape, &[4., 1., 12., 1.])?;
+    let y = s.invoke(
+        &[("q", &chunk), ("k", &chunk), ("v", &v)],
+        &[("bank", &prior)],
+    )?;
+    // With one previous token, query 0 sees two values, query 1 all three.
+    assert_eq!(y.tensor("y")?.to_vec_f32(), [3., 1., 6., 1.]);
+    assert_eq!(y.state("updated")?.history()?.length, 3);
+    assert_eq!(prior.history()?.length, 1);
+    assert_eq!(counts.calls(), (1, 0, 1));
+    assert!(!s.has_tensor_projection());
+    Ok(())
+}

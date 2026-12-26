@@ -133,6 +133,10 @@ fn falcon_preserves_layouts_and_uses_append_clock_for_alibi() {
         });
         let windows = write_checkpoint(root.path(), &config, &tensors, modern);
         let admission = Arc::new(Admission::default());
+        if alibi {
+            super::dense_history::check_key_bias(root.path(), Default::default(), &fixture)
+                .unwrap();
+        }
         let imported = import(root.path(), admission.clone());
         assert_original(
             &imported,

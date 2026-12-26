@@ -39,7 +39,7 @@ fn append(graph: &mut Graph, op_type: &str, inputs: &[ValueId], output: ValueId)
     ));
 }
 
-fn scalar(graph: &Graph, id: ValueId, expected: i64) -> bool {
+pub(super) fn scalar(graph: &Graph, id: ValueId, expected: i64) -> bool {
     matches!(graph.initializer(id), Some(WeightRef::Inline(t))
         if graph.is_constant_initializer(id) && t.dtype == DataType::Int64
         && t.dims.is_empty() && t.data.as_slice() == expected.to_le_bytes())

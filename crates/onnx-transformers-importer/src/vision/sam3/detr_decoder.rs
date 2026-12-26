@@ -1,7 +1,10 @@
-use super::geometry::{activation, attention, linear, norm, validate_layers};
+use super::{
+    ImageFamily,
+    geometry::{activation, attention, linear, norm, validate_layers},
+};
 use crate::{
     ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
-    open_checkpoint_weights, resolver::checkpoint_identity, vision::vision_config,
+    open_checkpoint_weights, vision::vision_config,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
@@ -75,23 +78,25 @@ pub fn import_sam3_detr_decoder_checkpoint(
 }
 
 pub(super) fn bind(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<SpatialQueryDecoder> {
-    ensure!(
-        checkpoint_identity(bytes)?.model_type == "sam3",
-        "SAM3 DETR decoder requires a full built-in Sam3Model checkpoint"
-    );
+    let family = ImageFamily::read(bytes)?;
+    let decoder_type = match family {
+        ImageFamily::Standard => "sam3_detr_decoder",
+        ImageFamily::LiteText => "sam3_lite_text_detr_decoder",
+    };
     let config: Config = serde_json::from_slice(bytes).context("read SAM3 DETR decoder config")?;
     let decoder = config.detr_decoder_config.unwrap_or_default();
     ensure!(
         config
             .architectures
             .as_deref()
-            .is_none_or(|a| matches!(a, [name] if name == "Sam3Model"))
+            .is_none_or(|a| matches!(a, [name] if name == family.architecture()))
             && decoder
                 .model_type
                 .as_deref()
-                .is_none_or(|name| name == "sam3_detr_decoder")
+                .is_none_or(|name| name == decoder_type)
             && decoder.auto_map.is_none(),
-        "SAM3 DETR decoder requires original Sam3Model and DETR decoder configs without custom code"
+        "SAM3 DETR decoder requires original {} and {decoder_type} configs without custom code",
+        family.architecture()
     );
     let root_dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     let dtype = declared_dtype(decoder.dtype.as_deref(), decoder.torch_dtype.as_deref())?;
