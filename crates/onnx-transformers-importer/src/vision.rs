@@ -66,7 +66,7 @@ fn merge_coordinates(h: usize, w: usize, merge: usize) -> impl Iterator<Item = [
     })
 }
 
-fn open_component_weights(
+pub(super) fn open_component_weights(
     directory: &Path,
     namespace: &str,
     keys: &[&str],

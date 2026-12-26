@@ -4,11 +4,117 @@ use super::{
 };
 use nxrt_ir::{Attribute, DataType};
 use onnx_transformers_importer::{
-    ImportOptions, import_cohere_compass_deepstack_decoder_checkpoint,
-    import_cohere_compass_multimodal_decoder_checkpoint, import_cohere_compass_text_checkpoint,
+    CompassVisualRow, ImportOptions, import_cohere_compass_deepstack_decoder_checkpoint,
+    import_cohere_compass_multimodal_decoder_checkpoint, import_cohere_compass_prompt_checkpoint,
+    import_cohere_compass_text_checkpoint,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+#[test]
+fn compass_prompt_assembles_mixed_media_and_continuation_positions() {
+    use super::{Admission, Ordering, SHARD_B, SourceTensor, Tensor, fs, session};
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"cohere_compass","architectures":["CohereCompassForConditionalGeneration"],
+        "image_token_id":4,"video_token_id":5,
+        "vision_config":{"depth":3,"spatial_merge_size":2},
+        "text_config":{"model_type":"cohere_compass_text","hidden_size":8,"intermediate_size":8,
+            "num_attention_heads":1,"num_key_value_heads":1,"num_hidden_layers":1,
+            "max_position_embeddings":32,"vocab_size":6,"dtype":"float32",
+            "rope_parameters":{"full_attention":null}}
+    });
+    let table = (0..48).map(|i| i as f32).collect::<Vec<_>>();
+    let tensors = [
+        SourceTensor {
+            name: "model.language_model.embed_tokens.weight".into(),
+            shape: vec![6, 8],
+            dtype: "F32",
+            bytes: table.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        },
+        SourceTensor {
+            name: "model.visual.unrelated.weight".into(),
+            shape: vec![1],
+            dtype: "F32",
+            bytes: vec![0; 4],
+        },
+    ];
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let admission = Arc::new(Admission::default());
+    let prompt = import_cohere_compass_prompt_checkpoint(
+        root.path(),
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
+    let tokens = [1, 4, 4, 4, 4, 2, 5, 5, 3, 4, 1];
+    let img = [[1, 4, 4], [1, 2, 2]];
+    let vid = [[1, 2, 4]];
+    let plan = prompt.prepare_inputs(&tokens, &img, &vid).unwrap();
+    assert_eq!(
+        plan.position_ids,
+        [
+            vec![0, 1, 1, 1, 1, 3, 4, 4, 6, 7, 8],
+            vec![0, 1, 1, 2, 2, 3, 4, 4, 6, 7, 8],
+            vec![0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 8],
+        ]
+    );
+    use CompassVisualRow::{Image, Video};
+    assert_eq!(
+        plan.visual_rows,
+        [
+            Image(0),
+            Image(1),
+            Image(2),
+            Image(3),
+            Video(0),
+            Video(1),
+            Image(4)
+        ]
+    );
+    assert_eq!(
+        plan.visual_pos_mask,
+        [
+            false, true, true, true, true, false, true, true, false, true, false
+        ]
+    );
+    assert_eq!(plan.next_position, 9);
+    assert!(prompt.prepare_inputs(&tokens, &img, &[]).is_err());
+    assert!(prompt.prepare_inputs(&tokens, &img, &[[2, 2, 2]]).is_err());
+    assert!(prompt.prepare_inputs(&tokens, &img, &[[1, 2, 2]]).is_err());
+    assert!(
+        prompt
+            .prepare_inputs(&tokens, &img, &[[1, 2, 4], [1, 2, 2]])
+            .is_err()
+    );
+    let ids = Tensor::from_i64(&[1, tokens.len()], &tokens).unwrap();
+    let image = Tensor::from_f32(
+        &[5, 8],
+        &(0..40).map(|i| 100. + i as f32).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let video = Tensor::from_f32(
+        &[2, 8],
+        &(0..16).map(|i| 200. + i as f32).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut native = session(prompt.graph, prompt.weights, "none");
+    let out = native
+        .run(&[
+            ("input_ids", &ids),
+            ("image_features", &image),
+            ("video_features", &video),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 11, 8]);
+    let expected = [8, 100, 108, 116, 124, 16, 200, 208, 24, 132, 8]
+        .into_iter()
+        .flat_map(|start| (start..start + 8).map(|x| x as f32))
+        .collect::<Vec<_>>();
+    assert_eq!(out[0].to_vec_f32(), expected);
+}
 
 #[test]
 fn compass_text_keeps_window_and_rotary_schedules_independent() {

@@ -721,6 +721,12 @@ Boolean `visual_pos_mask` and Float32 `deepstack_features.N` rows in
 batch-major mask order. Slot N is added after decoder block N. For
 text-only continuation on this graph, pass an all-false mask and
 zero rows for every feature input.
+`import_cohere_compass_prompt_checkpoint` assembles `inputs_embeds` from
+text IDs and separate pooled image and video rows. For an unpadded
+prompt, `prepare_inputs` computes three-axis positions, the visual
+mask, the interleave order for DeepStack rows, and the first continuation
+coordinate. Supply a separate grid for each timestamp-separated video
+frame. Tokenization and prompt formatting remain caller responsibilities.
 
 `import_cohere_compass_patch_stem_checkpoint` imports the biased Compass
 Conv3d stem from a North Micro Vision parent or standalone vision

@@ -123,8 +123,10 @@ pub use absolute_seq2seq::{ImportedAbsoluteSeq2SeqCheckpoint, import_absolute_se
 pub use ast::{AstTask, ImportedAst, import_ast_checkpoint};
 pub use clip::{ImportedClip, import_clip_checkpoint};
 pub use cohere_compass_text::{
+    CohereCompassPromptInputs, CompassVisualRow, ImportedCohereCompassPrompt,
     import_cohere_compass_deepstack_decoder_checkpoint,
-    import_cohere_compass_multimodal_decoder_checkpoint, import_cohere_compass_text_checkpoint,
+    import_cohere_compass_multimodal_decoder_checkpoint, import_cohere_compass_prompt_checkpoint,
+    import_cohere_compass_text_checkpoint,
 };
 pub use dac::{
     DacDecoderInput, ImportedDacDecoder, ImportedDacEncoder, import_dac_decoder_checkpoint,
