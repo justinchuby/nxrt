@@ -5,7 +5,7 @@ use nxrt_mobius::{
     builder::{GraphBuilder, Limits},
     state::{
         HiddenStateSpec, RecurrentCell, RecurrentDirection, RecurrentInputs, RecurrentLayout,
-        RecurrentOptions, StateNames, WindowSpec, WindowTail,
+        RecurrentOptions, WindowSpec, WindowTail,
     },
 };
 use std::{error::Error, fs, num::NonZeroUsize, path::PathBuf};
@@ -62,12 +62,15 @@ fn recurrent(cell: RecurrentCell) -> Result<Graph> {
         g.output("sequence", &sequence)?;
     }
     g.hidden_state_output("successor", &step.next)?;
-    let graph = g.finish()?;
+    portable(g.finish()?, "", "next_")
+}
+
+fn portable(graph: Graph, past: &str, next: &str) -> Result<Graph> {
     let input = *graph.inputs().last().unwrap();
     let output = *graph.outputs().last().unwrap();
     let mut export = nxrt_ir::state::NativeStateGraph::new(graph, &[])?.lower()?;
     // Give the projected fields the names used by the ONNX reference cases.
-    for (id, prefix) in [(input, ""), (output, "next_")] {
+    for (id, prefix) in [(input, past), (output, next)] {
         let spec = export.plan.schema().bundle_spec(id).unwrap();
         for (&port, field) in export.bundle_ports[&id].iter().zip(&spec.fields) {
             export
@@ -85,11 +88,7 @@ fn window(tail: WindowTail) -> Result<Graph> {
     let audio = g.input("audio", DataType::Float32, vec![time])?;
     let end = g.input("end", DataType::Bool, vec![])?;
     let state = g.window_state_input(
-        StateNames {
-            group: "framing",
-            input: "state",
-            output: "next",
-        },
+        "state",
         WindowSpec {
             width: NonZeroUsize::new(4).unwrap(),
             hop: NonZeroUsize::new(2).unwrap(),
@@ -100,8 +99,8 @@ fn window(tail: WindowTail) -> Result<Graph> {
     g.output("frames", &step.frames)?;
     g.output("origins", &step.origins)?;
     g.output("accepted", &step.accepted)?;
-    g.window_state_output(&state, &step.next)?;
-    Ok(g.finish_component()?.into_parts().0)
+    g.window_state_output("next", &step.next)?;
+    portable(g.finish()?, "state.", "next.")
 }
 
 fn main() -> Result<()> {

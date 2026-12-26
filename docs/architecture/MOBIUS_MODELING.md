@@ -287,12 +287,14 @@ together, where they go and what the runtime may do with them.
 | Linear attention | Matrix update and readout | Matrix port, shape recurrence and seed |
 | Causal convolution | Kernel and dilation determine history width | Actual history tensor and replacement |
 | Philox | Counter advancement and word order | [Versioned stream](STATE_OPERATORS.md#stochastic-workloads) with one caller-supplied UINT32[6] field |
-| Audio framing | Hop, padding and end-of-stream logic | Overlap, cursor, origin and EOS form one group |
+| Audio framing | Hop, padding and end-of-stream logic | Overlap, cursor, origin and EOS form one [checkpoint](STATE_OPERATORS.md#stream-checkpoints) |
 | Sliding KV | Mask and position calculation | Optional `retention` describes the window and pinned prefix |
 | Compressed KV | How to compute each record | `compression` maps tokens to records and pairs records with carries |
 
 For example, switching an audio operator from dropping to padding the last
-frame changes the graph while the same four feedback ports still suffice.
+frame changes the graph while preserving the four checkpoint fields.
+Changing the hop changes which origins are reachable, so a checkpoint
+cannot silently move to that model even if every field has the same shape.
 Conversely, rolling a compressed sequence back to 13 tokens with four tokens
 per record requires retaining three records and restoring the corresponding
 carry. The runtime needs that coordinate mapping even when the graph is idle.

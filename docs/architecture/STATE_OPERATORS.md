@@ -1360,8 +1360,8 @@ Concrete shapes must agree with all declared symbols.
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
 Batch, head counts, widths and query length must be positive. Masks
-are public inputs. Indexed banks, quantized caches and streaming windows
-use standard tensor paths. Forward recurrent cells and Philox streams use
+are public inputs. Indexed banks and quantized caches use standard tensor
+paths. Forward recurrent cells, streaming windows and Philox streams use
 the [bundle contract](#fixed-tensor-bundles) with standard tensor export.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
 
@@ -1522,7 +1522,8 @@ uses the source-to-tensor port map for the same state transitions.
 
 ## Stream checkpoints
 
-A streaming window starts at sample zero. The four feedback values are
+The single-stream profile consumes a 1D FP32 chunk. A streaming window
+starts at sample zero. The four feedback values are
 overlap storage, cursor (number of samples received), next frame origin and
 the end flag. With width W and hop H ≤ W, a live checkpoint has an origin
 on the hop grid and retains exactly cursor − origin samples in [0,W).
@@ -1537,6 +1538,37 @@ at most one additional partial frame. After flushing, origin equals cursor,
 including off-grid counts. Empty repeated flushes succeed with no output.
 A new stream starts with a fresh checkpoint.
 
+Use `g.window_state_input("state", spec)`, call `window_push` and expose
+`g.window_state_output("next", &step.next)`. Give the checkpoint one
+`BundleOwner`. Use separate state values for independent streams.
+The schema `pkg.nxrt.window.v1.w4.h2` identifies width 4 and hop 2.
+Changing the hop changes the valid cursor phases. With matching width
+and hop, both tail policies can resume the same live prefix. After EOS
+neither policy can emit another tail.
+
+|Ordered field|Type|Fresh value|
+|---|---|---|
+|`overlap`|Float32[W−1]|Zeros, including an empty vector for W=1|
+|`cursor`|Int64 scalar|0|
+|`origin`|Int64 scalar|0|
+|`ended`|Bool scalar|false|
+
+For a slot writer, stage the invocation and read the ordinary scalar
+output named by the application. Dropping the candidate aborts the
+write without spending an epoch. Only return frames after publication.
+Cancellation can still win between inspection and publication.
+
+```rust,ignore
+let pending = step.stage(head.reserve(&head.version()?)?, &feeds)?;
+if pending.inspect()?["accepted"].try_as_host_bytes()? == [1] {
+    let committed = pending.publish()?;
+    consume(&committed.outputs["frames"])?;
+}
+```
+
+The [Native CPU test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/framing.rs)
+resumes a partially framed stream in a new session, rejects a different
+hop, cancels and retries a flush, and checks sample-by-sample output.
 The [portable stream example](../../crates/nxrt-mobius/examples/state_stream.rs)
 exports both tail policies and forward RNN, GRU and LSTM graphs. The
 [cross-runtime checks](../validation/state-kv/onnx-feedback.md#stream-checkpoints-across-calls)
