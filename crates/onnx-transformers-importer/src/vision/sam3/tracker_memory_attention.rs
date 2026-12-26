@@ -91,7 +91,7 @@ impl Config {
             .map_or(2048, NonZeroUsize::get);
         let input = width.get();
         let mid = input / rate;
-        let head_size = NonZeroUsize::new(mid / heads.get())
+        let head_size = NonZeroUsize::new(mid / heads)
             .filter(|head| head.get().is_multiple_of(4) && mid.is_multiple_of(heads.get()) && input.is_multiple_of(rate))
             .with_context(|| format!(
                 "tracker memory attention hidden size {input}, downsample rate {rate}, and {heads} heads must resolve to a positive head width divisible by four"
