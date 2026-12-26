@@ -32,15 +32,38 @@ pub fn import_llava_onevision15_frame_block_checkpoint(
         "LLaVA OneVision 1.5 frame blocks do not use a text context_limit"
     );
     let cfg = Parent::read(directory)?;
-    let v = &cfg.vision_config;
-    let depth = v
-        .depth
-        .context("missing vision_config.depth; restore the original Rice-ViT layer count")?
-        .get();
+    let depth = depth(&cfg.vision_config)?;
     ensure!(
         layer < depth,
         "Rice-ViT layer index {layer} is outside configured depth {depth}; select a layer below {depth}"
     );
+    let namespace = format!("visual.blocks.{layer}.");
+    let keys = block_keys(layer);
+    let keys = keys.each_ref().map(String::as_str);
+    let source = open_component(directory, &namespace, &keys, admission.clone())?;
+    let block = bind_block(&cfg, &source, layer)?;
+    let graph = block
+        .build(options.graph_limits)
+        .with_context(|| format!("build the LLaVA OneVision 1.5 frame block {layer}"))?;
+    bind_graph("llava_onevision15_frame_block", graph, &source, admission)
+}
+
+pub(super) fn depth(v: &Vision) -> Result<usize> {
+    Ok(v.depth
+        .context("missing vision_config.depth; restore the original Rice-ViT layer count")?
+        .get())
+}
+
+pub(super) fn block_keys(layer: usize) -> [String; ROLES.len()] {
+    ROLES.map(|role| format!("visual.blocks.{layer}.{role}"))
+}
+
+pub(super) fn bind_block(
+    cfg: &Parent,
+    source: &AdmittedSafeTensors,
+    layer: usize,
+) -> Result<AffineFrameBlock> {
+    let v = &cfg.vision_config;
     ensure!(
         v.hidden_act.as_deref().is_none_or(|act| act == "gelu"),
         "Rice-ViT block needs exact GELU; unsupported vision_config.hidden_act {:?}",
@@ -60,10 +83,7 @@ pub fn import_llava_onevision15_frame_block_checkpoint(
         .filter(|&w| i64::try_from(w).is_ok())
         .context("Rice-ViT QKV width must fit Int64; restore original hidden_size")?;
     let namespace = format!("visual.blocks.{layer}.");
-    let keys = ROLES.map(|role| format!("{namespace}{role}"));
-    let keys = keys.each_ref().map(String::as_str);
-    let source = open_component(directory, &namespace, &keys, admission.clone())?;
-    let mut roles = Roles::in_namespace(&source, &namespace, "attn.qkv.weight", cfg.dtype()?)?;
+    let mut roles = Roles::in_namespace(source, &namespace, "attn.qkv.weight", cfg.dtype()?)?;
     let dtype = roles.dtype;
     let eps = v.layer_norm_eps.unwrap_or(1e-5);
     let norm = |roles: &mut Roles<'_>, name| -> Result<_> {
@@ -96,8 +116,5 @@ pub fn import_llava_onevision15_frame_block_checkpoint(
         "unexpected Rice-ViT block tensor {:?} under {namespace}; restore original checkpoint tensors",
         roles.source.keys().next()
     );
-    let graph = block
-        .build(options.graph_limits)
-        .with_context(|| format!("build the LLaVA OneVision 1.5 frame block {layer}"))?;
-    bind_graph("llava_onevision15_frame_block", graph, &source, admission)
+    Ok(block)
 }

@@ -44,7 +44,7 @@ impl AffineFrameBlock {
         graph.finish()
     }
 
-    fn half_head(&self) -> Result<usize> {
+    pub(super) fn half_head(&self) -> Result<usize> {
         let width = self.qkv.input_width();
         if self.heads == 0
             || !width.is_multiple_of(self.heads)

@@ -231,9 +231,10 @@ pub use vision::lightglue_assignment::{
     ImportedLightGlueAssignment, import_lightglue_assignment_checkpoint,
 };
 pub use vision::llava_onevision15::{
-    ImportedLlavaOnevision15PatchStem, import_llava_onevision15_frame_block_checkpoint,
+    ImportedLlavaOnevision15PatchStem, ImportedLlavaOnevision15Vision,
+    LlavaOnevision15VisionInputs, import_llava_onevision15_frame_block_checkpoint,
     import_llava_onevision15_frame_prelude_checkpoint, import_llava_onevision15_merger_checkpoint,
-    import_llava_onevision15_patch_stem_checkpoint,
+    import_llava_onevision15_patch_stem_checkpoint, import_llava_onevision15_vision_checkpoint,
 };
 pub use vision::mgp_str::{ImportedMgpStr, import_mgp_str_checkpoint};
 pub use vision::qianfan_projector::{
