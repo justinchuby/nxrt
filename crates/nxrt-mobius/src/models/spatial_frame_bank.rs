@@ -36,6 +36,7 @@ impl SpatialFrameBank {
         graph.set_name("spatial_frame_bank");
         let batch = graph.symbol("batch")?;
         let frames = graph.symbol("selected_frames")?;
+        let pointer_frames = graph.symbol("selected_pointer_frames")?;
         let spatial = vec![
             self.pixels.get().into(),
             batch,
@@ -72,6 +73,8 @@ impl SpatialFrameBank {
         )?;
         let update = graph.input("write_slot", DataType::Int64, vec![1.into()])?;
         let selected = graph.input("read_slots", DataType::Int64, vec![frames])?;
+        let selected_pointers =
+            graph.input("read_pointer_slots", DataType::Int64, vec![pointer_frames])?;
         let offsets = graph.input("relative_offsets", DataType::Int64, vec![frames])?;
         let mut inputs = Vec::new();
         for (field, input, dtype, shape) in entries {
@@ -88,7 +91,7 @@ impl SpatialFrameBank {
         };
         let features = gather(&mut op, &fields[0], &selected)?;
         let positions = gather(&mut op, &fields[1], &selected)?;
-        let pointers = gather(&mut op, &fields[2], &selected)?;
+        let pointers = gather(&mut op, &fields[2], &selected_pointers)?;
         let offsets = op.onnx("Sub", &[(&offsets).into(), Input::I64(1)], &[])?;
         let temporal = read_parameter(&mut op, &self.temporal_positions, DataType::Float32)?;
         let temporal = gather(&mut op, &temporal, &offsets)?;
