@@ -231,6 +231,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("roberta-prelayernorm")
         .with_encoder(roberta::prepare_prelayernorm, true),
     FamilyRegistration::new("roformer").with_encoder(roformer::prepare, true),
+    crate::rwkv::REGISTRATION,
     spatial_reduction::SEGFORMER,
     waveform::SEW,
     waveform::SEW_D,

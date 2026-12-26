@@ -5,6 +5,8 @@ use crate::{
 };
 use nxrt_ir::{Attribute, ai_ggml};
 
+pub(crate) mod v4;
+
 /// Float32 RWKV recurrence matrix `[1, heads, head_size, head_size]`.
 pub(crate) struct RwkvWkvState(Edge<1>);
 
