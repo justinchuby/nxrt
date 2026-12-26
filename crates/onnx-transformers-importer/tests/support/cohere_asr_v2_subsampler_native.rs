@@ -3,10 +3,13 @@ use onnx_transformers_importer::import_cohere_asr_v2_subsampler_checkpoint;
 
 #[test]
 fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
-    use onnx_transformers_importer::import_cohere_asr_v2_encoder_checkpoint;
+    use onnx_transformers_importer::{
+        import_cohere_asr_v2_encoder_checkpoint, import_cohere_asr_v2_projected_encoder_checkpoint,
+    };
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({
         "model_type": "cohere_asr_v2", "dtype": "bfloat16",
+        "decoder_config": {"model_type": "cohere_asr_v2_decoder", "hidden_size": 3, "encoder_hidden_size": 2},
         "encoder_config": {
             "model_type": "cohere_asr_v2_encoder", "hidden_size": 2, "num_mel_bins": 2,
             "subsampling_factor": 2, "subsampling_conv_channels": 1,
@@ -80,6 +83,14 @@ fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
             }
         }
     }
+    let bridge = "transf_decoder._decoder.encoder_bridge.weight";
+    let bridge_bytes = voxtral_bf16_bytes(&[1., 0., 0., -2., 0.5, 0.25]);
+    tensors.push(SourceTensor {
+        name: bridge.into(),
+        shape: vec![3, 2],
+        dtype: "BF16",
+        bytes: bridge_bytes.clone(),
+    });
     write_checkpoint(root.path(), &cfg, &tensors, false);
     let (graph, weights) = import_cohere_asr_v2_encoder_checkpoint(
         root.path(),
@@ -87,7 +98,8 @@ fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
         ImportOptions::default(),
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
-    for t in tensors {
+    assert!(weights.named_initializer(bridge).is_none());
+    for t in &tensors[..tensors.len() - 1] {
         let w = weights.named_initializer(&t.name).unwrap();
         assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
     }
@@ -128,6 +140,25 @@ fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
     );
     assert_eq!(y[1].dtype, DataType::Int32);
     assert_eq!(y[1].as_bytes(), [1, 0, 0, 0, 0, 0, 0, 0]);
+    let (graph, weights) = import_cohere_asr_v2_projected_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let weight = weights.named_initializer(bridge).unwrap();
+    assert_eq!(weights.bytes(weight.weight()).unwrap(), bridge_bytes);
+    let mut native = session(graph, weights, "none");
+    let projected = native
+        .run(&[("input_features", &mel), ("attention_mask", &keep)])
+        .unwrap();
+    assert_eq!(projected[0].as_bytes(), y[0].as_bytes());
+    assert_eq!(projected[1].as_bytes(), y[1].as_bytes());
+    let a = bf(a * 1.5);
+    let b = bf(b * 0.75);
+    let row = [a, -2. * b, 0.5 * a + 0.25 * b];
+    assert_eq!(projected[2].shape, [1, 2, 3]);
+    assert_eq!(projected[2].as_bytes(), voxtral_bf16_bytes(&row.repeat(2)));
 }
 
 #[test]

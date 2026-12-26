@@ -19,7 +19,9 @@ use std::{num::NonZeroUsize, path::Path, sync::Arc};
 mod attention;
 mod encoder;
 pub use attention::import_cohere_asr_v2_attention_checkpoint;
-pub use encoder::import_cohere_asr_v2_encoder_checkpoint;
+pub use encoder::{
+    import_cohere_asr_v2_encoder_checkpoint, import_cohere_asr_v2_projected_encoder_checkpoint,
+};
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("cohere_asr_v2")
     .with_explicit_component("import_cohere_asr_v2_encoder_checkpoint");

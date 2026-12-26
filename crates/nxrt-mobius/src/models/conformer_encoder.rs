@@ -8,6 +8,7 @@ use super::{
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    nn::Linear,
 };
 use nxrt_ir::{Attribute, DataType, Graph};
 
@@ -25,6 +26,7 @@ pub fn build_conformer_encoder(
     final_norm: &Parameter,
     epsilon: f32,
     ffn_scale: f32,
+    bridge: Option<&Linear>,
     limits: Limits,
 ) -> Result<Graph> {
     let hidden = stem.projection.output_width();
@@ -52,6 +54,11 @@ pub fn build_conformer_encoder(
         return Err(MobiusError::InvalidArgument(
             "Conformer encoder needs nonempty matching layers, hidden-width norm scales, positive RMS epsilon, and finite FFN residual scale".into(),
         ));
+    }
+    if bridge.is_some_and(|p| p.input_width() != hidden) {
+        return Err(MobiusError::InvalidArgument(format!(
+            "Conformer decoder bridge must accept the encoder hidden width {hidden}; bind the original encoder-to-decoder projection"
+        )));
     }
     let mut graph = GraphBuilder::new(limits);
     let (mel, mask) = stem.inputs(&mut graph)?;
@@ -88,7 +95,17 @@ pub fn build_conformer_encoder(
     }
     let x = narrow_rms(op, &x, final_norm, dtype, epsilon)?;
     let mask = op.cast(&mask, DataType::Int32)?;
+    let memory = bridge
+        .map(|bridge| {
+            let wide = op.cast(&x, DataType::Float32)?;
+            let memory = bridge.forward(op, wide)?;
+            op.cast(&memory, dtype)
+        })
+        .transpose()?;
     graph.output("hidden_states", &x)?;
     graph.output("output_attention_mask", &mask)?;
+    if let Some(memory) = memory {
+        graph.output("encoder_memory", &memory)?;
+    }
     graph.finish()
 }
