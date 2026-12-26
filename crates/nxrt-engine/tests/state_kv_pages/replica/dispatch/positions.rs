@@ -13,6 +13,7 @@ use nxrt_mobius::{
 #[derive(Clone, Copy, Debug)]
 enum Rule {
     Linear,
+    GlobalAndLocal,
     Shared,
     Causal,
     Local,
@@ -67,9 +68,16 @@ fn region(rule: Rule, compact: bool) -> anyhow::Result<KvRowRegion> {
     } else {
         None
     };
+    let common = if matches!(rule, Rule::GlobalAndLocal) {
+        Some(LinearDistanceBias::new(vec![0.125, -0.25])?.for_history(&mut g.ops(), &next)?)
+    } else {
+        None
+    };
     for i in 0..2 {
         let mut op = g.ops();
-        let mask = if let Some((step, all)) = &coords {
+        let mask = if let Some(bias) = &common {
+            bias.clone()
+        } else if let Some((step, all)) = &coords {
             let input = PositionBiasInputs {
                 query_positions: step.clone(),
                 key_positions: all.clone(),
@@ -102,7 +110,11 @@ fn region(rule: Rule, compact: bool) -> anyhow::Result<KvRowRegion> {
         let options = KvAttentionOptions {
             visibility: KvVisibility {
                 causal: true,
-                left: (!matches!(rule, Rule::Linear | Rule::Shared)).then_some(3),
+                left: match rule {
+                    Rule::Linear | Rule::Shared => None,
+                    Rule::GlobalAndLocal if i == 1 => None,
+                    _ => Some(3),
+                },
                 right: None,
             },
             scale: Some(0.25),
@@ -146,6 +158,7 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
     let pin = source.pin()?;
     for rule in [
         Rule::Linear,
+        Rule::GlobalAndLocal,
         Rule::Shared,
         Rule::Local,
         Rule::Masked,
@@ -284,6 +297,11 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                     .binding_transfers()
                     .collect::<std::collections::HashMap<_, _>>();
                 match rule {
+                    Rule::GlobalAndLocal => {
+                        assert_eq!(stats["lengths"].host_upload_bytes, 2 * 2 * 8);
+                        assert_eq!(stats["bias1"].host_upload_bytes, 2 * 48 * 4);
+                        assert!(!stats.contains_key("mask"));
+                    }
                     Rule::Linear | Rule::Shared => {
                         let heads = if matches!(rule, Rule::Shared) { 1 } else { 2 };
                         assert_eq!(stats["lengths"].host_upload_bytes, 2 * 2 * 8);

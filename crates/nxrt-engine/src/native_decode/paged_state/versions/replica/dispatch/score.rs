@@ -25,11 +25,14 @@ pub(super) enum ScorePort {
     // Keep reader identity in the policy. Two equally shaped slope
     // vectors can have different values and must never share storage.
     Linear { index: usize, heads: usize },
+    Shared { reader: usize },
 }
 
-impl ScorePort {
-    pub(super) fn needs_lengths(self) -> bool {
-        !matches!(self, Self::Rows(..))
+impl Policy {
+    // The private graph aligns its causal reads to the live end of
+    // each row. Only fully staged masks can omit this input.
+    pub(super) fn needs_lengths(&self) -> bool {
+        self.attention.visibility.causal
     }
 }
 
@@ -133,7 +136,7 @@ impl Policy {
             // The flattened query is always last in its own prefix. A length
             // plus a static left extent suffices even for different windows.
             // Explicit holes already intersect the window in Host staging.
-            attention.visibility = if !score.needs_lengths() {
+            attention.visibility = if matches!(score, ScorePort::Rows(..)) {
                 KvVisibility::default()
             } else {
                 KvVisibility {
@@ -151,8 +154,52 @@ impl Policy {
         // Identical programs can reuse one set of scratch bindings serially.
         if policies.iter().all(|p| *p == policies[0]) {
             policies.truncate(1);
+        } else {
+            Self::share_scores(region, &mut policies);
         }
         Ok(policies)
+    }
+
+    // All queries end at the last live key. For a given score edge the
+    // widest reader therefore stages a superset of every sibling's keys.
+    // Reuse that binding and let narrower readers intersect it with their
+    // own ONNX window, aligned using the projected prefix length.
+    fn share_scores(region: &KvRowRegion, policies: &mut [Self]) {
+        let sources = || {
+            region
+                .reader_score_sources()
+                .zip(region.reader_options())
+                .enumerate()
+                .filter_map(|(index, (edge, rule))| {
+                    Some((index, edge?, rule.attention.visibility.left))
+                })
+        };
+        let mut widest = std::collections::HashMap::new();
+        for (index, edge, left) in sources() {
+            // An unbounded linear reader owns a constant ramp even if
+            // a finite window would cover every representable key.
+            let span = (left.is_none(), left);
+            let best = widest.entry(edge).or_insert((index, span));
+            if span > best.1 {
+                *best = (index, span);
+            }
+        }
+        for (index, edge, left) in sources() {
+            let (reader, span) = widest[&edge];
+            if index == reader || matches!(policies[index].score, ScorePort::Lengths) {
+                continue;
+            }
+            let lengths = policies[reader].needs_lengths() || left != span.1;
+            let policy = &mut policies[index];
+            policy.score = ScorePort::Shared { reader };
+            if lengths {
+                policy.attention.visibility = KvVisibility {
+                    causal: true,
+                    left,
+                    right: None,
+                };
+            }
+        }
     }
 }
 

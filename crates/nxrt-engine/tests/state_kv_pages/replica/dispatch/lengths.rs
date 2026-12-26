@@ -7,6 +7,10 @@ const EDGE: usize = 32 * 1024;
 #[derive(Clone, Copy)]
 enum Scores {
     Plain,
+    Rows {
+        dtype: DataType,
+        distinct: bool,
+    },
     Explicit {
         shared_bias: bool,
     },
@@ -40,6 +44,12 @@ fn region_with(
     let v = row("v", 1)?;
     let next = past.append(&mut g.ops(), &k, &v)?;
     let length = g.symbol("length")?;
+    let mut operands = Vec::new();
+    if let Scores::Rows { dtype, distinct } = scores {
+        for name in ["a", "b"].into_iter().take(1 + usize::from(distinct)) {
+            operands.push(g.input(name, dtype, vec![length])?);
+        }
+    }
     let chunk = if let Scores::Chunks { size, holes, .. } = scores {
         let keep = if holes {
             Some(g.input(
@@ -73,6 +83,7 @@ fn region_with(
         };
         let mask = match scores {
             Scores::Plain => None,
+            Scores::Rows { distinct, .. } => Some(operands[if distinct { i } else { 0 }].clone()),
             Scores::Chunks { global: true, .. } if i == 1 => None,
             Scores::Chunks { .. } => chunk.clone(),
             Scores::Explicit { shared_bias } => {
@@ -92,7 +103,7 @@ fn region_with(
     let graph = g.finish()?;
     let input = NativeKvInput {
         input: graph.inputs()[0],
-        capacity: (EDGE + 1).try_into()?,
+        capacity: (EDGE + 2).try_into()?,
     };
     if matches!(scores, Scores::Chunks { .. }) {
         // Computed rules use the invocation proof for their helper nodes.
@@ -187,12 +198,11 @@ fn check(
     } else {
         assert_eq!(stats["lengths"].host_upload_bytes, 2 * 8);
         assert!(!stats.contains_key("mask"));
+        assert_eq!(stats["q"].host_upload_bytes, 32);
+        assert!(!stats.contains_key("q1"));
         if distinct {
-            assert_eq!(stats["q"].host_upload_bytes, 32);
-            assert!(!stats.contains_key("q1"));
             assert_eq!(stats["context1"].host_download_bytes, 32);
         } else {
-            assert_eq!(stats["q"].host_upload_bytes, 64);
             assert!(!stats.contains_key("context1"));
         }
     }
@@ -295,6 +305,64 @@ fn two_slots_span_a_32k_boundary() -> anyhow::Result<()> {
     assert_eq!(accepted.get().rows(), EDGE);
     assert_eq!(pin.get().rows(), EDGE - 1);
     assert_eq!(store.live_page_counts()?, (EDGE / 16 + 1, EDGE / 16 - 1));
+    drop(pin);
+
+    // A global sibling still needs the entire prefix. Measure the upload
+    // against two independent graph inputs fed the exact same bias bytes.
+    let biases = [EDGE + 1, EDGE + 2].map(|n| {
+        let mut bias = vec![f32::NEG_INFINITY; n];
+        bias[0] = 0.;
+        bias[n - 1] = 0.;
+        bias
+    });
+    let masks = biases.each_ref().map(|b| {
+        let mask = KvRowMask::Additive([1, 1, 1, b.len()], b);
+        [("a", mask), ("b", mask)]
+    });
+    for distinct in [true, false] {
+        let input_count = 1 + usize::from(distinct);
+        let feeds: [_; 2] = std::array::from_fn(|i| KvRowInputs {
+            rows: &rows[i],
+            masks: &masks[i][..input_count],
+        });
+        let region = region_with(
+            [Some(0), None],
+            [0.25, 0.5],
+            [None; 2],
+            Scores::Rows {
+                dtype: DataType::Float32,
+                distinct,
+            },
+        )?;
+        let mut reader = store.compile_bound_rows(
+            ReplicaLayout {
+                blocks: EDGE / 16 + 1,
+                blocks_per_sequence: EDGE / 16 + 1,
+                ..LAYOUT
+            },
+            region,
+            InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+            2 * 1024 * 1024,
+            false,
+        )?;
+        let (pending, _) = reader.stage_chunks([(reserve(&head), feeds)])?;
+        assert_eq!(
+            pending[0].contexts(),
+            &[vec![both(17.), both(9.)], vec![both(7.), both(4.)]]
+        );
+        let mut mask_bytes = 0;
+        let mut lengths = 0;
+        for (name, stats) in reader.binding_transfers() {
+            if name.starts_with("mask") {
+                mask_bytes += stats.host_upload_bytes;
+            } else if name == "lengths" {
+                lengths += stats.host_upload_bytes;
+            }
+        }
+        assert_eq!(mask_bytes, (input_count * 2 * (EDGE + 16) * 4) as u64);
+        assert_eq!(lengths, if distinct { 0 } else { 16 });
+    }
+    assert_eq!(&head.version()?, accepted.version());
     Ok(())
 }
 
@@ -459,6 +527,13 @@ fn projected_pages(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resu
                     assert_eq!(stats["lengths"].host_upload_bytes, 16);
                     assert!(!stats.contains_key("mask"));
                 }
+                if matches!(scores, Scores::Chunks { global: false, .. })
+                    && (width > 1 || mask_count > 0)
+                {
+                    assert_eq!(stats["lengths"].host_upload_bytes, 16);
+                    assert!(stats.contains_key("mask"));
+                    assert!(!stats.contains_key("mask1"));
+                }
                 if width == 2 && mask_count == 2 {
                     assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 32);
                     assert_eq!(stats["mask1"].host_upload_bytes, 2 * 32 * 4);
@@ -496,6 +571,131 @@ fn projected_pages(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resu
         "{err:#}"
     );
     assert_eq!(store.live_page_counts()?, before);
+    Ok(())
+}
+
+#[test]
+fn score_edges_share_only_equivalent_staging() -> anyhow::Result<()> {
+    exercise_shared(None)
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement"]
+fn metal_shared_scores_match_sequential_attention() -> anyhow::Result<()> {
+    exercise_shared(Some(metal()?))
+}
+
+fn exercise_shared(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    let prefix = append(&cpu, &head, 1.)?;
+    let rows = [3., 9.].map(|x| [x, 1.]);
+    let values = [3., 9.].map(|x| [x, -x]);
+    let inputs: [_; 2] = std::array::from_fn(|i| {
+        [
+            ("q", &[0., 0., 1., 0.][..]),
+            ("k", &rows[i]),
+            ("v", &values[i]),
+        ]
+    });
+    // One score input can feed two different windows in either order.
+    // Serial readers reuse a scratch slot, but must refresh different rows.
+    for (left, serial, distinct) in [
+        ([Some(0), None], false, false),
+        ([None, Some(1)], false, false),
+        ([None; 2], false, false),
+        ([None; 2], true, false),
+        ([Some(0), None], true, false),
+        ([None; 2], true, true),
+        ([None; 2], false, true),
+    ] {
+        for dtype in [DataType::Bool, DataType::Float32] {
+            let scores = Scores::Rows { dtype, distinct };
+            let scales = if serial { [0.25; 2] } else { [0.25, 0.5] };
+            let region = || region_with(left, scales, [Some(0.8); 2], scores);
+            let reference = store.bind(
+                StateProgram::select(region()?, &[&CpuExecutionProvider::new()?])?
+                    .program
+                    .unwrap(),
+            );
+            let left_differs = left[0] != left[1];
+            let lengths = !serial && !distinct && left_differs;
+            let row_bytes = 2 * 32 * if dtype == DataType::Bool { 1 } else { 4 };
+            let ports = 1 + usize::from(distinct && !serial);
+            let budget = 768
+                + 16
+                + 32
+                + 32 * if serial { 1 } else { 2 }
+                + 16 * usize::from(lengths)
+                + row_bytes * ports;
+            let placement = || match &plugin {
+                Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+                None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+            };
+            for bound in [false, true] {
+                let mut reader = if bound {
+                    store.compile_bound_rows(LAYOUT, region()?, placement(), budget, false)?
+                } else {
+                    store
+                        .host_replica(LAYOUT, &HostTensorAllocator::standalone())?
+                        .compile_rows(region()?, placement())?
+                };
+                if plugin.is_some() {
+                    assert!(
+                        reader.graph().num_nodes() > 0
+                            && reader.graph().nodes().values().all(is_plugin_fused_node)
+                    );
+                }
+                for flip in [false, true] {
+                    let make = |n, alternate| {
+                        let shape = [1, 1, 1, n];
+                        match (dtype, alternate) {
+                            (DataType::Bool, false) => KvRowMask::Boolean(shape, &[1, 0, 1][..n]),
+                            (DataType::Bool, true) => KvRowMask::Boolean(shape, &[0, 1, 0][..n]),
+                            (_, false) => {
+                                KvRowMask::Additive(shape, &[1., f32::NEG_INFINITY, 0.][..n])
+                            }
+                            (_, true) => KvRowMask::Additive(shape, &[-1., 0.5, -2.][..n]),
+                        }
+                    };
+                    let masks = [2, 3].map(|n| [("a", make(n, flip)), ("b", make(n, !flip))]);
+                    let feeds: [_; 2] = std::array::from_fn(|i| KvRowInputs {
+                        rows: &inputs[i],
+                        masks: &masks[i][..1 + usize::from(distinct)],
+                    });
+                    let branch = prefix.fork();
+                    let (chunks, _) = reader.stage_chunks([(reserve(&head), feeds)])?;
+                    for (actual, feed) in chunks[0].contexts().iter().zip(feeds) {
+                        let expected = reference.stage(reserve(&branch), feed)?.publish()?.contexts;
+                        assert_eq!(actual.len(), 2);
+                        for (got, want) in actual.iter().zip(expected) {
+                            assert!(
+                                got.iter().zip(&want).all(|(x, y)| (x - y).abs() < 3e-5),
+                                "{dtype:?} {left:?} serial={serial} distinct={distinct}: {got:?} vs {want:?}"
+                            );
+                        }
+                    }
+                }
+                if bound {
+                    let stats = reader
+                        .binding_transfers()
+                        .collect::<std::collections::HashMap<_, _>>();
+                    assert_eq!(stats["q"].host_upload_bytes, 64);
+                    assert_eq!(stats.contains_key("lengths"), lengths);
+                    let masks: Vec<_> = stats
+                        .iter()
+                        .filter(|(k, _)| k.starts_with("mask"))
+                        .collect();
+                    assert_eq!(masks.len(), ports);
+                    let transfers = 1 + usize::from(distinct || serial && left_differs);
+                    assert_eq!(
+                        masks.iter().map(|(_, v)| v.host_upload_bytes).sum::<u64>(),
+                        (2 * transfers * row_bytes) as u64
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 

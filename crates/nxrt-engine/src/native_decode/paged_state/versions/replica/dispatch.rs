@@ -50,9 +50,16 @@ pub(super) enum Refresh {
 #[derive(Clone, Copy)]
 pub(super) enum Operand {
     Lengths,
-    Query(usize),
+    Query {
+        index: usize,
+        shared: bool,
+    },
     Linear(usize),
-    Mask { index: usize, heads: usize },
+    Mask {
+        index: usize,
+        heads: usize,
+        shared: bool,
+    },
 }
 
 impl Operand {
@@ -60,7 +67,9 @@ impl Operand {
         match self {
             Self::Linear(_) => matches!(refresh, Refresh::Initial),
             Self::Lengths => !matches!(refresh, Refresh::Reader),
-            _ => true,
+            Self::Query { shared, .. } | Self::Mask { shared, .. } => {
+                !shared || !matches!(refresh, Refresh::Reader)
+            }
         }
     }
 }
@@ -85,7 +94,7 @@ impl Staged {
                     dst.copy_from_slice(&(range.len() as i64).to_le_bytes());
                 }
             }
-            Operand::Query(index) => {
+            Operand::Query { index, .. } => {
                 for (dst, row) in bytes.chunks_exact_mut(bytes.len() / rows.len()).zip(rows) {
                     let values = row.queries()[base + index].values;
                     for (word, x) in dst.chunks_exact_mut(4).zip(values) {
@@ -112,7 +121,7 @@ impl Staged {
                     }
                 }
             }
-            Operand::Mask { index, heads } => {
+            Operand::Mask { index, heads, .. } => {
                 let row_bytes = bytes.len() / rows.len();
                 for ((dst, row), range) in bytes.chunks_exact_mut(row_bytes).zip(rows).zip(ranges) {
                     fill_mask(dst, heads, range, row.queries()[base + index])?;
@@ -543,6 +552,12 @@ fn port_name(base: &str, index: usize) -> String {
     }
 }
 
+fn identical<T: PartialEq>(mut values: impl Iterator<Item = T>) -> bool {
+    values
+        .next()
+        .is_some_and(|first| values.all(|value| value == first))
+}
+
 fn reader_graph(
     layout: ReplicaLayout,
     layer: LayerTensorConfig,
@@ -580,16 +595,32 @@ fn reader_graph(
                 vec![blocks, size, kv, width],
             )
         });
-    let lengths = policies.iter().any(|p| p.score.needs_lengths()).then(|| {
+    let lengths = policies.iter().any(Policy::needs_lengths).then(|| {
         ports.stages.push(Operand::Lengths);
         input("lengths".into(), DataType::Int64, vec![batch])
     });
+    // A single program can be executed serially for several readers.
+    // Keep an input live across those executions only if all sources and
+    // the staging transformation agree. Every new batch refreshes it.
+    let serial = policies.len() == 1 && region.readers() > 1;
+    let shared_query = serial && identical(region.reader_queries());
+    let shared_mask = serial
+        && identical(
+            region.reader_score_sources().zip(
+                region
+                    .reader_options()
+                    .map(|rule| rule.attention.visibility.left),
+            ),
+        );
     let mut queries = std::collections::HashMap::new();
     let mut readers = Vec::new();
     for (i, (policy, source)) in policies.iter().zip(region.reader_queries()).enumerate() {
         // Deduplicate by graph provenance, never by matching runtime values.
         let q = *queries.entry(source).or_insert_with(|| {
-            ports.stages.push(Operand::Query(i));
+            ports.stages.push(Operand::Query {
+                index: i,
+                shared: shared_query,
+            });
             input(
                 port_name("q", i),
                 DataType::Float32,
@@ -597,9 +628,13 @@ fn reader_graph(
             )
         });
         let mask = match policy.score {
-            ScorePort::Lengths => None,
+            ScorePort::Lengths | ScorePort::Shared { .. } => None,
             ScorePort::Rows(dtype, heads) => {
-                ports.stages.push(Operand::Mask { index: i, heads });
+                ports.stages.push(Operand::Mask {
+                    index: i,
+                    heads,
+                    shared: shared_mask,
+                });
                 Some(input(
                     port_name("mask", i),
                     dtype,
@@ -657,10 +692,18 @@ fn reader_graph(
             g.insert_node(transpose);
             out
         });
-    for (i, (q, mask, policy)) in readers.into_iter().enumerate() {
+    for (i, &(q, mask, policy)) in readers.iter().enumerate() {
+        let mask = match policy.score {
+            ScorePort::Shared { reader } => Some(
+                readers[reader]
+                    .1
+                    .context("shared score binding missing, rebuild the replica reader")?,
+            ),
+            _ => mask,
+        };
         let mut inputs = vec![Some(q), Some(key), Some(value)];
         inputs.push(mask);
-        if policy.score.needs_lengths() {
+        if policy.needs_lengths() {
             inputs.extend([None, None, lengths]);
         }
         let name = port_name("context", i);

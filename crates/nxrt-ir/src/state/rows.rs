@@ -33,6 +33,7 @@ enum History {
 
 struct Reader {
     query: String,
+    score_source: Option<ValueId>,
     score: ScoreSource,
     log_normalizer: bool,
     options: KvAttentionOptions,
@@ -259,6 +260,7 @@ impl KvRowRegion {
             }
             queries.push(Reader {
                 query: name(query)?,
+                score_source: mask,
                 log_normalizer,
                 options,
                 score,
@@ -351,6 +353,13 @@ impl KvRowRegion {
     /// region denote one binding even when the readers use different rules.
     pub fn reader_queries(&self) -> impl Iterator<Item = &str> + '_ {
         self.queries.iter().map(|q| q.query.as_str())
+    }
+
+    /// Original mask or bias edge in context output order. Compare IDs
+    /// only within this region. The edge identifies the complete score
+    /// operand before each reader's own window, scale and softcap.
+    pub fn reader_score_sources(&self) -> impl Iterator<Item = Option<ValueId>> + '_ {
+        self.queries.iter().map(|q| q.score_source)
     }
 
     /// One requirement per context output. A provider must implement the
