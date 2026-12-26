@@ -248,10 +248,14 @@ fn mvn_direct_and_snapshot_routes_avoid_matrix_sized_heap_allocations() {
 }
 
 #[test]
-fn softmax_and_logsoftmax_widening_reuse_one_lane_without_matrix_sized_allocations() {
+fn softmax_and_logsoftmax_reuse_one_accumulator_lane_without_matrix_sized_allocations() {
     use nxrt_ep_cpu::kernels::log_softmax::{LogSoftmaxFactory, LogSoftmaxLegacyFactory};
     use nxrt_ep_cpu::kernels::softmax::{SoftmaxFactory, SoftmaxLegacyFactory};
-    fn check<T: NumericElem + FloatElem + Default>(logarithmic: bool) {
+    fn check<T: NumericElem + Default>(logarithmic: bool)
+    where
+        T::Acc: Into<f64>,
+    {
+        let widen = |value: T| -> f64 { value.to_acc().into() };
         let shape = [4, 8, 8];
         let sentinel = T::from_f32_scalar(123.);
         for strided in [false, true] {
@@ -309,13 +313,17 @@ fn softmax_and_logsoftmax_widening_reuse_one_lane_without_matrix_sized_allocatio
                         .unwrap()
                         .require_ready()
                         .unwrap();
+                    // Strided outputs force a snapshot. FP64 keeps native
+                    // precision and the two half formats widen to FP32.
+                    let bytes = values.len() * size_of::<T::Acc>();
                     assert_eq!(
                         request.capacity.minimum(),
-                        1024,
-                        "one f32 lane, independent of dtype"
+                        bytes as u64,
+                        "one accumulator lane for {:?}",
+                        x.dtype
                     );
-                    let mut backing = vec![0u128; 64];
-                    let ws = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 1024);
+                    let mut backing = vec![0u128; bytes.div_ceil(size_of::<u128>())];
+                    let ws = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), bytes);
                     k.execute_in_context(
                         &[x],
                         std::slice::from_mut(&mut y),
@@ -348,18 +356,18 @@ fn softmax_and_logsoftmax_widening_reuse_one_lane_without_matrix_sized_allocatio
                                     || coords(flat)[d] == coords(other)[d]
                             })
                         };
-                        let mut max = f32::NEG_INFINITY;
+                        let mut max = f64::NEG_INFINITY;
                         for j in (0..256).filter(|&j| same_group(j)) {
-                            max = max.max(values[j].to_f32());
+                            max = max.max(widen(values[j]));
                         }
                         let mut sum = 0f64;
                         for j in (0..256).filter(|&j| same_group(j)) {
-                            sum += f64::from(values[j].to_f32() - max).exp();
+                            sum += (widen(values[j]) - max).exp();
                         }
                         let expected = if logarithmic {
-                            (f64::from(values[flat].to_f32() - max) - sum.ln()) as f32
+                            widen(values[flat]) - max - sum.ln()
                         } else {
-                            (f64::from(values[flat].to_f32() - max).exp() / sum) as f32
+                            (widen(values[flat]) - max).exp() / sum
                         };
                         let local_ulp = |v: f32, mantissa_bits: i32| -> f32 {
                             let mag = v.abs();
@@ -371,19 +379,24 @@ fn softmax_and_logsoftmax_widening_reuse_one_lane_without_matrix_sized_allocatio
                         };
                         // Triangle inequality: |round_T(expected + eps) - expected| <= 0.5 * ulp_T + |eps|.
                         let tolerance = match x.dtype {
-                            nxrt_ir::DataType::Float16 => 0.5 * local_ulp(expected, 10) + 3e-6,
-                            nxrt_ir::DataType::BFloat16 => 0.5 * local_ulp(expected, 7) + 3e-6,
+                            nxrt_ir::DataType::Float16 => {
+                                0.5 * f64::from(local_ulp(expected as f32, 10)) + 3e-6
+                            }
+                            nxrt_ir::DataType::BFloat16 => {
+                                0.5 * f64::from(local_ulp(expected as f32, 7)) + 3e-6
+                            }
+                            nxrt_ir::DataType::Float64 => 1e-12,
                             _ => 3e-6,
                         };
-                        let got = output[2 * flat].to_f32();
+                        let got = widen(output[2 * flat]);
                         assert!(
                             (got - expected).abs() <= tolerance,
                             "logarithmic={logarithmic} dtype={:?} strided={strided} legacy={legacy} axis={axis} flat={flat}: got {got} vs expected {expected} (tol={tolerance})",
                             x.dtype
                         );
                         assert_eq!(
-                            output[2 * flat + 1].to_f32().to_bits(),
-                            sentinel.to_f32().to_bits()
+                            widen(output[2 * flat + 1]).to_bits(),
+                            widen(sentinel).to_bits()
                         );
                     }
                 }
