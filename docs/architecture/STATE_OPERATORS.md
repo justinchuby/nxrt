@@ -213,6 +213,16 @@ for cancellation, capacity errors, explicit handoff and archive replay.
 
 ## Named invocation without a manifest
 
+Bind each state projection and tensor stage to its ordered source ports.
+Session I/O metadata precedes private provider rewrites. Check the prepared
+graph too, before dispatch. A provider can allocate new graph-local IDs,
+but exchanging two like-shaped outputs can silently publish keys as values.
+Preserve names, order, tensor types and known ranks, reject conflicting
+static dimensions and retain the original invocation guards. The
+[boundary tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/provenance.rs)
+also exercise a failed lazy projection. The previous row plan and caller's
+version remain usable without touching the store.
+
 An explicit checkpoint must cover every advancing cursor. The prepared
 tensor projection, guarded KV session and tensor feedback binding check
 the provider's logical state inventory before the first call. A seeded

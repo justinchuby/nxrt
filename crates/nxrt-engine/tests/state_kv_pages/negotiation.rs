@@ -19,6 +19,7 @@ enum Fault {
     MissingAccess,
     Duplicate,
     SecondTensorRead,
+    Rewrite(fn(&mut nxrt_ir::Graph)),
 }
 
 struct Mock {
@@ -33,8 +34,33 @@ impl ExecutionProvider for Mock {
         Some(self)
     }
     fn kv_row_compiler(&self) -> Option<&dyn StateCompiler<KvRowRegion>> {
+        if matches!(self.fault, Fault::Rewrite(_)) {
+            return self.inner.kv_row_compiler();
+        }
         Some(self)
     }
+
+    fn optimize_graph(
+        &self,
+        graph: &mut nxrt_ir::Graph,
+        _: &nxrt_ir::graph_rewrite::PassContext,
+        _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        _: nxrt_ep_api::GraphPreparationScope,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if let Fault::Rewrite(rewrite) = self.fault {
+            rewrite(graph);
+        }
+        Ok(())
+    }
+
+    fn create_node_run_state(
+        &self,
+        node: &Node,
+        opset: u64,
+    ) -> EpResult<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+        self.inner.create_node_run_state(node, opset)
+    }
+
     fn name(&self) -> &str {
         "test_state_ep"
     }
@@ -577,6 +603,17 @@ impl Kernel for FailSecondRead {
         }
         self.0.execute(inputs, outputs)
     }
+}
+
+pub(super) fn rewriting(
+    rewrite: fn(&mut nxrt_ir::Graph),
+) -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
+    Ok(nxrt_session::ExecutionProviderOrder::new(Arc::new(Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::Rewrite(rewrite),
+        fail_upload: None,
+        pause: None,
+    })))
 }
 
 pub(super) fn fail_second_tensor_read() -> anyhow::Result<Arc<dyn ExecutionProvider>> {

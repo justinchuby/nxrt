@@ -61,9 +61,103 @@ fn rejected(reason: String) -> SessionError {
     SessionError::UnsupportedExecutionState { reason }
 }
 
-/// Verify the prepared provider inventory before promising that retrying
-/// from explicit inputs cannot spend an implicit node cursor.
+/// Retain the source names and known ranks while the builder owns the graph.
+/// IoMeta uses [] for both scalars and unknown rank. Graph IDs are arena-local.
+fn prepare_tensor(
+    builder: SessionBuilder,
+    graph: Graph,
+    weights: Arc<WeightStore>,
+) -> Result<InferenceSession> {
+    let ports = |ids: &[nxrt_ir::ValueId]| {
+        ids.iter()
+            .map(|&id| {
+                let v = graph.value(id);
+                (v.name.clone().unwrap_or_default(), v.rank())
+            })
+            .collect::<Vec<_>>()
+    };
+    let inputs = ports(graph.inputs());
+    let outputs = ports(graph.outputs());
+    let session = builder.model_graph(graph, weights).build()?;
+    require_explicit_state(&session)?;
+    for (side, source, logical, ids) in [
+        ("input", inputs, session.inputs(), session.graph().inputs()),
+        (
+            "output",
+            outputs,
+            session.outputs(),
+            session.graph().outputs(),
+        ),
+    ] {
+        if source.len() != logical.len() {
+            return Err(rejected(format!(
+                "prepared {side} count changed from {} to {}, preserve the source signature",
+                source.len(),
+                logical.len()
+            )));
+        }
+        for ((name, rank), (meta, &id)) in source.into_iter().zip(logical.iter().zip(ids)) {
+            let prepared_rank = session.graph().value(id).rank();
+            if name != meta.name || (rank.is_some() && rank != prepared_rank) {
+                return Err(rejected(format!(
+                    "prepared {side} {:?} has rank {prepared_rank:?}, preserve source port {name:?} and its rank {rank:?} in order",
+                    meta.name
+                )));
+            }
+        }
+    }
+    Ok(session)
+}
+
+/// Results follow executable graph order. The logical I/O list alone cannot
+/// prove that a private optimizer preserved the feedback mapping.
 fn require_explicit_state(session: &InferenceSession) -> Result<()> {
+    let graph = session.graph();
+    for (side, logical, ids) in [
+        ("input", session.inputs(), graph.inputs()),
+        ("output", session.outputs(), graph.outputs()),
+    ] {
+        if logical.len() != ids.len() {
+            return Err(rejected(format!(
+                "prepared {side} count changed from {} to {}, preserve every state program port",
+                logical.len(),
+                ids.len()
+            )));
+        }
+        for (index, (port, &id)) in logical.iter().zip(ids).enumerate() {
+            let Some(value) = graph.try_value(id) else {
+                return Err(rejected(format!(
+                    "missing prepared {side} {index} for {:?}, keep every public port in the optimized graph",
+                    port.name
+                )));
+            };
+            let named = value.name.as_deref().unwrap_or_default() == port.name;
+            let typed =
+                port.dtype == DataType::Undefined || value.tensor_dtype() == Some(port.dtype);
+            // Compare concrete dimensions only. Symbol IDs are local to each
+            // graph and the original dynamic guards still run on invocation.
+            let compatible = port.shape.is_empty()
+                || value.tensor_shape().is_some_and(|shape| {
+                    shape.len() == port.shape.len()
+                        && shape
+                            .iter()
+                            .zip(&port.shape)
+                            .all(|(a, b)| !a.is_static() || !b.is_static() || a == b)
+                });
+            if !named || !typed || !compatible {
+                return Err(rejected(format!(
+                    "prepared {side} {index} requires {:?} {:?} {:?}, got {:?} {:?} {:?}. Preserve port order, names and tensor types during optimization",
+                    port.name,
+                    port.dtype,
+                    port.shape,
+                    value.name,
+                    value.tensor_dtype(),
+                    value.tensor_shape()
+                )));
+            }
+        }
+    }
+    // Refuse implicit node cursors that explicit inputs cannot roll back.
     session.visit_initial_node_execution_states(|path, codec| {
         Err(format!(
             "implicit node state at {path} ({}) cannot be rolled back by the caller. Supply explicit state ports through every enclosing subgraph or use ordinary execution without transactional replay",
@@ -127,8 +221,7 @@ impl StateSession {
                 "FP32 KV requires model precision, disable decoder precision rewriting".into(),
             ));
         }
-        let session = builder.model_graph(graph, weights).build()?;
-        require_explicit_state(&session)?;
+        let session = prepare_tensor(builder, graph, weights)?;
         Ok(Self {
             session,
             plan,
