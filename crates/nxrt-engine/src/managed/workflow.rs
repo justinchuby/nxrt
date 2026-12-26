@@ -47,6 +47,7 @@ impl ManagedWorkflowState {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Driver {
     Explicit,
     Engine,
@@ -100,6 +101,24 @@ impl ManagedWorkflow {
                     "component {id} delegates token selection, use Engine::from_workflow_package and generate"
                 );
             }
+        }
+        for step in pipeline::generation::walk_steps(&w.steps) {
+            let WorkflowStep::Invoke { component, .. } = step else {
+                continue;
+            };
+            let declaration = &w.components[component];
+            ensure!(
+                matches!(
+                    declaration.implementation,
+                    ComponentImplementation::Graph
+                        | ComponentImplementation::Onnx { .. }
+                        | ComponentImplementation::Binding
+                ) && !declaration.application_overridable
+                    && declaration.effects.is_empty()
+                    && declaration.cache_affects_state.is_empty()
+                    && declaration.row_scope.is_none(),
+                "component {component} requires a fixed graph or declared token policy without hidden state, overrides or effects"
+            );
         }
         ensure!(
             w.effects.is_empty() && w.publication_mode == WorkflowPublicationMode::CommitOnly,
@@ -219,18 +238,6 @@ impl ManagedWorkflow {
                 continue;
             };
             let declaration = &w.components[component];
-            ensure!(
-                matches!(
-                    declaration.implementation,
-                    ComponentImplementation::Graph
-                        | ComponentImplementation::Onnx { .. }
-                        | ComponentImplementation::Binding
-                ) && !declaration.application_overridable
-                    && declaration.effects.is_empty()
-                    && declaration.cache_affects_state.is_empty()
-                    && declaration.row_scope.is_none(),
-                "component {component} requires a fixed graph or declared token policy without hidden state, overrides or effects"
-            );
             if matches!(declaration.implementation, ComponentImplementation::Binding) {
                 continue;
             }
