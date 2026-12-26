@@ -6,7 +6,60 @@ use crate::{
     component::ComponentArtifact,
     nn,
 };
-use nxrt_ir::{Attribute, DataType, TensorData};
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
+
+/// Alternative inputs to an original vocabulary table.
+#[derive(Clone, Copy)]
+pub enum VocabularyInput {
+    Probabilities,
+    TokenIds,
+}
+
+/// Convert soft token distributions or integer IDs to rows in the original embedding space.
+pub fn build_vocabulary_projection(
+    table: &Parameter,
+    input: VocabularyInput,
+    limits: Limits,
+) -> Result<Graph> {
+    let binding = table.binding();
+    let [vocab, hidden] = *binding.logical_shape.as_slice() else {
+        return Err(MobiusError::InvalidArgument(
+            "vocabulary projection requires an original [vocabulary, hidden] embedding table"
+                .into(),
+        ));
+    };
+    let dtype = binding.storage_dtype;
+    if vocab == 0
+        || hidden == 0
+        || binding.packed_format.is_some()
+        || binding.logical_shape != binding.storage_shape
+        || !matches!(dtype, DataType::Float32 | DataType::BFloat16)
+    {
+        return Err(MobiusError::InvalidArgument(
+            "vocabulary projection requires an unmodified, nonempty Float32 or BFloat16 embedding table".into(),
+        ));
+    }
+    let mut graph = GraphBuilder::new(limits);
+    let rows = graph.symbol("token_rows")?;
+    let x = match input {
+        VocabularyInput::Probabilities => {
+            graph.input("token_probabilities", dtype, vec![rows, vocab.into()])?
+        }
+        VocabularyInput::TokenIds => graph.input("token_ids", DataType::Int64, vec![rows])?,
+    };
+    let op = &mut graph.ops();
+    let embedded = match input {
+        VocabularyInput::Probabilities => {
+            let table = nn::read_parameter(op, table, DataType::Float32)?;
+            let x = op.cast(&x, DataType::Float32)?;
+            let embedded = op.gemm(&x, &table)?;
+            op.cast(&embedded, dtype)?
+        }
+        VocabularyInput::TokenIds => nn::read_parameter_rows(op, table, &x, dtype)?,
+    };
+    graph.output("embeddings", &embedded)?;
+    graph.finish()
+}
 #[derive(Clone, Copy)]
 pub enum SequenceAssembly {
     Tokens,

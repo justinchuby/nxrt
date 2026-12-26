@@ -7,7 +7,7 @@ const KEYS: [&str; 3] = [
     "visual_tokenizer.head.1.weight",
     "visual_tokenizer.head.1.bias",
 ];
-const RESERVED_INDICATORS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+pub(super) const RESERVED_INDICATORS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 /// Import the original soft visual-token head. Feed the last encoder block's
 /// pre-normalization patch rows in processor order, grouped by `hidden_stride`.
