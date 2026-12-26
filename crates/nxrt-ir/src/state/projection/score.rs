@@ -30,9 +30,7 @@ pub(in crate::state) fn per_key(g: &Graph, mask: ValueId, state: KvSource) -> Op
     let scale = linear(g, bias, state)?;
     // The key axes are checked independently against the observed version.
     // Only the slope count can widen the visibility's other axes.
-    let [batch, heads, rows, _] = g.value(keep).tensor_shape()?[..] else {
-        return None;
-    };
+    let [batch, heads, rows, _] = kv_mask_axes(g.value(keep).tensor_shape()?, Dim::Static(1))?;
     let slopes = g.value(bias).tensor_shape()?[1];
     let h = if slopes.as_static() == Some(1) {
         heads

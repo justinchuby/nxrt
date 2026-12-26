@@ -398,6 +398,13 @@ fn indexed_recognition_requires_exact_paired_writes_and_a_full_bank() -> Result<
 fn chunk_crossing_ring_end_keeps_both_causal_windows() -> Result<()> {
     // P=4, W=3, U=2. The two queries jointly need four rows. An explicit
     // bounded ring may overwrite 0 and 1 only because no reader needs them.
+    for rank in 1..=4 {
+        check_wrapped_queries(rank)?;
+    }
+    Ok(())
+}
+
+fn check_wrapped_queries(rank: usize) -> Result<()> {
     let mut g = builder();
     let ring = g.indexed_kv_input(
         "ring",
@@ -416,7 +423,11 @@ fn chunk_crossing_ring_end_keeps_both_causal_windows() -> Result<()> {
     let start = g.input("start", DataType::Int64, vec![1.into()])?;
     let oldest = g.input("oldest", DataType::Int64, vec![1.into()])?;
     let valid = g.input("valid", DataType::Int64, vec![1.into()])?;
-    let mask = g.kv_visibility_input("mask", &q, &ring)?;
+    let mask = g.input(
+        "mask",
+        DataType::Bool,
+        [1.into(), 1.into(), 2.into(), 4.into()][4 - rank..].to_vec(),
+    )?;
     let mut op = g.ops();
     let next = op.kv_indexed_update(&ring, &k, &v, &start)?;
     let y = op.kv_indexed_attention(
@@ -457,7 +468,12 @@ fn chunk_crossing_ring_end_keeps_both_causal_windows() -> Result<()> {
         ("valid", &int(&[1], &[4])),
         (
             "mask",
-            &Tensor::from_raw(DataType::Bool, vec![1, 1, 2, 4], &[1, 1, 1, 0, 0, 1, 1, 1]).unwrap(),
+            &Tensor::from_raw(
+                DataType::Bool,
+                [1, 1, 2, 4][4 - rank..].to_vec(),
+                &[1, 1, 1, 0, 0, 1, 1, 1][..if rank == 1 { 4 } else { 8 }],
+            )
+            .unwrap(),
         ),
     ];
     for outputs in [
@@ -466,8 +482,9 @@ fn chunk_crossing_ring_end_keeps_both_causal_windows() -> Result<()> {
     ] {
         assert_eq!(outputs[0].shape, [1, 1, 2, 1]);
         let y = outputs[0].to_vec_f32();
+        let second = if rank == 1 { 9. } else { 3. };
         assert!(
-            (y[0] - 9.).abs() < 2e-5 && (y[1] - 3.).abs() < 2e-5,
+            (y[0] - 9.).abs() < 2e-5 && (y[1] - second).abs() < 2e-5,
             "{y:?}"
         );
         assert_eq!(outputs[1].to_vec_f32(), [5., 2., 3., 4.]);

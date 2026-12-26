@@ -222,7 +222,7 @@ impl ScoreSource {
                 return None;
             }
             let operand = g.value(id);
-            let shared_heads = operand.tensor_shape()?.get(1)?.as_static() == Some(1);
+            let shared_heads = plan.operand_axes(id)?[1].as_static() == Some(1);
             let kind = match operand.tensor_dtype()? {
                 DataType::Bool => KvScoreKind::Visibility { shared_heads },
                 DataType::Float32 => KvScoreKind::Additive { shared_heads },
@@ -262,7 +262,7 @@ impl ScoreSource {
         // A singleton slope may still be restricted by per-head holes.
         // Symbolic head axes cannot be specialized from one invocation.
         let shared_heads = match rule.visible {
-            Some(id) => g.value(id).tensor_shape()?.get(1)?.as_static() == Some(1),
+            Some(id) => plan.operand_axes(id)?[1].as_static() == Some(1),
             None => true,
         } && match &term {
             RowTerm::Linear(slopes)

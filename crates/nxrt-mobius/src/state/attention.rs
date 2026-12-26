@@ -1,6 +1,6 @@
 //! Per-reader projection of tensor KV storage onto ONNX Attention.
 use super::*;
-use nxrt_ir::state::KvVisibility;
+use nxrt_ir::state::{KvVisibility, kv_mask_axes};
 
 pub(super) enum Extent<'a> {
     Full,
@@ -27,16 +27,17 @@ impl OpBuilder<'_> {
         if let Some(mask) = mask
             && !self.type_info(mask)?.is_some_and(|ty| {
                 matches!(ty.dtype, DataType::Bool | DataType::Float32)
-                    && ty.rank() == 4
-                    && ty.shape[3] == target[3]
-                    && ty.shape[..3]
-                        .iter()
-                        .zip(&target)
-                        .all(|(dim, axis)| dim.as_const() == Some(1) || dim == axis)
+                    && kv_mask_axes(&ty.shape, Dim::Static(1).into()).is_some_and(|axes| {
+                        axes[3] == target[3]
+                            && axes[..3]
+                                .iter()
+                                .zip(&target)
+                                .all(|(dim, axis)| dim.as_const() == Some(1) || dim == axis)
+                    })
             })
         {
             return Err(invalid(format!(
-                "KV attention mask or bias {:?} must be Boolean or FP32 with four axes matching [batch, query heads, queries, keys] {target:?} with exact key length and optional singleton batch/head/query axes. Use [B,1,1,K] for key padding",
+                "KV attention mask or bias {:?} must be Boolean or FP32 with one to four axes right-aligned to [batch, query heads, queries, keys] {target:?} with exact key length and optional singleton batch/head/query axes. Use [B,1,1,K] for key padding",
                 self.type_info(mask)?
             )));
         }
@@ -168,15 +169,31 @@ impl OpBuilder<'_> {
             .type_info(mask)?
             .ok_or_else(|| invalid("supply a typed ring mask"))?;
         let boolean = ty.dtype == DataType::Bool;
+        let rank = ty.rank();
+        let axes = kv_mask_axes(&ty.shape, Dim::Static(1).into())
+            .ok_or_else(|| invalid("ring mask requires one to four axes"))?;
         // A mask shared by lanes needs only [B,C] gather indices even
         // when every head and query supplies a different score.
-        let shared = ty.shape[0].as_const() == Some(1);
-        let per_key = ty.shape[1..3].iter().all(|x| x.as_const() == Some(1));
+        let shared = axes[0].as_const() == Some(1);
+        let per_key = axes[1..3].iter().all(|x| x.as_const() == Some(1));
         let physical = if shared && per_key {
-            let keys = self.onnx("Squeeze", &[mask.into(), Input::Ints(&[0, 1, 2])], &[])?;
+            let keys = if rank == 1 {
+                mask.clone()
+            } else {
+                self.onnx(
+                    "Squeeze",
+                    &[mask.into(), Input::Ints(&[0, 1, 2][..rank - 1])],
+                    &[],
+                )?
+            };
             self.onnx("Gather", &[(&keys).into(), columns.into()], &[])?
         } else if shared {
-            let scores = self.onnx("Squeeze", &[mask.into(), Input::Ints(&[0])], &[])?;
+            // Gather on [H,U,L]. A rank-one mask took the per-key path.
+            let scores = match rank {
+                2 => self.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[0])], &[])?,
+                3 => mask.clone(),
+                _ => self.onnx("Squeeze", &[mask.into(), Input::Ints(&[0])], &[])?,
+            };
             let indices = self.onnx("Squeeze", &[columns.into(), Input::Ints(&[1, 2])], &[])?;
             let by_head = self.onnx(
                 "Gather",
