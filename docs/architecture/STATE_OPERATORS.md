@@ -725,10 +725,23 @@ both private histories are released.
 
 When the choice is inside a single invocation, use `stage_kv_chunk` on
 `BoundInvocation` or `ManagedComponents`. Each selected successor must append
-public K/V rows directly to its bound input. The caller asserts that each
-row denotes the same decision across slots and batch lanes. The runtime
-checks one common positive width and keeps each slot's own starting length.
-Only the selected writes advance. Read-only slots keep their original pins.
+once to its bound input. The caller asserts that each row denotes the
+same decision across slots and batch lanes. The runtime checks one common
+positive width and keeps each slot's own starting length. Only the selected
+writes advance. Read-only slots keep their original pins.
+
+`KvPlan::prefix_appends` proves that later feed rows cannot influence earlier
+K/V rows. A direct K/V feed or a row plus immutable bias uses axis 2 of
+`[B,H,T,D]`. A linear projection of a public `[B,T,I]` feed with constant
+weights, optional bias, head split and transpose uses axis 1. Both K and V
+need a proof. The original producers still execute.
+
+For example, two layers can have identical shapes while only the first
+admits a cut. The second layer may project a context that already read
+the rejected suffix. Hidden origins and rotary phase producers with only
+geometry proofs require whole invocations or replay. See the
+[projection](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
+and [stack](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs) tests.
 
 ```rust,ignore
 let base = state.version()?;

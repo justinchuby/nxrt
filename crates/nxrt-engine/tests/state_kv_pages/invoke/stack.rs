@@ -315,6 +315,22 @@ fn last_store_failure_releases_all_private_layers_without_retry() -> anyhow::Res
     ))?;
     let x = Tensor::from_f32(&[1, 1, 3], &[1., 2., 3.])?;
     let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 1], &[1])?;
+    // Only the first layer is row-local. Later K/V producers read a
+    // context that can see future rows even though they preserve T.
+    let chunk = Tensor::zeros(DataType::Float32, vec![1, 2, 3])?;
+    let all = Tensor::from_raw(DataType::Bool, vec![1, 1, 2, 2], &[1; 4])?;
+    let base = head.version()?;
+    let before = counts.calls();
+    let error = bound
+        .stage_kv_chunk(
+            head.reserve(&base)?,
+            &[("hidden", &chunk), ("visible", &all)],
+        )
+        .err()
+        .expect("a shape proof must not authorize a cut");
+    assert!(error.to_string().contains("row-local"), "{error}");
+    assert_eq!(head.version()?, base);
+    assert_eq!(counts.calls(), before);
     let base = bound
         .run(
             head.reserve(&head.version()?)?,

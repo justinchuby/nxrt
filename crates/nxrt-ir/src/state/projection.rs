@@ -9,10 +9,14 @@ pub(super) use hidden::Origins;
 
 #[derive(Debug, Clone)]
 pub(super) enum Projection {
-    Row(String),
+    Row {
+        input: String,
+        row_local: bool,
+    },
     Linear {
         input: String,
         shape: [Dim; 3],
+        row_local: bool,
     },
     Indices {
         input: String,
@@ -22,11 +26,28 @@ pub(super) enum Projection {
 }
 
 impl Projection {
+    /// Geometry alone does not prove prefix independence. Every data edge
+    /// must either be row-local from the feed or an immutable parameter.
+    pub(super) fn prefix_feed(&self) -> Option<(&str, usize)> {
+        match self {
+            Self::Row {
+                input,
+                row_local: true,
+            } => Some((input, 2)),
+            Self::Linear {
+                input,
+                row_local: true,
+                ..
+            } => Some((input, 1)),
+            _ => None,
+        }
+    }
+
     /// The original public binding determines the projected batch and time.
     pub(super) fn binding<'a>(&'a self, row: &'a [Dim; 4]) -> (&'a str, DataType, &'a [Dim]) {
         match self {
-            Self::Row(input) => (input, DataType::Float32, row),
-            Self::Linear { input, shape } => (input, DataType::Float32, shape),
+            Self::Row { input, .. } => (input, DataType::Float32, row),
+            Self::Linear { input, shape, .. } => (input, DataType::Float32, shape),
             Self::Indices {
                 input,
                 dtype,
@@ -109,7 +130,10 @@ pub(super) fn prove(
         if x.producer().is_some() || g.is_initializer(row) {
             return None;
         }
-        return Some(Projection::Row(x.name.clone()?));
+        return Some(Projection::Row {
+            input: x.name.clone()?,
+            row_local: false,
+        });
     }
     if let Some(add) = node(g, row, "Add") {
         let [Some(a), Some(b)] = add.inputs() else {
@@ -134,7 +158,10 @@ pub(super) fn prove(
         {
             return None;
         }
-        return Some(Projection::Row(x.name.clone()?));
+        return Some(Projection::Row {
+            input: x.name.clone()?,
+            row_local: row == id,
+        });
     }
     linear(g, row, id, shape, origins)
 }
@@ -248,7 +275,9 @@ fn linear(
     } else {
         z
     };
-    let z = rotary::input(g, z, shape, rotary::Layout::Packed)?;
+    // Phase and position producers may depend on the rejected suffix.
+    let packed = z;
+    let z = rotary::input(g, packed, shape, rotary::Layout::Packed)?;
     let linear = if let Some(add) = node(g, z, "Add") {
         let [Some(y), Some(bias)] = add.inputs() else {
             return None;
@@ -265,6 +294,9 @@ fn linear(
         return None;
     }
     let root = origins.resolve(g, input)?;
+    // Hidden origins can traverse arbitrary attention readers. Only the
+    // public hidden input itself proves independence of other rows here.
+    let row_local = row == id && z == packed && input == root;
     let x = g.value(root);
     origins.projected.insert(id, root);
     let input = x.name.clone()?;
@@ -277,6 +309,7 @@ fn linear(
         [batch, time, width] => Some(Projection::Linear {
             input,
             shape: [batch, time, width],
+            row_local,
         }),
         _ => None,
     }

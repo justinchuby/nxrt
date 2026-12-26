@@ -15,7 +15,7 @@ pub struct PendingKvChunk {
 
 impl BoundInvocation {
     /// Stage one synchronized row chunk. All selected successors must be
-    /// direct appends to bound inputs from public K/V feeds, with the same
+    /// direct appends to bound inputs from row-local producers, with the same
     /// positive row count. Other inputs may be read-only. Only the caller
     /// can assert that a row denotes the same decision across all slots.
     pub fn stage_kv_chunk(
@@ -32,7 +32,7 @@ impl BoundInvocation {
                 rejected("interior row cuts require a KV append graph, use whole invocation recovery for bundles".into())
             })?;
             let appends = plan
-                .direct_appends()
+                .prefix_appends()
                 .filter_map(|(past, next, inputs)| {
                     let (input, output) = (past.anchor(), next.anchor());
                     self.selected.contains(&output).then_some((input, inputs))
@@ -48,14 +48,15 @@ impl BoundInvocation {
                 )))?;
                 let Some(operands) = appends.get(&port.id) else {
                     return Err(rejected(format!(
-                        "slot {:?} needs one direct append from graph inputs for interior cuts, use whole invocations or validated replay",
+                        "slot {:?} needs one direct append with proven row-local inputs for interior cuts, use whole invocations or validated replay",
                         b.slot
                     )));
                 };
-                for name in operands {
+                for operand in operands {
+                    let name = operand.name;
                     let rows = feeds
                         .get(name)
-                        .and_then(|x| x.shape.get(2))
+                        .and_then(|x| x.shape.get(operand.axis))
                         .copied()
                         .and_then(NonZeroUsize::new)
                         .ok_or_else(|| {
