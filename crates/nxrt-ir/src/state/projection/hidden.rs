@@ -57,7 +57,20 @@ impl Origins {
                     return None;
                 }
                 match (op.op_type.as_str(), op.inputs()) {
-                    ("Gather", _) => indices(g, op, [b, t], width)?,
+                    ("Gather", _) => indices(g, op, [b, t], width, DataType::Float32)?,
+                    ("Cast", _) => {
+                        let rows = widened_input(g, id)?;
+                        let x = g.value(rows);
+                        let gather = g.node(x.producer()?);
+                        if x.is_graph_input()
+                            || g.is_initializer(rows)
+                            || gather.op_type != "Gather"
+                            || !standard_output(gather, rows)
+                        {
+                            return None;
+                        }
+                        indices(g, gather, [b, t], width, x.tensor_dtype()?)?
+                    }
                     ("Reshape", _) => {
                         let (split, dims) = reshape(g, id, 3)?;
                         let [0, 0, n] = dims[..] else {
@@ -101,19 +114,21 @@ impl Origins {
                         continue;
                     }
                     (_, [Some(x), Some(y)]) if pointwise_join(op) => {
+                        let mut has_rows = false;
                         for &src in [x, y] {
-                            if let Some(w) = immutable(g, src) {
-                                if w.dtype() != DataType::Float32 || w.dims() != [width] {
+                            if let Some(dims) = parameter_dims(g, src) {
+                                if dims != [width] {
                                     return None;
                                 }
                             } else {
                                 if g.value(src).tensor_shape()? != v.tensor_shape()? {
                                     return None;
                                 }
+                                has_rows = true;
                                 pending.push(src);
                             }
                         }
-                        if immutable(g, *x).is_some() && immutable(g, *y).is_some() {
+                        if !has_rows {
                             return None;
                         }
                         continue;
@@ -238,7 +253,7 @@ fn feature_slice(g: &Graph, op: &Node, axes: [Dim; 2], width: usize) -> Option<V
 
 /// Axis-zero Gather preserves both index axes and adds only the
 /// immutable table's feature dimension. Do not read index or table data.
-fn indices(g: &Graph, op: &Node, axes: [Dim; 2], width: usize) -> Option<ValueId> {
+fn indices(g: &Graph, op: &Node, axes: [Dim; 2], width: usize, dtype: DataType) -> Option<ValueId> {
     let [Some(table), Some(indices)] = op.inputs() else {
         return None;
     };
@@ -248,7 +263,7 @@ fn indices(g: &Graph, op: &Node, axes: [Dim; 2], width: usize) -> Option<ValueId
         .attributes
         .iter()
         .all(|(name, v)| name == "axis" && matches!(v.as_int(), Some(0 | -2)))
-        || table.dtype() != DataType::Float32
+        || table.dtype() != dtype
         || !matches!(table.dims(), [rows, d] if *rows > 0 && *d == width)
         || !ids.is_graph_input()
         || ids.producer().is_some()
@@ -281,10 +296,8 @@ fn preserves_hidden(g: &Graph, op: &Node, rest: &[Option<ValueId>], width: usize
                 "stash_type" => v.as_int() == Some(1),
                 _ => false,
             }) && rest.iter().flatten().all(|&id| {
-                immutable(g, id).is_some_and(|w| {
-                    w.dtype() == DataType::Float32
-                        && (w.dims() == [width]
-                            || (op.op_type == "RMSNormalization" && w.dims().is_empty()))
+                parameter_dims(g, id).is_some_and(|dims| {
+                    dims == [width] || (op.op_type == "RMSNormalization" && dims.is_empty())
                 })
             })
         }

@@ -443,19 +443,8 @@ fn import_checkpoint_impl(
     options: ImportOptions,
     resolvers: Option<&ArchitectureResolvers>,
 ) -> Result<ImportedCheckpoint> {
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let resolve =
-        resolver::select(&bytes, options.context_limit, resolvers).with_context(|| {
-            format!(
-                "select architecture from {CONFIG} in {}",
-                directory.display()
-            )
-        })?;
-    let source = open_checkpoint_weights(directory, admission.clone())?;
-    let task = TaskOptions {
-        context_limit: options.context_limit,
-        ..TaskOptions::default()
-    };
+    let (bytes, resolve, source, task) =
+        open_decoder(directory, admission.clone(), options, resolvers)?;
     let mut model = resolve
         .build(&bytes, &source, task, options.graph_limits)
         .context("build the portable decoder graph; check geometry and graph limits")?;
@@ -467,6 +456,71 @@ fn import_checkpoint_impl(
     )?;
     (model.graph, model.decoder.state_groups) = component.into_parts();
     Ok(ImportedCheckpoint { model, weights })
+}
+
+fn open_decoder<'a>(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    resolvers: Option<&'a ArchitectureResolvers>,
+) -> Result<(
+    Vec<u8>,
+    resolver::Selected<'a>,
+    AdmittedSafeTensors,
+    TaskOptions,
+)> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let resolve =
+        resolver::select(&bytes, options.context_limit, resolvers).with_context(|| {
+            format!(
+                "select architecture from {CONFIG} in {}",
+                directory.display()
+            )
+        })?;
+    let source = open_checkpoint_weights(directory, admission)?;
+    let task = TaskOptions {
+        context_limit: options.context_limit,
+        ..TaskOptions::default()
+    };
+    Ok((bytes, resolve, source, task))
+}
+
+/// A raw decoder graph with native KV ports and the original checkpoint mappings.
+pub struct ImportedDenseHistory {
+    pub graph: nxrt_ir::Graph,
+    pub weights: Arc<WeightStore>,
+    /// Effective context for rotary tables and caller-side capacity checks.
+    pub max_sequence_length: usize,
+}
+
+/// Import a full-history decoder with opaque past.i and present.i ports.
+/// Supply the full causal Bool attention_mask as documented by
+/// [dense::CausalLMTask::build_with_history]. Other attention policies
+/// require the explicit tensor contract in [import_checkpoint].
+pub fn import_dense_with_history_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    resolvers: Option<&ArchitectureResolvers>,
+) -> Result<ImportedDenseHistory> {
+    let (bytes, resolve, source, task) =
+        open_decoder(directory, admission.clone(), options, resolvers)?;
+    let module = dense_module(resolve.dense(&bytes, &source)?, options.graph_limits)?;
+    let max_sequence_length = task.effective_context(module.source_context());
+    let graph = dense::CausalLMTask { options: task }
+        .build_with_history(&module, options.graph_limits)
+        .context("build the native dense decoder from config.json and SafeTensors")?;
+    let (component, weights) = bind_component(
+        "decoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedDenseHistory {
+        graph: component.into_parts().0,
+        weights,
+        max_sequence_length,
+    })
 }
 
 fn build_dense(
