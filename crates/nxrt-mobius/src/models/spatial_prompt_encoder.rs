@@ -1,6 +1,6 @@
 //! Refine right-padded box embeddings against a spatial feature map.
 
-use super::absolute_seq2seq::{dimension, key_visibility, unsqueeze};
+use super::absolute_seq2seq::{additive_mask, dimension, key_visibility, unsqueeze};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -52,6 +52,98 @@ pub struct SpatialPromptLayer {
     pub cross_attention: PromptAttention,
     pub norms: [LayerNorm; 3],
     pub mlp: Mlp,
+}
+
+struct AttentionInputs<'a> {
+    self_position: Option<&'a Value>,
+    self_mask: Option<&'a Value>,
+    cross_key: &'a Value,
+    cross_value: &'a Value,
+    cross_mask: Option<&'a Value>,
+    heads: i64,
+}
+
+impl SpatialPromptLayer {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        attention: &AttentionInputs<'_>,
+    ) -> Result<Value> {
+        let z = self.norms[0].forward(op, x.clone())?;
+        let position;
+        let qk = if let Some(p) = attention.self_position {
+            position = op.add(&z, p)?;
+            &position
+        } else {
+            &z
+        };
+        let z =
+            self.self_attention
+                .forward(op, [qk, qk, &z], attention.heads, attention.self_mask)?;
+        let x = op.add(&x, &z)?;
+        let z = self.norms[1].forward(op, x.clone())?;
+        let z = self.cross_attention.forward(
+            op,
+            [&z, attention.cross_key, attention.cross_value],
+            attention.heads,
+            attention.cross_mask,
+        )?;
+        let x = op.add(&x, &z)?;
+        let z = self.norms[2].forward(op, x.clone())?;
+        let z = self.mlp.forward(op, z)?;
+        op.add(&x, &z)
+    }
+}
+
+/// Vision rows attend to one another, then to the prepared prompt sequence.
+pub struct PromptConditionedVisionEncoder {
+    pub width: NonZeroUsize,
+    pub heads: NonZeroUsize,
+    pub layers: Vec<SpatialPromptLayer>,
+}
+
+impl PromptConditionedVisionEncoder {
+    pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let width = self.width.get();
+        let heads = self.heads.get();
+        if !width.is_multiple_of(heads) || i64::try_from(width).is_err() || self.layers.is_empty() {
+            return Err(MobiusError::InvalidArgument(
+                "prompt-conditioned vision requires at least one layer and an Int64 width divisible by its head count".into(),
+            ));
+        }
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let vision_rows = graph.symbol("vision_rows")?;
+        let prompts = graph.symbol("prompt_rows")?;
+        let image_shape = vec![batch, vision_rows, width.into()];
+        let mut image = graph.input("vision_features", DataType::Float32, image_shape.clone())?;
+        let positions = graph.input("vision_positions", DataType::Float32, image_shape)?;
+        let prompt = graph.input(
+            "prompt_features",
+            DataType::Float32,
+            vec![batch, prompts, width.into()],
+        )?;
+        let mask = graph.input("prompt_mask", DataType::Bool, vec![batch, prompts])?;
+        let mut op = graph.ops();
+        let keep = key_visibility(&mut op, &mask)?;
+        let bias = additive_mask(&mut op, &keep)?;
+        let attention = AttentionInputs {
+            self_position: Some(&positions),
+            self_mask: None,
+            cross_key: &prompt,
+            cross_value: &prompt,
+            cross_mask: Some(&bias),
+            heads: heads as i64,
+        };
+        for (i, layer) in self.layers.iter().enumerate() {
+            image = op.with_scope(format!("layers/{i}"), |op| {
+                layer.forward(op, image, &attention)
+            })?;
+        }
+        graph.output("last_hidden_state", &image)?;
+        graph.finish()
+    }
 }
 
 pub struct SpatialPromptEncoder {
@@ -125,24 +217,16 @@ impl SpatialPromptEncoder {
         };
         let keys = memory(&mut op, &keys)?;
         let values = memory(&mut op, &image)?;
+        let attention = AttentionInputs {
+            self_position: None,
+            self_mask: Some(&keep),
+            cross_key: &keys,
+            cross_value: &values,
+            cross_mask: None,
+            heads: heads as i64,
+        };
         for (i, layer) in self.layers.iter().enumerate() {
-            x = op.with_scope(format!("layers/{i}"), |op| {
-                let z = layer.norms[0].forward(op, x.clone())?;
-                let z =
-                    layer
-                        .self_attention
-                        .forward(op, [&z, &z, &z], heads as i64, Some(&keep))?;
-                let x = op.add(&x, &z)?;
-                let z = layer.norms[1].forward(op, x.clone())?;
-                let z =
-                    layer
-                        .cross_attention
-                        .forward(op, [&z, &keys, &values], heads as i64, None)?;
-                let x = op.add(&x, &z)?;
-                let z = layer.norms[2].forward(op, x.clone())?;
-                let z = layer.mlp.forward(op, z)?;
-                op.add(&x, &z)
-            })?;
+            x = op.with_scope(format!("layers/{i}"), |op| layer.forward(op, x, &attention))?;
         }
         let x = self.output_norm.forward(&mut op, x)?;
         graph.output("last_hidden_state", &x)?;
