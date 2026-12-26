@@ -1,6 +1,27 @@
 //! Actual task graph and its canonical decoder contract, shared by topology families.
 use crate::{Result, component::TensorBinding};
 use nxrt_ir::Graph;
+
+/// History contract for causal append layers. A full append bank may be
+/// entirely valid. Keeping all rows does not require a padding tensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppendHistory<'a> {
+    /// An unpadded task may retain a local suffix when all readers allow it.
+    AllowLocal,
+    /// Preserve all append rows, optionally supplying INT64 [batch,total]
+    /// key validity. Explicit masks follow the decoder's padding contract.
+    Full { mask_input: Option<&'a str> },
+}
+
+impl<'a> AppendHistory<'a> {
+    pub fn mask_input(self) -> Option<&'a str> {
+        match self {
+            Self::AllowLocal => None,
+            Self::Full { mask_input } => mask_input,
+        }
+    }
+}
+
 /// Task construction choices independent of original model facts and weights.
 #[derive(Clone, Copy, Debug)]
 pub struct TaskOptions {

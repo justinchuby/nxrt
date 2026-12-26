@@ -1206,7 +1206,7 @@ fn mamba2_nemotron_h_moe_and_falcon_h1_hybrids_execute() {
 
 /// Gemma 4 Edge (E2B/E4B style): Per-Layer Embeddings, layers 0 (SWA) and 1
 /// (global) with their own KV, and layers 2..3 sharing it.
-fn gemma4_edge_gguf() -> Vec<u8> {
+fn gemma4_edge_gguf(second_owner_local: bool) -> Vec<u8> {
     const V: usize = 16;
     const D: usize = 16;
     const H: usize = 2;
@@ -1230,10 +1230,11 @@ fn gemma4_edge_gguf() -> Vec<u8> {
     g.u32("gemma4.attention.key_length_swa", HD_SWA as u32);
     g.u32("gemma4.attention.value_length_swa", HD_SWA as u32);
     g.u32("gemma4.attention.sliding_window", 4);
-    // Layers 0 (SWA, own KV), 1 (Global, own KV), 2 (SWA -> shares layer 0), 3 (Global -> shares layer 1)
+    // Reader 2 is local and shares owner 0. Reader 3 is global and
+    // shares owner 1, which may itself read only a short window.
     g.bool_array(
         "gemma4.attention.sliding_window_pattern",
-        &[true, false, true, false],
+        &[true, second_owner_local, true, false],
     );
     g.f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6);
     g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
@@ -4260,7 +4261,7 @@ fn wave2c_gemma4_dense_moe_and_edge_ple_kv_sharing_execute() {
 
     // 3. Gemma 4 Edge (E2B/E4B style: Per-Layer Embeddings + KV-cache sharing across layers 2..3!)
     {
-        let bytes = gemma4_edge_gguf();
+        let bytes = gemma4_edge_gguf(false);
         let (_d, _p, _s, graph) = build_graph_from_gguf(&bytes);
         let mut kv_inputs = 0usize;
         for v in graph.inputs() {
@@ -4285,8 +4286,17 @@ fn wave2c_gemma4_dense_moe_and_edge_ple_kv_sharing_execute() {
 /// with another row's logits.
 #[test]
 fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
+    check_shared_readers(false);
+}
+
+#[test]
+fn global_reader_keeps_the_history_of_a_local_writer() {
+    check_shared_readers(true);
+}
+
+fn check_shared_readers(second_owner_local: bool) {
     const V: usize = 16;
-    let bytes = gemma4_edge_gguf();
+    let bytes = gemma4_edge_gguf(second_owner_local);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("model.gguf"), &bytes).unwrap();
     let policy = Arc::new(Mapping);
@@ -4310,15 +4320,25 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
         max_nodes: opts.max_nodes,
         max_inline_bytes: opts.max_inline_bytes,
     };
-    // Shared layers use external-cache lengths for both retained and padded KV.
-    for mask in [None, Some("attention_mask")] {
+    use nxrt_mobius::models::decoder::AppendHistory;
+    let mut full_reference = None;
+    let mut reference_logits = None::<Vec<f32>>;
+    for history in [
+        AppendHistory::AllowLocal,
+        AppendHistory::Full {
+            mask_input: Some("attention_mask"),
+        },
+        AppendHistory::Full { mask_input: None },
+    ] {
+        let mask = history.mask_input();
+        let retain_full = matches!(history, AppendHistory::Full { .. });
         let session = |indices: Option<&str>| {
             let built = module
-                .build_with_attention_mask_and_hybrid_extras(
+                .build_with_history_and_hybrid_extras(
                     opts.sequence_source,
                     limits,
                     indices,
-                    mask,
+                    history,
                     None,
                     false,
                     false,
@@ -4347,14 +4367,22 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
                 .node(built.graph.value(bank[0].unwrap()).producer().unwrap());
             assert_eq!(owner.op_type, "Attention");
             assert_eq!(&owner.outputs()[1..3], bank);
+            let global_bank = &built.decoder.state_groups[1];
+            assert_eq!(global_bank.name, "gemma4.1.kv");
+            assert_eq!(global_bank.update, Some(StateUpdate::Append));
             let group = &built.decoder.state_groups[0];
             assert_eq!(group.name, "gemma4.0.kv");
             assert_eq!(group.aliasing, StateAliasing::Forbidden);
             assert_eq!(group.ports.len(), bank.len());
-            let masked = mask.is_some();
+            assert_eq!(built.decoder.attention_mask_input.as_deref(), mask);
+            assert_eq!(owner.inputs()[3].is_some(), mask.is_some());
+            assert_eq!(
+                nodes.values().any(|n| n.op_type == "ReduceSum"),
+                mask.is_some()
+            );
             assert_eq!(
                 group.update,
-                Some(if masked {
+                Some(if retain_full {
                     StateUpdate::Append
                 } else {
                     StateUpdate::Replace
@@ -4369,11 +4397,11 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
                         built.graph.value(id).name.as_deref() == Some(port.output.as_str())
                     })
                     .unwrap();
-                if masked {
+                if retain_full {
                     assert_eq!(
                         Some(output),
                         raw,
-                        "masked owner feeds back its untrimmed bank"
+                        "full owner feeds back its untrimmed bank"
                     );
                 } else {
                     let trim = built
@@ -4542,6 +4570,31 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
             Some(&[0]),
         )
         .unwrap();
+        let mut logits = full_logits;
+        logits.extend(output(&full_names, &full_step, "logits").to_vec_f32());
+        if let Some(reference) = &reference_logits {
+            close(
+                &logits,
+                reference,
+                "prefill and decode across retention policies",
+            );
+        } else {
+            reference_logits = Some(logits);
+        }
+        if retain_full {
+            // The prompt exceeds the local window. Dropping an all-ones
+            // mask must preserve every feedback row across both calls.
+            let results = full_out
+                .iter()
+                .chain(&full_step)
+                .map(|t| (t.shape.clone(), t.to_vec_f32()))
+                .collect::<Vec<_>>();
+            if let Some(reference) = &full_reference {
+                assert_eq!(&results, reference);
+            } else {
+                full_reference = Some(results);
+            }
+        }
         close(
             &output(&pruned_names, &pruned_step, "logits").to_vec_f32(),
             &output(&full_names, &full_step, "logits").to_vec_f32(),

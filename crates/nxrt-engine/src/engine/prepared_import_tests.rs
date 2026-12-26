@@ -246,6 +246,32 @@ fn assert_prepared_tokenizer_is_owned_not_a_fake_artifact(
     }
 }
 
+fn assert_no_generated_key_mask(prepared: &PreparedModel) {
+    let abi = prepared
+        .inference_metadata()
+        .and_then(InferenceMetadata::decoder_io)
+        .unwrap();
+    assert_eq!(abi.attention_mask_input, None);
+    let graph = prepared.execution_graph(prepared.import().unwrap());
+    assert!(
+        !graph
+            .inputs()
+            .iter()
+            .any(|&id| graph.value(id).name.as_deref() == Some("attention_mask"))
+    );
+    let mut readers = 0;
+    for node in graph
+        .nodes()
+        .values()
+        .filter(|node| node.op_type == "Attention")
+    {
+        readers += 1;
+        assert_eq!(node.inputs()[3], None);
+        assert_eq!(node.attr("is_causal").and_then(|a| a.as_int()), Some(1));
+    }
+    assert!(readers > 0);
+}
+
 #[test]
 fn bare_gguf_engine_frontdoor_matches_scalar_logits_full_and_incremental_kv() {
     for (storage, dtype) in [
@@ -267,6 +293,7 @@ fn bare_gguf_engine_frontdoor_matches_scalar_logits_full_and_incremental_kv() {
             policy.gguf_import.kv_storage = storage;
         }
         let mut engine = Engine::from_dir(&path, policy).unwrap();
+        assert_no_generated_key_mask(engine._prepared_model.as_ref().unwrap());
         assert_prepared_tokenizer_is_owned_not_a_fake_artifact(
             &engine,
             &path,
@@ -1047,21 +1074,12 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
     );
 }
 
-#[test]
-fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
-    let source = tempfile::tempdir().unwrap();
-    let path = source.path().join("plugin.gguf");
-    std::fs::write(
-        &path,
-        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
-    )
-    .unwrap();
+fn host_plugin(directory: &std::path::Path) -> crate::NativeDecodeDevice {
     // Preparation proves the original source and placement without loading an
     // execution image. The actual selected plugin is validated at load time.
-    let library = source.path().join("plugin-image.dylib");
+    let library = directory.join("plugin-image.dylib");
     std::fs::write(&library, []).unwrap();
-    let mut policy = config();
-    policy.native_device = Some(crate::NativeDecodeDevice::Plugin {
+    crate::NativeDecodeDevice::Plugin {
         library,
         registration_name: None,
         session_options: Default::default(),
@@ -1075,7 +1093,20 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
                 step_workspace: nxrt_ep_api::CapacityRange::exact(1 << 20),
             },
         )),
-    });
+    }
+}
+
+#[test]
+fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("plugin.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )
+    .unwrap();
+    let mut policy = config();
+    policy.native_device = Some(host_plugin(source.path()));
     let options =
         LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cpu"));
     let selection = onnx_model_package::SelectionRequest {
@@ -1095,6 +1126,7 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
         Some(prepared.import().unwrap().device.clone()),
         policy.native_device
     );
+    assert_no_generated_key_mask(&prepared);
     prepared.validate_authority(&policy, None).unwrap();
     for change in 0..3 {
         let mut changed = policy.clone();
@@ -1371,8 +1403,19 @@ fn bare_gguf_explicit_cuda_fp16_contract_checks_real_lowered_roles() -> anyhow::
         oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
     )?;
     let source = GgufSourceSelection::exact(vec![path])?;
+    // Exercise the same explicit validity port without requiring a GPU.
+    // An unpadded Host import intentionally omits it.
+    let mut device = host_plugin(directory.path());
+    let crate::NativeDecodeDevice::Plugin {
+        dimension_overrides,
+        ..
+    } = &mut device
+    else {
+        unreachable!();
+    };
+    dimension_overrides.push(("attention_mask".into(), 0, 1));
     let config = EngineConfig {
-        native_device: Some(crate::NativeDecodeDevice::Cpu),
+        native_device: Some(device),
         context_limit: std::num::NonZeroUsize::new(12),
         ..Default::default()
     };
