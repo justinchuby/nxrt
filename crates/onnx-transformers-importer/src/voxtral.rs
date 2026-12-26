@@ -4,7 +4,7 @@ mod text;
 pub use realtime::{
     ImportedVoxtralRealtimeProjector, import_voxtral_realtime_audio_checkpoint,
     import_voxtral_realtime_encoder_checkpoint, import_voxtral_realtime_projector_checkpoint,
-    import_voxtral_realtime_stem_checkpoint,
+    import_voxtral_realtime_stem_checkpoint, import_voxtral_realtime_text_checkpoint,
 };
 pub use text::{ImportedVoxtralText, import_voxtral_text_checkpoint};
 
@@ -30,7 +30,7 @@ pub(crate) const REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("voxtral").with_explicit_component("import_voxtral_audio_checkpoint");
 pub(crate) const REALTIME_REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("voxtral_realtime")
-        .with_explicit_component("import_voxtral_realtime_projector_checkpoint");
+        .with_explicit_component("import_voxtral_realtime_audio_checkpoint");
 
 const PROJECTION_KEYS: [&str; 2] = ["linear_1.weight", "linear_2.weight"];
 
