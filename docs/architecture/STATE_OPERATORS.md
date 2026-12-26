@@ -1697,7 +1697,7 @@ Concrete shapes must agree with all declared symbols.
 |---|---|---|
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
-|`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Two Identity edges from that version|
+|`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Identity edges from that version. Flat graphs omit an unused V alias.|
 |`KVAttention(Q,S,mask?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional rank-four Boolean mask or FP32 additive bias. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
@@ -1860,12 +1860,21 @@ next ─ KVRead ─ K ─ Shape(axis 2) ─ Squeeze ─ Range(0,L,1) ─ Cast �
   └────────────────────────── KVAttention(Q, next, bias) ◀──────────────┘
 ```
 
-The FP32 bias costs `4 × Hq × L` bytes independently of batch and query
-count. This describes the bias alone. A tensor fallback may also materialize
-the history. Admission checks that the range uses this exact version's key
-axis, a fixed step and a [1,Hq,1,1] parameter. Tensor recognition follows
-the corresponding projected key through its Identity view. A matching
-length annotation on a different version cannot authorize this read.
+The CPU page reader folds this recipe into the score loop. It uses the
+query head's slope and the chronological key index, even inside a window.
+It adds the term after capping. The slope must be a finite inline FP32
+constant of shape [1,Hq,1,1] or [1,1,1,1]. Readers can share the recipe
+while applying their own visibility, scale and cap. The loop reads the
+visible K/V rows and keeps score scratch for one row. It needs neither
+a history export nor a [1,Hq,1,L] allocation.
+
+Admission ties the range to this exact version's key axis and a unit
+step. Tensor recognition also follows the projected key through its
+Identity view. An equal length on a different version proves nothing.
+An observable intermediate, a mapped slope or a provider lacking this
+rule keeps the tensor path available. There the FP32 bias costs
+`4 × Hq × L` bytes for distinct head slopes, independent of batch and
+query count. Materializing history can cost additional space.
 
 The [score tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs)
 compare two readers with different numerical rules against scalar evaluation.

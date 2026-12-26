@@ -47,6 +47,10 @@ enum Visibility {
 
 impl Visibility {
     fn resolve(region: &KvRowRegion) -> Result<(Self, KvAttentionOptions)> {
+        ensure!(
+            !region.has_key_bias(),
+            "the compiled replica cannot apply per-head key bias, use InvocationSession for this graph"
+        );
         let mut readers = region.attention_options();
         let mut options = readers
             .next()

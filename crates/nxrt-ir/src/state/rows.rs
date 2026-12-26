@@ -31,6 +31,7 @@ enum History {
 struct Reader {
     query: String,
     mask: Option<String>,
+    slopes: Option<Box<[f32]>>,
     options: KvAttentionOptions,
 }
 
@@ -42,6 +43,9 @@ pub struct KvQueryRow<'a> {
     pub options: KvAttentionOptions,
     /// One Boolean row shared by all tokens or one per query, in logical key order.
     pub mask: Option<&'a [u8]>,
+    /// One slope per query head, or a singleton broadcast. Add slope * j
+    /// after softcap, where j is the absolute key index in this version.
+    pub key_slopes: Option<&'a [f32]>,
 }
 
 /// A proven whole region. Inputs are FP32 rows and optional Bool masks, with the
@@ -108,6 +112,7 @@ impl KvRowRegion {
             g.outputs(),
             g.topological_order().ok()?,
             Vec::new(),
+            0,
         )
         // Standalone step callers have no store negotiation. Fixed chunks
         // are offered through the invocation partition only.
@@ -121,6 +126,7 @@ impl KvRowRegion {
         outputs: &[ValueId],
         nodes: Vec<NodeId>,
         fields: Vec<KvRowField>,
+        bias_nodes: usize,
     ) -> Option<Self> {
         let mut dynamic = false;
         let mut required_rows = None;
@@ -139,14 +145,22 @@ impl KvRowRegion {
                 },
                 reads @ ..,
             ] if past == root => (next, Some(step), reads),
-            [KvOp::Attention { .. }, ..] => (root, None, tail),
+            [KvOp::Attention { .. } | KvOp::Read { .. }, ..] => (root, None, tail),
             _ => return None,
         };
         let successor = step.map(|_| plan.source(*observed));
         let exports = successor.as_ref().map_or(&[][..], KvSource::ports);
-        if reads.is_empty()
+        let mut readers = 0;
+        for op in reads {
+            match op {
+                KvOp::Read { state, .. } if state == observed && bias_nodes != 0 => (),
+                KvOp::Attention { .. } => readers += 1,
+                _ => return None,
+            }
+        }
+        if readers == 0
             || !g.sparse_initializers().is_empty()
-            || outputs.len() != reads.len() + exports.len()
+            || outputs.len() != readers + exports.len()
             || !outputs.ends_with(exports)
         {
             return None;
@@ -187,11 +201,11 @@ impl KvRowRegion {
                 return None;
             }
         }
-        let mut queries = Vec::with_capacity(reads.len());
+        let mut queries = Vec::with_capacity(readers);
         let mut heads = None;
         let mut query_ports = HashSet::new();
         let mut mask_ports = HashSet::new();
-        for &output in &outputs[..reads.len()] {
+        for &output in &outputs[..readers] {
             let (query, mask, options) = reads.iter().find_map(|op| match op {
                 KvOp::Attention {
                     state,
@@ -210,8 +224,28 @@ impl KvRowRegion {
                 return None;
             }
             query_ports.insert(query);
-            let mask = if let Some(id) = mask {
-                // Head-specific masks and float bias retain the tensor path.
+            let h = g.value(query).tensor_shape()?[1].as_static()?;
+            let mut slopes = None;
+            let mask = if let Some(scale) = mask.and_then(|id| plan.key_scale(id)) {
+                // Only immutable inline parameters are available to this
+                // profile. Mapped and converted weights keep their tensor path.
+                let crate::WeightRef::Inline(w) = g.initializer(scale)? else {
+                    return None;
+                };
+                let [1, count, 1, 1] = w.dims[..] else {
+                    return None;
+                };
+                if (count != 1 && count != h) || w.data.len() != count.checked_mul(4)? {
+                    return None;
+                }
+                let values = crate::read_vec_le::<f32>(&w.data).ok()?;
+                if !values.iter().all(|x| x.is_finite()) {
+                    return None;
+                }
+                slopes = Some(values.into_boxed_slice());
+                None
+            } else if let Some(id) = mask {
+                // Other head-specific masks and float bias retain the tensor path.
                 let operand = g.value(id);
                 if !inputs.contains(&id)
                     || operand.tensor_dtype() != Some(DataType::Bool)
@@ -224,7 +258,6 @@ impl KvRowRegion {
             } else {
                 None
             };
-            let h = g.value(query).tensor_shape()?[1].as_static()?;
             if *heads.get_or_insert(h) != h {
                 return None;
             }
@@ -232,6 +265,7 @@ impl KvRowRegion {
                 query: name(query)?,
                 options,
                 mask,
+                slopes,
             });
         }
         // No other computation, captures, extra inputs or observable results.
@@ -241,8 +275,8 @@ impl KvRowRegion {
             Some(KvSource::Tensors([k, v])) if g.value(k).producer() == g.value(v).producer() => 0,
             Some(KvSource::Tensors(_)) => 2,
         };
-        let extents = reader_extents(g, &outputs[..reads.len()]);
-        if nodes.len() != append_nodes + reads.len() + extents.len()
+        let extents = reader_extents(g, &outputs[..readers]);
+        if nodes.len() != append_nodes + readers + extents.len() + bias_nodes
             || inputs.len()
                 != past.len() + step.map_or(0, |s| s.len()) + query_ports.len() + mask_ports.len()
         {
@@ -316,6 +350,12 @@ impl KvRowRegion {
     /// Providers must support each reader's rule in addition to explicit masks.
     pub fn attention_options(&self) -> impl Iterator<Item = KvAttentionOptions> + '_ {
         self.queries.iter().map(|q| q.options)
+    }
+
+    /// Decline the whole region if any reader's chronological key bias
+    /// cannot be applied in logical order.
+    pub fn has_key_bias(&self) -> bool {
+        self.queries.iter().any(|reader| reader.slopes.is_some())
     }
 
     pub fn mask_inputs(&self) -> usize {
@@ -512,6 +552,7 @@ impl KvRowRegion {
                     Ok(KvQueryRow {
                         values: row(&reader.query)?,
                         options: reader.options,
+                        key_slopes: reader.slopes.as_deref(),
                         mask,
                     })
                 })

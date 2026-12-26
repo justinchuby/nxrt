@@ -740,6 +740,7 @@ pub(super) fn read_paged_gqa(
                 0..sinks + (hi - lo),
                 cfg.scale,
                 cfg.softcap,
+                None,
                 SoftmaxExp::F64Intermediate,
                 // No head sink: this reference path models plain GQA, and
                 // `PagedGqaConfig` carries no sink term to forward. Keeping it

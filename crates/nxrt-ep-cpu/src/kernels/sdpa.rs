@@ -555,6 +555,7 @@ pub fn sdpa_decode_row_accessor<'a>(
         lo..hi,
         scale,
         softcap,
+        None,
         exp,
         head_sink,
         output,
@@ -575,6 +576,7 @@ pub fn try_sdpa_decode_row_accessor<'a, E>(
     positions: impl Iterator<Item = usize> + Clone,
     scale: f32,
     softcap: Option<f32>,
+    key_slope: Option<f32>,
     exp: SoftmaxExp,
     head_sink: Option<f32>,
     output: &mut [f32],
@@ -588,6 +590,9 @@ pub fn try_sdpa_decode_row_accessor<'a, E>(
         score *= scale;
         if let Some(softcap) = softcap {
             score = softcap * (score / softcap).tanh();
+        }
+        if let Some(slope) = key_slope {
+            score += slope * ks as f32;
         }
         scores.push(score);
     }
