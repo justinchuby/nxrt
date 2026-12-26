@@ -5,6 +5,7 @@ use nxrt_loader::WeightStore;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{num::NonZeroU64, sync::Arc};
 
+mod bundle;
 mod conformance;
 mod native;
 mod projection;

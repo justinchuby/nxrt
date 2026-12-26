@@ -1,5 +1,5 @@
 //! Graph-local state authoring. Execution and publication of state are caller-owned.
-pub use crate::builder::KvState;
+pub use crate::builder::{BundleField, BundleSpec, KvState, StateBundle};
 mod hidden;
 mod rng;
 pub(crate) mod rwkv;
