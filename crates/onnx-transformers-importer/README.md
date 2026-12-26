@@ -830,6 +830,11 @@ placeholder order; pass zero rows for text-only steps. The resulting
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,
 hidden]` in checkpoint dtype. It preserves streams and accepts a dynamic
 number of complete groups. The streaming encoder and its caches are separate.
+`import_voxtral_realtime_stem_checkpoint` runs the two causal convolutions
+with typed history feedback for one stream. Feed checkpoint-dtype
+`input_features` shaped `[1, mel_bins, pairs, 2]`; the last axis holds
+adjacent mel frames. Initialize the two histories to zero and replay their
+returned successors for the next chunk.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as

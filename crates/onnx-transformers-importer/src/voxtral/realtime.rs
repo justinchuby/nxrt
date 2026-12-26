@@ -1,13 +1,16 @@
 use super::{PROJECTION_KEYS, bind_projector, projector_activation, projector_prefix};
 use crate::{
-    CONFIG, ComponentArtifact, INDEX, ImportOptions, ShardIndex, bind_component,
+    CONFIG, ComponentArtifact, INDEX, ImportOptions, Roles, ShardIndex, bind_component,
     config::declared_dtype, open_checkpoint_weights, read_checkpoint_metadata, resolver,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::mel_transformer_encoder::projector::build_grouped_frame_projector;
+use nxrt_mobius::models::{
+    mel_transformer_encoder::projector::build_grouped_frame_projector,
+    streaming_mel_stem::{StreamingMelConvolution, build_streaming_mel_stem},
+};
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
@@ -28,6 +31,120 @@ struct Geometry {
     hidden_size: NonZeroUsize,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+    num_mel_bins: Option<NonZeroUsize>,
+}
+
+impl Config {
+    fn read(directory: &Path) -> Result<Self> {
+        let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+        ensure!(
+            resolver::checkpoint_identity(&bytes)?.model_type == "voxtral_realtime",
+            "Voxtral Realtime requires the original voxtral_realtime parent"
+        );
+        let cfg: Self = serde_json::from_slice(&bytes)
+            .context("read Voxtral Realtime's original audio and text geometry")?;
+        ensure!(
+            cfg.audio_config.model_type == "voxtral_realtime_encoder"
+                && cfg.text_config.model_type == "voxtral_realtime_text"
+                && cfg
+                    .architectures
+                    .as_deref()
+                    .is_none_or(|a| a == ["VoxtralRealtimeForConditionalGeneration"]
+                        || a == ["VoxtralRealtimeModel"]),
+            "Voxtral Realtime requires the original realtime encoder and text configs"
+        );
+        Ok(cfg)
+    }
+
+    fn dtype(&self) -> Result<Option<DataType>> {
+        Ok(declared_dtype(
+            self.audio_config.dtype.as_deref(),
+            self.audio_config.torch_dtype.as_deref(),
+        )?
+        .or(declared_dtype(
+            self.dtype.as_deref(),
+            self.torch_dtype.as_deref(),
+        )?))
+    }
+}
+
+/// Import Realtime's two causal stem convolutions with typed history feedback.
+/// Feed checkpoint-dtype `input_features` shaped `[1, mel_bins, pairs, 2]`.
+/// The output excludes the streaming Transformer and projector.
+pub fn import_voxtral_realtime_stem_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<(ComponentArtifact, Arc<WeightStore>)> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Voxtral Realtime stem does not take a text context_limit"
+    );
+    let cfg = Config::read(directory)?;
+    let mel_bins = cfg
+        .audio_config
+        .num_mel_bins
+        .unwrap_or(NonZeroUsize::new(128).unwrap())
+        .get();
+    let hidden = cfg.audio_config.hidden_size.get();
+    let prefix = |has: &mut dyn FnMut(&str) -> bool| -> Result<&'static str> {
+        let mut found = ["audio_tower.embedder.", "model.audio_tower.embedder."]
+            .into_iter()
+            .filter(|p| has(&format!("{p}conv1.weight")));
+        match (found.next(), found.next()) {
+            (Some(p), None) => Ok(p),
+            _ => anyhow::bail!(
+                "Voxtral Realtime stem needs exactly one original audio embedder namespace"
+            ),
+        }
+    };
+    let (source, name) = if directory
+        .join(INDEX)
+        .try_exists()
+        .context("inspect Voxtral Realtime SafeTensors index")?
+    {
+        let index: ShardIndex = serde_json::from_slice(&read_checkpoint_metadata(
+            directory,
+            INDEX,
+            64 * 1024 * 1024,
+        )?)
+        .context("read the original Voxtral Realtime SafeTensors index")?;
+        let name = prefix(&mut |key| index.weight_map.contains_key(key))?;
+        let keys = ["conv1.weight", "conv1.bias", "conv2.weight", "conv2.bias"]
+            .map(|key| format!("{name}{key}"));
+        (
+            index.open_selected(
+                directory,
+                keys.iter().map(String::as_str),
+                admission.clone(),
+            )?,
+            name,
+        )
+    } else {
+        let source = open_checkpoint_weights(directory, admission.clone())?;
+        let name = prefix(&mut |key| source.tensors().any(|(name, _)| name == key))?;
+        (source, name)
+    };
+    let mut roles = Roles::in_namespace(&source, name, "conv1.weight", cfg.dtype()?)?;
+    let dtype = roles.dtype;
+    let stages = [(1, mel_bins), (2, hidden)]
+        .into_iter()
+        .map(|(i, input)| {
+            Ok(StreamingMelConvolution {
+                weight: roles.take_parameter(&format!("conv{i}.weight"), &[hidden, input, 3])?,
+                bias: roles.take_parameter(&format!("conv{i}.bias"), &[hidden])?,
+                stride: i,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected Voxtral Realtime stem tensor {:?}; restore the original convolutions",
+        roles.source.keys().next()
+    );
+    let artifact = build_streaming_mel_stem(&stages, dtype, options.graph_limits)
+        .context("build the Voxtral Realtime causal mel stem with typed history")?;
+    bind_component("voxtral_realtime_stem", artifact, &source, admission)
 }
 
 pub struct ImportedVoxtralRealtimeProjector {
@@ -50,23 +167,7 @@ pub fn import_voxtral_realtime_projector_checkpoint(
         options.context_limit.is_none(),
         "Voxtral Realtime projector does not take a text context_limit"
     );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == "voxtral_realtime",
-        "Voxtral Realtime projector requires the original voxtral_realtime parent"
-    );
-    let cfg: Config = serde_json::from_slice(&bytes)
-        .context("read Voxtral Realtime's original audio and text projection geometry")?;
-    ensure!(
-        cfg.audio_config.model_type == "voxtral_realtime_encoder"
-            && cfg.text_config.model_type == "voxtral_realtime_text"
-            && cfg
-                .architectures
-                .as_deref()
-                .is_none_or(|a| a == ["VoxtralRealtimeForConditionalGeneration"]
-                    || a == ["VoxtralRealtimeModel"]),
-        "Voxtral Realtime projector requires the original realtime encoder and text configs"
-    );
+    let cfg = Config::read(directory)?;
     let group = cfg
         .downsample_factor
         .unwrap_or(NonZeroUsize::new(4).unwrap());
@@ -81,14 +182,7 @@ pub fn import_voxtral_realtime_projector_checkpoint(
         i64::try_from(output).is_ok(),
         "Voxtral Realtime text width must fit Int64"
     );
-    let dtype = declared_dtype(
-        cfg.audio_config.dtype.as_deref(),
-        cfg.audio_config.torch_dtype.as_deref(),
-    )?
-    .or(declared_dtype(
-        cfg.dtype.as_deref(),
-        cfg.torch_dtype.as_deref(),
-    )?);
+    let dtype = cfg.dtype()?;
     let text_dtype = declared_dtype(
         cfg.text_config.dtype.as_deref(),
         cfg.text_config.torch_dtype.as_deref(),
