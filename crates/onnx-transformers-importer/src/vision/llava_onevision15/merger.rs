@@ -1,6 +1,6 @@
 use super::*;
 use nxrt_mobius::{
-    models::grid_rotary_vision::patch_merger::{AxialPatchMerger, PatchNorm},
+    models::grid_rotary_vision::patch_merger::{AxialPatchMerger, LayerNormPlacement, PatchNorm},
     nn::Linear,
 };
 
@@ -82,6 +82,7 @@ impl MergerGeometry {
             scale: roles.take_parameter("ln_q.weight", &[hidden])?,
             bias: roles.take_parameter("ln_q.bias", &[hidden])?,
             epsilon: vision.layer_norm_eps.unwrap_or(1e-5),
+            placement: LayerNormPlacement::PerPatch,
         };
         let mut linear = |name, out| -> Result<_> {
             Ok(Linear::new(

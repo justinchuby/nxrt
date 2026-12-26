@@ -702,6 +702,11 @@ checkpoint with scalar patch geometry. Feed Float32 flattened complete
 patches in channel/time/height/width order. The graph returns
 `patch_embeddings` in checkpoint precision, before position addition,
 attention, and DeepStack merging.
+`import_cohere_compass_merger_checkpoint` takes grouped `patch_hidden_states`
+in checkpoint precision. Select `Final` to normalize each patch before
+flattening, or `DeepStack(slot)` to normalize the flattened group from a
+configured DeepStack tap. Both return `pooler_output` through the original
+biased GELU projection.
 
 `import_ovis25_vision_checkpoint` composes the released full-attention
 vision stack from prepared Float32 patches through `visual_tokens`.
