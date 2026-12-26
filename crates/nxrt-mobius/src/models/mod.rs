@@ -37,6 +37,7 @@ pub mod hifi_gan;
 pub mod hybrid;
 pub mod indexed_patch_projector;
 pub mod mobilenet;
+pub mod ordered_experts;
 pub mod patch_audio_encoder;
 pub mod patch_fold_vision;
 pub mod patch_merge_projector;

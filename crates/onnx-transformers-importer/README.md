@@ -780,6 +780,10 @@ and returns `ffn_output` before adding the residual or routed expert output.
 `import_step3p7_router_checkpoint` selects routed experts from normalized
 checkpoint-dtype `hidden_states`. It returns Int64 `selected_experts` and
 Float32 `routing_weights`; the bias affects selection but not mixture weights.
+`import_step3p7_experts_checkpoint` consumes those routing outputs and the same
+normalized states. The graph runs selected experts and accumulates contributions
+in expert-index order at checkpoint precision. It excludes the shared FFN
+and residual. Validate externally supplied routing with `validate_routes`.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as
