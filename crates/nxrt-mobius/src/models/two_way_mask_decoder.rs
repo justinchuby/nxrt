@@ -2,7 +2,7 @@
 
 use super::{
     absolute_seq2seq::{dimension, unsqueeze},
-    two_way_spatial_attention::{GuidanceInputs, SpatialFeedForward, TwoWaySpatialAttention},
+    two_way_spatial_attention::{SpatialFeedForward, TwoWayGuidance, TwoWaySpatialAttention},
 };
 use crate::{
     MobiusError, Result,
@@ -37,6 +37,15 @@ impl TwoWayMaskDecoder {
     }
 
     pub fn build_with_selection(&self, selection: MaskSelection, limits: Limits) -> Result<Graph> {
+        self.build_with_guidance(selection, TwoWayGuidance::default(), limits)
+    }
+
+    pub fn build_with_guidance(
+        &self,
+        selection: MaskSelection,
+        guidance: TwoWayGuidance,
+        limits: Limits,
+    ) -> Result<Graph> {
         let width = self.transformer.width.get();
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("two_way_mask_decoder");
@@ -58,7 +67,12 @@ impl TwoWayMaskDecoder {
             vec![batch, sets, rows, width.into()],
         )?;
         let [fine, middle] = self.skip_inputs(&mut graph, batch, None)?;
-        self.finish(graph, selection, [image, dense, pos, sparse, fine, middle])
+        self.finish_with_guidance(
+            graph,
+            selection,
+            [image, dense, pos, sparse, fine, middle],
+            guidance,
+        )
     }
 
     pub(super) fn skip_inputs(
@@ -101,9 +115,19 @@ impl TwoWayMaskDecoder {
 
     pub(super) fn finish(
         &self,
+        graph: GraphBuilder,
+        selection: MaskSelection,
+        inputs: [Value; 6],
+    ) -> Result<Graph> {
+        self.finish_with_guidance(graph, selection, inputs, TwoWayGuidance::default())
+    }
+
+    fn finish_with_guidance(
+        &self,
         mut graph: GraphBuilder,
         selection: MaskSelection,
         [image, dense, pos, sparse, fine, middle]: [Value; 6],
+        guidance: TwoWayGuidance,
     ) -> Result<Graph> {
         let c = i64::try_from(self.transformer.width.get())
             .ok()
@@ -121,6 +145,7 @@ impl TwoWayMaskDecoder {
                     "two-way mask decoder requires at least one mask hypernetwork".into(),
                 )
             })?;
+        let guidance = guidance.inputs(&mut graph, None, self.transformer.width.get().into())?;
         let mut op = graph.ops();
         let sparse_shape = op.shape(&sparse)?;
         let leading = slice(&mut op, &sparse_shape, 0, 0, 2)?;
@@ -163,7 +188,7 @@ impl TwoWayMaskDecoder {
         let pos = rows(&mut op, &pos)?;
         let [tokens, image] = op.with_scope("transformer", |op| {
             self.transformer
-                .forward(op, &tokens, &image, &pos, &GuidanceInputs::default())
+                .forward(op, &tokens, &image, &pos, &guidance)
         })?;
         let image = op.transpose(&image, &[0, 2, 1])?;
         let image_shape = concat(&mut op, &[Input::Ints(&[-1, c]), (&spatial).into()], 0)?;
