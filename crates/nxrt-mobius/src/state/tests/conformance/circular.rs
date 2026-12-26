@@ -387,3 +387,84 @@ fn indexed_recognition_requires_exact_paired_writes_and_a_full_bank() -> Result<
     assert!(recognize_kv(&wrong, &feedback).is_none());
     Ok(())
 }
+
+#[test]
+fn chunk_crossing_ring_end_keeps_both_causal_windows() -> Result<()> {
+    // P=4, W=3, U=2. The two queries jointly need four rows. An explicit
+    // bounded ring may overwrite 0 and 1 only because no reader needs them.
+    let mut g = builder();
+    let ring = g.indexed_kv_input(
+        "ring",
+        0,
+        KvSpec {
+            capacity: nz(4),
+            ..spec()
+        }
+        .circular_slots(),
+        StateAliasing::Forbidden,
+    )?;
+    let shape = vec![1.into(), 1.into(), 2.into(), 1.into()];
+    let q = g.input("q", DataType::Float32, shape.clone())?;
+    let k = g.input("k", DataType::Float32, shape.clone())?;
+    let v = g.input("v", DataType::Float32, shape)?;
+    let start = g.input("start", DataType::Int64, vec![1.into()])?;
+    let oldest = g.input("oldest", DataType::Int64, vec![1.into()])?;
+    let valid = g.input("valid", DataType::Int64, vec![1.into()])?;
+    let mask = g.kv_visibility_input("mask", &q, &ring)?;
+    let mut op = g.ops();
+    let next = op.kv_indexed_update(&ring, &k, &v, &start)?;
+    let y = op.kv_indexed_attention(
+        &q,
+        &next,
+        IndexedKvRead::Circular {
+            oldest: &oldest,
+            valid_lengths: &valid,
+        },
+        Some(&mask),
+    )?;
+    g.output("y", &y)?;
+    g.kv_output(&ring, &next)?;
+    let artifact = g.finish_component()?;
+    let mut recognized = InferenceSession::builder()
+        .device(DevicePreference::Cpu)
+        .build_kv_graph(
+            artifact.graph().clone(),
+            Arc::new(WeightStore::new()),
+            &artifact.kv_feedback()?,
+        )
+        .unwrap();
+    let mut plain = session(artifact.into_parts().0);
+
+    // Slots [1,2,3,0] become [5,2,3,4]. Read in logical order [2,3,4,5].
+    let inputs = [
+        ("past_state.0.key", &float(&[1, 1, 4, 1], &[1., 2., 3., 0.])),
+        (
+            "past_state.0.value",
+            &float(&[1, 1, 4, 1], &[3., 30., -3., 18.]),
+        ),
+        ("q", &float(&[1, 1, 2, 1], &[0., 0.])),
+        ("k", &float(&[1, 1, 2, 1], &[4., 5.])),
+        ("v", &float(&[1, 1, 2, 1], &[0., 12.])),
+        ("start", &int(&[1], &[3])),
+        ("oldest", &int(&[1], &[1])),
+        ("valid", &int(&[1], &[4])),
+        (
+            "mask",
+            &Tensor::from_raw(DataType::Bool, vec![1, 1, 2, 4], &[1, 1, 1, 0, 0, 1, 1, 1]).unwrap(),
+        ),
+    ];
+    for outputs in [
+        plain.run(&inputs).unwrap(),
+        recognized.run(&inputs).unwrap(),
+    ] {
+        assert_eq!(outputs[0].shape, [1, 1, 2, 1]);
+        let y = outputs[0].to_vec_f32();
+        assert!(
+            (y[0] - 9.).abs() < 2e-5 && (y[1] - 3.).abs() < 2e-5,
+            "{y:?}"
+        );
+        assert_eq!(outputs[1].to_vec_f32(), [5., 2., 3., 4.]);
+        assert_eq!(outputs[2].to_vec_f32(), [12., 30., -3., 0.]);
+    }
+    Ok(())
+}
