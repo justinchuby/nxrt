@@ -12,12 +12,19 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 
+#[derive(Clone, Copy)]
+pub enum PackedAttentionPrecision {
+    Source,
+    Float32,
+}
+
 pub(super) struct PackedAttention {
     pub width: usize,
     pub heads: usize,
     pub kv_heads: usize,
     pub dtype: DataType,
     pub group_ids: Option<Value>,
+    pub precision: PackedAttentionPrecision,
 }
 
 impl PackedAttention {
@@ -29,6 +36,19 @@ impl PackedAttention {
         sin: &Value,
         keep: &Value,
     ) -> Result<Value> {
+        let kv_width = self.kv_heads * (self.width / self.heads);
+        let parts = split_last(op, qkv, &[self.width, kv_width, kv_width])?;
+        self.forward_projected(op, [&parts[0], &parts[1], &parts[2]], cos, sin, keep)
+    }
+
+    pub(super) fn forward_projected(
+        &self,
+        op: &mut OpBuilder<'_>,
+        [q, k, v]: [&Value; 3],
+        cos: &Value,
+        sin: &Value,
+        keep: &Value,
+    ) -> Result<Value> {
         let head = self.width / self.heads;
         let (h, d, heads, kv_heads) = (
             dim(self.width)?,
@@ -36,8 +56,6 @@ impl PackedAttention {
             dim(self.heads)?,
             dim(self.kv_heads)?,
         );
-        let kv_width = self.kv_heads * head;
-        let parts = split_last(op, qkv, &[self.width, kv_width, kv_width])?;
         let rotate = |op: &mut OpBuilder<'_>, part: &Value, heads| {
             let z = unsqueeze(op, part, &[0])?;
             let z = Rotary::apply_phases(op, &z, cos, sin, heads, d, RotaryLayout::SplitHalves)?;
@@ -47,21 +65,25 @@ impl PackedAttention {
             let z = op.reshape_to(z, &[-1, heads, d])?;
             op.transpose(&z, &[1, 0, 2])
         };
-        let q = rotate(op, &parts[0], self.heads)?;
-        let k = rotate(op, &parts[1], self.kv_heads)?;
+        let q = rotate(op, q, self.heads)?;
+        let k = rotate(op, k, self.kv_heads)?;
         let q = to_heads(op, &q, heads)?;
         let mut k = to_heads(op, &k, kv_heads)?;
-        let mut v = to_heads(op, &parts[2], kv_heads)?;
+        let mut v = to_heads(op, v, kv_heads)?;
         if let Some(ids) = &self.group_ids {
             k = gather(op, &k, ids.into(), 0)?;
             v = gather(op, &v, ids.into(), 0)?;
         }
         let k = op.transpose(&k, &[0, 2, 1])?;
+        let score_dtype = match self.precision {
+            PackedAttentionPrecision::Source => self.dtype,
+            PackedAttentionPrecision::Float32 => F32,
+        };
         let score = op.matmul(&q, &k)?;
-        let score = round_source(op, score, self.dtype)?;
+        let score = round_source(op, score, score_dtype)?;
         let scale = (head as f64).sqrt().recip() as f32;
         let score = op.onnx("Mul", &[(&score).into(), scale.into()], &[])?;
-        let score = round_source(op, score, self.dtype)?;
+        let score = round_source(op, score, score_dtype)?;
         let score = op.onnx(
             "Where",
             &[keep.into(), (&score).into(), f32::NEG_INFINITY.into()],
@@ -72,7 +94,7 @@ impl PackedAttention {
             &[(&score).into()],
             &[("axis", Attribute::Int(-1))],
         )?;
-        let prob = round_source(op, prob, self.dtype)?;
+        let prob = round_source(op, prob, score_dtype)?;
         let y = op.matmul(&prob, &v)?;
         let y = round_source(op, y, self.dtype)?;
         let y = op.transpose(&y, &[1, 0, 2])?;
@@ -203,6 +225,7 @@ impl SegmentedAxialTower {
             kv_heads: self.kv_heads,
             dtype,
             group_ids,
+            precision: PackedAttentionPrecision::Source,
         };
         for (i, b) in self.blocks.iter().enumerate() {
             let keep = if b.windowed {

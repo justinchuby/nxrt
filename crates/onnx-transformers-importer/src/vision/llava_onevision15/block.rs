@@ -1,7 +1,10 @@
 use super::*;
 use nxrt_mobius::{
-    models::grid_rotary_vision::affine_frame_block::AffineFrameBlock,
-    nn::{LayerNorm, Linear},
+    models::grid_rotary_vision::{
+        affine_frame_block::{AffineFrameBlock, FrameQkv},
+        segmented::PackedAttentionPrecision,
+    },
+    nn::{Activation, LayerNorm, Linear},
 };
 
 const ROLES: [&str; 12] = [
@@ -103,11 +106,13 @@ pub(super) fn bind_block(
     };
     let block = AffineFrameBlock {
         attention_norm: norm(&mut roles, "norm1")?,
-        qkv: linear(&mut roles, "attn.qkv", width, triple)?,
+        qkv: FrameQkv::Fused(linear(&mut roles, "attn.qkv", width, triple)?),
         attention_out: linear(&mut roles, "attn.proj", width, width)?,
         ffn_norm: norm(&mut roles, "norm2")?,
         ffn_in: linear(&mut roles, "mlp.fc1", width, mlp)?,
         ffn_out: linear(&mut roles, "mlp.fc2", mlp, width)?,
+        activation: Activation::GeluErf,
+        attention_precision: PackedAttentionPrecision::Source,
         heads,
         dtype,
     };
