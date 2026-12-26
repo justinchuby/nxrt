@@ -269,6 +269,7 @@ fn check_engine_package(
         },
     )?;
     let metadata = serde_yaml::to_string(&serde_json::json!({
+        "schema_version": nxrt_metadata::SCHEMA_VERSION,
         "pipeline": { "workflow": workflow },
     }))?;
     std::fs::write(package.path().join("inference_metadata.yaml"), metadata)?;

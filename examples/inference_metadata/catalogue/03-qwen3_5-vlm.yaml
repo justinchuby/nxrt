@@ -1,5 +1,5 @@
 # Qwen3.5 VLM: vision encoder, embedding/projector, then text decoder.
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

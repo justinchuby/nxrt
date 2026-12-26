@@ -927,10 +927,12 @@ mod prepared_identity_tests {
         let directory = missing_directory(root.path());
         let tokenizer = Tokenizer::from_file(fixtures().join("tokenizer.json"))?;
         let graph = nxrt_ir::Graph::new();
-        let a_doc: serde_json::Value =
-            serde_json::from_str(r#"{"model":{"max_sequence_length":16,"vocab_size":32}}"#)?;
-        let b_doc: serde_json::Value =
-            serde_json::from_str(r#"{"model":{"vocab_size":32,"max_sequence_length":16}}"#)?;
+        let a_doc: serde_json::Value = serde_json::from_str(
+            r#"{"schema_version":"v2","model":{"max_sequence_length":16,"vocab_size":32}}"#,
+        )?;
+        let b_doc: serde_json::Value = serde_json::from_str(
+            r#"{"model":{"vocab_size":32,"max_sequence_length":16},"schema_version":"v2"}"#,
+        )?;
         let a_keyed = document_keyed(&a_doc);
         let b_keyed = document_keyed(&b_doc);
         let a: InferenceMetadata = serde_json::from_value(a_doc)?;

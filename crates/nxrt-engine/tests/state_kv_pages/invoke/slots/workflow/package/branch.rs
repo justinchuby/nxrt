@@ -6,7 +6,7 @@ use nxrt_engine::managed::ManagedWorkflowState;
 fn manifest() -> anyhow::Result<serde_json::Value> {
     Ok(serde_yaml::from_str(
         r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     inputs:

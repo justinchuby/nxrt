@@ -488,7 +488,7 @@ proposal boundaries.
 
 A recurrent binding that owns `target_hidden_input` must declare its one
 conditioning owner and the cold/reset initialization event explicitly. This new
-`conditioning` field requires `schema_version: v1.24` on the containing metadata
+`conditioning` field requires `schema_version: v2` on the containing metadata
 document; KV-only documents that omit it retain their original schema floor:
 
 ```yaml

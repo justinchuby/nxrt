@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Own the inference metadata wire revision, typed document defaults and pre-parse version gate. Keep extension and package-container revisions independent. A bare graph needs no document.
 - Describe prompt templates as package assets. Application protocols do not prescribe graph ports or generation algorithms.
 - Define one portable relative artifact path vocabulary for graph, tokenizer and weight declarations.
 - Derive session carriers from the compiled workflow’s resolved state plan once. Keep live values and publication outside metadata.

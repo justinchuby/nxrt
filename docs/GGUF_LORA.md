@@ -99,7 +99,7 @@ gates a binding's optional `factor_storage` pair; this is not another version
 of the external GGUF binary format or a second loader compatibility path:
 
 ```yaml
-schema_version: v1.20
+schema_version: v2
 # Within an explicitly bound GGUF artifact:
 bindings:
   - target: projection

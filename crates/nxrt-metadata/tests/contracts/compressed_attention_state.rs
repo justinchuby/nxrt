@@ -1,9 +1,8 @@
 use std::path::Path;
 
 use nxrt_metadata::{
-    CompressedRecordContract, CompressedRecordFormat, CompressionRatio, SUPPORTED_SCHEMA_VERSION,
-    StateKind, StatePortRole, StateUpdate, load_metadata_from_dir, parse_metadata,
-    parse_metadata_json,
+    CompressedRecordContract, CompressedRecordFormat, CompressionRatio, StateKind, StatePortRole,
+    StateUpdate, load_metadata_from_dir, parse_metadata, parse_metadata_json,
     state_plan::{StateCoordinateDomain, StateSemanticRole, resolve_state_plan},
     validate_metadata, version,
 };
@@ -29,7 +28,7 @@ fn fixture_value() -> serde_json::Value {
 
 fn compressed_document() -> serde_json::Value {
     serde_json::json!({
-        "schema_version": "v1",
+        "schema_version": "v2",
         "pipeline": {
             "workflow": {
                 "manifest": {},
@@ -182,8 +181,8 @@ fn matching_errors(metadata: &nxrt_metadata::InferenceMetadata, needle: &str) ->
 fn canonical_schedule_lowers_exact_21_20_compression() {
     let metadata = fixture();
     assert_eq!(
-        version::normalize(metadata.schema_version.as_deref()).unwrap(),
-        SUPPORTED_SCHEMA_VERSION
+        metadata.schema_version,
+        nxrt_metadata::schema::MetadataRevision::V2
     );
     validate_metadata(&metadata).expect("valid compressed state contract");
     let abi = metadata.decoder_io().expect("derived decoder ABI");
@@ -237,14 +236,14 @@ fn canonical_schedule_lowers_exact_21_20_compression() {
 }
 
 #[test]
-fn compressed_state_parses_in_v1_and_refuses_future_versions() {
+fn compressed_state_parses_in_v2_and_refuses_future_versions() {
     let current = fixture_document();
-    parse_metadata(&current, Some("yaml")).expect("v1 compressed state parses");
+    parse_metadata(&current, Some("yaml")).expect("v2 compressed state parses");
 
     let supported = version::SUPPORTED_SCHEMA_VERSION;
     let future_version = version::SchemaVersion::new(supported.major, supported.minor + 1);
     let future = current.replacen(
-        "schema_version: v1",
+        "schema_version: v2",
         &format!("schema_version: {future_version}"),
         1,
     );

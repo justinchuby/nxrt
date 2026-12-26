@@ -1,4 +1,4 @@
-//! Fluent, self-contained builder API for generating validated `v1` inference
+//! Fluent, self-contained builder API for generating validated `v2` inference
 //! metadata documents.
 //!
 //! Every document built through this module produces ordinary, explicit
@@ -9,23 +9,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
+use crate::MetadataError;
 use crate::schema::{
     AdapterServiceContract, BatchLayout, ComponentContract, ComponentImplementation,
     ComponentPorts, CompressedRecordContract, CompressedRecordFormat, CompressionRatio,
     CompressionRecurrence, GenerationContract, HardwareRequirements, InferenceMetadata,
     KeyedWeightFileSpec, LayerIndices, LiteralValue, MediaOutputContract, ModelCapabilities,
-    OutputStage, OwnershipLevel, PackageFacts, PaddedDimension, PipelineSpec, PortRole,
-    PreprocessingSpec, QuantizationIntent, RuntimeInputRole, ScalarValue, SemanticInputRole,
-    ServingServiceContract, ShapeRecurrence, SpeculativeContract, StateAliasing, StateKind,
-    StatePortAccess, StatePortAlias, StatePortRole, StatePortTemplate, StateQuantizationContract,
-    StateRecovery, StateReleaseBoundary, StateReuse, StateServiceContract, StateUpdate,
-    TaskProfile, TensorContract, TensorDimension, TensorStateGroup, WindowRetention, WorkflowCarry,
-    WorkflowComponent, WorkflowEmitMode, WorkflowInput, WorkflowInputSource,
-    WorkflowLoopTermination, WorkflowManifest, WorkflowOutput, WorkflowOutputFamily,
-    WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec, WorkflowStateCell,
-    WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy,
+    OpaqueStateBinding, OutputStage, OwnershipLevel, PackageFacts, PaddedDimension, PipelineSpec,
+    PortRole, PreprocessingSpec, QuantizationIntent, RuntimeInputRole, ScalarValue,
+    SemanticInputRole, ServingServiceContract, ShapeRecurrence, SpeculativeContract, StateAliasing,
+    StateGroupContract, StateKind, StatePortAccess, StatePortAlias, StatePortRole,
+    StatePortTemplate, StateQuantizationContract, StateReleaseBoundary, StateReuse,
+    StateServiceContract, StateUpdate, TaskProfile, TensorContract, TensorDimension,
+    TensorStateGroup, WindowRetention, WorkflowCarry, WorkflowComponent, WorkflowEmitMode,
+    WorkflowInput, WorkflowInputSource, WorkflowLoopTermination, WorkflowManifest, WorkflowOutput,
+    WorkflowOutputFamily, WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec,
+    WorkflowStateCell, WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy,
 };
-use crate::{MetadataError, SCHEMA_VERSION};
 
 /// Construct a fixed-extent tensor dimension.
 pub const fn dim_fixed(extent: i64) -> TensorDimension {
@@ -169,26 +169,19 @@ impl TensorStateGroupBuilder {
 
     fn new(kind: StateKind, layout: impl Into<String>, sequence_axis: Option<usize>) -> Self {
         Self {
-            group: TensorStateGroup {
-                retention: None,
-                extension: None,
-                reuse: StateReuse::default(),
-                recovery: StateRecovery::default(),
-                checkpoint: None,
-                binding: crate::schema::TensorStateBinding {
-                    kind,
-                    compression: None,
-                    sequence_axis,
-                    layout: layout.into(),
-                    logical_lengths: None,
-                    aliasing: StateAliasing::Forbidden,
-                    update: None,
-                    total_length: None,
-                    quantization: None,
-                    ports: BTreeMap::new(),
-                    port_templates: BTreeMap::new(),
-                },
-            },
+            group: TensorStateGroup::new(crate::schema::TensorStateBinding {
+                kind,
+                compression: None,
+                sequence_axis,
+                layout: layout.into(),
+                logical_lengths: None,
+                aliasing: StateAliasing::Forbidden,
+                update: None,
+                total_length: None,
+                quantization: None,
+                ports: BTreeMap::new(),
+                port_templates: BTreeMap::new(),
+            }),
         }
     }
 
@@ -911,6 +904,44 @@ impl WorkflowBuilder {
         self
     }
 
+    /// Bind opaque ports without introducing a serving loop or tensor feeds.
+    ///
+    /// ```
+    /// use nxrt_metadata::builder::{MetadataBuilder, WorkflowBuilder};
+    /// use nxrt_metadata::schema::{
+    ///     OpaquePortBinding, OpaqueStateBinding, OpaqueStateSlot, QualifiedOpaqueType,
+    ///     SlotInitializer, StateGroupContract,
+    /// };
+    ///
+    /// let history = OpaqueStateSlot {
+    ///     value_type: QualifiedOpaqueType { domain: "pkg.nxrt.state".into(), name: "KVCache".into() },
+    ///     initializer: SlotInitializer::Empty,
+    ///     bindings: [("step".into(), OpaquePortBinding {
+    ///         input: "past".into(), successor: Some("present".into()),
+    ///     })].into(),
+    /// };
+    /// let group = StateGroupContract::new(OpaqueStateBinding {
+    ///     slots: [("history".into(), history)].into(),
+    /// });
+    /// let workflow = WorkflowBuilder::new()
+    ///     .onnx_component("step", "step.onnx", Default::default())
+    ///     .slot_group("context", group)
+    ///     .invoke("step", Default::default(), Default::default())
+    ///     .build()?;
+    /// assert!(workflow.serving.is_none());
+    /// let document = MetadataBuilder::new().workflow(workflow).build()?;
+    /// # Ok::<(), nxrt_metadata::MetadataError>(())
+    /// ```
+    pub fn slot_group(
+        mut self,
+        name: impl Into<String>,
+        group: StateGroupContract<OpaqueStateBinding>,
+    ) -> Self {
+        self.spec.slot_groups.insert(name.into(), group);
+        self
+    }
+
+    /// Register explicit tensor state on the serving interface.
     pub fn state_group(mut self, name: impl Into<String>, group: TensorStateGroup) -> Self {
         let serving = self
             .spec
@@ -992,7 +1023,7 @@ impl WorkflowBuilder {
     }
 }
 
-/// Top-level fluent builder for a self-contained `v1` [`InferenceMetadata`]
+/// Top-level fluent builder for a self-contained `v2` [`InferenceMetadata`]
 /// document.
 #[derive(Debug, Clone)]
 pub struct MetadataBuilder {
@@ -1006,11 +1037,11 @@ impl Default for MetadataBuilder {
 }
 
 impl MetadataBuilder {
-    /// Start a new `v1` [`InferenceMetadata`] builder.
+    /// Start a new `v2` [`InferenceMetadata`] builder.
     pub fn new() -> Self {
-        let mut metadata = InferenceMetadata::default();
-        metadata.schema_version = Some(SCHEMA_VERSION.to_string());
-        Self { metadata }
+        Self {
+            metadata: InferenceMetadata::default(),
+        }
     }
 
     pub fn model(mut self, model: ModelCapabilities) -> Self {
@@ -1270,7 +1301,7 @@ mod tests {
             .expect("validates and serializes to YAML");
 
         // Verify the serialized document is completely self-contained and round-trips cleanly.
-        assert!(yaml.contains("schema_version: v1"), "{yaml}");
+        assert!(yaml.contains("schema_version: v2"), "{yaml}");
         assert!(yaml.contains("scope: invocation"), "{yaml}");
         assert!(yaml.contains("kind: sliding_attention"), "{yaml}");
         assert!(yaml.contains("window_size: 4096"), "{yaml}");
@@ -1346,7 +1377,7 @@ mod tests {
     #[test]
     fn minimal_state_quantization_parses_and_rejects_unknown_dtype() {
         let yaml = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     inputs:

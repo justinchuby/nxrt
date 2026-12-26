@@ -315,26 +315,6 @@ fn validate_resolved_metadata(
     metadata: &nxrt_metadata::InferenceMetadata,
     path: PathBuf,
 ) -> anyhow::Result<()> {
-    match nxrt_metadata::version::gate(metadata.schema_version.as_deref()) {
-        Ok(_) => {}
-        Err(nxrt_metadata::SchemaVersionError::Unsupported(source)) => {
-            let document = nxrt_metadata::SchemaDocumentContext::File(path.clone());
-            return Err(anyhow::Error::new(
-                NativeDecodeMetadataRefusal::UnsupportedSchema {
-                    path,
-                    source: source.with_document(document),
-                },
-            ));
-        }
-        Err(nxrt_metadata::SchemaVersionError::Invalid(reason)) => {
-            return Err(anyhow::Error::new(
-                NativeDecodeMetadataRefusal::InvalidContract {
-                    path,
-                    errors: vec![reason],
-                },
-            ));
-        }
-    }
     nxrt_metadata::validate_metadata(metadata).map_err(|errors| {
         anyhow::Error::new(NativeDecodeMetadataRefusal::InvalidContract {
             path: path.clone(),

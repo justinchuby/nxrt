@@ -841,7 +841,11 @@ async fn speech_native_committed_pcm_shutdown_drains_admitted_and_refuses_queued
         "worker cannot join while its admitted PCM turn is held"
     );
     assert!(
-        handle.engine.test_workers().reserve_stateless_turn().is_err(),
+        handle
+            .engine
+            .test_workers()
+            .reserve_stateless_turn()
+            .is_err(),
         "shutdown must withdraw new admission"
     );
     drop(release);
@@ -913,7 +917,7 @@ graph {
     let metadata_path = root.path().join("inference_metadata.yaml");
     let mut metadata: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["schema_version"] = serde_yaml::to_value("v1").unwrap();
+    metadata["schema_version"] = serde_yaml::to_value("v2").unwrap();
     metadata["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::to_value("commit_only").unwrap();
     metadata["pipeline"]["workflow"]["inputs"]["request.prompt_tokens"]["contract"]["batch_layout"] =

@@ -1,7 +1,7 @@
 use nxrt_metadata::{InferenceMetadata, validate_metadata};
 
 const AUDIO_WORKFLOW: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -72,7 +72,7 @@ fn pre_adapter_float_waveform_may_declare_api_boundary_resampling() {
 #[test]
 fn hierarchical_audio_workflow_admits_nested_frame_codebook_and_flow_loops() {
     let document = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

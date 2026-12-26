@@ -2,7 +2,7 @@ use nxrt_metadata::lowering::compile_workflow;
 use nxrt_metadata::{InferenceMetadata, WorkflowNode, validate_metadata};
 
 const ADAPTER_WORKFLOW: &str = r#"
-schema_version: v1
+schema_version: v2
 adapters:
   targets:
     kind: explicit
@@ -146,6 +146,7 @@ fn retired_artifact_hash_fields_are_rejected_as_unknown() {
         (
             "component",
             r#"
+schema_version: v2
 pipeline:
   workflow:
     components:
@@ -160,6 +161,7 @@ pipeline:
         (
             "tokenizer",
             r#"
+schema_version: v2
 package:
   tokenizer:
     algorithm: bpe
@@ -304,7 +306,7 @@ fn adapter_manifest_and_source_contracts_fail_loud() {
 fn minimal_workflow_document_is_valid() {
     let metadata: InferenceMetadata = serde_yaml::from_str(
         r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -326,7 +328,7 @@ pipeline:
 fn optional_input_presence_is_an_explicit_branch_predicate() {
     let metadata: InferenceMetadata = serde_yaml::from_str(
         r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -357,7 +359,7 @@ pipeline:
 fn optional_tensor_without_default_or_presence_is_rejected() {
     let metadata: InferenceMetadata = serde_yaml::from_str(
         r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -384,7 +386,7 @@ pipeline:
 fn optional_tensor_must_only_be_read_in_its_presence_branch() {
     let metadata: InferenceMetadata = serde_yaml::from_str(
         r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -420,7 +422,7 @@ pipeline:
 fn request_presence_rejects_roles_with_implicit_defaults() {
     let metadata: InferenceMetadata = serde_yaml::from_str(
         r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -455,16 +457,18 @@ fn execution_policy_is_not_package_metadata() {
         "kv_cache: { native_dtype: float16 }",
         "model: { runtime_configurable: { kv_cache: { dtype: [float16] } } }",
     ] {
-        let error = serde_yaml::from_str::<InferenceMetadata>(document).unwrap_err();
+        let document = format!("schema_version: v2\n{document}");
+        let error = serde_yaml::from_str::<InferenceMetadata>(&document).unwrap_err();
         assert!(
             error.to_string().contains("unknown field"),
             "{document}: {error}"
         );
     }
-    let missing = serde_yaml::from_str::<InferenceMetadata>("speculative: {}").unwrap_err();
+    let missing = serde_yaml::from_str::<InferenceMetadata>("schema_version: v2\nspeculative: {}")
+        .unwrap_err();
     assert!(missing.to_string().contains("missing field"), "{missing}");
     let pipeline = serde_yaml::from_str::<InferenceMetadata>(
-        "pipeline: { strategy: { kind: autoregressive }, phases: {} }",
+        "schema_version: v2\npipeline: { strategy: { kind: autoregressive }, phases: {} }",
     )
     .unwrap_err()
     .to_string();
@@ -482,6 +486,7 @@ fn serialized_compiler_bookkeeping_is_rejected() {
     ] {
         let document = format!(
             r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {{}}
@@ -501,6 +506,7 @@ fn emit_valid_length_requires_integer_scalar_or_vector() {
     fn errors(dtype: &str, shape: &str) -> Vec<String> {
         let metadata: InferenceMetadata = serde_yaml::from_str(&format!(
             r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {{}}
@@ -550,6 +556,7 @@ fn row_wise_emit_requires_a_request_aligned_batch_layout() {
     fn validate(batch_layout: &str, extra: &str) -> Result<(), Vec<String>> {
         let metadata: InferenceMetadata = serde_yaml::from_str(&format!(
             r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {{}}
@@ -629,6 +636,7 @@ fn removed_row_identity_fields_are_rejected_fail_closed() {
     ] {
         let document = format!(
             r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {{}}
@@ -662,6 +670,7 @@ pipeline:
     ] {
         let document = format!(
             r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {{}}
@@ -683,6 +692,7 @@ pipeline:
 fn nested_control_loops_preserve_the_request_aligned_emit() {
     let metadata: InferenceMetadata = serde_yaml::from_str(
         r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -846,6 +856,7 @@ pipeline:
 fn advisory_state_may_be_session_scoped_but_is_not_semantic() {
     let metadata: InferenceMetadata = serde_yaml::from_str(
         r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -880,6 +891,7 @@ pipeline:
 fn state_service_declares_semantics_not_allocator_policy() {
     let metadata: InferenceMetadata = serde_yaml::from_str(
         r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -1013,6 +1025,7 @@ pipeline:
 fn versioned_adapter_contract_rejects_unknown_action() {
     let metadata: InferenceMetadata = serde_yaml::from_str(
         r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:

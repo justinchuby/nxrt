@@ -16,7 +16,7 @@ pure-Rust Native CPU backend in milliseconds:
 - window_gate.onnx        : Overlapping streaming audio window ring buffer & trigger
 - dit_step.onnx           : Flow-matching DiT step conditioned on music tokens + text_cond + step
 - audio_decoder.onnx      : EAR-VAE2 SnakeBeta + ConvTranspose 48 kHz stereo PCM decoder
-- inference_metadata.yaml : Unified v1 metadata with compact port_templates, state_groups,
+- inference_metadata.yaml : Unified v2 metadata with compact port_templates, state_groups,
                             carried_groups, and an advisory DSpark extension
 """
 
@@ -522,7 +522,7 @@ def _rename_graph_io(proto: onnx.ModelProto, in_names: list[str], out_names: lis
 
 
 def write_metadata(out_dir: Path) -> None:
-    yaml = f"""schema_version: v1
+    yaml = f"""schema_version: v2
 hardware_requirements:
   weight_memory_mb: 1.0
   max_activation_memory_mb: 4.0

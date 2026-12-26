@@ -2274,10 +2274,9 @@ fn bare_gguf_prepared_metadata_declares_real_graph_without_fake_file_weights() {
         Engine::prepare_model_source(&path, &config(), None, ModelLoadControl::uncancelled())
             .unwrap();
     let metadata = prepared.inference_metadata().unwrap();
-    let expected_schema = nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string();
     assert_eq!(
-        metadata.schema_version.as_deref(),
-        Some(expected_schema.as_str())
+        metadata.schema_version,
+        nxrt_metadata::schema::MetadataRevision::V2
     );
     let workflow = &metadata.pipeline.as_ref().unwrap().workflow;
     assert_eq!(
@@ -3604,7 +3603,7 @@ fn paired_host_admits_full_preprocessing_but_bare_core_still_refuses_its_extensi
             pipeline.workflow.clone(),
             pipeline.additional_workflows.clone(),
             imported.metadata.preprocessing.clone(),
-            imported.metadata.schema_version.clone(),
+            imported.metadata.schema_version,
         )
     };
     let before = public_facts();

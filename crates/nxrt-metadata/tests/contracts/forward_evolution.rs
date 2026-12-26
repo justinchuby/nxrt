@@ -11,7 +11,7 @@
 //! - Typed `StateGroupExtension` and
 //!   `SpeculativeProposalExecution::Extension` enforce namespaced identifiers
 //!   and fail closed unless admitted.
-//! - Future core `schema_version` (`v1.1`, `v2.0`) fails before `serde` with a
+//! - Future core `schema_version` (`v2.1`, `v3.0`) fails before `serde` with a
 //!   typed `UnsupportedSchemaVersion` refusal rather than a misleading unknown
 //!   field error.
 
@@ -24,7 +24,7 @@ use nxrt_metadata::{
 };
 
 const BASE_ENCODER: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     inputs:
@@ -245,7 +245,7 @@ profiles:
 #[test]
 fn state_group_and_speculative_extension_variants_fail_closed_unless_admitted() {
     let yaml = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     inputs:
@@ -384,7 +384,7 @@ speculative:
 
 #[test]
 fn future_schema_versions_fail_before_serde_with_typed_refusal() {
-    for future in ["v1.1", "v2", "v2.0"] {
+    for future in ["v2.1", "v3", "v3.0"] {
         let doc = format!("schema_version: \"{future}\"\nfuture_core_section: {{ x: 1 }}\n");
         let err = parse_metadata(&doc, Some("yaml")).expect_err("future schema must fail");
         assert!(

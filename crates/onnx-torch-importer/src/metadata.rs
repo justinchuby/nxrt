@@ -404,7 +404,6 @@ pub(crate) fn declare_inference_metadata(
     };
 
     let mut metadata = InferenceMetadata::default();
-    metadata.schema_version = Some(nxrt_metadata::SCHEMA_VERSION.to_string());
     metadata.pipeline = Some(PipelineSpec {
         workflow,
         additional_workflows: BTreeMap::new(),

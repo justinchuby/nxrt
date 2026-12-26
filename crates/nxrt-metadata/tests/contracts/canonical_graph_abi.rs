@@ -197,7 +197,7 @@ fn a_package_declaring_the_retired_block_is_refused() {
     let path = directory.path().join("inference_metadata.yaml");
     std::fs::write(
         &path,
-        "model:\n  max_sequence_length: 16\n  io:\n    token_input: input_ids\n    \
+        "schema_version: v2\nmodel:\n  max_sequence_length: 16\n  io:\n    token_input: input_ids\n    \
          logits_output: logits\n",
     )
     .expect("write");

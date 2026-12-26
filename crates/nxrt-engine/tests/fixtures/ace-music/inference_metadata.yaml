@@ -1,4 +1,4 @@
-schema_version: v1
+schema_version: v2
 hardware_requirements:
   weight_memory_mb: 0.00022125244140625
   max_activation_memory_mb: 16

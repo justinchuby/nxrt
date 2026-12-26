@@ -2943,7 +2943,7 @@ mod resolved_initializer_tests {
         let error = crate::validate_pipeline_spec(&invalid).unwrap_err();
         assert!(error.to_string().contains("sequence_axis"), "{error}");
         crate::validate_pipeline_spec(&spec).unwrap();
-        let doc = serde_json::json!({"schema_version":"v1","pipeline":{"workflow":serde_json::to_value(&workflow).unwrap()}});
+        let doc = serde_json::json!({"schema_version":"v2","pipeline":{"workflow":serde_json::to_value(&workflow).unwrap()}});
         crate::parse_metadata_json(&doc).unwrap();
         let abi = crate::decoder_abi::decoder_abi(&workflow, "decoder").unwrap();
         let port = abi

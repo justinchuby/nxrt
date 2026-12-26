@@ -1,3 +1,4 @@
+schema_version: v2
 # Canonical single-decoder package.
 #
 # The graph ABI is declared where every package declares it: the workflow's

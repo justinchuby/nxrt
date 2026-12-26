@@ -36,7 +36,7 @@ fn assert_reports(document: &str, expected: &str) {
 /// extents its artifact was built for, and bounds what one call materializes on
 /// the dimension the rows differ in.
 const PADDED_VISION_ENCODER: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -107,7 +107,7 @@ pipeline:
 /// concatenated onto one item axis and one ownership level maps each item back
 /// to the row that asked for it.
 const PACKED_VISION_ENCODER: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -543,7 +543,7 @@ fn a_row_scoped_valid_lengths_companion_rejects_the_wrong_request_axis() {
 fn a_broadcast_valid_lengths_companion_has_no_request_axis_to_follow() {
     let metadata = parse(
         r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -1086,7 +1086,7 @@ fn pixel_programs_can_emit_the_offsets_and_owner_of_a_packed_batch() {
 /// that run back into rows. Both companions are its own outputs, so the level
 /// they describe is one the preprocessor produced.
 const PACKED_PIXEL_PROGRAM: &str = r#"
-schema_version: v1
+schema_version: v2
 preprocessing:
   image:
     transforms:
@@ -1205,7 +1205,7 @@ fn a_packing_preprocessor_produces_the_companions_it_describes() {
 /// capacity pins the spatial extents in the same list that would pin a temporal
 /// one.
 const PADDED_VIDEO_ENCODER: &str = r#"
-schema_version: v1
+schema_version: v2
 preprocessing:
   video:
     transforms:
@@ -1462,7 +1462,7 @@ fn a_pinned_temporal_extent_is_not_also_an_ownership_level() {
 ///
 /// Three kinds of raggedness, three dimensions of one contract, no two competing.
 const NESTED_VIDEO_ENCODER: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -1604,7 +1604,7 @@ pipeline:
 /// whatever number of clips it happens to carry, and a request-aligned tensor
 /// would have to pad that away — which is the cost packing exists to avoid.
 const FIXED_FRAME_VIDEO_ENCODER: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -1943,7 +1943,7 @@ fn every_nested_level_is_budgeted() {
 /// A serving workflow that hands a packed result back to its caller, together
 /// with the companions that make it splittable.
 const PACKED_EMIT_WORKFLOW: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -2160,7 +2160,7 @@ fn an_emit_axis_must_be_an_axis_the_value_has() {
 /// latent appended along its final axis, which is what the default already
 /// meant, stated the only way the schema then had — by saying nothing.
 const LEGACY_TRAJECTORY_APPEND: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -2228,7 +2228,7 @@ fn an_axis_a_value_does_not_have_is_wrong_at_every_version() {
 /// request, `max_tiles` slots in each, and `tile_lengths` saying how many of
 /// those slots hold a real tile.
 const PADDED_EMIT_WORKFLOW: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -2561,10 +2561,9 @@ fn a_length_needs_no_rebasing_and_so_is_the_plainest_companion_of_the_three() {
 /// The flat spelling `token_packed` carried before ownership became a chain.
 ///
 /// A packed axis used to state one `offsets` and one `owner` directly on the
-/// layout, which could say only that items sat in rows. It is a valid v1.0
-/// document, and it does not load.
+/// layout. The current reader rejects this spelling with a migration hint.
 const FLAT_TOKEN_PACKED: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -2629,24 +2628,13 @@ fn the_refusal_says_where_in_the_document_to_look() {
 }
 
 #[test]
-fn declaring_the_old_version_does_not_buy_back_the_old_spelling() {
-    // A version gates what a document must *say*, never what a document may say
-    // wrongly — and after the reshape the flat pair says nothing this crate
-    // reads. `v1` is the version this document was legitimately written
-    // against, and it is refused all the same, because being refused with an
-    // explanation is the honest outcome and loading as something unintended is
-    // not.
-    for version in ["v1", "\"1.0\"", "v1.0"] {
-        let document = FLAT_TOKEN_PACKED.replace(
-            "schema_version: v1\n",
-            &format!("schema_version: {version}\n"),
-        );
-        let message = gated_error(&document);
-        assert!(
-            message.contains("retired flat spelling of ownership"),
-            "declaring {version} must not resurrect the flat pair, got: {message}"
-        );
-    }
+fn retired_revision_takes_precedence_over_retired_fields() {
+    let document = FLAT_TOKEN_PACKED.replace("schema_version: v2\n", "schema_version: v1\n");
+    let message = gated_error(&document);
+    assert!(
+        message.contains("unsupported schema version v1"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -2697,17 +2685,17 @@ fn the_recognizer_reaches_packed_layouts_and_nothing_else() {
 #[test]
 fn a_document_from_a_version_this_build_cannot_read_is_refused_for_that() {
     // The flat pair is a reshape inside the v1 line, so refusing it presumes the
-    // document belongs to that line. A v2 document is refused for being v2 — a
-    // reader that has never seen v2 has no standing to say what a spelling means
+    // document belongs to that line. A v3 document is refused for being v3 — a
+    // reader that has never seen v3 has no standing to say what a spelling means
     // there, and "upgrade the runtime" is the only true remedy it can offer.
-    let document = FLAT_TOKEN_PACKED.replace("schema_version: v1\n", "schema_version: v2.0\n");
+    let document = FLAT_TOKEN_PACKED.replace("schema_version: v2\n", "schema_version: v3.0\n");
     let message = gated_error(&document);
     assert!(
         !message.contains("retired flat spelling of ownership"),
         "a future version must not be lectured about a v1 migration, got: {message}"
     );
     assert!(
-        message.contains("v2.0"),
+        message.contains("v3.0"),
         "the refusal must name the version it cannot read, got: {message}"
     );
 }
@@ -2716,7 +2704,7 @@ fn a_document_from_a_version_this_build_cannot_read_is_refused_for_that() {
 fn retired_profile_batch_invariance_explains_the_component_contract_migration() {
     let message = gated_error(
         r#"
-schema_version: v1
+schema_version: v2
 profiles:
   embedding:
     kind: embedding
@@ -2735,7 +2723,7 @@ profiles:
 fn retired_model_batching_hint_explains_derived_feasibility_and_policy() {
     let message = gated_error(
         r#"
-schema_version: v1
+schema_version: v2
 model:
   runtime_configurable:
     continuous_batching: true
@@ -2752,9 +2740,9 @@ model:
 #[test]
 fn retired_continuous_batching_capability_is_not_a_correctness_requirement() {
     for document in [
-        "schema_version: v1\nrequired_capabilities: [continuous_batching]\n",
+        "schema_version: v2\nrequired_capabilities: [continuous_batching]\n",
         r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest:

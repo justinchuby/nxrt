@@ -1,4 +1,4 @@
-//! Unified `v1` schema version and output-protocol invariants.
+//! Unified `v2` schema version and output-protocol invariants.
 
 use nxrt_metadata::{
     MetadataError, SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS,
@@ -8,59 +8,102 @@ use nxrt_metadata::{
 
 const PLAIN: &str = "model:\n  vocab_size: 32000\n";
 
-fn with_version(document: &str, spelling: Option<&str>) -> String {
-    match spelling {
-        Some(spelling) => format!("schema_version: \"{spelling}\"\n{document}"),
-        None => document.to_string(),
+#[test]
+fn legacy_revisions_are_refused_before_field_migrations() {
+    for spelling in ["v1", "1", "1.0", "v1.0"] {
+        let document = format!("schema_version: \"{spelling}\"\nmodel:\n  io: {{}}\n");
+        let error = parse_metadata(&document, Some("yaml")).unwrap_err();
+        let MetadataError::UnsupportedSchema(unsupported) = error else {
+            panic!("expected typed version refusal for {spelling}, got {error:?}");
+        };
+        assert_eq!(unsupported.observed, SchemaVersion::new(1, 0));
+        assert!(unsupported.to_string().contains("Rebuild"));
     }
 }
 
 #[test]
-fn every_v1_spelling_loads_and_normalizes_to_supported_version() {
-    for spelling in [None, Some("v1"), Some("1"), Some("1.0"), Some("v1.0")] {
-        let document = with_version(PLAIN, spelling);
-        let metadata = parse_metadata(&document, Some("yaml"))
-            .unwrap_or_else(|error| panic!("{spelling:?} must load: {error}"));
-        validate_metadata(&metadata).expect("plain v1 metadata validates");
-        assert_eq!(
-            version::normalize(metadata.schema_version.as_deref()).unwrap(),
-            SUPPORTED_SCHEMA_VERSION
-        );
+fn json_and_file_readers_preserve_revision_and_source() {
+    let doc = serde_json::json!({"schema_version": "v1", "tokens": {}});
+    let encoded = doc.to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inference_metadata.json");
+    std::fs::write(&path, &encoded).unwrap();
+    for (result, source) in [
+        (
+            nxrt_metadata::parse_metadata_json(&doc),
+            SchemaDocumentContext::InMemory,
+        ),
+        (
+            parse_metadata(&encoded, Some("json")),
+            SchemaDocumentContext::InMemory,
+        ),
+        (
+            nxrt_metadata::load_metadata(&path),
+            SchemaDocumentContext::File(path),
+        ),
+    ] {
+        let Err(MetadataError::UnsupportedSchema(error)) = result else {
+            panic!("expected a typed refusal for {source:?}");
+        };
+        assert_eq!(error.document, source);
+        assert_eq!(error.observed, SchemaVersion::new(1, 0));
+        assert!(error.to_string().contains(SCHEMA_VERSION));
     }
+}
+
+#[test]
+fn only_new_typed_documents_default_to_the_current_revision() {
+    for document in [PLAIN, "schema_version: null\n", "schema_version: v2.0\n"] {
+        let error = parse_metadata(document, Some("yaml"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("schema_version") && error.contains("v2"),
+            "{error}"
+        );
+        assert!(serde_yaml::from_str::<nxrt_metadata::InferenceMetadata>(document).is_err());
+    }
+    let metadata = nxrt_metadata::InferenceMetadata::default();
+    let json = serde_json::to_string(&metadata).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()["schema_version"],
+        SCHEMA_VERSION
+    );
+    parse_metadata(&json, Some("json")).unwrap();
 }
 
 #[test]
 fn emitter_constant_matches_supported_version() {
-    assert_eq!(SCHEMA_VERSION, "v1");
+    assert_eq!(SCHEMA_VERSION, "v2");
     assert_eq!(
         version::normalize(Some(SCHEMA_VERSION)).unwrap(),
         SUPPORTED_SCHEMA_VERSION
     );
-    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.0");
+    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v2.0");
 }
 
 #[test]
 fn newer_minor_and_major_versions_are_refused_before_serde() {
-    let newer_minor = format!("schema_version: \"v1.1\"\nfuture_field: true\n{PLAIN}");
-    let error = parse_metadata(&newer_minor, Some("yaml")).expect_err("v1.1 is unsupported");
+    let newer_minor = format!("schema_version: \"v2.1\"\nfuture_field: true\n{PLAIN}");
+    let error = parse_metadata(&newer_minor, Some("yaml")).expect_err("v2.1 is unsupported");
     let MetadataError::UnsupportedSchema(unsupported) = &error else {
         panic!("expected UnsupportedSchema, got {error:?}");
     };
     assert_eq!(unsupported.family, SchemaFamily::InferenceMetadata);
-    assert_eq!(unsupported.observed, SchemaVersion::new(1, 1));
+    assert_eq!(unsupported.observed, SchemaVersion::new(2, 1));
     assert_eq!(unsupported.supported, SUPPORTED_SCHEMA_VERSIONS);
     assert_eq!(unsupported.document, SchemaDocumentContext::InMemory);
     assert!(!error.to_string().contains("unknown field"), "{error}");
 
-    let newer_major = format!("schema_version: \"v2.0\"\nfuture_field: true\n{PLAIN}");
-    let error = parse_metadata(&newer_major, Some("yaml")).expect_err("v2.0 is unsupported");
+    let newer_major = format!("schema_version: \"v3.0\"\nfuture_field: true\n{PLAIN}");
+    let error = parse_metadata(&newer_major, Some("yaml")).expect_err("v3.0 is unsupported");
     assert!(matches!(error, MetadataError::UnsupportedSchema(_)));
 }
 
 #[test]
 fn output_family_defaults_to_materialized_and_enforces_legal_emit_modes() {
     let yaml = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -104,7 +147,7 @@ pipeline:
 #[test]
 fn provisional_revisions_require_revision_family_on_all_outputs() {
     let yaml = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -128,9 +171,9 @@ pipeline:
 }
 
 #[test]
-fn world_model_video_and_action_roles_validate_in_v1() {
+fn world_model_video_and_action_roles_validate_in_v2() {
     let yaml = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

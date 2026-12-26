@@ -11,7 +11,7 @@ use nxrt_metadata::{InferenceMetadata, validate_metadata};
 fn document(state: &str) -> String {
     format!(
         r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {{}}

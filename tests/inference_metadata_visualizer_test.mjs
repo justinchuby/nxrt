@@ -33,8 +33,8 @@ test("is a single page with one integrity-pinned CDN dependency and license noti
 });
 
 test("parses JSON and YAML and preserves falsy and empty values", () => {
-  const json = H.parseMetadata('{"schema_version":"v1","n":null,"f":false,"z":0,"s":"","o":{},"a":[]}');
-  const yaml = H.parseMetadata("schema_version: v1\nf: false\nz: 0\ns: ''\no: {}\na: []\n");
+  const json = H.parseMetadata('{"schema_version":"v2","n":null,"f":false,"z":0,"s":"","o":{},"a":[]}');
+  const yaml = H.parseMetadata("schema_version: v2\nf: false\nz: 0\ns: ''\no: {}\na: []\n");
   for (const value of [json, yaml]) {
     assert.equal(value.f, false); assert.equal(value.z, 0); assert.equal(value.s, "");
     assert.deepEqual(Object.keys(value.o), []); assert.equal(value.a.length, 0);
@@ -43,7 +43,7 @@ test("parses JSON and YAML and preserves falsy and empty values", () => {
 });
 
 test("recursive leaf accounting is complete and includes unknown future fields", () => {
-  const value = H.parseMetadata("schema_version: v1\nknown: [1, null]\nfuture:\n  flag: false\n  empty: {}\n");
+  const value = H.parseMetadata("schema_version: v2\nknown: [1, null]\nfuture:\n  flag: false\n  empty: {}\n");
   const leaves = H.enumerateLeaves(value);
   assert.deepEqual([...leaves.map(x => x.path)], [
     "$.schema_version", "$.known[0]", "$.known[1]", "$.future.flag", "$.future.empty"
@@ -51,15 +51,22 @@ test("recursive leaf accounting is complete and includes unknown future fields",
   assert.equal(new Set(leaves.map(x => x.path)).size, leaves.length);
 });
 
+test("diagnostics require the same core revision as the reader", () => {
+  for (const doc of [{}, {schema_version: "v1"}, {schema_version: null}]) {
+    assert.ok(H.diagnostics(doc).some(x => x.path === "$.schema_version" && x.message.includes("v2")));
+  }
+  assert.ok(!H.diagnostics({schema_version: "v2"}).some(x => x.path === "$.schema_version"));
+});
+
 test("YAML aliases cannot make recursive coverage loop forever", () => {
-  const value = H.parseMetadata("schema_version: v1\nnode: &node\n  name: shared\n  self: *node\n");
+  const value = H.parseMetadata("schema_version: v2\nnode: &node\n  name: shared\n  self: *node\n");
   const leaves = H.enumerateLeaves(value);
   assert.ok(leaves.some(x => x.kind === "reference"));
   assert.ok(leaves.length < 10);
 });
 
 test("loops produce safe structural Mermaid and nested timeline data", () => {
-  const value = H.parseMetadata("schema_version: v1\npipeline:\n  workflow:\n    steps:\n      - kind: loop\n        steps:\n          - kind: invoke\n            component: '<img src=x onerror=alert(1)>'\n");
+  const value = H.parseMetadata("schema_version: v2\npipeline:\n  workflow:\n    steps:\n      - kind: loop\n        steps:\n          - kind: invoke\n            component: '<img src=x onerror=alert(1)>'\n");
   assert.equal(H.flattenSteps(value.pipeline.workflow.steps).length, 2);
   const graph = H.buildMermaid(value);
   assert.match(graph, /^flowchart TD/);
@@ -67,7 +74,7 @@ test("loops produce safe structural Mermaid and nested timeline data", () => {
 });
 
 test("K/V aliases pair by numeric layer while preserving heterogeneous geometry", () => {
-  const value = H.parseMetadata(`schema_version: v1
+  const value = H.parseMetadata(`schema_version: v2
 pipeline:
   workflow:
     serving:
@@ -82,7 +89,7 @@ pipeline:
 });
 
 test("feature views detect adapters, media, speculative rollback, audio, and image", () => {
-  const value = H.parseMetadata(`schema_version: v1
+  const value = H.parseMetadata(`schema_version: v2
 adapters: {artifacts: {}}
 speculative: {rollback_state: [cache]}
 distributed: {sharding: tensor_parallel}
@@ -118,7 +125,7 @@ test("current hashless repository fixtures parse with complete leaf accounting",
 });
 
 test("diagnostics identify missing image value range without claiming schema validation", () => {
-  const value = H.parseMetadata("schema_version: v1\npipeline: {workflow: {outputs: {image: {role: image, contract: {dtype: float32, rank: 4}}}}}\n");
+  const value = H.parseMetadata("schema_version: v2\npipeline: {workflow: {outputs: {image: {role: image, contract: {dtype: float32, rank: 4}}}}}\n");
   assert.match(H.diagnostics(value).map(x => x.message).join(" "), /value_range/);
 });
 
@@ -176,7 +183,7 @@ test("mermaidText produces readable, bounded, sanitized quoted labels", () => {
 test("adversarial workflow labels inject no Mermaid nodes, edges, or markup", () => {
   const payload = 'X"] --> pwned[bad]{q}|e; <img src=x onerror=alert(1)> A-->B';
   const value = H.parseMetadata(JSON.stringify({
-    schema_version: "v1",
+    schema_version: "v2",
     pipeline: {workflow: {steps: [{kind: "invoke", component: payload}]}},
   }));
   const graph = H.workflowGraph(value);
@@ -207,7 +214,7 @@ const hasEdge = (graph, from, to, label) =>
   graph.edges.some(e => e.from === from && e.to === to && (e.label ?? null) === (label ?? null));
 
 test("conditional steps emit then/else branch edges that rejoin the following step", () => {
-  const value = H.parseMetadata(`schema_version: v1
+  const value = H.parseMetadata(`schema_version: v2
 pipeline:
   workflow:
     steps:
@@ -236,7 +243,7 @@ pipeline:
 });
 
 test("on_true/on_false conditionals branch and an absent arm falls through", () => {
-  const value = H.parseMetadata(`schema_version: v1
+  const value = H.parseMetadata(`schema_version: v2
 pipeline:
   workflow:
     steps:
@@ -259,7 +266,7 @@ pipeline:
 });
 
 test("loop steps emit body, back-edge, and exit edges around the loop node", () => {
-  const value = H.parseMetadata(`schema_version: v1
+  const value = H.parseMetadata(`schema_version: v2
 pipeline:
   workflow:
     steps:

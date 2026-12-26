@@ -1,5 +1,5 @@
 # Gemma 4 text decoder; mixed global and sliding-window KV groups.
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

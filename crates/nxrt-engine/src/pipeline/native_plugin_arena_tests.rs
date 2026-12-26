@@ -247,7 +247,7 @@ fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() ->
     std::fs::write(
         root.path().join("inference_metadata.yaml"),
         r#"
-schema_version: v1
+schema_version: v2
 package:
   tokenizer:
     algorithm: word_level
