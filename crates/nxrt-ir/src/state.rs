@@ -33,8 +33,9 @@ pub use plan::{Binding, BoundKvTransitions, KvPlan, KvRowFeed};
 pub use recognize::{KvBinding, recognize_kv};
 
 pub use rows::{
-    BoundKvRows, KvQueryRow, KvReaderOptions, KvRowField, KvRowInputs, KvRowMask, KvRowOperand,
-    KvRowPartition, KvRowRegion, KvRowWave, KvRowWiring, KvScore, KvScoreKind, KvTensorStage,
+    BoundKvRows, KvPositionRule, KvQueryRow, KvReaderOptions, KvRowField, KvRowInputs, KvRowMask,
+    KvRowOperand, KvRowPartition, KvRowRegion, KvRowWave, KvRowWiring, KvScore, KvScoreKind,
+    KvTensorStage,
 };
 
 pub const DOMAIN: &str = "pkg.nxrt.state";
