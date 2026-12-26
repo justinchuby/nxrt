@@ -380,6 +380,24 @@ fn audio_convolution_and_linear_recurrence_match_chronological_oracle() {
     }
 }
 
+fn export_carry(g: GraphBuilder, arity: usize, prefix: &str) -> Graph {
+    let graph = g.finish().unwrap();
+    let root = *graph.inputs().last().unwrap();
+    let flat = nxrt_ir::state::NativeStateGraph::new(graph, &[])
+        .unwrap()
+        .lower()
+        .unwrap();
+    let spec = flat.plan.schema().bundle_spec(root).unwrap();
+    assert_eq!(spec.fields.len(), arity);
+    let mut graph = flat.graph;
+    for (&id, field) in flat.bundle_ports[&root].iter().zip(&spec.fields) {
+        graph
+            .value_mut(id)
+            .set_name(Some(format!("{prefix}{}", field.name)));
+    }
+    graph
+}
+
 #[test]
 fn recurrent_cells_carry_active_lanes_and_keep_lstm_tuple_atomic() {
     for cell in [RecurrentCell::Rnn, RecurrentCell::Gru, RecurrentCell::Lstm] {
@@ -462,18 +480,7 @@ fn recurrent_cells_carry_active_lanes_and_keep_lstm_tuple_atomic() {
             g.output("sequence", y).unwrap();
         }
         g.hidden_state_output("next", &result.next).unwrap();
-        let graph = g.finish().unwrap();
-        let root = *graph.inputs().last().unwrap();
-        let flat = nxrt_ir::state::NativeStateGraph::new(graph, &[])
-            .unwrap()
-            .lower()
-            .unwrap();
-        let spec = flat.plan.schema().bundle_spec(root).unwrap();
-        assert_eq!(spec.fields.len(), if lstm { 2 } else { 1 });
-        let mut graph = flat.graph;
-        for (&id, field) in flat.bundle_ports[&root].iter().zip(&spec.fields) {
-            graph.value_mut(id).set_name(Some(field.name.clone()));
-        }
+        let graph = export_carry(g, if lstm { 2 } else { 1 }, "");
         let op_type = if lstm {
             "LSTM"
         } else if gru {
@@ -574,10 +581,9 @@ fn window_replays_chunk_partitions_and_flush_is_distinct_from_empty_push() {
         let time = g.symbol("chunk").unwrap();
         let chunk = g.input("audio", DataType::Float32, vec![time]).unwrap();
         let end = g.input("end", DataType::Bool, vec![]).unwrap();
-        let ports = names("framing", "state", "next");
         assert!(
             g.window_state_input(
-                ports,
+                "state",
                 WindowSpec {
                     width: nz(4),
                     hop: nz(5),
@@ -590,7 +596,7 @@ fn window_replays_chunk_partitions_and_flush_is_distinct_from_empty_push() {
         );
         let state = g
             .window_state_input(
-                ports,
+                "state",
                 WindowSpec {
                     width: nz(4),
                     hop: nz(2),
@@ -602,11 +608,8 @@ fn window_replays_chunk_partitions_and_flush_is_distinct_from_empty_push() {
         g.output("frames", &result.frames).unwrap();
         g.output("origins", &result.origins).unwrap();
         g.output("accepted", &result.accepted).unwrap();
-        g.window_state_output(&state, &result.next).unwrap();
-        let artifact = g.finish_component().unwrap();
-        assert_eq!(artifact.state_groups()[0].ports.len(), 4);
-        assert_replacement(&artifact.state_groups()[0]);
-        let mut session = session(artifact.into_parts().0);
+        g.window_state_output("next", &result.next).unwrap();
+        let mut session = session(export_carry(g, 4, "state."));
         let run = |s: &mut InferenceSession, samples: &[f32], flush, state: &[Tensor]| {
             s.run(&[
                 ("audio", &float(&[samples.len()], samples)),
