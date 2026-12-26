@@ -38,6 +38,10 @@ mod tracker_mask_override;
 mod tracker_memory;
 mod tracker_memory_attention;
 mod tracker_pointers;
+mod tracker_video_components;
+pub use tracker_video_components::{
+    ImportedSam3TrackerVideoComponents, import_sam3_tracker_video_components,
+};
 mod video_association;
 mod video_detections;
 mod video_frame_plan;

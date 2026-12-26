@@ -797,6 +797,9 @@ features, and commit it. For later frames, select and read committed
 history, pack the pointers, condition the current frame, then decode and
 encode its new entry before publishing a successor version. Keep the
 memory-conditioned map for decoding, not for encoding the new entry.
+`import_sam3_tracker_video_components` loads the graphs for sparse
+initialization and unprompted propagation together. The returned set does
+not choose execution providers, allocate published state, or run a frame.
 The tracker prompt, decoder, memory, pointer, and frame-bank imports also
 accept the nested `tracker_config` and original `tracker_model.*` weights
 from a built-in `Sam3VideoModel` checkpoint.
