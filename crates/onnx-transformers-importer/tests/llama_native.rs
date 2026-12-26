@@ -1632,6 +1632,11 @@ fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
 }
 
 #[test]
+fn voxtral_replays_nested_llama_with_audio_placeholders() {
+    check_media_placeholder_decoder(PlaceholderDecoder::Voxtral);
+}
+
+#[test]
 fn voxtral_offline_adds_original_float32_positions_before_bf16_rounding() {
     use onnx_transformers_importer::import_voxtral_audio_checkpoint;
     let root = tempfile::tempdir().unwrap();
@@ -2826,6 +2831,7 @@ enum PlaceholderDecoder {
     AudioFlamingo,
     Moss,
     Qianfan,
+    Voxtral,
 }
 
 #[test]
@@ -2902,15 +2908,24 @@ fn step3p7_ffn_binds_dense_or_shared_expert_and_clips_after_silu() {
 fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
     use onnx_transformers_importer::{
         import_audioflamingo3_text_checkpoint, import_moss_transcribe_diarize_text_checkpoint,
-        import_qianfan_ocr_text_checkpoint,
+        import_qianfan_ocr_text_checkpoint, import_voxtral_text_checkpoint,
     };
 
     let moss = matches!(kind, PlaceholderDecoder::Moss);
     let qianfan = matches!(kind, PlaceholderDecoder::Qianfan);
+    let voxtral = matches!(kind, PlaceholderDecoder::Voxtral);
     let root = tempfile::tempdir().unwrap();
     let standalone = tempfile::tempdir().unwrap();
-    let fixture = oracle::qwen(moss || qianfan, false);
-    let mut text = qwen_config(moss || qianfan, false);
+    let fixture = if voxtral {
+        fixture()
+    } else {
+        oracle::qwen(moss || qianfan, false)
+    };
+    let mut text = if voxtral {
+        config()
+    } else {
+        qwen_config(moss || qianfan, false)
+    };
     text["tie_word_embeddings"] = json!(moss);
     text["dtype"] = json!("bfloat16");
     text.as_object_mut().unwrap().remove("torch_dtype");
@@ -2939,10 +2954,13 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
     if qianfan {
         text["ep_size"] = json!(1);
         text["micro_forward"] = json!(false);
-    } else if !moss {
+    } else if !moss && !voxtral {
         text["model_max_length"] = json!(CONTEXT);
     }
-    let cfg = if qianfan {
+    let cfg = if voxtral {
+        json!({"model_type":"voxtral","architectures":["VoxtralForConditionalGeneration"],
+            "torch_dtype":"bfloat16", "text_config":text, "audio_token_id":2})
+    } else if qianfan {
         json!({
             "model_type": "qianfan_ocr", "architectures": ["QianfanOCRForConditionalGeneration"],
             "torch_dtype": "bfloat16", "text_config": text, "image_token_id": 2,
@@ -2957,7 +2975,32 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
         })
     };
     let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
-    let (graph, embedding_weights, imported, token) = if qianfan {
+    let (graph, embedding_weights, imported, token) = if voxtral {
+        let m = import_voxtral_text_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+            DataType::BFloat16,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let head = m
+            .decoder
+            .weights
+            .named_initializer("language_model.lm_head.weight")
+            .unwrap();
+        assert!(
+            m.decoder
+                .weights
+                .external_mmap_provenance(head.weight())
+                .is_some()
+        );
+        (
+            m.embeddings,
+            m.embedding_weights,
+            m.decoder,
+            m.audio_token_id,
+        )
+    } else if qianfan {
         let head = "language_model.lm_head.weight";
         let index = root.path().join(INDEX);
         let mut stale: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();

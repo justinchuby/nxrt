@@ -1,3 +1,7 @@
+mod text;
+
+pub use text::{ImportedVoxtralText, import_voxtral_text_checkpoint};
+
 use crate::{
     CONFIG, ComponentArtifact, INDEX, ImportOptions, Roles, ShardIndex, bind_component,
     config::declared_dtype, family_registry::FamilyRegistration, open_checkpoint_weights,

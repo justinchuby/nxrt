@@ -822,6 +822,10 @@ Pass padded `input_features` in `[clips, mel_bins, mel_frames]` order and
 checkpoint dtype. It preserves the original Float32 position table and
 returns packed `audio_embeds`; waveform preprocessing and text decoding
 are separate.
+`import_voxtral_text_checkpoint` imports the nested Llama decoder and the
+audio-placeholder graph. Feed `audio_embeds` as `projected_features` in
+placeholder order; pass zero rows for text-only steps. The resulting
+`inputs_embeds` feed the decoder with ordinary positions and explicit KV.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as
