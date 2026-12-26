@@ -14,7 +14,7 @@ use crate::{
         RmsNorm, RoutedMlp, RoutedWithShared, RouterScore, Routing, SlidingWindowMask, Softcap,
         SplitExpert, SplitRoutedMlp, WindowInputs, XIeluMlp, XIeluScalar,
     },
-    state::{CoordinateHistory, KvCache, KvSpec},
+    state::{CoordinateHistory, KvCache, KvSpec, KvState},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 use std::{
@@ -3028,29 +3028,34 @@ impl PositionHistory {
         Ok(())
     }
 }
-pub struct DenseInputs {
+pub struct DenseInputs<C = KvCache> {
     pub embeddings: Value,
     pub positions: Value,
-    pub caches: Vec<KvCache>,
+    pub caches: Vec<C>,
     pub position_history: Option<PositionHistory>,
 }
-pub struct DenseOutputs {
+pub struct DenseOutputs<C = KvCache> {
     pub logits: Value,
     pub hidden: Value,
-    pub caches: Vec<KvCache>,
+    pub caches: Vec<C>,
     pub position_history: Option<PositionHistory>,
 }
-struct BlockInputs {
+enum StackMask<'a> {
+    Indexed(usize),
+    Padding(Option<&'a Value>),
+    Visibility(Value),
+}
+struct BlockInputs<C> {
     hidden: Value,
     positions: Value,
-    cache: Option<KvCache>,
+    cache: Option<C>,
     position_history: Option<Value>,
     attention_mask: Option<Value>,
     fixed_write: Option<Value>,
 }
-struct BlockOutputs {
+struct BlockOutputs<C> {
     hidden: Value,
-    cache: Option<KvCache>,
+    cache: Option<C>,
 }
 #[derive(Clone)]
 struct RotarySpec {
@@ -3171,134 +3176,58 @@ struct CausalBlock {
     attention_scale: Option<f32>,
     attention_value_scale: Option<f32>,
 }
-impl CausalBlock {
-    fn forward(
+// Both representations share projections, rotary math, gating and the complete
+// residual stack. Only this boundary can inspect a tensor pair or append a
+// typed history. A block returns the same representation it consumed.
+trait LayerHistory: Sized {
+    fn attend(
         &self,
+        layer: &CausalBlock,
         op: &mut OpBuilder<'_>,
-        input: BlockInputs,
-        rotary: Option<&Rotary>,
-        need_branch: bool,
-    ) -> Result<(Option<Value>, Value, KvCache)> {
-        let normalized = match &self.attention_norm {
-            Some(norm) => op.with_scope("input_layernorm", |op| {
-                norm.forward(op, input.hidden.clone())
-            })?,
-            None => input.hidden.clone(),
-        };
-        let (projected, cache) = op.with_scope("self_attn", |op| {
-            let projected = op.with_scope("qkv_proj", |op| {
-                self.qkv.forward(op, normalized.clone())
-            })?;
-            let (mut query, mut key, mut value) =
-                (projected.query, projected.key, projected.value);
-            let clip = |op: &mut OpBuilder<'_>, limit: f32, values: [&mut Value; 3]| -> Result<()> {
-                for tensor in values {
-                    *tensor = op.onnx(
-                        "Clip",
-                        &[Input::Value(tensor), Input::F32(-limit), Input::F32(limit)],
-                        &[],
-                    )?;
-                }
-                Ok(())
+        qkv: [Value; 3],
+        input: &BlockInputs<Self>,
+    ) -> Result<(Value, Self)>;
+}
+
+impl LayerHistory for KvCache {
+    fn attend(
+        &self,
+        layer: &CausalBlock,
+        op: &mut OpBuilder<'_>,
+        [query, key, value]: [Value; 3],
+        input: &BlockInputs<Self>,
+    ) -> Result<(Value, Self)> {
+        if let Some(write) = input.fixed_write.as_ref() {
+            let geometry = super::fixed_attention::Geometry {
+                heads: layer.query_heads,
+                kv_heads: layer.kv_heads,
+                head_width: layer.width,
             };
-            if let Some(limit) = self.qkv_clip.filter(|_| !self.qkv_clip_after_qk_norm) {
-                clip(op, limit, [&mut query, &mut key, &mut value])?;
-            }
-            if let Some(norm) = &self.query_key_normalizer {
-                (query, key) = op.with_scope("qk_norm", |op| {
-                    norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)
-                })?;
-            }
-            if let Some(limit) = self.qkv_clip.filter(|_| self.qkv_clip_after_qk_norm) {
-                clip(op, limit, [&mut query, &mut key, &mut value])?;
-            }
-            if let Some(rotary) = rotary {
-                (query, key) = op.with_scope("rotary_emb", |op| {
-                    rotary.rotate_pair(
-                        op,
-                        &input.positions,
-                        (&query, self.query_heads),
-                        (&key, self.kv_heads),
-                    )
-                })?;
-            }
-            if let Some(norm) = &self.post_rotary_qk_normalizer {
-                (query, key) = op.with_scope("post_rotary_qk_norm", |op| {
-                    norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)
-                })?;
-            }
-            if let Some(eps) = self.post_rotary_qk_norm_epsilon {
-                (query, key) = op.with_scope("post_rotary_qk_norm", |op| {
-                    let rms_per_head =
-                        |op: &mut OpBuilder<'_>, val: Value, heads: usize| -> Result<Value> {
-                            let reshaped = op.reshape_to(
-                                &val,
-                                &[0, 0, heads as i64, self.width as i64],
-                            )?;
-                            let normed = nn::unit_rms_norm(op, &reshaped, eps)?;
-                            op.reshape_to(&normed, &[0, 0, -1])
-                        };
-                    let q = rms_per_head(op, query, self.query_heads)?;
-                    let k = rms_per_head(op, key, self.kv_heads)?;
-                    Ok((q, k))
-                })?;
-            }
-            if let Some(tuning) = self.temp_tuning {
-                query = op.with_scope("temp_tuning", |op| {
-                    // Llama 4 temperature tuning:
-                    //   scale(pos) = log(floor((pos + 1) / floor_scale) + 1) * attn_scale + 1
-                    let pos_f32 = op.cast(&input.positions, DataType::Float32)?;
-                    let pos_p1 = op.onnx("Add", &[Input::Value(&pos_f32), Input::F32(1.)], &[])?;
-                    let bucket = op.onnx(
-                        "Div",
-                        &[Input::Value(&pos_p1), Input::F32(tuning.floor_scale)],
-                        &[],
-                    )?;
-                    let bucket = op.unary("Floor", &bucket)?;
-                    let log_term = op.unary("Log1p", &bucket)?;
-                    let scaled = op.onnx(
-                        "Mul",
-                        &[Input::Value(&log_term), Input::F32(tuning.scale)],
-                        &[],
-                    )?;
-                    let factor = op.onnx("Add", &[Input::Value(&scaled), Input::F32(1.)], &[])?;
-                    let factor = op.onnx("Unsqueeze", &[Input::Value(&factor), Input::Ints(&[-1])], &[])?;
-                    op.mul(&query, &factor)
-                })?;
-            }
-            let cache = input.cache.ok_or_else(|| {
-                invalid("cache participant", "causal stage requires its actual ordered key/value pair")
-            })?;
-            let (mut context, cache) = if let Some(write) = input.fixed_write.as_ref() {
-                let geometry = super::fixed_attention::Geometry {
-                    heads: self.query_heads,
-                    kv_heads: self.kv_heads,
-                    head_width: self.width,
-                };
-                let mask = input.attention_mask.as_ref()
-                    .ok_or_else(|| invalid("fixed KV", "missing causal mask"))?;
-                let (context, cache) = geometry.forward_state(
-                    op,
-                    crate::nn::ProjectionValues { query, key, value },
-                    write,
-                    mask,
-                    &cache,
-                )?;
-                (context, cache)
-            } else {
-                causal_attention_with_state(
+            let mask = input
+                .attention_mask
+                .as_ref()
+                .ok_or_else(|| invalid("fixed KV", "missing causal mask"))?;
+            geometry.forward_state(
+                op,
+                crate::nn::ProjectionValues { query, key, value },
+                write,
+                mask,
+                self,
+            )
+        } else {
+            causal_attention_with_state(
                     op,
                     query,
                     key,
                     value,
-                    &cache,
+                    self,
                     CausalAttentionOptions {
-                        query_heads: self.query_heads,
-                        kv_heads: self.kv_heads,
-                        scale: self.attention_scale,
-                        softcap: self.attention_softcap,
-                        sinks: self.sinks.as_ref(),
-                        mask: match &self.mask {
+                        query_heads: layer.query_heads,
+                        kv_heads: layer.kv_heads,
+                        scale: layer.attention_scale,
+                        softcap: layer.attention_softcap,
+                        sinks: layer.sinks.as_ref(),
+                        mask: match &layer.mask {
                             ResolvedCausalMask::AppendOrder { window } => {
                                 CausalAttentionMask::AppendOrder {
                                     mask: input.attention_mask.as_ref(),
@@ -3343,8 +3272,148 @@ impl CausalBlock {
                             }
                         },
                     },
-                )?
-            };
+                )
+        }
+    }
+}
+
+impl LayerHistory for KvState {
+    fn attend(
+        &self,
+        layer: &CausalBlock,
+        op: &mut OpBuilder<'_>,
+        [query, key, value]: [Value; 3],
+        input: &BlockInputs<Self>,
+    ) -> Result<(Value, Self)> {
+        let mask = input.attention_mask.as_ref().ok_or_else(|| {
+            invalid(
+                "visibility",
+                "supply the complete causal mask for each KV query",
+            )
+        })?;
+        let extent = |n| {
+            i64::try_from(n).map_err(|_| invalid("head geometry", "reshape extents must fit INT64"))
+        };
+        let mut split = |x: &Value, heads, width| {
+            let x = op.reshape_to(x, &[0, 0, extent(heads)?, extent(width)?])?;
+            op.transpose(&x, &[0, 2, 1, 3])
+        };
+        let q = split(&query, layer.query_heads, layer.width)?;
+        let k = split(&key, layer.kv_heads, layer.width)?;
+        let v = split(&value, layer.kv_heads, layer.value_width)?;
+        let next = self.append(op, &k, &v)?;
+        let read = next.attention(op, &q, Some(mask))?;
+        let read = op.transpose(&read, &[0, 2, 1, 3])?;
+        let width = layer
+            .query_heads
+            .checked_mul(layer.value_width)
+            .ok_or_else(|| invalid("head geometry", "merged attention width overflows usize"))?;
+        Ok((op.reshape_to(&read, &[0, 0, extent(width)?])?, next))
+    }
+}
+impl CausalBlock {
+    fn forward<C: LayerHistory>(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: BlockInputs<C>,
+        rotary: Option<&Rotary>,
+        need_branch: bool,
+    ) -> Result<(Option<Value>, Value, C)> {
+        let normalized = match &self.attention_norm {
+            Some(norm) => op.with_scope("input_layernorm", |op| {
+                norm.forward(op, input.hidden.clone())
+            })?,
+            None => input.hidden.clone(),
+        };
+        let (projected, cache) = op.with_scope("self_attn", |op| {
+            let projected =
+                op.with_scope("qkv_proj", |op| self.qkv.forward(op, normalized.clone()))?;
+            let (mut query, mut key, mut value) = (projected.query, projected.key, projected.value);
+            let clip =
+                |op: &mut OpBuilder<'_>, limit: f32, values: [&mut Value; 3]| -> Result<()> {
+                    for tensor in values {
+                        *tensor = op.onnx(
+                            "Clip",
+                            &[Input::Value(tensor), Input::F32(-limit), Input::F32(limit)],
+                            &[],
+                        )?;
+                    }
+                    Ok(())
+                };
+            if let Some(limit) = self.qkv_clip.filter(|_| !self.qkv_clip_after_qk_norm) {
+                clip(op, limit, [&mut query, &mut key, &mut value])?;
+            }
+            if let Some(norm) = &self.query_key_normalizer {
+                (query, key) = op.with_scope("qk_norm", |op| {
+                    norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)
+                })?;
+            }
+            if let Some(limit) = self.qkv_clip.filter(|_| self.qkv_clip_after_qk_norm) {
+                clip(op, limit, [&mut query, &mut key, &mut value])?;
+            }
+            if let Some(rotary) = rotary {
+                (query, key) = op.with_scope("rotary_emb", |op| {
+                    rotary.rotate_pair(
+                        op,
+                        &input.positions,
+                        (&query, self.query_heads),
+                        (&key, self.kv_heads),
+                    )
+                })?;
+            }
+            if let Some(norm) = &self.post_rotary_qk_normalizer {
+                (query, key) = op.with_scope("post_rotary_qk_norm", |op| {
+                    norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)
+                })?;
+            }
+            if let Some(eps) = self.post_rotary_qk_norm_epsilon {
+                (query, key) = op.with_scope("post_rotary_qk_norm", |op| {
+                    let rms_per_head =
+                        |op: &mut OpBuilder<'_>, val: Value, heads: usize| -> Result<Value> {
+                            let reshaped =
+                                op.reshape_to(&val, &[0, 0, heads as i64, self.width as i64])?;
+                            let normed = nn::unit_rms_norm(op, &reshaped, eps)?;
+                            op.reshape_to(&normed, &[0, 0, -1])
+                        };
+                    let q = rms_per_head(op, query, self.query_heads)?;
+                    let k = rms_per_head(op, key, self.kv_heads)?;
+                    Ok((q, k))
+                })?;
+            }
+            if let Some(tuning) = self.temp_tuning {
+                query = op.with_scope("temp_tuning", |op| {
+                    // Llama 4 temperature tuning:
+                    //   scale(pos) = log(floor((pos + 1) / floor_scale) + 1) * attn_scale + 1
+                    let pos_f32 = op.cast(&input.positions, DataType::Float32)?;
+                    let pos_p1 = op.onnx("Add", &[Input::Value(&pos_f32), Input::F32(1.)], &[])?;
+                    let bucket = op.onnx(
+                        "Div",
+                        &[Input::Value(&pos_p1), Input::F32(tuning.floor_scale)],
+                        &[],
+                    )?;
+                    let bucket = op.unary("Floor", &bucket)?;
+                    let log_term = op.unary("Log1p", &bucket)?;
+                    let scaled = op.onnx(
+                        "Mul",
+                        &[Input::Value(&log_term), Input::F32(tuning.scale)],
+                        &[],
+                    )?;
+                    let factor = op.onnx("Add", &[Input::Value(&scaled), Input::F32(1.)], &[])?;
+                    let factor = op.onnx(
+                        "Unsqueeze",
+                        &[Input::Value(&factor), Input::Ints(&[-1])],
+                        &[],
+                    )?;
+                    op.mul(&query, &factor)
+                })?;
+            }
+            let cache = input.cache.as_ref().ok_or_else(|| {
+                invalid(
+                    "cache participant",
+                    "causal stage requires its ordered history",
+                )
+            })?;
+            let (mut context, cache) = cache.attend(self, op, [query, key, value], &input)?;
             let projected = if need_branch {
                 if let Some(attn_gate) = &self.attn_gate {
                     let gate = op.with_scope("attn_gate", |op| {
@@ -3356,8 +3425,7 @@ impl CausalBlock {
                             &context,
                             &[0, 0, self.query_heads as i64, self.value_width as i64],
                         )?;
-                        let gate_4d =
-                            op.reshape_to(&gate, &[0, 0, self.query_heads as i64, 1])?;
+                        let gate_4d = op.reshape_to(&gate, &[0, 0, self.query_heads as i64, 1])?;
                         let gated = op.mul(&ctx_4d, &gate_4d)?;
                         context = op.reshape_to(&gated, &[0, 0, -1])?;
                     } else {
@@ -3367,18 +3435,16 @@ impl CausalBlock {
                 if let Some(sub_norm) = &self.attention_sub_norm {
                     context = op.with_scope("attn_sub_norm", |op| sub_norm.forward(op, context))?;
                 }
-                let mut projected = op.with_scope("o_proj", |op| self.output.forward(op, context))?;
+                let mut projected =
+                    op.with_scope("o_proj", |op| self.output.forward(op, context))?;
                 if let Some(norm) = &self.attention_post_norm {
                     projected = op.with_scope("post_norm", |op| norm.forward(op, projected))?;
                 }
                 if let Some(v_scale) = self.attention_value_scale
                     && v_scale != 1.0
                 {
-                    projected = op.onnx(
-                        "Mul",
-                        &[Input::Value(&projected), Input::F32(v_scale)],
-                        &[],
-                    )?;
+                    projected =
+                        op.onnx("Mul", &[Input::Value(&projected), Input::F32(v_scale)], &[])?;
                 }
                 Some(projected)
             } else {
@@ -3500,12 +3566,12 @@ struct DenseBlock {
     router_from_block_input: bool,
 }
 impl DenseBlock {
-    fn forward(
+    fn forward<C: LayerHistory>(
         &self,
         op: &mut OpBuilder<'_>,
-        input: BlockInputs,
+        input: BlockInputs<C>,
         rotary: Option<&Rotary>,
-    ) -> Result<BlockOutputs> {
+    ) -> Result<BlockOutputs<C>> {
         let original = input.hidden.clone();
         let need_branch = matches!(self.finish, FinishModule::FeedForward { .. });
         let (branch, normalized, cache) = match &self.attention {
@@ -4189,18 +4255,25 @@ impl Module for DenseForward<'_> {
 }
 
 impl DenseDecoder {
+    /// Checks the attention policy only. Graph validation still has to prove
+    /// the batch and token axes of every projection in the topology.
+    pub fn supports_history(&self) -> bool {
+        self.supports_attention_mask()
+            && self.cache_layers.iter().all(|&i| {
+                let AttentionModule::Causal(layer) = &self.blocks[i].attention else {
+                    return false;
+                };
+                matches!(layer.mask, ResolvedCausalMask::AppendOrder { window: None })
+                    && layer.attention_scale.is_none()
+                    && layer.attention_softcap.is_none()
+            })
+    }
+
     fn validate_attention_inputs(&self, fixed: bool, masked: bool) -> Result<()> {
         if fixed {
-            let supported = self.supports_attention_mask()
-                && self.cache_layers.iter().all(|&i| {
-                    let AttentionModule::Causal(layer) = &self.blocks[i].attention else {
-                        return false;
-                    };
-                    matches!(layer.mask, ResolvedCausalMask::AppendOrder { window: None })
-                        && layer.width == layer.value_width
-                        && layer.attention_scale.is_none()
-                        && layer.attention_softcap.is_none()
-                });
+            let supported = self.supports_history() && self.cache_layers.iter().all(|&i| {
+                matches!(&self.blocks[i].attention, AttentionModule::Causal(layer) if layer.width == layer.value_width)
+            });
             require(
                 "fixed KV",
                 supported && !masked,
@@ -4314,15 +4387,46 @@ impl DenseForward<'_> {
         self.forward_with_inputs(op, input, logits_indices, None, None, None)
     }
 
-    fn forward_with_inputs(
+    /// Compose the same decoder stack with immutable KV versions in a caller's
+    /// graph. Supply the complete visibility input described by
+    /// [CausalLMTask::build_with_history], and one state per causal block.
+    pub fn forward_with_history(
         &self,
         op: &mut OpBuilder<'_>,
-        input: DenseInputs,
-        logits_indices: Option<&Value>,
-        attention_mask: Option<&Value>,
-        mut residuals: Option<&mut Vec<Value>>,
-        visual_residuals: Option<(&Value, &[Value])>,
-    ) -> Result<DenseOutputs> {
+        input: DenseInputs<KvState>,
+        visibility: Value,
+    ) -> Result<DenseOutputs<KvState>> {
+        require(
+            "opaque KV history",
+            self.decoder.supports_history() && input.position_history.is_none(),
+            "requires full append-order attention with default scale, no score softcap, sinks or position history. Use the tensor task for other attention semantics",
+        )?;
+        let embeddings = self.validate_sequence(op, &input)?;
+        if self.decoder.rotary_sections.is_none() {
+            require(
+                "opaque KV positions",
+                embeddings.rank() == 3
+                    && op.type_info(&input.positions)?.is_some_and(|p| {
+                        p.dtype == DataType::Int64 && p.shape[..] == embeddings.shape[..2]
+                    }),
+                "supply INT64 [batch,tokens] positions matching the embedding rows",
+            )?;
+        }
+        self.forward_stack(
+            op,
+            input,
+            None,
+            StackMask::Visibility(visibility),
+            None,
+            None,
+        )
+    }
+
+    fn validate_sequence<'a, C>(
+        &self,
+        op: &'a OpBuilder<'_>,
+        input: &DenseInputs<C>,
+    ) -> Result<&'a nxrt_shape_inference::TypeInfo> {
         let decoder = self.decoder;
         let embeddings = op.type_info(&input.embeddings)?.ok_or_else(|| {
             invalid(
@@ -4362,11 +4466,26 @@ impl DenseForward<'_> {
             "cache participants",
             input.caches.len() == decoder.cache_layers.len(),
             &format!(
-                "actual {} cache pairs differ from ordered causal source participants {:?}; do not fabricate cache ports for absent or projection stages",
+                "actual {} histories differ from ordered causal source participants {:?}; do not fabricate cache ports for absent or projection stages",
                 input.caches.len(),
                 decoder.cache_layers
             ),
         )?;
+        Ok(embeddings)
+    }
+
+    fn forward_with_inputs(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: DenseInputs,
+        logits_indices: Option<&Value>,
+        attention_mask: Option<&Value>,
+        residuals: Option<&mut Vec<Value>>,
+        visual_residuals: Option<(&Value, &[Value])>,
+    ) -> Result<DenseOutputs> {
+        let decoder = self.decoder;
+        let embeddings = self.validate_sequence(op, &input)?;
+        let positions = op.type_info(&input.positions)?;
         let batch = embeddings
             .shape
             .first()
@@ -4433,6 +4552,29 @@ impl DenseForward<'_> {
                 ));
             }
         }
+        self.forward_stack(
+            op,
+            input,
+            logits_indices,
+            match fixed_capacity {
+                Some(n) => StackMask::Indexed(n),
+                None => StackMask::Padding(attention_mask),
+            },
+            residuals,
+            visual_residuals,
+        )
+    }
+
+    fn forward_stack<C: LayerHistory>(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: DenseInputs<C>,
+        logits_indices: Option<&Value>,
+        mask: StackMask<'_>,
+        mut residuals: Option<&mut Vec<Value>>,
+        visual_residuals: Option<(&Value, &[Value])>,
+    ) -> Result<DenseOutputs<C>> {
+        let decoder = self.decoder;
         let position_history = input
             .position_history
             .as_ref()
@@ -4473,20 +4615,21 @@ impl DenseForward<'_> {
         if let Some((EmbeddingNormSite::AfterPosition, emb_norm)) = &decoder.embedding_norm {
             hidden = op.with_scope("embedding_norm", |op| emb_norm.forward(op, hidden))?;
         }
-        let fixed = fixed_capacity
-            .map(|n| super::fixed_attention::Positions::new(op, &input.positions, n))
-            .transpose()?;
-        let attn_mask_4d = if let Some(fixed) = &fixed {
-            Some(fixed.causal_mask.clone())
-        } else if let Some(mask) = attention_mask {
-            let bool_mask = op.cast(mask, DataType::Bool)?;
-            Some(op.onnx(
-                "Unsqueeze",
-                &[Input::Value(&bool_mask), Input::Ints(&[1, 2])],
-                &[],
-            )?)
-        } else {
-            None
+        let (fixed, attn_mask_4d) = match mask {
+            StackMask::Indexed(n) => {
+                let p = super::fixed_attention::Positions::new(op, &input.positions, n)?;
+                let mask = p.causal_mask.clone();
+                (Some(p), Some(mask))
+            }
+            StackMask::Padding(Some(mask)) => {
+                let mask = op.cast(mask, DataType::Bool)?;
+                (
+                    None,
+                    Some(op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[1, 2])], &[])?),
+                )
+            }
+            StackMask::Padding(None) => (None, None),
+            StackMask::Visibility(mask) => (None, Some(mask)),
         };
         let visual_locations = visual_residuals
             .map(|(mask, _)| crate::models::embedding::mask_indices(op, mask))
@@ -4580,6 +4723,100 @@ struct ResidualProfile<'a> {
 }
 
 impl CausalLMTask {
+    /// Build an opaque KV graph. Each attention layer consumes past.i and
+    /// publishes present.i, indexed by source block. The caller supplies the
+    /// complete `Bool [batch,1,tokens,total_tokens]` attention_mask. For causal
+    /// visibility allow j <= past_len + i on query row i, excluding padding.
+    /// Provide at least one visible key per row. Positions are independent.
+    pub fn build_with_history(
+        self,
+        module: &DenseDecoder,
+        limits: Limits,
+    ) -> Result<nxrt_ir::Graph> {
+        let capacity =
+            std::num::NonZeroUsize::new(self.options.effective_context(module.max_sequence_length))
+                .ok_or_else(|| invalid("task context", "effective capacity must be positive"))?;
+        let lowered = module.lower(capacity)?;
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let tokens = graph.symbol("tokens")?;
+        let total = graph.symbol("total_tokens")?;
+        let (embeddings, positions) = self.sequence_inputs(&mut graph, module, batch, tokens)?;
+        let mask = graph.input(
+            "attention_mask",
+            DataType::Bool,
+            vec![batch, 1.into(), tokens, total],
+        )?;
+        let caches = module
+            .cache_layers
+            .iter()
+            .map(|i| graph.kv_state_input(&format!("past.{i}")))
+            .collect::<Result<Vec<_>>>()?;
+        let result = lowered.forward_with_history(
+            &mut graph.ops(),
+            DenseInputs {
+                embeddings,
+                positions,
+                caches,
+                position_history: None,
+            },
+            mask,
+        )?;
+        graph.output("logits", &result.logits)?;
+        graph.output("last_hidden_state", &result.hidden)?;
+        require(
+            "opaque KV history",
+            result.caches.len() == module.cache_layers.len(),
+            "each attention block must return exactly one successor. Check block state threading",
+        )?;
+        for (i, state) in module.cache_layers.iter().zip(result.caches) {
+            graph.kv_state_output(&format!("present.{i}"), &state)?;
+        }
+        graph.finish()
+    }
+
+    fn sequence_inputs(
+        self,
+        graph: &mut GraphBuilder,
+        module: &DenseDecoder,
+        batch: nxrt_ir::Dim,
+        tokens: nxrt_ir::Dim,
+    ) -> Result<(Value, Value)> {
+        let input = match self.options.sequence_source {
+            nxrt_metadata::SequenceInputKind::TokenIds => {
+                let ids = graph.input("input_ids", DataType::Int64, vec![batch, tokens])?;
+                let mut op = graph.ops();
+                op.with_scope("model/embed_tokens", |op| {
+                    crate::models::embedding::TokenEmbedding::new(module.input_embedding.clone())?
+                        .forward(op, ids)
+                })?
+            }
+            nxrt_metadata::SequenceInputKind::InputsEmbeds => graph.input(
+                "inputs_embeds",
+                DataType::Float32,
+                vec![
+                    batch,
+                    tokens,
+                    module.input_embedding.binding().logical_shape[1].into(),
+                ],
+            )?,
+        };
+        let positions = graph.input(
+            "position_ids",
+            if module.position_history {
+                DataType::Int32
+            } else {
+                DataType::Int64
+            },
+            if module.rotary_sections.is_some() {
+                vec![3.into(), batch, tokens]
+            } else {
+                vec![batch, tokens]
+            },
+        )?;
+        Ok((input, positions))
+    }
+
     pub fn build(self, module: &DenseDecoder, limits: Limits) -> Result<BuiltModel> {
         self.build_with_logits_indices(module, limits, None)
     }
@@ -4749,38 +4986,7 @@ impl CausalLMTask {
         };
         let tokens = graph.symbol("tokens")?;
         let past = graph.symbol("past_tokens")?;
-        let input = match self.options.sequence_source {
-            nxrt_metadata::SequenceInputKind::TokenIds => {
-                let ids = graph.input("input_ids", DataType::Int64, vec![batch, tokens])?;
-                let mut op = graph.ops();
-                op.with_scope("model/embed_tokens", |op| {
-                    crate::models::embedding::TokenEmbedding::new(module.input_embedding.clone())?
-                        .forward(op, ids)
-                })?
-            }
-            nxrt_metadata::SequenceInputKind::InputsEmbeds => graph.input(
-                "inputs_embeds",
-                DataType::Float32,
-                vec![
-                    batch,
-                    tokens,
-                    module.input_embedding.binding().logical_shape[1].into(),
-                ],
-            )?,
-        };
-        let positions = graph.input(
-            "position_ids",
-            if module.position_history {
-                DataType::Int32
-            } else {
-                DataType::Int64
-            },
-            if module.rotary_sections.is_some() {
-                vec![3.into(), batch, tokens]
-            } else {
-                vec![batch, tokens]
-            },
-        )?;
+        let (input, positions) = self.sequence_inputs(&mut graph, module, batch, tokens)?;
         let logits_indices = if let Some(name) = logits_indices_input {
             let rows = graph.symbol("logits_rows")?;
             Some(graph.input(name, DataType::Int64, vec![rows])?)
@@ -5330,6 +5536,35 @@ mod tests {
                 .count(),
             2
         );
+        Ok(())
+    }
+
+    #[test]
+    fn native_history_rejects_unrepresentable_attention_policies() -> Result<()> {
+        let limits = Limits {
+            max_nodes: 1024,
+            max_inline_bytes: 4096,
+        };
+        let mut scaled = definition();
+        scaled.attention_scale = Some(0.25);
+        let mut capped = definition();
+        capped.attention_softcap = Some(3.);
+        let mut windowed = definition();
+        let AttentionDefinition::Causal(layer) = &mut windowed.layers[0].attention else {
+            unreachable!()
+        };
+        layer.mask = CausalMaskPolicy::AppendOrder { window: Some(4) };
+        for def in [scaled, capped, windowed] {
+            let module = DenseDecoder::new(resolve(def, 4, 64)?, 4096)?;
+            assert!(!module.supports_history());
+            let task = CausalLMTask::default();
+            let error = task
+                .build_with_history(&module, limits)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("opaque KV history"), "{error}");
+            task.build(&module, limits)?;
+        }
         Ok(())
     }
 

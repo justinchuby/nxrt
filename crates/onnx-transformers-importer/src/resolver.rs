@@ -192,14 +192,26 @@ impl Selected<'_> {
         task: TaskOptions,
         limits: Limits,
     ) -> Result<BuiltModel> {
-        let definition = match self.0 {
-            Choice::Prepared(prepared) => prepared(source)?,
-            Choice::Component(prepared) => return prepared(source, task, limits),
+        if let Choice::Component(prepared) = self.0 {
+            return prepared(source, task, limits);
+        }
+        super::build_dense(self.dense(bytes, source)?, task, limits)
+    }
+
+    pub(super) fn dense(
+        self,
+        bytes: &[u8],
+        source: &AdmittedSafeTensors,
+    ) -> Result<DecoderDefinition> {
+        match self.0 {
+            Choice::Prepared(prepared) => prepared(source),
+            Choice::Component(_) => anyhow::bail!(
+                "opaque KV history requires a shared dense decoder. This checkpoint has a component-specific graph. Use import_checkpoint or its dedicated importer"
+            ),
             Choice::Registered { identity, resolve } => {
-                bind_registered(bytes, source, &identity, resolve)?
+                bind_registered(bytes, source, &identity, resolve)
             }
-        };
-        super::build_dense(definition, task, limits)
+        }
     }
 }
 

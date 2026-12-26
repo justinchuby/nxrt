@@ -482,6 +482,25 @@ updates and specialized model paths that require explicit K,V operands
 continue to use tensor graphs. The example derives its ordinary ONNX
 reference with `lower_kv` and retains only one authored forward.
 
+For a dense decoder, `CausalLMTask::build_with_history` exposes one
+`past.i` → `present.i` pair per causal source block. To compose that stack
+inside a larger graph, pass `DenseInputs<KvState>` to
+`DenseForward::forward_with_history`. Both paths share the tensor task's
+projections, rotary transforms, residuals and output head. Only the attention
+step splits the projected rows into heads and issues `KVAppend` followed
+by `KVAttention` on the successor.
+
+The caller supplies a complete visibility mask. For example, after two
+cached rows, a two-token causal chunk sees `[1,1,1,0]` then `[1,1,1,1]`.
+Position IDs determine the embeddings and may skip indices. They do not
+control which cached rows are visible. Check `DenseDecoder::supports_history`
+before selecting this task. This checks attention policy only. At graph
+completion the IR must still prove projection axes back to public inputs.
+It can follow a shape-preserving FP16 or BF16 to FP32 cast of an immutable
+parameter or of selected embedding rows. All cast nodes remain executable.
+Windowed, position-ordered and score-modified
+attention require their explicit tensor semantics.
+
 ## Authoring a fixed bundle
 
 Declare the fields that must be returned together. Here a stream advances

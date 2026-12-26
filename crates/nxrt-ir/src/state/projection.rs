@@ -56,6 +56,44 @@ fn node<'a>(g: &'a Graph, id: ValueId, op: &str) -> Option<&'a Node> {
     (n.op_type == op && standard_output(n, id)).then_some(n)
 }
 
+/// A widening Cast keeps every axis. Check both declarations and the
+/// actual operator. This proves shape only, never permission to fold data.
+fn widened_input(g: &Graph, id: ValueId) -> Option<ValueId> {
+    let cast = node(g, id, "Cast")?;
+    let [Some(src)] = cast.inputs() else {
+        return None;
+    };
+    if cast.attributes.len() != 1
+        || cast.attr("to")?.as_int()? != i64::from(DataType::Float32.to_onnx())
+    {
+        return None;
+    }
+    let x = g.value(*src);
+    (matches!(
+        x.tensor_dtype(),
+        Some(DataType::Float16 | DataType::BFloat16)
+    ) && x.tensor_shape()? == g.value(id).tensor_shape()?)
+    .then_some(*src)
+}
+
+/// Dimensions of an immutable operand as consumed by FP32 arithmetic.
+fn parameter_dims(g: &Graph, id: ValueId) -> Option<&[usize]> {
+    if let Some(w) = immutable(g, id) {
+        return (w.dtype() == DataType::Float32).then_some(w.dims());
+    }
+    let src = widened_input(g, id)?;
+    let w = immutable(g, src)?;
+    let x = g.value(src);
+    let shape = x.tensor_shape()?;
+    (x.tensor_dtype() == Some(w.dtype())
+        && shape.len() == w.dims().len()
+        && shape
+            .iter()
+            .zip(w.dims())
+            .all(|(axis, &d)| axis.as_static() == Some(d)))
+    .then_some(w.dims())
+}
+
 /// Prove geometry, never ownership of computation. An immutable FP32
 /// bias may broadcast *to* a public row but cannot expand any of its axes.
 /// In particular a symbolic time axis cannot borrow a fixed bias length.
@@ -149,7 +187,7 @@ fn gemm_input(g: &Graph, linear: ValueId, n: usize) -> Option<(ValueId, [Dim; 3]
     let [Some(input), Some(w)] = gemm.inputs() else {
         return None;
     };
-    let w = immutable(g, *w)?;
+    let dims = parameter_dims(g, *w)?;
     let x = g.value(*input);
     let [b, t, i] = x.tensor_shape()?[..] else {
         return None;
@@ -163,8 +201,7 @@ fn gemm_input(g: &Graph, linear: ValueId, n: usize) -> Option<(ValueId, [Dim; 3]
     if x.tensor_dtype() != Some(DataType::Float32)
         || g.is_initializer(*input)
         || features == 0
-        || w.dtype() != DataType::Float32
-        || w.dims() != expected
+        || dims != expected
     {
         return None;
     }
@@ -194,8 +231,7 @@ fn linear(
         let [Some(y), Some(bias)] = add.inputs() else {
             return None;
         };
-        let bias = immutable(g, *bias)?;
-        if !add.attributes.is_empty() || bias.dtype() != DataType::Float32 || bias.dims() != [n] {
+        if !add.attributes.is_empty() || parameter_dims(g, *bias)? != [n] {
             return None;
         }
         *y
@@ -247,4 +283,33 @@ fn bias_cannot_introduce_or_expand_rows() {
             Dim::Static(4)
         ]
     ));
+}
+
+#[test]
+fn widening_proves_only_immutable_matching_operands() {
+    let prove = |to: DataType, declared: usize, stored: usize, overrideable: bool| {
+        let mut g = Graph::new();
+        let src = g.create_named_value("narrow", DataType::Float16, vec![Dim::Static(4)]);
+        g.set_initializer(
+            src,
+            WeightRef::Unresolved {
+                dtype: DataType::Float16,
+                dims: vec![stored],
+            },
+        );
+        if overrideable {
+            g.add_input(src);
+        }
+        let dst = g.create_named_value("wide", DataType::Float32, vec![Dim::Static(declared)]);
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(src)], vec![dst]);
+        cast.attributes
+            .insert("to".into(), Attribute::Int(i64::from(to.to_onnx())));
+        g.insert_node(cast);
+        parameter_dims(&g, dst).map(<[usize]>::to_vec)
+    };
+    assert_eq!(prove(DataType::Float32, 4, 4, false), Some(vec![4]));
+    assert_eq!(prove(DataType::Float16, 4, 4, false), None);
+    assert_eq!(prove(DataType::Float32, 8, 4, false), None);
+    assert_eq!(prove(DataType::Float32, 4, 8, false), None);
+    assert_eq!(prove(DataType::Float32, 4, 4, true), None);
 }

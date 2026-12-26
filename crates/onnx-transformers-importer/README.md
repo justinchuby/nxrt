@@ -27,6 +27,23 @@ let graph = imported.model.graph;
 let weights = imported.weights; // Keep with the graph; owns the original byte windows.
 ```
 
+To supply your own KV history, use
+`import_dense_with_history_checkpoint(directory, admission, options, None)`.
+Pass `Some(&resolvers)` for registered dense architectures. The result contains
+a raw graph, its original weight mappings and an effective context limit.
+Bind one opaque owner per `past.i` in an `InvocationSession`. Pass the returned
+`present.i` values to the next call, or reuse the same prefix for two branches.
+The [two-layer example](tests/support/dense_history.rs) checks both branches
+against full-prefix evaluation.
+
+This entry point needs full append-order attention with the standard scale.
+For a chunk of T tokens following P rows, supply a Boolean `attention_mask`
+of shape `[batch, 1, T, P+T]`. On query row i, allow keys through P+i and
+exclude padding. The caller controls visibility independently of position
+IDs. A two-dimensional padding mask alone does not enforce causality here.
+Use `import_checkpoint` for windowed or score-modified attention and for
+component-specific decoders.
+
 OpenAI GPT (`OpenAIGPTLMHeadModel`) uses learned absolute positions,
 input-major Conv1D projections, and a LayerNorm after each residual branch,
 without a final LayerNorm. Both the original bare namespace and
