@@ -83,11 +83,7 @@ impl PendingInvocation {
     /// Opt into retaining exact invocation boundaries under this reservation.
     /// The first successful invocation counts against the caller's limit.
     pub fn retain(self, limit: NonZeroUsize) -> SlotTrajectory {
-        SlotTrajectory {
-            ticket: self.ticket,
-            limit,
-            points: vec![self.point],
-        }
+        SlotTrajectory::new(self.ticket, limit, self.point)
     }
 }
 
@@ -101,72 +97,8 @@ impl Candidate {
     }
 }
 
-/// Exact post-invocation boundaries, each with all touched and untouched
-/// slots. No inference from tensor lengths. Dropping this object aborts the
-/// entire attempt, including every successful but unpublished invocation.
-#[must_use = "publish one retained boundary or drop to abort"]
-pub struct SlotTrajectory {
-    ticket: WriteTicket<StateSlots>,
-    limit: NonZeroUsize,
-    points: Vec<Candidate>,
-}
-
-impl SlotTrajectory {
-    pub fn cancellation(&self) -> crate::state::WriteCancellation<StateSlots> {
-        self.ticket.cancellation()
-    }
-
-    pub fn steps(&self) -> NonZeroUsize {
-        NonZeroUsize::new(self.points.len()).expect("the first point is always retained")
-    }
-
-    fn index(&self, step: NonZeroUsize) -> Result<usize> {
-        if step.get() > self.points.len() {
-            return Err(rejected(format!(
-                "requested invocation {step}, choose a retained boundary in 1..={} or drop the attempt",
-                self.steps()
-            )));
-        }
-        Ok(step.get() - 1)
-    }
-
-    /// Provisional outputs for the decision maker only. Never expose them
-    /// to consumers as committed results before publish succeeds.
-    pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, Tensor>> {
-        self.ticket.ensure_active()?;
-        Ok(&self.points[self.index(step)?].outputs)
-    }
-
-    /// Failure consumes the reservation. Even the earlier points cannot
-    /// accidentally escape after a failed provider call or budget check.
-    pub fn advance(
-        mut self,
-        next: &mut BoundInvocation,
-        tensors: &[(&str, &Tensor)],
-    ) -> Result<Self> {
-        if self.steps() >= self.limit {
-            return Err(rejected(format!(
-                "retained invocation limit {} reached, reduce the proposed sequence or reserve a larger limit",
-                self.limit
-            )));
-        }
-        self.points
-            .try_reserve(1)
-            .map_err(|e| rejected(format!("cannot retain another invocation boundary: {e}")))?;
-        let previous = &self.points.last().expect("nonempty trajectory").state;
-        let point = next.candidate(&self.ticket, previous, tensors)?;
-        self.points.push(point);
-        Ok(self)
-    }
-
-    /// Return the selected invocation's outputs only, after one epoch change.
-    pub fn publish(mut self, step: NonZeroUsize) -> Result<SlotResults> {
-        let index = self.index(step)?;
-        let point = self.points.swap_remove(index);
-        drop(self.points);
-        point.publish(self.ticket)
-    }
-}
+mod trajectory;
+pub use trajectory::{SlotRecovery, SlotTrajectory};
 
 impl InvocationSession {
     /// Resolve the entrypoint once. Every state input has an explicit role.
@@ -265,8 +197,22 @@ impl BoundInvocation {
             .iter()
             .map(|b| Ok((b.input.as_str(), base.get(&b.slot)?)))
             .collect::<Result<Vec<_>>>()?;
-        self.session
-            .invoke_selected(tensors, &values, Some(&self.selected))
+        let result = self
+            .session
+            .invoke_selected(tensors, &values, Some(&self.selected))?;
+        // Validate all successors before changing any member. Binding proved
+        // distinct successor lineages and evaluate resolved every input.
+        for b in &self.bindings {
+            if let Some(name) = &b.successor
+                && !result.states.contains_key(name)
+            {
+                return Err(rejected(format!(
+                    "missing successor {name:?} for slot {:?}, check the execution result",
+                    b.slot
+                )));
+            }
+        }
+        Ok(result)
     }
 
     /// A read observes the supplied pin, even while a writer is active.
@@ -302,30 +248,32 @@ impl BoundInvocation {
         ticket: WriteTicket<StateSlots>,
         tensors: &[(&str, &Tensor)],
     ) -> Result<PendingInvocation> {
-        let point = self.candidate(&ticket, ticket.base().get(), tensors)?;
+        let base = ticket.base().get();
+        let mut result = self.evaluate_writer(&ticket, base, tensors)?;
+        let mut state = base.clone();
+        self.replace(&mut state, &mut result);
+        let point = Candidate {
+            state,
+            outputs: result.tensors,
+        };
         Ok(PendingInvocation { ticket, point })
     }
 
-    fn candidate(
+    fn evaluate_writer(
         &mut self,
         ticket: &WriteTicket<StateSlots>,
         base: &StateSlots,
         tensors: &[(&str, &Tensor)],
-    ) -> Result<Candidate> {
+    ) -> Result<InvocationOutputs> {
         if self.selected.is_empty() {
             return Err(rejected(
                 "read-only entrypoint, call read with a pinned version".into(),
             ));
         }
         ticket.ensure_active()?;
-        let mut result = self.evaluate(base, tensors)?;
+        let result = self.evaluate(base, tensors)?;
         ticket.ensure_active()?;
-        let mut candidate = base.clone();
-        self.replace(&mut candidate, &mut result)?;
-        Ok(Candidate {
-            state: candidate,
-            outputs: result.tensors,
-        })
+        Ok(result)
     }
 
     /// Advance a private workflow frame. The caller owns publication of the
@@ -338,24 +286,12 @@ impl BoundInvocation {
     ) -> Result<HashMap<String, Tensor>> {
         let mut result = self.evaluate(frame, tensors)?;
         if !self.is_read_only() {
-            self.replace(Arc::make_mut(frame), &mut result)?;
+            self.replace(Arc::make_mut(frame), &mut result);
         }
         Ok(result.tensors)
     }
 
-    fn replace(&self, candidate: &mut StateSlots, result: &mut InvocationOutputs) -> Result<()> {
-        // Validate all successors before changing any member. Binding proved
-        // distinct successor lineages and evaluate resolved every input.
-        for b in &self.bindings {
-            if let Some(name) = &b.successor
-                && !result.states.contains_key(name)
-            {
-                return Err(rejected(format!(
-                    "missing successor {name:?} for slot {:?}, check the execution result",
-                    b.slot
-                )));
-            }
-        }
+    fn replace(&self, candidate: &mut StateSlots, result: &mut InvocationOutputs) {
         for b in &self.bindings {
             if let Some(name) = &b.successor {
                 let value = result
@@ -368,6 +304,5 @@ impl BoundInvocation {
                     .expect("resolved in evaluate") = value;
             }
         }
-        Ok(())
     }
 }

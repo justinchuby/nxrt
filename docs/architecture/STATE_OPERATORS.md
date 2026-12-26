@@ -238,16 +238,46 @@ Forking a snapshot starts a separate lineage and requires branch permission
 from every group in the bundle.
 
 `inspect` borrows provisional tensors for a decision. Do not expose those
-tensors to a client as committed output. Each retained step holds its outputs
-and immutable slot values, which can include full histories on a dense
-provider. The explicit limit bounds the number of steps. Allocation or
-capacity failure aborts the entire attempt. The single-call path retains
-no trajectory. Direct session callers can opt in with
-`PendingInvocation::retain` under their own write ticket.
+tensors to a client as committed output. The trajectory keeps the latest
+complete bundle and the outputs of every invocation. It records only the
+slots each new writer replaces. The single-call path retains no trajectory.
+Direct session callers can opt in with `PendingInvocation::retain`.
 
-The [recovery tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
-compare every choice against serial execution with native page access and
-tensor lowering, including a secondary slot with a different initial length.
+#### Recovering a selected boundary
+
+Ask `proposal.recovery(step, slot)` how a specific result can be recovered.
+One invocation can advance multiple slots, each with its own history length.
+
+| Live evidence | How the runtime recovers the displaced slot |
+|---|---|
+| Direct row append and a store that guarantees exact prefix forks | Record the previous row count. Fork the selected prefix once from the nearest retained descendant. |
+| Tensor import, dense value or store without that guarantee | Keep the original immutable version. A later import ends any preceding chain of exact appends. |
+| No later writer for the slot | Use the current pinned value. |
+
+For example, suppose a direct append takes A from 3 to 4 rows. A tensor
+component then writes both A and B. To select the invocation before the
+append, fork 3 rows from the retained 4-row version of A and take the
+retained B. The new tensor values cannot prove that the old rows survived.
+
+`limit_snapshots(n)` bounds the additional displaced versions.
+`retained_snapshots()` counts these pins. Zero permits only writes that
+can recover the old value exactly without extra pins. This count excludes
+the base, current bundle, per-step outputs and temporary execution memory.
+The invocation limit still applies. Exceeding either limit aborts the attempt.
+
+The FP32 page store checks the full interval under the same cache loan as
+the fork. A missing row, failed fork or cancelled writer discards all
+private work. Each slot must reach the same selected invocation before
+one publication ticket advances the epoch. No automatic replay or nearest
+available cut is allowed.
+
+The [mixed recovery tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
+compare every choice against serial execution on native pages and tensor
+lowering. The [prefix tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery/prefix.rs)
+resume at and between page boundaries and check the next write. The
+[eviction test](../../crates/nxrt-engine/src/native_decode/paged_state/versions/invoke.rs)
+removes a required page in the second slot after planning and checks that
+both private histories are released.
 
 ### Running a mixed workflow
 

@@ -23,10 +23,11 @@ mod shared_input;
 pub use shared_input::SharedStateInput;
 mod slots;
 pub use slots::{
-    BoundInvocation, PendingInvocation, SlotBinding, SlotResults, SlotTrajectory, StateSlots,
+    BoundInvocation, PendingInvocation, SlotBinding, SlotRecovery, SlotResults, SlotTrajectory,
+    StateSlots,
 };
 mod value;
-pub use value::{KvOwner, KvRowStore, RowAppend, StateValue, StoredKv};
+pub use value::{ExactKvPrefixes, KvOwner, KvRowStore, RowAppend, StateValue, StoredKv};
 
 #[derive(Debug)]
 pub enum InvocationType {
