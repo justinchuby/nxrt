@@ -302,7 +302,7 @@ fn hidden_generator_cannot_escape_rollback() {
 }
 
 fn attention(group: &SharedWeightGroup) -> StateSession {
-    use nxrt_ir::{Dim, state::KvFeedback};
+    use nxrt_ir::{Dim, state::KvBinding};
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let past = Dim::Symbolic(g.intern_symbol("past"));
@@ -334,9 +334,9 @@ fn attention(group: &SharedWeightGroup) -> StateSession {
         .build_kv_graph(
             g,
             Arc::new(WeightStore::new()),
-            &[KvFeedback {
+            &[KvBinding {
                 past: [pk, pv],
-                present: [nk, nv],
+                present: Some([nk, nv]),
                 capacity: 2.try_into().unwrap(),
             }],
         )

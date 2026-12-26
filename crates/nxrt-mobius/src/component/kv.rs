@@ -1,7 +1,7 @@
 //! Resolve logical feedback against the final component's public ports.
 //! No inference from spelling, order or equal tensor geometry.
 use super::*;
-use nxrt_ir::state::{KvFeedback, KvPlan};
+use nxrt_ir::state::{KvBinding, KvPlan};
 use nxrt_metadata::{StateKind, StatePortRole, StateUpdate, TensorDimension};
 use std::num::NonZeroUsize;
 
@@ -9,7 +9,7 @@ impl ComponentArtifact {
     /// Resolve bounded append and fixed KV declarations for guarded tensor execution.
     /// The IDs belong only to this graph. An empty list means no such
     /// declarations. The runtime still proves the actual writer and readers.
-    pub fn kv_feedback(&self) -> Result<Vec<KvFeedback>> {
+    pub fn kv_feedback(&self) -> Result<Vec<KvBinding>> {
         self.validate_local_contract("KV feedback")?;
         resolve(&self.graph, &self.state_groups)
     }
@@ -33,7 +33,7 @@ fn kv_update(group: &DecoderStateGroup) -> Option<StateUpdate> {
     }
 }
 
-fn resolve(graph: &Graph, groups: &[DecoderStateGroup]) -> Result<Vec<KvFeedback>> {
+fn resolve(graph: &Graph, groups: &[DecoderStateGroup]) -> Result<Vec<KvBinding>> {
     let mut result = Vec::new();
     for group in groups {
         let Some(update) = kv_update(group) else {
@@ -95,9 +95,9 @@ fn resolve(graph: &Graph, groups: &[DecoderStateGroup]) -> Result<Vec<KvFeedback
                     ComponentArtifact::named_port(graph, v, ports)?,
                 ])
             };
-            result.push(KvFeedback {
+            result.push(KvBinding {
                 past: names(&k.input, &v.input, graph.inputs())?,
-                present: names(&k.output, &v.output, graph.outputs())?,
+                present: Some(names(&k.output, &v.output, graph.outputs())?),
                 capacity,
             });
         }

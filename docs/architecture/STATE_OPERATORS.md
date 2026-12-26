@@ -1136,8 +1136,13 @@ a provider permission to mutate or publish any of these results.
   appends. A read-only graph needs no successor.
 - For tensor feedback, `GraphBuilder::finish_component()` emits opset 29.
   Run this graph using ordinary `model_graph`, or request guards with
-  `build_kv_graph` and a nonempty slice of `KvFeedback` declarations. Supply
-  exact past and present pairs and a positive bound for each group. All
+  `build_kv_graph` and a nonempty slice of `KvBinding` declarations. Supply
+  exact `past: [key, value]` input IDs and a positive capacity for each group.
+  Use `present: Some([next_key, next_value])` for feedback. Use `present: None`
+  to borrow an encoder bank. This requires a proven direct Attention read of
+  the nonempty bank, forbids logical writes to it and adds no successor.
+  A decoder can declare both kinds in one call. Bindings describe only the
+  proven state operations. Other consumers still execute as tensor nodes. All
   requested pairs must match in a single traversal. A repeated port, swapped
   successor or unproven writer declines the request. Before dispatch, each
   pair is checked against its own capacity. Other tensor computation remains
@@ -1679,7 +1684,7 @@ also covers an unaligned file range and failure after loading the taps.
 ## Opt-in CPU page execution
 
 Use `KvRowRegion::native` for a typed graph and `KvRowRegion::probe` with
-`KvFeedback` for tensor inputs. Both borrow the graph. A malformed native
+`KvBinding` for tensor inputs. Both borrow the graph. A malformed native
 graph is an error. A declined region leaves tensor execution available. The
 probe grants no access to a cache. It accepts only a closed single-layer
 append followed by one or more reads of its successor. All context

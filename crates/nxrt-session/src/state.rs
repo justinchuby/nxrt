@@ -23,7 +23,7 @@ pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,
     TensorSlot, TensorState, TensorStateSpec,
 };
-pub use nxrt_ir::state::KvFeedback;
+pub use nxrt_ir::state::KvBinding;
 mod region;
 pub use region::{StateDecline, StateProgram, StateSelection};
 mod publication;
@@ -89,11 +89,11 @@ impl SessionBuilder {
         self,
         graph: Graph,
         weights: Arc<WeightStore>,
-        feedback: &[state::KvFeedback],
+        bindings: &[state::KvBinding],
     ) -> Result<StateSession> {
-        let plan = state::recognize_kv(&graph, feedback).ok_or_else(|| {
+        let plan = state::recognize_kv(&graph, bindings).ok_or_else(|| {
             rejected(format!(
-                "cannot prove KV writes and readers for {feedback:?}, use ordinary tensor execution"
+                "cannot prove KV writes and readers for {bindings:?}, use ordinary tensor execution"
             ))
         })?;
         StateSession::build(self, graph, weights, plan)

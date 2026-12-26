@@ -2,7 +2,7 @@
 use super::*;
 use nxrt_engine::native_decode::PagedKvStore;
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::state::{KvFeedback, KvRowInputs, KvRowRegion};
+use nxrt_ir::state::{KvBinding, KvRowInputs, KvRowRegion};
 use nxrt_kv::{KvDType, PageTensorConfig, PagedKvCache};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits},
@@ -115,9 +115,9 @@ fn same_portable_graph_matches_tensor_history_and_logits_across_page_cuts() -> a
             .find(|&&id| graph.value(id).name.as_deref() == Some(name))
             .unwrap()
     };
-    let feedback = KvFeedback {
+    let feedback = KvBinding {
         past: ["past_key_values.0.key", "past_key_values.0.value"].map(|s| port(graph.inputs(), s)),
-        present: ["present.0.key", "present.0.value"].map(|s| port(graph.outputs(), s)),
+        present: Some(["present.0.key", "present.0.value"].map(|s| port(graph.outputs(), s))),
         capacity: ROWS.try_into()?,
     };
     let proof = KvRowRegion::probe(&graph, feedback).unwrap();

@@ -62,6 +62,7 @@ fn versions_are_values_without_a_management_contract() -> Result<()> {
 
 #[test]
 fn read_only_attention_needs_no_writer_or_feedback() -> Result<()> {
+    use nxrt_ir::state::{KvBinding, KvRowRegion, recognize_kv};
     let mut g = builder();
     let state = g.kv_state_input("encoder")?;
     let q = row(&mut g, "query", 2)?;
@@ -74,29 +75,66 @@ fn read_only_attention_needs_no_writer_or_feedback() -> Result<()> {
     g.output("result", &context)?;
     let graph = g.finish()?;
     let input = graph.inputs()[0];
-    let export = lower_kv(
-        graph,
-        &[NativeKvInput {
-            input,
-            capacity: NonZeroUsize::new(2).unwrap(),
-        }],
-    )
-    .unwrap();
+    let capacity = NonZeroUsize::new(2).unwrap();
+    let inputs = [NativeKvInput { input, capacity }];
+    let native = inspect_kv(&graph, &inputs).unwrap();
+    let export = lower_kv(graph, &inputs).unwrap();
     let feeds = export.ports[&input].map(|id| export.graph.value(id).name.clone().unwrap());
     let k = Tensor::from_f32(&[1, 1, 2, 2], &[1., 2., 3., 4.]).unwrap();
     let v = Tensor::from_f32(&[1, 1, 2, 3], &[4., 5., 6., 7., 8., 9.]).unwrap();
     let q = Tensor::from_f32(&[1, 1, 1, 2], &[0., 0.]).unwrap();
     let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 2], &[0, 1]).unwrap();
-    let out = session(export.graph)
-        .run(&[
-            (&feeds[0], &k),
-            (&feeds[1], &v),
+    let feeds_for = |m| {
+        [
+            (feeds[0].as_str(), &k),
+            (feeds[1].as_str(), &v),
             ("query", &q),
-            ("visible", &mask),
-        ])
+            ("visible", m),
+        ]
+    };
+    let out = session(export.graph.clone())
+        .run(&feeds_for(&mask))
         .unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].to_vec_f32(), [7., 8., 9.]);
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&export.graph)).unwrap();
+    let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+    let binding = KvBinding {
+        past: feeds.each_ref().map(|name| {
+            *loaded
+                .inputs()
+                .iter()
+                .find(|&&id| loaded.value(id).name.as_ref() == Some(name))
+                .unwrap()
+        }),
+        present: None,
+        capacity,
+    };
+    assert!(KvRowRegion::probe(&loaded, binding).is_none());
+    let mut reversed = binding;
+    reversed.past.reverse();
+    assert!(recognize_kv(&loaded, &[reversed]).is_none());
+    let mut guarded = InferenceSession::builder()
+        .device(DevicePreference::Cpu)
+        .build_kv_graph(loaded, Arc::new(WeightStore::new()), &[binding])
+        .unwrap();
+    for plan in [&native, guarded.plan()] {
+        assert!(matches!(plan.operations(), [
+            KvOp::Import { state, .. },
+            KvOp::Attention { state: read, mask: Some(_), .. }
+        ] if state == read));
+    }
+    let denied = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 2], &[0, 0]).unwrap();
+    let other = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 2], &[1, 0]).unwrap();
+    assert_eq!(
+        guarded.run(&feeds_for(&mask)).unwrap()[0].to_vec_f32(),
+        out[0].to_vec_f32()
+    );
+    assert!(guarded.run(&feeds_for(&denied)).is_err());
+    assert_eq!(
+        guarded.run(&feeds_for(&other)).unwrap()[0].to_vec_f32(),
+        [4., 5., 6.]
+    );
     Ok(())
 }
 
