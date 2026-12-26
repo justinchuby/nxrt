@@ -11760,14 +11760,26 @@ fn strict_controlled_host_cover_preserves_flat_custom_source() {
     let probes = ProbeLog::default();
     let mut standalone = AcceleratorEp::new(vec!["Neg"]);
     standalone.probes = Some(probes.clone());
-    let standalone = Arc::new(standalone);
-    let build = |owner: Arc<dyn ExecutionProvider>, control| {
+    let order = crate::ExecutionProviderOrder::new(Arc::new(standalone));
+    let build_order = |order, control| {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
-            .execution_providers(crate::ExecutionProviderOrder::new(standalone.clone()).then(owner))
+            .execution_providers(order)
             .option("opset_conversion", "strict")
             .placement_control(control)
             .build()
+    };
+    let build = |owner, control| build_order(order.clone().then(owner), control);
+    let check_source_and_output = |session: &mut crate::InferenceSession| {
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        let domain = nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN;
+        assert_eq!(session.graph().opset_import(domain), Some(1));
+        assert_eq!(session.graph().node(inv).domain(), domain);
+        let input = Tensor::from_f32(&[2, 2], &[2., 0., 0., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [-0.5, 0., 0., -0.25]
+        );
     };
     let scored = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     let cpu = linked_compile_only_cpu(&weights, limits);
@@ -11785,15 +11797,7 @@ fn strict_controlled_host_cover_preserves_flat_custom_source() {
             plan.node_placement,
             HashMap::from([(inv, EpId(1)), (neg, EpId(1))])
         );
-        assert_eq!(session.graph().opset_import(""), Some(29));
-        let domain = nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN;
-        assert_eq!(session.graph().opset_import(domain), Some(1));
-        assert_eq!(session.graph().node(inv).domain(), domain);
-        let input = Tensor::from_f32(&[2, 2], &[2., 0., 0., 4.]).unwrap();
-        assert_eq!(
-            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
-            [-0.5, 0., 0., -0.25]
-        );
+        check_source_and_output(&mut session);
     }
     let compiled = Arc::new(AtomicUsize::new(0));
     let partial = |op| {
@@ -11829,6 +11833,52 @@ fn strict_controlled_host_cover_preserves_flat_custom_source() {
         );
     }
     assert_eq!(compiled.load(Ordering::SeqCst), 0);
+
+    let cohort = |prefix, suffix| order.clone().then(partial(prefix)).then(partial(suffix));
+    let control = PlacementControl::new().phase_override(
+        crate::PhaseKind::General,
+        crate::PhasePlacementOverride {
+            excluded_eps: [EpId(0)].into(),
+            ..Default::default()
+        },
+    );
+    let converted = build_order(cohort("linalg_inv", "Neg"), control.clone());
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let mut session = converted.expect("the eligible Host cohort can cover flat custom source");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(inv, EpId(1)), (neg, EpId(2))])
+        );
+        let [edge] = plan.transfers.as_slice() else {
+            panic!("only the inverse result can cross between Host regions");
+        };
+        assert_eq!(
+            (edge.value, edge.from_ep, edge.to_ep),
+            (graph.node(inv).outputs()[0].unwrap(), EpId(1), EpId(2))
+        );
+        check_source_and_output(&mut session);
+        assert_eq!(compiled.load(Ordering::SeqCst), 2);
+    } else {
+        assert!(
+            matches!(converted, Err(SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary,
+        }) if placement_summary.contains("forbids mixed covers"))
+        );
+        assert_eq!(compiled.load(Ordering::SeqCst), 0);
+    }
+    let before = compiled.load(Ordering::SeqCst);
+    assert!(matches!(
+        build_order(cohort("linalg_inv", "linalg_inv"), control.clone()),
+        Err(SessionError::OpsetConversion { diagnostics }) if diagnostics.contains("Neg")
+    ));
+    assert!(matches!(
+        build_order(cohort("Neg", "Neg"), control),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("pkg.torch.aten::linalg_inv")
+    ));
+    assert_eq!(compiled.load(Ordering::SeqCst), before);
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), scored);
     assert!(probes.lock().unwrap().is_empty());
 }
@@ -22508,6 +22558,7 @@ fn compile_only_host_covers_opt_out_child() {
     compile_only_host_placement_keeps_private_symbols_inside_selected_regions();
     compile_only_host_search_reserves_a_later_whole_offer();
     controlled_host_cover_ignores_an_excluded_standalone_registration();
+    strict_controlled_host_cover_preserves_flat_custom_source();
     authored_compile_only_host_pin_can_use_an_ordinary_native_cpu();
     source_function_cover_can_use_installed_or_forked_host_compilers();
     homogeneous_host_retry_can_complete_a_cover_with_a_live_function();

@@ -1690,14 +1690,17 @@ impl SessionBuilder {
 
         // Provider probes and explicit placement must agree on source IDs.
         // Only caller-mandated conversion and ingress legalization precede them.
+        let host_cover_source = std::cell::LazyCell::new(|| {
+            hetero::is_plain_region_tree(&graph)
+                || (graph.subgraphs().is_empty()
+                    && hetero::can_skip_closed_provider_leaf_discovery(&graph))
+        });
         let fixed_host_owner = if can_plan_controlled_regions
             && (opset_conversion == OpsetConversionPolicy::None
                 || (opset_conversion == OpsetConversionPolicy::Strict
                     && level == OptimizationLevel::All))
             && let Some(control) = &self.placement_control
-            && (hetero::is_plain_region_tree(&graph)
-                || (graph.subgraphs().is_empty()
-                    && hetero::can_skip_closed_provider_leaf_discovery(&graph)))
+            && *host_cover_source
         {
             PlacementPlanner::fixed_compile_only_host_owner(&providers, control)?
         } else {
@@ -1708,7 +1711,7 @@ impl SessionBuilder {
             && (opset_conversion == OpsetConversionPolicy::None
                 || (opset_conversion == OpsetConversionPolicy::Strict
                     && level == OptimizationLevel::All
-                    && hetero::is_plain_region_tree(&graph)))
+                    && *host_cover_source))
             && let Some(control) = &self.placement_control
         {
             PlacementPlanner::controlled_compile_only_host_cohort(
