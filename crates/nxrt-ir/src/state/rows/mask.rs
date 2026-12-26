@@ -1,0 +1,141 @@
+//! Score operands are reader-local. Preserve strides implied by broadcast
+//! dimensions without expanding the mask to the whole score matrix.
+use super::*;
+
+/// Contiguous [1, H or 1, U or 1, L] in chronological key order.
+/// Boolean values use canonical bytes (0 hidden, 1 visible).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KvRowMask<'a> {
+    Boolean([usize; 4], &'a [u8]),
+    Additive([usize; 4], &'a [f32]),
+}
+
+impl<'a> KvRowMask<'a> {
+    pub fn padding(visible: &'a [u8]) -> Self {
+        Self::Boolean([1, 1, 1, visible.len()], visible)
+    }
+
+    pub(super) fn check(
+        self,
+        name: &str,
+        heads: usize,
+        count: usize,
+        length: usize,
+    ) -> Result<(), String> {
+        let (shape, len) = match self {
+            Self::Boolean(shape, data) => (shape, data.len()),
+            Self::Additive(shape, data) => (shape, data.len()),
+        };
+        // The plan also checks symbolic equality, dtype and Boolean bytes.
+        let [b, h, u, l] = shape;
+        if b != 1
+            || (h != 1 && h != heads)
+            || (u != 1 && u != count)
+            || l != length
+            || shape.into_iter().try_fold(1usize, usize::checked_mul) != Some(len)
+        {
+            return Err(error(format!(
+                "mask {name:?} needs [1,{heads} or 1,{count} or 1,L] with L={length}, got {shape:?} and {len} elements"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn binding(&self) -> Binding<'_> {
+        match self {
+            Self::Boolean(shape, data) => Binding {
+                dtype: DataType::Bool,
+                shape,
+                data: Some(data),
+            },
+            Self::Additive(shape, _) => Binding {
+                dtype: DataType::Float32,
+                shape,
+                data: None,
+            },
+        }
+    }
+}
+
+/// Required score capabilities in addition to scale, softcap and visibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvScoreKind {
+    /// A Boolean input shared by all query heads.
+    SharedVisibility,
+    /// The Boolean head axis can vary.
+    HeadVisibility,
+    /// Broadcast FP32 terms after capping.
+    Additive,
+    /// Chronological key index times the query head's slope after capping.
+    Linear,
+}
+
+/// Checked score operand. A linear term uses one slope or one per query head.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KvScore<'a> {
+    Plain,
+    Mask(KvRowMask<'a>),
+    Linear(&'a [f32]),
+}
+
+pub(super) enum ScoreSource {
+    Plain,
+    Mask { name: String, kind: KvScoreKind },
+    Linear(Box<[f32]>),
+}
+
+impl ScoreSource {
+    pub(super) fn kind(&self) -> Option<KvScoreKind> {
+        match self {
+            Self::Plain => None,
+            Self::Mask { kind, .. } => Some(*kind),
+            Self::Linear(_) => Some(KvScoreKind::Linear),
+        }
+    }
+
+    pub(super) fn prove(
+        g: &Graph,
+        plan: &KvPlan,
+        mask: Option<ValueId>,
+        inputs: &[ValueId],
+        heads: usize,
+    ) -> Option<Self> {
+        let Some(id) = mask else {
+            return Some(Self::Plain);
+        };
+        let Some(scale) = plan.key_scale(id) else {
+            if !inputs.contains(&id) {
+                return None;
+            }
+            let operand = g.value(id);
+            let kind = match operand.tensor_dtype()? {
+                DataType::Bool if operand.tensor_shape()?[1].as_static() == Some(1) => {
+                    KvScoreKind::SharedVisibility
+                }
+                DataType::Bool => KvScoreKind::HeadVisibility,
+                DataType::Float32 => KvScoreKind::Additive,
+                _ => return None,
+            };
+            return Some(Self::Mask {
+                name: operand.name.clone()?,
+                kind,
+            });
+        };
+        // Only immutable inline parameters are available to this profile.
+        // Mapped and converted weights keep their tensor path.
+        let crate::WeightRef::Inline(w) = g.initializer(scale)? else {
+            return None;
+        };
+        let [1, count, 1, 1] = w.dims[..] else {
+            return None;
+        };
+        if (count != 1 && count != heads) || w.data.len() != count.checked_mul(4)? {
+            return None;
+        }
+        let values = crate::read_vec_le::<f32>(&w.data).ok()?;
+        values
+            .iter()
+            .all(|x| x.is_finite())
+            .then(|| Self::Linear(values.into_boxed_slice()))
+    }
+}

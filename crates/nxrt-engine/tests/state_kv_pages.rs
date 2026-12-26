@@ -4,7 +4,7 @@ use nxrt_engine::native_decode::{PagedKvStep, gqa_present_allocations};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{
     DataType,
-    state::{KvRowInputs, KvRowRegion},
+    state::{KvRowInputs, KvRowMask, KvRowRegion},
 };
 use nxrt_kv::{KvCacheOps, KvDType, LayerKv, PageTensorConfig, PagedKvCache};
 use nxrt_mobius::{
@@ -428,13 +428,67 @@ fn a_shared_query_obeys_each_output_mask_even_after_reordering() -> anyhow::Resu
         root,
         KvRowInputs {
             rows: &[("q", &[1., 0., 0., 1.]), ("k", &[1., 2.]), ("v", &[7., 8.])],
-            masks: &[("old", &[1, 0]), ("new", &[0, 1])],
+            masks: &[
+                ("old", KvRowMask::padding(&[1, 0])),
+                ("new", KvRowMask::padding(&[0, 1])),
+            ],
         },
     )?;
     assert_eq!(
         staged.contexts(),
         [vec![7., 8., 7., 8.], vec![1., 2., 1., 2.]]
     );
+    Ok(())
+}
+
+#[test]
+fn hidden_additive_keys_are_never_borrowed_on_a_private_append() -> anyhow::Result<()> {
+    let mut graph = fixture_with_masks(16, 2, [Some("bias"); 2])?;
+    let id = *graph
+        .inputs()
+        .iter()
+        .find(|&&id| graph.value(id).name.as_deref() == Some("bias"))
+        .unwrap();
+    graph.value_mut(id).set_dtype(DataType::Float32);
+    graph.value_mut(id).set_dim(1, 2.into());
+    let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 16)).unwrap();
+    let cpu = CpuExecutionProvider::new()?;
+    let step = PagedKvStep::new(StateProgram::select(proof, &[&cpu])?.program.unwrap());
+    let mut cache = PagedKvCache::new_with_layer_tensor_configs(
+        2,
+        KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::new(1, 2)],
+        2,
+    );
+    let root = cache.create_sequence();
+    cache.append_token_kv(
+        root,
+        &[LayerKv {
+            key: &[0., 1.],
+            value: &[1., 2.],
+        }],
+    )?;
+    let hidden = f32::NEG_INFINITY;
+    let mask = KvRowMask::Additive([1, 2, 1, 2], &[hidden, 0., hidden, hidden]);
+    let staged = step.stage(
+        &mut cache,
+        root,
+        KvRowInputs {
+            rows: &[
+                ("q", &[1.; 4]),
+                ("q2", &[2.; 4]),
+                ("k", &[1., 2.]),
+                ("v", &[7., 8.]),
+            ],
+            masks: &[("bias", mask)],
+        },
+    )?;
+    assert_eq!(
+        staged.contexts(),
+        [vec![7., 8., 0., 0.], vec![7., 8., 0., 0.]]
+    );
+    // Two readers, one visible key/value pair each.
+    assert_eq!(staged.bytes_read(), 2 * (2 + 2) * 4);
     Ok(())
 }
 

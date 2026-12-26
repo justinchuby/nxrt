@@ -4,6 +4,10 @@ use super::*;
 use nxrt_ir::state::{KvAttentionOptions, KvVisibility};
 
 fn graph(dtype: DataType) -> anyhow::Result<Graph> {
+    readers(dtype, 3, Some([1, 1]))
+}
+
+fn readers(dtype: DataType, queries: usize, axes: Option<[usize; 2]>) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 2,
         max_inline_bytes: 0,
@@ -12,9 +16,13 @@ fn graph(dtype: DataType) -> anyhow::Result<Graph> {
     let q = g.input(
         "q",
         DataType::Float32,
-        vec![1.into(), 2.into(), 3.into(), 2.into()],
+        vec![1.into(), 2.into(), queries.into(), 2.into()],
     )?;
-    let mask = g.input("mask", dtype, vec![1.into(), 1.into(), 1.into(), 4.into()])?;
+    let [h, u] = match axes {
+        Some(axes) => axes.map(Into::into),
+        None => [g.symbol("mask_heads")?, g.symbol("mask_queries")?],
+    };
+    let mask = g.input("mask", dtype, vec![1.into(), h, u, 4.into()])?;
     let options = KvAttentionOptions {
         visibility: KvVisibility {
             causal: true,
@@ -44,8 +52,134 @@ fn one_padding_row_serves_distinct_readers_without_expansion() -> anyhow::Result
 }
 
 #[test]
-fn compact_additive_bias_survives_tensor_fallback_after_softcap() -> anyhow::Result<()> {
+fn compact_additive_bias_is_borrowed_after_softcap() -> anyhow::Result<()> {
     compare(DataType::Float32, [1; 4])
+}
+
+#[test]
+fn equal_size_head_and_query_masks_keep_their_axes_across_calls() -> anyhow::Result<()> {
+    let cap = 8.try_into()?;
+    for dtype in [DataType::Bool, DataType::Float32] {
+        let graph = readers(dtype, 2, None)?;
+        let counts = StoreCounts::chunks();
+        let owner = KvOwner::with_store(cap, counts.observe(pool(6)?));
+        let q = Tensor::zeros(DataType::Float32, vec![1, 2, 2, 2])?;
+        for (paged, mut s) in [
+            (true, session(graph.clone(), cpu()?, &owner)?),
+            (false, session(graph.clone(), cpu()?, &KvOwner::dense(cap))?),
+            (true, projected(graph, owner)?),
+        ] {
+            let history = s.initial(
+                "kv_tensor_0",
+                [
+                    Tensor::zeros(DataType::Float32, vec![1, 1, 4, 2])?,
+                    Tensor::from_f32(&[1, 1, 4, 2], &[1., 1., 2., 1., 3., 1., 4., 1.])?,
+                ],
+            )?;
+            for (heads, tokens, expected) in [
+                (2, 1, [1., 1., 0., 0.]),
+                (1, 2, [1., 0., 1., 0.]),
+                (2, 2, [1., 0., 3., 4.]),
+            ] {
+                let shape = [1, heads, tokens, 4];
+                let visible =
+                    &[1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1][..heads * tokens * 4];
+                let mask = if dtype == DataType::Bool {
+                    Tensor::from_raw(dtype, shape.to_vec(), visible)?
+                } else {
+                    let scores = visible
+                        .iter()
+                        .map(|&v| if v == 1 { 0.5 } else { f32::NEG_INFINITY })
+                        .collect::<Vec<_>>();
+                    Tensor::from_f32(&shape, &scores)?
+                };
+                let out = s.invoke(&[("q", &q), ("mask", &mask)], &[("kv_tensor_0", &history)])?;
+                assert_eq!(s.has_tensor_projection(), !paged);
+                for name in ["plain", "capped"] {
+                    let mut want = expected;
+                    // The last query sees only keys 1..=3 in the windowed reader.
+                    if name == "capped" && tokens == 1 {
+                        want[1] = 0.;
+                    }
+                    let want = want.map(|v| [v, f32::from(v != 0.)]).concat();
+                    assert_eq!(
+                        out.tensor(name)?.to_vec_f32(),
+                        want,
+                        "{name} {shape:?} {dtype:?} paged={paged}"
+                    );
+                }
+            }
+        }
+        assert_eq!(counts.exported_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn additive_rows_borrow_the_declared_slice_and_validate_before_dispatch() -> anyhow::Result<()> {
+    use nxrt_ir::state::{KvHistory, KvScore, KvScoreKind, NativeKvInput};
+    let g = readers(DataType::Float32, 2, None)?;
+    let input = NativeKvInput {
+        input: g.inputs()[0],
+        capacity: 8.try_into()?,
+    };
+    let admitted =
+        nxrt_ir::state::NativeStateGraph::new(g, &[input]).map_err(anyhow::Error::msg)?;
+    let partition = admitted
+        .partition_kv_rows()
+        .expect("two readers of one history");
+    let region = &partition.regions[0].0;
+    assert_eq!(region.mask_inputs(), 1);
+    assert_eq!(
+        region
+            .reader_options()
+            .map(|(_, kind)| kind)
+            .collect::<Vec<_>>(),
+        [Some(KvScoreKind::Additive); 2]
+    );
+    let history = KvHistory {
+        batch: 1,
+        heads: 1,
+        key_width: 2,
+        value_width: 2,
+        length: 4,
+    };
+    let data = [0.5; 8];
+    let rows = [("q", &[0.; 8][..])];
+    for mask in [
+        KvRowMask::Additive([1, 2, 1, 4], &data[..4]),
+        KvRowMask::Additive([1, 1, 2, 4], &data[..7]),
+        KvRowMask::Additive([1, 1, 1, 8], &data),
+        KvRowMask::Additive([1, 4, 1, 4], &[0.; 16]),
+        KvRowMask::Boolean([1, 2, 1, 4], &[1; 8]),
+    ] {
+        let args = KvRowInputs {
+            rows: &rows,
+            masks: &[("mask", mask)],
+        };
+        assert!(
+            region.bind_chunk(history, 2.try_into()?, args).is_err(),
+            "{mask:?}"
+        );
+    }
+    let masks = [("mask", KvRowMask::Additive([1, 2, 1, 4], &data))];
+    let bound = region
+        .bind_chunk(
+            history,
+            2.try_into()?,
+            KvRowInputs {
+                rows: &rows,
+                masks: &masks,
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+    for reader in bound.queries() {
+        let KvScore::Mask(KvRowMask::Additive([1, 2, 1, 4], borrowed)) = reader.score else {
+            panic!("wrong mask")
+        };
+        assert!(std::ptr::eq(borrowed, &data[..]));
+    }
+    Ok(())
 }
 
 fn projected(graph: Graph, owner: KvOwner) -> anyhow::Result<InvocationSession> {
@@ -106,7 +240,7 @@ fn compare(dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
             ],
         )?;
         let out = s.invoke(&[("q", &q), ("mask", &mask)], &[("kv_tensor_0", &history)])?;
-        assert_eq!(s.has_tensor_projection(), !paged || !compact);
+        assert_eq!(s.has_tensor_projection(), !paged);
         for name in ["capped", "plain"] {
             let capped = name == "capped";
             let values = out.tensor(name)?.to_vec_f32();
@@ -141,7 +275,7 @@ fn compare(dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
             }
         }
     }
-    assert_eq!(counts.exported_bytes(), if compact { 0 } else { 128 });
+    assert_eq!(counts.exported_bytes(), 0);
     Ok(())
 }
 

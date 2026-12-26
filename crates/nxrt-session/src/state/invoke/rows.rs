@@ -4,7 +4,7 @@ mod compute;
 use super::*;
 use crate::state::region::Offer;
 use compute::TensorStage;
-use nxrt_ir::state::{BoundKvRows, KvRowOperand, KvRowWiring};
+use nxrt_ir::state::{BoundKvRows, KvRowMask, KvRowOperand, KvRowWiring};
 use smallvec::SmallVec;
 use std::num::NonZeroUsize;
 
@@ -36,7 +36,7 @@ struct Operands<'a> {
     past: &'a StateValue,
     history: KvHistory,
     rows: SmallVec<[(&'a str, &'a [f32]); 4]>,
-    masks: SmallVec<[(&'a str, &'a [u8]); 1]>,
+    masks: SmallVec<[(&'a str, KvRowMask<'a>); 1]>,
 }
 
 impl Group {
@@ -71,8 +71,19 @@ impl Group {
         let mut rows = SmallVec::new();
         let mut masks = SmallVec::new();
         for (name, t) in public.chain(self.fields(states)) {
-            if t.dtype == DataType::Bool {
-                masks.push((name, t.try_as_host_bytes()?));
+            if region.is_mask(name) {
+                let shape = t.shape.as_slice().try_into().map_err(|_| {
+                    rejected(format!(
+                        "score mask {name:?} requires rank four, got {:?}",
+                        t.shape
+                    ))
+                })?;
+                let mask = if t.dtype == DataType::Bool {
+                    KvRowMask::Boolean(shape, t.try_as_host_bytes()?)
+                } else {
+                    KvRowMask::Additive(shape, fp32(name, t)?)
+                };
+                masks.push((name, mask));
             } else {
                 rows.push((name, fp32(name, t)?));
             }

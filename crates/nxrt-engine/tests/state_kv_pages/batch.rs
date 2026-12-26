@@ -254,7 +254,10 @@ fn compare_ragged(dv: usize, masked: bool) -> anyhow::Result<()> {
             (0..inputs[i].len())
                 .map(|j| {
                     let n = start + j + 1;
-                    [("ends", &ends[n - 1][..n]), ("odd", &odd[..n])]
+                    [
+                        ("ends", KvRowMask::padding(&ends[n - 1][..n])),
+                        ("odd", KvRowMask::padding(&odd[..n])),
+                    ]
                 })
                 .collect::<Vec<_>>()
         });
@@ -308,7 +311,10 @@ fn compare_ragged(dv: usize, masked: bool) -> anyhow::Result<()> {
                 let masks = feed
                     .masks
                     .iter()
-                    .map(|&(name, bytes)| {
+                    .map(|&(name, mask)| {
+                        let KvRowMask::Boolean(_, bytes) = mask else {
+                            unreachable!()
+                        };
                         Ok((
                             name,
                             Tensor::from_raw(DataType::Bool, vec![1, 1, 1, bytes.len()], bytes)?,
@@ -497,14 +503,14 @@ fn shared_and_optional_masks_hide_reads_without_truncating_history() -> anyhow::
             head.reserve(&head.version()?)?,
             KvRowInputs {
                 rows: &feeds(&[2., 4.]),
-                masks: &[("visible", &[1])],
+                masks: &[("visible", KvRowMask::padding(&[1]))],
             },
         )?
         .publish()?;
     let rows = feeds(&[6., 8.]);
     let hidden_tail = KvRowInputs {
         rows: &rows,
-        masks: &[("visible", &[1, 0])],
+        masks: &[("visible", KvRowMask::padding(&[1, 0]))],
     };
     let fork = first.state.fork();
     let child = shared
@@ -528,7 +534,7 @@ fn shared_and_optional_masks_hide_reads_without_truncating_history() -> anyhow::
             head.reserve(parent.state.version())?,
             KvRowInputs {
                 rows: &feeds(&[10., 12.]),
-                masks: &[("visible", &[0, 1, 0])],
+                masks: &[("visible", KvRowMask::padding(&[0, 1, 0]))],
             },
         )?
         .publish()?;
@@ -550,16 +556,19 @@ fn invalid_late_masks_release_all_writers_before_dispatch() -> anyhow::Result<()
     let rows = feeds(&[1., 3.]);
     let first = KvRowInputs {
         rows: &rows,
-        masks: &[("a", &[1]), ("b", &[1])],
+        masks: &[
+            ("a", KvRowMask::padding(&[1])),
+            ("b", KvRowMask::padding(&[1])),
+        ],
     };
-    let valid = &[1, 0][..];
+    let valid = KvRowMask::padding(&[1, 0]);
     for masks in [
         &[][..],
         &[("a", valid), ("a", valid)],
         &[("a", valid), ("q", valid)],
-        &[("a", valid), ("b", &[1])],
-        &[("a", valid), ("b", &[1, 0, 0])],
-        &[("a", valid), ("b", &[1, 2])],
+        &[("a", valid), ("b", KvRowMask::padding(&[1]))],
+        &[("a", valid), ("b", KvRowMask::padding(&[1, 0, 0]))],
+        &[("a", valid), ("b", KvRowMask::padding(&[1, 2]))],
     ] {
         let bad = KvRowInputs { rows: &rows, masks };
         let error = session

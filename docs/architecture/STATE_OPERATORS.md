@@ -1840,11 +1840,17 @@ disables capping. A signed or zero source coefficient can be expressed
 by transforming Q before the read. An explicit native scale must be positive.
 
 Use a rank-four graph input broadcastable to [B,Hq,U,L] with exact L.
-A regular padded chunk can share a Boolean [B,1,1,L] across heads and
-queries. The CPU page reader clips a contiguous visible run once per
-reader and keeps holes when necessary. A Boolean [B,1,U,L] can vary by
-query. Head-specific masks and FP32 biases can use the tensor projection.
-For example a [1,Hq,1,L] bias is added directly by standard Attention.
+The single-lane CPU page reader borrows Boolean visibility and FP32
+additive terms directly. It selects one row by query head and token,
+then applies the reader's window. The input shape matters even when
+the element counts match. For Hq = U = 2, [1,2,1,L] varies by head
+and [1,1,2,L] varies by query. Both cost 2L elements. Neither requires
+expansion to [1,2,2,L] or an export of the KV history.
+
+For a shared Boolean [1,1,1,L], the CPU clips a contiguous visible run
+once per reader and preserves any holes. False and additive negative
+infinity exclude a key. A fully hidden row yields zero. A finite bias
+is added after softcap, using the original logical key index.
 All positions remain relative to the physical input sequence including
 padding. Use explicit visibility for other alignments.
 
@@ -2724,10 +2730,12 @@ logical size of every borrowed key and value row, including repeated
 reads. It excludes COW, storage traffic and explicit export.
 
 At dispatch the caller supplies a compatible sequence, FP32 page store and
-named contiguous rows. Batch, step and query length must be one, with
-default scaling. A reader can see the full history or supply its own
-Boolean visibility mask. Providers that require unrestricted attention
-decline during probing when `region.mask_inputs() != 0`.
+named contiguous rows. Batch, step and query length must be one.
+Probe `region.reader_options()` in context output order. Each item
+pairs visibility, scale and softcap with an optional `KvScoreKind`.
+Decline the region if any reader requires an unsupported combination.
+`mask_inputs()` only counts distinct explicit inputs. A linear term
+can apply even when this count is zero.
 The binding check runs before fork. A partial final page uses copy-on-write.
 Additional readers consume that same successor without appending twice.
 Only the explicit export via `materialize_sequence` gathers a full history.
@@ -2796,7 +2804,10 @@ port once, in any order.
 ```rust
 let inputs = KvRowInputs {
     rows: &feeds,
-    masks: &[("recent", &[0, 1, 1]), ("prefix", &[1, 1, 0])],
+    masks: &[
+        ("recent", KvRowMask::padding(&[0, 1, 1])),
+        ("prefix", KvRowMask::padding(&[1, 1, 0])),
+    ],
 };
 let staged = step.stage(&mut cache, parent, inputs)?;
 ```
@@ -2808,8 +2819,11 @@ past [A, B] + append C ─── candidate [A, B, C]
                           commit keeps A, B, C
 ```
 
-Each slice is a contiguous Bool [1,1,1,P+1] with bytes 0 or 1. The mask
-applies to every head of that reader. A fully hidden row yields zero.
+Here each slice is a contiguous Bool [1,1,1,P+1] shared by all heads.
+For per-head visibility use `KvRowMask::Boolean(shape, bytes)`. For FP32
+bias use `KvRowMask::Additive(shape, values)`. The binder checks the
+shape, dtype, length and canonical Boolean values before staging.
+A fully hidden row yields zero.
 The CPU scores and reduces only visible positions in logical order,
 reusing score scratch across heads. Hidden positions contribute no
 borrowed KV bytes. The store still requires a complete history because
@@ -3011,9 +3025,11 @@ Each flattened query sees the prefix ending at that token. When no reader
 takes a mask and all agree on the left extent, the adapter supplies ONNX
 `nonpad_kv_seqlen` as one INT64 per query. Right bounds cannot exclude any
 additional keys. Persistent bindings upload this vector once per batch.
-For explicit masks or different windows, each reader gets a Boolean row
+For head-shared Boolean masks or different windows, each reader gets a Boolean row
 intersected with its own bounds and live prefix. Drift can index the
-replica pages directly with either representation.
+replica pages directly with either representation. The replica compiler
+declines head-specific visibility and score biases before reserving
+storage. Use `InvocationSession` for those readers.
 
 For example, a three-token chunk appended after 15 rows binds
 `[16,17,18]`, even though all three queries reference the same final
