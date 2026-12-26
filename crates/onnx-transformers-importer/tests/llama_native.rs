@@ -1632,6 +1632,96 @@ fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
 }
 
 #[test]
+fn step3p7_attention_context_replays_typed_kv_with_local_causality() {
+    use onnx_transformers_importer::import_step3p7_attention_context_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type":"step3p7", "image_token_id":3, "text_config":{
+            "model_type":"step3p5", "hidden_size":2, "vocab_size":4, "dtype":"bfloat16",
+            "num_hidden_layers":2, "head_dim":1, "max_position_embeddings":8,
+            "num_attention_heads":2, "num_attention_groups":1,
+            "layer_types":["full_attention","sliding_attention"], "sliding_window":2,
+            "attention_other_setting":{"num_attention_heads":2,"num_attention_groups":1},
+        },
+    });
+    write_config(root.path(), &config);
+    let bf = |x: f32| half::bf16::from_f32(x).to_f32();
+    let enc = |x: &[f32]| {
+        x.iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let q: [[f32; 2]; 3] = [[0., 1.], [0., 1.], [0., -1.]];
+    let k = [0., 1., 2.];
+    let v = [1., 3., 8.];
+    for layer in 0..2 {
+        let artifact = import_step3p7_attention_context_checkpoint(
+            root.path(),
+            ImportOptions::default(),
+            layer,
+        )
+        .unwrap();
+        let (graph, groups) = artifact.into_parts();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].ports.len(), 2);
+        assert!(groups[0].ports.iter().all(|p| p.layer == Some(layer)));
+        let mut m = session(graph, Arc::new(WeightStore::new()), "none");
+        let pk = format!("past_key_values.{layer}.key");
+        let pv = format!("past_key_values.{layer}.value");
+        let mut key = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 1]).unwrap();
+        let mut value = key.clone();
+        for (start, end) in [(0, 2), (2, 3)] {
+            let n = end - start;
+            let q_tensor = Tensor::from_raw(
+                DataType::BFloat16,
+                vec![1, n, 2, 1],
+                &enc(&q[start..end].concat()),
+            )
+            .unwrap();
+            let k_tensor =
+                Tensor::from_raw(DataType::BFloat16, vec![1, n, 1, 1], &enc(&k[start..end]))
+                    .unwrap();
+            let v_tensor =
+                Tensor::from_raw(DataType::BFloat16, vec![1, n, 1, 1], &enc(&v[start..end]))
+                    .unwrap();
+            let out = m
+                .run(&[
+                    ("query", &q_tensor),
+                    ("key", &k_tensor),
+                    ("value", &v_tensor),
+                    (&pk, &key),
+                    (&pv, &value),
+                ])
+                .unwrap();
+            let expected: Vec<_> = (start..end)
+                .flat_map(|i| {
+                    q[i].into_iter().map(move |q| {
+                        let first = if layer == 1 {
+                            (i + 1).saturating_sub(2)
+                        } else {
+                            0
+                        };
+                        let exps: Vec<_> = k[first..=i].iter().map(|&k| (q * k).exp()).collect();
+                        let sum: f32 = exps.iter().sum();
+                        bf(exps
+                            .iter()
+                            .zip(&v[first..=i])
+                            .map(|(p, v)| bf(p / sum) * v)
+                            .sum())
+                    })
+                })
+                .collect();
+            assert_eq!(out[0].shape, [1, n, 2]);
+            assert_eq!(out[0].as_bytes(), enc(&expected));
+            assert_eq!(out[1].to_vec_f32(), k[..end]);
+            assert_eq!(out[2].to_vec_f32(), v[..end]);
+            key = out[1].clone();
+            value = out[2].clone();
+        }
+    }
+}
+
+#[test]
 fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
     use onnx_transformers_importer::{
         import_step3p7_qkv_checkpoint, import_step3p7_rotary_qkv_checkpoint,
