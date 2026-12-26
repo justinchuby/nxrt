@@ -33,6 +33,7 @@ mod fixed_attention;
 mod grid_rotary_positions;
 pub mod grid_rotary_vision;
 pub mod grouped_bottleneck_vision;
+pub mod head_gated_readout;
 pub mod hifi_gan;
 pub mod hybrid;
 pub mod indexed_patch_projector;

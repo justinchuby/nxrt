@@ -1632,6 +1632,90 @@ fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
 }
 
 #[test]
+fn step3p7_attention_readout_gates_each_head_before_projection() {
+    use onnx_transformers_importer::import_step3p7_attention_readout_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"step3p7", "image_token_id":3, "text_config":{
+            "model_type":"step3p5", "hidden_size":2, "vocab_size":4, "dtype":"bfloat16",
+            "num_hidden_layers":2, "num_attention_heads":1, "head_dim":2,
+            "layer_types":["full_attention","sliding_attention"], "use_head_wise_attn_gate":true,
+            "attention_other_setting":{"attention_type":"sliding_attention","num_attention_heads":2}
+        },
+    });
+    let enc = |x: &[f32]| {
+        x.iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let round = |x| half::bf16::from_f32(x).to_f32();
+    let tensors = [
+        SourceTensor {
+            name: "model.layers.0.self_attn.g_proj.weight".into(),
+            shape: vec![1, 2],
+            dtype: "BF16",
+            bytes: enc(&[1., 0.]),
+        },
+        SourceTensor {
+            name: "model.layers.0.self_attn.o_proj.weight".into(),
+            shape: vec![2, 2],
+            dtype: "BF16",
+            bytes: enc(&[1., 0., 0., 1.]),
+        },
+        SourceTensor {
+            name: "model.layers.1.self_attn.g_proj.weight".into(),
+            shape: vec![2, 2],
+            dtype: "BF16",
+            bytes: enc(&[1., 0., 0., 1.]),
+        },
+        SourceTensor {
+            name: "model.layers.1.self_attn.o_proj.weight".into(),
+            shape: vec![2, 4],
+            dtype: "BF16",
+            bytes: enc(&[1., 0., 1., 0., 0., 1., 0., -1.]),
+        },
+    ];
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let hidden = Tensor::from_raw(DataType::BFloat16, vec![1, 1, 2], &enc(&[1., -2.])).unwrap();
+    for heads in 1..=2 {
+        let m = import_step3p7_attention_readout_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+            heads - 1,
+        )
+        .unwrap();
+        assert_eq!([m.heads.get(), m.head_width.get()], [heads, 2]);
+        for tensor in &tensors[2 * (heads - 1)..][..2] {
+            let bound = m.weights.named_initializer(&tensor.name).unwrap();
+            assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
+            assert_eq!(m.weights.bytes(bound.weight()).unwrap(), tensor.bytes);
+        }
+        let p = |x: f32| round(1. / (1. + (-x).exp()));
+        let left = [round(2. * p(1.)), round(-3. * p(1.))];
+        let expected = if heads == 1 {
+            left
+        } else {
+            [
+                round(left[0] + round(4. * p(-2.))),
+                round(left[1] - round(5. * p(-2.))),
+            ]
+        };
+        let ctx = Tensor::from_raw(
+            DataType::BFloat16,
+            vec![1, 1, heads * 2],
+            &enc(&[2., -3., 4., 5.][..heads * 2]),
+        )
+        .unwrap();
+        let out = session(m.graph, m.weights, "none")
+            .run(&[("hidden_states", &hidden), ("attention_context", &ctx)])
+            .unwrap();
+        assert_eq!(out[0].shape, [1, 1, 2]);
+        assert_eq!(out[0].as_bytes(), enc(&expected));
+    }
+}
+
+#[test]
 fn step3p7_experts_round_weighted_outputs_in_expert_index_order() {
     use onnx_transformers_importer::import_step3p7_experts_checkpoint;
     let root = tempfile::tempdir().unwrap();
