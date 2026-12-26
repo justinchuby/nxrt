@@ -39,6 +39,8 @@ use nxrt_metadata::{
     StatePortRole, StateRecovery, StateReuse, StateUpdate, TensorContract, TensorDimension,
 };
 use nxrt_shape_inference::TypeInfo;
+
+pub(crate) mod prediction;
 use std::num::NonZeroUsize;
 
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {

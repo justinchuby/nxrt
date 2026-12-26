@@ -2,6 +2,129 @@ use super::*;
 use onnx_transformers_importer::import_parakeet_subsampler_checkpoint;
 
 #[test]
+fn parakeet_tdt_step_initializes_on_blank_and_replays_on_later_blanks() {
+    use onnx_transformers_importer::import_parakeet_tdt_step_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "parakeet_tdt", "architectures": ["ParakeetForTDT"], "dtype": "float32",
+        "vocab_size": 2, "blank_token_id": 1, "durations": [0, 2],
+        "decoder_hidden_size": 1, "num_decoder_layers": 1,
+        "encoder_config": {"model_type": "parakeet_encoder", "hidden_size": 2,
+            "num_mel_bins": 2, "subsampling_factor": 2, "subsampling_conv_channels": 1,
+            "subsampling_conv_kernel_size": 3, "subsampling_conv_stride": 2}
+    });
+    let tensors: Vec<_> = [
+        ("decoder.embedding.weight", vec![2, 1], vec![2f32, 1.]),
+        (
+            "decoder.lstm.weight_ih_l0",
+            vec![4, 1],
+            vec![0.25, -0.5, 1., 0.75],
+        ),
+        (
+            "decoder.lstm.weight_hh_l0",
+            vec![4, 1],
+            vec![0., 0.25, 0.5, 0.],
+        ),
+        ("decoder.lstm.bias_ih_l0", vec![4], vec![0.125; 4]),
+        (
+            "decoder.lstm.bias_hh_l0",
+            vec![4],
+            vec![-0.25, 0.25, 0., -0.125],
+        ),
+        ("decoder.decoder_projector.weight", vec![1, 1], vec![2.]),
+        ("decoder.decoder_projector.bias", vec![1], vec![0.25]),
+        ("encoder_projector.weight", vec![1, 2], vec![1., -1.]),
+        ("encoder_projector.bias", vec![1], vec![0.5]),
+        ("joint.head.weight", vec![4, 1], vec![1., -2., 3., 0.5]),
+        ("joint.head.bias", vec![4], vec![0.125, 0.25, -0.5, 1.]),
+    ]
+    .into_iter()
+    .map(|(name, shape, data)| SourceTensor {
+        name: name.into(),
+        shape,
+        dtype: "F32",
+        bytes: data.into_iter().flat_map(f32::to_le_bytes).collect(),
+    })
+    .collect();
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let imported = import_parakeet_tdt_step_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(imported.vocab_size.get(), 2);
+    assert_eq!(imported.blank_token_id, 1);
+    assert_eq!(imported.durations, [0, 2]);
+    for t in tensors {
+        let w = imported.weights.named_initializer(&t.name).unwrap();
+        assert_eq!(imported.weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let (graph, groups) = imported.component.into_parts();
+    assert_eq!(
+        groups.iter().map(|g| g.ports.len()).collect::<Vec<_>>(),
+        [2, 2]
+    );
+    let mut native = session(graph, imported.weights, "none");
+    let frame = Tensor::from_f32(&[1, 1, 2], &[0.75, 0.25]).unwrap();
+    let initial = [
+        Tensor::zeros(DataType::Float32, vec![1, 1, 1]).unwrap(),
+        Tensor::zeros(DataType::Bool, vec![1, 1]).unwrap(),
+        Tensor::zeros(DataType::Float32, vec![1, 1, 1]).unwrap(),
+        Tensor::zeros(DataType::Float32, vec![1, 1, 1]).unwrap(),
+    ];
+    let mut run = |token, s: &[Tensor]| {
+        let ids = Tensor::from_i64(&[1, 1], &[token]).unwrap();
+        native
+            .run(&[
+                ("encoder_frame", &frame),
+                ("decoder_input_ids", &ids),
+                ("past_prediction", &s[0]),
+                ("past_prediction_initialized", &s[1]),
+                ("past_hidden.0", &s[2]),
+                ("past_cell.0", &s[3]),
+            ])
+            .unwrap()
+    };
+    let oracle = |x: f32, h: f32, c: f32| {
+        let sig = |x: f32| 1. / (1. + (-x).exp());
+        let next_c = sig(-0.5 * x + 0.25 * h + 0.375) * c
+            + sig(0.25 * x - 0.125) * (x + 0.5 * h + 0.125).tanh();
+        let next_h = sig(0.75 * x) * next_c.tanh();
+        [next_h, next_c]
+    };
+    let check = |out: &[Tensor], h: f32, c: f32| {
+        let prediction = 2. * h + 0.25;
+        let joint = prediction + 1.;
+        assert_eq!(out[0].shape, [1, 1, 1, 4]);
+        near(
+            &out[0].to_vec_f32(),
+            &[
+                joint + 0.125,
+                -2. * joint + 0.25,
+                3. * joint - 0.5,
+                0.5 * joint + 1.,
+            ],
+            "TDT token and duration logits",
+        );
+        near(&out[1].to_vec_f32(), &[prediction], "TDT predictor");
+        assert_eq!(out[2].as_bytes(), [1]);
+        near(&out[3].to_vec_f32(), &[h], "TDT hidden");
+        near(&out[4].to_vec_f32(), &[c], "TDT cell");
+    };
+    let [h, c] = oracle(1., 0., 0.);
+    let first = run(1, &initial);
+    check(&first, h, c);
+    let blank = run(1, &first[1..]);
+    for (old, new) in first.iter().zip(&blank) {
+        assert_eq!(old.as_bytes(), new.as_bytes());
+    }
+    let token = run(0, &blank[1..]);
+    let [h, c] = oracle(2., h, c);
+    check(&token, h, c);
+}
+
+#[test]
 fn parakeet_tdt_relative_attention_uses_signed_query_key_offsets() {
     use onnx_transformers_importer::import_parakeet_attention_checkpoint;
     let root = tempfile::tempdir().unwrap();
