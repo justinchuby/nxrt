@@ -9,6 +9,12 @@ pub trait KvRowStore: Send + Sync {
     /// Import a validated FP32 pair. A failed import must release all staging.
     fn import(&self, history: KvHistory, tensors: &[Tensor; 2]) -> Result<Box<dyn StoredKv>>;
 
+    /// Accept a whole head-major block in one private append, and support
+    /// every query reading the resulting version. Default stores get one row.
+    fn supports_chunks(&self) -> bool {
+        false
+    }
+
     /// Admit interior cuts of an imported FP32 append only when every
     /// imported row survives exactly and the result offers exact_prefixes.
     /// Availability is still checked on the actual pinned version.
@@ -72,6 +78,10 @@ impl RowRead<'_> {
 /// An append needs a private writer. The provider reads its staged result.
 pub struct RowAppend<'a>(RowRead<'a>);
 impl RowAppend<'_> {
+    /// Number of staged tokens per head. This is independent of prefix length.
+    pub fn row_count(&self) -> usize {
+        self.0.rows.row_count()
+    }
     pub fn history(&self) -> KvHistory {
         self.0.history()
     }
@@ -114,6 +124,12 @@ impl KvOwner {
     }
     pub(super) fn supports_rows(&self) -> bool {
         self.0.store.is_some()
+    }
+    pub(super) fn supports_chunks(&self) -> bool {
+        self.0
+            .store
+            .as_ref()
+            .is_some_and(|store| store.supports_chunks())
     }
     pub(super) fn supports_chunk_prefixes(&self) -> bool {
         self.0

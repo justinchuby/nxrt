@@ -210,7 +210,11 @@ impl InvocationSession {
                 StateOwner::Bundle(_) => true,
             })
         {
-            direct = Rows::select(&admitted, &out_ports, &providers, &weights)?;
+            let chunks = owners.values().all(|owner| match owner {
+                StateOwner::Kv(kv) => kv.supports_chunks(),
+                StateOwner::Bundle(_) => true,
+            });
+            direct = Rows::select(&admitted, &out_ports, &providers, &weights, chunks)?;
         }
         let execution = if let Some(rows) = direct {
             let wider = rows

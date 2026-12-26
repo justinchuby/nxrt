@@ -49,15 +49,21 @@ fn indices(dtype: DataType, words: &[i32]) -> anyhow::Result<Tensor> {
 
 #[test]
 fn token_rows_use_paged_storage_after_tensor_prefill() -> anyhow::Result<()> {
-    token_rows(false)
+    token_rows(false, false)
 }
 
 #[test]
 fn tensor_kv_and_native_sessions_exchange_paged_histories() -> anyhow::Result<()> {
-    token_rows(true)
+    token_rows(true, false)
 }
 
-fn token_rows(exchange: bool) -> anyhow::Result<()> {
+#[test]
+fn grouped_chunk_crosses_native_and_tensor_sessions_without_materializing_history()
+-> anyhow::Result<()> {
+    token_rows(true, true)
+}
+
+fn token_rows(exchange: bool, chunks: bool) -> anyhow::Result<()> {
     for edges in [
         Edges::Embedded(DataType::Int32),
         Edges::Embedded(DataType::Int64),
@@ -87,7 +93,11 @@ fn token_rows(exchange: bool) -> anyhow::Result<()> {
                 &[("a", owner.clone()), ("b", owner.clone()), ("c", owner)],
             )?)
         };
-        let counts = Arc::new(StoreCounts::default());
+        let counts = if chunks {
+            StoreCounts::chunks()
+        } else {
+            Arc::new(StoreCounts::default())
+        };
         let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(20)?));
         let mut direct = open(owner.clone())?;
         let mut paired = if exchange {
@@ -170,10 +180,15 @@ fn token_rows(exchange: bool) -> anyhow::Result<()> {
                 Some(s) if p == 1 || p == 3 => s,
                 _ => &mut direct,
             };
+            let before = counts.exported_bytes();
             let actual = run(active, &past)?;
+            if chunks {
+                assert!(!active.has_tensor_projection());
+                assert_eq!(counts.exported_bytes(), before);
+            }
             assert_eq!(
                 counts.calls(),
-                if t == 1 {
+                if t == 1 || chunks {
                     (i, e, a + 3)
                 } else {
                     (i + 3, e + 3, a)

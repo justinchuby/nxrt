@@ -1,7 +1,7 @@
 //! Single-layer bridge from immutable raw results to the existing page pool.
 use super::super::{Candidate, LayerWriter, checked_row, geometry};
 use super::{PagedHistory, PagedKvStore};
-use nxrt_ep_api::state_region::KvRowReader;
+use nxrt_ep_api::state_region::{KvRowReader, KvRowWriter};
 use nxrt_ir::{DataType, state::KvHistory};
 use nxrt_kv::{KvKind, LayerKv, PagedKvCache, SequenceId};
 use nxrt_session::{
@@ -31,6 +31,10 @@ fn check(cache: &PagedKvCache, h: KvHistory) -> anyhow::Result<()> {
 }
 
 impl KvRowStore for PagedKvStore {
+    fn supports_chunks(&self) -> bool {
+        true
+    }
+
     fn supports_import_prefixes(&self) -> bool {
         // Import admits only a complete, untrimmed FP32 history.
         true
@@ -68,30 +72,8 @@ impl KvRowStore for PagedKvStore {
             sequence: cache.create_sequence(),
             length: 0,
         };
-        if h.length > 0 {
-            let mut key = vec![0.; h.heads * h.key_width];
-            let mut value = vec![0.; h.heads * h.value_width];
-            for position in 0..h.length {
-                for (source, target, width) in
-                    [(k, &mut key, h.key_width), (v, &mut value, h.value_width)]
-                {
-                    for (head, row) in target.chunks_exact_mut(width).enumerate() {
-                        let offset = (head * h.length + position) * width;
-                        row.copy_from_slice(&source[offset..offset + width]);
-                    }
-                }
-                cache
-                    .append_token_kv(
-                        child.sequence,
-                        &[LayerKv {
-                            key: &key,
-                            value: &value,
-                        }],
-                    )
-                    .map_err(failure)?;
-                child.length += 1;
-            }
-        }
+        append_block(cache, child.sequence, h, [k, v]).map_err(failure)?;
+        child.length = h.length;
         Ok(Box::new(child))
     }
 }
@@ -102,12 +84,69 @@ impl ExactKvPrefixes for PagedHistory {
     }
 }
 
+/// Stage one head-major block in chronological order. The caller owns
+/// a private sequence and retires it on any failure. Scratch is one token.
+fn append_block(
+    cache: &mut PagedKvCache,
+    sequence: SequenceId,
+    h: KvHistory,
+    [k, v]: [&[f32]; 2],
+) -> anyhow::Result<()> {
+    if h.length == 0 {
+        return Ok(());
+    }
+    if h.length == 1 || h.heads == 1 {
+        for (key, value) in k
+            .chunks_exact(h.heads * h.key_width)
+            .zip(v.chunks_exact(h.heads * h.value_width))
+        {
+            cache.append_token_kv(sequence, &[LayerKv { key, value }])?;
+        }
+        return Ok(());
+    }
+    let mut key = vec![0.; h.heads * h.key_width];
+    let mut value = vec![0.; h.heads * h.value_width];
+    for position in 0..h.length {
+        for (source, target, width) in [(k, &mut key, h.key_width), (v, &mut value, h.value_width)]
+        {
+            for (head, row) in target.chunks_exact_mut(width).enumerate() {
+                let offset = (head * h.length + position) * width;
+                row.copy_from_slice(&source[offset..offset + width]);
+            }
+        }
+        cache.append_token_kv(
+            sequence,
+            &[LayerKv {
+                key: &key,
+                value: &value,
+            }],
+        )?;
+    }
+    Ok(())
+}
+
+struct BlockWriter<'a> {
+    layer: BorrowedLayer<&'a mut PagedKvCache>,
+    block: KvHistory,
+}
+impl KvRowWriter for BlockWriter<'_> {
+    fn append(&mut self, step: [&[f32]; 2]) -> nxrt_ep_api::Result<&dyn KvRowReader> {
+        append_block(self.layer.cache, self.layer.sequence, self.block, step).map_err(|e| {
+            nxrt_ep_api::EpError::Backend {
+                operation: "staging a private KV chunk",
+                source: e.into_boxed_dyn_error(),
+            }
+        })?;
+        Ok(&self.layer)
+    }
+}
+
 /// Only an immutable view of the admitted layer is visible to the EP.
-struct BorrowedLayer<'a> {
-    cache: &'a PagedKvCache,
+struct BorrowedLayer<C> {
+    cache: C,
     sequence: SequenceId,
 }
-impl KvRowReader for BorrowedLayer<'_> {
+impl<C: std::ops::Deref<Target = PagedKvCache>> KvRowReader for BorrowedLayer<C> {
     fn key(&self, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
         checked_row(
             self.cache
@@ -180,16 +219,27 @@ impl StoredKv for PagedHistory {
             .map_err(failure)?;
         let child = Candidate::fork(cache, self.sequence, h.length).map_err(failure)?;
         let seq = child.sequence();
-        let mut token = child.cache.begin_token(seq).map_err(failure)?;
-        request.dispatch(&mut LayerWriter {
-            token: &mut token,
-            bytes_read: &child.bytes_read,
-        })?;
-        token.finish().map_err(failure)?;
+        let count = request.row_count();
+        if count == 1 {
+            let mut token = child.cache.begin_token(seq).map_err(failure)?;
+            request.dispatch(&mut LayerWriter {
+                token: &mut token,
+                bytes_read: &child.bytes_read,
+            })?;
+            token.finish().map_err(failure)?;
+        } else {
+            request.dispatch(&mut BlockWriter {
+                layer: BorrowedLayer {
+                    cache: &mut *child.cache,
+                    sequence: seq,
+                },
+                block: KvHistory { length: count, ..h },
+            })?;
+        }
         Ok(Box::new(PagedHistory {
             store: self.store.clone(),
             sequence: child.commit(),
-            length: h.length + 1,
+            length: h.length + count,
         }))
     }
 }
