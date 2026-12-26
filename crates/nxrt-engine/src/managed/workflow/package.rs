@@ -118,6 +118,20 @@ impl PreparedWorkflowPackage {
         &self.assets
     }
 
+    /// Bound generation storage by both the published context and the host
+    /// ceiling. Callers with their own resource plan can pass it to `into_engine`.
+    pub fn generation_capacity(&self) -> Result<NonZeroUsize> {
+        let declared = self
+            .assets
+            .directory
+            .metadata
+            .as_ref()
+            .and_then(|m| m.model.as_ref()?.max_sequence_length);
+        let ceiling = self.config.context_limit.map(NonZeroUsize::get);
+        declared.into_iter().chain(ceiling).min().and_then(NonZeroUsize::new)
+            .context("managed generation needs a positive model.max_sequence_length or a configured context limit")
+    }
+
     /// Bind graph sessions on the execution thread without reopening the archive.
     pub fn into_engine(
         self,

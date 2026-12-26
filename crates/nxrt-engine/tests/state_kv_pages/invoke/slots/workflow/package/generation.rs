@@ -87,6 +87,35 @@ fn explicit(root: &Path) -> anyhow::Result<(Vec<u32>, [Tensor; 2])> {
 }
 
 #[test]
+fn prepared_generation_capacity_respects_both_limits() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut metadata = fixture(root.path())?;
+    let capacity = |limit| -> anyhow::Result<usize> {
+        let config = EngineConfig {
+            context_limit: limit,
+            ..Default::default()
+        };
+        let package =
+            nxrt_engine::managed::PreparedWorkflowPackage::discover(root.path(), &config)?
+                .expect("the root workflow declares slots");
+        Ok(package.generation_capacity()?.get())
+    };
+    assert_eq!(capacity(None)?, 32);
+    assert_eq!(capacity(Some(8.try_into()?))?, 8);
+    assert_eq!(capacity(Some(64.try_into()?))?, 32);
+    metadata.as_object_mut().unwrap().remove("model");
+    save(root.path(), &metadata)?;
+    assert_eq!(capacity(Some(16.try_into()?))?, 16);
+    assert!(
+        capacity(None)
+            .unwrap_err()
+            .to_string()
+            .contains("max_sequence_length")
+    );
+    Ok(())
+}
+
+#[test]
 fn ordinary_generation_with_opaque_history() -> anyhow::Result<()> {
     for zip in [false, true] {
         let source = tempfile::tempdir()?;
