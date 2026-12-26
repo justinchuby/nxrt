@@ -45,6 +45,7 @@ pub mod poolformer;
 pub mod position_pool;
 pub mod relative_bias_vision;
 pub mod resnet;
+pub mod rms_lm_readout;
 pub mod rms_projection;
 pub mod rotary_frame_encoder;
 pub mod rotary_register_vision;

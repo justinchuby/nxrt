@@ -772,6 +772,8 @@ and the final projection, returning `projected_features` at language width.
 the original token table and projected image rows. Pack each image's local
 crop rows before its global rows and supply one row per image placeholder.
 The routed language decoder is not part of this import.
+`import_step3p7_readout_checkpoint` takes checkpoint-dtype `hidden_states`
+before the final RMS normalization and returns vocabulary `logits`.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as
