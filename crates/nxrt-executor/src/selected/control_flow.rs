@@ -968,6 +968,12 @@ impl Executor {
                 &self.name_index,
                 self.graph.weights(),
             )?;
+            let scope = self.node_state_scope().ok_or_else(|| {
+                RuntimeError::Internal(format!(
+                    "subgraph node#{}/{} has no source scope; preserve nested state inventory before child compilation",
+                    key.0.0, key.1
+                ))
+            })?;
             let mut child = ChildExecutor::new(
                 format!("node#{}/{}", key.0.0, key.1),
                 body,
@@ -975,7 +981,7 @@ impl Executor {
                 Arc::clone(self.graph.weights()),
                 self.ep.clone(),
                 self.fallback_ep.clone(),
-                Some(self.node_state_scope.child(key)?),
+                Some(scope.child(key)?),
                 self.child_compiler.clone(),
                 &self.load_limits,
             )?;

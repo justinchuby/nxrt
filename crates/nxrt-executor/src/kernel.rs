@@ -286,9 +286,10 @@ impl PreparedKernelCompilation<'_> {
 
     /// Admit and prepare an unpublished kernel for the transaction's provider.
     /// Callers still own readiness publication, capture retirement and cache policy.
+    /// With no registry any mutable kernel state request fails compilation.
     pub fn compile(
         self,
-        node_run_states: &NodeRunStateRegistry,
+        node_run_states: Option<&NodeRunStateRegistry>,
         shared_constant_state: Option<Arc<dyn Any + Send + Sync>>,
         load_time: Option<&ConstantState>,
         traffic_request: Option<u32>,
@@ -390,9 +391,11 @@ impl PreparedKernelCompilation<'_> {
         };
         kernel.configure_shape_facts(shape_facts);
         let mut binding_error = None;
-        kernel.bind_node_run_state(&mut |initial| match node_run_states
-            .bind(node_id, Arc::clone(&initial))
-        {
+        kernel.bind_node_run_state(&mut |initial| match NodeRunStateRegistry::bind(
+            node_run_states,
+            node_id,
+            Arc::clone(&initial),
+        ) {
             Ok(state) => state,
             Err(error) => {
                 binding_error = Some(error);

@@ -241,7 +241,7 @@ pub struct Executor {
     /// allocation and kernel compilation to the first `run` that fixes shapes.
     pub(super) has_symbols: bool,
     pub(super) cache: KernelCache,
-    pub(super) node_state_scope: Arc<NodeStateScope>,
+    pub(super) node_state_scope: Option<Arc<NodeStateScope>>,
     /// name → value id for every named value in this graph (inputs, outputs,
     /// initializers and interior SSA values). Used to resolve outer-scope
     /// captures referenced by name from a nested control-flow subgraph body.
