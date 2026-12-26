@@ -2,7 +2,7 @@ use super::{
     Admission, HIDDEN, SourceTensor, Weights, clip_text, linear, siglip_classifier, siglip_text,
     tanh_gelu, write_mapped_checkpoint,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, SiglipVisionInput, import_siglip_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -157,8 +157,7 @@ fn siglip_joint_preserves_learned_scale_and_bias_for_asymmetric_batches() {
     for opt in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(model.graph.clone(), model.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", opt)
+            .execution_provider(crate::cpu_for_test(opt))
             .build()
             .unwrap();
         assert_eq!(

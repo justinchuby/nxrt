@@ -2,7 +2,7 @@
 use nxrt_ir::DataType;
 use nxrt_loader::{AdmittedGgufGroup, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_gguf_importer::{self as gguf, BuildOptions};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[allow(dead_code)] // Shared scalar fixture exposes features used by other profiles.
@@ -125,8 +125,7 @@ fn check(authored: Phi3Source, cap: usize, positions: [i64; 6], label: &str, sou
         InferenceSession::builder()
             .model_graph_with_keyed_weights(built.graph, group.keyed_files())
             .external_weight_mapping_admission(admission.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
     };
@@ -608,8 +607,7 @@ fn phi3_both_original_banks_and_semantic_failures_refuse_before_build_then_valid
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(built.graph, group.keyed_files())
         .external_weight_mapping_admission(admission)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let token = Tensor::from_i64(&[1, 1], &[1]).unwrap();
@@ -663,8 +661,7 @@ fn phi3_nonbinding_window_matches_full_causal_source_capacity_not_load_cap() {
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(built.graph, group.keyed_files())
             .external_weight_mapping_admission(admission.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let inactive = authored.inactive_sources(19, false);

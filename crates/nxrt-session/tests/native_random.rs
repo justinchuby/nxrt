@@ -65,7 +65,6 @@ fn cpu_session(bytes: &[u8]) -> Result<InferenceSession, Box<nxrt_session::Sessi
     InferenceSession::builder()
         .model_bytes(bytes.to_vec())
         .device(DevicePreference::Cpu)
-        .option("optimization", "all")
         .build()
         .map_err(Box::new)
 }
@@ -131,7 +130,6 @@ fn native_random_cuda_session_advances_one_stream_across_shapes() {
         let session = InferenceSession::builder()
             .model_bytes(bytes.to_vec())
             .execution_provider(ep.clone())
-            .option("optimization", "all")
             .build()?;
         assert_eq!(session.device_id(), DeviceId::cuda(0));
         assert!(

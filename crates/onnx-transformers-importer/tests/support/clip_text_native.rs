@@ -1,7 +1,7 @@
 use super::{
     Admission, SourceTensor, Weights, linear, norm, write_mapped_checkpoint_with_positions,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_clip_text_checkpoint, import_sam3_prompt_checkpoint,
 };
@@ -254,8 +254,7 @@ fn clip_text_uses_causal_attention_and_source_eos_pooling_for_each_layout() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             let output_names: Vec<_> = session
@@ -359,8 +358,7 @@ fn sam3_prompt_projects_all_causal_clip_rows_at_detector_width() {
     let keep = Tensor::from_i64(&[1, 5], &keep).unwrap();
     let mut native = InferenceSession::builder()
         .model_graph(model.graph, model.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let out = native

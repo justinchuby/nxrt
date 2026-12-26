@@ -254,7 +254,7 @@ fn bind_attention(audio: &Audio, roles: &mut Roles<'_>) -> Result<ChunkedAudioAt
             None,
             dtype,
         )?,
-        dim_scale: roles.take_parameter("self_attn.per_dim_scale", &[width / heads.get()])?,
+        dim_scale: roles.take_parameter("self_attn.per_dim_scale", &[width / heads])?,
     };
     ensure!(
         !roles.source.keys().any(|key| key.starts_with("self_attn.")),

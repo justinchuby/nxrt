@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -207,8 +207,7 @@ fn swiftformer_returns_original_features_and_averages_distillation_logits() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(graph.clone(), weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             for (h, width) in [(5, 9), (4, 5)] {

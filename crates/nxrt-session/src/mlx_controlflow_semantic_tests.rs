@@ -32,7 +32,6 @@ fn session(graph: Graph, ep: Arc<PluginExecutionProvider>) -> InferenceSession {
     let session = InferenceSession::builder()
         .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
         .execution_provider(ep)
-        .option("optimization", "none")
         .build()
         .unwrap();
     assert_eq!(

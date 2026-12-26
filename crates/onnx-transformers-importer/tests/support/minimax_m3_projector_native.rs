@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_minimax_m3_projector_checkpoint};
 use serde_json::json;
 use std::{fs, sync::Arc};
@@ -169,8 +169,7 @@ fn minimax_m3_projector_preserves_both_gelu_stages_and_original_ranges() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(m.graph.clone(), m.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             let output = session.run(&[("image_features", &input)]).unwrap();

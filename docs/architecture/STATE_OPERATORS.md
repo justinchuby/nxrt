@@ -1917,8 +1917,17 @@ for the projected mask. Nonzero integers select visible keys. Boolean
 inputs must already contain canonical bytes. Padding changes visibility
 only. It never skips appends, changes positions or authorizes eviction.
 
-For a shared Boolean [1,1,1,L], the CPU clips a contiguous visible run
-once per reader and preserves any holes. False and additive negative
+For a shared Boolean [1,1,1,L], the CPU paged reader tests contiguity
+only across the union of this chunk's query windows. With 8192 keys,
+32 trailing causal queries and a left distance of 3, this check covers
+35 bytes. Validation and integer conversion can still touch all 8192
+entries. No older keys are evicted.
+
+The CPU storage Attention path also tests shared padding once per batch
+over that union. It intersects a single visible run with the existing
+query bounds in place. If windows see different runs it can still check
+them individually. A hole inside a query keeps the explicit mask active.
+False and additive negative
 infinity exclude a key. A fully hidden row yields zero. A finite bias
 is added after softcap, using the original logical key index.
 All positions remain relative to the physical input sequence including

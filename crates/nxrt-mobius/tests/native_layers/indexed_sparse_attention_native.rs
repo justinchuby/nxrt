@@ -10,7 +10,7 @@ use nxrt_mobius::{
         PooledKeyIndexerConfig, PooledKeyIndexerInputs, PooledKeyIndexerWeights,
     },
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use std::collections::BTreeMap;
 const T: usize = 8;
 const H: usize = 2;
@@ -508,8 +508,7 @@ fn case(packed: bool) {
             graph.finish().unwrap(),
             vec![KeyedWeightFile::safetensors(&path)],
         )
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     for chunks in [vec![8], vec![3, 2, 1, 2]] {

@@ -297,7 +297,6 @@ fn serialized_external_model_merges_sources_and_never_certifies_mutable_override
             .execution_provider(provider.clone())
             .execution_resources(original.clone())
             .external_weight_mapping_admission(admission)
-            .option("optimization", "none")
             .build()
             .unwrap();
         let x = Tensor::from_f32(&[2], &[1., 1.]).unwrap();
@@ -337,7 +336,6 @@ fn serialized_external_model_merges_sources_and_never_certifies_mutable_override
             .execution_provider(provider)
             .execution_resources(original)
             .external_weight_mapping_admission(foreign_admission)
-            .option("optimization", "none")
             .build();
         let Err(error) = failed else {
             panic!("foreign mapping domain must fail at cold preparation");
@@ -607,7 +605,6 @@ fn temporary_arena_certifies_only_original_mapped_initializer_aliases() {
             .execution_provider(provider)
             .execution_resources(original)
             .external_weight_mapping_admission(admission)
-            .option("optimization", "none")
             .build()
             .unwrap();
         let w = *session

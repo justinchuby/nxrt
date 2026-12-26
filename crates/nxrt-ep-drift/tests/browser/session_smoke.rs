@@ -51,7 +51,6 @@ fn run_qmoe(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn std::e
         .insert("normalize_routing_weights".into(), Attribute::Int(1));
     graph.insert_node(node);
     let mut session = InferenceSession::builder()
-        .option("optimization", "basic")
         .model_graph(graph, Arc::new(WeightStore::new()))
         .execution_provider(provider)
         .build()?;
@@ -105,7 +104,6 @@ fn run_sum_to_shape(
         .functions
         .push(nxrt_ir::onnax::sum_to_shape_template(24));
     let mut session = InferenceSession::builder()
-        .option("optimization", "basic")
         .model_bytes(model.encode_to_vec())
         .execution_provider(provider)
         .build()?;
@@ -153,7 +151,6 @@ fn run_grouped_matmul(
         vec![output],
     ));
     let mut session = InferenceSession::builder()
-        .option("optimization", "basic")
         .model_graph(graph, Arc::new(WeightStore::new()))
         .execution_provider(provider)
         .build()?;
@@ -203,7 +200,6 @@ fn run_onnax_attention_dv(
         (causal.as_slice(), [3.0, 1.0, 0.0], true),
     ] {
         let mut session = InferenceSession::builder()
-            .option("optimization", "basic")
             .model_bytes(model.to_vec())
             .execution_provider(provider.clone())
             .build()?;
@@ -244,7 +240,6 @@ fn run_onnax_attention_dv(
         &Default::default(),
     )?;
     let mut session = InferenceSession::builder()
-        .option("optimization", "basic")
         .model_bytes(masked.to_vec())
         .execution_provider(provider)
         .build()?;
@@ -531,7 +526,6 @@ fn run_image_decoder(
         vec![output],
     ));
     let mut session = InferenceSession::builder()
-        .option("optimization", "basic")
         .model_graph(graph, Arc::new(WeightStore::new()))
         .execution_provider(provider)
         .build()?;
@@ -592,7 +586,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let provider = Arc::new(provider);
     eprintln!("Session probe: building");
     let mut session = InferenceSession::builder()
-        .option("optimization", "basic")
         .model_graph(graph, Arc::new(WeightStore::new()))
         .execution_provider(provider.clone())
         .build()?;

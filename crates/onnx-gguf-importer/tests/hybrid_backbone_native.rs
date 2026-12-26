@@ -14,7 +14,7 @@ use nxrt_mobius::{
     nn::*,
     state::GatedDeltaState,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use std::collections::BTreeMap;
 const EPS: f32 = 1e-5;
 fn parameter(f: &SyntheticQwen4Fixture, name: &str) -> Parameter {
@@ -468,8 +468,7 @@ fn run(
         assert!(original_names.contains(&"blk.0.ffn_gate_inp_shexp.weight"));
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf(path)])
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         // R=2 gives frequency1; actual absolute positions survive chunking.

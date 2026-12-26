@@ -202,8 +202,7 @@ fn dac_waveform_preserves_projected_codes_and_odd_stride_geometry() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.graph.clone(), model.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             assert_eq!(session.outputs()[0].name, "audio_values");
@@ -509,8 +508,7 @@ fn higgs_acoustic_analysis_matches_dac_stem_without_loading_quantizer() {
     );
     let mut session = InferenceSession::builder()
         .model_graph(model.graph, model.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     for length in [17, 23] {
@@ -579,8 +577,7 @@ fn dac_encoder_preserves_frame_geometry_and_residual_code_sequence() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.graph.clone(), model.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             assert_eq!(

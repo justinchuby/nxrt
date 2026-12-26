@@ -297,7 +297,6 @@ fn strict_cuda_ml_builder() -> Result<impl Fn(Graph) -> SessionResult, Box<dyn s
         let session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(plugin.clone())
-            .option("opset_conversion", "strict")
             .build()?;
         assert_whole_cuda(&session);
         Ok(session)
@@ -747,8 +746,6 @@ fn check_configured_fixed_pair_replay(
         }?;
         Ok(InferenceSession::builder()
             .model_graph(g, Default::default())
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?))
             .build()?)
     };
@@ -1281,7 +1278,6 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
             .model_graph(graph(mask, value_dtype), Default::default())
             .execution_provider(plugin)
             .cpu_fallback_provider(cpu.clone())
-            .option("optimization", "none")
             .build()?)
     };
     let q = Tensor::from_f32(&SHAPE, &[0.; 4])?;
@@ -1322,7 +1318,6 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
         let mut host = InferenceSession::builder()
             .model_graph(graph(dtype, DataType::Float32), Default::default())
             .execution_provider(cpu.clone())
-            .option("optimization", "none")
             .build()?;
         for (keep, expected) in [
             ([true, false, false, true], [2., 4., 10., 14.]),
@@ -1579,9 +1574,7 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
                     .all(|node| node.verified_function_specialization().is_none())
             );
         }
-        let builder = InferenceSession::builder()
-            .execution_provider(provider)
-            .option("optimization", "none");
+        let builder = InferenceSession::builder().execution_provider(provider);
         if tamper {
             // Isolate executable IR tampering without altering the canonical declaration.
             return Ok(builder.model_graph(graph, Default::default()).build()?);
@@ -1910,7 +1903,6 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
             .model_graph(relu_graph(extent), Default::default())
             .execution_provider(Arc::new(plugin))
             .cpu_fallback_provider(cpu.clone())
-            .option("optimization", "none")
             .build()
     };
 
@@ -4038,7 +4030,6 @@ fn governed_cuda_completes_partially_pinned_custom_source_cover()
     let mut session = InferenceSession::builder()
         .model_graph(graph, weights)
         .execution_providers(ExecutionProviderOrder::new(host).then(cuda))
-        .option("optimization", "none")
         .placement_control(
             PlacementControl::new()
                 .pin_region(RegionSelector::Nodes([relu].into()), EpId(1))
@@ -4375,8 +4366,7 @@ fn check_governed_cuda_q8_cover(cover: Q8Cover) -> Result<(), Box<dyn std::error
         let builder = InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(ExecutionProviderOrder::new(host.clone()).then(cuda.clone()))
-            .load_limits(limits)
-            .option("optimization", "none");
+            .load_limits(limits);
         if ordered {
             builder.build()
         } else {
@@ -4545,7 +4535,6 @@ fn check_governed_cuda_relu_work(
     let mut session = InferenceSession::builder()
         .model_graph(source, weights)
         .execution_provider(provider)
-        .option("optimization", "none")
         .build()?;
     assert_eq!(session.graph().opset_import(""), Some(opset));
     let bytes = |values: [f32; 4]| match dtype {
@@ -4737,7 +4726,6 @@ fn governed_cuda_compares_costed_unary_region_with_host() -> Result<(), Box<dyn 
         let mut builder = InferenceSession::builder()
             .model_graph(source.clone(), weights.clone())
             .execution_providers(ExecutionProviderOrder::new(host.clone()).then(cuda.clone()))
-            .option("optimization", "none")
             .placement_control(PlacementControl::new());
         if let Some(model) = calibration {
             builder = builder.placement_cost_model(model);
@@ -5065,8 +5053,6 @@ fn governed_legacy_session(
     Ok(InferenceSession::builder()
         .model_graph(source, Default::default())
         .execution_provider(governed_legacy_provider(ledger, geometry)?)
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
         .build()?)
 }
 
@@ -5394,7 +5380,6 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(plugin))
             .cpu_fallback_provider(cpu.clone())
-            .option("optimization", "none")
             .build()?)
     };
 

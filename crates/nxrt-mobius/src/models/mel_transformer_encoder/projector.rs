@@ -21,7 +21,7 @@ pub struct PackedFrameProjector {
 impl PackedFrameProjector {
     pub fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
         let merged = self.up.input_width();
-        let group = merged / self.frame_width.get();
+        let group = merged / self.frame_width;
         if group == 0
             || !merged.is_multiple_of(self.frame_width.get())
             || !self.frames.get().is_multiple_of(group)
@@ -65,7 +65,7 @@ pub fn build_grouped_frame_projector(
     limits: Limits,
 ) -> Result<Graph> {
     let merged = up.input_width();
-    let group = merged / frame_width.get();
+    let group = merged / frame_width;
     if group == 0 || !merged.is_multiple_of(frame_width.get()) {
         return Err(invalid(
             "grouped audio projection requires a whole number of encoder frames per affine input",
@@ -123,8 +123,8 @@ impl MaskedAudioProjector {
             {
                 (
                     encoded_frames,
-                    merged_width / group.get(),
-                    encoded_frames / group.get(),
+                    merged_width / group,
+                    encoded_frames / group,
                     Some(group.get()),
                 )
             }

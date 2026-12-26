@@ -254,27 +254,19 @@ fn build(
             model.graph,
             vec![KeyedWeightFile::gguf_source(source.clone())],
         )
-        .external_weight_mapping_admission(policy)
-        .option(
-            "optimization",
-            if matches!(mode, Mode::Baseline) {
-                "none"
-            } else {
-                "all"
-            },
-        )
-        .option(
-            "opset_conversion",
-            if matches!(mode, Mode::Baseline) {
-                "none"
-            } else {
-                "strict"
-            },
-        );
+        .external_weight_mapping_admission(policy);
     if let Some(provider) = provider {
         builder = builder.execution_provider(provider);
     } else {
-        builder = builder.device(DevicePreference::Cpu);
+        builder = if matches!(mode, Mode::Baseline) {
+            builder.execution_provider(Arc::new(
+                nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+                    .unwrap()
+                    .without_optional_passes(),
+            ))
+        } else {
+            builder.device(DevicePreference::Cpu)
+        };
     }
     if chunk > 0 {
         builder = builder
@@ -418,8 +410,6 @@ fn gguf_opset29_optional_accelerator_end_to_end() {
             )
             .external_weight_mapping_admission(policy.clone())
             .device(DevicePreference::Gpu { index: Some(0) })
-            .option("optimization", "all")
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(cuda.graph().opset_import(""), Some(29));
@@ -475,14 +465,7 @@ fn gguf_opset29_fixed_qsa_metal_decode_and_prefill() {
         &[2, 1, 2],
         tokens,
         |_| {},
-        |builder| {
-            builder
-                .device(DevicePreference::Cpu)
-                .option("optimization", "all")
-                .option("opset_conversion", "none")
-                .build()
-                .unwrap()
-        },
+        |builder| builder.device(DevicePreference::Cpu).build().unwrap(),
         true,
     );
     let (actual_hidden, actual_logits, _) = mixed_task::run_with_profile(
@@ -493,8 +476,6 @@ fn gguf_opset29_fixed_qsa_metal_decode_and_prefill() {
         |builder| {
             let session = builder
                 .execution_provider(provider.clone())
-                .option("optimization", "all")
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert!(

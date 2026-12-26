@@ -10,55 +10,33 @@ versions.
 
 An external ONNX model retains its declared operator semantics at ingress.
 A missing import on a newly authored graph gets the authoring default when
-serialized. This default does not convert an existing model. Use the
-conversion policies below to upgrade imported models.
+serialized. This default does not convert an existing model. Use explicit
+conversion tooling to upgrade imported models.
 
-## Session options
+## Native inference
 
-Use `SessionBuilder::option` to limit portable graph rewrites. The defaults
-are `optimization=all` and `opset_conversion=auto`. Each Rust EP chooses its
-passes in `ExecutionProvider::optimize_graph`, which the host always calls on
-the provider's private candidate. The default implementation
-leaves the graph as received after ingress. External plugins need no ABI change.
+Choose providers, numerical requirements and placement constraints. Sessions
+validate the source and [lower eligible Microsoft operators](MICROSOFT_DOMAIN_LOWERING.md)
+at ingress. They retain authored imports for placement. Each Rust EP receives
+a private candidate through `ExecutionProvider::optimize_graph`. The default
+hook leaves the candidate unchanged. A failed ordered probe cannot change
+the graph seen by its successor.
 
-| `optimization` | Before placement | Shared native helper on a private candidate |
-| --- | --- | --- |
-| `all` | Apply explicit strict conversion if requested, then [lower eligible Microsoft operators](MICROSOFT_DOMAIN_LOWERING.md). | Try permitted upgrades, fold constants and eliminate dead nodes before and after portable fusion. |
-| `basic` | Skip ingress lowering. | Fold constants and eliminate dead nodes. Preserve opsets and skip portable fusion. |
-| `none` | Skip ingress lowering. | Skip every optional rewrite. The hook still runs so a provider can make the graph executable. |
+The pre-release session keys `optimization` and `opset_conversion` are removed.
+Omit them for inference. Unknown keys fail at build time. To create a converted
+model, use [ONNX conversion tooling](ONNX_RS.md) before session construction.
+For an explicit CPU comparison use
+`builder.execution_provider(nxrt_session::CpuExecutionProvider::unfused()?)`.
+This skips optional portable passes. CPU still prepares required operator
+versions and selects kernels, so it does not guarantee reference arithmetic.
 
-- `opset_conversion=auto` lets the shared helper try `ai.onnx` 29 and
-  `ai.onnx.ml` 5 independently under `all`. A declined upgrade preserves that
-  domain on the candidate. Export suppresses automatic upgrades.
-- `opset_conversion=none` pins authored versions. For example, use it with
-  `optimization=basic` to keep bounded folding on CPU without upgrading.
-  Explicit placement can select closed covers on that authored source when
-  the eligible Host providers are compile-only. Excluded standalone Host
-  providers do not take part. On eligible flat Host graphs without runtime
-  compatibility operators or live model-local calls, a required compile-only
-  owner can cover authored custom source, and a pin to a compile-only provider
-  can use a compiler fork from an ordinary Host peer. Required private
-  lowering does not change the source imports.
-  Governed Device providers and their registered compile-only Host compiler
-  can likewise offer a complete cover of the authored graph, ignoring
-  excluded registrations without renumbering provider slots. Exact pins
-  can also fix every node to that compile-only Device/Host pair. If the
-  Device declines a proposed grouping, it can offer smaller closed cuts
-  for the same pinned nodes within the existing probe budget. Complete
-  pins still charge portable Host function expansion cumulatively and
-  exempt only Device calls whose native retention is verified. A fixed
-  compile-only Device owner can offer a complete cover even when other
-  registered providers have standalone kernels.
-- `opset_conversion=strict` requires `optimization=all`. The session checks
-  conversion against the configured providers before placement and fails
-  the build if it cannot complete the upgrade. Subsequent passes keep those
-  imports. For a controlled compile-only Host cohort with exclusions, that
-  check uses only eligible providers, including on flat source with
-  independent custom operators. An eligible exclusive primary still
-  supplies the evidence alone. All nodes still need a complete cover.
-  See [conversion semantics](ONNX_RS.md).
+EPs can compose portable folding, dead-node elimination and fusion through
+`nxrt_ep_ops::optimize`. A provider implementing only the current schema
+converts privately. Export preserves serializable boundaries, and a priced
+region must retain the work used to select it. Matching uses source node IDs
+and ordered boundary values even when an EP expands a node into several ops.
 
-With `auto` or `none`, an eligible flat Host graph can use a closed cover
+An eligible flat Host graph can use a closed cover
 if an exact source-node pin assigns a live call to a compile-only owner.
 An ordinary Host peer can supply a compiler fork if needed. When all
 eligible Host providers are compile-only, pins may name any source nodes
@@ -82,44 +60,21 @@ decline an audited cover, the configured CPU can likewise begin whole-graph
 preparation without a standalone classification if legalization leaves no
 compatibility operators.
 
-All levels retain structural validation, required partition handling and
-provider-specific compilation. Ahead-of-time folding remains compatible with
-the existing bounded folding in the native helper. The runtime never runs
-that helper globally on behalf of a provider. The levels limit only optional
-rewrites. A provider that implements one operator revision, and so cannot
-execute the source graph, converts it in its own hook regardless of level.
+## Derived weights
 
-## Migration plan
+An EP may call the bounded evaluator in `ExecutionProvider::prepare_weights`.
+The default makes no request. CUDA and ungoverned AMD accept their private
+candidate. Exclusive QNN can fold before compilation. For a direct Host
+fallback QNN asks its partitioner which consumers it owns. A veto propagates
+through shared derivations. The evaluator stages the result and verifies
+ownership again with the new initializers before committing. Failed proof
+leaves the source intact. HTP preserving Float32 with fallback and nested
+staged accelerators retain the original program.
 
-## P0 — Establish ownership
-
-Document these boundaries here and in the crate instructions. Inventory session construction, provider queries, heterogeneous fallback, plugins, nested graphs, shape replay and export. Keep schema interpretation and version changes in ONNX tooling, reusable passes in compiler libraries and provider policy in the EP. Keep the EP API independent of concrete providers.
-
-## P1 — Canonicalize by schema
-
-Expose independently usable, idempotent passes for optional inputs, optional outputs and static attribute defaults. Resolve the actual operator revision using the domain import and node-local override. Represent omitted optional slots as None, including trailing slots. Preserve positional holes, variadic lengths, captures and actual zero-length tensors. Never fabricate a required argument. Preserve unknown domains, function references, explicit values, dynamic defaults, and attributes whose absence has meaning. Test omitted, empty and explicit forms against one another.
-
-## P2 — Share the pipeline and track origins
-
-Allow providers to compose conversion, normalization, inference, bounded constant folding, dead code elimination and fusion. Keep domain targets independent (standard 29, ML 5). A target import resolves each operator to its own schema revision. Convert IR features separately from operator versions. Never upgrade by editing a version number alone. Support source matching before preparation. Keep optional rewrites such as axis resolution, constant normalization, commutative ordering, identity or cast elimination and function inlining conditional on semantic proof.
-
-Track source node sets and boundary values through decomposition, helpers, folding and fusion. Use scope-local identities. Return claims in source coordinates. Reject partial decompositions and changed boundary contracts. Declined or failed speculative work cannot leak changes to another provider. Preserve weight backing and avoid graph copies during execution.
-
-## P3 — Migrate CPU first
-
-Use an explicit provider policy and the shared tools. Verify legacy Softmax, OneHot negative indices, reductions, Clip, Split, DFT, mixed types, string Equal, dynamic shapes and fusion parity. Retain a source path where conversion cannot preserve behavior or loses provider support. Keep strict, disabled and EPContext paths distinct.
-
-## P4 — Migrate other providers
-
-Exercise CUDA, Drift and other first-party providers with explicit choices. Keep unmodified third-party plugins on the source form. Match before lowering when the provider needs the original topology. Ensure a composite provider cannot impose a fallback's changes on its own claims. Test competing providers, control-flow captures, whole-graph claims and EPContext serialization.
-
-## P5 — Remove default global rewrites
-
-Remove session-owned automatic upgrades and global fusion. Keep public optimization settings as constraints on opted-in pipelines. Preserve required ingestion, structural validation, metadata inference, execution and explicit export contracts. Verify a no-op provider observes source imports, optional slots and attributes. Check that failed claims and retries see the same source.
-
-## P6 — Retire duplication and verify
-
-Remove obsolete checks and legacy paths only where every supported entry point has equivalent coverage, including eager calls and disabled conversion. Review the final dependency graph and documentation. Run focused tests at each stage, then native suites with ORT unavailable, formatting, lint and platform checks. Compare preparation time, execution, memory and fusion coverage against the source path. Serialize local performance runs through the default tq queue. Report skipped hardware checks separately. Record reviewed merges and remaining limitations here.
+The evaluator excludes control flow and public outputs, preserves standalone
+widening casts consumed by kernels, and caps extra materialization at 64 MiB
+above dead initializer storage. CPU expert placement keeps original bank
+views for its own preparation passes.
 
 ## Provider API
 
@@ -144,6 +99,11 @@ the union of its original nodes. A general `pass` accepts an IR optimization
 pass and context, including constant folding. Such a pass can arbitrarily
 recycle arena IDs. Treat its scope as indivisible and use `claim_whole` on
 the selected partition, even if it folded entirely to initializers.
+Use `nxrt_ep_api::source_region::SourceRegionView` for boundary validation
+and convex partitioning. It uses only the Rust graph and is available with
+the ORT bridge disabled. The plugin bridge exposes the same view as
+`OrtGraphView` with additional plugin discovery methods.
+
 A source claim is a set of source nodes and SSA input/output IDs. Providers
 must still validate executable support and order ports according to the
 source ABI. Inline subgraphs must be indexed before partition projection.
@@ -172,7 +132,8 @@ moved basic folding into the same hook.
 | Native CPU | Convert the standard domain to opset 29 unconditionally, then call `nxrt_ep_ops::optimize::standard` for per-domain conversion, folding and portable fusions. Refresh inferred facts through `GraphPipeline`. |
 | Native CUDA, AMD GPU and ANE mixed | Run node admission and kernel creation through `nxrt_ep_ops::current_node::route`, which converts each node privately to opset 29 and declines a node whose conversion adds nodes or operands, so another provider runs it. CUDA and AMD fold and fuse at authored versions with `nxrt_ep_ops::optimize::fold_and_fuse` and separately allow accelerator weight precomputation. CUDA fallback restores the pre-rewrite graph and runs the replacement provider’s own optimization code. |
 | Drift, ANE and MLX | Receive the source graph like every other provider. Each converts a private copy to opset 29 with `nxrt_ep_ops::optimize::current_opset` inside its own claim and compile entry points and maps claims back to source nodes, so a decomposition is never split. Drift's per-node kernels and graph-op claims convert one node at a time like CUDA. Match GGUF and projection patterns before applying literal attribute defaults to the private region. The Drift plugin checks the resulting executable partition against the original boundary. |
-| QNN and providers using the default hook | Keep source versions and topology for their own matching and compilation. A provider can still request custom passes. |
+| QNN | Exclusive QNN requests supported private upgrades. Mixed QNN matches the source. |
+| Default provider hook | Keep the source versions and topology. |
 | External plugin | No new C ABI dependency and no declared capability. The host hands every plugin the source graph and never converts on its behalf; a plugin that implements fewer versions converts privately, as Drift, ANE and MLX do. Source discovery preserves each returned region and its ordered boundary. Preserve the existing composite contract for dedicated fallback boundary passes. Keep fallback compute fusions after plugin claims. Never inherit the fallback's native optimization passes. |
 | Ordered and heterogeneous placement | Give each ordered probe an independent source candidate. A provider that cannot prepare its candidate reports `OptimizerError::RequiredRewrite` and the probe moves to the next provider. Mixed priority placement selects convex offers from each EP before querying the next EP for uncovered nodes. The selected partitions must cover each source node exactly once; their membership determines node ownership. Prepare each extracted partition with its IR, domain imports and ordered ports intact. |
 
@@ -261,12 +222,11 @@ static `Shape` into the literal used to restore the result's rank. The
 converter's origin map limits this required preparation to its own helpers.
 
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
-IR pass context. The host calls it for every candidate at every optimization
-level. The default implementation leaves the graph unchanged.
+IR pass context. The host calls it for every candidate during preparation. The default implementation leaves the graph unchanged.
 An EP that wants only version conversion can call
 `nxrt_ep_ops::optimize::upgrade(graph, ctx, self)`. The legacy Native CPU
 leaf path calls `nxrt_ep_ops::optimize::require_current_opset` instead, which
-ignores the caller's limits because it cannot execute without it. A compiled
+is required for execution. A compiled
 CPU Host root upgrades and prepares its own candidate, including when CPU is
 one choice in an ordered provider list. Other EPs convert privately: a
 per-node EP routes each node through `nxrt_ep_ops::current_node::route`, and an
@@ -341,8 +301,6 @@ reported to the caller, not retried on the next provider. An eligible session
 with an initialized linked CPU provider and typed tensor ports probes one
 complete Host region, even when the caller explicitly selects the provider.
 This applies to files, encoded models, and IR with its original weights.
-Both `auto` and `none` can request the root. The `none` policy suppresses
-optional opset updates, not the compiler's required lowering.
 The session requests the root through the same provider hook rather than
 looking for a particular implementation. Providers without a complete
 Host offer decline the probe.
@@ -368,7 +326,7 @@ ports through the ordinary executor. Strings in nested graphs, container
 ports, explicit providers, and export builds are unchanged.
 
 For example, implement this method on a concrete Rust EP to use the same
-pipeline as native CPU under both enabled levels.
+pipeline as native CPU on its private graph.
 
 ```rust
 fn optimize_graph(
@@ -385,8 +343,7 @@ fn optimize_graph(
 
 Custom pipelines must respect `ctx.required_only()`, `ctx.folding_only()`,
 `ctx.preserves_opsets()` and `ctx.requires_serializable_graph()` for optional
-rewrites. Accelerator weight precomputation
-separately requires host and provider permission.
+rewrites.
 
 `Canonicalization` also implements the IR
 `OptimizationPass` interface for existing provider pass lists. Apply it to a
@@ -395,37 +352,14 @@ some kernels inspect physical operand counts.
 
 The host validates source structure before placement. Versioned checks run
 after automatic conversion and before folding. An ordered raw candidate may
-decline BF16 TopK-23 while a later candidate can safely upgrade it. Ordinary
-placement checks explicit strict conversion against the configured order
-before placement. When conversion can use only one provider and it requires
-closed Host regions, the offers for changed nodes within a scope must be
-disjoint and schedulable together. This check does not require offers for
-unchanged nodes. One validated offer covering all changed nodes that lack
-singleton offers is sufficient without searching combinations.
-An exact whole Host offer on unprepared standard source can prove changed
-nodes inside its private control-flow bodies without querying those bodies
-as standalone graphs on that provider. This also works in a compile-only
-Host provider order without a configured fallback.
-After strict conversion, explicit placement controls can select a closed
-cover from an eligible compile-only Host cohort on the converted source.
-Those compilers must preserve the converted opset imports. On unprepared
-standard source, when exclusivity or effective exclusions leave one eligible
-compile-only Host owner in a Host-only order, the conversion evidence comes
-from that owner alone, even if excluded registrations support standalone kernels.
-Other cases still use the configured provider order before region placement.
-Opt-in compiled Host placement proves provider coverage
-by selecting a complete cover of the converted source instead of probing
-changed nodes individually.
-Export suppresses automatic upgrades even in mixed partitions. The host
-optimization level caps portable passes. Provider-specific compilation,
-required boundary handling and state legalization keep their own contracts.
+decline BF16 TopK-23 while a later candidate can safely upgrade it. A
+complete Host cover proves placement on the original graph. The EP must
+preserve its boundary and execute every claimed source operation.
+Export suppresses optional upgrades even in mixed partitions.
 
-## P6 verification and retained paths
+## Verification and retained paths
 
-Keep source-version checks for direct kernels, unconverted plugins,
-unproven conversions and callers selecting `opset_conversion=none`. The
-automatic converter checks only the current candidate. Only explicit strict
-conversion can report changes across the configured provider order.
+Direct kernels and plugins which keep the original revision validate it.
 Prepared siblings and the mixed coordinator skip repeat portable preparation.
 No graph conversion runs in token execution.
 

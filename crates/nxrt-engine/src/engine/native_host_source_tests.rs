@@ -222,7 +222,6 @@ fn early_mapping_domain_reaches_final_provider_and_real_external_file_run() -> a
             .execution_provider(provider)
             .external_weight_mapping_admission(admission)
             .execution_resources(Arc::new(ExecutionResources::new(domain.clone(), vec![])?))
-            .option("optimization", "none")
             .build()?;
         let x = Tensor::from_f32(&[2], &[1., 1.])?;
         assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), vec![3., 4.]);

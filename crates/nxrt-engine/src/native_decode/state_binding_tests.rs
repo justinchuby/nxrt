@@ -318,7 +318,6 @@ fn native_from_io(io: DecoderAbi) -> anyhow::Result<NativeDecodeSession> {
             Arc::new(nxrt_loader::WeightStore::default()),
         )
         .device(DevicePreference::Cpu)
-        .option("optimization", "none")
         .build()?;
     let mut native = NativeDecodeSession::from_session_with_io(session, &resolved_io(io)?)?;
     let scope = native.fixture_state_scope(24)?;

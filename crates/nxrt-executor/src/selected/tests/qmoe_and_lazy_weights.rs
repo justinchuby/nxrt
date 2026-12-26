@@ -1261,7 +1261,6 @@ fn optional_input_slots_agree_through_claim_compile_and_public_execution() {
                             .unwrap();
                     crate::InferenceSession::builder()
                         .model_bytes(bytes.to_vec())
-                        .option("optimization", "none")
                         .execution_provider(provider)
                         .build()
                         .unwrap()
@@ -1369,7 +1368,6 @@ fn public_block_moe_accepts_preserved_trailing_optional_inputs() {
                 .unwrap();
             let built = crate::InferenceSession::builder()
                 .model_bytes(bytes.to_vec())
-                .option("optimization", "none")
                 .execution_provider(Arc::new(CpuExecutionProvider::new().unwrap()))
                 .build();
             if trailing == 5 {

@@ -5,8 +5,8 @@ use nxrt_ep_api::{
     EpError, ExecutionProvider, GraphKernelScope, GraphPreparationScope, HostRegionCompiler,
     HostRegionSearch, Kernel, KernelSizedOutput, Result, SourceRegionClaim,
     TensorBodyOutputStorage, TensorBodyRequest, TensorMut, TensorView,
-    abi::OrtGraphView,
     resources::{ExecutionResources, KernelExecutionContext},
+    source_region::SourceRegionView,
 };
 use nxrt_ir::{
     Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId,
@@ -127,7 +127,7 @@ impl CpuExecutionProvider {
             ))
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        if !OrtGraphView::new(&view).exact_source_ports(claim) {
+        if !SourceRegionView::new(&view).exact_source_ports(claim) {
             return Err(EpError::KernelFailed(
                 "the whole CPU offer does not match the source graph boundary; supply an exact closed offer"
                     .into(),
@@ -291,7 +291,7 @@ impl CpuExecutionProvider {
             })
             .map_err(|error| failure("reading the source Host graph".into(), error))?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        let boundary = OrtGraphView::new(&view);
+        let boundary = SourceRegionView::new(&view);
         let mut covered = HashSet::new();
         let mut selected: Vec<(SourceRegionClaim, TensorBodyOutputStorage)> = Vec::new();
         let mut rejected_cycle = false;
@@ -453,7 +453,7 @@ impl CpuExecutionProvider {
             ))
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        let boundary = OrtGraphView::new(&view);
+        let boundary = SourceRegionView::new(&view);
         if !boundary.exact_source_ports(claim)
             || !boundary.source_regions_are_schedulable([claim.node_ids.as_slice()])
         {

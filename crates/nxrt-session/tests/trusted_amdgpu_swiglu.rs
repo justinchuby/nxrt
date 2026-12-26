@@ -39,11 +39,7 @@ fn strict_rocm_fuses_closed_swish_mul_with_owned_projection()
     ] {
         graph.insert_node(Node::new(NodeId(0), op, inputs, vec![output]));
     }
-    let build = || {
-        InferenceSession::builder()
-            .model_graph(graph.clone(), Default::default())
-            .option("optimization", "none")
-    };
+    let build = || InferenceSession::builder().model_graph(graph.clone(), Default::default());
     let mut cpu = build().device(DevicePreference::Cpu).build()?;
     let amd = build()
         .device(DevicePreference::Explicit {

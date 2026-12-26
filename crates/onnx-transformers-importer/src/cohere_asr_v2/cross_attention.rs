@@ -50,7 +50,7 @@ pub fn import_cohere_asr_v2_cross_attention_checkpoint(
     let hidden = dec.hidden_size.get();
     let heads = dec.num_attention_heads;
     let width = dec.head_dim.or_else(|| {
-        if hidden.is_multiple_of(heads.get()) { NonZeroUsize::new(hidden / heads.get()) } else { None }
+        if hidden.is_multiple_of(heads.get()) { NonZeroUsize::new(hidden / heads) } else { None }
     }).context("Cohere ASR v2 cross-attention requires head_dim or hidden_size divisible by num_attention_heads")?;
     let lanes = heads
         .get()

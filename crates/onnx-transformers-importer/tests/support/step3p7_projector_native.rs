@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, linear, norm, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_step3p7_projected_vision_checkpoint, import_step3p7_projector_checkpoint,
     import_step3p7_stem_checkpoint, import_step3p7_vision_checkpoint,
@@ -173,8 +173,7 @@ fn step3p7_axial_vision_matches_column_first_interleaved_sdpa() {
     }
     let mut session = InferenceSession::builder()
         .model_graph(m.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let input = Tensor::from_f32(&[1, 3, 2, 2], &pixels).unwrap();
@@ -211,8 +210,7 @@ fn step3p7_axial_vision_matches_column_first_interleaved_sdpa() {
     let session = |graph, weights| {
         InferenceSession::builder()
             .model_graph(graph, weights)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
     };
@@ -422,8 +420,7 @@ fn step3p7_bfloat16_projector_preserves_padding_raster_and_original_shards() {
     });
     let mut session = InferenceSession::builder()
         .model_graph(output.graph, output.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let input = Tensor::from_raw(
@@ -503,8 +500,7 @@ fn step3p7_bfloat16_projector_preserves_padding_raster_and_original_shards() {
     }
     let mut session = InferenceSession::builder()
         .model_graph(stem.graph, stem.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let input = Tensor::from_f32(&[2, 3, size, size], &pixels).unwrap();

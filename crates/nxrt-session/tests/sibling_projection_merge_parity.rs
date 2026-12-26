@@ -210,7 +210,7 @@ fn sibling_qkv_merge_numeric_parity() {
     // Unfused reference.
     let mut unfused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .expect("build unfused");
     let activation_tensor = Tensor::from_f32(&[2, 4], &act_data).unwrap();
@@ -220,7 +220,6 @@ fn sibling_qkv_merge_numeric_parity() {
     // Fused (with sibling merge).
     let mut fused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "all")
         .build()
         .expect("build fused");
     let fused_out = fused.run(&feeds).expect("run fused");
@@ -256,7 +255,7 @@ fn sibling_gate_up_merge_numeric_parity() {
 
     let mut unfused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .expect("build unfused");
     let activation_tensor = Tensor::from_f32(&[2, 4], &act_data).unwrap();
@@ -265,7 +264,6 @@ fn sibling_gate_up_merge_numeric_parity() {
 
     let mut fused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "all")
         .build()
         .expect("build fused");
     let fused_out = fused.run(&feeds).expect("run fused");
@@ -302,7 +300,6 @@ fn sibling_qkv_merge_dispatch_reachability() {
 
     let fused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "all")
         .build()
         .expect("build fused");
 
@@ -344,7 +341,6 @@ fn sibling_gate_up_merge_dispatch_reachability() {
 
     let fused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "all")
         .build()
         .expect("build fused");
 

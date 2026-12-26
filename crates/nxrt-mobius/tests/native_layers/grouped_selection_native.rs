@@ -4,7 +4,7 @@ use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module},
     nn::grouped_selection::{GroupSelectionInputs, GroupedCausalSelection},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 
 fn graph(group: usize, budget: usize, candidates: usize) -> Graph {
     let mut graph = GraphBuilder::new(Limits {
@@ -104,8 +104,7 @@ fn standard_group_selection_matches_scalar_for_budget_tail_and_empty_candidates(
     for (group, budget, candidates) in [(3, 7, 6), (4, 2, 6), (1, 3, 6), (4, 8, 0), (2, 0, 4)] {
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(graph(group, budget, candidates), vec![])
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let (count_values, start_values) = counts(group);
@@ -146,8 +145,7 @@ fn zero_score_ties_keep_valid_causal_groups_instead_of_treating_them_as_padding(
     let (group, budget, candidates) = (3, 7, 6);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph(group, budget, candidates), vec![])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let (count_values, start_values) = counts(group);

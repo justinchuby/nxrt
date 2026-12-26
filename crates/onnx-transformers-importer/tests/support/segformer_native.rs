@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear, norm, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -424,8 +424,7 @@ fn segformer_classifier_matches_scalar_on_rectangular_grids() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             for (h, w) in [(7, 11), (6, 9)] {
@@ -605,8 +604,7 @@ fn pvt_v2_classifier_preserves_qkv_bias_and_configured_norm() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             for (h, width) in [(7, 11), (6, 9)] {
@@ -678,8 +676,7 @@ fn pvt_v2_linear_matches_overlapping_adaptive_windows_and_activation_order() {
     for optimization in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(model.graph.clone(), model.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", optimization)
+            .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap();
         // The first input is smaller than the 7x7 target after the patch stem.
@@ -860,8 +857,7 @@ fn spatial_reduction_features_keep_the_original_layout_without_classifier() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             assert_eq!(session.outputs()[0].name, "hidden_states");

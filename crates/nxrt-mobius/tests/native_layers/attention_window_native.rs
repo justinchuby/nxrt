@@ -5,7 +5,7 @@ use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module},
     nn::{PrefixWindowInputs, PrefixWindowMask, SlidingWindowMask, WindowInputs},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 
 fn task() -> Result<Graph> {
     let mut graph = GraphBuilder::new(Limits {
@@ -54,8 +54,7 @@ fn canonical_3d_and_4d_queries_execute_identical_causal_window_masks() {
     assert_eq!(graph.outputs().len(), 2);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     // S=3 differs from H=2, exposing an accidental query-axis-1 implementation.
@@ -112,8 +111,7 @@ fn prefix_window_mask_keeps_causal_prefix_through_eviction() {
     graph.output("mask", &mask).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph.finish().unwrap(), vec![])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let run = |session: &mut InferenceSession, queries: &[i64], keys: &[i64]| {

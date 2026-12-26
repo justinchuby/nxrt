@@ -206,10 +206,7 @@ fn symbolic_rocm() -> Result<Arc<PluginExecutionProvider>, Box<dyn std::error::E
 }
 
 fn source(graph: Graph) -> SessionBuilder {
-    InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
+    InferenceSession::builder().model_graph(graph, Default::default())
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, linear, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_image_classification_checkpoint, import_image_feature_checkpoint,
 };
@@ -284,8 +284,7 @@ fn regnet_x_and_y_match_grouped_scalar_classifier_and_keep_external_weights() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.graph.clone(), model.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             for (h, w) in [(17, 19), (24, 18)] {

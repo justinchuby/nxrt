@@ -88,28 +88,16 @@ fn cdist_cpu_session_preserves_double_and_handles_empty_and_ieee_values() {
 }
 
 #[test]
-fn inverse_lowering_respects_pinned_imports() {
-    for (policy, domain, op) in [
-        ("none", "com.microsoft", "Inverse"),
-        ("auto", "pkg.torch.aten", "linalg_inv"),
-    ] {
-        let session = InferenceSession::builder()
-            .model_graph(matrix_graph("Inverse", None), Default::default())
-            .option("opset_conversion", policy)
-            .build()
-            .unwrap();
-        let graph = session.graph();
-        assert_eq!(
-            graph.opset_import("pkg.torch.aten"),
-            (policy == "auto").then_some(1)
-        );
-        assert!(
-            graph
-                .nodes()
-                .values()
-                .any(|n| n.domain() == domain && n.op_type == op)
-        );
-    }
+fn inverse_lowering_uses_the_portable_domain() {
+    let session = InferenceSession::from_graph(matrix_graph("Inverse", None)).unwrap();
+    let graph = session.graph();
+    assert_eq!(graph.opset_import("pkg.torch.aten"), Some(1));
+    assert!(
+        graph
+            .nodes()
+            .values()
+            .any(|n| n.domain() == "pkg.torch.aten" && n.op_type == "linalg_inv")
+    );
 }
 
 #[test]
@@ -170,16 +158,15 @@ fn cdist_cpu_session_rejects_an_unknown_metric() {
 }
 
 #[test]
-fn pinned_inverse_supports_fp32_above_the_drift_order_limit_and_retries() {
+fn lowered_inverse_supports_fp32_above_the_drift_order_limit_and_retries() {
     let mut session = InferenceSession::builder()
         .model_graph(
             typed_graph("Inverse", None, DataType::Float32),
             Default::default(),
         )
-        .option("opset_conversion", "none")
         .build()
         .unwrap();
-    assert_eq!(session.graph().opset_import("pkg.torch.aten"), None);
+    assert_eq!(session.graph().opset_import("pkg.torch.aten"), Some(1));
     let singular = Tensor::from_f32(&[1, 2, 2], &[1., 2., 2., 4.]).unwrap();
     assert!(session.run(&[("x", &singular)]).is_err());
     let pivot = Tensor::from_f32(&[1, 2, 2], &[0., 2., 1., 0.]).unwrap();

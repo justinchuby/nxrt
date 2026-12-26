@@ -4,8 +4,8 @@
 //! Covers all 17 lowered `com.microsoft` operators across BOTH:
 //! * the standalone portable pipeline (`nxrt_optimizer::standard_fusion_passes()`,
 //!   asserting ZERO `com.microsoft` nodes remain in the candidate)
-//! * full `InferenceSession` execution (`optimization="all"` vs
-//!   `optimization="none"` running legacy `com.microsoft` CPU kernels, or exact
+//! * full `InferenceSession` execution against CPU legacy kernels in a
+//!   fixed executor that bypasses model ingress, or exact
 //!   mathematical references for `com.microsoft` ops without a CPU legacy kernel
 //!   such as `BiasAdd`, `ScaledSiLU`, and `FusedMatMul`).
 //!
@@ -14,6 +14,8 @@
 //! GQA `LinearAttention`, non-unit `scale` on `RotaryEmbedding`) and
 //! single-opset `EPContext` export compatibility (`allow_opset_bump = false`).
 
+#[path = "support/legacy_cpu.rs"]
+mod legacy_cpu;
 use std::collections::HashMap;
 
 use half::f16;
@@ -144,8 +146,8 @@ fn assert_close(label: &str, actual: &[Tensor], expected: &[Tensor], atol: f64) 
 }
 
 /// Verify standalone `standard_fusion_passes()` eliminates all `com.microsoft`
-/// nodes, then run both `optimization="none"` (legacy `com.microsoft` CPU
-/// kernel) and default `optimization="all"` via `model_bytes` and `from_graph`
+/// nodes, then run both the reference (legacy `com.microsoft` CPU
+/// kernel) and regular inference via `model_bytes` and `from_graph`
 /// and assert numerical parity within `atol`.
 fn assert_lowering_parity(
     label: &str,
@@ -167,21 +169,20 @@ fn assert_lowering_parity(
 
     let bytes = encode_model(&Model::new(&graph)).expect("encode ONNX bytes");
 
-    // 2. Reference: optimization="none" (runs legacy com.microsoft kernel).
-    let mut legacy = InferenceSession::builder()
-        .model_bytes(bytes.clone())
-        .option("optimization", "none")
-        .build()
-        .unwrap_or_else(|e| panic!("{label}: build legacy session failed: {e}"));
+    // Exercise the original kernel directly. Session ingress always lowers
+    // eligible Microsoft nodes, including for an unfused CPU provider.
+    let cpu =
+        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
+    let mut legacy = legacy_cpu::build(&bytes, cpu);
     assert!(
         count_msft(legacy.graph()) > 0,
-        "{label}: optimization=none must preserve com.microsoft node"
+        "{label}: expected legacy CPU kernel"
     );
     let expected = legacy
         .run(feeds)
         .unwrap_or_else(|e| panic!("{label}: run legacy failed: {e}"));
 
-    // 3. Lowered via model_bytes (default OptimizationLevel::All).
+    // 3. Lowered via model_bytes.
     let mut lowered_bytes = InferenceSession::builder()
         .model_bytes(bytes)
         .build()
@@ -198,7 +199,7 @@ fn assert_lowering_parity(
         .unwrap_or_else(|e| panic!("{label}: run lowered bytes failed: {e}"));
     assert_close(&format!("{label} (bytes)"), &actual_bytes, &expected, atol);
 
-    // 4. Lowered via from_graph (default OptimizationLevel::All).
+    // 4. Lowered via from_graph.
     let mut lowered_graph = InferenceSession::from_graph(graph)
         .unwrap_or_else(|e| panic!("{label}: build lowered graph session failed: {e}"));
     if expect_zero_msft_in_session {
@@ -1015,7 +1016,6 @@ fn quick_gelu_stays_unlowered_and_preserves_neg_inf_semantics_across_all_alphas(
         let bytes = encode_model(&Model::new(&g)).unwrap();
         let mut legacy = InferenceSession::builder()
             .model_bytes(bytes.clone())
-            .option("optimization", "none")
             .build()
             .unwrap();
         let expected = legacy.run(&[("x", &x_t)]).unwrap();
@@ -1112,7 +1112,6 @@ fn linear_attention_v_num_heads_mismatch_preserves_legacy_state_geometry() {
     let bytes = encode_model(&Model::new(&g)).unwrap();
     let mut legacy = InferenceSession::builder()
         .model_bytes(bytes.clone())
-        .option("optimization", "none")
         .build()
         .unwrap();
     let expected = legacy.run(&feeds).unwrap();

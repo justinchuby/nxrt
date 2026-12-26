@@ -131,7 +131,7 @@ pub(super) fn try_compile_host_root(
     } else {
         compiler
     };
-    let mut context = preparation.pass_context(weights, false);
+    let mut context = preparation.pass_context(weights);
     if let Some(path) = model_path {
         context = context.with_model_path(path);
     }
@@ -430,13 +430,8 @@ fn build_ordered_with_policy(
 ) -> Result<SessionPlan> {
     use crate::hetero::{OrderedMixedPlacement, PlacementDecision};
 
-    // Export constrains every extracted partition, including automatic
-    // heterogeneous placement. Any explicit strict upgrade already ran.
     let preparation = if preserve_single_opset {
-        crate::PreparationOptions {
-            conversion: crate::OpsetConversionPolicy::None,
-            ..preparation
-        }
+        crate::PreparationOptions::Export
     } else {
         preparation
     };
@@ -1175,7 +1170,7 @@ pub(crate) fn build_with_policy_and_mode(
         ep,
         SessionBuildEnvironment {
             placement_mode: BuildPlacement {
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
                 require_cuda: runtime_policy.require_cuda,
                 log_growing_symbols: runtime_policy.log_growing_symbols,
                 hetero_enabled,
@@ -1291,15 +1286,12 @@ fn selected_options(
     environment: &BuildEnvironment,
     preallocated_outputs: bool,
 ) -> SelectedBuildOptions {
-    let mut pass_context = placement
-        .preparation
-        .pass_context(weights, placement.preserve_single_opset);
+    let mut pass_context = placement.preparation.pass_context(weights);
     if let Some(path) = environment.model_path.as_deref() {
         pass_context = pass_context.with_model_path(path);
     }
     SelectedBuildOptions {
         preallocated_outputs,
-        allow_weight_precomputation: placement.preparation.level != crate::OptimizationLevel::None,
         pass_context,
         require_cuda: placement.require_cuda,
         ordered_probe: matches!(placement.selection, Selection::Ordered(_)),

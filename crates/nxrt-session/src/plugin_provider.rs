@@ -3758,7 +3758,6 @@ pub(crate) mod domain_tests {
                 crate::ExecutionProviderOrder::new(staged.clone()).then(cpu.clone()),
             )
             .cpu_fallback_provider(cpu)
-            .option("optimization", "none")
             .build()
             .unwrap();
         assert_eq!(session.graph().nodes().len(), 2);
@@ -4266,7 +4265,6 @@ pub(crate) mod domain_tests {
                     .model_graph(graph.clone(), Default::default())
                     .device(crate::DevicePreference::Cpu)
                     .execution_provider(provider.clone())
-                    .option("optimization", "none")
                     .build()
                     .unwrap()
             };
@@ -4473,7 +4471,6 @@ pub(crate) mod domain_tests {
                 crate::ExecutionProviderOrder::new(staged.clone()).then(cpu.clone()),
             )
             .cpu_fallback_provider(cpu.clone())
-            .option("optimization", "none")
             .build()
             .unwrap();
         assert_eq!(mixed_session.graph().nodes().len(), 2);

@@ -12,7 +12,7 @@ use nxrt_metadata::{
     StateAliasing, StateKind, StatePortRole, StateUpdate, TensorDimension,
 };
 use nxrt_mobius::builder::Limits;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_gguf_importer as gguf;
 use onnx_gguf_importer::BuildOptions;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -451,8 +451,7 @@ fn build_and_run_prefill_decode(
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
         .external_weight_mapping_admission(policy)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap_or_else(|e| panic!("session build {expected_arch} failed: {e}"));
 
@@ -1356,8 +1355,7 @@ fn run_session_tokens(
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(source)])
         .external_weight_mapping_admission(policy)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .expect("session build");
 
@@ -1528,7 +1526,7 @@ fn package_gguf_functions_executes_directly_on_cpu_ep_with_optimization_none() {
 
     // Round-trip `ref_pkg_graph` through ONNX protobuf with `retain = false` so
     // every `pkg.gguf` model-local function inlines to pure standard ONNX opset 29,
-    // then verify numerical parity against direct CPU EP execution (`optimization=none`).
+    // then verify numerical parity against direct CPU EP execution.
     let (bound_ref_graph, bound_weights) = nxrt_loader::bind_graph_keyed_weights(
         ref_pkg_graph,
         &[KeyedWeightFile::gguf_source(source2.clone())],
@@ -1560,8 +1558,7 @@ fn package_gguf_functions_executes_directly_on_cpu_ep_with_optimization_none() {
     let steps = vec![vec![1i64, 5, 12], vec![3i64]];
     let mut ref_session = InferenceSession::builder()
         .model_graph(ref_graph, ref_weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .expect("build inlined opset-29 reference session");
     let mut ref_out = Vec::new();
@@ -4410,8 +4407,7 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
                     vec![KeyedWeightFile::gguf_source(source.clone())],
                 )
                 .external_weight_mapping_admission(policy.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", "none")
+                .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
                 .build()
                 .unwrap()
         };

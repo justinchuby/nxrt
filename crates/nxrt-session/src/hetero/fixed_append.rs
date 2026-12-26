@@ -388,7 +388,6 @@ mod tests {
                 .model_graph(g, Default::default())
                 .device(crate::DevicePreference::Cpu)
                 .execution_provider(provider)
-                .option("optimization", "none")
                 .build()
                 .unwrap();
         }

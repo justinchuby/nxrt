@@ -7,8 +7,7 @@
 //! rewrites packed and half-precision weight-consumer chains in-place into
 //! verified `pkg.gguf` function calls backed by standard opset-29
 //! `ModelFunction` bodies in `graph.model_functions`, so native EPs can claim
-//! and execute them directly even with `OptimizationLevel::Disabled` and
-//! without a protobuf export/reload round-trip.
+//! and execute them directly without a protobuf export/reload round-trip.
 
 use std::collections::{HashMap, HashSet};
 

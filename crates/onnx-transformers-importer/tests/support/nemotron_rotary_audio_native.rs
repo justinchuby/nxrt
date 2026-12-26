@@ -2,7 +2,7 @@ use super::{
     Admission, SourceTensor, Weights, add, gelu_exact, linear, norm, write_mapped_checkpoint,
 };
 use half::bf16;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, NemotronAudioComponent as Kind, NemotronRotaryAudioPorts,
     import_nemotron_rotary_audio_checkpoint, import_nemotron_speaker_fusion_checkpoint,
@@ -134,8 +134,7 @@ fn nemotron_speaker_fusion_binds_release_ranges_and_rejects_unaligned_frames() {
     let logits_input = make_tensor(vec![1, 2 * FACTOR, SPEAKERS], &all_logits);
     let mut session = InferenceSession::builder()
         .model_graph(imported.graph, imported.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let out = session
@@ -568,8 +567,7 @@ fn nemotron_rotary_audio_matches_stacked_frames_embeddings_and_upsampling() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             let output = session

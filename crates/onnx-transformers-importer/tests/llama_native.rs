@@ -1,3 +1,6 @@
+#[path = "support/cpu_for_test.rs"]
+mod cpu_for_test;
+use cpu_for_test::cpu_for_test;
 use nxrt_ir::{Attribute, DataType, Graph, WeightRef};
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource, WeightStore};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
@@ -8,7 +11,7 @@ use nxrt_metadata::{
 use nxrt_mobius::{
     assembly::ModelAssembly, component::ComponentArtifact, metadata::declare_decoder_metadata,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_gguf_importer::BuildOptions;
 use onnx_transformers_importer::{
     ArchitectureResolvers, ImportOptions, ImportedCheckpoint, import_checkpoint,
@@ -1207,8 +1210,7 @@ fn assert_windows(
 fn session(graph: Graph, weights: Arc<WeightStore>, optimization: &str) -> InferenceSession {
     InferenceSession::builder()
         .model_graph(graph, weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", optimization)
+        .execution_provider(crate::cpu_for_test(optimization))
         .build()
         .unwrap()
 }

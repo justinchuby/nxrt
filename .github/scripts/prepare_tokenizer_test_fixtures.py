@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 import urllib.error
 import urllib.request
 
@@ -88,6 +89,21 @@ class HttpsRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def open_fixture(opener, url, destination):
+    # Only retry a transient upstream response before reading any fixture bytes.
+    for attempt in range(4):
+        try:
+            return opener.open(url, timeout=45)
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code not in (502, 503, 504) or attempt == 3:
+                raise RuntimeError(
+                    f"public fixture request failed ({error.code}); no auth or fallback; "
+                    f"URL {url}; destination {destination}. Check public access/network and rerun fixture setup."
+                ) from error
+            time.sleep(2 ** attempt)
+
+
 def download(destination, entry, opener):
     name = entry["name"]
     if name in LLAMA_NAMES:
@@ -98,10 +114,7 @@ def download(destination, entry, opener):
     temp = Path(name)
     try:
         with os.fdopen(fd, "wb") as target:
-            try:
-                response = opener.open(url, timeout=45)
-            except urllib.error.HTTPError as error:
-                raise RuntimeError(f"public fixture request failed ({error.code}); no auth or fallback; URL {url}; destination {destination}. Check public access/network and rerun fixture setup.") from error
+            response = open_fixture(opener, url, destination)
             with response:
                 length = response.headers.get("Content-Length")
                 if length is not None and int(length) != entry["bytes"]:

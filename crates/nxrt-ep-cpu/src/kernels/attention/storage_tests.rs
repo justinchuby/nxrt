@@ -127,6 +127,15 @@ fn expected_present(past: &Owned, current: &Owned) -> Owned {
     )
 }
 
+fn query_mask(q_seq: usize, total: usize) -> Owned {
+    Owned::bool_(
+        &[1, 1, q_seq, total],
+        &(0..q_seq * total)
+            .map(|index| index / total != 0 && index % 3 != 1)
+            .collect::<Vec<_>>(),
+    )
+}
+
 fn compare_case(
     (dtype, value_dtype): (DataType, DataType),
     precision: KvComputePrecision,
@@ -134,6 +143,7 @@ fn compare_case(
     past_seq: usize,
     window: bool,
     capture: Option<i64>,
+    mask: fn(usize, usize) -> Owned,
 ) {
     let (batch, q_heads, kv_heads, dim, v_dim) = (2, 6, 2, 13, 7);
     let total = past_seq + q_seq;
@@ -166,12 +176,7 @@ fn compare_case(
         &[batch, kv_heads, past_seq, v_dim],
         &data(batch * kv_heads * past_seq * v_dim, 4.),
     );
-    let mask = Owned::bool_(
-        &[1, 1, q_seq, total],
-        &(0..q_seq * total)
-            .map(|index| index / total != 0 && index % 3 != 1)
-            .collect::<Vec<_>>(),
-    );
+    let mask = mask(q_seq, total);
     let source_opset = if window { 25 } else { 23 };
     let mut private = node(source_opset, precision);
     private.attributes.insert(
@@ -287,7 +292,15 @@ fn compare_case(
 fn storage_attention_preserves_gqa_masks_windows_and_live_qk_outputs() {
     use DataType::{BFloat16, Float8E4M3FN as F8, Float16, Float32};
     for pair in [(Float16, F8), (F8, BFloat16), (Float32, F8), (F8, F8)] {
-        compare_case(pair, KvComputePrecision::Storage, 1, 19, true, Some(3));
+        compare_case(
+            pair,
+            KvComputePrecision::Storage,
+            1,
+            19,
+            true,
+            Some(3),
+            query_mask,
+        );
     }
     for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
         for window in [false, true] {
@@ -299,8 +312,34 @@ fn storage_attention_preserves_gqa_masks_windows_and_live_qk_outputs() {
                     2,
                     window,
                     capture,
+                    query_mask,
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn shared_padding_preserves_batched_storage_outputs_and_all_score_stages() {
+    for window in [false, true] {
+        for capture in [None, Some(0), Some(1), Some(2), Some(3)] {
+            compare_case(
+                (DataType::Float16, DataType::Float16),
+                KvComputePrecision::Storage,
+                4,
+                3,
+                window,
+                capture,
+                |_, total| {
+                    Owned::bool_(
+                        &[2, 1, 1, total],
+                        &[
+                            false, false, false, false, true, true, true, true, true, true, true,
+                            false, false, false,
+                        ],
+                    )
+                },
+            );
         }
     }
 }
@@ -316,6 +355,7 @@ fn temporary_audio_kv_rounding_keeps_persistent_float32_history() {
                 600,
                 false,
                 capture,
+                query_mask,
             );
         }
     }

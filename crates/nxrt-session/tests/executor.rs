@@ -994,9 +994,9 @@ fn dynamic_slice_shape_propagates_directly_to_unsqueeze_and_comparison() {
 #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires a CUDA device")]
 #[test]
 fn cuda_dynamic_decomposed_silu_executes_and_round_trips_portably() {
-    check_cuda_dynamic_decomposed_silu(17, "basic", DataType::Float16);
+    check_cuda_dynamic_decomposed_silu(17, DataType::Float16);
     for dtype in [DataType::Float16, DataType::BFloat16] {
-        check_cuda_dynamic_decomposed_silu(24, "all", dtype);
+        check_cuda_dynamic_decomposed_silu(24, dtype);
     }
 }
 
@@ -1093,7 +1093,7 @@ fn cuda_decomposed_silu_uses_the_folded_nbits_bias_output() {
 }
 
 #[cfg(feature = "cuda")]
-fn check_cuda_dynamic_decomposed_silu(opset: u64, optimization: &str, dtype: DataType) {
+fn check_cuda_dynamic_decomposed_silu(opset: u64, dtype: DataType) {
     let mut graph = Graph::new();
     graph.set_opset_import("", opset);
     let data = input(&mut graph, "data", dtype, &[4]);
@@ -1129,7 +1129,6 @@ fn check_cuda_dynamic_decomposed_silu(opset: u64, optimization: &str, dtype: Dat
     let cuda = || {
         InferenceSession::builder()
             .execution_provider(ep.clone())
-            .option("optimization", optimization)
             .runtime_policy(nxrt_session::SessionRuntimePolicy::default().with_require_cuda(true))
     };
     let mut fused = cuda().model_bytes(bytes.clone()).build().unwrap();

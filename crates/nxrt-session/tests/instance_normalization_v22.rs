@@ -85,7 +85,6 @@ fn run_golden(opset: u64, dtype: DataType, device: DevicePreference, expected_de
     let mut session = InferenceSession::builder()
         .model_bytes(model(opset, dtype))
         .kernel_device(device)
-        .option("optimization", "none")
         .build()
         .unwrap_or_else(|error| panic!("{label}: could not build session: {error}"));
     assert!(

@@ -203,8 +203,7 @@ fn run_vision_case(
             vec![KeyedWeightFile::gguf_source(source)],
         )
         .external_weight_mapping_admission(policy)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap_or_else(|e| panic!("session build {name} failed: {e}"));
 
@@ -1354,8 +1353,7 @@ fn vision_mmproj_families_execute_on_native_cpu() {
                 vec![KeyedWeightFile::gguf_source(source)],
             )
             .external_weight_mapping_admission(policy)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let n = 3 * img * img;
@@ -1440,8 +1438,7 @@ fn run_audio_case_for(
             vec![KeyedWeightFile::gguf_source(source)],
         )
         .external_weight_mapping_admission(policy)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap_or_else(|e| panic!("session build audio {name} failed: {e}"));
 
@@ -1893,8 +1890,7 @@ fn audio_mmproj_families_execute_on_native_cpu() {
                 vec![KeyedWeightFile::gguf_source(source)],
             )
             .external_weight_mapping_admission(policy)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let mel200 = Tensor::from_f32(&[1, 16, 200], &vec![0.1f32; 16 * 200]).unwrap();
@@ -2170,8 +2166,7 @@ fn dual_modality_dynamic_feature_splice_preserves_order_and_decode_zero_copy() {
             vec![KeyedWeightFile::gguf_source(source)],
         )
         .external_weight_mapping_admission(policy)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
 

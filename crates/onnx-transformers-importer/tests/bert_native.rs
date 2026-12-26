@@ -1,6 +1,9 @@
+#[path = "support/cpu_for_test.rs"]
+mod cpu_for_test;
+use cpu_for_test::cpu_for_test;
 use nxrt_ir::DataType;
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_encoder_checkpoint};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
@@ -761,8 +764,7 @@ fn distilbert_extracts_masked_hidden_states_without_segment_inputs() {
     for optimization in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(graph.clone(), imported.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", optimization)
+            .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap();
         assert_eq!(
@@ -909,8 +911,7 @@ fn roberta_profiles_count_non_padding_tokens_independently_of_the_attention_mask
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             let outputs = session
@@ -1024,8 +1025,7 @@ fn bert_extracts_hidden_states_with_padding_and_segment_types() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             let output = session

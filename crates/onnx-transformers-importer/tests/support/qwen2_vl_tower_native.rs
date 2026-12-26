@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear, norm, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::{DataType, WeightRef};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_qwen2_vl_tower_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, sync::Arc};
@@ -267,8 +267,7 @@ fn qwen2_vl_tower_matches_frame_local_axial_and_merger_scalar_oracle() {
 
     let mut session = InferenceSession::builder()
         .model_graph(imported.graph, imported.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     assert_eq!(session.outputs()[0].name, "last_hidden_state");

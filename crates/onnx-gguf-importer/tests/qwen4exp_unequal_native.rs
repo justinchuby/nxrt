@@ -102,7 +102,7 @@ fn qwen4_unequal_indexer_actual_scores_use_index_width_and_partial_rotary_prefix
             PooledKeyIndexerConfig, PooledKeyIndexerInputs, PooledKeyIndexerWeights,
         },
     };
-    use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+    use nxrt_session::{InferenceSession, Tensor};
     use onnx_gguf_importer::qwen4exp_facts::{FactLimits, Qwen4ExpDefinition};
     let bytes = fixture::MixedQwen4Fixture::unequal_widths().single_file();
     let dir = tempfile::tempdir().unwrap();
@@ -218,8 +218,7 @@ fn qwen4_unequal_indexer_actual_scores_use_index_width_and_partial_rotary_prefix
     graph.output("next_tail", &output.tail).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph.finish().unwrap(), vec![KeyedWeightFile::gguf(&path)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let hidden = Tensor::from_f32(

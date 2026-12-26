@@ -2,7 +2,7 @@ use super::{
     Admission, EPSILON, HEADS, HIDDEN, INTERMEDIATE, LAYERS, POSITIONS, SourceTensor, VOCAB,
     Weights, add, gelu_exact, linear, norm, weights, write_mapped_checkpoint_with_positions,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
     import_sequence_classification_checkpoint,
@@ -372,8 +372,7 @@ fn original_deberta_preserves_grouped_qkv_and_separate_query_value_biases() {
             for opt in ["none", "all"] {
                 let mut session = InferenceSession::builder()
                     .model_graph(model.model.graph.clone(), model.weights.clone())
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", opt)
+                    .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
                 let out = session
@@ -516,8 +515,7 @@ fn deberta_v2_preserves_signed_relative_scores_and_fully_masked_queries() {
             for opt in ["none", "all"] {
                 let mut session = InferenceSession::builder()
                     .model_graph(model.model.graph.clone(), model.weights.clone())
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", opt)
+                    .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
                 let output = session
@@ -691,8 +689,7 @@ fn deberta_v2_preserves_grouped_first_layer_convolution_and_projected_mlm() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.model.graph.clone(), model.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             let output = session

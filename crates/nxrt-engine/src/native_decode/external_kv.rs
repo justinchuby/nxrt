@@ -404,7 +404,6 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
     ) -> anyhow::Result<NativeDecodeSession> {
         let mut builder = InferenceSession::builder()
             .prepared_model(self.source.model.clone())
-            .option("optimization", "basic")
             .execution_provider(self.source.provider.clone())
             .cpu_fallback_provider(Arc::clone(&self.source.cpu));
         if let Some((library, selection)) = &self.source.plugin_host_resources

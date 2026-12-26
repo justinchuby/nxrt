@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, add, gelu_exact, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
     import_question_answering_checkpoint, import_sequence_classification_checkpoint,
@@ -293,8 +293,7 @@ fn modernbert_retains_fused_geglu_and_distinct_rotary_windows_with_padding() {
             for optimization in ["none", "all"] {
                 let mut session = InferenceSession::builder()
                     .model_graph(imported.model.graph.clone(), imported.weights.clone())
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", optimization)
+                    .execution_provider(crate::cpu_for_test(optimization))
                     .build()
                     .unwrap();
                 let output = session
@@ -458,8 +457,7 @@ fn modernbert_task_heads_preserve_normalized_transform_and_pooling_order() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.model.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             let names: &[&str] = if span {

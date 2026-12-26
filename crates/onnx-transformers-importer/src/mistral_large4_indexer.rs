@@ -188,11 +188,7 @@ pub fn import_mistral_large4_indexer_checkpoint(
         )?,
         query: TiledFp8Weight::new(
             param(0, DataType::Float8E4M3FN, &[q, h])?,
-            param(
-                1,
-                DataType::Float32,
-                &[q / tile[0].get(), h / tile[1].get()],
-            )?,
+            param(1, DataType::Float32, &[q / tile[0], h / tile[1]])?,
             tile,
         )?,
         key: Linear::new(param(4, dtype, &[d, h])?, None, DataType::Float32)?,

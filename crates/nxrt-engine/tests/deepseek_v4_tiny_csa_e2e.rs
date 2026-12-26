@@ -147,7 +147,6 @@ fn build_cuda_session(dir: &Path) -> NativeDecodeSession {
     let session = InferenceSession::builder()
         .model(dir.join("model.onnx.textproto"))
         .device(DevicePreference::Gpu { index: Some(0) })
-        .option("optimization", "basic")
         .build()
         .expect("build native CUDA session over the CSA fixture");
     NativeDecodeSession::from_session_with_io(session, io)

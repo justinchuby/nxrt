@@ -55,11 +55,7 @@ fn strict_residual_rms_preserves_rounded_sum_and_reversed_output_ports()
         .insert("epsilon".into(), Attribute::Float(0.01));
     graph.insert_node(norm);
 
-    let build = || {
-        InferenceSession::builder()
-            .model_graph(graph.clone(), Default::default())
-            .option("optimization", "none")
-    };
+    let build = || InferenceSession::builder().model_graph(graph.clone(), Default::default());
     // SAFETY: Load the first-party plugin; the fixture supplies concrete symbolic extents.
     let spec = unsafe {
         StrictDevicePluginSpec::new(

@@ -481,7 +481,7 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
         );
         let pt2 = builder.build();
 
-        for (optimize, session_optimization) in [(false, "none"), (true, "all")] {
+        for optimize in [false, true] {
             let imported = import_pt2_bytes(
                 &pt2,
                 &ImportOptions {
@@ -534,7 +534,17 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph, imported.weights)
                 .device(DevicePreference::Cpu)
-                .option("optimization", session_optimization)
+                .execution_provider(std::sync::Arc::new({
+                    let cpu = nxrt_session::CpuExecutionProvider::initialized_with_resources(
+                        Default::default(),
+                    )
+                    .unwrap();
+                    if !optimize {
+                        cpu.without_optional_passes()
+                    } else {
+                        cpu
+                    }
+                }))
                 .build()
                 .unwrap();
             let outputs = session.run(&[("x", &input)]).unwrap();
@@ -1643,8 +1653,7 @@ fn rms_norm_torch_double_stays_outside_the_float_stash() {
     let input = Tensor::from_raw(DataType::Float64, vec![2, 3], &bytes).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph(torch.graph, torch.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let outputs = session.run(&[("x", &input)]).unwrap();
@@ -1763,7 +1772,7 @@ fn dense_linear_keeps_half_precision_rounding_before_bias() {
     let x = f16_input(&[1, 2], &[1., 1.]);
     let w = f16_input(&[1, 2], &[1., 1. / 2048.]);
     let b = f16_input(&[], &[-1.]);
-    for (optimize, session_optimization) in [(false, "none"), (true, "all")] {
+    for optimize in [false, true] {
         let imported = import_pt2_bytes(
             &pt2,
             &ImportOptions {
@@ -1775,7 +1784,17 @@ fn dense_linear_keeps_half_precision_rounding_before_bias() {
         let mut session = InferenceSession::builder()
             .model_graph(imported.graph, imported.weights)
             .device(DevicePreference::Cpu)
-            .option("optimization", session_optimization)
+            .execution_provider(std::sync::Arc::new({
+                let cpu = nxrt_session::CpuExecutionProvider::initialized_with_resources(
+                    Default::default(),
+                )
+                .unwrap();
+                if !optimize {
+                    cpu.without_optional_passes()
+                } else {
+                    cpu
+                }
+            }))
             .build()
             .unwrap();
         let result = session.run(&[("x", &x), ("w", &w), ("b", &b)]).unwrap();

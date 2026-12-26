@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, norm, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_image_classification_checkpoint};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -356,8 +356,7 @@ fn swin_native_matches_scalar_shifted_windows_and_preserves_original_ranges() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.graph.clone(), model.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             let output = session.run(&[("pixel_values", &input)]).unwrap();

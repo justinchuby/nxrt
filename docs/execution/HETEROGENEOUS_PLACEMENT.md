@@ -163,8 +163,6 @@ The ordered path selects the first configured EP that covers the whole graph,
 including managed strings and the bodies of control-flow nodes executed by the
 runtime. In eligible default sessions, each Host candidate can compile the
 whole source graph privately before its legacy compatibility path is tried.
-The whole-program path also honors `optimization=none` and `basic`; the
-level limits optional rewrites, not closed-region compilation.
 Eligible roots can borrow prepared execution resources. The adopted executor
 must retain the same envelope, including its validated initializer mappings.
 Fixed dimension overrides are applied to the source before the root compiler
@@ -327,7 +325,7 @@ instead require that provider to prove a complete custom-source cover.
 The `governed_rocm_selects_unpinned_custom_source_cover` hardware test checks
 this path with ROCm `Abs` feeding Native CPU `pkg.torch.aten::linalg_inv`.
 `governed_rocm_keeps_authored_unsqueeze_before_a_custom_host_tail` adds
-`Unsqueeze-11` under `opset_conversion=none`. ROCm privately lowers the
+`Unsqueeze-11`. ROCm privately lowers the
 original attribute form, and the authored graph retains its imports and
 single planned ROCm-to-Host edge.
 The `governed_cuda_completes_partially_pinned_custom_source_cover` test checks
@@ -684,7 +682,7 @@ an incomplete Host remainder, or a resident value needing an ordered stream
 directly. A trial cover can still decline so
 another owner or cut can be considered. For work still
 unassigned, the planner tries the entire remainder with each provider in
-order. With an explicit cost model and `optimization=none`, it compares
+order. With an explicit cost model, it compares
 complete lowered region and transfer totals for both whole-remainder
 assignments and bounded split alternatives when those totals are known.
 Explicit placement can also use this search without pins or with multiple
@@ -739,7 +737,7 @@ offers against their original source and initializer store. A compile-only
 assignment reports an incomplete or incompatible cover without retrying
 standalone kernels. Forwarding-only graphs and sole-provider structural
 execution retain their existing executor paths. Placement reports
-price declared lowered work under required-only preparation (`optimization=none`);
+price declared lowered work under required-only preparation;
 without matching work and calibration, estimates remain unknown rather than
 per-node guesses.
 Pins or exclusions can also fix the assignment to one provider. Its complete
@@ -811,11 +809,11 @@ An eligible Host registration without an installed compiler can supply a
 private compiler fork for these mandatory covers. The planner prices and
 compiles the same offers using that fork, while the original registration
 keeps its provider slot and allocation ownership.
-Under `optimization=none`, the controlled search requests missing lowered
+The controlled search requests missing lowered
 work only after a complete, schedulable cover clears admission. An unpriced
 priority cover does not trigger work queries for lower-priority alternatives.
 Unpinned Host graphs can also use this comparison when explicit placement
-supplies a cost model and requests `optimization=none`. On flat standard
+supplies a cost model. On flat standard
 source eligible for split comparison, registrations such as Native CPU can
 supply a private compiler fork, including when only part of the graph is
 pinned. That comparison needs both the independent-offer baseline and a
@@ -956,13 +954,9 @@ This explicit search does not change ordinary session placement.
 
 `SessionBuilder::compiled_host_placement(admit_resources)` opts into this
 search for a normally loaded model. Configure an explicit Host provider
-order. Compilers honor the caller's rewrite policy. `optimization=none`
-can price required-only region work; with optional rewrites that work is
-unknown, so priority decides among admitted covers and copy costs remain
-visible.
-Explicit strict opset conversion still upgrades the source before discovery.
-Admission of the converted graph is proved by the complete Host cover, not
-by an earlier per-node capability check.
+order. A selected, priced cover uses required-only preparation to keep the
+compiled work consistent with its estimates. Placement and admission use
+the complete source cover. Providers perform required conversion privately.
 An eligible linked CPU provider can supply its compiling fork on the original
 allocation context; callers do not need to install a graph compiler on it.
 The builder uses `placement_control` and `placement_cost_model`, retains the

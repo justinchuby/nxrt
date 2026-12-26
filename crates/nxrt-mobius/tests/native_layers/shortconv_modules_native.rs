@@ -6,7 +6,7 @@ use nxrt_mobius::{
     component::TensorBinding,
     nn::{CausalDepthwiseConv, ShortConvActivation, ShortConvInputs},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 fn parameter(name: &str, shape: Vec<usize>, storage: DataType) -> Parameter {
     Parameter::new(TensorBinding {
         name: name.into(),
@@ -103,8 +103,7 @@ fn test(storage: DataType, dilation: usize) {
             graph.finish().unwrap(),
             vec![KeyedWeightFile::safetensors(path)],
         )
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let input = [[1., 2., -0.5, 4., 0.75], [-1., 0.3, 2., -0.2, 1.5]];

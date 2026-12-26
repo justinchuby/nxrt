@@ -10057,10 +10057,7 @@ fn gguf_local_scale_cpu() -> anyhow::Result<()> {
     assert!(function.node.iter().all(|node| node.domain.is_empty()));
     assert!(function.node.iter().any(|node| node.op_type == "Constant"));
 
-    let mut session = InferenceSession::builder()
-        .model_bytes(bytes)
-        .option("optimization", "none")
-        .build()?;
+    let mut session = InferenceSession::builder().model_bytes(bytes).build()?;
     let input = Tensor::from_f32(&[2], &[1.5, -2.0])?;
     let outputs = session.run(&[("x", &input)])?;
     let actual: Vec<f32> = outputs[0]
@@ -10139,7 +10136,6 @@ fn check_gguf_local_mul_mat(
     let mut session = InferenceSession::builder()
         .model_bytes(encode_gguf_model(&Model::new(&graph))?)
         .execution_provider(provider)
-        .option("optimization", "none")
         .build()?;
     let claimed_call = session
         .graph()
@@ -10258,7 +10254,6 @@ fn check_gguf_local_expert_mlp(
     let mut session = InferenceSession::builder()
         .model_bytes(model)
         .execution_provider(provider)
-        .option("optimization", "none")
         .build()?;
     let claimed = session
         .graph()
@@ -10352,7 +10347,6 @@ fn retained_projection_metal(graph: &Graph) -> anyhow::Result<InferenceSession> 
     let session = InferenceSession::builder()
         .model_bytes(bytes)
         .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
-        .option("optimization", "none")
         .build()?;
     assert!(session.graph().nodes().values().all(is_plugin_fused_node));
     assert!(
@@ -10567,7 +10561,6 @@ fn check_gguf_local_grouped_projection(
     let mut session = InferenceSession::builder()
         .model_bytes(bytes)
         .execution_provider(provider)
-        .option("optimization", "none")
         .build()?;
     let claimed = session
         .graph()

@@ -4,7 +4,7 @@ use nxrt_loader::{AdmittedGgufGroup, GgufMetadataValue, KeyedWeightFile, OpenedW
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
 use nxrt_mobius::builder::Limits;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_gguf_importer as gguf;
 use onnx_gguf_importer::BuildOptions;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -470,8 +470,7 @@ fn parity(routing: Router, packed: bool, shared: bool) {
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
         .external_weight_mapping_admission(policy)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     if packed {

@@ -10,7 +10,7 @@ use nxrt_mobius::{
         RmsNormGatedInputs, ValueHeadLayout,
     },
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use std::collections::BTreeMap;
 const H: usize = 5;
 const HK: usize = 2;
@@ -436,8 +436,7 @@ fn run_gate(dtype: DataType, output_gate: GatedDeltaOutputGate) {
             graph.finish().unwrap(),
             vec![KeyedWeightFile::safetensors(&path)],
         )
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     for chunks in [vec![4], vec![1, 2, 1]] {
@@ -582,8 +581,7 @@ fn gated_rms_half_cast_before_scale_is_observed_at_actual_native_stage() {
                 graph.finish().unwrap(),
                 vec![KeyedWeightFile::safetensors(&path)],
             )
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let x = tensor(vec![32, DV], &input, dtype);

@@ -4,7 +4,7 @@ use super::{
     write_mapped_checkpoint,
 };
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_layoutlm_checkpoint};
 use serde_json::{Value, json};
 use std::{num::NonZeroUsize, sync::Arc};
@@ -248,8 +248,7 @@ fn layoutlm_matches_box_feature_and_pooler_oracle_and_preserves_original_ranges(
     for optimization in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(model.graph.clone(), model.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", optimization)
+            .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert!(session.inputs().iter().map(|p| p.name.as_str()).eq([

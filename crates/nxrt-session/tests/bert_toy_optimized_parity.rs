@@ -1,32 +1,5 @@
-//! Opt-IN optimization parity for the `bert_toy` model.
-//!
-//! Companion to `bert_toy_conformance.rs`, which runs the SAME model with
-//! optimization OFF (the default) and matches the committed onnxruntime CPU
-//! reference to `max_abs = 1.192e-7`. Here we exercise the session's newly
-//! activated `optimize` pipeline stage (loader → **optimize** → re-infer shapes
-//! → compile → allocate), which is opt-in via the generic `"optimization"`
-//! session option and defaults to off.
-//!
-//! Two levels are validated end-to-end:
-//!
-//! * `"basic"` — constant folding + dead-node elimination. These passes do not
-//!   introduce new op types; provider-scoped fusions still run later, so numerics
-//!   must remain within the same tight drift bound as the fused path.
-//!
-//! * `"all"` — currently the same generic runtime pass list as `"basic"`. On
-//!   this model CPU provider-scoped fusion collapses each LayerNorm decomposition
-//!   into a single schema-conformant
-//!   `com.microsoft::LayerNormalization`, every MatMul+Add into
-//!   `com.microsoft::FusedMatMulBias`, each self-attention SDPA core into a
-//!   `com.microsoft::FusedAttention`, and each feed-forward exact-GELU `Erf`
-//!   decomposition into a `com.microsoft::Gelu`, all backed by CPU kernels, so
-//!   the fused graph runs end-to-end and matches the reference. See
-//!   `full_optimization_fusion_path_matches_reference_and_default` (numerics)
-//!   and `full_optimization_actually_fuses_layernorm_and_matmul_bias` (proof the
-//!   fusions actually fire on the loaded graph).
-//!
-//! Nothing here special-cases "bert" in library code — the model is a generic
-//! fixture and `"optimization"` is a generic, model-agnostic option.
+//! Compare CPU inference with a provider that skips portable passes and
+//! the committed ONNX Runtime outputs. Check fusion separately on the IR.
 
 #![allow(clippy::result_large_err)]
 
@@ -64,13 +37,13 @@ fn f32_reference(name: &str) -> Vec<f32> {
         .collect()
 }
 
-/// Build a session at the given optimization level (`None` = default/off) and
-/// run the three committed inputs, returning the two model outputs.
-fn run_bert(optimization: Option<&str>) -> Result<Vec<Tensor>, SessionError> {
+fn run_bert(unfused: bool) -> Result<Vec<Tensor>, SessionError> {
     let model_path = fixture_dir().join("model.onnx.textproto");
     let mut builder = InferenceSession::builder().model(&model_path);
-    if let Some(level) = optimization {
-        builder = builder.option("optimization", level);
+    if unfused {
+        let cpu = nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap();
+        builder = builder.execution_provider(std::sync::Arc::new(cpu.without_optional_passes()));
     }
     let mut session = builder.build()?;
 
@@ -101,77 +74,12 @@ const CASES: [(&str, &str, &[usize]); 2] = [
     ),
 ];
 
-/// `"basic"` optimization (constant folding + dead-node elimination) is
-/// numerically faithful: it matches BOTH the onnxruntime reference and the
-/// optimization-off output to the conformance tolerance. This validates the
-/// activated pipeline — including post-optimization shape re-inference — does
-/// not perturb results.
-#[test]
-fn basic_optimization_matches_reference_and_default() {
-    // Same tolerance rationale as bert_toy_conformance.rs (numpy.allclose).
-    const ATOL: f32 = 2e-3;
-    const RTOL: f32 = 2e-3;
-    const DRIFT_ATOL: f32 = 1e-5;
-
-    let opt_off = run_bert(None).expect("build+run with optimization off");
-    let opt_basic = run_bert(Some("basic")).expect("build+run with optimization=basic");
-
-    assert_eq!(opt_basic.len(), 2, "expected 2 model outputs");
-
-    let mut overall_ref = 0.0f32;
-    let mut overall_vs_off = 0.0f32;
-
-    for (i, (label, bin, shape)) in CASES.iter().enumerate() {
-        let basic = opt_basic[i].to_vec_f32();
-        let off = opt_off[i].to_vec_f32();
-        let reference = f32_reference(bin);
-
-        assert_eq!(
-            &opt_basic[i].shape, shape,
-            "{label}: shape mismatch with optimization=basic (got {:?}, expected {shape:?})",
-            opt_basic[i].shape
-        );
-
-        let vs_ref = max_abs(&basic, &reference);
-        let vs_off = max_abs(&basic, &off);
-        overall_ref = overall_ref.max(vs_ref);
-        overall_vs_off = overall_vs_off.max(vs_off);
-
-        eprintln!(
-            "{label}: opt=basic vs reference max_abs = {vs_ref:.3e}, vs opt-off max_abs = {vs_off:.3e}"
-        );
-
-        let n_fail = basic
-            .iter()
-            .zip(reference.iter())
-            .filter(|&(&a, &r)| (a - r).abs() > ATOL + RTOL * r.abs())
-            .count();
-        assert_eq!(
-            n_fail, 0,
-            "{label}: {n_fail} elements exceed atol={ATOL:.0e}+rtol={RTOL:.0e} vs reference",
-        );
-    }
-
-    eprintln!(
-        "bert_toy opt=basic PARITY PASS: vs reference max_abs = {overall_ref:.3e}, \
-         vs opt-off max_abs = {overall_vs_off:.3e}"
-    );
-
-    // `basic` (constant-fold + DCE) preserves semantics but can materialize
-    // constants before the CPU EP's now-scoped fusions run, so lock it to a tight
-    // numeric drift bound rather than byte identity.
-    assert!(
-        overall_vs_off < DRIFT_ATOL,
-        "opt=basic must stay within drift atol={DRIFT_ATOL:.0e} of opt-off (got {overall_vs_off:.3e})"
-    );
-}
-
 /// CPU provider-scoped optimization collapses each LayerNorm
 /// decomposition into a single schema-conformant `com.microsoft::LayerNormalization`
 /// (inputs `[X, Scale, B]` + `axis`/`epsilon` attributes) and every `MatMul +
 /// Add(bias)` into `com.microsoft::FusedMatMulBias`, both of which have CPU
 /// kernels. The fused path therefore executes end-to-end and must match the
-/// reference to the same tolerance as the conformance / `"basic"` checks.
+/// reference to the same tolerance as the conformance checks.
 ///
 /// Unlike `MatMul + Add → FusedMatMulBias` (byte-identical to the original ops),
 /// the fused `LayerNormalization` kernel accumulates mean/variance in a single
@@ -197,8 +105,8 @@ fn full_optimization_fusion_path_matches_reference_and_default() {
     // numeric regression, with comfortable headroom.
     const DRIFT_ATOL: f32 = 1e-5;
 
-    let opt_off = run_bert(None).expect("build+run with optimization off");
-    let opt_all = run_bert(Some("all")).expect("build+run with optimization=all");
+    let opt_off = run_bert(true).expect("CPU baseline");
+    let opt_all = run_bert(false).expect("CPU inference");
 
     assert_eq!(opt_all.len(), 2, "expected 2 model outputs");
 
@@ -212,7 +120,7 @@ fn full_optimization_fusion_path_matches_reference_and_default() {
 
         assert_eq!(
             &opt_all[i].shape, shape,
-            "{label}: shape mismatch with optimization=all (got {:?}, expected {shape:?})",
+            "{label}: shape mismatch with default CPU preparation (got {:?}, expected {shape:?})",
             opt_all[i].shape
         );
 

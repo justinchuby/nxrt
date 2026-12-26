@@ -77,7 +77,6 @@ fn check_cases(
         let mut session = InferenceSession::builder()
             .model_bytes(op.model(ir, opset, dtype))
             .kernel_device(preference.clone())
-            .option("optimization", "basic")
             .build()
             .unwrap_or_else(|err| panic!("{case}: build session: {err}"));
         assert_eq!(session.device_id(), device, "{case}");

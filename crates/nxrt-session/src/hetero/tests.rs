@@ -1489,388 +1489,6 @@ fn legacy_singleton_uses_the_explicit_opset_without_changing_its_source() {
 }
 
 #[test]
-fn strict_opset_conversion_preserves_the_legacy_provider_decline() {
-    for (required, accepts) in [(29, true), (11, false)] {
-        let mut graph = build_chain(&["Relu"]);
-        graph.set_opset_import("", 11);
-        let mut provider = AcceleratorEp::claim_only(vec!["Relu"]);
-        provider.required_leaf_opset = Some(required);
-        let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
-        let result = crate::convert_strict(
-            &mut graph,
-            &weights(),
-            crate::OptimizationLevel::All,
-            crate::StrictAdmission::Legacy(crate::ConversionProviders {
-                order: &order,
-                cpu_fallback: None,
-                require_cuda: false,
-                whole_device_offers_only: false,
-                primary_cache_requested: false,
-                model_path: None,
-            }),
-        );
-        if accepts {
-            result.unwrap();
-            assert_eq!(graph.opset_import(""), Some(29));
-        } else {
-            assert!(matches!(
-                result,
-                Err(SessionError::OpsetConversion { diagnostics })
-                    if diagnostics.contains("fixture requires opset 11, got 29")
-            ));
-            assert_eq!(graph.opset_import(""), Some(11));
-        }
-    }
-}
-
-#[test]
-fn strict_opset_conversion_rejects_an_unschedulable_host_offer() {
-    let mut graph = build_chain(&["Relu", "Identity", "Relu"]);
-    graph.set_opset_import("", 11);
-    let cache = source_view_cache(&graph).unwrap();
-    let view = nxrt_ir::GraphView::new(&graph, &cache);
-    let ports = OrtGraphView::new(&view);
-    let [first, bridge, last]: [_; 3] = view.nodes().collect::<Vec<_>>().try_into().unwrap();
-    let nonconvex = SourceRegionClaim::from_membership(&view, &[first, last], |node| {
-        node == first || node == last
-    });
-    let middle = SourceRegionClaim::from_membership(&view, &[bridge], |node| node == bridge);
-    assert!(ports.closed_source_ports(&nonconvex));
-    assert!(!ports.source_regions_are_schedulable([nonconvex.node_ids.as_slice()]));
-
-    let mut provider = AcceleratorEp::new(vec!["Relu", "Identity"]);
-    provider.compiled_regions_only = true;
-    provider.host_model_paths = Some(ModelPathLog::default());
-    provider.host_offers = Some(vec![nonconvex, middle]);
-    let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
-    let result = crate::convert_strict(
-        &mut graph,
-        &weights(),
-        crate::OptimizationLevel::All,
-        crate::StrictAdmission::Legacy(crate::ConversionProviders {
-            order: &order,
-            cpu_fallback: None,
-            require_cuda: false,
-            whole_device_offers_only: false,
-            primary_cache_requested: false,
-            model_path: None,
-        }),
-    );
-    assert!(
-        matches!(&result, Err(SessionError::OpsetConversion { diagnostics })
-            if diagnostics.contains("Relu") && diagnostics.contains("requires a closed source region")),
-        "a boundary-complete region that creates a scheduling cycle is not conversion evidence: {result:?}"
-    );
-    assert_eq!(graph.opset_import(""), Some(11));
-}
-
-#[test]
-fn strict_opset_conversion_requires_joint_host_evidence() {
-    let mut graph = Graph::new();
-    graph.set_opset_import("", 11);
-    let [x, a, b, c, d] = ["x", "a", "b", "c", "d"]
-        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
-    graph.add_input(x);
-    graph.add_output(c);
-    graph.add_output(d);
-    let [a, b, c, d] = [
-        ("Relu", vec![Some(x)], a),
-        ("Relu", vec![Some(x)], b),
-        ("Add", vec![Some(a), Some(b)], c),
-        ("Sub", vec![Some(a), Some(b)], d),
-    ]
-    .map(|(op, inputs, output)| graph.insert_node(Node::new(NodeId(0), op, inputs, vec![output])));
-    // Independent changed nodes must not consume alternative-search trials.
-    let padding: Vec<_> = (0..70)
-        .map(|index| {
-            let out = graph.create_named_value(
-                format!("padding_{index}"),
-                DataType::Float32,
-                static_shape([2]),
-            );
-            graph.add_output(out);
-            graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![out]))
-        })
-        .collect();
-    let cache = source_view_cache(&graph).unwrap();
-    let view = nxrt_ir::GraphView::new(&graph, &cache);
-    let ports = OrtGraphView::new(&view);
-    let offer = |nodes: &[NodeId]| {
-        let members: Vec<_> = nodes
-            .iter()
-            .map(|&node| view.node_index(node).unwrap())
-            .collect();
-        SourceRegionClaim::from_membership(&view, &members, |index| members.contains(&index))
-    };
-    let incompatible = [offer(&[a, c]), offer(&[b, d])];
-    assert!(
-        incompatible
-            .iter()
-            .all(|claim| ports.closed_source_ports(claim)
-                && ports.source_regions_are_schedulable([claim.node_ids.as_slice()]))
-    );
-    assert!(!ports.source_regions_are_schedulable(
-        incompatible.iter().map(|claim| claim.node_ids.as_slice())
-    ));
-    for (add_alternatives, permute_members, complete_offer) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
-        (false, false, true),
-    ] {
-        let mut candidate = graph.clone();
-        let mut offers = incompatible.to_vec();
-        offers.extend(padding.iter().map(|&node| offer(&[node])));
-        if permute_members {
-            let mut larger_members = vec![b, d];
-            larger_members.extend(&padding);
-            let mut losing = offer(&larger_members);
-            for _ in 0..losing.node_ids.len() {
-                offers.push(losing.clone());
-                losing.node_ids.rotate_left(1);
-            }
-        }
-        if add_alternatives {
-            offers.extend([offer(&[b]), offer(&[d, padding[0]])]);
-        }
-        if complete_offer {
-            // Every distinct variant conflicts with [a, c]. The late
-            // complete claim covers all required nodes without a search.
-            offers.extend(padding.iter().map(|&node| offer(&[b, d, node])));
-            offers.push(offer(&[a, b, c, d]));
-        }
-        let claims = ModelPathLog::default();
-        let mut provider = AcceleratorEp::new(Vec::new());
-        provider.compiled_regions_only = true;
-        provider.host_model_paths = Some(claims.clone());
-        provider.host_offers = Some(offers);
-        let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
-        let result = crate::convert_strict(
-            &mut candidate,
-            &weights(),
-            crate::OptimizationLevel::All,
-            crate::StrictAdmission::Legacy(crate::ConversionProviders {
-                order: &order,
-                cpu_fallback: None,
-                require_cuda: false,
-                whole_device_offers_only: false,
-                primary_cache_requested: false,
-                model_path: None,
-            }),
-        );
-        if add_alternatives || complete_offer {
-            result.unwrap();
-            assert_eq!(candidate.opset_import(""), Some(29));
-        } else {
-            assert!(
-                matches!(&result, Err(SessionError::OpsetConversion { diagnostics })
-                    if diagnostics.contains("jointly schedulable Host cover")),
-                "{result:?}"
-            );
-            assert_eq!(candidate.opset_import(""), Some(11));
-        }
-        assert_eq!(claims.lock().unwrap().len(), 1);
-    }
-}
-
-#[test]
-fn strict_opset_conversion_requires_region_evidence_from_compile_only_provider() {
-    for (omit_port, offers_region) in [(false, false), (true, false), (false, true)] {
-        let mut graph = build_chain(&["Relu"]);
-        graph.set_opset_import("", 11);
-        let probes = ProbeLog::default();
-        let claims = ModelPathLog::default();
-        let mut provider = AcceleratorEp::new(vec!["Relu"]);
-        provider.compiled_regions_only = true;
-        provider.probes = Some(probes.clone());
-        provider.host_model_paths = Some(claims.clone());
-        if omit_port {
-            provider.host_offers = Some(vec![SourceRegionClaim {
-                node_ids: graph.nodes().keys().collect(),
-                input_values: graph.inputs().to_vec(),
-                output_values: Vec::new(),
-                lowered_work: None,
-            }]);
-        } else if !offers_region {
-            provider.host_offers = Some(Vec::new());
-        }
-        let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
-        let result = crate::convert_strict(
-            &mut graph,
-            &weights(),
-            crate::OptimizationLevel::All,
-            crate::StrictAdmission::Legacy(crate::ConversionProviders {
-                order: &order,
-                cpu_fallback: None,
-                require_cuda: false,
-                whole_device_offers_only: false,
-                primary_cache_requested: false,
-                model_path: None,
-            }),
-        );
-        if offers_region {
-            result.unwrap();
-            assert_eq!(graph.opset_import(""), Some(29));
-        } else {
-            assert!(
-                matches!(
-                    &result,
-                    Err(SessionError::OpsetConversion { diagnostics })
-                        if diagnostics.contains("unsupported after conversion")
-                            && diagnostics.contains("requires a closed source region")
-                ),
-                "{result:?}"
-            );
-            assert_eq!(graph.opset_import(""), Some(11));
-        }
-        assert_eq!(claims.lock().unwrap().len(), 1);
-        assert!(probes.lock().unwrap().is_empty());
-    }
-}
-
-#[test]
-fn strict_opset_conversion_requires_exact_whole_offer_for_private_bodies() {
-    let mut graph = fixed_private_if_graph();
-    graph.set_opset_import("", 29);
-    for body in graph.subgraph_values_mut() {
-        body.set_opset_import("", 11);
-    }
-    let cache = source_view_cache(&graph).unwrap();
-    let view = nxrt_ir::GraphView::new(&graph, &cache);
-    let members: Vec<_> = view.nodes().collect();
-    let whole = SourceRegionClaim::from_membership(&view, &members, |_| true);
-    let split: Vec<_> = members
-        .iter()
-        .map(|&index| SourceRegionClaim::from_membership(&view, &[index], |node| node == index))
-        .collect();
-    let mut extra_output = whole.clone();
-    extra_output.output_values.push(
-        graph
-            .node(view.node_id(members[0]))
-            .output_values()
-            .next()
-            .unwrap(),
-    );
-    let mut invalid = whole.clone();
-    invalid.node_ids.clear();
-    for (root_offers, body_supports_ops, ordered, accepted) in [
-        (vec![whole], false, false, true),
-        (split.clone(), false, false, false),
-        (split, false, true, false),
-        (vec![extra_output.clone()], false, false, false),
-        (vec![extra_output], false, true, false),
-        (vec![invalid.clone()], true, false, true),
-        (vec![invalid], false, false, false),
-    ] {
-        let invalid_root = root_offers[0].node_ids.is_empty();
-        let mut provider = AcceleratorEp::new(if body_supports_ops {
-            vec!["Constant", "Unsqueeze", "Squeeze", "Identity", "Neg"]
-        } else {
-            Vec::new()
-        });
-        provider.compiled_regions_only = true;
-        provider.host_model_paths = Some(ModelPathLog::default());
-        provider.host_tree_offers = Some(root_offers);
-        let order = if ordered {
-            let mut first = AcceleratorEp::new(Vec::new());
-            first.compiled_regions_only = true;
-            first.host_model_paths = Some(ModelPathLog::default());
-            crate::ExecutionProviderOrder::new(Arc::new(first)).then(Arc::new(provider))
-        } else {
-            crate::ExecutionProviderOrder::new(Arc::new(provider))
-        };
-        let mut candidate = graph.clone();
-        let result = crate::convert_strict(
-            &mut candidate,
-            &weights(),
-            crate::OptimizationLevel::All,
-            crate::StrictAdmission::Legacy(crate::ConversionProviders {
-                order: &order,
-                cpu_fallback: None,
-                require_cuda: false,
-                whole_device_offers_only: false,
-                primary_cache_requested: false,
-                model_path: None,
-            }),
-        );
-        if accepted {
-            result.unwrap();
-            assert!(
-                candidate
-                    .subgraphs()
-                    .values()
-                    .all(|body| body.opset_import("") == Some(29))
-            );
-        } else {
-            assert!(
-                matches!(&result, Err(SessionError::OpsetConversion { diagnostics })
-                    if diagnostics.contains("branch")
-                        && diagnostics.contains("requires a closed source region")
-                        && (!invalid_root || diagnostics.contains("whole Host offer query"))),
-                "{result:?}"
-            );
-            assert!(
-                candidate
-                    .subgraphs()
-                    .values()
-                    .all(|body| body.opset_import("") == Some(11))
-            );
-        }
-    }
-}
-
-#[test]
-fn strict_opset_conversion_checks_original_whole_host_evidence_for_body_moves() {
-    let mut graph = fixed_private_if_graph();
-    graph.set_opset_import("", 29);
-    for body in graph.subgraph_values_mut() {
-        body.set_opset_import("", 11);
-    }
-    let cache = source_view_cache(&graph).unwrap();
-    let view = nxrt_ir::GraphView::new(&graph, &cache);
-    let members: Vec<_> = view.nodes().collect();
-    let whole = SourceRegionClaim::from_membership(&view, &members, |_| true);
-    let mut first = AcceleratorEp::new(Vec::new());
-    first.compiled_regions_only = true;
-    let queries = ModelPathLog::default();
-    first.host_model_paths = Some(queries.clone());
-    // The ordered diagnostic still needs the earlier provider's original
-    // root invocation, even when it declines the converted bodies.
-    first.host_tree_offers = Some(vec![whole.clone()]);
-    first.required_tree_body_opset = Some(11);
-    let mut later = AcceleratorEp::new(Vec::new());
-    later.compiled_regions_only = true;
-    later.host_model_paths = Some(ModelPathLog::default());
-    later.host_tree_offers = Some(vec![whole]);
-    let order = crate::ExecutionProviderOrder::new(Arc::new(first)).then(Arc::new(later));
-    crate::convert_strict(
-        &mut graph,
-        &weights(),
-        crate::OptimizationLevel::All,
-        crate::StrictAdmission::Legacy(crate::ConversionProviders {
-            order: &order,
-            cpu_fallback: None,
-            require_cuda: false,
-            whole_device_offers_only: false,
-            primary_cache_requested: false,
-            model_path: None,
-        }),
-    )
-    .unwrap();
-    assert!(
-        graph
-            .subgraphs()
-            .values()
-            .all(|body| body.opset_import("") == Some(29))
-    );
-    assert_eq!(
-        queries.lock().unwrap().len(),
-        4,
-        "probe the converted root and its two bodies, then the original root once"
-    );
-}
-
-#[test]
 fn selected_device_rejects_symbolic_strings_introduced_by_function_expansion() {
     let name = "StringRoundTrip";
     let domain = "fixture.functions";
@@ -2078,7 +1696,6 @@ fn compile_only_host_placement_accepts_a_closed_offer_for_a_live_function() {
                 crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits))
                     .then(linked_compile_only_cpu(&weights, limits)),
             )
-            .option("optimization", "none")
             .placement_control(PlacementControl::new());
         if let Some(model) = model {
             builder = builder.placement_cost_model(model);
@@ -2138,7 +1755,6 @@ fn explicit_source_pins_keep_live_functions_in_a_closed_host_cover() {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order)
-            .option("optimization", "none")
             .placement_control(control.clone())
             .build()
     };
@@ -2193,12 +1809,6 @@ fn explicit_source_pins_keep_live_functions_in_a_closed_host_cover() {
 
 #[test]
 fn source_function_cover_can_use_installed_or_forked_host_compilers() {
-    for (conversion, optimization) in [("none", "none"), ("auto", "all")] {
-        check_source_function_pin_with_host_peer(conversion, optimization);
-    }
-}
-
-fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str) {
     let mut graph = kept_fused_add_relu_graph(true);
     let call = graph.nodes().keys().next().unwrap();
     let tail_input = graph.outputs()[0];
@@ -2240,8 +1850,6 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
                     .then(head.clone())
                     .then(extra),
             )
-            .option("opset_conversion", conversion)
-            .option("optimization", optimization)
             .load_limits(limits)
             .placement_control(control)
             .build()
@@ -2339,7 +1947,7 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
         return;
     }
     let mut session = result.unwrap_or_else(|error| {
-        panic!("Native CPU can compile the pinned function's tail with {conversion}/{optimization}: {error}")
+        panic!("Native CPU can compile the pinned function's tail: {error}")
     });
     assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 2);
     let plan = session.heterogeneous_plan().unwrap();
@@ -2495,16 +2103,11 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
         (installed, false, false, pinned_custom.clone()),
     ] {
         let pins = control.pinned_regions.clone();
-        let mut custom_session = build_controlled(
-            &custom_graph,
-            peer.clone(),
-            extra.clone(),
-            limits,
-            control,
-        )
-        .unwrap_or_else(|error| {
-            panic!("custom source with {conversion}/{optimization}, forked={forked}, pins={pins:?}: {error}")
-        });
+        let mut custom_session =
+            build_controlled(&custom_graph, peer.clone(), extra.clone(), limits, control)
+                .unwrap_or_else(|error| {
+                    panic!("custom source, forked={forked}, pins={pins:?}: {error}")
+                });
         let plan = custom_session.heterogeneous_plan().unwrap();
         assert!(plan.is_compiled_host_cover());
         assert_eq!(
@@ -3048,7 +2651,7 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
         .compile_selected_host_region(
             &graph,
             &claim,
-            &crate::PreparationOptions::DISABLED.pass_context(&weights, false),
+            &crate::PreparationOptions::Fixed.pass_context(&weights),
             None,
         )
         .unwrap();
@@ -3389,24 +2992,10 @@ fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
             [0., 2., 0., 4.]
         );
     }
-    for level in ["none", "basic"] {
-        let mut session = builder()
-            .execution_providers(order.clone())
-            .option("optimization", level)
-            .build()
-            .unwrap();
-        assert!(session.exec.adopted_native_host_program(), "{level}");
-        assert_eq!(
-            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
-            [0., 2., 0., 4.]
-        );
-    }
-    assert_eq!(probes.load(Ordering::Relaxed), 4);
     assert_eq!(
         *wrapped.host_root_rewrite_limits.lock().unwrap(),
-        [(false, false), (false, false), (true, false), (false, true)]
+        [(false, false); 2]
     );
-
     let mut failing = AcceleratorEp::new(vec!["Relu"]);
     failing.device = DeviceId::cpu();
     failing.host_root_probes = Some(probes.clone());
@@ -3415,7 +3004,7 @@ fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
         panic!("a failed Host root compilation must not retry ordinary execution");
     };
     assert!(error.to_string().contains("test root compilation failed"));
-    assert_eq!(probes.load(Ordering::Relaxed), 5);
+    assert_eq!(probes.load(Ordering::Relaxed), 3);
 }
 
 #[test]
@@ -3440,16 +3029,15 @@ fn ordered_terminal_fallback_uses_closed_host_root_without_reopening_placement()
     };
 
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    for conversion in ["auto", "none"] {
+    {
         let configured: Arc<dyn ExecutionProvider> = fallback(None);
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights())
             .execution_providers(order.clone())
             .cpu_fallback_provider(configured.clone())
-            .option("opset_conversion", conversion)
             .build()
             .unwrap();
-        assert!(session.exec.adopted_native_host_program(), "{conversion}");
+        assert!(session.exec.adopted_native_host_program());
         assert!(Arc::ptr_eq(session.exec.allocation_provider(), &configured));
         assert_eq!(
             session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
@@ -3471,7 +3059,7 @@ fn ordered_terminal_fallback_uses_closed_host_root_without_reopening_placement()
             .to_string()
             .contains("terminal Host compilation failed")
     );
-    assert_eq!(fallback_probes.load(Ordering::Relaxed), 3);
+    assert_eq!(fallback_probes.load(Ordering::Relaxed), 2);
     assert_eq!(requested_probes.load(Ordering::Relaxed), 0);
 }
 
@@ -4058,12 +3646,7 @@ fn exclusive_host_placement_reports_only_lowered_work_matching_compile_policy() 
     profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
     let mut model = PlacementCostModel::new();
     model.set_device_profile(DeviceKey::cpu(), profile);
-    for (level, tail_work, total_micros) in [
-        ("none", Some(57), Some(180)),
-        ("none", None, None),
-        ("basic", Some(57), None),
-        ("all", Some(57), None),
-    ] {
+    for (tail_work, total_micros) in [(Some(57), Some(180)), (None, None)] {
         let bytes = [Some(123), tail_work];
         let mut provider = AcceleratorEp::new(vec![]);
         provider.device = DeviceId::cpu();
@@ -4091,7 +3674,6 @@ fn exclusive_host_placement_reports_only_lowered_work_matching_compile_policy() 
             .execution_providers(
                 crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(Arc::new(provider)),
             )
-            .option("optimization", level)
             .placement_cost_model(model.clone())
             .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
             .build()
@@ -4104,16 +3686,15 @@ fn exclusive_host_placement_reports_only_lowered_work_matching_compile_policy() 
                 .map(|record| record.estimated_compute_cost)
                 .collect::<Vec<_>>(),
             bytes.map(|work| work
-                .filter(|_| level == "none")
                 .map(|bytes| PlacementCost::lower_bound(Duration::from_micros(bytes), bytes))),
-            "{level}, tail work {tail_work:?}"
+            "tail work {tail_work:?}"
         );
         assert_eq!(
             plan.total_estimated_time,
             total_micros.map(Duration::from_micros),
-            "{level}, tail work {tail_work:?}"
+            "tail work {tail_work:?}"
         );
-        assert_eq!(plan.has_lower_bound_estimates, level == "none", "{level}");
+        assert!(plan.has_lower_bound_estimates);
     }
 }
 
@@ -4319,7 +3900,6 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
                     .then(first.clone())
                     .then(second.clone()),
             )
-            .option("optimization", "none")
             .placement_cost_model(model.clone())
             .placement_control(control)
             .build();
@@ -4434,7 +4014,6 @@ fn pinned_host_placement_does_not_estimate_offers_after_an_unpriced_winner() {
     let mut session = crate::InferenceSession::builder()
         .model_graph(graph, weights())
         .execution_provider(provider.clone())
-        .option("optimization", "none")
         .placement_control(PlacementControl::new().pin_region(
             crate::RegionSelector::Nodes(nodes.iter().copied().collect()),
             EpId(0),
@@ -4483,7 +4062,6 @@ fn pinned_host_placement_reports_deferred_work_and_propagates_reached_work_error
         let result = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights())
             .execution_provider(provider.clone())
-            .option("optimization", "none")
             .placement_cost_model(model.clone())
             .placement_control(
                 PlacementControl::new()
@@ -4609,7 +4187,6 @@ fn partially_pinned_host_placement_keeps_unpinned_work_open_to_compatible_offers
                     .then(cheap.clone())
                     .then(legacy),
             )
-            .option("optimization", "none")
             .placement_cost_model(model.clone())
             .placement_control(control)
             .build()
@@ -4746,7 +4323,7 @@ fn partially_pinned_host_placement_keeps_pinned_regions_intact() {
             &limits,
             Some(crate::placement::SessionRegionPlanning {
                 model_path: None,
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
                 weights: &weights,
                 compare_unpinned_covers: cost_requested,
             }),
@@ -4916,7 +4493,6 @@ fn authored_compile_only_host_pin_can_use_an_ordinary_native_cpu() {
         crate::InferenceSession::builder()
             .model_graph(source.clone(), weights.clone())
             .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(head.clone()))
-            .option("opset_conversion", "none")
             .placement_control(control)
             .build()
     };
@@ -5126,7 +4702,6 @@ fn fixed_host_placement_can_select_a_cheaper_cover_on_the_same_provider() {
         .execution_providers(
             crate::ExecutionProviderOrder::new(Arc::new(provider)).then(cpu_slot(1).provider),
         )
-        .option("optimization", "none")
         .placement_control(PlacementControl::new().exclude_ep(EpId(1)))
         .build()
         .unwrap();
@@ -5479,7 +5054,6 @@ fn default_explicit_placement_keeps_single_owner_closed_regions() {
     }
 
     let costed = builder(cpu.clone())
-        .option("optimization", "none")
         .placement_control(PlacementControl::new())
         .placement_cost_model(PlacementCostModel::new())
         .build()
@@ -5942,7 +5516,6 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order.clone())
-            .option("optimization", "none")
             .placement_control(control)
             .build()
     };
@@ -5954,8 +5527,6 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
         crate::InferenceSession::builder()
             .model_graph(exclusive_source.clone(), weights.clone())
             .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(owner))
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
             .build()
     };
@@ -6001,8 +5572,6 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
         .execution_providers(
             crate::ExecutionProviderOrder::new(cpu.clone()).then(provider("linalg_inv", false)),
         )
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
         .placement_control(
             PlacementControl::new().pin_region(crate::RegionSelector::Nodes([inv].into()), EpId(1)),
         )
@@ -6029,7 +5598,6 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(provider("Neg", false)).then(all_host.clone()),
             )
-            .option("optimization", "none")
             .placement_control(
                 PlacementControl::new()
                     .pin_region(crate::RegionSelector::Nodes([inv].into()), EpId(1)),
@@ -6115,7 +5683,6 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
             crate::ExecutionProviderOrder::new(provider("linalg_inv", true))
                 .then(provider("Neg", false)),
         )
-        .option("optimization", "none")
         .placement_control(
             PlacementControl::new().pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(1)),
         )
@@ -6185,7 +5752,6 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order)
-            .option("optimization", "none")
             .placement_control(control)
     };
     let build = |order, control| {
@@ -6265,9 +5831,8 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         .then(tail.clone());
     let priced_requests = work_requests.load(Ordering::SeqCst);
     assert!(priced_requests > 0);
-    for level in ["basic", "none"] {
+    {
         let reversed = builder(reversed.clone(), PlacementControl::new())
-            .option("optimization", level)
             .build()
             .expect(
                 "an explicit default control should use closed-cover priority without a cost model",
@@ -6282,7 +5847,7 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         assert_eq!(plan.total_estimated_time, None);
         assert_eq!(work_requests.load(Ordering::SeqCst), priced_requests);
     }
-    assert_eq!(counts(), [1, 2, 3]);
+    assert_eq!(counts(), [1, 1, 2]);
 
     let idle_compiles = Arc::new(AtomicUsize::new(0));
     let budget_order = crate::ExecutionProviderOrder::new(make_host("Identity", &idle_compiles))
@@ -6548,7 +6113,6 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     );
     let after_pinned = counts();
     let default = builder(order.clone(), PlacementControl::new())
-        .option("optimization", "basic")
         .build()
         .unwrap();
     assert!(
@@ -6703,7 +6267,7 @@ fn host_cover_search_respects_effective_capacity_without_caller_ceilings() {
             Some(crate::placement::SessionRegionPlanning {
                 model_path: None,
                 weights: &weights,
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
                 compare_unpinned_covers: false,
             }),
         )
@@ -6788,7 +6352,6 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
         LowerBound,
         Unknown,
         NoModel,
-        Basic,
         Budgeted,
         MissingOffer,
         CompileOnlyTail,
@@ -6800,13 +6363,12 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
         Case::LowerBound,
         Case::Unknown,
         Case::NoModel,
-        Case::Basic,
         Case::Budgeted,
         Case::MissingOffer,
         Case::CompileOnlyTail,
         Case::CompileOnlyTailMissingBaseline,
     ] {
-        let query = enabled && !matches!(case, Case::NoModel | Case::Basic | Case::Budgeted);
+        let query = enabled && !matches!(case, Case::NoModel | Case::Budgeted);
         let compiled =
             query && matches!(case, Case::Calibrated | Case::Tied | Case::CompileOnlyTail);
         let compile_only_tail = matches!(
@@ -6890,10 +6452,6 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
         let mut builder = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights())
             .execution_providers(crate::ExecutionProviderOrder::new(neg.clone()).then(relu.clone()))
-            .option(
-                "optimization",
-                if case == Case::Basic { "basic" } else { "none" },
-            )
             .placement_control(PlacementControl::new());
         if case != Case::NoModel {
             builder = builder.placement_cost_model(model.clone());
@@ -7010,7 +6568,6 @@ fn cost_aware_host_placement_can_use_an_ordinary_native_cpu_fork() {
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph, weights())
             .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(fast.clone()))
-            .option("optimization", "none")
             .placement_control(control)
             .placement_cost_model(if calibrated {
                 model.clone()
@@ -7087,7 +6644,6 @@ fn host_placement_preserves_standalone_when_a_compiler_fork_is_unavailable_or_un
             .execution_providers(
                 crate::ExecutionProviderOrder::new(provider.clone()).then(provider),
             )
-            .option("optimization", "none")
             .placement_control(control)
             .placement_cost_model(PlacementCostModel::new())
             .build()
@@ -7206,7 +6762,7 @@ fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() 
                 &limits,
                 Some(crate::placement::SessionRegionPlanning {
                     model_path: None,
-                    preparation: crate::PreparationOptions::DISABLED,
+                    preparation: crate::PreparationOptions::Fixed,
                     weights: &weights,
                     compare_unpinned_covers: true,
                 }),
@@ -7290,7 +6846,6 @@ fn compile_only_host_placement_preserves_covers_without_exclusive_offers() {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(exclusive.clone()).then(cpu.clone()),
             )
-            .option("optimization", "none")
             .placement_control(PlacementControl::new());
         if calibrated {
             builder = builder.placement_cost_model(PlacementCostModel::new());
@@ -7473,7 +7028,6 @@ fn partial_pins_respect_exclusive_host_ownership() {
                     .then(second.clone())
                     .then(exclusive.clone()),
             )
-            .option("optimization", "none")
             .placement_cost_model(model.clone())
             .placement_control(control)
             .build();
@@ -7576,7 +7130,6 @@ fn unpinned_host_placement_keeps_required_provider_preparation_for_ineligible_ca
         .execution_providers(
             crate::ExecutionProviderOrder::new(primary.clone()).then(other.clone()),
         )
-        .option("optimization", "none")
         .placement_control(PlacementControl::new())
         .placement_cost_model(PlacementCostModel::new())
         .build()
@@ -7617,7 +7170,6 @@ fn unpinned_host_placement_rejects_malformed_source_before_offer_discovery() {
         .execution_providers(
             crate::ExecutionProviderOrder::new(provider.clone()).then(provider.clone()),
         )
-        .option("optimization", "none")
         .placement_control(PlacementControl::new())
         .placement_cost_model(PlacementCostModel::new())
         .build();
@@ -7988,20 +7540,15 @@ fn private_host_root_honors_the_optional_rewrite_limit() {
         vec![y],
     ));
     let input = Tensor::from_i64(&[2], &[2, -5]).unwrap();
-    for (level, folds) in [("none", false), ("basic", true)] {
+    {
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights())
             .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
-            .option("optimization", level)
             .build()
             .unwrap();
-        assert!(session.exec.adopted_native_host_program(), "{level}");
-        assert_eq!(session.graph().is_initializer(sum), folds, "{level}");
-        assert_eq!(
-            session.graph().num_nodes(),
-            if folds { 1 } else { 2 },
-            "{level}"
-        );
+        assert!(session.exec.adopted_native_host_program());
+        assert!(session.graph().is_initializer(sum));
+        assert_eq!(session.graph().num_nodes(), 1);
         assert_eq!(
             session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
             [6, -2]
@@ -8115,7 +7662,6 @@ fn malformed_authored_cpu_root_keeps_the_ordinary_operator_diagnostic() {
     ));
     let error = crate::InferenceSession::builder()
         .model_graph(graph, weights())
-        .option("opset_conversion", "none")
         .build()
         .err()
         .expect("malformed source cannot be adopted as a root program");
@@ -8138,10 +7684,10 @@ fn authored_cpu_root_preserves_optional_ml_versions() {
         .insert("scale".into(), Attribute::Floats(vec![2.]));
     graph.insert_node(scaler);
     graph.set_outputs(vec![y]);
-    for (conversion, ml_opset) in [("none", 1), ("auto", 5)] {
+    {
+        let ml_opset = 5;
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights())
-            .option("opset_conversion", conversion)
             .build()
             .unwrap();
         assert!(session.exec.adopted_native_host_program());
@@ -8245,11 +7791,7 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
                 true,
             ),
             (
-                cpu_builder()
-                    .model_bytes(bytes.clone())
-                    .option("opset_conversion", "none")
-                    .build()
-                    .unwrap(),
+                cpu_builder().model_bytes(bytes.clone()).build().unwrap(),
                 true,
             ),
             (bound, true),
@@ -9406,21 +8948,20 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
         assert!(incompatible.compiled_host_claims.lock().unwrap().is_empty());
     }
 
-    let mut strict = crate::InferenceSession::builder()
+    let mut private = crate::InferenceSession::builder()
         .model_graph(graph.clone(), weights.clone())
         .execution_provider(cpu.clone())
-        .option("opset_conversion", "strict")
         .build()
         .expect("the root offer, not separate branch offers, proves private conversion");
-    let converted = strict.graph();
-    assert_eq!(converted.opset_import(""), Some(29));
+    let converted = private.graph();
+    assert_eq!(converted.opset_import(""), Some(11));
     assert_eq!(converted.subgraphs().len(), 2);
     assert!(converted.subgraphs().values().all(|body| {
         body.nodes()
             .values()
-            .any(|node| node.op_type == "Unsqueeze" && node.inputs().len() == 2)
+            .any(|node| node.op_type == "Unsqueeze" && node.inputs().len() == 1)
     }));
-    check_branches(&mut strict.exec);
+    check_branches(&mut private.exec);
 
     let first = |exclusive| {
         let mut fixture = AcceleratorEp::new(Vec::new());
@@ -9433,12 +8974,11 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
             queries,
         )
     };
-    let build_strict = |order, control| {
+    let build_cover = |order, control| {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order)
             .placement_control(control)
-            .option("opset_conversion", "strict")
             .build()
     };
     let phase_exclusion = |phase| {
@@ -9450,7 +8990,7 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
             },
         )
     };
-    let check_strict_cover = |session: &mut crate::InferenceSession| {
+    let check_cover = |session: &mut crate::InferenceSession| {
         let plan = session.heterogeneous_plan().unwrap();
         let [region] = plan.partitions.as_slice() else {
             panic!("the Host owner must retain both private bodies in one offer");
@@ -9458,7 +8998,7 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
         assert_eq!((region.ep, &region.nodes), (EpId(1), &nodes));
         assert!(plan.is_compiled_host_cover());
         assert!(plan.transfers.is_empty());
-        assert_eq!(session.graph().opset_import(""), Some(29));
+        assert_eq!(session.graph().opset_import(""), Some(11));
         check_branches(&mut session.exec);
     };
     for (exclusive, control) in [
@@ -9466,30 +9006,29 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
         (false, phase_exclusion(crate::PhaseKind::General)),
     ] {
         let (order, queries) = first(exclusive);
-        let mut session = build_strict(order, control)
+        let mut session = build_cover(order, control)
             .expect("only the fixed Host owner must prove conversion of private bodies");
-        check_strict_cover(&mut session);
+        check_cover(&mut session);
         assert!(queries.lock().unwrap().is_empty());
     }
     let (order, queries) = first(false);
     assert!(matches!(
-        build_strict(order.clone(), PlacementControl::new().require_exclusive(EpId(2))),
+        build_cover(order.clone(), PlacementControl::new().require_exclusive(EpId(2))),
         Err(SessionError::Internal(reason))
             if reason.contains("EpId(2)") && reason.contains("does not match any registered candidate")
     ));
     assert!(queries.lock().unwrap().is_empty());
-    let mut phase_inactive = build_strict(order.clone(), phase_exclusion(crate::PhaseKind::Decode))
+    let mut phase_inactive = build_cover(order.clone(), phase_exclusion(crate::PhaseKind::Decode))
         .expect("with no effective exclusion, the later exact offer can prove the bodies");
-    check_strict_cover(&mut phase_inactive);
+    check_cover(&mut phase_inactive);
     assert!(!queries.lock().unwrap().is_empty());
 
     let mut ordered = crate::InferenceSession::builder()
         .model_graph(graph.clone(), weights.clone())
         .execution_providers(order)
-        .option("opset_conversion", "strict")
         .build()
-        .expect("ordered strict conversion can use a later whole Host offer");
-    check_strict_cover(&mut ordered);
+        .expect("ordered selection can use a later whole Host offer");
+    check_cover(&mut ordered);
 
     let mut declining = AcceleratorEp::new(Vec::new());
     declining.compiled_regions_only = true;
@@ -9498,12 +9037,8 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
     let result = crate::InferenceSession::builder()
         .model_graph(graph, weights)
         .execution_provider(Arc::new(declining))
-        .option("opset_conversion", "strict")
         .build();
-    assert!(
-        matches!(result, Err(SessionError::OpsetConversion { diagnostics })
-            if diagnostics.contains("requires a closed source region"))
-    );
+    assert!(result.is_err());
 }
 
 #[test]
@@ -9665,7 +9200,6 @@ fn controlled_host_competition_skips_implicit_or_split_private_body_comparisons(
             .execution_providers(
                 crate::ExecutionProviderOrder::new(first.clone()).then(second.clone()),
             )
-            .option("optimization", "none")
             .placement_control(control);
         let builder = if compare {
             builder.placement_cost_model(PlacementCostModel::new())
@@ -9726,7 +9260,6 @@ fn private_control_flow_resource_admission_compares_only_exact_whole_offers() {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(slots.clone())
-            .option("optimization", "none")
     };
     let split = PlacementControl::new()
         .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(1))
@@ -9857,7 +9390,7 @@ fn controlled_host_placement_prices_only_complete_private_body_programs() {
             &limits,
             Some(crate::placement::SessionRegionPlanning {
                 model_path: None,
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
                 weights: &weights,
                 compare_unpinned_covers: true,
             }),
@@ -10362,7 +9895,6 @@ fn selected_linked_cpu_rebinds_overridable_initializer_defaults() {
         let mut selected = crate::InferenceSession::builder()
             .model_graph(graph, weights.clone())
             .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
-            .option("optimization", "all")
             .build()
             .unwrap();
         let compiled = selected.graph().nodes().values().next().unwrap();
@@ -10450,13 +9982,12 @@ fn selected_linked_cpu_retains_initializer_backing_without_runtime_weight_slots(
         vec![Some(x), Some(constants)],
         vec![sum],
     ));
-    for (level, public_weight) in [("none", false), ("basic", false), ("all", true)] {
+    for public_weight in [false, true] {
         let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
         let build = |model| {
             crate::InferenceSession::builder()
                 .model_graph(model, weights.clone())
                 .execution_provider(cpu.clone())
-                .option("optimization", level)
                 .build()
         };
         let mut source = graph.clone();
@@ -10507,7 +10038,6 @@ fn selected_linked_cpu_retains_initializer_backing_without_runtime_weight_slots(
             let actual = crate::InferenceSession::builder()
                 .model_graph(reused.clone(), weights.clone())
                 .execution_providers(order)
-                .option("optimization", level)
                 .build()
                 .unwrap()
                 .run(&[("x", &input)])
@@ -10552,11 +10082,10 @@ fn selected_linked_cpu_publishes_constant_outputs_used_inside_region() {
         vec![Some(x), Some(extent)],
         vec![sum],
     ));
-    for level in ["none", "basic", "all"] {
+    {
         let mut selected = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
-            .option("optimization", level)
             .build()
             .unwrap();
         assert_eq!(selected.graph().num_nodes(), 1);
@@ -10589,10 +10118,7 @@ fn selected_linked_cpu_publishes_constant_outputs_used_inside_region() {
         &providers[0].provider,
         None,
         false,
-        crate::PreparationOptions {
-            level: crate::OptimizationLevel::Basic,
-            ..Default::default()
-        },
+        crate::PreparationOptions::Provider,
         &limits,
         None,
         None,
@@ -11442,7 +10968,6 @@ fn session_builder_reuses_work_for_an_offer_in_multiple_admitted_covers() {
     let result = crate::InferenceSession::builder()
         .model_graph(graph, weights())
         .execution_providers(slots)
-        .option("optimization", "none")
         .placement_cost_model(model)
         .compiled_host_placement(move |plan| {
             let [first, second] = plan.partitions.as_slice() else {
@@ -11580,7 +11105,6 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
                 assert_eq!(cover.partitions.len(), 2);
                 Ok(false)
             })
-            .option("optimization", "none")
             .build()
         else {
             panic!("a resource decline must prevent compilation");
@@ -11598,8 +11122,8 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
         return;
     }
     let x = Tensor::from_f32(&[4], &[2., 2., -15., 25.]).unwrap();
-    for level in ["none", "basic", "all"] {
-        let mut session = builder().option("optimization", level).build().unwrap();
+    {
+        let mut session = builder().build().unwrap();
         let plan = session.heterogeneous_plan().unwrap();
         assert_eq!(plan.node_placement[&nodes[0]], EpId(0));
         assert_eq!(plan.node_placement[&nodes[1]], EpId(1));
@@ -11610,11 +11134,7 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
         );
         let cost = session.lowered_cover_cost().unwrap();
         assert_eq!(cost.regions.len(), 2);
-        assert!(
-            cost.regions
-                .iter()
-                .all(|cost| cost.is_some() == (level == "none"))
-        );
+        assert!(cost.regions.iter().all(Option::is_some));
         assert_eq!(
             cost.transfers,
             [Some(PlacementCost::estimate(Duration::from_micros(21), 16))]
@@ -11624,14 +11144,8 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
             [3., 0., 0., 5.]
         );
     }
-    assert_eq!(
-        *add.compiled_host_folding_only.lock().unwrap(),
-        [false, true, false]
-    );
-    assert_eq!(
-        *add.compiled_host_required_only.lock().unwrap(),
-        [true, false, false]
-    );
+    assert_eq!(*add.compiled_host_folding_only.lock().unwrap(), [false]);
+    assert_eq!(*add.compiled_host_required_only.lock().unwrap(), [true]);
     assert!(
         add.compiled_host_claims
             .lock()
@@ -11643,7 +11157,7 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
 }
 
 #[test]
-fn strict_controlled_placement_selects_a_closed_host_cover() {
+fn controlled_placement_selects_a_closed_host_cover() {
     let graph = fixed_private_if_graph();
     let store = weights();
     let cpu = linked_compile_only_cpu(&store, OnnxLoadLimits::default());
@@ -11651,12 +11165,9 @@ fn strict_controlled_placement_selects_a_closed_host_cover() {
     let mut session = crate::InferenceSession::builder()
         .model_graph(graph, store)
         .execution_provider(cpu)
-        .option("opset_conversion", "strict")
         .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
         .build()
-        .expect(
-            "strict conversion must not send the eligible compile-only provider to leaf scoring",
-        );
+        .expect("placement must not send the eligible compile-only provider to leaf scoring");
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
     let placement = session.placement_plan().unwrap();
     assert!(placement.heterogeneous.is_compiled_host_cover());
@@ -11666,7 +11177,7 @@ fn strict_controlled_placement_selects_a_closed_host_cover() {
     };
     assert_eq!(whole.ep, EpId(0));
     let source = placement.heterogeneous.legalized_graph.as_deref().unwrap();
-    assert_eq!(source.opset_import(""), Some(29));
+    assert_eq!(source.opset_import(""), Some(11));
     assert_eq!(whole.nodes.len(), source.num_nodes());
     assert_eq!(source.subgraphs().len(), 2);
     let x = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
@@ -11694,7 +11205,6 @@ fn strict_controlled_placement_selects_a_closed_host_cover() {
         crate::InferenceSession::builder()
             .model_graph(flat.clone(), store.clone())
             .execution_providers(crate::ExecutionProviderOrder::new(chosen.clone()).then(other))
-            .option("opset_conversion", "strict")
             .placement_control(control)
             .build()
     };
@@ -11710,17 +11220,22 @@ fn strict_controlled_placement_selects_a_closed_host_cover() {
             flat.nodes().keys().map(|id| (id, EpId(0))).collect()
         );
     }
-    assert!(matches!(
-        build(
-            cpu_slot(1).provider,
-            PlacementControl::new().pin_region(
-                crate::RegionSelector::Nodes([flat.nodes().keys().next().unwrap()].into()),
-                EpId(0),
-            ),
+    let pinned = build(
+        cpu_slot(1).provider,
+        PlacementControl::new().pin_region(
+            crate::RegionSelector::Nodes([flat.nodes().keys().next().unwrap()].into()),
+            EpId(0),
         ),
-        Err(SessionError::Internal(reason))
-            if reason.contains("cannot satisfy PlacementControl::pin_region")
-    ));
+    )
+    .unwrap();
+    assert_eq!(
+        pinned
+            .placement_plan()
+            .unwrap()
+            .heterogeneous
+            .node_placement[&flat.nodes().keys().next().unwrap()],
+        EpId(0)
+    );
 
     let probes = ProbeLog::default();
     let mut legacy = AcceleratorEp::new(vec!["Neg", "Relu"]);
@@ -11730,7 +11245,6 @@ fn strict_controlled_placement_selects_a_closed_host_cover() {
         crate::InferenceSession::builder()
             .model_graph(flat.clone(), store.clone())
             .execution_providers(order.clone())
-            .option("opset_conversion", "strict")
             .placement_control(control)
             .build()
     };
@@ -11752,7 +11266,7 @@ fn strict_controlled_placement_selects_a_closed_host_cover() {
 }
 
 #[test]
-fn strict_controlled_host_cover_preserves_flat_custom_source() {
+fn controlled_host_cover_preserves_flat_custom_source() {
     let (mut graph, [inv, neg]) = custom_inverse_negation_graph();
     graph.set_opset_import("", 11);
     let weights = weights();
@@ -11765,13 +11279,12 @@ fn strict_controlled_host_cover_preserves_flat_custom_source() {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order)
-            .option("opset_conversion", "strict")
             .placement_control(control)
             .build()
     };
     let build = |owner, control| build_order(order.clone().then(owner), control);
     let check_source_and_output = |session: &mut crate::InferenceSession| {
-        assert_eq!(session.graph().opset_import(""), Some(29));
+        assert_eq!(session.graph().opset_import(""), Some(11));
         let domain = nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN;
         assert_eq!(session.graph().opset_import(domain), Some(1));
         assert_eq!(session.graph().node(inv).domain(), domain);
@@ -11819,7 +11332,7 @@ fn strict_controlled_host_cover_preserves_flat_custom_source() {
             .err()
             .expect("the required Host compiler must admit the converted node");
         assert!(
-            matches!(&error, SessionError::OpsetConversion { diagnostics } if diagnostics.contains("Neg")),
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary } if placement_summary.contains("Neg")),
             "{error}"
         );
         let error = build(partial("Neg"), control)
@@ -11871,7 +11384,7 @@ fn strict_controlled_host_cover_preserves_flat_custom_source() {
     let before = compiled.load(Ordering::SeqCst);
     assert!(matches!(
         build_order(cohort("linalg_inv", "linalg_inv"), control.clone()),
-        Err(SessionError::OpsetConversion { diagnostics }) if diagnostics.contains("Neg")
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) if placement_summary.contains("Neg")
     ));
     assert!(matches!(
         build_order(cohort("Neg", "Neg"), control),
@@ -11884,12 +11397,12 @@ fn strict_controlled_host_cover_preserves_flat_custom_source() {
 }
 
 #[test]
-fn controlled_host_cover_with_conversion_disabled_preserves_the_source_opset() {
+fn controlled_host_cover_preserves_the_source_opset() {
     let graph = fixed_private_if_graph();
     let store = weights();
     let cpu = linked_compile_only_cpu(&store, OnnxLoadLimits::default());
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    for optimization in ["all", "none"] {
+    {
         let mut excluded = AcceleratorEp::new(vec!["Relu"]);
         excluded.host_model_paths = Some(ModelPathLog::default());
         let excluded_queries = excluded.host_model_paths.clone().unwrap();
@@ -11898,8 +11411,6 @@ fn controlled_host_cover_with_conversion_disabled_preserves_the_source_opset() {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(Arc::new(excluded)).then(cpu.clone()),
             )
-            .option("optimization", optimization)
-            .option("opset_conversion", "none")
             .placement_control(PlacementControl::new().exclude_ep(EpId(0)))
             .build()
             .expect("a compiled Host cover needs no source opset conversion");
@@ -11967,7 +11478,7 @@ fn controlled_host_cover_ignores_an_excluded_standalone_registration() {
                 })),
         )
     };
-    let build = |excluded_device, tail: Arc<dyn ExecutionProvider>, conversion| {
+    let build = |excluded_device, tail: Arc<dyn ExecutionProvider>| {
         let mut excluded = AcceleratorEp::new(vec!["Unsqueeze", "Relu"]);
         excluded.device = excluded_device;
         excluded.must_not_probe = vec!["Constant", "Unsqueeze", "Relu"];
@@ -11975,14 +11486,9 @@ fn controlled_host_cover_ignores_an_excluded_standalone_registration() {
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(
                 crate::ExecutionProviderOrder::new(Arc::new(excluded))
-                    .then(host(if conversion == "strict" {
-                        "Abs"
-                    } else {
-                        "Unsqueeze"
-                    }))
+                    .then(host("Unsqueeze"))
                     .then(tail),
             )
-            .option("opset_conversion", conversion)
             .placement_control(PlacementControl::new().phase_override(
                 crate::PhaseKind::General,
                 crate::PhasePlacementOverride {
@@ -11993,15 +11499,6 @@ fn controlled_host_cover_ignores_an_excluded_standalone_registration() {
             .build()
     };
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    assert!(matches!(
-        build(DeviceId::new(DeviceType::Cuda, 0), host("Relu"), "none"),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
-    assert!(matches!(
-        build(DeviceId::cpu(), host("Relu"), "strict"),
-        Err(SessionError::OpsetConversion { diagnostics })
-            if diagnostics.contains("Constant") && diagnostics.contains("unsupported after conversion")
-    ));
     let mut exclusive = AcceleratorEp::new(vec![]);
     exclusive.device = DeviceId::cpu();
     exclusive.compiled_regions_only = true;
@@ -12015,37 +11512,21 @@ fn controlled_host_cover_ignores_an_excluded_standalone_registration() {
                 .then(linked_compile_only_cpu(&weights, limits))
                 .then(cpu_slot(2).provider),
         )
-        .option("opset_conversion", "strict")
         .placement_control(PlacementControl::new().exclude_ep(EpId(2)))
         .build();
-    assert!(matches!(
-        exclusive,
-        Err(SessionError::OpsetConversion { diagnostics })
-            if diagnostics.contains("unsupported after conversion")
-    ));
+    let selected = exclusive.unwrap();
+    assert!(
+        selected
+            .heterogeneous_plan()
+            .unwrap()
+            .node_placement
+            .values()
+            .all(|&ep| ep == EpId(1))
+    );
     assert_eq!(compiled.load(Ordering::SeqCst), 0);
     let input = Tensor::from_f32(&[2], &[-2., 3.]).unwrap();
-    let mut strict = build(
-        DeviceId::cpu(),
-        linked_compile_only_cpu(&weights, limits),
-        "strict",
-    )
-    .expect("strict conversion must use only the eligible Host providers");
-    let plan = strict.heterogeneous_plan().unwrap();
-    assert!(plan.is_compiled_host_cover());
-    assert_eq!(plan.node_placement[&expand], EpId(2));
-    assert_eq!(plan.node_placement[&relu], EpId(2));
-    assert!(plan.node_placement.values().all(|&owner| owner == EpId(2)));
-    assert_eq!(strict.graph().opset_import(""), Some(29));
-    let converted = strict.graph().node(expand);
-    assert_eq!(converted.inputs().len(), 2);
-    assert!(converted.attr("axes").is_none());
-    let outputs = strict.run(&[("x", &input)]).unwrap();
-    assert_eq!(outputs[0].shape, [1, 2]);
-    assert_eq!(outputs[0].to_vec_f32(), [0., 3.]);
-    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
     assert_eq!(compiled.load(Ordering::SeqCst), 0);
-    let result = build(DeviceId::cpu(), host("Relu"), "none");
+    let result = build(DeviceId::cpu(), host("Relu"));
     if !crate::session_build::hetero_placement_env_enabled(true) {
         assert!(
             matches!(result, Err(SessionError::HeterogeneousExecutionUnsupported {
@@ -12053,12 +11534,8 @@ fn controlled_host_cover_ignores_an_excluded_standalone_registration() {
         }) if placement_summary.contains("forbids mixed covers"))
         );
         assert_eq!(compiled.load(Ordering::SeqCst), 0);
-        let mut session = build(
-            DeviceId::cpu(),
-            linked_compile_only_cpu(&weights, limits),
-            "none",
-        )
-        .expect("a complete Host offer still works with mixing disabled");
+        let mut session = build(DeviceId::cpu(), linked_compile_only_cpu(&weights, limits))
+            .expect("a complete Host offer still works with mixing disabled");
         let plan = session.heterogeneous_plan().unwrap();
         assert!(plan.is_compiled_host_cover());
         assert_eq!(
@@ -12094,7 +11571,7 @@ fn controlled_host_cover_ignores_an_excluded_standalone_registration() {
 }
 
 #[test]
-fn strict_host_cover_conversion_uses_a_complete_cover_not_excluded_leaf_probes() {
+fn compiled_host_cover_ignores_excluded_leaf_probes() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 11);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
@@ -12120,7 +11597,6 @@ fn strict_host_cover_conversion_uses_a_complete_cover_not_excluded_leaf_probes()
         .execution_providers(crate::ExecutionProviderOrder::new(Arc::new(excluded)).then(cpu))
         .placement_control(PlacementControl::new().exclude_ep(EpId(0)))
         .compiled_host_placement(|_| Ok(true))
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     let source = session.graph();
@@ -12129,8 +11605,8 @@ fn strict_host_cover_conversion_uses_a_complete_cover_not_excluded_leaf_probes()
         .values()
         .find(|node| node.op_type == "Unsqueeze")
         .unwrap();
-    assert_eq!(source.effective_opset(converted), Some(29));
-    assert_eq!(converted.inputs().len(), 2);
+    assert_eq!(source.effective_opset(converted), Some(11));
+    assert_eq!(converted.inputs().len(), 1);
     assert!(paths.lock().unwrap().is_empty());
     assert_eq!(
         session.heterogeneous_plan().unwrap().partitions[0].ep,
@@ -12310,7 +11786,7 @@ fn host_cover_discovery_keeps_distinct_residual_estimates_only_when_priced() {
         },
     );
     for preparation in [
-        crate::PreparationOptions::DISABLED,
+        crate::PreparationOptions::Fixed,
         crate::PreparationOptions::default(),
     ] {
         let mut first = AcceleratorEp::new(vec!["Relu"]);
@@ -12348,8 +11824,7 @@ fn host_cover_discovery_keeps_distinct_residual_estimates_only_when_priced() {
             panic!("keep the original offers before residual discovery");
         };
         assert_eq!(whole.claim().node_ids.len(), 3);
-        let expected: &[&SourceRegionClaim] = if preparation.level == crate::OptimizationLevel::None
-        {
+        let expected: &[&SourceRegionClaim] = if preparation == crate::PreparationOptions::Fixed {
             &[&first_report, &cheaper]
         } else {
             &[&first_report]
@@ -13034,7 +12509,7 @@ fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
         candidates,
         offers,
         limits: OnnxLoadLimits::default(),
-        preparation: crate::PreparationOptions::DISABLED,
+        preparation: crate::PreparationOptions::Fixed,
         required_work_collected: true,
     };
     let mut admitted = 0;
@@ -13524,7 +12999,7 @@ fn malformed_selected_host_regions_fail_before_querying_fallback() {
 }
 
 #[test]
-fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
+fn compiled_host_split_passes_the_source_path_and_provider_policy() {
     let paths = ModelPathLog::default();
     let mut host = AcceleratorEp::new(vec!["Add"]);
     host.host_model_paths = Some(paths.clone());
@@ -13541,10 +13016,7 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
     let weights = Arc::new(WeightStore::new());
     let limits = OnnxLoadLimits::default();
     let model_path = std::path::absolute("selected-host-source.onnx").unwrap();
-    let preparation = crate::PreparationOptions {
-        level: crate::OptimizationLevel::Basic,
-        ..Default::default()
-    };
+    let preparation = crate::PreparationOptions::Provider;
     let plan = plan_automatic_host_split(
         &Arc::new(graph.clone()),
         &mut providers,
@@ -13565,7 +13037,7 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
         &providers[0].provider,
         None,
         false,
-        crate::PreparationOptions::DISABLED,
+        crate::PreparationOptions::Fixed,
         &limits,
         None,
         None,
@@ -13577,7 +13049,7 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
         *paths.lock().unwrap(),
         [Some(model_path.clone()), Some(model_path)],
     );
-    assert_eq!(*host.compiled_host_folding_only.lock().unwrap(), [true]);
+    assert_eq!(*host.compiled_host_folding_only.lock().unwrap(), [false]);
 }
 
 fn private_symbolic_host_graph() -> Graph {
@@ -13614,7 +13086,6 @@ fn costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cov
             crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits))
                 .then(linked_compile_only_cpu(&weights, limits)),
         )
-        .option("optimization", "none")
         .placement_cost_model(PlacementCostModel::new())
         .placement_control(PlacementControl::new())
         .build()
@@ -13669,7 +13140,7 @@ fn unpriced_host_search_ignores_estimate_only_variants() {
                 model_path: None,
                 weights: &weights,
                 compare_unpinned_covers: false,
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
             }),
         )
         .expect("repeated dead-end invocations must not hide a later closed split");
@@ -13807,7 +13278,6 @@ fn compile_only_host_search_reserves_a_later_whole_offer() {
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(crate::ExecutionProviderOrder::new(first).then(second))
-            .option("optimization", "none")
             .placement_cost_model(PlacementCostModel::new())
             .placement_control(control)
             .build()
@@ -13842,7 +13312,6 @@ fn compile_only_host_search_reserves_a_later_whole_offer() {
                     nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
                 ))),
             )
-            .option("optimization", "none")
             .compiled_host_placement(move |plan| {
                 assert!(plan.is_compiled_host_cover());
                 let [region] = plan.partitions.as_slice() else {
@@ -13911,7 +13380,7 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
                     &limits,
                     Some(crate::placement::SessionRegionPlanning {
                         model_path: None,
-                        preparation: crate::PreparationOptions::DISABLED,
+                        preparation: crate::PreparationOptions::Fixed,
                         weights: &weights,
                         compare_unpinned_covers: false,
                     }),
@@ -13922,13 +13391,11 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
             assert_eq!(plan.heterogeneous.node_placement[&nonzero], EpId(1));
         }
     }
-    for (optimization, pin, exposed, related) in [
-        ("all", false, false, false),
-        ("none", false, false, false),
-        ("all", true, false, false),
-        ("none", true, false, false),
-        ("none", false, true, false),
-        ("all", false, false, true),
+    for (pin, exposed, related) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
     ] {
         let mut graph = graph.clone();
         if exposed {
@@ -13953,7 +13420,6 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(prefix.clone()).then(full.clone()),
             )
-            .option("optimization", optimization)
             .placement_cost_model(PlacementCostModel::new())
             .placement_control(control)
             .build();
@@ -14081,7 +13547,7 @@ fn compile_only_host_placement_names_required_hardware_limits() {
                 &limits,
                 Some(crate::placement::SessionRegionPlanning {
                     model_path: None,
-                    preparation: crate::PreparationOptions::DISABLED,
+                    preparation: crate::PreparationOptions::Fixed,
                     weights: &weights,
                     compare_unpinned_covers: false,
                 }),
@@ -14108,7 +13574,7 @@ fn compile_only_host_placement_names_required_hardware_limits() {
             &limits,
             Some(crate::placement::SessionRegionPlanning {
                 model_path: None,
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
                 weights: &weights,
                 compare_unpinned_covers: false,
             }),
@@ -14373,7 +13839,7 @@ fn cost_aware_host_placement_compares_private_symbolic_programs() {
             &limits,
             Some(crate::placement::SessionRegionPlanning {
                 model_path: None,
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
                 weights: &weights,
                 compare_unpinned_covers: true,
             }),
@@ -14476,7 +13942,7 @@ fn cost_aware_host_placement_keeps_split_offers_with_a_dead_symbolic_result() {
             &OnnxLoadLimits::default(),
             Some(crate::placement::SessionRegionPlanning {
                 model_path: None,
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
                 weights: &weights,
                 compare_unpinned_covers: true,
             }),
@@ -14516,7 +13982,7 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
     let legacy_capable = Arc::new(legacy_capable);
     let context = || crate::placement::SessionRegionPlanning {
         model_path: None,
-        preparation: crate::PreparationOptions::DISABLED,
+        preparation: crate::PreparationOptions::Fixed,
         weights: &weights,
         compare_unpinned_covers: false,
     };
@@ -14648,7 +14114,7 @@ fn host_cover_skips_costing_unaddressable_ports_and_keeps_a_private_alternative(
             ],
             &OnnxLoadLimits::default(),
             control.clone(),
-            crate::PreparationOptions::DISABLED,
+            crate::PreparationOptions::Fixed,
         )
         .unwrap_or_else(|error| panic!("{case} overflow: {error}"));
         let cover = offers
@@ -14792,7 +14258,7 @@ fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
         ],
         &limits,
         PlacementControl::default(),
-        crate::PreparationOptions::DISABLED,
+        crate::PreparationOptions::Fixed,
     )
     .unwrap();
     assert_eq!(snapshot.offers()[0].claim().node_ids, [nonzero]);
@@ -20061,7 +19527,7 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     excluded.host_model_paths = Some(excluded_queries.clone());
     let excluded = Arc::new(excluded);
     let allocation_owner = cpu.clone();
-    for conversion in ["none", "auto"] {
+    {
         let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
         let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
         let mut session = crate::InferenceSession::builder()
@@ -20069,11 +19535,9 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(excluded.clone()).then(cpu.clone()),
             )
-            .option("opset_conversion", conversion)
-            .option("optimization", "none")
             .placement_control(PlacementControl::new().exclude_ep(EpId(0)))
             .build()
-            .unwrap_or_else(|error| panic!("fixed Host cover with {conversion}: {error}"));
+            .unwrap_or_else(|error| panic!("fixed Host cover: {error}"));
         let plan = session.heterogeneous_plan().unwrap();
         assert!(plan.is_compiled_host_cover());
         assert_eq!(
@@ -22558,7 +22022,7 @@ fn compile_only_host_covers_opt_out_child() {
     compile_only_host_placement_keeps_private_symbols_inside_selected_regions();
     compile_only_host_search_reserves_a_later_whole_offer();
     controlled_host_cover_ignores_an_excluded_standalone_registration();
-    strict_controlled_host_cover_preserves_flat_custom_source();
+    controlled_host_cover_preserves_flat_custom_source();
     authored_compile_only_host_pin_can_use_an_ordinary_native_cpu();
     source_function_cover_can_use_installed_or_forked_host_compilers();
     homogeneous_host_retry_can_complete_a_cover_with_a_live_function();
@@ -24040,9 +23504,9 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
     let feeds = [("x", &x)];
     let expected = reference(&graph, &feeds);
-    for conversion in [
-        crate::OpsetConversionPolicy::Auto,
-        crate::OpsetConversionPolicy::None,
+    for preparation in [
+        crate::PreparationOptions::Provider,
+        crate::PreparationOptions::Export,
     ] {
         let plan = plan(&graph, &providers, &limits).unwrap();
         let mut exec = SessionPlan::build_with_logging(
@@ -24053,10 +23517,7 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
             &providers[0].provider,
             None,
             false,
-            crate::PreparationOptions {
-                conversion,
-                ..Default::default()
-            },
+            preparation,
             &limits,
             None,
             None,
@@ -25571,9 +25032,9 @@ fn mixed_pins_charge_portable_host_calls_but_not_retained_device_calls() {
     let pinned_all = pinned_both
         .clone()
         .pin_region(crate::RegionSelector::Nodes([abs].into()), EpId(0));
-    let build = |graph, control, max_nodes, conversion| {
+    let build = |graph, control, max_nodes, extra_peer| {
         let order = crate::ExecutionProviderOrder::new(host.clone()).then(device.clone());
-        let order = if conversion == "none" {
+        let order = if extra_peer {
             order.then(accel_slot(2, vec!["Abs"]).provider)
         } else {
             order
@@ -25581,7 +25042,6 @@ fn mixed_pins_charge_portable_host_calls_but_not_retained_device_calls() {
         crate::InferenceSession::builder()
             .model_graph(graph, weights.clone())
             .execution_providers(order)
-            .option("opset_conversion", conversion)
             .load_limits(OnnxLoadLimits {
                 expanded_nodes: std::num::NonZeroUsize::new(max_nodes).unwrap(),
                 ..OnnxLoadLimits::default()
@@ -25589,15 +25049,15 @@ fn mixed_pins_charge_portable_host_calls_but_not_retained_device_calls() {
             .placement_control(control)
             .build()
     };
-    for (control, limit, conversion) in [
-        (pinned_device, max_nodes, "auto"),
-        (pinned_both.clone(), max_nodes - 1, "auto"),
-        (pinned_all.clone(), max_nodes - 1, "auto"),
-        (pinned_all.clone(), max_nodes - 1, "none"),
+    for (control, limit, extra_peer) in [
+        (pinned_device, max_nodes, false),
+        (pinned_both.clone(), max_nodes - 1, false),
+        (pinned_all.clone(), max_nodes - 1, false),
+        (pinned_all.clone(), max_nodes - 1, true),
     ] {
-        let Err(error) = build(source.clone(), control, limit, conversion) else {
+        let Err(error) = build(source.clone(), control, limit, extra_peer) else {
             panic!(
-                "the portable Host calls must be pinned and their expansions funded under {conversion}"
+                "the portable Host calls must be pinned and their expansions funded (extra peer={extra_peer})"
             );
         };
         assert!(
@@ -25618,7 +25078,7 @@ fn mixed_pins_charge_portable_host_calls_but_not_retained_device_calls() {
         nxrt_ir::Dim::Static(1),
         nxrt_ir::Dim::Symbolic(extent),
     ]);
-    let Err(error) = build(conflict, pinned_both.clone(), max_nodes, "auto") else {
+    let Err(error) = build(conflict, pinned_both.clone(), max_nodes, false) else {
         panic!("opposite pins cannot split a non-fixed projection");
     };
     assert!(
@@ -25634,17 +25094,17 @@ fn mixed_pins_charge_portable_host_calls_but_not_retained_device_calls() {
     );
     assert_eq!(stats()[3], 0);
 
-    for (run, (pins, conversion)) in [
-        (pinned_both, "auto"),
-        (pinned_all.clone(), "auto"),
-        (pinned_all, "none"),
+    for (run, (pins, extra_peer)) in [
+        (pinned_both, false),
+        (pinned_all.clone(), false),
+        (pinned_all, true),
     ]
     .into_iter()
     .enumerate()
     {
         let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-        let mut session = build(source.clone(), pins, max_nodes, conversion).unwrap_or_else(|error| {
-        panic!("only the pinned portable Host calls need expansion funding under {conversion}: {error}")
+        let mut session = build(source.clone(), pins, max_nodes, extra_peer).unwrap_or_else(|error| {
+        panic!("only the pinned portable Host calls need expansion funding (extra peer={extra_peer}): {error}")
     });
         let plan = session.heterogeneous_plan().unwrap();
         let [device, host] = plan.partitions.as_slice() else {
@@ -25708,7 +25168,7 @@ fn mixed_pins_charge_portable_host_calls_but_not_retained_device_calls() {
         .pin_region(crate::RegionSelector::Nodes([first, next].into()), EpId(1))
         .pin_region(crate::RegionSelector::Nodes([tail].into()), EpId(0));
     let before = stats()[3];
-    let error = build(portable.clone(), pins.clone(), max_nodes - 1, "none")
+    let error = build(portable.clone(), pins.clone(), max_nodes - 1, true)
         .err()
         .expect("even with no retained calls, portable expansion must be funded");
     assert!(
@@ -25717,7 +25177,7 @@ fn mixed_pins_charge_portable_host_calls_but_not_retained_device_calls() {
     }) if maximum == max_nodes - 1)
     );
     assert_eq!(stats()[3], before);
-    let mut session = build(portable, pins, max_nodes, "none")
+    let mut session = build(portable, pins, max_nodes, true)
         .expect("two adjacent Device cuts may refine around a portable Host call");
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(
@@ -25791,7 +25251,6 @@ fn unpinned_live_function_cover_keeps_whole_host_and_device_recovery_priority() 
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(crate::ExecutionProviderOrder::new(host).then(device))
-            .option("optimization", "none")
             .placement_control(control)
             .build()
             .expect("an audited unpinned live source should use closed region placement");
@@ -26658,13 +26117,13 @@ fn fixed_governed_device_assignment_checks_modeled_ceiling_before_compile() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn fixed_device_policy_defers_admission_to_assigned_regions() {
-    for conversion in ["auto", "none"] {
-        check_fixed_device_policy_defers_admission(conversion);
+    {
+        check_fixed_device_policy_defers_admission();
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn check_fixed_device_policy_defers_admission(conversion: &str) {
+fn check_fixed_device_policy_defers_admission() {
     use crate::PlacementRationale;
 
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -26681,7 +26140,6 @@ fn check_fixed_device_policy_defers_admission(conversion: &str) {
         crate::InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_providers(order.clone())
-            .option("opset_conversion", conversion)
             .placement_control(control)
             .build()
     };
@@ -26785,9 +26243,8 @@ fn check_fixed_device_policy_defers_admission(conversion: &str) {
         ),
     ] {
         let before = stats()[3];
-        let mut session = build(graph.clone(), control.clone()).unwrap_or_else(|error| {
-            panic!("a hard Device owner owns region admission with {conversion}: {error}")
-        });
+        let mut session = build(graph.clone(), control.clone())
+            .unwrap_or_else(|error| panic!("a hard Device owner owns region admission: {error}"));
         let report = session.placement_plan().unwrap();
         assert!(report.total_estimated_time.is_none());
         assert!(!report.has_lower_bound_estimates);
@@ -26856,8 +26313,8 @@ fn private_symbolic_host_graph_with_negation() -> (Graph, [NodeId; 3]) {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn controlled_device_host_cover_accepts_custom_source_offers() {
-    for conversion in ["auto", "none"] {
-        check_controlled_device_host_cover_with_custom_source(conversion);
+    {
+        check_controlled_device_host_cover_with_custom_source();
     }
 }
 
@@ -26890,7 +26347,6 @@ fn authored_governed_device_cover_respects_ownership_constraints() {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order.clone())
-            .option("opset_conversion", "none")
             .placement_control(control)
             .build()
     };
@@ -26971,7 +26427,7 @@ fn authored_governed_device_cover_respects_ownership_constraints() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn check_controlled_device_host_cover_with_custom_source(conversion: &str) {
+fn check_controlled_device_host_cover_with_custom_source() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "unpinned-device-host-custom-source",
         "plugin_ordered_regions.c",
@@ -26994,8 +26450,6 @@ fn check_controlled_device_host_cover_with_custom_source(conversion: &str) {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(host.clone()).then(device.clone()),
             )
-            .option("optimization", "all")
-            .option("opset_conversion", conversion)
             .placement_control(control)
             .build()
     };
@@ -27041,7 +26495,7 @@ fn check_controlled_device_host_cover_with_custom_source(conversion: &str) {
     }
 
     let mut session = built.unwrap_or_else(|error| {
-        panic!("the exact Device offer can cover the custom source node with {conversion}: {error}")
+        panic!("the exact Device offer can cover the custom source node: {error}")
     });
     let plan = session.heterogeneous_plan().unwrap();
     let [prefix, tail] = plan.partitions.as_slice() else {
@@ -27060,15 +26514,7 @@ fn check_controlled_device_host_cover_with_custom_source(conversion: &str) {
     let preparation = plan
         .host_preparation
         .expect("keep the selected preparation");
-    assert_eq!(preparation.level, crate::OptimizationLevel::All);
-    assert_eq!(
-        preparation.conversion,
-        if conversion == "none" {
-            crate::OpsetConversionPolicy::None
-        } else {
-            crate::OpsetConversionPolicy::Auto
-        }
-    );
+    assert_eq!(preparation, crate::PreparationOptions::Provider);
     let [edge] = plan.transfers.as_slice() else {
         panic!("expected one fixed Device-to-Host transfer");
     };
@@ -27605,7 +27051,7 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
         shared_weights: None,
         limits: &limits,
         model_path: None,
-        preparation: crate::PreparationOptions::DISABLED,
+        preparation: crate::PreparationOptions::Fixed,
         log_growing_symbols: false,
         resources: None,
     };
@@ -27651,7 +27097,7 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
         Some(crate::placement::SessionRegionPlanning {
             model_path: None,
             weights: &weights,
-            preparation: crate::PreparationOptions::DISABLED,
+            preparation: crate::PreparationOptions::Fixed,
             compare_unpinned_covers: false,
         }),
     )
@@ -28034,7 +27480,7 @@ fn ordered_host_plugins_discover_and_compile_around_retained_work() {
         &weights,
         &limits,
         None,
-        crate::PreparationOptions::DISABLED,
+        crate::PreparationOptions::Fixed,
         None,
     )
     .expect("the second plugin can cover the Add outside the retained first offer")
@@ -28140,7 +27586,7 @@ fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
         shared_weights: None,
         limits: &limits,
         model_path: None,
-        preparation: crate::PreparationOptions::DISABLED,
+        preparation: crate::PreparationOptions::Fixed,
         log_growing_symbols: false,
         resources: None,
     };
@@ -28237,7 +27683,6 @@ fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
                     .then(slots[1].provider.clone())
                     .then(accel_slot(2, vec!["Neg", "Relu"]).provider),
             )
-            .option("opset_conversion", "none")
             .placement_control(pins)
             .build()
             .expect("authored pins constrain owners without requiring a fused Device region");
@@ -28415,7 +27860,7 @@ fn partially_pinned_device_placement_does_not_require_a_host_pin() {
             Some(crate::placement::SessionRegionPlanning {
                 weights: &weights,
                 model_path: None,
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
                 compare_unpinned_covers: false,
             }),
         );
@@ -28617,7 +28062,6 @@ fn partially_pinned_host_placement_can_select_a_whole_or_mixed_closed_cover() {
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph, weights)
             .execution_providers(crate::ExecutionProviderOrder::new(cpu).then(device))
-            .option("optimization", "none")
             .placement_cost_model(model)
             .placement_control(
                 PlacementControl::new()
@@ -28697,10 +28141,7 @@ fn partially_pinned_device_host_placement_selects_a_complete_remainder() {
             .execution_providers(order)
             .placement_control(control);
         let result = if device_first {
-            builder
-                .option("optimization", "none")
-                .placement_cost_model(model.clone())
-                .build()
+            builder.placement_cost_model(model.clone()).build()
         } else {
             builder.build()
         };
@@ -28816,7 +28257,6 @@ fn unpinned_priority_device_cover_recovers_only_after_a_host_first_miss() {
         let result = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(crate::ExecutionProviderOrder::new(host).then(device))
-            .option("optimization", "none")
             .placement_control(PlacementControl::new())
             .build();
         if !enabled {
@@ -28978,7 +28418,6 @@ fn partially_pinned_priority_device_cover_can_recover_after_a_host_first_miss() 
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order.clone())
-            .option("optimization", "none")
             .placement_control(control)
             .build()
     };
@@ -29104,7 +28543,7 @@ fn device_first_drops_an_unbindable_offer_with_only_one_confirmation_left() {
         shared_weights: None,
         limits: &limits,
         model_path: None,
-        preparation: crate::PreparationOptions::DISABLED,
+        preparation: crate::PreparationOptions::Fixed,
         log_growing_symbols: false,
         resources: None,
     };
@@ -29209,7 +28648,7 @@ fn device_first_host_completion_recovers_a_private_symbolic_cover() {
         shared_weights: None,
         limits: &limits,
         model_path: None,
-        preparation: crate::PreparationOptions::DISABLED,
+        preparation: crate::PreparationOptions::Fixed,
         log_growing_symbols: false,
         resources: None,
     };
@@ -29347,7 +28786,7 @@ fn host_first_preserves_the_last_probe_when_host_offers_split_a_shape_symbol() {
         shared_weights: None,
         limits: &limits,
         model_path: None,
-        preparation: crate::PreparationOptions::DISABLED,
+        preparation: crate::PreparationOptions::Fixed,
         log_growing_symbols: false,
         resources: None,
     };
@@ -29427,7 +28866,7 @@ fn host_first_saves_the_last_probe_for_a_bindable_complement() {
         shared_weights: None,
         limits: &limits,
         model_path: None,
-        preparation: crate::PreparationOptions::DISABLED,
+        preparation: crate::PreparationOptions::Fixed,
         log_growing_symbols: false,
         resources: None,
     };
@@ -29699,7 +29138,7 @@ fn automatic_device_cuts_keep_budget_for_verified_function_members() {
         shared_weights: None,
         limits: &limits,
         model_path: None,
-        preparation: crate::PreparationOptions::DISABLED,
+        preparation: crate::PreparationOptions::Fixed,
         log_growing_symbols: false,
         resources: None,
     };
@@ -30062,7 +29501,7 @@ fn check_device_first_recovery_around_host_pin(with_prior_hints: bool) {
             shared_weights: None,
             limits: &limits,
             model_path: None,
-            preparation: crate::PreparationOptions::DISABLED,
+            preparation: crate::PreparationOptions::Fixed,
             log_growing_symbols: false,
             resources: None,
         },
@@ -30189,7 +29628,7 @@ fn device_first_retry_reserves_probes_for_required_remainders() {
             shared_weights: None,
             limits: &limits,
             model_path: None,
-            preparation: crate::PreparationOptions::DISABLED,
+            preparation: crate::PreparationOptions::Fixed,
             log_growing_symbols: false,
             resources: None,
         },
@@ -30305,52 +29744,6 @@ fn mixed_device_provider_query_returns_confirmed_offers_after_whole_decline() {
         offer.output_values,
         graph.node(hidden).input_values().collect::<Vec<_>>()
     );
-    let mut authored = build_chain(&["Neg", "Relu"]);
-    authored.set_opset_import("", 11);
-    authored.set_opset_import("fixture", 1);
-    let tail = authored.topological_order().unwrap()[1];
-    authored.node_mut(tail).set_domain("fixture");
-    let order = crate::ExecutionProviderOrder::new(provider.clone());
-    let convert = |whole_device_offers_only, graph: &mut Graph| {
-        crate::convert_strict(
-            graph,
-            &weights,
-            crate::OptimizationLevel::All,
-            crate::StrictAdmission::Legacy(crate::ConversionProviders {
-                order: &order,
-                cpu_fallback: None,
-                require_cuda: false,
-                whole_device_offers_only,
-                primary_cache_requested: false,
-                model_path: None,
-            }),
-        )
-    };
-    let mut export = authored.clone();
-    assert!(matches!(
-        convert(true, &mut export),
-        Err(SessionError::OpsetConversion { diagnostics })
-            if diagnostics.contains("unsupported after conversion")
-    ));
-    assert_eq!(export.opset_import(""), Some(11));
-    let cache = path.parent().unwrap().join("epcontext-cache");
-    let result = crate::InferenceSession::builder()
-        .model_graph(authored.clone(), weights.clone())
-        .execution_provider(provider.clone())
-        .ep_context_cache_dir(&cache)
-        .option("opset_conversion", "strict")
-        .build();
-    assert!(matches!(
-        result,
-        Err(SessionError::OpsetConversion { diagnostics })
-            if diagnostics.contains("unsupported after conversion")
-    ));
-    assert!(
-        !cache.exists(),
-        "conversion must decline before cache creation"
-    );
-    convert(false, &mut authored).unwrap();
-    assert_eq!(authored.opset_import(""), Some(29));
     // SAFETY: the test owns the matching image and the hook's argument has the fixture ABI.
     let image = unsafe { libloading::Library::new(&path) }.unwrap();
     unsafe {
@@ -30710,7 +30103,7 @@ fn device_recovery_does_not_repeat_a_decline_when_only_weight_order_changes() {
         shared_weights: None,
         limits: &limits,
         model_path: None,
-        preparation: crate::PreparationOptions::DISABLED,
+        preparation: crate::PreparationOptions::Fixed,
         log_growing_symbols: false,
         resources: None,
     };
@@ -30819,7 +30212,7 @@ fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
         shared_weights: None,
         limits: &limits,
         model_path: None,
-        preparation: crate::PreparationOptions::DISABLED,
+        preparation: crate::PreparationOptions::Fixed,
         log_growing_symbols: false,
         resources: None,
     };
@@ -31085,7 +30478,6 @@ fn partially_pinned_priority_recovery_uses_the_remaining_device_budget() {
         let result = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(crate::ExecutionProviderOrder::new(host).then(device))
-            .option("optimization", "none")
             .placement_control(
                 PlacementControl::new()
                     .pin_region(crate::RegionSelector::Nodes([concat].into()), EpId(0)),
@@ -31230,7 +30622,6 @@ fn priority_device_recovery_waits_for_later_host_first_offers() {
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order.clone())
-            .option("optimization", "none")
             .placement_control(control)
             .build()
             .expect("the later Device admits the Host-first remainder");
@@ -31286,7 +30677,6 @@ fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone()),
             )
-            .option("optimization", "none")
             .placement_cost_model(calibration)
             .placement_control(PlacementControl::new())
             .build();
@@ -31311,11 +30701,7 @@ fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
         assert_eq!(stats()[3] - compiled_before, usize::from(on_device));
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
-    for (optimization, calibration, device_first) in [
-        ("none", None, false),
-        ("all", Some(model), false),
-        ("all", None, true),
-    ] {
+    for device_first in [false, true] {
         let before_caps = capability_calls();
         let before_compile = stats()[3];
         let order = if device_first {
@@ -31323,14 +30709,10 @@ fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
         } else {
             crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone())
         };
-        let mut builder = crate::InferenceSession::builder()
+        let builder = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order)
-            .option("optimization", optimization)
             .placement_control(PlacementControl::new());
-        if let Some(model) = calibration {
-            builder = builder.placement_cost_model(model);
-        }
         let session = builder
             .build()
             .expect("without cost comparison, the first valid closed cover still runs");
@@ -31523,7 +30905,7 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
                 shared_weights: None,
                 limits: &limits,
                 model_path: None,
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
                 log_growing_symbols: false,
                 resources: None,
             },
@@ -31628,7 +31010,7 @@ fn rejected_host_first_cover_does_not_skip_device_first_discovery() {
             shared_weights: None,
             limits: &OnnxLoadLimits::default(),
             model_path: None,
-            preparation: crate::PreparationOptions::DISABLED,
+            preparation: crate::PreparationOptions::Fixed,
             log_growing_symbols: false,
             resources: None,
         },
@@ -31752,7 +31134,7 @@ fn check_raw_recovery_after_a_host_first_decline(accepted_first: bool) {
             shared_weights: None,
             limits: &OnnxLoadLimits::default(),
             model_path: None,
-            preparation: crate::PreparationOptions::DISABLED,
+            preparation: crate::PreparationOptions::Fixed,
             log_growing_symbols: false,
             resources: None,
         },
@@ -31823,7 +31205,7 @@ fn governed_device_cover_compares_effective_capacity_without_a_caller_ceiling() 
                 Some(crate::placement::SessionRegionPlanning {
                     weights: &weights,
                     model_path: None,
-                    preparation: crate::PreparationOptions::DISABLED,
+                    preparation: crate::PreparationOptions::Fixed,
                     compare_unpinned_covers: true,
                 }),
             )
@@ -31891,7 +31273,6 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
         let mut builder = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order)
-            .option("optimization", "none")
             .placement_control(control);
         if calibrated {
             builder = builder.placement_cost_model(model.clone());
@@ -31950,7 +31331,6 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
         let mut priced = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(relu.clone()))
-            .option("optimization", "none")
             .placement_cost_model(model.clone())
             .placement_control(PlacementControl::new().max_device_bytes(EpId(1), ceiling))
             .build()
@@ -32144,7 +31524,6 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
                 .then(uncertified.clone())
                 .then(cpu.clone()),
         )
-        .option("optimization", "none")
         .placement_cost_model(model)
         .build(),
         Err(SessionError::UnsupportedOp { .. })
@@ -32227,11 +31606,10 @@ fn partially_pinned_device_host_placement_ranks_only_complete_costs() {
     let incomplete = model.clone();
     model.set_transfer_profile(host_key, device_key, link);
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    for (model, host_end, optimization, ranked, total_us) in [
-        (incomplete, true, "none", false, None),
-        (model.clone(), false, "none", true, Some(88)),
-        (model.clone(), true, "none", true, Some(96)),
-        (model, false, "all", false, None),
+    for (model, host_end, ranked, total_us) in [
+        (incomplete, true, false, None),
+        (model.clone(), false, true, Some(88)),
+        (model, true, true, Some(96)),
     ] {
         let compiled_before = stats()[3];
         let mut source = graph.clone();
@@ -32256,7 +31634,6 @@ fn partially_pinned_device_host_placement_ranks_only_complete_costs() {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone()),
             )
-            .option("optimization", optimization)
             .placement_cost_model(model)
             .placement_control(
                 PlacementControl::new()
@@ -32407,7 +31784,6 @@ fn partially_pinned_device_host_placement_can_rank_public_io_alone() {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone()),
             )
-            .option("optimization", "none")
             .placement_cost_model(calibration)
             .placement_control(
                 PlacementControl::new()
@@ -32661,7 +32037,6 @@ fn check_calibrated_split_covers(require_split: bool, with_pins: bool) {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone()),
             )
-            .option("optimization", "none")
             .placement_control(control);
         if let Some(model) = calibration {
             builder = builder.placement_cost_model(model);
@@ -34115,12 +33490,12 @@ fn selected_device_cover_prices_only_reported_lowered_work() {
             .pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(1))
             .pin_region(crate::RegionSelector::Nodes([relu].into()), EpId(0)),
     );
-    for (level, expected) in [
+    for (preparation, expected) in [
         (
-            crate::OptimizationLevel::None,
+            crate::PreparationOptions::Fixed,
             Some(PlacementCost::estimate(Duration::from_micros(37), 28)),
         ),
-        (crate::OptimizationLevel::All, None),
+        (crate::PreparationOptions::Provider, None),
     ] {
         let report = planner.plan_for_session(
             &graph,
@@ -34128,10 +33503,7 @@ fn selected_device_cover_prices_only_reported_lowered_work() {
             &limits,
             Some(crate::placement::SessionRegionPlanning {
                 model_path: None,
-                preparation: crate::PreparationOptions {
-                    level,
-                    ..crate::PreparationOptions::DISABLED
-                },
+                preparation,
                 weights: &weights,
                 compare_unpinned_covers: true,
             }),

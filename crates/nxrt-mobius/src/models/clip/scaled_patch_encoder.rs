@@ -107,7 +107,7 @@ impl ScaledPatchEncoder {
         )?;
         let op = &mut graph.ops();
         let x = stem.forward(op, input)?;
-        let grid = stem.image_size.get() / stem.patch_size.get();
+        let grid = stem.image_size.get() / stem.patch_size;
         let x = self.forward(op, x, grid, stem.class_token.is_some())?;
         let patches = if stem.class_token.is_some() {
             op.onnx(

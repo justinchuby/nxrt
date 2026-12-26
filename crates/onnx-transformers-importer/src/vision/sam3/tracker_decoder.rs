@@ -312,7 +312,7 @@ fn import_image_masks(
     let levels: &[_; 3] = pyramid.levels.as_slice().try_into()
         .context("tracker pixel decoding requires exactly three pyramid levels ordered 4x, 2x, then 1x relative to the prompt grid")?;
     let image_shape = pyramid.tower.stem.image;
-    let patch_grid = image_shape[1] / pyramid.tower.stem.patch.get();
+    let patch_grid = image_shape[1] / pyramid.tower.stem.patch;
     let actual_sizes = levels
         .iter()
         .map(|level| Ok([level.output_side(patch_grid)?; 2]))

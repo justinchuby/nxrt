@@ -123,7 +123,6 @@ fn check_cases(device: DevicePreference, expected_device: DeviceId) {
             let mut session = InferenceSession::builder()
                 .model_bytes(model(case, opset))
                 .kernel_device(device.clone())
-                .option("optimization", "none")
                 .build()
                 .unwrap_or_else(|err| panic!("{label}: {err}"));
             assert_eq!(session.device_id(), expected_device, "{label}");

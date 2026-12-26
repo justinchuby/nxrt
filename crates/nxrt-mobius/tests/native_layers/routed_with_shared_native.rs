@@ -9,7 +9,7 @@ use nxrt_mobius::{
         Routing, SelectedNormalization,
     },
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use std::collections::BTreeMap;
 const H: usize = 3;
 const E: usize = 3;
@@ -316,8 +316,7 @@ fn case_with_vector(storage: DataType, vector: bool) {
                 graph.finish().unwrap(),
                 vec![KeyedWeightFile::safetensors(&path)],
             )
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let input = Tensor::from_f32(&[b, s, H], &input).unwrap();

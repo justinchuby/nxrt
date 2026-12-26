@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_glm_image_vq_encoder_checkpoint};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -117,8 +117,7 @@ fn glm_image_vq_matches_normalized_codes_and_loss_for_symbolic_latents() {
     for opt in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(imported.graph.clone(), imported.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", opt)
+            .execution_provider(crate::cpu_for_test(opt))
             .build()
             .unwrap();
         let names: Vec<_> = session.outputs().iter().map(|p| p.name.as_str()).collect();

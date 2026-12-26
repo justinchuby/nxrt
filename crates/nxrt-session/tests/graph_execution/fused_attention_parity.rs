@@ -5,9 +5,9 @@
 //! ONNX IR API), encodes it to ONNX bytes, and runs it through the production
 //! `nxrt-session` pipeline TWO ways:
 //!
-//! * `optimization="none"` — the unfused reference (`MatMul` + `Div` +
+//! * `CpuExecutionProvider::unfused()` — the reference (`MatMul` + `Div` +
 //!   optional `Add` + `Softmax` + `MatMul` standalone kernels);
-//! * `optimization="all"` — the full device-independent pipeline, which fuses
+//! * the default CPU pipeline, which fuses
 //!   the chain into a single `com.microsoft::FusedAttention` node backed by the
 //!   CPU kernel.
 //!
@@ -17,9 +17,6 @@
 //! standalone kernels, so any drift is only a few ULPs — AND that the `"all"`
 //! graph really fused: exactly one `FusedAttention` node and zero surviving
 //! standalone `Softmax` / score-`MatMul` / `Div` / mask-`Add` for the region.
-//!
-//! Nothing here special-cases any model: the graph is a generic fixture and
-//! `"optimization"` is a generic, model-agnostic option.
 
 use nxrt_ir::{DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape};
 use nxrt_loader::{Model, encode_model};
@@ -129,7 +126,7 @@ fn run_variant(masked: bool) {
     // (a) Unfused reference: standalone MatMul/Div/[Add]/Softmax/MatMul.
     let mut unfused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .expect("build unfused session");
     let unfused_out = unfused.run(&feeds).expect("run unfused");
@@ -137,7 +134,6 @@ fn run_variant(masked: bool) {
     // (b) Fused: the full pipeline emits a single FusedAttention.
     let mut fused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "all")
         .build()
         .expect("build fused session");
 

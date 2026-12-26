@@ -95,7 +95,7 @@ impl TowerConfig {
         let heads = c
             .num_attention_heads
             .unwrap_or(NonZeroUsize::new(16).unwrap());
-        let d = hidden / heads.get();
+        let d = hidden / heads;
         ensure!(
             hidden.is_multiple_of(heads.get())
                 && d != 0

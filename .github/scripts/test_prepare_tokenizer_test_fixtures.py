@@ -83,6 +83,30 @@ class FixturePreparationTests(unittest.TestCase):
             fixtures.prepare([self.entry], self.cache, self.output, self.opener)
         self.assertEqual((self.output / "small.txt").read_bytes(), b"unknown")
 
+    @mock.patch.object(fixtures.time, "sleep")
+    def test_transient_gateway_error_retries_the_same_pinned_url(self, sleep):
+        self.entry["name"] = "ggml-vocab-bert-bge.gguf"
+        url = f"https://raw.githubusercontent.com/ggml-org/llama.cpp/{fixtures.LLAMA_REVISION}/models/{self.entry['name']}"
+        self.opener.open.side_effect = [
+            urllib.error.HTTPError(url, 503, "unavailable", {}, None), Response(self.payload)
+        ]
+        fixtures.prepare([self.entry], self.cache, self.output, self.opener)
+        self.assertEqual(self.opener.open.call_args_list, [mock.call(url, timeout=45)] * 2)
+        sleep.assert_called_once_with(1)
+        self.assertEqual((self.output / self.entry["name"]).read_bytes(), self.payload)
+
+    @mock.patch.object(fixtures.time, "sleep")
+    def test_gateway_retries_stop_without_publishing(self, sleep):
+        self.opener.open.side_effect = [
+            urllib.error.HTTPError("https://huggingface.co/", code, "unavailable", {}, None)
+            for code in (502, 503, 504, 503)
+        ]
+        with self.assertRaisesRegex(RuntimeError, "503.*no auth or fallback"):
+            fixtures.prepare([self.entry], self.cache, self.output, self.opener)
+        self.assertEqual(sleep.call_args_list, [mock.call(1), mock.call(2), mock.call(4)])
+        self.assertEqual(list(self.cache.iterdir()), [])
+        self.assertEqual(list(self.output.iterdir()), [])
+
     def test_failed_access_has_no_auth_retry_or_fallback(self):
         for code in (401, 403):
             with self.subTest(code=code):

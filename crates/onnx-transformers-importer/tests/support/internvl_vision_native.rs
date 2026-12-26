@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_image_feature_checkpoint};
 use serde_json::json;
 use std::sync::Arc;
@@ -107,8 +107,7 @@ fn internvl_vision_keeps_cls_patch_positions_and_two_layer_scales() {
     let x = Tensor::from_f32(&[1, 3, 4, 4], &pixels).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph(m.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let y = session.run(&[("pixel_values", &x)]).unwrap();

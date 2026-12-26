@@ -276,8 +276,7 @@ fn run(dtype: DataType) {
     let (graph, foreign) = modules.graph(None);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     assert_execution(&mut session, &fixture);
@@ -321,8 +320,7 @@ fn run(dtype: DataType) {
     let store = Arc::clone(session.initializer_store());
     let mut sibling = InferenceSession::builder()
         .model_graph(second, Arc::clone(&store))
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     assert!(Arc::ptr_eq(
@@ -428,8 +426,7 @@ fn tiled_fp8_keeps_original_storage_and_applies_each_rectangular_scale_native() 
     }
     let mut native = InferenceSession::builder()
         .model_graph(graph, weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let x = Tensor::from_f32(&[1, 6], &[1., 2., 3., 4., 5., 6.]).unwrap();
@@ -563,7 +560,17 @@ fn linear_opset29_keeps_original_external_parameters_and_native_results() {
             let mut session = InferenceSession::builder()
                 .model_graph(graph.clone(), Arc::clone(&store))
                 .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(std::sync::Arc::new({
+                    let cpu = nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+                        Default::default(),
+                    )
+                    .unwrap();
+                    if optimization == "none" {
+                        cpu.without_optional_passes()
+                    } else {
+                        cpu
+                    }
+                }))
                 .build()
                 .unwrap();
             let outputs = session.run(&[("x", &input)]).unwrap();
@@ -655,7 +662,6 @@ fn functional_linear_preserves_orientation_and_symbolic_projection_shape() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(WeightStore::new()))
             .device(DevicePreference::Cpu)
-            .option("optimization", "all")
             .build()
             .unwrap();
         let result = session.run(&[("x", &x), ("w", &w)]).unwrap();
@@ -797,8 +803,7 @@ fn module_foreign_input_refuses_before_coarse_node_limit_then_native_retry() {
     fixture.write(&path);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(path)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let input = Tensor::from_f32(&[2, 2], &INPUT).unwrap();
@@ -853,8 +858,7 @@ fn unpacked_parameter_geometry_refuses_before_registration_then_native_retry() {
     fixture.write(&path);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(path)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let input = Tensor::from_f32(&[2, 2], &INPUT).unwrap();
@@ -1004,8 +1008,7 @@ fn original_activation_views(dtype: DataType) {
         );
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let x = Tensor::from_f32(&[2, 2], &INPUT).unwrap();
@@ -1250,8 +1253,7 @@ fn concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases() {
     fixture.write(&path);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let mut owner = None;
@@ -1359,8 +1361,7 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
     fixture.write(&path);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let mut owner = None;
@@ -1446,8 +1447,7 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
         graph.output("y", &y).unwrap();
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(graph.finish().unwrap(), Vec::<KeyedWeightFile>::new())
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         for batch in [1, 2] {
@@ -1522,8 +1522,7 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
     graph.output("y", &y).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph.finish().unwrap(), Vec::<KeyedWeightFile>::new())
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     for (batch, width, raw) in [

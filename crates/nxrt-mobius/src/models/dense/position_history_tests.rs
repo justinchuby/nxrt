@@ -138,7 +138,6 @@ fn prefix_window_dense_export_executes_attention_with_discontinuous_history() ->
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph.finish()?, vec![])
         .device(DevicePreference::Cpu)
-        .option("optimization", "none")
         .build()
         .unwrap();
     let run = |session: &mut InferenceSession, coordinates: &[i32], retained: &[f32]| {

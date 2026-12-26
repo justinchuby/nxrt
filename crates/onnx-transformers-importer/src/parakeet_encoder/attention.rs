@@ -58,7 +58,7 @@ pub(super) fn bind_attention(
         .head_dim
         .or_else(|| {
             if hidden.is_multiple_of(heads.get()) {
-                NonZeroUsize::new(hidden / heads.get())
+                NonZeroUsize::new(hidden / heads)
             } else {
                 None
             }

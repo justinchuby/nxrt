@@ -2,7 +2,7 @@ use super::{
     Admission, EPSILON, HEADS, HIDDEN, INTERMEDIATE, LAYERS, SourceTensor, Weights, gelu_exact,
     linear, norm, reference_blocks_with_layout, weights, write_mapped_checkpoint,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -250,8 +250,7 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
         for opt in ["none", "all"] {
             let mut runtime = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             assert_eq!(runtime.outputs()[0].name, "logits");
@@ -409,8 +408,7 @@ fn ijepa_returns_only_raster_tokens_and_classifies_their_final_mean() {
             assert!(graph.nodes().values().all(|n| n.is_default_domain()));
             let mut session = InferenceSession::builder()
                 .model_graph(graph.clone(), weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             assert_eq!(session.outputs()[0].name, name);
@@ -570,8 +568,7 @@ fn deit_keeps_both_positioned_prefix_rows_and_averages_distinct_teacher_heads() 
             ] {
                 let mut session = InferenceSession::builder()
                     .model_graph(graph, weights)
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", opt)
+                    .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
                 assert_eq!(session.outputs()[0].name, output);
@@ -680,8 +677,7 @@ fn vit_and_vit_msn_features_return_cls_and_raster_rows_without_pooling() {
         for opt in ["none", "all"] {
             let mut runtime = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             assert_eq!(runtime.outputs()[0].name, "hidden_states");

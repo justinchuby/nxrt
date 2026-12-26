@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_exaone45_merger_checkpoint, import_exaone45_patch_stem_checkpoint,
     import_exaone45_vision_checkpoint,
@@ -155,8 +155,7 @@ fn exaone45_vision_switches_segments_and_restores_processor_order() {
     let tensor1 = |v: &[i64]| Tensor::from_i64(&[v.len()], v).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph(m.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let output = session
@@ -285,8 +284,7 @@ fn exaone45_merger_reads_original_parent_shard_and_matches_bf16_arithmetic() {
     let expected = [0.91015625, 0.46875];
     let mut session = InferenceSession::builder()
         .model_graph(m.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let input = Tensor::from_raw(DataType::BFloat16, vec![2, 4, 2], &encode(&rows)).unwrap();
@@ -341,8 +339,7 @@ fn exaone45_merger_reads_original_parent_shard_and_matches_bf16_arithmetic() {
         .collect();
     let mut session = InferenceSession::builder()
         .model_graph(stem.graph, stem.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let input = Tensor::from_f32(&[2, 16], &pixels).unwrap();
