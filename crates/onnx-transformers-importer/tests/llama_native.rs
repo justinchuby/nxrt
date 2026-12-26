@@ -28,6 +28,8 @@ use std::{
 mod cohere_asr_v2_subsampler;
 #[path = "support/cohere_compass_native.rs"]
 mod cohere_compass;
+#[path = "support/dense_history.rs"]
+mod dense_history;
 #[path = "support/fun_asr_nano_native.rs"]
 mod fun_asr_nano;
 #[path = "support/learned_decoder_native.rs"]
@@ -1150,9 +1152,27 @@ fn assert_original(
     shards: usize,
     tied: bool,
 ) {
+    assert_windows(
+        &imported.weights,
+        expected,
+        windows,
+        admission,
+        shards,
+        tied,
+    );
+}
+
+fn assert_windows(
+    weights: &WeightStore,
+    expected: &[SourceTensor],
+    windows: &BTreeMap<String, (PathBuf, usize)>,
+    admission: &Admission,
+    shards: usize,
+    tied: bool,
+) {
     let mut maps = BTreeMap::<_, usize>::new();
     for tensor in expected {
-        let bound = imported.weights.named_initializer(&tensor.name);
+        let bound = weights.named_initializer(&tensor.name);
         if tied && tensor.name == HEAD_KEY {
             assert!(
                 bound.is_none(),
@@ -1172,8 +1192,8 @@ fn assert_original(
                 other => panic!("unexpected fixture dtype {other}"),
             }
         );
-        assert_eq!(imported.weights.bytes(weight).unwrap(), tensor.bytes);
-        let (id, offset, length) = imported.weights.external_mmap_provenance(weight).unwrap();
+        assert_eq!(weights.bytes(weight).unwrap(), tensor.bytes);
+        let (id, offset, length) = weights.external_mmap_provenance(weight).unwrap();
         let (expected_path, expected_offset) = &windows[&tensor.name];
         assert!(matches!(weight, WeightRef::External { path, .. } if path == expected_path));
         assert_eq!((offset, length), (*expected_offset, tensor.bytes.len()));
@@ -1200,6 +1220,14 @@ fn near(actual: &[f32], expected: &[f32], label: &str) {
             a.is_finite() && e.is_finite() && (a - e).abs() <= ATOL + RTOL * e.abs(),
             "{label}[{i}] Native={a} reference={e}"
         );
+    }
+}
+
+// Compare HF split-half RoPE keys in the scalar oracle's adjacent basis.
+fn adjacent_keys(values: &mut [f32]) {
+    for head in values.chunks_exact_mut(HEAD) {
+        let adjacent = [head[0], head[3], head[1], head[4], head[2], head[5]];
+        head.copy_from_slice(&adjacent);
     }
 }
 
@@ -1260,10 +1288,7 @@ fn check_trace(
                 // Feed back the unmodified cache. Only normalize the compared K basis.
                 cache.insert(name.replacen("present.", "past_key_values.", 1), out);
                 if hf_basis && name.ends_with(".key") {
-                    for head in values.chunks_exact_mut(HEAD) {
-                        let adjacent = [head[0], head[3], head[1], head[4], head[2], head[5]];
-                        head.copy_from_slice(&adjacent);
-                    }
+                    adjacent_keys(&mut values);
                 }
                 near(&values, expected, &name);
             } else {
@@ -1408,7 +1433,7 @@ fn paired_llama_matches_scalar_prefill_decode_and_both_cache_roles() {
                 .iter()
                 .filter(|(_, node)| node.op_type == "Gemm")
                 .count()
-                >= 7 * LAYERS + 1
+                > 7 * LAYERS
         );
         assert!(
             graph
@@ -1537,6 +1562,16 @@ fn paired_llama_matches_scalar_prefill_decode_and_both_cache_roles() {
     }
 }
 
+fn round_weights(fixture: &mut oracle::Fixture, dtype: &str) {
+    for weight in fixture.weights.values_mut().flatten() {
+        *weight = if dtype == "F16" {
+            half::f16::from_f32(*weight).to_f32()
+        } else {
+            half::bf16::from_f32(*weight).to_f32()
+        };
+    }
+}
+
 #[test]
 fn single_file_ties_keep_one_initializer_and_narrow_storage() {
     for (dtype, name, explicit) in [("F16", "float16", false), ("BF16", "bfloat16", true)] {
@@ -1550,13 +1585,7 @@ fn single_file_ties_keep_one_initializer_and_narrow_storage() {
         let mut fixture = fixture();
         fixture.weights.remove("output.weight");
         fixture.wire.retain(|(key, ..)| key != "output.weight");
-        for weight in fixture.weights.values_mut().flatten() {
-            *weight = if dtype == "F16" {
-                half::f16::from_f32(*weight).to_f32()
-            } else {
-                half::bf16::from_f32(*weight).to_f32()
-            };
-        }
+        round_weights(&mut fixture, dtype);
         let mut tensors = hf_tensors(&fixture, true, dtype);
         if explicit {
             let mut copy = tensors
@@ -4200,7 +4229,7 @@ fn llama3_reference_divisors() -> Vec<f32> {
     let wavelengths = (0..HEAD / 2)
         .map(|pair| std::f32::consts::TAU * 10000f32.powf(2. * pair as f32 / HEAD as f32))
         .collect::<Vec<_>>();
-    let divisors = wavelengths
+    wavelengths
         .into_iter()
         .map(|wavelength| {
             if wavelength < context / high {
@@ -4212,8 +4241,7 @@ fn llama3_reference_divisors() -> Vec<f32> {
                 (unchanged + (1. - unchanged) / stretch).recip()
             }
         })
-        .collect::<Vec<_>>();
-    divisors
+        .collect::<Vec<_>>()
 }
 
 fn llama3_scaling() -> Value {
