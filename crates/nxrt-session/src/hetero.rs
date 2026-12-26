@@ -6075,7 +6075,7 @@ pub fn classify_placement(
     classify_legalized_placement(graph, legalized, providers)
 }
 
-fn classify_legalized_placement(
+pub(super) fn classify_legalized_placement(
     graph: Graph,
     legalized: bool,
     providers: &[ProviderPlacement],
