@@ -14,7 +14,7 @@ use nxrt_mobius::{
     nn::{Activation, GatedMlp, LayerNorm, Linear, Mlp, RmsNorm},
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 const INPUT: [f32; 4] = [0.75, -1.25, -0.4, 0.9];
 const EPS: f32 = 0.0001;
@@ -334,6 +334,114 @@ fn run(dtype: DataType) {
     drop(store);
     assert_execution(&mut sibling, &fixture); // actual last session owner remains
 }
+#[test]
+fn tiled_fp8_keeps_original_storage_and_applies_each_rectangular_scale_native() {
+    use nxrt_mobius::nn::TiledFp8Weight;
+    let parameter = |name: &str, dtype, shape: &[usize]| {
+        Parameter::new(TensorBinding {
+            name: name.into(),
+            storage_dtype: dtype,
+            storage_shape: shape.to_vec(),
+            logical_shape: shape.to_vec(),
+            packed_format: None,
+        })
+    };
+    let weight = parameter("fp8", DataType::Float8E4M3FN, &[4, 6]);
+    let scale = parameter("tile_scale", DataType::Float32, &[2, 2]);
+    let tile = [2, 3].map(|n| NonZeroUsize::new(n).unwrap());
+    let bad = parameter("bad_scale", DataType::Float32, &[1, 4]);
+    let error = TiledFp8Weight::new(weight.clone(), bad, tile)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("row/column scale grid"));
+    let tiled = TiledFp8Weight::new(weight, scale, tile).unwrap();
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 16,
+        max_inline_bytes: 128,
+    });
+    let input = graph
+        .input("x", DataType::Float32, vec![1.into(), 6.into()])
+        .unwrap();
+    let op = &mut graph.ops();
+    let matrix = tiled.dequantize(op).unwrap();
+    let y = op.matmul_transposed_rhs(&input, &matrix).unwrap();
+    graph.output("w", &matrix).unwrap();
+    graph.output("y", &y).unwrap();
+    let graph = graph.finish().unwrap();
+    assert_eq!(graph.opset_import(""), Some(29));
+    let external = graph
+        .initializers()
+        .iter()
+        .filter(|(_, weight)| matches!(weight, WeightRef::Unresolved { .. }))
+        .map(|(&id, _)| graph.value(id).name.as_deref().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(external, ["fp8", "tile_scale"].into_iter().collect());
+
+    let fp8: [u8; 24] = [
+        0x38, 0x40, 0x30, 0xb8, 0x38, 0x00, 0x40, 0x30, 0x00, 0x38, 0xb8, 0x40, 0x30, 0xb8, 0x40,
+        0x40, 0x30, 0x38, 0x00, 0x38, 0xb8, 0x30, 0x40, 0xb8,
+    ];
+    let scales: [f32; 4] = [0.5, 3., 5., 0.125];
+    let scale_bytes = scales
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let header = serde_json::json!({
+        "fp8": {"dtype": "F8_E4M3", "shape": [4,6], "data_offsets": [0,24]},
+        "tile_scale": {"dtype": "F32", "shape": [2,2], "data_offsets": [24,40]}
+    });
+    let mut header = serde_json::to_vec(&header).unwrap();
+    header.resize(header.len().next_multiple_of(8), b' ');
+    let bytes = [
+        (header.len() as u64).to_le_bytes().as_slice(),
+        &header,
+        &fp8,
+        &scale_bytes,
+    ]
+    .concat();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tile.safetensors");
+    std::fs::write(&path, bytes).unwrap();
+    let (graph, weights) = bind_graph_keyed_weights(
+        graph,
+        &[KeyedWeightFile::safetensors(&path)],
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    for (name, expected) in [
+        ("fp8", fp8.as_slice()),
+        ("tile_scale", scale_bytes.as_slice()),
+    ] {
+        let w = weights.named_initializer(name).unwrap();
+        assert_eq!(weights.bytes(w.weight()).unwrap(), expected);
+    }
+    let mut native = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let x = Tensor::from_f32(&[1, 6], &[1., 2., 3., 4., 5., 6.]).unwrap();
+    let out = native.run(&[("x", &x)]).unwrap();
+    let expected = [
+        0.5, 1., 0.25, -3., 3., 0., 1., 0.25, 0., 3., -3., 6., 2.5, -5., 10., 0.25, 0.0625, 0.125,
+        0., 5., -5., 0.0625, 0.25, -0.125,
+    ];
+    assert_eq!(out[0].shape, [4, 6]);
+    assert_eq!(out[0].to_vec_f32(), expected);
+    let projected = expected
+        .chunks_exact(6)
+        .map(|row| {
+            row.iter()
+                .zip([1., 2., 3., 4., 5., 6.])
+                .map(|(w, x)| *w * x)
+                .sum::<f32>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(out[1].to_vec_f32(), projected);
+}
+
 #[test]
 fn linear_opset29_keeps_original_external_parameters_and_native_results() {
     let input = Tensor::from_f32(&[2, 3], &stateless_linear::INPUT).unwrap();

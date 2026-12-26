@@ -47,7 +47,7 @@ pub fn read_parameter(
     let binding = parameter.binding();
     if binding.storage_dtype == DataType::Float8E4M3FN && binding.packed_format.is_none() {
         return Err(invalid(format!(
-            "parameter {:?} uses Float8E4M3FN, supported only for selected-row lookup; use a supported projection or normalization storage type rather than widening the entire parameter",
+            "parameter {:?} uses Float8E4M3FN, which requires an explicit selected-row or tiled-scale read; use the original quantization layout instead of an ordinary dense parameter read",
             binding.name
         )));
     }
@@ -863,9 +863,11 @@ pub use mamba2::{
 };
 
 mod projection_views;
+mod tiled_fp8;
 pub use projection_views::{
     GroupedProjection, HeadwiseGateOutputs, HeadwiseGateProjection, split_last,
 };
+pub use tiled_fp8::TiledFp8Weight;
 
 mod ngram;
 pub use ngram::{NGramConfig, NGramInputs, NGramLookup, NGramOutputs};
