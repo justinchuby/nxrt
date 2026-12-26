@@ -1728,6 +1728,9 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
         import_step3p7_attention_readout_checkpoint,
     };
     use onnx_transformers_importer::{
+        import_step3p7_dense_block_checkpoint, import_step3p7_feed_forward_checkpoint,
+    };
+    use onnx_transformers_importer::{
         import_step3p7_qkv_checkpoint, import_step3p7_rotary_qkv_checkpoint,
     };
     let root = tempfile::tempdir().unwrap();
@@ -1737,6 +1740,7 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
             "num_hidden_layers":1, "head_dim":2, "layer_types":["sliding_attention"],
             "num_attention_heads":2, "num_attention_groups":1,
             "max_position_embeddings":8, "sliding_window":2, "use_head_wise_attn_gate":true,
+            "intermediate_size":1,
             "rope_theta":[10000], "partial_rotary_factors":[1.],
             "rope_scaling":{"rope_type":"llama3","original_max_position_embeddings":2,"low_freq_factor":1.,"high_freq_factor":4.,"factor":2.},
             "yarn_only_types":["full_attention"],
@@ -1762,7 +1766,7 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
         ("g_proj", vec![2, 2], vec![1., 0., 0., 1.]),
         ("o_proj", vec![2, 4], vec![1., 0., 1., 0., 0., 1., 0., -1.]),
     ];
-    let tensors: Vec<_> = source
+    let mut tensors: Vec<_> = source
         .iter()
         .map(|(key, shape, values)| SourceTensor {
             name: format!("model.layers.0.self_attn.{key}.weight"),
@@ -1771,6 +1775,20 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
             bytes: enc(values),
         })
         .collect();
+    for (role, shape, x) in [
+        ("input_layernorm.weight", vec![2], [0.25, -0.5]),
+        ("post_attention_layernorm.weight", vec![2], [-0.25, 0.5]),
+        ("mlp.gate_proj.weight", vec![1, 2], [1., 0.]),
+        ("mlp.up_proj.weight", vec![1, 2], [0., 1.]),
+        ("mlp.down_proj.weight", vec![2, 1], [0.5, -1.]),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("model.layers.0.{role}"),
+            shape,
+            dtype: "BF16",
+            bytes: enc(&x),
+        });
+    }
     write_checkpoint(root.path(), &cfg, &tensors, true);
     let m = import_step3p7_qkv_checkpoint(
         root.path(),
@@ -1854,6 +1872,24 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
         let (graph, groups) = combined.into_parts();
         assert_eq!(groups[0].ports.len(), 2);
         let mut combined = session(graph, weights, "none");
+        let (block, weights) = import_step3p7_dense_block_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            opts,
+            0,
+        )
+        .unwrap();
+        let (block, state) = block.into_parts();
+        assert_eq!(state[0].ports.len(), 2);
+        let mut block = session(block, weights, "none");
+        let ffn = import_step3p7_feed_forward_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            opts,
+            0,
+        )
+        .unwrap();
+        let mut ffn = session(ffn.graph, ffn.weights, "none");
         let mut context = session(context, Arc::new(WeightStore::new()), "none");
         let mut readout = session(readout.graph, readout.weights, "none");
         let rotated_2 = import_step3p7_rotary_qkv_checkpoint(
@@ -1866,6 +1902,17 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
         let mut rotate = session(rotated_2.graph, rotated_2.weights, "none");
         let mut key = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap();
         let mut value = key.clone();
+        let mut block_key = key.clone();
+        let mut block_value = key.clone();
+        let decode = |x: &Tensor| {
+            std::array::from_fn(|i| {
+                half::bf16::from_le_bytes([x.as_bytes()[i * 2], x.as_bytes()[i * 2 + 1]]).to_f32()
+            })
+        };
+        let norm = |x: [f32; 2], scale: [f32; 2]| {
+            let rms = ((x[0] * x[0] + x[1] * x[1]) * 0.5 + 1e-5).sqrt();
+            std::array::from_fn::<_, 2, _>(|i| round(x[i] / rms * (1. + scale[i])))
+        };
         for step in 0..3 {
             let pos = Tensor::from_i64(&[1, 1], &[step]).unwrap();
             let input = Tensor::from_raw(
@@ -1906,6 +1953,48 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
             assert_eq!(actual[2].as_bytes(), ctx[2].as_bytes());
             key = actual[1].clone();
             value = actual[2].clone();
+            let x = decode(&input);
+            let ai = Tensor::from_raw(
+                DataType::BFloat16,
+                vec![1, 1, 2],
+                &enc(&norm(x, [0.25, -0.5])),
+            )
+            .unwrap();
+            let block_kv = [
+                ("past_key_values.0.key", &block_key),
+                ("past_key_values.0.value", &block_value),
+            ];
+            let attn = combined
+                .run(&[
+                    ("hidden_states", &ai),
+                    ("position_ids", &pos),
+                    block_kv[0],
+                    block_kv[1],
+                ])
+                .unwrap();
+            let y = decode(&attn[0]);
+            let residual = std::array::from_fn(|i| round(x[i] + y[i]));
+            let fi = Tensor::from_raw(
+                DataType::BFloat16,
+                vec![1, 1, 2],
+                &enc(&norm(residual, [-0.25, 0.5])),
+            )
+            .unwrap();
+            let f = decode(&ffn.run(&[("hidden_states", &fi)]).unwrap()[0]);
+            let expected = std::array::from_fn::<_, 2, _>(|i| round(residual[i] + f[i]));
+            let out = block
+                .run(&[
+                    ("hidden_states", &input),
+                    ("position_ids", &pos),
+                    block_kv[0],
+                    block_kv[1],
+                ])
+                .unwrap();
+            assert_eq!(out[0].as_bytes(), enc(&expected));
+            assert_eq!(out[1].as_bytes(), attn[1].as_bytes());
+            assert_eq!(out[2].as_bytes(), attn[2].as_bytes());
+            block_key = out[1].clone();
+            block_value = out[2].clone();
         }
     }
 }
