@@ -20,7 +20,7 @@ impl StackSuccessor {
     pub(super) fn bind(self, graph: &mut GraphBuilder) -> Result<()> {
         match self {
             Self::Attention(past, next) => graph.kv_output(&past, &next),
-            Self::Conv(past, next) => graph.conv_history_output(&past, &next),
+            Self::Conv(past, next) => graph.tensor_conv_history_output(&past, &next),
         }
     }
 }

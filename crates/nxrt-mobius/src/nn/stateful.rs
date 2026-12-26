@@ -85,6 +85,15 @@ impl CausalDepthwiseConv {
     pub fn history_input(
         &self,
         graph: &mut GraphBuilder,
+        name: &str,
+        batch: Dim,
+    ) -> Result<ConvHistory> {
+        graph.conv_history_input(name, self.history_spec(batch)?)
+    }
+
+    pub fn tensor_history_input(
+        &self,
+        graph: &mut GraphBuilder,
         names: StateNames<'_>,
         batch: Dim,
     ) -> Result<ConvHistory> {

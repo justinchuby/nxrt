@@ -386,13 +386,13 @@ pub enum MambaCarry {
 }
 
 impl MambaCarry {
-    fn operands(&self) -> (&Value, &Value) {
+    fn operands(&self) -> Result<(&Value, &Value)> {
         match self {
             Self::Declared(state) => state.operands(),
             Self::Explicit {
                 convolution,
                 recurrent,
-            } => (convolution, recurrent),
+            } => Ok((convolution, recurrent)),
         }
     }
 
@@ -1812,7 +1812,7 @@ impl SequentialHybrid {
                     },
                     Carry::Delta(mamba),
                 ) => {
-                    let (convolution, recurrent) = mamba.operands();
+                    let (convolution, recurrent) = mamba.operands()?;
                     check(
                         convolution,
                         DataType::Float32,
@@ -1851,7 +1851,7 @@ impl SequentialHybrid {
                         &[Some(1), Some(kv_heads), None, Some(kv_width)],
                         "parallel past value",
                     )?;
-                    let (convolution, recurrent) = mamba.operands();
+                    let (convolution, recurrent) = mamba.operands()?;
                     check(
                         convolution,
                         DataType::Float32,
@@ -2177,7 +2177,7 @@ impl SequentialHybrid {
                     (Self::None, Carry::None) => Ok(()),
                     (Self::Kv(cache), Carry::Kv(next)) => graph.kv_output(&cache, &next),
                     (Self::ShortConv(past), Carry::ShortConv(Some(next))) => {
-                        graph.conv_history_output(&past, &next)
+                        graph.tensor_conv_history_output(&past, &next)
                     }
                     (Self::GatedDelta(past), Carry::GatedDelta(Some(next))) => {
                         graph.gated_delta_state_output(&past, &next)

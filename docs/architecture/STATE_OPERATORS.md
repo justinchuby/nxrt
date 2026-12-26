@@ -1361,8 +1361,8 @@ Concrete shapes must agree with all declared symbols.
 
 Batch, head counts, widths and query length must be positive. Masks
 are public inputs. Indexed banks and quantized caches use standard tensor
-paths. Forward recurrent cells, streaming windows and Philox streams use
-the [bundle contract](#fixed-tensor-bundles) with standard tensor export.
+paths. Linear attention, causal convolution, forward recurrent cells,
+streaming windows and Philox streams use the [bundle contract](#fixed-tensor-bundles) with standard tensor export.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
 
 ### Producers without a local reader
@@ -1480,6 +1480,74 @@ key that a later write would evict, split the step before that write or
 retain the earlier version. A mask cannot recover overwritten data.
 The [portable example](../../crates/nxrt-mobius/examples/state_kv.rs)
 exercises both modes with unequal per-lane positions.
+
+## Linear attention and causal convolution
+
+A causal filter needs the last raw samples. A linear attention layer needs
+its accumulated matrix. A hybrid step can consume both while preserving
+two independently typed versions. Bind them to one `StateSlots` handle
+when both must describe the same prefix.
+
+```text
+  history ── StateRead ─┐                  ┌─ StateReplace ─► suffix
+  raw chunk ───────────► CausalConvWithState
+                              │ filtered values
+                              ▼
+  Q, K, gates ─────────► LinearAttention ──── StateReplace ─► updated
+  matrix ─── StateRead ─┘     │
+                              └─ readout, optional trajectory
+
+  publish(suffix, updated) together after the caller accepts the step
+```
+
+|Graph input and output helpers|Bundle schema|Single field|
+|---|---|---|
+|`conv_history_input`, `conv_history_output`|`pkg.nxrt.causal_conv.bct.v1`|`history` [B,C,H] in chronological order|
+|`recurrent_state_input`, `recurrent_state_output`|`pkg.nxrt.linear_attention.bhkv.v1`|`matrix` [B,Hv,Dk,Dv]|
+
+Use the same batch symbol for both fields and the ordinary inputs.
+Supply initial tensors explicitly. Share the owner only across components
+that interpret the data alike. A matching shape cannot prove that two
+filters consume the same signal or two recurrences use the same weights.
+
+For a kernel of width K, H = dilation × (K − 1). After L samples,
+keep positions [L,L+H) of the old history followed by the raw chunk.
+Neither bias nor activation affects those samples. K=1 gives a
+zero-width field. L=0 retains both histories.
+
+The ONNX 29 node selects linear, gated, delta or gated-delta updates.
+The recurrence uses FP32 internally. Output and checkpoint dtypes may
+differ. Request the optional trajectory only when a consumer needs it.
+A zero cut keeps the input. Cut k > 0 selects matrix k−1 in the
+trajectory and the raw suffix at k. Without that evidence, replay from
+a retained checkpoint or decline the cut. A terminal matrix alone
+cannot identify the state at an earlier step.
+
+```rust,ignore
+let history = g.conv_history_input("samples", filter_spec)?;
+let matrix = g.recurrent_state_input("carry", matrix_spec)?;
+let mut op = g.ops();
+let (filtered, suffix) = op.causal_conv(&x, &history, &taps, bias, activation)?;
+let value = op.transpose(&filtered, &[0, 2, 1])?;
+let step = op.linear_attention(
+    LinearAttentionInputs { query, key, value: &value, update }, &matrix, options,
+)?;
+g.output("readout", &step.output)?;
+g.conv_history_output("suffix", &suffix)?;
+g.recurrent_state_output("updated", &step.next)?;
+let graph = g.finish()?;
+```
+
+The [Native CPU fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/sequence.rs)
+checks all four updates across a session handoff, cancellation, fork
+and restore. The [recovery example](../../crates/nxrt-mobius/examples/state_recovery.rs)
+projects the typed ports for a standard ONNX selector with per-lane cuts.
+The [waveform encoder](../../crates/nxrt-mobius/src/models/patch_audio_encoder.rs)
+uses one history per streaming filter. When a component explicitly
+requires named tensor feedback, use the `tensor_conv_history_*` and
+`tensor_recurrent_state_*` helpers with `StateNames` and finish the
+component with its feedback bindings. Both interfaces use the same
+operator math. Crossing their output APIs is an error.
 
 ## Forward recurrent state
 

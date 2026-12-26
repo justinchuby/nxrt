@@ -647,7 +647,7 @@ fn workflow_must_keep_authored_state_reuse_and_capabilities() {
             .input("x", DataType::Float32, static_shape([1, 1, 1]))
             .unwrap();
         let state = builder
-            .recurrent_state_input(
+            .tensor_recurrent_state_input(
                 StateNames {
                     group: "history",
                     input: "past",
@@ -682,7 +682,9 @@ fn workflow_must_keep_authored_state_reuse_and_capabilities() {
             )
             .unwrap();
         builder.output("out", &step.output).unwrap();
-        builder.recurrent_state_output(&state, &step.next).unwrap();
+        builder
+            .tensor_recurrent_state_output(&state, &step.next)
+            .unwrap();
         builder.finish_component().unwrap()
     };
     let component = build_component();

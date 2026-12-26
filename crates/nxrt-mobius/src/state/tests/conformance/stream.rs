@@ -38,7 +38,7 @@ fn graph(width: usize) -> Graph {
     let mut updates = Vec::new();
     for (port, dilation) in PORTS.iter().zip([1, 2]) {
         let history = g
-            .conv_history_input(
+            .tensor_conv_history_input(
                 names(port.slot, port.input, port.output),
                 ConvHistorySpec {
                     batch: 1.into(),
@@ -63,7 +63,7 @@ fn graph(width: usize) -> Graph {
     }
     g.output("signal", &signal).unwrap();
     for (old, new) in updates {
-        g.conv_history_output(&old, &new).unwrap();
+        g.tensor_conv_history_output(&old, &new).unwrap();
     }
     let (graph, groups) = g.finish_component().unwrap().into_parts();
     assert_eq!(groups.len(), 2);
