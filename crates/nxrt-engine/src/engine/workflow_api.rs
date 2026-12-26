@@ -854,6 +854,12 @@ impl Engine {
             .restore_session_checkpoint(session_id, checkpoint)
     }
 
+    /// Release state created with PipelineGenerateRequest::with_session_id.
+    /// Use close_session for a persistent session created by the engine.
+    pub fn forget_workflow_session(&mut self, session_id: &str) -> anyhow::Result<()> {
+        self.workflow_runtime().forget_session(session_id)
+    }
+
     /// Capture a workflow session checkpoint.
     pub fn checkpoint_workflow_session(
         &self,

@@ -150,6 +150,7 @@ assert_impl_all!(WorkflowPlan: Send, Sync);
 pub(crate) struct WorkerBackend {
     /// Component sessions and the package directory they were loaded from.
     pub(crate) models: WorkflowModels,
+    pub(crate) managed: Option<Box<RefCell<crate::managed::ManagedBackend>>>,
     /// Fused multi-component subgraphs, each owning its own `Arc<Session>`.
     /// Native (pure-Rust) component sessions, present only when the engine was
     /// built for `EngineDecodeBackend::Native`. The universal interpreter drives
@@ -169,6 +170,7 @@ impl WorkerBackend {
     ) -> Self {
         Self {
             models,
+            managed: None,
             native_components: native_components.map(Rc::new),
             thread_bound: PhantomData,
         }

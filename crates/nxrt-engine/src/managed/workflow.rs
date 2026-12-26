@@ -47,6 +47,11 @@ impl ManagedWorkflowState {
     }
 }
 
+enum Driver {
+    Explicit,
+    Engine,
+}
+
 impl ManagedWorkflow {
     /// Bind every invoked graph. Tensor-only sessions must be free of hidden
     /// semantic state. Explicit tensor carries stay with the interpreter.
@@ -57,12 +62,13 @@ impl ManagedWorkflow {
         allocator: HostTensorAllocator,
         scope: crate::ProcessorAllocationScope,
     ) -> Result<Self> {
-        let (w, compiled) = Self::prepare(view)?;
+        let (w, compiled) = Self::prepare(view, Driver::Explicit)?;
         Self::finish(w, compiled, sessions, tensors, allocator, scope, None)
     }
 
     fn prepare(
         view: WorkflowView<'_>,
+        driver: Driver,
     ) -> Result<(
         nxrt_metadata::WorkflowSpec,
         nxrt_metadata::lowering::CompiledWorkflow,
@@ -76,6 +82,19 @@ impl ManagedWorkflow {
             .map_err(anyhow::Error::msg)?;
         nxrt_metadata::validate_pipeline_spec(&spec)?;
         let w = spec.workflow;
+        let policies = pipeline::token_policy::declared_policies(&w)?;
+        for (id, component) in &w.components {
+            if matches!(component.implementation, ComponentImplementation::Binding) {
+                ensure!(
+                    policies.contains(id),
+                    "component {id} requires an unsupported binding, supply a graph or a registered token policy"
+                );
+                ensure!(
+                    matches!(driver, Driver::Engine),
+                    "component {id} delegates token selection, use Engine::from_workflow_package and generate"
+                );
+            }
+        }
         ensure!(
             w.effects.is_empty() && w.publication_mode == WorkflowPublicationMode::CommitOnly,
             "in-memory managed workflows require commit_only and no external effects"
@@ -201,13 +220,18 @@ impl ManagedWorkflow {
             ensure!(
                 matches!(
                     declaration.implementation,
-                    ComponentImplementation::Graph | ComponentImplementation::Onnx { .. }
+                    ComponentImplementation::Graph
+                        | ComponentImplementation::Onnx { .. }
+                        | ComponentImplementation::Binding
                 ) && !declaration.application_overridable
                     && declaration.effects.is_empty()
                     && declaration.cache_affects_state.is_empty()
                     && declaration.row_scope.is_none(),
-                "component {component} requires a fixed graph without hidden state, overrides or effects"
+                "component {component} requires a fixed graph or declared token policy without hidden state, overrides or effects"
             );
+            if matches!(declaration.implementation, ComponentImplementation::Binding) {
+                continue;
+            }
             let (expected, available) = signatures
                 .get(component)
                 .with_context(|| format!("missing executor for invoked component {component}"))?;
@@ -288,20 +312,11 @@ impl ManagedWorkflow {
         state: &mut ManagedWorkflowState,
         inputs: pipeline::PipelineTensors,
     ) -> Result<PipelineOutputs> {
-        self.run_tensors_controlled(state, inputs, crate::GenerationControl::new())
-    }
-
-    pub(super) fn run_tensors_controlled(
-        &mut self,
-        state: &mut ManagedWorkflowState,
-        inputs: pipeline::PipelineTensors,
-        control: crate::GenerationControl,
-    ) -> Result<PipelineOutputs> {
         let mut request = PipelineGenerateRequest::new(crate::GenerateRequest::new(
             crate::GeneratePrompt::TokenIds(Vec::new()),
         ));
         request.inputs = inputs;
-        self.run(state, request.with_generation_control(control))
+        self.run(state, request)
     }
 
     /// Execute one complete workflow turn. The state object selects the
@@ -321,7 +336,7 @@ impl ManagedWorkflow {
             tensors: &mut self.tensors,
             allocator: &self.allocator,
             frame: state.slots.clone(),
-            committed: &mut state.slots,
+            committed: Publication::Direct(&mut state.slots),
         };
         state
             .runtime
@@ -374,12 +389,63 @@ fn tensor_ports<'a>(
     Ok(names)
 }
 
+enum Publication<'a> {
+    Direct(&'a mut Arc<StateSlots>),
+    Session(Option<std::collections::hash_map::Entry<'a, String, Arc<StateSlots>>>),
+}
+
+/// Session storage for the ordinary interpreter. The host borrows a reserved
+/// entry for one turn. Only commit installs a new head, including on first use.
+pub(crate) struct ManagedBackend {
+    program: ManagedWorkflow,
+    histories: std::collections::HashMap<String, Arc<StateSlots>>,
+}
+
+impl ManagedBackend {
+    pub(crate) fn allocator(&self) -> HostTensorAllocator {
+        self.program.allocator.clone()
+    }
+
+    pub(crate) fn turn(&mut self, id: Option<&str>) -> Result<impl WorkflowNodeHost + '_> {
+        let frame = match id.and_then(|id| self.histories.get(id)) {
+            Some(head) => head.clone(),
+            None => Arc::new(self.program.graphs.initial_slots(&[])?),
+        };
+        let entry = if let Some(id) = id {
+            self.histories
+                .try_reserve(1)
+                .context("reserve workflow session history")?;
+            Some(self.histories.entry(id.to_owned()))
+        } else {
+            None
+        };
+        Ok(Host {
+            graphs: &mut self.program.graphs,
+            tensors: &mut self.program.tensors,
+            allocator: &self.program.allocator,
+            frame,
+            committed: Publication::Session(entry),
+        })
+    }
+
+    pub(crate) fn forget(&mut self, id: &str) {
+        self.histories.remove(id);
+    }
+
+    pub(crate) fn export_kv(&self, id: &str, slot: &str) -> Result<[Tensor; 2]> {
+        let slots = self.histories.get(id).with_context(|| {
+            format!("no committed history for session {id:?}, run a named turn first")
+        })?;
+        Ok(slots.get(slot)?.export()?)
+    }
+}
+
 struct Host<'a> {
     graphs: &'a mut ManagedComponents,
     tensors: &'a mut BTreeMap<String, InferenceSession>,
     allocator: &'a HostTensorAllocator,
     frame: Arc<StateSlots>,
-    committed: &'a mut Arc<StateSlots>,
+    committed: Publication<'a>,
 }
 
 impl WorkflowNodeHost for Host<'_> {
@@ -462,6 +528,13 @@ impl WorkflowNodeHost for Host<'_> {
     }
 
     fn commit_participants(&mut self) {
-        std::mem::swap(self.committed, &mut self.frame);
+        match &mut self.committed {
+            Publication::Direct(head) => std::mem::swap(*head, &mut self.frame),
+            Publication::Session(entry) => {
+                if let Some(entry) = entry.take() {
+                    entry.insert_entry(self.frame.clone());
+                }
+            }
+        }
     }
 }

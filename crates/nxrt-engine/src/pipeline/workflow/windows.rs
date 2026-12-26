@@ -553,6 +553,7 @@ fn window_wait_polls_cancellation_without_extra_checkpoints() {
     })
     .with_checkpoint(|_| panic!("waiting must not generate application checkpoints"));
     let mut host = ControlledWorkflowHost {
+        invocations: None,
         inner: &mut None,
         control: &control,
     };
