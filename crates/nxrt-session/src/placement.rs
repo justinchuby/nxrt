@@ -1513,12 +1513,11 @@ impl PlacementPlanner {
             plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
         let authored_host_pins = scope == SessionRegionScope::AuthoredHostPins;
         // Structural selectors can match nodes introduced by expansion.
-        let host_function_source = !unprepared_source
-            && hard.pins_use_source_node_ids()
-            && crate::hetero::is_flat_host_region_source(&source);
-        let can_fork_for_function_pin = host_function_source
+        let function_source_with_exact_pins = !unprepared_source && hard.pins_use_source_node_ids();
+        let can_fork_for_function_pin = function_source_with_exact_pins
             && (authored_host_pins
                 || context.preparation.conversion == crate::OpsetConversionPolicy::Auto)
+            && source.subgraphs().is_empty()
             && crate::hetero::is_unprepared_region_source(&source)
             && providers.iter().all(|slot| {
                 slot.provider.device_id().is_host_accessible()
@@ -1600,6 +1599,11 @@ impl PlacementPlanner {
                             && compile_only_host_compiler(candidate.provider.as_ref())
                     })
             });
+        // The pinned-call route can also admit independent custom operators:
+        // their providers still must prove each closed cut on this source.
+        let host_function_source = function_pin_requires_cover
+            || (function_source_with_exact_pins
+                && crate::hetero::is_flat_host_region_source(&source));
         let pin_requires_cover = function_pin_requires_cover
             || (unprepared_source
                 && !whole_only
