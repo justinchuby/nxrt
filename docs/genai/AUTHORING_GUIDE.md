@@ -140,9 +140,34 @@ slot_groups:
   only if every group allows branching. Dropping a bundle releases its pins.
 - Workflow lowering orders each access on `state:<slot>`. A read advances the
   ordering token while the published state version stays unchanged.
-  The tensor workflow runner rejects these slots. Direct execution currently
-  supports native KV graphs and excludes mixed tensor state, external effects,
-  component caching, required retention, checkpoint and extension services.
+  The tensor-only runner rejects opaque slots. Direct `ManagedComponents`
+  invocation supports native KV graphs and excludes workflow tensor state,
+  external effects, component caching, required retention, checkpoint and
+  extension services.
+
+### Tensor carries and opaque slots in one workflow
+
+Use `ManagedWorkflow` for an authored loop with both kinds of state. An
+ordinary tensor branch output names one source per arm. Each written opaque
+slot joins its own ordering tokens. A skipped write forwards the incoming
+token. A branch cannot read a value defined only inside its sibling.
+
+Consider a loop that adds a delta to a tensor and appends the result to two
+histories. Another arm just returns the delta as the next tensor. Starting
+with zero, two additions of 1 create the history `[1, 2]`. Fork here. On the
+parent, select the second arm with delta 10. Both histories still contain
+`[1, 2]`. The next turn adds 2 twice.
+
+| Tensor lifetime | Parent history | Fork history |
+| --- | --- | --- |
+| Session | `[1, 2, 12, 14]` | `[1, 2, 4, 6]` |
+| Invocation | `[1, 2, 2, 4]` | `[1, 2, 2, 4]` |
+
+The session carry remembers 10 on the parent and 2 on the fork. The invocation
+carry starts each turn at zero. The opaque histories live with their bundles.
+Cancelling at either branch join publishes neither the pending tensor nor
+the private writes. Dropping the parent leaves the fork usable. See the
+[executable example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/branch.rs).
 
 The compiled state plan exposes `tensor_group`, `tensor_groups` and
 `opaque_slots`. Use `recovery_groups` for the directed closure of a requested
