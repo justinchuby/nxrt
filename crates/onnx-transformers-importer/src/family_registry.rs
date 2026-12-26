@@ -109,6 +109,7 @@ impl FamilyRegistration {
 }
 
 pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
+    crate::cohere_compass_text::REGISTRATION,
     crate::voxtral::REGISTRATION,
     crate::voxtral::REALTIME_REGISTRATION,
     FamilyRegistration::new("albert").with_encoder(albert::prepare, true),

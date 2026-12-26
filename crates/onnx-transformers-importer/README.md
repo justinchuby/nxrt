@@ -703,6 +703,14 @@ tower for a parent or standalone checkpoint. Feed flattened Float32
 `deepstack_features.N` in configured tap order. The graph takes prepared
 patches, not raw images, and does not run the text decoder.
 
+`import_cohere_compass_text_checkpoint` imports plain text decoding from
+the original Compass parent; standalone `cohere_compass_text` also
+works through `import_checkpoint`. Pass ordinary text positions. Full
+and sliding attention follow their configured default RoPE or explicit
+NoPE independently, with typed KV feedback. Image tokens, distinct
+multimodal positions, and DeepStack residual injection are not supported
+by this text-only route.
+
 `import_cohere_compass_patch_stem_checkpoint` imports the biased Compass
 Conv3d stem from a North Micro Vision parent or standalone vision
 checkpoint with scalar patch geometry. Feed Float32 flattened complete
