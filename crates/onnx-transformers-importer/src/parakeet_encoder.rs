@@ -14,6 +14,9 @@ use nxrt_mobius::nn::Activation;
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
+mod attention;
+pub use attention::import_parakeet_attention_checkpoint;
+
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("parakeet_tdt")
     .with_explicit_component("import_parakeet_subsampler_checkpoint");
 
