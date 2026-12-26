@@ -16,8 +16,10 @@ use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 mod attention;
 mod encoder;
+mod tdt;
 pub use attention::import_parakeet_attention_checkpoint;
 pub use encoder::import_parakeet_encoder_checkpoint;
+pub use tdt::{ImportedParakeetTdtStep, import_parakeet_tdt_step_checkpoint};
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("parakeet_tdt")
     .with_explicit_component("import_parakeet_encoder_checkpoint");

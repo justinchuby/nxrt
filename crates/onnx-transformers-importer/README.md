@@ -708,7 +708,14 @@ relative-attention branch. Pass already normalized `hidden_states`
 `import_parakeet_encoder_checkpoint` composes the Float32 TDT subsampler,
 relative attention, and Macaron Conformer blocks. It accepts the same mel
 inputs as the subsampler and returns `last_hidden_state` plus the reduced
-Int32 `output_attention_mask`. The TDT predictor and joint network are separate.
+Int32 `output_attention_mask`.
+`import_parakeet_tdt_step_checkpoint` imports the separate predictor/joint
+graph. Feed one Float32 `encoder_frame` `[batch, 1, encoder_width]` and
+one Int64 `decoder_input_ids` token per lane. Initialize the declared state
+before the first step and replay its projected prediction and atomic H/C
+successors. The first blank runs the predictor; later blanks keep the
+cached state. `logits` place vocabulary lanes before configured duration
+lanes; the caller owns token selection and frame advancement.
 
 `import_omniasr_audio_checkpoint` imports the Float32 waveform tower from the
 original OmniASR CTC parent. Pass normalized mono `input_values` shaped
