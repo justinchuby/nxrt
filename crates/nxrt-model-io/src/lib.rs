@@ -38,6 +38,7 @@ pub use value::{ForeignTensorStorage, Value};
 mod placement;
 pub use placement::{AllocatorType, MemoryPlacement, MemoryType, TensorPlacement};
 pub mod decode_contract;
+mod input_artifacts;
 pub mod io_roles;
 pub mod model_assets;
 mod package_members;

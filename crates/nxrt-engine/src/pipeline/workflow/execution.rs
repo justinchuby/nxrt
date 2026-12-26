@@ -2376,6 +2376,15 @@ impl WorkflowRuntime {
         // declared default to go back to.
         let mut from_literal = std::collections::BTreeMap::new();
         for (name, input) in &workflow.inputs {
+            if matches!(input.source, WorkflowInputSource::Artifact { .. }) {
+                anyhow::ensure!(
+                    !runtime_managed_seeds.contains(name) && !host_supplied.contains(name),
+                    "workflow input '{name}' cannot have both a host owner and an artifact, choose one source"
+                );
+                if provided.contains_key(name) {
+                    super::check_artifact_override(name, input)?;
+                }
+            }
             let supplied = provided.remove(name).or_else(|| match &input.source {
                 WorkflowInputSource::Application { name } => provided.remove(name),
                 _ => None,
@@ -2436,11 +2445,8 @@ impl WorkflowRuntime {
                             })
                             .transpose()?
                     }
-                    WorkflowInputSource::Artifact { path } => {
-                        anyhow::bail!(
-                            "workflow input '{name}' requires artifact binding '{path}', which \
-                             is not a tensor request input"
-                        )
+                    WorkflowInputSource::Artifact { .. } => {
+                        Some(self.models().assets.artifact_input(name)?)
                     }
                 }
             };

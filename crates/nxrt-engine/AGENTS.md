@@ -4,6 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 
+- Bind admitted tensor assets through the ordinary workflow input path. Apply declared substitution rights at request binding and prepared-plan updates.
 - Move an inspected managed workflow package into its execution thread with the original load limits and pinned archive source. Keep physical history capacity independent of sampling controls.
 - Bind opaque graph invocations into the common generation workflow. Share the interpreter, token policy, output validation and commit boundary.
 - Open a selected package program with caller-provided Native resources. Share immutable package assets across managed workers and validate tensor and opaque ports before dispatch.

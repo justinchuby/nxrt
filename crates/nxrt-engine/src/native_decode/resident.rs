@@ -1285,7 +1285,11 @@ mod tests {
         let Err(error) = decoder.resident_next_logits(&mut next, &[8]) else {
             anyhow::bail!("the shared compiled partition accepted generation after a failed fence");
         };
-        assert!(format!("{error:#}").contains("quarantined"), "{error:#}");
+        let reason = format!("{error:#}").to_ascii_lowercase();
+        assert!(
+            reason.contains("quarantined") && reason.contains("no completion receipt"),
+            "{error:#}"
+        );
         assert_eq!(decoder.current_len(), 1);
         assert!(!prior());
         Ok(())

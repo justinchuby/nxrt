@@ -286,32 +286,38 @@ mod tests {
     fn json_discovery_refuses_duplicate_unknown_nonfinite_geometry_and_quota_then_retries() {
         let root = tempfile::tempdir().unwrap();
         let artifact = artifact();
-        for (bytes, expected) in [
+        let cases: &[(&str, &[&str])] = &[
             (
                 r#"{"targets":{"x":{"a":[1,2],"b":[1,2]},"x":{"a":[1,2],"b":[1,2]}}}"#,
-                "more than once",
+                &["more than once"],
             ),
             (
                 r#"{"targets":{"x":{"a":[1,2],"b":[1,2],"dora":true}}}"#,
-                "unknown field",
+                &["unknown field"],
             ),
+            // serde_json can reject f32 overflow during parsing or deliver
+            // infinity to the finite-element visitor, depending on features.
             (
                 r#"{"targets":{"x":{"a":[1e100,2],"b":[1,2]}}}"#,
-                "nonfinite",
+                &["nonfinite", "number out of range"],
             ),
             (
                 r#"{"targets":{"x":{"a":[1,2,3],"b":[1,2]}}}"#,
-                "do not prove",
+                &["do not prove"],
             ),
-            (r#"{"targets":{}}"#, "no target pairs"),
-        ] {
+            (r#"{"targets":{}}"#, &["no target pairs"]),
+        ];
+        for &(bytes, expected) in cases {
             std::fs::write(root.path().join("factors.json"), bytes).unwrap();
             let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
             let error = match inspect_source(root.path(), &artifact.weights[0], &artifact, &books) {
                 Err(error) => format!("{error:#}"),
                 Ok(_) => panic!("invalid JSON source accepted"),
             };
-            assert!(error.contains(expected), "{error}");
+            assert!(
+                expected.iter().any(|reason| error.contains(reason)),
+                "{error}"
+            );
             assert_eq!(books.used(Tier::Host), 0);
         }
         let bytes = r#"{"targets":{"x":{"a":[1,2],"b":[1,2]}}}"#;
