@@ -1,30 +1,32 @@
 use super::*;
 use std::num::NonZeroUsize;
 
-/// Caller-declared feedback. Port IDs are local to the given graph, in K,V
-/// order. The bound comes from the caller, never from a tensor name.
+/// Caller-declared tensor bank. Port IDs are graph-local, in K,V order.
+/// The bound comes from the caller, never from a tensor name.
 #[derive(Clone, Copy, Debug)]
-pub struct KvFeedback {
+pub struct KvBinding {
     pub past: Pair,
-    pub present: Pair,
+    /// None requires a proven read of this bank and no logical update.
+    /// Some requires a proven successor, even for a write-only producer.
+    pub present: Option<Pair>,
     pub capacity: NonZeroUsize,
 }
 
-/// Prove all requested feedback groups in one traversal. A miss on any
+/// Prove all requested banks in one traversal. A miss on any
 /// binding declines the whole request. Reader fan-out, sibling writes and
 /// old-version reads are allowed. Unrelated tensor users retain their IDs.
-pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
-    if feedback.is_empty() || uses_state_domain(g) {
+pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
+    if bindings.is_empty() || uses_state_domain(g) {
         return None;
     }
     require_scope(g).ok()?;
     let mut versions = Versions::default();
     let mut ports = HashSet::new();
-    for &KvFeedback {
+    for &KvBinding {
         past,
         present,
         capacity,
-    } in feedback
+    } in bindings
     {
         if capacity.get() > i64::MAX as usize
             || !past
@@ -32,9 +34,13 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
                 .all(|&id| g.try_value(id).is_some_and(|v| v.is_graph_input()) && ports.insert(id))
             || !present
                 .iter()
+                .flatten()
                 .all(|&id| g.try_value(id).is_some_and(|v| v.is_graph_output()) && ports.insert(id))
         {
             return None;
+        }
+        if present.is_none() {
+            versions.read_only.insert(past, false);
         }
         versions.roots.insert(past, past);
         versions.ops.push(KvOp::Import {
@@ -47,12 +53,12 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
     let order = g.topological_order().ok()?;
     // A masked read of the old bank may precede its first write. Establish
     // fixed bank lineage from the declared outputs before visiting readers.
-    for f in feedback {
+    for present in bindings.iter().filter_map(|b| b.present) {
         if matches!(
-            paired_write(g, f.present),
+            paired_write(g, present),
             Some((_, _, _, KvWrite::Indexed { .. }))
         ) {
-            versions.resolve(g, f.present)?;
+            versions.resolve(g, present)?;
         }
     }
     for id in order {
@@ -97,6 +103,9 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
         if tail.len() > 1 || !full_attention(n) || producer(g, *output, "Attention").ok()? != id {
             return None;
         }
+        if let Some(seen) = versions.read_only.get_mut(&state) {
+            *seen = true;
+        }
         versions.ops.push(KvOp::Attention {
             state: KvSource::Tensors(state),
             query: *query,
@@ -104,10 +113,15 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
             output: *output,
         });
     }
+    if versions.read_only.values().any(|seen| !seen) {
+        return None;
+    }
     // The public successor is an observable result in its own right. It
     // need not feed Attention in this invocation (e.g. a cache producer).
-    for f in feedback {
-        if !versions.resolve(g, f.present)? || versions.roots[&f.present] != f.past {
+    for binding in bindings {
+        if let Some(next) = binding.present
+            && (!versions.resolve(g, next)? || versions.roots[&next] != binding.past)
+        {
             return None;
         }
     }
@@ -117,6 +131,8 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
 #[derive(Default)]
 struct Versions {
     roots: HashMap<Pair, Pair>,
+    // Membership forbids updates. The bit records a direct proven reader.
+    read_only: HashMap<Pair, bool>,
     projected: HashSet<ValueId>,
     indexed: HashSet<Pair>,
     ops: Vec<KvOp<KvSource>>,
@@ -124,6 +140,9 @@ struct Versions {
 
 impl Versions {
     fn update(&mut self, past: Pair, step: Pair, next: Pair, write: KvWrite) -> Option<()> {
+        if self.read_only.contains_key(&past) {
+            return None;
+        }
         // A single tensor projection cannot belong to two logical versions.
         if !next.iter().all(|&id| self.projected.insert(id)) {
             return None;

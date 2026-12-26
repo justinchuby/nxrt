@@ -312,10 +312,10 @@ fn guarded_session_rejects_invalid_bindings_and_retries_from_same_parent() -> Re
     Ok(())
 }
 
-fn feedback(g: &Graph) -> nxrt_ir::state::KvFeedback {
-    nxrt_ir::state::KvFeedback {
+fn feedback(g: &Graph) -> nxrt_ir::state::KvBinding {
+    nxrt_ir::state::KvBinding {
         past: g.inputs()[..2].try_into().unwrap(),
-        present: g.outputs()[g.outputs().len() - 2..].try_into().unwrap(),
+        present: Some(g.outputs()[g.outputs().len() - 2..].try_into().unwrap()),
         capacity: NonZeroUsize::new(CAP).unwrap(),
     }
 }
@@ -330,9 +330,9 @@ fn portable_recognition_is_structural_and_never_rewrites_on_miss() -> Result<()>
     let plan = recognize_kv(&g, &[binding]).unwrap();
     assert_eq!(plan.operations().len(), 6);
     let mut swapped = binding;
-    swapped.present.swap(0, 1);
+    swapped.present.as_mut().unwrap().swap(0, 1);
     assert!(recognize_kv(&g, &[swapped]).is_none());
-    let id = g.value(binding.present[0]).producer().unwrap();
+    let id = g.value(binding.present.unwrap()[0]).producer().unwrap();
     g.node_mut(id)
         .attributes_mut()
         .insert("axis".into(), nxrt_ir::Attribute::Int(1));
@@ -343,7 +343,7 @@ fn portable_recognition_is_structural_and_never_rewrites_on_miss() -> Result<()>
     g.node_mut(id)
         .attributes_mut()
         .insert("axis".into(), nxrt_ir::Attribute::Int(2));
-    let reader = *g.consumers(binding.present[0]).first().unwrap();
+    let reader = *g.consumers(binding.present.unwrap()[0]).first().unwrap();
     g.node_mut(reader)
         .attributes_mut()
         .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
@@ -436,7 +436,7 @@ fn attention_past_present_is_one_append_and_one_read_only_when_equivalent() -> R
     }
     let mut graph = g.finish()?;
     let binding = feedback(&graph);
-    let id = graph.value(binding.present[0]).producer().unwrap();
+    let id = graph.value(binding.present.unwrap()[0]).producer().unwrap();
     graph
         .node_mut(id)
         .attributes_mut()
@@ -471,7 +471,10 @@ fn attention_past_present_is_one_append_and_one_read_only_when_equivalent() -> R
 #[test]
 fn ordinary_session_rejects_retired_state_revision() -> Result<()> {
     let mut graph = branch_graph(false)?;
-    let id = graph.value(feedback(&graph).present[0]).producer().unwrap();
+    let id = graph
+        .value(feedback(&graph).present.unwrap()[0])
+        .producer()
+        .unwrap();
     graph.set_opset_import(nxrt_ir::state::DOMAIN, 1);
     graph.node_mut(id).set_domain(nxrt_ir::state::DOMAIN);
     graph.node_mut(id).set_version(Some(1));
@@ -511,7 +514,7 @@ fn reject_lossy_session_overrides() -> Result<()> {
 
 #[test]
 fn all_declared_groups_must_match_their_own_parent_and_capacity() -> Result<()> {
-    use nxrt_ir::state::{KvFeedback, recognize_kv};
+    use nxrt_ir::state::{KvBinding, recognize_kv};
     let graph = || -> Result<Graph> {
         let mut g = builder();
         let p = g.symbol("a_len")?;
@@ -541,9 +544,9 @@ fn all_declared_groups_must_match_their_own_parent_and_capacity() -> Result<()> 
         Ok(g.finish_component()?.into_parts().0)
     };
     let portable = graph()?;
-    let pair = |i: usize, capacity| KvFeedback {
+    let pair = |i: usize, capacity| KvBinding {
         past: portable.inputs()[i..i + 2].try_into().unwrap(),
-        present: portable.outputs()[i + 2..i + 4].try_into().unwrap(),
+        present: Some(portable.outputs()[i + 2..i + 4].try_into().unwrap()),
         capacity: NonZeroUsize::new(capacity).unwrap(),
     };
     let a = pair(0, 8);
@@ -555,7 +558,7 @@ fn all_declared_groups_must_match_their_own_parent_and_capacity() -> Result<()> 
             &portable,
             &[
                 a,
-                KvFeedback {
+                KvBinding {
                     present: a.present,
                     ..b
                 }
@@ -567,11 +570,11 @@ fn all_declared_groups_must_match_their_own_parent_and_capacity() -> Result<()> 
         recognize_kv(
             &portable,
             &[
-                KvFeedback {
+                KvBinding {
                     present: b.present,
                     ..a
                 },
-                KvFeedback {
+                KvBinding {
                     present: a.present,
                     ..b
                 }
@@ -665,7 +668,10 @@ fn feedback_proves_every_append_even_without_an_attention_reader() -> Result<()>
             assert!(run(6).is_ok());
         }
         // The outer pair still looks valid when an inner append is wrong.
-        let last = graph.value(feedback[0].present[1]).producer().unwrap();
+        let last = graph
+            .value(feedback[0].present.unwrap()[1])
+            .producer()
+            .unwrap();
         let mid = graph.node(last).inputs()[0].unwrap();
         let first = graph.value(mid).producer().unwrap();
         graph

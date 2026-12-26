@@ -16,10 +16,10 @@ use nxrt_session::{InferenceSession, Tensor};
 use std::{num::NonZeroUsize, sync::Arc};
 
 // The test graph ABI declares two past ports and two exports after both reads.
-fn fixture_binding(g: &nxrt_ir::Graph, capacity: usize) -> nxrt_ir::state::KvFeedback {
-    nxrt_ir::state::KvFeedback {
+fn fixture_binding(g: &nxrt_ir::Graph, capacity: usize) -> nxrt_ir::state::KvBinding {
+    nxrt_ir::state::KvBinding {
         past: g.inputs()[..2].try_into().unwrap(),
-        present: g.outputs()[2..4].try_into().unwrap(),
+        present: Some(g.outputs()[2..4].try_into().unwrap()),
         capacity: capacity.try_into().unwrap(),
     }
 }
@@ -148,9 +148,9 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
     let next = g.outputs()[2];
     let lowered = nxrt_ir::state::lower_kv(g, &[binding]).map_err(anyhow::Error::msg)?;
     let g = lowered.graph;
-    let feedback = nxrt_ir::state::KvFeedback {
+    let feedback = nxrt_ir::state::KvBinding {
         past: lowered.ports[&binding.input],
-        present: lowered.ports[&next],
+        present: Some(lowered.ports[&next]),
         capacity: binding.capacity,
     };
     let [pk_name, pv_name] = feedback.past.map(|id| g.value(id).name.clone().unwrap());

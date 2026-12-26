@@ -262,9 +262,9 @@ fn indexed_writes_roundtrip_and_guard_each_lane_on_every_call() -> Result<()> {
         let feedback = portable.kv_feedback()?;
         assert_eq!(feedback.len(), 1);
         assert_eq!(feedback[0].capacity.get(), 3);
-        let binding = nxrt_ir::state::KvFeedback {
+        let binding = nxrt_ir::state::KvBinding {
             past: loaded.inputs()[..2].try_into().unwrap(),
-            present: loaded.outputs().try_into().unwrap(),
+            present: Some(loaded.outputs().try_into().unwrap()),
             capacity: feedback[0].capacity,
         };
         assert!(KvRowRegion::probe(&loaded, binding).is_none());
@@ -326,7 +326,10 @@ fn indexed_recognition_requires_exact_paired_writes_and_a_full_bank() -> Result<
         panic!("one bank")
     };
     let graph = portable.graph();
-    let [a, b] = f.present.map(|id| graph.value(id).producer().unwrap());
+    let [a, b] = f
+        .present
+        .unwrap()
+        .map(|id| graph.value(id).producer().unwrap());
     let mut canonical = graph.clone();
     canonical.node_mut(a).attributes_mut().clear();
     canonical
@@ -338,7 +341,7 @@ fn indexed_recognition_requires_exact_paired_writes_and_a_full_bank() -> Result<
         assert!(
             recognize_kv(
                 graph,
-                &[nxrt_ir::state::KvFeedback {
+                &[nxrt_ir::state::KvBinding {
                     capacity: nz(capacity),
                     ..f
                 }]

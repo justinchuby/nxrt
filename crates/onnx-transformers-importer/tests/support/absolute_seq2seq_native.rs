@@ -840,7 +840,7 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
             Some(format!("past_key_values.0.{role}").as_str()),
         );
         assert_eq!(
-            graph.value(pair.present[lane]).name.as_deref(),
+            graph.value(pair.present.unwrap()[lane]).name.as_deref(),
             Some(format!("present.0.{role}").as_str()),
         );
     }

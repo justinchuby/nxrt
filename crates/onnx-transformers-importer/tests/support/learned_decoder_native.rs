@@ -446,7 +446,7 @@ fn bert_generation_normalizes_summed_embeddings_and_preserves_cached_causal_outp
                     Some(format!("past_key_values.{i}.{role}").as_str())
                 );
                 assert_eq!(
-                    graph.value(pair.present[lane]).name.as_deref(),
+                    graph.value(pair.present.unwrap()[lane]).name.as_deref(),
                     Some(format!("present.{i}.{role}").as_str())
                 );
             }
