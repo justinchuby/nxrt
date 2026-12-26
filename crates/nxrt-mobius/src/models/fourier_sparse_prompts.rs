@@ -39,6 +39,31 @@ impl FourierSparsePrompts {
         graph: &mut GraphBuilder,
         prompts: SparsePrompts,
     ) -> Result<[Value; 2]> {
+        let sparse = self.sparse_inputs(graph, prompts)?;
+        let grid = i64::try_from(self.grid_side)
+            .ok()
+            .filter(|&side| side > 0)
+            .ok_or_else(|| {
+                MobiusError::InvalidArgument(
+                    "Fourier prompts require a positive Int64 image grid".into(),
+                )
+            })?;
+        let width = i64::try_from(self.width).map_err(|_| {
+            MobiusError::InvalidArgument("Fourier prompt width must fit ONNX Int64".into())
+        })?;
+        let mut op = graph.ops();
+        let shape = Self::batch_shape(&mut op, &sparse, &[width, grid, grid])?;
+        let no_mask = read_parameter(&mut op, &self.no_mask, DataType::Float32)?;
+        let no_mask = op.reshape_to(&no_mask, &[1, width, 1, 1])?;
+        let dense = op.onnx("Expand", &[(&no_mask).into(), (&shape).into()], &[])?;
+        Ok([sparse, dense])
+    }
+
+    pub(super) fn sparse_inputs(
+        &self,
+        graph: &mut GraphBuilder,
+        prompts: SparsePrompts,
+    ) -> Result<Value> {
         let dim = |n| {
             i64::try_from(n).ok().filter(|&v| v > 0).ok_or_else(|| {
                 MobiusError::InvalidArgument(
@@ -47,8 +72,7 @@ impl FourierSparsePrompts {
                 )
             })
         };
-        let grid = dim(self.grid_side)?;
-        let width = dim(self.width)?;
+        dim(self.width)?;
         dim(self.image_side)?;
         let batch = graph.symbol("batch")?;
         let sets = graph.symbol("prompt_sets")?;
@@ -119,26 +143,35 @@ impl FourierSparsePrompts {
             ))?;
             parts.push(self.embed(&mut op, &corners, &labels, &matrix, &table, &missing)?);
         }
-        let sparse = if parts.len() == 1 {
-            parts.remove(0)
+        if parts.len() == 1 {
+            Ok(parts.remove(0))
         } else {
             op.onnx(
                 "Concat",
                 &parts.iter().map(Input::from).collect::<Vec<_>>(),
                 &[("axis", Attribute::Int(2))],
-            )?
-        };
-        let batch = dimension(&mut op, &sparse, 0)?;
-        let batch = unsqueeze(&mut op, &batch, &[0])?;
-        let shape = op.onnx(
+            )
+        }
+    }
+
+    pub(super) fn absent_points(&self, op: &mut OpBuilder<'_>, batched: &Value) -> Result<Value> {
+        let width = i64::try_from(self.width).map_err(|_| {
+            MobiusError::InvalidArgument("Fourier prompt width must fit ONNX Int64".into())
+        })?;
+        // The source inserts one no-point row and appends its point-only padding row.
+        let shape = Self::batch_shape(op, batched, &[1, 2, width])?;
+        let missing = read_parameter(op, &self.not_a_point, DataType::Float32)?;
+        op.onnx("Expand", &[(&missing).into(), (&shape).into()], &[])
+    }
+
+    fn batch_shape(op: &mut OpBuilder<'_>, input: &Value, tail: &[i64]) -> Result<Value> {
+        let batch = dimension(op, input, 0)?;
+        let batch = unsqueeze(op, &batch, &[0])?;
+        op.onnx(
             "Concat",
-            &[(&batch).into(), Input::Ints(&[width, grid, grid])],
+            &[(&batch).into(), Input::Ints(tail)],
             &[("axis", Attribute::Int(0))],
-        )?;
-        let no_mask = read_parameter(&mut op, &self.no_mask, DataType::Float32)?;
-        let no_mask = op.reshape_to(&no_mask, &[1, width, 1, 1])?;
-        let dense = op.onnx("Expand", &[(&no_mask).into(), (&shape).into()], &[])?;
-        Ok([sparse, dense])
+        )
     }
 
     fn embed(

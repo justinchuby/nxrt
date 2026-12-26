@@ -1,7 +1,7 @@
 //! Compose sparse prompts with the tracker mask decoder over prepared image maps.
 
 use super::{
-    dense_mask_prompts::image_positions,
+    dense_mask_prompts::{DenseMaskPrompts, image_positions},
     fourier_sparse_prompts::{FourierSparsePrompts, SparsePrompts},
     spatial_feature_pyramid::{PyramidLevel, forward_features},
     tiled_patch_transformer::TiledPatchTransformer,
@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Limits, Parameter},
+    builder::{GraphBuilder, Limits, Parameter, Value},
     nn::read_parameter,
 };
 use nxrt_ir::{DataType, Graph};
@@ -25,14 +25,8 @@ pub fn build(
     validate(prompts, decoder)?;
     let mut graph = GraphBuilder::new(limits);
     graph.set_name("sparse_prompt_mask_pipeline");
-    let batch = graph.symbol("batch")?;
     let side = prompts.grid_side;
-    let image = graph.input(
-        "image_embeddings",
-        DataType::Float32,
-        vec![batch, prompts.width.into(), side.into(), side.into()],
-    )?;
-    let [fine, middle] = decoder.skip_inputs(&mut graph, batch, Some(side))?;
+    let [image, fine, middle] = prepared_image(&mut graph, prompts, decoder)?;
     let [sparse, dense] = prompts.embed_inputs(&mut graph, mode)?;
     let positions = image_positions(&mut graph.ops(), side, image_fourier)?;
     decoder.finish(
@@ -40,6 +34,51 @@ pub fn build(
         selection,
         [image, dense, positions, sparse, fine, middle],
     )
+}
+
+pub fn build_with_mask(
+    prompts: &FourierSparsePrompts,
+    mode: Option<SparsePrompts>,
+    masks: &DenseMaskPrompts,
+    decoder: &TwoWayMaskDecoder,
+    selection: MaskSelection,
+    limits: Limits,
+) -> Result<Graph> {
+    validate(prompts, decoder)?;
+    if masks.grid_side != prompts.grid_side {
+        return Err(MobiusError::InvalidArgument(
+            "tracker dense and sparse prompt grids must match".into(),
+        ));
+    }
+    let mut graph = GraphBuilder::new(limits);
+    graph.set_name("mask_prompt_pipeline");
+    let [image, fine, middle] = prepared_image(&mut graph, prompts, decoder)?;
+    let [dense, positions] = masks.embed_inputs(&mut graph, true)?;
+    let sparse = match mode {
+        Some(mode) => prompts.sparse_inputs(&mut graph, mode)?,
+        None => prompts.absent_points(&mut graph.ops(), &image)?,
+    };
+    decoder.finish(
+        graph,
+        selection,
+        [image, dense, positions, sparse, fine, middle],
+    )
+}
+
+fn prepared_image(
+    graph: &mut GraphBuilder,
+    prompts: &FourierSparsePrompts,
+    decoder: &TwoWayMaskDecoder,
+) -> Result<[Value; 3]> {
+    let batch = graph.symbol("batch")?;
+    let side = prompts.grid_side;
+    let image = graph.input(
+        "image_embeddings",
+        DataType::Float32,
+        vec![batch, prompts.width.into(), side.into(), side.into()],
+    )?;
+    let [fine, middle] = decoder.skip_inputs(graph, batch, Some(side))?;
+    Ok([image, fine, middle])
 }
 
 pub fn build_from_pixels(
