@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::{
@@ -14,13 +14,13 @@ use nxrt_mobius::{
         patch_token_encoder::{Attention, Block},
         waveform_position_encoder::{FeatureStage, TemporalConv, WaveformPositionEncoder},
     },
-    nn::Activation,
+    nn::{Activation, Linear},
 };
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
-pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("omniasr_ctc")
-    .with_explicit_component("import_omniasr_audio_checkpoint");
+pub(crate) const REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("omniasr_ctc").with_explicit_component("import_omniasr_ctc_checkpoint");
 
 #[derive(Deserialize)]
 struct Parent {
@@ -28,6 +28,9 @@ struct Parent {
     audio_config: Audio,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+    vocab_size: Option<NonZeroUsize>,
+    #[serde(default)]
+    blank_token_id: usize,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +59,22 @@ pub struct ImportedOmniAsrAudio {
     pub minimum_samples: usize,
 }
 
+pub struct ImportedOmniAsrCtc {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub minimum_samples: usize,
+    pub vocab_size: NonZeroUsize,
+    pub blank_token_id: usize,
+}
+
+struct Prepared {
+    model: WaveformPositionEncoder,
+    source: AdmittedSafeTensors,
+    minimum_samples: usize,
+    vocab_size: Option<NonZeroUsize>,
+    blank_token_id: usize,
+}
+
 /// Import waveform-to-hidden states without the CTC head. Feed normalized
 /// Float32 `input_values` `[batch, 1, samples]` and, for the masked graph,
 /// a right-padded binary Int64 `padding_mask` `[batch, samples]`.
@@ -65,6 +84,86 @@ pub fn import_omniasr_audio_checkpoint(
     options: ImportOptions,
     masked: bool,
 ) -> Result<ImportedOmniAsrAudio> {
+    let prepared = prepare(directory, admission.clone(), options)?;
+    let graph = prepared
+        .model
+        .build(masked, options.graph_limits)
+        .context("build the OmniASR waveform audio tower")?;
+    let (graph, weights) = bind_graph("omniasr_audio", graph, &prepared.source, admission)?;
+    Ok(ImportedOmniAsrAudio {
+        graph,
+        weights,
+        minimum_samples: prepared.minimum_samples,
+    })
+}
+
+/// Import waveform-to-CTC logits, with an optional right-padding mask.
+/// The mask port and minimum input length are the same as for the audio tower.
+pub fn import_omniasr_ctc_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    masked: bool,
+) -> Result<ImportedOmniAsrCtc> {
+    let prepared = prepare(directory, admission.clone(), options)?;
+    let vocab_size = prepared
+        .vocab_size
+        .context("OmniASR CTC requires the original nonzero vocab_size")?;
+    let blank_token_id = prepared.blank_token_id;
+    ensure!(
+        blank_token_id < vocab_size.get(),
+        "OmniASR blank_token_id {blank_token_id} is outside vocabulary {vocab_size}; restore the original tokenizer config"
+    );
+    let mut roles = Roles::in_namespace(
+        &prepared.source,
+        "ctc_head.",
+        "weight",
+        Some(DataType::Float32),
+    )?;
+    let head = Linear::new(
+        roles.take_parameter("weight", &[vocab_size.get(), prepared.model.hidden.get()])?,
+        Some(roles.take_parameter("bias", &[vocab_size.get()])?),
+        DataType::Float32,
+    )?;
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected OmniASR CTC head tensor {:?}; restore the original affine projection",
+        roles.source.keys().next()
+    );
+    let graph = prepared
+        .model
+        .build_ctc(&head, masked, options.graph_limits)
+        .context("build the OmniASR waveform-to-CTC graph")?;
+    let (graph, weights) = bind_graph("omniasr_ctc", graph, &prepared.source, admission)?;
+    Ok(ImportedOmniAsrCtc {
+        graph,
+        weights,
+        minimum_samples: prepared.minimum_samples,
+        vocab_size,
+        blank_token_id,
+    })
+}
+
+fn bind_graph(
+    name: &str,
+    graph: Graph,
+    source: &AdmittedSafeTensors,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    let (artifact, weights) = bind_component(
+        name,
+        ComponentArtifact::from_graph(graph),
+        source,
+        admission,
+    )?;
+    Ok((artifact.into_parts().0, weights))
+}
+
+fn prepare(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<Prepared> {
     ensure!(
         options.context_limit.is_none(),
         "OmniASR audio does not use a language context_limit"
@@ -121,7 +220,7 @@ pub fn import_omniasr_audio_checkpoint(
         dtype == Some(DataType::Float32),
         "OmniASR audio requires the released Float32 profile; restore its original declared dtype and weights"
     );
-    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let source = open_checkpoint_weights(directory, admission)?;
     let mut roles = Roles::in_namespace(
         &source,
         "model.audio_tower.",
@@ -215,18 +314,11 @@ pub fn import_omniasr_audio_checkpoint(
         hidden: c.hidden_size,
         tensors: roles.bindings,
     };
-    let graph = model
-        .build(masked, options.graph_limits)
-        .context("build the OmniASR waveform audio tower")?;
-    let (artifact, weights) = bind_component(
-        "omniasr_audio",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedOmniAsrAudio {
-        graph: artifact.into_parts().0,
-        weights,
+    Ok(Prepared {
+        model,
+        source,
         minimum_samples,
+        vocab_size: parent.vocab_size,
+        blank_token_id: parent.blank_token_id,
     })
 }
