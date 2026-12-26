@@ -116,6 +116,10 @@ fn frame_phase_survives_handoff_and_cancelled_or_rejected_calls_spend_no_epoch()
         done.outputs["frames"].to_vec_f32(),
         [3., 4., 5., 6., 5., 6., 7., 8., 7., 8., 9., 0.]
     );
+    assert_eq!(
+        done.state.get().get("audio")?.export_bytes()?,
+        3 * 4 + 2 * 8 + 1
+    );
     let fields = done.state.get().get("audio")?.export_fields()?;
     assert_eq!(fields[1].1.to_vec_i64(), [9]);
     assert_eq!(fields[2].1.to_vec_i64(), [9]);
@@ -144,6 +148,7 @@ fn width_one_retains_an_empty_field() -> anyhow::Result<()> {
     let seed = initial(&s, 1)?;
     let out = push(&mut s, &seed, &[1., 2.], true)?;
     assert_eq!(out.tensor("frames")?.to_vec_f32(), [1., 2.]);
+    assert_eq!(out.state("next")?.export_bytes()?, 2 * 8 + 1);
     assert_eq!(out.state("next")?.export_fields()?[0].1.shape, [0]);
     Ok(())
 }

@@ -367,6 +367,7 @@ fn one_graph_alternates_chunks_and_rows_and_keeps_each_version() -> anyhow::Resu
     assert!(!s.has_tensor_projection());
     let mut past = s.empty("kv_tensor_0")?;
     let mut oracle = dense.empty("kv_tensor_0")?;
+    assert_eq!(past.export_bytes()?, 0);
     for (i, t) in [1, 2, 1, 3, 1].into_iter().enumerate() {
         let result = chunk(&mut s, &past, t, 10. * i as f32)?;
         let control = chunk(&mut dense, &oracle, t, 10. * i as f32)?;
@@ -384,6 +385,9 @@ fn one_graph_alternates_chunks_and_rows_and_keeps_each_version() -> anyhow::Resu
         assert_eq!(past.history()?.length + t, next.history()?.length);
         past = next.clone();
         oracle = control.state("next")?.clone();
+        let payload = past.history()?.length * 2 * (2 + 3) * 4;
+        assert_eq!(past.export_bytes()?, payload);
+        assert_eq!(oracle.export_bytes()?, payload);
         for (a, b) in past.export()?.iter().zip(oracle.export()?) {
             assert_eq!(a.to_vec_f32(), b.to_vec_f32());
         }
