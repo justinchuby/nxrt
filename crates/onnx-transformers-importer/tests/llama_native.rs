@@ -1632,6 +1632,98 @@ fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
 }
 
 #[test]
+fn step3p7_experts_round_weighted_outputs_in_expert_index_order() {
+    use onnx_transformers_importer::import_step3p7_experts_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"step3p7", "image_token_id":3, "text_config":{
+            "model_type":"step3p5", "hidden_size":2, "vocab_size":4, "dtype":"bfloat16",
+            "num_hidden_layers":2, "moe_layers_enum":[1], "moe_num_experts":4,
+            "moe_top_k":3, "moe_intermediate_size":1, "swiglu_limits":[0,1],
+        },
+    });
+    let enc = |x: &[f32]| {
+        x.iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let round = |x| half::bf16::from_f32(x).to_f32();
+    let matrices = [
+        ("gate", [4, 1, 2], [1., 0., 1., 0., 1., 0., 1., 0.]),
+        ("up", [4, 1, 2], [0., 1., 0., 1., 0., 1., 0., 1.]),
+        (
+            "down",
+            [4, 2, 1],
+            [256., 4., 1., 0.125, -256., -4., 0.5, -1.],
+        ),
+    ];
+    let tensors: Vec<_> = matrices
+        .iter()
+        .map(|(stem, shape, value)| SourceTensor {
+            name: format!("model.layers.1.moe.{stem}_proj.weight"),
+            shape: shape.to_vec(),
+            dtype: "BF16",
+            bytes: enc(value),
+        })
+        .collect();
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_step3p7_experts_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        1,
+    )
+    .unwrap();
+    for tensor in tensors {
+        let bound = m.weights.named_initializer(&tensor.name).unwrap();
+        assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
+        assert_eq!(m.weights.bytes(bound.weight()).unwrap(), tensor.bytes);
+    }
+    let ids = [2, 0, 1, 2, 1, 0];
+    let route_weights = [1., 1., 1., 0.5, 1., 0.5];
+    m.validate_routes(&ids, &route_weights).unwrap();
+    assert!(m.validate_routes(&[2, 2, 1], &[1.; 3]).is_err());
+    assert!(m.validate_routes(&[2, 4, 1], &[1.; 3]).is_err());
+    let x: [f32; 4] = [2., 3., -2., -3.];
+    let mut expected = Vec::new();
+    for row in 0..2 {
+        let mut out = [0.; 2];
+        let gate = (x[2 * row] / (1. + (-x[2 * row]).exp())).min(1.);
+        let up = x[2 * row + 1].clamp(-1., 1.);
+        for expert in 0..4 {
+            let Some(slot) = ids[3 * row..][..3]
+                .iter()
+                .position(|&id| id == expert as i64)
+            else {
+                continue;
+            };
+            for (lane, sum) in out.iter_mut().enumerate() {
+                let contrib = round(
+                    gate * up * matrices[2].2[2 * expert + lane] * route_weights[3 * row + slot],
+                );
+                *sum = round(*sum + contrib);
+            }
+        }
+        expected.extend(out);
+    }
+    assert_eq!(expected[0], 0.);
+    let mut m = session(m.graph, m.weights, "none");
+    let x = Tensor::from_raw(DataType::BFloat16, vec![1, 2, 2], &enc(&x)).unwrap();
+    let ids = Tensor::from_i64(&[1, 2, 3], &ids).unwrap();
+    let route_weights = Tensor::from_f32(&[1, 2, 3], &route_weights).unwrap();
+    let out = m
+        .run(&[
+            ("hidden_states", &x),
+            ("selected_experts", &ids),
+            ("routing_weights", &route_weights),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 2, 2]);
+    assert_eq!(out[0].dtype, DataType::BFloat16);
+    assert_eq!(out[0].as_bytes(), enc(&expected));
+}
+
+#[test]
 fn step3p7_router_ranks_with_f32_correction_but_mixes_with_unbiased_scores() {
     use onnx_transformers_importer::import_step3p7_router_checkpoint;
     let root = tempfile::tempdir().unwrap();

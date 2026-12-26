@@ -9,7 +9,7 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     clipped_swiglu::ClippedSwiGlu, embedding::build_placeholder_embeddings,
-    rms_lm_readout::build_rms_lm_readout,
+    ordered_experts::OrderedExperts, rms_lm_readout::build_rms_lm_readout,
 };
 use nxrt_mobius::nn::{Linear, build_corrected_sigmoid_router};
 use serde::Deserialize;
@@ -45,6 +45,8 @@ struct Text {
     use_moe_router_bias: Option<bool>,
     moe_router_activation: Option<String>,
     moe_router_scaling_factor: Option<f32>,
+    moe_intermediate_size: Option<NonZeroUsize>,
+    swiglu_limits: Option<Vec<Option<f32>>>,
 }
 
 #[derive(Deserialize)]
@@ -242,6 +244,114 @@ pub fn import_step3p7_router_checkpoint(
         graph: artifact.into_parts().0,
         weights,
         dtype,
+    })
+}
+
+pub struct ImportedStep3p7Experts {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub dtype: DataType,
+    experts: NonZeroUsize,
+    selected: NonZeroUsize,
+}
+
+impl ImportedStep3p7Experts {
+    /// Validate external routing before dispatch; the matching router graph
+    /// already emits distinct, in-range IDs under its input contract.
+    pub fn validate_routes(&self, ids: &[i64], weights: &[f32]) -> Result<()> {
+        let selected = self.selected.get();
+        ensure!(
+            ids.len() == weights.len() && ids.len().is_multiple_of(selected),
+            "Step3.7 expert routing must supply {selected} IDs and weights per token"
+        );
+        for (row, ids) in ids.chunks_exact(selected).enumerate() {
+            for (i, &id) in ids.iter().enumerate() {
+                ensure!(
+                    usize::try_from(id).is_ok_and(|id| id < self.experts.get())
+                        && !ids[..i].contains(&id)
+                        && weights[row * selected + i].is_finite()
+                        && weights[row * selected + i] >= 0.,
+                    "Step3.7 token {row} has invalid routed expert {id} or weight; pass distinct in-range IDs and finite nonnegative weights"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Import a layer's routed expert bank, excluding routing and the shared expert.
+/// Pass the router's `selected_experts` and `routing_weights` and the same
+/// normalized `hidden_states`; returns checkpoint-dtype `routed_output`.
+pub fn import_step3p7_experts_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+) -> Result<ImportedStep3p7Experts> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Step3.7 routed expert bank does not take context_limit"
+    );
+    let cfg = Config::read(directory)?;
+    let text = &cfg.text_config;
+    let (depth, routed) = text.routed_layer(layer)?;
+    ensure!(
+        routed,
+        "Step3.7 layer {layer} is dense and has no routed expert bank"
+    );
+    let hidden = text.geometry()?.1;
+    let experts = text
+        .moe_num_experts
+        .context("Step3.7 expert bank requires moe_num_experts")?;
+    let selected = text
+        .moe_top_k
+        .context("Step3.7 expert bank requires moe_top_k")?;
+    let inner = text
+        .moe_intermediate_size
+        .context("Step3.7 expert bank requires moe_intermediate_size")?
+        .get();
+    let clip = match text.swiglu_limits.as_deref() {
+        None | Some([]) => None,
+        Some(limits) => {
+            ensure!(
+                limits.len() == depth && limits.iter().flatten().all(|x| x.is_finite() && *x >= 0.),
+                "Step3.7 swiglu_limits must have {depth} finite nonnegative or null layer entries"
+            );
+            limits[layer].filter(|x| *x != 0.)
+        }
+    };
+    let prefix = format!("model.layers.{layer}.moe.");
+    let keys = ["gate_proj.weight", "up_proj.weight", "down_proj.weight"];
+    let names = keys.map(|name| format!("{prefix}{name}"));
+    let source = open_text_shards(
+        directory,
+        &names.each_ref().map(String::as_str),
+        admission.clone(),
+    )?;
+    let mut roles = Roles::in_namespace(&source, &prefix, keys[0], cfg.dtype()?)?;
+    let dtype = roles.dtype;
+    let graph = OrderedExperts {
+        gate: roles.take_parameter(keys[0], &[experts.get(), inner, hidden])?,
+        up: roles.take_parameter(keys[1], &[experts.get(), inner, hidden])?,
+        down: roles.take_parameter(keys[2], &[experts.get(), hidden, inner])?,
+        selected,
+        dtype,
+        clip,
+    }
+    .build(options.graph_limits)
+    .context("build Step3.7 ordered routed-expert execution")?;
+    let (artifact, weights) = bind_component(
+        "step3p7_experts",
+        crate::ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedStep3p7Experts {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype,
+        experts,
+        selected,
     })
 }
 
