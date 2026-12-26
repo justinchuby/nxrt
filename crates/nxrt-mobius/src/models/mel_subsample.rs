@@ -22,6 +22,8 @@ pub struct DepthwiseMelSubsample {
     pub activation: crate::nn::Activation,
     pub projection: Linear,
     pub dtype: DataType,
+    /// Whether the source masks input mel rows before the first convolution.
+    pub mask_input: bool,
 }
 
 impl DepthwiseMelSubsample {
@@ -102,7 +104,11 @@ impl DepthwiseMelSubsample {
             };
         let x = op.cast(&input, DataType::Float32)?;
         let x = op.onnx("Unsqueeze", &[(&x).into(), Input::Ints(&[1])], &[])?;
-        let mut x = mask_rows(op, x, &mask)?;
+        let mut x = if self.mask_input {
+            mask_rows(op, x, &mask)?
+        } else {
+            x
+        };
         let round = |op: &mut crate::builder::OpBuilder<'_>, x| {
             crate::models::grid_rotary_vision::round_source(op, x, self.dtype)
         };

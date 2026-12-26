@@ -33,11 +33,14 @@ pub use cohere_asr_v2::{
     import_cohere_asr_v2_timestamp_encoder_checkpoint,
 };
 mod fun_asr_nano_encoder;
+mod mel_subsampling;
 mod omniasr_audio;
+mod parakeet_encoder;
 pub use omniasr_audio::{
     ImportedOmniAsrAudio, ImportedOmniAsrCtc, import_omniasr_audio_checkpoint,
     import_omniasr_ctc_checkpoint,
 };
+pub use parakeet_encoder::import_parakeet_subsampler_checkpoint;
 mod mistral_large4_projector;
 pub use fun_asr_nano_encoder::{
     ImportedFunAsrNanoEncoder, ImportedFunAsrNanoText, import_fun_asr_nano_adaptor_checkpoint,
