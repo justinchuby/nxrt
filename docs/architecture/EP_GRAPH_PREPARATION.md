@@ -47,9 +47,9 @@ leaves the graph as received after ingress. External plugins need no ABI change.
 
 With `auto` or `none`, an eligible flat Host graph can use a closed cover
 if an exact source-node pin assigns a live call to a compile-only owner.
-An ordinary Host peer can supply a compiler fork if needed. No pin is
-needed when all eligible Host providers are compile-only, including when
-exclusions leave just one.
+An ordinary Host peer can supply a compiler fork if needed. When all
+eligible Host providers are compile-only, pins may name any source nodes
+or be omitted, including when exclusions leave just one provider.
 The cumulative portable expansion audit charges every call. All nodes,
 including other custom-domain operators, still need eligible region offers.
 If the compiled cover declines, ordinary function legalization still
