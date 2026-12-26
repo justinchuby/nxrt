@@ -37,7 +37,7 @@ impl KvRowStore for PagedKvStore {
     }
 
     fn import(&self, history: KvHistory, tensors: &[Tensor; 2]) -> Result<Box<dyn StoredKv>> {
-        let mut loan = self.borrow().map_err(failure)?;
+        let mut loan = self.write().map_err(failure)?;
         let cache = loan.cache();
         check(cache, history).map_err(failure)?;
         let h = history;
@@ -127,7 +127,7 @@ impl KvRowReader for BorrowedLayer<'_> {
 }
 impl StoredKv for PagedHistory {
     fn read(&self, request: RowRead<'_>) -> Result<()> {
-        let mut loan = self.store.borrow().map_err(failure)?;
+        let loan = self.store.read().map_err(failure)?;
         let cache = loan.cache();
         let h = request.history();
         check(cache, h).map_err(failure)?;
@@ -171,7 +171,7 @@ impl StoredKv for PagedHistory {
     }
 
     fn append(&self, request: RowAppend<'_>) -> Result<Box<dyn StoredKv>> {
-        let mut loan = self.store.borrow().map_err(failure)?;
+        let mut loan = self.store.write().map_err(failure)?;
         let cache = loan.cache();
         let h = request.history();
         check(cache, h).map_err(failure)?;
@@ -247,7 +247,7 @@ mod tests {
     }
 
     fn evict_private_page(store: &PagedKvStore) -> anyhow::Result<()> {
-        let mut loan = store.borrow()?;
+        let mut loan = store.write()?;
         let cache = loan.cache();
         let seq = cache
             .page_table

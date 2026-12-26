@@ -377,9 +377,12 @@ For a read-only slot, bind `successor: None`. Use `BoundInvocation::read`
 with a pin for an entirely read-only graph. For a mixed graph, stage as
 usual and publish only the declared writes. An empty bank cannot serve a
 reader. A multi-row invocation can still require full tensor execution.
-A borrow holds the same exclusive pool loan as a synchronous append.
-Overlapping calls to that pool can return `PagedStoreBusy`. Retry after
-the first call finishes, or use independent pools to run concurrently.
+
+Multiple sessions can read the same committed bank concurrently. Each
+[reader](../../crates/nxrt-engine/tests/state_kv_pages/negotiation.rs)
+borrows the same page table and rows. Planning and explicit export may
+overlap these reads. Keep a shared encoder bank in a separate pool from
+writable decoder histories if their dispatches must overlap.
 
 ### Independent paged histories
 
@@ -2624,10 +2627,12 @@ Use `pin.get().fork_at(rows)` to start an independent shorter branch or
 `PagedHistory::rewind(ticket, rows)` to publish a shorter prefix at a fresh
 epoch. Both preserve the old snapshot and its original tail. Staging
 forks the page table and copies only a shared partial tail on append. The
-store lends its cache exclusively during synchronous execution or export
-and returns it before the caller's decision. Overlapping operations on the
-same pool receive `PagedStoreBusy`. Retry with a fresh ticket. Independent
-stores can run concurrently. The store holds no mutex across EP execution.
+[pool](../../crates/nxrt-engine/src/native_decode/paged_state/versions/pool.rs)
+admits concurrent readers or one writer. Even a prefix fork changes the
+page table and requires exclusive access. Conflicting operations receive
+`PagedStoreBusy`. Retry a failed stage with a fresh ticket. The store
+holds no mutex across EP execution. If a sequence is dropped during a
+loan, the last reader or writer reclaims it on return, including errors.
 
 Before admitting a branch, [estimate its first staged chunk](../../crates/nxrt-engine/src/native_decode/paged_state/versions/cost.rs)
 from the same pin, cut and nonzero step count. The query takes a short

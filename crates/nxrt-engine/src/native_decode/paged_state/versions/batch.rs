@@ -87,7 +87,7 @@ impl PagedKvSession {
         ensure!(!chunks.is_empty(), "supply at least one paged chunk");
         let writers: Vec<_> = chunks.iter().map(|c| (c.handle, c.expected)).collect();
         let tickets = StateHandle::reserve_many(&writers)?;
-        let mut loan = self.store.borrow()?;
+        let loan = self.store.read()?;
         let cache = loan.cache();
         let mut members = Vec::with_capacity(chunks.len());
         for (index, (chunk, ticket)) in chunks.iter().zip(tickets).enumerate() {
@@ -122,7 +122,7 @@ impl BoundPagedBatch<'_> {
     /// Execute serially under one cache loan. Each member has an isolated
     /// successor. An execution failure retires only that member's private fork.
     pub fn stage(self) -> Result<Vec<PagedChunkOutcome>> {
-        let mut loan = self.session.store.borrow()?;
+        let mut loan = self.session.store.write()?;
         Ok(self
             .members
             .into_iter()

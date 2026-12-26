@@ -5,6 +5,7 @@ mod batch;
 mod cost;
 mod invoke;
 mod layers;
+mod pool;
 mod replica;
 pub use batch::{BoundPagedBatch, PagedChunk, PagedChunkOutcome, PendingPagedChunk};
 pub use cost::PagedForkCost;
@@ -21,7 +22,8 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::state::{KvRowInputs, KvRowRegion};
 use nxrt_kv::{KvCacheOps, MaterializedKv, PagedKvCache, SequenceId};
 use nxrt_session::state::{StateConflict, StateHandle, StateProgram, VersionPin, WriteTicket};
-use std::sync::{Arc, Mutex, MutexGuard};
+use pool::Pool;
+use std::sync::{Arc, Mutex};
 
 /// Issue one store for compatible histories within one isolation scope.
 /// Binding a program grants no access to other callers' heads or snapshots.
@@ -29,37 +31,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub struct PagedKvStore(Arc<Mutex<Pool>>);
 
 #[derive(Debug, thiserror::Error)]
-#[error("paged store is in use, retry after the synchronous dispatch or export returns")]
+#[error("paged store has a conflicting loan, retry after active readers or the writer finish")]
 pub struct PagedStoreBusy;
-
-struct Pool {
-    available: Option<Box<PagedKvCache>>,
-    retired: Vec<SequenceId>,
-}
-
-// The cache requires exclusive access. Lend it to one synchronous invocation
-// without holding a mutex across provider code. The loan ends before the
-// caller decides to publish. An overlapping invocation may retry.
-struct Loan<'a> {
-    store: &'a PagedKvStore,
-    cache: Option<Box<PagedKvCache>>,
-}
-
-impl Loan<'_> {
-    fn cache(&mut self) -> &mut PagedKvCache {
-        self.cache.as_deref_mut().expect("live cache loan")
-    }
-}
-impl Drop for Loan<'_> {
-    fn drop(&mut self) {
-        let mut pool = self.store.lock();
-        let cache = self.cache();
-        for id in pool.retired.drain(..) {
-            let _ = cache.remove(id);
-        }
-        pool.available = self.cache.take();
-    }
-}
 
 impl PagedKvStore {
     /// Take ownership of an empty FP32 pool, including any governor lease.
@@ -69,22 +42,7 @@ impl PagedKvStore {
             cache.page_table.sequences.is_empty(),
             "paged state store requires an empty cache, retire existing sequences before transferring ownership"
         );
-        Ok(Self(Arc::new(Mutex::new(Pool {
-            available: Some(Box::new(cache)),
-            retired: Vec::new(),
-        }))))
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Pool> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn borrow(&self) -> Result<Loan<'_>> {
-        let cache = self.lock().available.take().ok_or(PagedStoreBusy)?;
-        Ok(Loan {
-            store: self,
-            cache: Some(cache),
-        })
+        Ok(Self(Arc::new(Mutex::new(Pool::new(cache)))))
     }
 
     pub fn start(&self) -> Result<StateHandle<PagedHistory>> {
@@ -92,7 +50,7 @@ impl PagedKvStore {
     }
 
     fn empty_history(&self) -> Result<PagedHistory> {
-        let sequence = self.borrow()?.cache().create_sequence();
+        let sequence = self.write()?.cache().create_sequence();
         Ok(PagedHistory {
             store: self.clone(),
             sequence,
@@ -110,7 +68,7 @@ impl PagedKvStore {
     /// Physical pages in use and the subset referenced by multiple cache
     /// sequences. Logical pins of the same sequence do not duplicate pages.
     pub fn live_page_counts(&self) -> Result<(usize, usize)> {
-        Ok(self.borrow()?.cache().page_table.live_page_counts())
+        Ok(self.read()?.cache().page_table.live_page_counts())
     }
 }
 
@@ -130,14 +88,14 @@ impl PagedHistory {
     /// Trim an unpublished private candidate only.
     fn trim(&mut self, cut: usize) -> Result<()> {
         if cut != self.length {
-            self.store.borrow()?.cache().rewind_to(self.sequence, cut)?;
+            self.store.write()?.cache().rewind_to(self.sequence, cut)?;
             self.length = cut;
         }
         Ok(())
     }
 
     fn prefix(&self, rows: usize) -> Result<Self> {
-        let mut loan = self.store.borrow()?;
+        let mut loan = self.store.write()?;
         let cache = loan.cache();
         // Reject a gap even when the requested end is still retained.
         // Revalidate and fork while holding the same exclusive cache loan.
@@ -177,7 +135,7 @@ impl PagedHistory {
     pub fn export(&self) -> Result<MaterializedKv> {
         Ok(self
             .store
-            .borrow()?
+            .read()?
             .cache()
             .materialize_sequence(self.sequence)?)
     }
@@ -185,12 +143,7 @@ impl PagedHistory {
 
 impl Drop for PagedHistory {
     fn drop(&mut self) {
-        let mut pool = self.store.lock();
-        if let Some(cache) = pool.available.as_mut() {
-            let _ = cache.remove(self.sequence);
-        } else {
-            pool.retired.push(self.sequence);
-        }
+        self.store.retire(self.sequence);
     }
 }
 
@@ -212,7 +165,7 @@ impl PagedKvSession {
         if !Arc::ptr_eq(&self.store.0, &base.store.0) {
             return Err(StateConflict::Foreign.into());
         }
-        let mut loan = self.store.borrow()?;
+        let mut loan = self.store.write()?;
         let mut staged = self.step.stage(loan.cache(), base.sequence, inputs)?;
         let contexts = std::mem::take(&mut staged.contexts);
         let bytes_read = staged.bytes_read();
