@@ -1,0 +1,249 @@
+//! A single artifact from integer indices through three residual blocks to
+//! logits. The embedding, projections and readout share one immutable table.
+use super::*;
+use nxrt_ir::Attribute;
+use nxrt_mobius::{
+    builder::{OpBuilder, Value},
+    functional::{WeightOrientation::*, silu},
+};
+
+pub(super) fn feed_forward(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    w: &Value,
+    scale: &Value,
+) -> anyhow::Result<Value> {
+    let norm = op.onnx(
+        "LayerNormalization",
+        &[x.into(), scale.into()],
+        &[
+            ("axis", Attribute::Int(2)),
+            ("epsilon", Attribute::Float(1e-5)),
+        ],
+    )?;
+    let gate = linear(op, &norm, w, None, OutputInput)?;
+    let activated = silu(op, &gate)?;
+    let hidden = op.mul(&activated, &gate)?;
+    let out = linear(op, &hidden, w, None, InputOutput)?;
+    Ok(op.add(x, &out)?)
+}
+
+fn indices(dtype: DataType, words: &[i32]) -> anyhow::Result<Tensor> {
+    let shape = vec![1, words.len()];
+    Ok(match dtype {
+        DataType::Int32 => Tensor::from_raw(
+            dtype,
+            shape,
+            &words
+                .iter()
+                .flat_map(|x| x.to_ne_bytes())
+                .collect::<Vec<_>>(),
+        )?,
+        DataType::Int64 => Tensor::from_i64(
+            &shape,
+            &words.iter().map(|&x| i64::from(x)).collect::<Vec<_>>(),
+        )?,
+        _ => unreachable!(),
+    })
+}
+
+#[test]
+fn token_rows_use_paged_storage_after_tensor_prefill() -> anyhow::Result<()> {
+    for dtype in [DataType::Int32, DataType::Int64] {
+        let (g, weights) = stack(Edges::Embedded(dtype), 0)?;
+        let open = |owner: KvOwner| -> anyhow::Result<_> {
+            Ok(InvocationSession::new(
+                g.clone(),
+                weights.clone(),
+                cpu()?,
+                &[("a", owner.clone()), ("b", owner.clone()), ("c", owner)],
+            )?)
+        };
+        let counts = Arc::new(StoreCounts::default());
+        let mut direct = open(KvOwner::with_store(
+            8.try_into()?,
+            counts.observe(pool(20)?),
+        ))?;
+        let mut control = open(KvOwner::dense(8.try_into()?))?;
+        assert!(direct.row_provider().is_some());
+        let initial = |s: &InvocationSession| -> anyhow::Result<_> {
+            Ok([s.empty("a")?, s.empty("b")?, s.empty("c")?])
+        };
+        let mut past = initial(&direct)?;
+        let mut oracle = initial(&control)?;
+        for ids in [&[2][..], &[1, 3], &[0], &[3]] {
+            let p = past[0].history()?.length;
+            let t = ids.len();
+            let length = p + t;
+            let x = indices(dtype, ids)?;
+            let mask = Tensor::from_raw(
+                DataType::Bool,
+                vec![1, 1, t, length],
+                &(0..t * length)
+                    .map(|i| u8::from(i % length <= p + i / length))
+                    .collect::<Vec<_>>(),
+            )?;
+            let run =
+                |s: &mut InvocationSession, [a, b, c]: &[StateValue; 3]| -> anyhow::Result<_> {
+                    Ok(s.invoke(
+                        &[("indices", &x), ("visible", &mask)],
+                        &[("a", a), ("b", b), ("c", c)],
+                    )?)
+                };
+            let (i, e, a) = counts.calls();
+            let actual = run(&mut direct, &past)?;
+            assert_eq!(
+                counts.calls(),
+                if t == 1 {
+                    (i, e, a + 3)
+                } else {
+                    (i + 3, e + 3, a)
+                }
+            );
+            let expected = run(&mut control, &oracle)?;
+            for name in ["logits", "tap"] {
+                close(actual.tensor(name)?, expected.tensor(name)?);
+            }
+            for (index, name) in ["a_out", "b_out", "c_out"].into_iter().enumerate() {
+                past[index] = actual.state(name)?.clone();
+                oracle[index] = expected.state(name)?.clone();
+                assert_eq!(past[index].history()?.length, length);
+                for (x, y) in past[index].export()?.iter().zip(oracle[index].export()?) {
+                    close(x, &y);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn close(a: &Tensor, b: &Tensor) {
+    assert_eq!(a.shape, b.shape);
+    for (x, y) in a.to_vec_f32().into_iter().zip(b.to_vec_f32()) {
+        assert!((x - y).abs() <= 1e-5 * (1. + y.abs()), "{x} vs {y}");
+    }
+}
+
+#[test]
+fn tensor_feedback_and_opaque_inputs_prove_the_same_transitions() -> anyhow::Result<()> {
+    use nxrt_ir::state::{KvBinding, recognize_kv};
+    let (g, _) = stack(Edges::Embedded(DataType::Int64), 0)?;
+    let roots = g.inputs()[..3]
+        .iter()
+        .map(|&input| NativeKvInput {
+            input,
+            capacity: 8.try_into().unwrap(),
+        })
+        .collect::<Vec<_>>();
+    let native = NativeStateGraph::new(g, &roots).map_err(anyhow::Error::msg)?;
+    let src = native.graph();
+    let flat = native.clone().lower().map_err(anyhow::Error::msg)?;
+    let feedback = roots
+        .iter()
+        .map(|root| {
+            let next = src
+                .outputs()
+                .iter()
+                .find(|&&id| {
+                    native
+                        .plan()
+                        .schema()
+                        .version(id)
+                        .is_some_and(|v| v.root == root.input)
+                })
+                .unwrap();
+            KvBinding {
+                past: flat.kv_ports[&root.input],
+                present: Some(flat.kv_ports[next]),
+                capacity: root.capacity,
+            }
+        })
+        .collect::<Vec<_>>();
+    let tensor = recognize_kv(&flat.graph, &feedback).expect("lowered graph remains recognizable");
+    let expected = native.plan().kv().unwrap();
+    assert_eq!(tensor.operations(), expected.operations());
+    assert_eq!(tensor.direct_appends().count(), 0);
+    assert_eq!(expected.direct_appends().count(), 0);
+
+    // Keep all shape annotations intact. A different Gather axis or a
+    // normalization over time invalidates the shared row proof.
+    for (op, axis) in [
+        ("Gather", 1),
+        ("LayerNormalization", 1),
+        ("RMSNormalization", 0),
+    ] {
+        let mutate = |graph: &mut Graph| {
+            let id = graph
+                .nodes()
+                .values()
+                .find(|n| n.op_type == op)
+                .unwrap()
+                .id();
+            graph
+                .node_mut(id)
+                .attributes_mut()
+                .insert("axis".into(), Attribute::Int(axis));
+        };
+        let mut bad = src.clone();
+        mutate(&mut bad);
+        assert!(NativeStateGraph::new(bad, &roots).is_err(), "{op}");
+        let mut bad = flat.graph.clone();
+        mutate(&mut bad);
+        assert!(recognize_kv(&bad, &feedback).is_none(), "{op}");
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_wrong_index_type_and_overflow_before_the_first_layer() -> anyhow::Result<()> {
+    let (g, weights) = stack(Edges::Embedded(DataType::Int32), 0)?;
+    let counts = Arc::new(StoreCounts::default());
+    let owner = KvOwner::with_store(1.try_into()?, counts.observe(pool(8)?));
+    let mut session = InvocationSession::new(
+        g,
+        weights,
+        cpu()?,
+        &[("c", owner.clone()), ("b", owner.clone()), ("a", owner)],
+    )?;
+    let (a, b, c) = (
+        session.empty("a")?,
+        session.empty("b")?,
+        session.empty("c")?,
+    );
+    let states = [("a", &a), ("b", &b), ("c", &c)];
+    let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 1], &[1])?;
+    let err = session
+        .invoke(
+            &[
+                ("indices", &indices(DataType::Int64, &[0])?),
+                ("visible", &mask),
+            ],
+            &states,
+        )
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("Int32"), "{err}");
+    let wide = Tensor::from_raw(DataType::Bool, vec![1, 1, 2, 2], &[1, 0, 1, 1])?;
+    let err = session
+        .invoke(
+            &[
+                ("indices", &indices(DataType::Int32, &[999, 999])?),
+                ("visible", &wide),
+            ],
+            &states,
+        )
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("new rows"), "{err}");
+    assert_eq!(counts.calls(), (3, 0, 0));
+    assert!(!session.has_tensor_projection());
+    session.invoke(
+        &[
+            ("indices", &indices(DataType::Int32, &[0])?),
+            ("visible", &mask),
+        ],
+        &states,
+    )?;
+    assert_eq!(counts.calls(), (3, 0, 3));
+    Ok(())
+}

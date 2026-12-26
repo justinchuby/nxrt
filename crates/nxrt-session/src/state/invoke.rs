@@ -458,7 +458,10 @@ impl InvocationSession {
                 missing.name, missing.kind
             )));
         }
-        let expected = if let Some(plan) = self.kv_plan() {
+        let state::BoundKvTransitions {
+            successors: expected,
+            single_row,
+        } = if let Some(plan) = self.kv_plan() {
             plan.bind_successors(
                 |name| {
                     let t = feeds.get(name).copied().flatten()?;
@@ -481,12 +484,12 @@ impl InvocationSession {
             )
             .map_err(rejected)?
         } else {
-            HashMap::new()
+            state::BoundKvTransitions::default()
         };
         match &mut self.execution {
             Execution::Rows { rows, wider } => {
                 if let Some(wider) = wider
-                    && !rows.accepts(&feeds, &values)
+                    && !single_row
                 {
                     wider
                         .prepare()?
