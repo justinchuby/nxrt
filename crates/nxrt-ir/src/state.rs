@@ -30,7 +30,7 @@ pub use recognize::{KvBinding, recognize_kv};
 
 pub use rows::{
     BoundKvRows, KvQueryRow, KvRowField, KvRowInputs, KvRowOperand, KvRowPartition, KvRowRegion,
-    KvRowWiring,
+    KvRowWiring, KvTensorStage,
 };
 
 pub const DOMAIN: &str = "pkg.nxrt.state";

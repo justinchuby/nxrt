@@ -279,7 +279,14 @@ impl KvPlan {
             ports,
             offsets,
         };
-        plan.check(|_| None, |_| None, |_, _| None, Boundary::Static, |_, _| {})?;
+        plan.check(
+            |_| None,
+            |_| None,
+            |_, _| None,
+            Boundary::Static,
+            HashMap::new(),
+            |_, _| {},
+        )?;
         Ok(plan)
     }
 
@@ -369,7 +376,14 @@ impl KvPlan {
     /// Resolve dynamic lengths, GQA geometry and mask visibility before a
     /// provider sees any inputs. Never infer a request identity from its shape.
     pub fn bind<'a>(&self, inputs: impl Fn(&str) -> Option<Binding<'a>>) -> Result<(), String> {
-        self.check(inputs, |_| None, |_, _| None, Boundary::Graph, |_, _| {})
+        self.check(
+            inputs,
+            |_| None,
+            |_, _| None,
+            Boundary::Graph,
+            HashMap::new(),
+            |_, _| {},
+        )
     }
 
     /// Validate the concrete logical history of each native input. No tensor
@@ -379,21 +393,37 @@ impl KvPlan {
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
         histories: impl Fn(ValueId) -> Option<KvHistory>,
     ) -> Result<(), String> {
-        self.check(inputs, histories, |_, _| None, Boundary::Graph, |_, _| {})
+        self.check(
+            inputs,
+            histories,
+            |_, _| None,
+            Boundary::Graph,
+            HashMap::new(),
+            |_, _| {},
+        )
     }
 
     /// Check concrete operands and return the expected geometry of each
     /// native successor, including intermediate and sibling writes.
+    /// Symbols already bound by other inputs belong to this same source graph.
     pub fn bind_successors<'a>(
         &self,
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
         histories: impl Fn(ValueId) -> Option<KvHistory>,
         fields: impl Fn(ValueId, usize) -> Option<Binding<'a>>,
+        symbols: HashMap<crate::SymbolId, usize>,
     ) -> Result<HashMap<ValueId, KvHistory>, String> {
         let mut outputs = HashMap::new();
-        self.check(inputs, histories, fields, Boundary::Graph, |id, history| {
-            outputs.insert(id, history);
-        })?;
+        self.check(
+            inputs,
+            histories,
+            fields,
+            Boundary::Graph,
+            symbols,
+            |id, history| {
+                outputs.insert(id, history);
+            },
+        )?;
         Ok(outputs)
     }
 
@@ -403,12 +433,12 @@ impl KvPlan {
         histories: impl Fn(ValueId) -> Option<KvHistory>,
         fields: impl Fn(ValueId, usize) -> Option<Binding<'a>>,
         boundary: Boundary,
+        mut symbols: HashMap<crate::SymbolId, usize>,
         mut successor: impl FnMut(ValueId, KvHistory),
     ) -> Result<(), String> {
         let bound = !matches!(boundary, Boundary::Static);
         type Shape = [Option<usize>; 4];
         let mut facts = HashMap::new();
-        let mut symbols = HashMap::new();
         let mut masks = HashMap::new();
         for (&id, p) in &self.ports {
             let mut shape = p.shape.map(Dim::as_static);

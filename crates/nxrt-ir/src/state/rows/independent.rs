@@ -85,7 +85,7 @@ impl Independent {
                     index: *index,
                     name: g.value(id).name.clone()?,
                 }),
-                KvRowOperand::Context(_) => return None,
+                KvRowOperand::Computed(_) => return None,
             }
         }
         let nodes = std::iter::once(&self.successor)
