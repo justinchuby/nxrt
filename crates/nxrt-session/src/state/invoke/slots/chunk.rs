@@ -28,9 +28,10 @@ impl BoundInvocation {
         let mut starts = BTreeMap::new();
         let mut width = None;
         {
-            let appends = self
-                .session
-                .kv_plan().ok_or_else(|| rejected("interior row cuts require a KV append graph, use whole invocation recovery for bundles".into()))?
+            let plan = self.session.kv_plan().ok_or_else(|| {
+                rejected("interior row cuts require a KV append graph, use whole invocation recovery for bundles".into())
+            })?;
+            let appends = plan
                 .direct_appends()
                 .filter_map(|(past, next, inputs)| {
                     let (KvSource::Native(input), KvSource::Native(output)) = (past, next) else {
@@ -44,7 +45,9 @@ impl BoundInvocation {
                     continue;
                 }
                 let (port, shared) = self.session.state_input(&b.input)?;
-                let (owner, _) = shared.kv()?;
+                let (owner, _) = shared.kv().map_err(|_| rejected(format!(
+                    "slot {:?} replaces a full bundle, use whole invocation recovery instead of a KV row cut", b.slot
+                )))?;
                 let Some(operands) = appends.get(&port.id) else {
                     return Err(rejected(format!(
                         "slot {:?} needs one direct append from graph inputs for interior cuts, use whole invocations or validated replay",

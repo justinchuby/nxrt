@@ -118,7 +118,7 @@ fn read_only_attention_needs_no_writer_or_feedback() -> Result<()> {
         .device(DevicePreference::Cpu)
         .build_kv_graph(loaded, Arc::new(WeightStore::new()), &[binding])
         .unwrap();
-    for plan in [&native, guarded.plan()] {
+    for plan in [native.as_ref(), guarded.plan()] {
         assert!(matches!(plan.operations(), [
             KvOp::Import { state, .. },
             KvOp::Attention { state: read, mask: Some(_), .. }

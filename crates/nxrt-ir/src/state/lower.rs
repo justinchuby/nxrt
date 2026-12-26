@@ -1,49 +1,94 @@
 //! Explicit tensor export or fallback after placement. Never invoked by loading.
 use super::*;
+use std::sync::Arc;
 
 /// Exact port projection back to the original graph's state identities. The
 /// caller retains the native guards, including capacity and mask validity.
 pub struct KvTensorGraph {
     pub graph: Graph,
     pub ports: HashMap<ValueId, Pair>,
-    pub plan: KvPlan,
+    pub plan: Arc<KvPlan>,
 }
 
 /// Lower an admitted native graph. Ordinary operands keep their IDs. Each
 /// independent append gets two distinct projections shared by all its readers.
 pub fn lower_kv(graph: Graph, inputs: &[NativeKvInput]) -> Result<KvTensorGraph, String> {
-    NativeKvGraph::new(graph, inputs)?.lower()
+    let plan = inspect_kv(&graph, inputs)?;
+    let mut graph = graph;
+    let mut names = used_names(&graph);
+    let ports = project_kv(&mut graph, &plan, &mut names)?;
+    finish(&mut graph, &ports, &HashMap::new())?;
+    Ok(KvTensorGraph { graph, ports, plan })
 }
 
-/// Own an admitted graph and its exact plan together. Callers can resolve
-/// source names and constraints before consuming the graph for tensor export.
-pub struct NativeKvGraph {
+/// Keep the opaque source and the proof paired until a consumer chooses
+/// the exact tensor fallback. Both operation families use source IDs.
+#[derive(Clone)]
+pub struct NativeStateGraph {
     graph: Graph,
-    plan: KvPlan,
+    plan: NativeStatePlan,
 }
 
-impl NativeKvGraph {
+pub struct StateTensorGraph {
+    pub graph: Graph,
+    pub plan: NativeStatePlan,
+    pub kv_ports: HashMap<ValueId, Pair>,
+    pub bundle_ports: HashMap<ValueId, Vec<ValueId>>,
+}
+
+impl NativeStateGraph {
     pub fn new(graph: Graph, inputs: &[NativeKvInput]) -> Result<Self, String> {
-        let plan = inspect_kv(&graph, inputs)?;
+        let plan = inspect_native(&graph, inputs)?;
         Ok(Self { graph, plan })
     }
     pub fn graph(&self) -> &Graph {
         &self.graph
     }
-    pub fn plan(&self) -> &KvPlan {
+    pub fn plan(&self) -> &NativeStatePlan {
         &self.plan
     }
-    pub fn lower(self) -> Result<KvTensorGraph, String> {
-        project(self.graph, self.plan)
+
+    /// A whole-graph claim must account for every original state effect.
+    /// A miss leaves this same admitted graph available for tensor lowering.
+    pub fn kv_row_region(&self) -> Option<KvRowRegion> {
+        KvRowRegion::admitted(&self.graph, &self.plan)
+    }
+
+    pub fn lower(self) -> Result<StateTensorGraph, String> {
+        let Self { mut graph, plan } = self;
+        let mut names = used_names(&graph);
+        let kv_ports = match plan.kv() {
+            Some(kv) => project_kv(&mut graph, kv, &mut names)?,
+            None => HashMap::new(),
+        };
+        let bundle_ports = if plan.bundle_ops().is_empty() {
+            HashMap::new()
+        } else {
+            bundle::project(&mut graph, &plan, &mut names)
+        };
+        finish(&mut graph, &kv_ports, &bundle_ports)?;
+        Ok(StateTensorGraph {
+            graph,
+            plan,
+            kv_ports,
+            bundle_ports,
+        })
     }
 }
 
-fn project(mut graph: Graph, plan: KvPlan) -> Result<KvTensorGraph, String> {
-    let mut names: HashSet<_> = graph
+fn used_names(graph: &Graph) -> HashSet<String> {
+    graph
         .values()
-        .iter()
-        .filter_map(|(_, v)| v.name.clone())
-        .collect();
+        .values()
+        .filter_map(|v| v.name.clone())
+        .collect()
+}
+
+fn project_kv(
+    graph: &mut Graph,
+    plan: &KvPlan,
+    names: &mut HashSet<String>,
+) -> Result<HashMap<ValueId, Pair>, String> {
     let mut ports: HashMap<ValueId, Pair> = HashMap::new();
     let mut next_name = 0usize;
     let mut project = |graph: &mut Graph, dims: [Dim; 4]| {
@@ -78,7 +123,7 @@ fn project(mut graph: Graph, plan: KvPlan) -> Result<KvTensorGraph, String> {
                         d.map_or_else(|| Dim::Symbolic(graph.create_symbol(None)), Dim::Static)
                     });
                 shapes.insert(id, dims);
-                ports.insert(id, project(&mut graph, dims));
+                ports.insert(id, project(graph, dims));
             }
             KvOp::Update {
                 past: KvSource::Native(past),
@@ -91,7 +136,7 @@ fn project(mut graph: Graph, plan: KvPlan) -> Result<KvTensorGraph, String> {
                     .producer()
                     .ok_or_else(|| error(format!("missing KVAppend for {next:?}")))?;
                 let dims = shapes[&past];
-                let pair = project(&mut graph, dims);
+                let pair = project(graph, dims);
                 let concat = |i: usize| {
                     let mut n = Node::new(
                         NodeId(0),
@@ -135,25 +180,40 @@ fn project(mut graph: Graph, plan: KvPlan) -> Result<KvTensorGraph, String> {
             }
         }
     }
+    Ok(ports)
+}
+
+/// Expand both port kinds at their original positions. Only retire the
+/// domain after every state node and every opaque port has been rewritten.
+fn finish(
+    graph: &mut Graph,
+    kv: &HashMap<ValueId, Pair>,
+    bundles: &HashMap<ValueId, Vec<ValueId>>,
+) -> Result<(), String> {
     let expand = |ids: &[ValueId]| {
         let mut result = Vec::with_capacity(ids.len());
-        for &id in ids {
-            if let Some(pair) = ports.get(&id) {
+        for id in ids {
+            if let Some(pair) = kv.get(id) {
                 result.extend_from_slice(pair);
+            } else if let Some(fields) = bundles.get(id) {
+                result.extend_from_slice(fields);
             } else {
-                result.push(id);
+                result.push(*id);
             }
         }
         result
     };
     graph.set_inputs(expand(graph.inputs()));
     graph.set_outputs(expand(graph.outputs()));
-    for &id in ports.keys() {
+    for &id in kv.keys().chain(bundles.keys()) {
         graph.gc_value_if_orphan(id);
     }
     graph.remove_opset_import(DOMAIN);
     graph
         .validate()
-        .map_err(|e| error(format!("invalid KV tensor export: {e:?}")))?;
-    Ok(KvTensorGraph { graph, ports, plan })
+        .map_err(|e| format!("invalid state tensor export: {e:?}"))?;
+    if uses_state_domain(graph) {
+        return Err("incomplete state lowering, check remaining opaque ports and nodes".into());
+    }
+    Ok(())
 }

@@ -173,7 +173,7 @@ The compiled state plan exposes `tensor_group`, `tensor_groups` and
 `opaque_slots`. Use `recovery_groups` for the directed closure of a requested
 set, including dependencies between the two interfaces. This is a consistency
 requirement. An executor must still support every affected participant.
-The direct opaque executor rejects a mixed plan. Its [retained outcomes](../architecture/STATE_OPERATORS.md#selecting-a-retained-outcome)
+The direct opaque executor excludes workflow-managed tensor carries. Its [retained outcomes](../architecture/STATE_OPERATORS.md#selecting-a-retained-outcome)
 cover all slots in a caller-owned bundle.
 
 When the workflow controls execution, bind a
@@ -206,8 +206,10 @@ let copies = state.export_fields("carry")?;
 ```
 
 A slot can span components with different port names. Each must agree on
-the schema, including field order. Use separate graph components for
-opaque KV and fixed tuples. Both can commit in the same workflow turn.
+the schema, including field order. KV and fixed tuples can share
+[one graph](../architecture/STATE_OPERATORS.md#mixed-state-in-one-graph)
+or span components. Bind a slot per input and commit the joint result
+once per successful turn.
 
 See the [executable multi-session example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
 for two groups, a required prefix and a reader with a nonempty precondition.

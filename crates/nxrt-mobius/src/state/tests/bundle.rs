@@ -2,7 +2,7 @@
 use super::*;
 use nxrt_ir::{
     TensorData,
-    state::{DOMAIN, NativeBundleGraph, VERSION, inspect_bundles, uses_state_domain},
+    state::{DOMAIN, NativeStateGraph, VERSION, uses_state_domain, validate_native_schema},
 };
 
 fn spec() -> BundleSpec {
@@ -88,19 +88,19 @@ fn opaque_lstm_and_philox_round_trip_and_resume_together() -> Result<()> {
     assert_eq!(g.opset_import(DOMAIN), Some(VERSION));
     let root = g.inputs()[1];
     let next = g.outputs()[1];
-    let source = NativeBundleGraph::new(g).unwrap();
-    let plan = source.plan();
-    assert_eq!(plan.spec(root), Some(&spec()));
-    assert_eq!(plan.spec(next), Some(&spec()));
+    let source = NativeStateGraph::new(g, &[]).unwrap();
+    let plan = source.plan().schema();
+    assert_eq!(plan.bundle_spec(root), Some(&spec()));
+    assert_eq!(plan.bundle_spec(next), Some(&spec()));
     assert!(plan.version(root).unwrap().updated);
     assert_eq!(plan.version(next).unwrap().root, root);
     assert!(!plan.version(next).unwrap().updated);
-    assert_eq!(plan.operations().len(), 4);
+    assert_eq!(source.plan().bundle_ops().len(), 4);
     assert_eq!(source.graph().inputs().len(), 2);
     let flat = source.lower().unwrap();
     assert!(!uses_state_domain(&flat.graph));
-    assert_eq!(flat.graph.inputs()[1..], flat.ports[&root]);
-    assert_eq!(flat.graph.outputs()[1..4], flat.ports[&next]);
+    assert_eq!(flat.graph.inputs()[1..], flat.bundle_ports[&root]);
+    assert_eq!(flat.graph.outputs()[1..4], flat.bundle_ports[&next]);
     let names = flat
         .graph
         .inputs()
@@ -195,14 +195,14 @@ fn equal_shapes_cannot_hide_field_order_or_schema_changes() -> Result<()> {
             .node_mut(writer)
             .attributes_mut()
             .insert(name.into(), value);
-        assert!(inspect_bundles(&corrupt).is_err());
+        assert!(validate_native_schema(&corrupt).is_err());
     }
     let mut wrong = graph.clone();
     wrong.set_opset_import(DOMAIN, VERSION + 1);
-    assert!(inspect_bundles(&wrong).is_err());
+    assert!(validate_native_schema(&wrong).is_err());
     let mut wrong = graph.clone();
     wrong.node_mut(writer).set_op_type("UnknownUpdate");
-    assert!(inspect_bundles(&wrong).is_err());
+    assert!(validate_native_schema(&wrong).is_err());
     // Change only the replacement use, keeping the original read typed.
     let mut dtype = joint()?;
     let node = dtype.value(dtype.outputs()[1]).producer().unwrap();
@@ -210,7 +210,7 @@ fn equal_shapes_cannot_hide_field_order_or_schema_changes() -> Result<()> {
     dtype
         .value_mut(output)
         .set_tensor_facts(DataType::Float32, vec![2.into()]);
-    assert!(inspect_bundles(&dtype).is_err());
+    assert!(validate_native_schema(&dtype).is_err());
     Ok(())
 }
 
@@ -234,8 +234,8 @@ fn sibling_replacements_keep_repeated_fields_and_public_outputs() -> Result<()> 
     let node = bad.value(bad.outputs()[0]).producer().unwrap();
     bad.node_mut(node).set_domain("");
     bad.node_mut(node).set_op_type("Identity");
-    assert!(inspect_bundles(&bad).is_err());
-    let flat = NativeBundleGraph::new(graph).unwrap().lower().unwrap();
+    assert!(validate_native_schema(&bad).is_err());
+    let flat = NativeStateGraph::new(graph, &[]).unwrap().lower().unwrap();
     let graph = reload(&flat.graph);
     let names = graph
         .inputs()

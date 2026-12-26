@@ -1,7 +1,7 @@
-//! Schema validation for the first native FP32 KV profile. A domain import
-//! selects semantics. A caller bound supplies a limit, never a transition.
+//! Native state admission. One topological walk resolves typed effects.
+//! A caller bound supplies a limit, never a transition.
 use super::*;
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeKvInput {
@@ -52,8 +52,7 @@ pub struct NativeStateVersion {
 impl KvPlan {
     /// Project graph-local lineage from the same validated effects used for
     /// execution. Tensor-only histories have no native graph value identity.
-    pub fn native_lineage(&self) -> HashMap<ValueId, NativeStateVersion> {
-        let mut versions = HashMap::new();
+    fn record_lineage(&self, versions: &mut HashMap<ValueId, NativeStateVersion>) {
         for op in self.source_operations() {
             match op {
                 KvOp::Import {
@@ -87,21 +86,16 @@ impl KvPlan {
                 _ => {}
             }
         }
-        versions
     }
 }
 
 /// Check an author's graph before a request or capacity policy exists.
 /// Only the ONNX dimension range applies here. No executable plan escapes.
 pub fn validate_native_schema(graph: &Graph) -> Result<(), String> {
-    if bundle::has_bundle_inputs(graph) {
-        inspect_bundles(graph).map(drop)
-    } else {
-        inspect_kv_schema(graph).map(drop)
-    }
+    native_schema(graph).map(drop)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct NativeSchema {
     pub(super) lineage: HashMap<ValueId, NativeStateVersion>,
     pub(super) specs: HashMap<ValueId, BundleSpec>,
@@ -120,21 +114,13 @@ impl NativeSchema {
 /// Check an authored graph and return the version relationships for binding
 /// validation without choosing a runtime capacity or lowering the graph.
 pub fn native_schema(graph: &Graph) -> Result<NativeSchema, String> {
-    if bundle::has_bundle_inputs(graph) {
-        Ok(inspect_bundles(graph)?.schema)
-    } else {
-        Ok(NativeSchema {
-            lineage: inspect_kv_schema(graph)?.native_lineage(),
-            specs: HashMap::new(),
-        })
-    }
-}
-
-fn inspect_kv_schema(graph: &Graph) -> Result<KvPlan, String> {
     let inputs = graph
         .inputs()
         .iter()
         .filter_map(|&input| {
+            if bundle::is_bundle(graph, input) {
+                return None;
+            }
             graph
                 .try_value(input)?
                 .declared_type
@@ -146,16 +132,50 @@ fn inspect_kv_schema(graph: &Graph) -> Result<KvPlan, String> {
             })
         })
         .collect::<Vec<_>>();
-    inspect_kv(graph, &inputs)
+    Ok(inspect_native(graph, &inputs)?.schema)
 }
 
-/// Resolve the native graph without rewriting any operators or ports.
-/// Check all state uses, including retained intermediates and extra outputs.
-/// A validated graph can still be declined by a particular EP.
-pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, String> {
+/// A common SSA namespace with specialized access proofs. Neither proof
+/// alone covers all state uses in a mixed graph.
+#[derive(Debug, Clone)]
+pub struct NativeStatePlan {
+    schema: NativeSchema,
+    bundles: Vec<BundleOp>,
+    pub(super) kv: Option<Arc<KvPlan>>,
+}
+
+impl NativeStatePlan {
+    pub fn schema(&self) -> &NativeSchema {
+        &self.schema
+    }
+    pub fn bundle_ops(&self) -> &[BundleOp] {
+        &self.bundles
+    }
+    pub fn kv(&self) -> Option<&KvPlan> {
+        self.kv.as_deref()
+    }
+    pub fn into_kv_guards(self) -> Option<Arc<KvPlan>> {
+        self.kv
+    }
+}
+
+/// A KV-only consumer cannot silently discard other state dependencies.
+pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<Arc<KvPlan>, String> {
+    let plan = inspect_native(graph, inputs)?;
+    if !plan.bundles.is_empty() {
+        return Err(error(
+            "TensorBundle operations require a complete NativeStateGraph",
+        ));
+    }
+    plan.kv
+        .ok_or_else(|| error("no KVCache input, declare the opaque graph boundary"))
+}
+
+/// Resolve all native operations against the original graph without lowering.
+pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeStatePlan, String> {
     if graph.opset_import(DOMAIN) != Some(VERSION) || graph.ir_version.is_none_or(|v| v < 14) {
         return Err(format!(
-            "expected {DOMAIN} opset {VERSION} and IR >= 14, got {:?} and {:?}. Rebuild the model with native opaque KVCache inputs and outputs.",
+            "expected {DOMAIN} opset {VERSION} and IR >= 14, got {:?} and {:?}. Rebuild the model with native opaque inputs and outputs.",
             graph.opset_import(DOMAIN),
             graph.ir_version
         ));
@@ -183,6 +203,9 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
     }
     let mut ops = Vec::new();
     let mut versions = HashSet::new();
+    let mut schema = NativeSchema::default();
+    let mut bundles = Vec::new();
+    let mut field_reads = HashSet::new();
     for &id in graph.inputs() {
         if graph
             .value(id)
@@ -191,6 +214,16 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
             .and_then(TypeProto::opaque_type)
             .is_none()
         {
+            continue;
+        }
+        if bundle::is_bundle(graph, id) {
+            schema.lineage.insert(
+                id,
+                NativeStateVersion {
+                    root: id,
+                    updated: false,
+                },
+            );
             continue;
         }
         let state = cache(graph, id)?;
@@ -203,16 +236,18 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
         versions.insert(id);
         ops.push(KvOp::Import { state, capacity });
     }
-    if versions.is_empty() {
-        return Err(error("no KVCache input, declare the opaque graph boundary"));
+    if versions.is_empty() && schema.lineage.is_empty() {
+        return Err("declare at least one native opaque graph input".into());
     }
-    let mut output_names = HashSet::new();
-    for &id in graph.outputs() {
-        let name = graph.value(id).name.as_deref().unwrap_or_default();
-        if name.is_empty() || !output_names.insert(name) {
-            return Err(error(format!(
-                "give output {id:?} a unique nonempty name, got {name:?}"
-            )));
+    for ports in [graph.inputs(), graph.outputs()] {
+        let mut names = HashSet::new();
+        for &id in ports {
+            let name = graph.value(id).name.as_deref().unwrap_or_default();
+            if name.is_empty() || !names.insert(name) {
+                return Err(format!(
+                    "give each public port a unique nonempty name, got {name:?} at {id:?}"
+                ));
+            }
         }
     }
     for id in graph
@@ -221,12 +256,32 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
     {
         let n = graph.node(id);
         if n.domain() != DOMAIN {
-            if n.input_values().any(|v| versions.contains(&v)) {
-                return Err(error(format!(
-                    "{id:?} {} consumes opaque state outside {DOMAIN}, use a typed reader",
+            if n.input_values().chain(n.output_values()).any(|v| {
+                graph
+                    .value(v)
+                    .declared_type
+                    .as_ref()
+                    .and_then(TypeProto::opaque_type)
+                    .is_some()
+            }) {
+                return Err(format!(
+                    "{id:?} {} uses opaque state outside {DOMAIN}, use a typed state operation",
                     n.op_type
-                )));
+                ));
             }
+            continue;
+        }
+        if matches!(n.op_type.as_str(), "StateRead" | "StateReplace") {
+            let op = bundle::inspect_op(graph, id, &mut schema)?;
+            // The caller must supply the entire checked tuple. An arbitrary
+            // computed replacement has no such input geometry proof.
+            if !bounds.is_empty()
+                && let BundleOp::Read { state, outputs, .. } = &op
+                && graph.value(*state).is_graph_input()
+            {
+                field_reads.extend(outputs.iter().copied());
+            }
+            bundles.push(op);
             continue;
         }
         let malformed = || {
@@ -259,7 +314,9 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
             ("KVAppend", [Some(parent), Some(k), Some(v)]) => {
                 let past = read(*parent)?;
                 let next = cache(graph, output)?;
-                versions.insert(output);
+                if !versions.insert(output) {
+                    return Err(malformed());
+                }
                 KvOp::Update {
                     past,
                     next,
@@ -286,21 +343,40 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
             .and_then(TypeProto::opaque_type)
             .is_some()
             && !versions.contains(&id)
+            && (schema.bundle_spec(id).is_none() || graph.is_initializer(id))
         {
-            return Err(error(format!(
-                "unresolved opaque value {id:?} ({:?}), supply a KVCache port or a KVAppend successor",
+            return Err(format!(
+                "unresolved opaque value {id:?} ({:?}), supply a typed input or successor with a complete schema and no initializer",
                 value.name
-            )));
+            ));
         }
     }
-    let mut plan = KvPlan::new(graph, ops)?;
+    let kv = if ops.is_empty() {
+        None
+    } else {
+        let mut plan = KvPlan::new(graph, ops, &field_reads)?;
+        plan.record_lineage(&mut schema.lineage);
+        resolve_geometry(graph, &mut plan, &schema.lineage)?;
+        Some(Arc::new(plan))
+    };
+    Ok(NativeStatePlan {
+        schema,
+        bundles,
+        kv,
+    })
+}
+
+fn resolve_geometry(
+    graph: &Graph,
+    plan: &mut KvPlan,
+    lineage: &HashMap<ValueId, NativeStateVersion>,
+) -> Result<(), String> {
     #[derive(Default)]
     struct InputFacts {
         dims: [Option<usize>; 4],
         query_heads_gcd: Option<NonZeroUsize>,
         reads_input: bool,
     }
-    let lineage = plan.native_lineage();
     let mut geometry = HashMap::new();
     let dims = |id| {
         graph
@@ -393,5 +469,5 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
     }
     requirements.sort_unstable_by_key(|(id, _)| id.0);
     plan.requirements = requirements.into_boxed_slice();
-    Ok(plan)
+    Ok(())
 }

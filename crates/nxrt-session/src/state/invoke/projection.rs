@@ -4,8 +4,7 @@ use super::*;
 
 pub(super) enum Wider {
     Source(
-        Box<Graph>,
-        NativeKvInput,
+        Box<state::NativeStateGraph>,
         Arc<WeightStore>,
         ExecutionProviderOrder,
     ),
@@ -14,21 +13,19 @@ pub(super) enum Wider {
 
 impl Wider {
     pub(super) fn new(
-        graph: Graph,
-        input: NativeKvInput,
+        graph: state::NativeStateGraph,
         weights: Arc<WeightStore>,
         providers: ExecutionProviderOrder,
     ) -> Self {
-        Self::Source(Box::new(graph), input, weights, providers)
+        Self::Source(Box::new(graph), weights, providers)
     }
     pub(super) fn ready(&self) -> bool {
         matches!(self, Self::Prepared(_))
     }
     pub(super) fn prepare(&mut self) -> Result<&mut Projection> {
-        if let Self::Source(graph, input, weights, providers) = self {
-            let admitted =
-                state::NativeKvGraph::new((**graph).clone(), &[*input]).map_err(rejected)?;
-            let plan = Projection::new(admitted, &[*input], weights.clone(), providers.clone())?;
+        if let Self::Source(graph, weights, providers) = self {
+            // Retain the original on preparation failure so a later call can retry.
+            let plan = Projection::new((**graph).clone(), weights.clone(), providers.clone())?;
             *self = Self::Prepared(Box::new(plan));
         }
         let Self::Prepared(p) = self else {
@@ -40,7 +37,7 @@ impl Wider {
 
 pub(super) struct Projection {
     session: InferenceSession,
-    pub(super) kv_plan: Option<KvPlan>,
+    pub(super) kv_plan: Option<Arc<KvPlan>>,
     feeds: HashMap<ValueId, Vec<String>>,
 }
 
@@ -58,53 +55,34 @@ fn projection_names(graph: &Graph, ids: &[ValueId]) -> Vec<String> {
 
 impl Projection {
     pub(super) fn new(
-        admitted: state::NativeKvGraph,
-        inputs: &[NativeKvInput],
+        admitted: state::NativeStateGraph,
         weights: Arc<WeightStore>,
         providers: ExecutionProviderOrder,
     ) -> Result<Self> {
         let projected = admitted.lower().map_err(rejected)?;
-        let feeds = inputs
+        let graph = projected.graph;
+        let mut feeds = HashMap::new();
+        for (&id, fields) in projected
+            .kv_ports
             .iter()
-            .map(|binding| {
-                let id = binding.input;
-                (
-                    id,
-                    projection_names(&projected.graph, &projected.ports[&id]),
-                )
-            })
-            .collect();
-        Self::prepare(
-            projected.graph,
-            weights,
-            providers,
-            feeds,
-            Some(projected.plan),
-        )
-    }
-
-    pub(super) fn bundles(
-        admitted: state::NativeBundleGraph,
-        weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
-    ) -> Result<Self> {
-        let projected = admitted.lower().map_err(rejected)?;
-        let feeds = projected
-            .ports
-            .iter()
-            .filter(|(id, _)| projected.plan.version(**id).is_some_and(|v| v.root == **id))
-            .map(|(&id, ids)| (id, projection_names(&projected.graph, ids)))
-            .collect();
-        Self::prepare(projected.graph, weights, providers, feeds, None)
-    }
-
-    fn prepare(
-        graph: Graph,
-        weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
-        feeds: HashMap<ValueId, Vec<String>>,
-        kv_plan: Option<KvPlan>,
-    ) -> Result<Self> {
+            .map(|(id, pair)| (id, pair.as_slice()))
+            .chain(
+                projected
+                    .bundle_ports
+                    .iter()
+                    .map(|(id, fields)| (id, fields.as_slice())),
+            )
+        {
+            if projected
+                .plan
+                .schema()
+                .version(id)
+                .is_some_and(|v| v.root == id)
+            {
+                feeds.insert(id, projection_names(&graph, fields));
+            }
+        }
+        let kv_plan = projected.plan.into_kv_guards();
         let expected_names = graph
             .outputs()
             .iter()

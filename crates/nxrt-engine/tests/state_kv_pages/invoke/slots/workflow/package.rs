@@ -594,3 +594,6 @@ mod branch;
 
 #[path = "package/bundle.rs"]
 mod bundle;
+
+#[path = "package/mixed.rs"]
+mod mixed;

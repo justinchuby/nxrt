@@ -3,19 +3,17 @@
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, TypeProto, ValueId, onnx::type_proto};
 use std::collections::{HashMap, HashSet};
 mod bundle;
-pub use bundle::{
-    BundleField, BundleOp, BundlePlan, BundleSpec, BundleTensorGraph, NativeBundleGraph,
-    bundle_type, inspect_bundles,
-};
+pub use bundle::{BundleField, BundleOp, BundleSpec, bundle_type};
 mod conv;
 mod effects;
 mod fixed_prefix;
 mod lower;
-pub use lower::{KvTensorGraph, NativeKvGraph, lower_kv};
+pub use lower::{KvTensorGraph, NativeStateGraph, StateTensorGraph, lower_kv};
 mod native;
 pub use native::{
-    KvEmptyError, KvHistory, KvRequirements, NativeKvInput, NativeSchema, NativeStateVersion,
-    inspect_kv, native_schema, uses_state_domain, validate_native_schema,
+    KvEmptyError, KvHistory, KvRequirements, NativeKvInput, NativeSchema, NativeStatePlan,
+    NativeStateVersion, inspect_kv, inspect_native, native_schema, uses_state_domain,
+    validate_native_schema,
 };
 mod plan;
 mod projection;
