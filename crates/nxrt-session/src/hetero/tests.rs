@@ -11140,6 +11140,111 @@ fn controlled_host_cover_with_conversion_disabled_preserves_the_source_opset() {
 }
 
 #[test]
+fn controlled_authored_host_cover_ignores_an_excluded_standalone_registration() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let expanded = graph.create_named_value("expanded", DataType::Float32, static_shape([1, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut expand = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    expand
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![0]));
+    let expand = graph.insert_node(expand);
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(expanded)], vec![y]));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiled = Arc::new(AtomicUsize::new(0));
+    let host = |op| {
+        Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(SubsetCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                    op,
+                    requires_retained: false,
+                    compiled: compiled.clone(),
+                    fail_compile: Arc::new(Default::default()),
+                    work_requests: None,
+                })),
+        )
+    };
+    let build = |excluded_device, tail: Arc<dyn ExecutionProvider>| {
+        let mut excluded = AcceleratorEp::new(vec!["Unsqueeze", "Relu"]);
+        excluded.device = excluded_device;
+        excluded.must_not_probe = vec!["Unsqueeze", "Relu"];
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(host("Unsqueeze"))
+                    .then(Arc::new(excluded))
+                    .then(tail),
+            )
+            .option("opset_conversion", "none")
+            .placement_control(PlacementControl::new().phase_override(
+                crate::PhaseKind::General,
+                crate::PhasePlacementOverride {
+                    excluded_eps: [EpId(1)].into(),
+                    ..Default::default()
+                },
+            ))
+            .build()
+    };
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    assert!(matches!(
+        build(DeviceId::new(DeviceType::Cuda, 0), host("Relu")),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(compiled.load(Ordering::SeqCst), 0);
+    let result = build(DeviceId::cpu(), host("Relu"));
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(
+            matches!(result, Err(SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary,
+        }) if placement_summary.contains("forbids mixed covers"))
+        );
+        assert_eq!(compiled.load(Ordering::SeqCst), 0);
+        let mut session = build(DeviceId::cpu(), linked_compile_only_cpu(&weights, limits))
+            .expect("a complete Host offer still works with mixing disabled");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(expand, EpId(2)), (relu, EpId(2))])
+        );
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+        let input = Tensor::from_f32(&[2], &[-2., 3.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., 3.]
+        );
+        return;
+    }
+    let mut session = result.expect("only the two non-excluded Host compilers participate");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(expand, EpId(0)), (relu, EpId(2))])
+    );
+    assert_eq!(plan.transfers.len(), 1);
+    let source = session.graph();
+    assert_eq!(source.opset_import(""), Some(11));
+    assert_eq!(source.node(expand).inputs(), &[Some(x)]);
+    assert!(
+        matches!(source.node(expand).attr("axes"), Some(Attribute::Ints(axes)) if axes == &[0])
+    );
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    assert_eq!(compiled.load(Ordering::SeqCst), 2);
+    let input = Tensor::from_f32(&[2], &[-2., 3.]).unwrap();
+    let outputs = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].shape, [1, 2]);
+    assert_eq!(outputs[0].to_vec_f32(), [0., 3.]);
+}
+
+#[test]
 fn strict_host_cover_conversion_uses_a_complete_cover_not_excluded_leaf_probes() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 11);
@@ -20926,6 +21031,7 @@ fn compile_only_host_covers_opt_out_child() {
     costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cover();
     compile_only_host_placement_keeps_private_symbols_inside_selected_regions();
     compile_only_host_search_reserves_a_later_whole_offer();
+    controlled_authored_host_cover_ignores_an_excluded_standalone_registration();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         controlled_device_host_cover_accepts_custom_source_offers();

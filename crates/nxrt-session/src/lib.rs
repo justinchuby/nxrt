@@ -1812,7 +1812,12 @@ impl SessionBuilder {
                     || has_fixed_host_owner
                     || candidates.iter().all(|candidate| {
                         placement::compile_only_host_compiler(candidate.provider.as_ref())
-                    }));
+                    })
+                    || (opset_conversion == OpsetConversionPolicy::None
+                        && PlacementPlanner::authored_compile_only_host_cohort(
+                            &candidates,
+                            &control,
+                        )?));
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
             let cost_model = self.placement_cost_model.take();
             let compare_unpinned_covers = cost_model.is_some() && level == OptimizationLevel::None;
