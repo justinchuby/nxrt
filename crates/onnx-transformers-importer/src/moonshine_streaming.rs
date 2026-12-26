@@ -15,9 +15,11 @@ use serde::Deserialize;
 use std::{path::Path, sync::Arc};
 
 mod encoder;
+mod memory;
 pub use encoder::{
     ImportedMoonshineStreamingEncoder, import_moonshine_streaming_encoder_checkpoint,
 };
+pub use memory::{ImportedMoonshineStreamingMemory, import_moonshine_streaming_memory_checkpoint};
 
 const ENTRY: &str = "import_moonshine_streaming_encoder_checkpoint";
 pub(crate) const MODEL: FamilyRegistration =
@@ -28,6 +30,8 @@ pub(crate) const ENCODER: FamilyRegistration =
 #[derive(Deserialize)]
 struct Config {
     model_type: String,
+    hidden_size: Option<usize>,
+    max_position_embeddings: Option<usize>,
     encoder_config: Option<Encoder>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
@@ -99,15 +103,15 @@ fn read_encoder_config(directory: &Path, options: ImportOptions) -> Result<Encod
         options.context_limit.is_none(),
         "Moonshine Streaming waveform frontend has no text context_limit; omit that option"
     );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    resolver::checkpoint_identity(&bytes)?;
-    let cfg: Config = serde_json::from_slice(&bytes)
-        .context("read Moonshine Streaming encoder framing configuration")?;
+    let cfg = read_config(directory)?;
     let encoder = match cfg.model_type.as_str() {
         "moonshine_streaming" => cfg
             .encoder_config
             .context("Moonshine Streaming parent needs its original encoder_config")?,
-        "moonshine_streaming_encoder" => cfg.standalone,
+        "moonshine_streaming_encoder" => Encoder {
+            hidden_size: cfg.hidden_size,
+            ..cfg.standalone
+        },
         other => anyhow::bail!(
             "Moonshine Streaming frontend rejects model_type={other:?}; supply a Moonshine Streaming checkpoint"
         ),
@@ -119,14 +123,21 @@ fn read_encoder_config(directory: &Path, options: ImportOptions) -> Result<Encod
             .is_none_or(|x| x == "moonshine_streaming_encoder"),
         "Moonshine Streaming encoder_config must describe moonshine_streaming_encoder"
     );
-    let dtype = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
-    ensure!(
-        dtype.is_none_or(|d| d == DataType::Float32),
-        "Moonshine Streaming frontend does not support {dtype:?}; supply original Float32 checkpoint weights"
-    );
     Ok(encoder)
 }
 
+fn read_config(directory: &Path) -> Result<Config> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    resolver::checkpoint_identity(&bytes)?;
+    let cfg: Config =
+        serde_json::from_slice(&bytes).context("read Moonshine Streaming checkpoint geometry")?;
+    let dtype = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
+    ensure!(
+        dtype.is_none_or(|d| d == DataType::Float32),
+        "Moonshine Streaming import does not support {dtype:?}; supply original Float32 checkpoint weights"
+    );
+    Ok(cfg)
+}
 impl Encoder {
     fn framing(&self) -> Result<Framing> {
         let sample_rate = self.sample_rate.unwrap_or(16_000);

@@ -613,6 +613,11 @@ the acoustic encoder and its configured per-layer asymmetric attention
 windows. It returns `last_hidden_state` and `audio_attention_mask` for a whole
 prepared waveform. Incremental state and text decoding are not included.
 
+`import_moonshine_streaming_memory_checkpoint` prepares decoder memory
+from `encoder_hidden_states`. It adds the decoder's learned audio position
+rows before applying the original width projection, when present. The
+`cross_attention_memory` result is not a projected key/value cache.
+
 `import_lxmert_region_embeddings_checkpoint` accepts original Float32
 LXMERT weights and projects precomputed `visual_feats` and `visual_pos`
 with matching batch and region axes. `visual_embeddings` averages their

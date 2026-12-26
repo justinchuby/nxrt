@@ -1,7 +1,81 @@
 use super::*;
 use onnx_transformers_importer::{
     import_moonshine_streaming_encoder_checkpoint, import_moonshine_streaming_frontend_checkpoint,
+    import_moonshine_streaming_memory_checkpoint,
 };
+
+#[test]
+fn moonshine_decoder_memory_preserves_absolute_audio_positions_and_projection_order() {
+    let input = Tensor::from_f32(&[2, 2, 2], &[1., 2., 3., 4., -1., -2., -3., -4.]).unwrap();
+    for (prefix, decoder_width) in [("decoder.", 2), ("model.decoder.", 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = json!({"model_type":"moonshine_streaming",
+            "hidden_size":decoder_width,"max_position_embeddings":3,
+            "encoder_config":{"model_type":"moonshine_streaming_encoder","hidden_size":2}});
+        let tensor = |role, shape, vals: &[f32]| SourceTensor {
+            name: format!("{prefix}{role}"),
+            shape,
+            dtype: "F32",
+            bytes: vals.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        };
+        let mut tensors = vec![
+            tensor(
+                "pos_emb.weight",
+                vec![3, 2],
+                &[0.5, 1., -1., 0.5, 90., -90.],
+            ),
+            tensor(
+                "embed_tokens.weight",
+                vec![1, decoder_width],
+                &[0., 0.][..decoder_width],
+            ),
+        ];
+        if decoder_width == 1 {
+            tensors.push(tensor("proj.weight", vec![1, 2], &[2., -0.5]));
+        }
+        let windows = write_checkpoint(dir.path(), &config, &tensors, true);
+        let model = import_moonshine_streaming_memory_checkpoint(
+            dir.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(
+            [
+                model.max_audio_frames,
+                model.input_width,
+                model.output_width
+            ],
+            [3, 2, decoder_width]
+        );
+        assert!(
+            model
+                .weights
+                .named_initializer(&format!("{prefix}embed_tokens.weight"))
+                .is_none()
+        );
+        let key = format!("{prefix}pos_emb.weight");
+        let param = model.weights.named_initializer(&key).unwrap();
+        let WeightRef::External {
+            path, offset, dims, ..
+        } = param.weight()
+        else {
+            panic!("expected original audio position table");
+        };
+        assert_eq!((path, *offset), (&windows[&key].0, windows[&key].1));
+        assert_eq!(dims, &[3, 2]);
+        let out = session(model.graph, model.weights, "none")
+            .run(&[("encoder_hidden_states", &input)])
+            .unwrap();
+        assert_eq!(out[0].shape, [2, 2, decoder_width]);
+        let wanted: &[f32] = if decoder_width == 1 {
+            &[1.5, 1.75, -0.5, -6.25]
+        } else {
+            &[1.5, 3., 2., 4.5, -0.5, -1., -4., -3.5]
+        };
+        near(&out[0].to_vec_f32(), wanted, "Moonshine decoder memory");
+    }
+}
 
 #[test]
 fn moonshine_encoder_uses_exclusive_windows_and_unit_offset_scale() {

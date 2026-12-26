@@ -218,7 +218,8 @@ pub use mistral_large4_projector::{
 };
 pub use moonshine_streaming::{
     ImportedMoonshineStreamingEncoder, ImportedMoonshineStreamingFrontend,
-    import_moonshine_streaming_encoder_checkpoint, import_moonshine_streaming_frontend_checkpoint,
+    ImportedMoonshineStreamingMemory, import_moonshine_streaming_encoder_checkpoint,
+    import_moonshine_streaming_frontend_checkpoint, import_moonshine_streaming_memory_checkpoint,
 };
 pub use muse_spark_audio::{ImportedMuseSparkAudio, import_muse_spark_audio_checkpoint};
 pub use muse_vision::{
