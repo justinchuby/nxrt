@@ -94,6 +94,7 @@ pub mod trajectory_transformer;
 pub mod transducer_step;
 pub mod value_memory_encoder;
 pub mod waveform_position_encoder;
+pub mod windowed_waveform_encoder;
 
 pub mod causal_glu_conv;
 pub mod chunked_audio_attention;
