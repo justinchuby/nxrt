@@ -1,6 +1,7 @@
 use super::*;
 use onnx_transformers_importer::{
     import_moonshine_streaming_decoder_checkpoint,
+    import_moonshine_streaming_decoder_with_history_checkpoint,
     import_moonshine_streaming_self_attention_checkpoint,
     import_moonshine_streaming_waveform_logits_checkpoint,
 };
@@ -58,6 +59,109 @@ fn decoder_fixture(positions: usize) -> (Value, Vec<SourceTensor>) {
     );
     add(&format!("{layer}.mlp.fc2.bias"), &[4], &[0.; 4]);
     (config, tensors)
+}
+
+#[test]
+fn moonshine_decoder_replays_two_stateful_layers_against_the_whole_prefix() {
+    use nxrt_ir::state::KvHistory;
+    use nxrt_session::{
+        ExecutionProviderOrder, cpu_allocator,
+        state::{InvocationSession, KvOwner},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, mut tensors) = decoder_fixture(4);
+    config["num_hidden_layers"] = json!(2);
+    let successor = tensors
+        .iter()
+        .filter_map(|tensor| {
+            let key = tensor.name.strip_prefix("model.decoder.layers.0.")?;
+            Some(SourceTensor {
+                name: format!("model.decoder.layers.1.{key}"),
+                shape: tensor.shape.clone(),
+                bytes: tensor.bytes.clone(),
+                dtype: tensor.dtype,
+            })
+        })
+        .collect::<Vec<_>>();
+    tensors.extend(successor);
+    write_checkpoint(dir.path(), &config, &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let options = ImportOptions::default();
+    let prefix =
+        import_moonshine_streaming_decoder_checkpoint(dir.path(), admission.clone(), options)
+            .unwrap();
+    let stateful =
+        import_moonshine_streaming_decoder_with_history_checkpoint(dir.path(), admission, options)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    let audio = Tensor::from_f32(&[1, 2, 4], &[0., 1., 0., 0., 0., 0., 3., 0.]).unwrap();
+    let audio_mask = Tensor::from_raw(DataType::Bool, vec![1, 2], &[1, 0]).unwrap();
+    let ids = Tensor::from_i64(&[1, 3], &[0, 1, 2]).unwrap();
+    let text_mask = Tensor::from_i64(&[1, 3], &[1; 3]).unwrap();
+    let expected = session(prefix.graph, prefix.weights, "none")
+        .run(&[
+            ("input_ids", &ids),
+            ("attention_mask", &text_mask),
+            ("encoder_hidden_states", &audio),
+            ("encoder_attention_mask", &audio_mask),
+        ])
+        .unwrap()[0]
+        .to_vec_f32();
+    let cap = std::num::NonZeroUsize::new(4).unwrap();
+    let mut native = InvocationSession::new(
+        stateful.graph,
+        stateful.weights,
+        ExecutionProviderOrder::new(cpu_allocator()),
+        &[
+            ("past.0", KvOwner::dense(cap)),
+            ("past.1", KvOwner::dense(cap)),
+        ],
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let history = KvHistory {
+        batch: 1,
+        heads: 1,
+        length: 0,
+        key_width: 4,
+        value_width: 4,
+    };
+    let mut a = native.empty_with("past.0", history).unwrap();
+    let mut b = native.empty_with("past.1", history).unwrap();
+    for (start, tokens, mask) in [
+        (0, &[0i64, 1][..], &[1u8, 0, 1, 1][..]),
+        (2, &[2][..], &[1, 1, 1][..]),
+    ] {
+        let end = start + tokens.len();
+        let ids = Tensor::from_i64(&[1, tokens.len()], tokens).unwrap();
+        let positions = Tensor::from_i64(
+            &[1, tokens.len()],
+            &(start as i64..end as i64).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, tokens.len(), end], mask).unwrap();
+        let out = native
+            .invoke(
+                &[
+                    ("input_ids", &ids),
+                    ("position_ids", &positions),
+                    ("attention_mask", &mask),
+                    ("encoder_hidden_states", &audio),
+                    ("encoder_attention_mask", &audio_mask),
+                ],
+                &[("past.0", &a), ("past.1", &b)],
+            )
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        near(
+            &out.tensor("logits").unwrap().to_vec_f32(),
+            &expected[4 * start..4 * end],
+            "whole decoder 2+1 replay",
+        );
+        a = out.state("present.0").unwrap().clone();
+        b = out.state("present.1").unwrap().clone();
+        assert_eq!(
+            [a.history().unwrap().length, b.history().unwrap().length],
+            [end; 2]
+        );
+    }
 }
 
 #[test]

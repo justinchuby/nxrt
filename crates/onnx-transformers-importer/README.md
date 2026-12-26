@@ -625,6 +625,14 @@ and a Boolean `encoder_attention_mask` from the acoustic encoder. The
 decoder already adds audio positions; pass encoder output, not prepared
 cross-attention memory. This route does not expose a KV cache.
 
+`import_moonshine_streaming_decoder_with_history_checkpoint` returns chunk
+logits and one opaque self-attention successor per decoder layer. Supply
+absolute Int64 `position_ids`, a Boolean causal `attention_mask` with shape
+`[batch, 1, chunk, history_after_append]` and at least one visible key per
+query, and `past.{layer}` states. Start with empty history and carry
+`present.{layer}` between calls. The decoder still projects acoustic memory
+each time; this route does not maintain incremental waveform state.
+
 `import_moonshine_streaming_waveform_logits_checkpoint` connects the acoustic
 encoder and decoder in one graph. Feed Float32 `input_values`, an Int64
 `audio_sample_mask` matching the waveform, and Int64 `input_ids` and
