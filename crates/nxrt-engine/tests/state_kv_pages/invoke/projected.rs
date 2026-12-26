@@ -264,3 +264,40 @@ fn grouped_projections_alternate_rows_and_chunks_without_history_replay() -> any
 
 #[path = "projected/consumers.rs"]
 mod consumers;
+
+#[test]
+fn check_private_tensor_stage_ports_before_the_first_row() -> anyhow::Result<()> {
+    let (g, weights) = reload(Readout::Contexts)?;
+    let owner = KvOwner::with_store(8.try_into()?, Arc::new(pool(16)?));
+    let providers = negotiation::rewriting(|g| {
+        let mut ids = g.outputs().to_vec();
+        ids.reverse();
+        g.set_outputs(ids);
+    })?;
+    let error = InvocationSession::new(g, weights, providers, &[("history", owner)])
+        .err()
+        .expect("accepted swapped stage results");
+    assert!(error.to_string().contains("prepared output"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn a_known_scalar_stage_input_cannot_become_a_vector() -> anyhow::Result<()> {
+    let (g, weights) = reload(Readout::Logits)?;
+    let owner = KvOwner::with_store(8.try_into()?, Arc::new(pool(16)?));
+    let providers = negotiation::rewriting(|g| {
+        if let Some(id) = g
+            .inputs()
+            .iter()
+            .copied()
+            .find(|&id| g.value(id).rank() == Some(0))
+        {
+            g.value_mut(id).set_shape(vec![1.into()]);
+        }
+    })?;
+    let error = InvocationSession::new(g, weights, providers, &[("history", owner)])
+        .err()
+        .expect("accepted rank change");
+    assert!(error.to_string().contains("prepared input"), "{error}");
+    Ok(())
+}

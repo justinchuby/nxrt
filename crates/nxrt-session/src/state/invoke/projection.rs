@@ -83,28 +83,11 @@ impl Projection {
             }
         }
         let kv_plan = projected.plan.into_kv_guards();
-        let expected_names = graph
-            .outputs()
-            .iter()
-            .map(|&id| graph.value(id).name.clone().unwrap())
-            .collect::<Vec<_>>();
-        let session = InferenceSession::builder()
-            .execution_providers(providers)
-            .model_graph(graph, weights)
-            .build()?;
-        crate::state::require_explicit_state(&session)?;
-        if !session
-            .outputs()
-            .iter()
-            .map(|o| &o.name)
-            .eq(&expected_names)
-        {
-            return Err(rejected(
-                "tensor preparation changed output order, preserve the state projection signature"
-                    .into(),
-            ));
-        }
-
+        let session = crate::state::prepare_tensor(
+            InferenceSession::builder().execution_providers(providers),
+            graph,
+            weights,
+        )?;
         Ok(Self {
             session,
             kv_plan,

@@ -256,13 +256,10 @@ impl TensorStateSpec {
                 )));
             }
             let graph = session.graph();
-            for (ids, index, name) in [
-                (graph.inputs(), input, port.input),
-                (graph.outputs(), output, port.output),
-            ] {
+            for (ids, index) in [(graph.inputs(), input), (graph.outputs(), output)] {
                 if !ids.get(index).is_some_and(|&id| {
                     let value = graph.value(id);
-                    value.name.as_deref() == Some(name) && value.tensor_shape().is_some()
+                    value.rank() == Some(slot.shape.len())
                 }) {
                     return Err(rejected(format!(
                         "state slot {:?} requires a matching prepared tensor port with known rank",
