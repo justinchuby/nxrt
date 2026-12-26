@@ -677,6 +677,7 @@ impl PluginExecutionProvider {
         initializers: &'a dyn InitializerResolver,
         model_path: Option<&Path>,
         claims: Vec<SourceRegionClaim>,
+        required: bool,
         recovery_budget: &mut usize,
     ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
         self.discover_strict_device_regions(
@@ -685,7 +686,7 @@ impl PluginExecutionProvider {
             model_path,
             StrictDeviceRegions::Exact {
                 claims,
-                required: true,
+                required,
                 recovery_budget: Some(recovery_budget),
             },
         )
@@ -1387,7 +1388,7 @@ impl PluginExecutionProvider {
                         stream_aware,
                     ));
                 }
-                StrictDeviceRegionDiscovery::Declined(reason) if require_complete_cover => {
+                StrictDeviceRegionDiscovery::Declined(reason) => {
                     if let Some(budget) = recovery_budget.as_deref_mut()
                         && *budget > 1
                         && validate_static_device_source_offer(&region, &claim).is_ok()
@@ -1437,21 +1438,21 @@ impl PluginExecutionProvider {
                             }
                         }
                     }
-                    let label = if exact {
-                        format!(
-                            "proposed Device region #{index} with source nodes {:?}",
-                            claim.node_ids
-                        )
-                    } else {
-                        format!(
-                            "required Device region of {} nodes starting at {:?}",
-                            region.num_nodes(),
-                            region.nodes().keys().next(),
-                        )
-                    };
-                    return Err(required_decline(format_args!("{label}"), &reason));
-                }
-                StrictDeviceRegionDiscovery::Declined(reason) => {
+                    if require_complete_cover {
+                        let label = if exact {
+                            format!(
+                                "proposed Device region #{index} with source nodes {:?}",
+                                claim.node_ids
+                            )
+                        } else {
+                            format!(
+                                "required Device region of {} nodes starting at {:?}",
+                                region.num_nodes(),
+                                region.nodes().keys().next(),
+                            )
+                        };
+                        return Err(required_decline(format_args!("{label}"), &reason));
+                    }
                     tracing::trace!(provider = self.name(), %reason, "declining strict Device offer");
                     if exact {
                         break;
