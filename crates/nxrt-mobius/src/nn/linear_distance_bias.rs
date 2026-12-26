@@ -44,6 +44,17 @@ impl PositionMaskValue {
         };
         Ok(scores.intersect(op, keep.clone())?.into_value())
     }
+    pub(crate) fn restrict_visibility(
+        op: &mut OpBuilder<'_>,
+        mask: Value,
+        keep: Option<&Value>,
+    ) -> Result<Value> {
+        let Some(keep) = keep else { return Ok(mask) };
+        let scores = Self {
+            kind: PositionMaskKind::Boolean(mask),
+        };
+        Ok(scores.intersect(op, keep.clone())?.into_value())
+    }
     pub fn into_value(self) -> Value {
         match self.kind {
             PositionMaskKind::Boolean(value) | PositionMaskKind::Additive(value) => value,
@@ -160,22 +171,10 @@ impl LinearDistanceBias {
                 )));
             }
         };
-        let current = Self::extent(op, query, query_axis)?;
-        let past = Self::extent(op, past_key, 2)?;
+        let current = op.axis_extent(query, query_axis)?;
+        let past = op.axis_extent(past_key, 2)?;
         let total = op.add(&past, &current)?;
         self.for_length(op, total)
-    }
-
-    fn extent(op: &mut OpBuilder<'_>, tensor: &Value, axis: i64) -> Result<Value> {
-        let shape = op.onnx(
-            "Shape",
-            &[tensor.into()],
-            &[
-                ("start", nxrt_ir::Attribute::Int(axis)),
-                ("end", nxrt_ir::Attribute::Int(axis + 1)),
-            ],
-        )?;
-        op.onnx("Squeeze", &[(&shape).into(), Input::Ints(&[0])], &[])
     }
 
     /// Return FP32 [1,H,1,L] with slope[h] * j at chronological key j.
@@ -184,7 +183,7 @@ impl LinearDistanceBias {
     /// This uses KVRead and can require tensor fallback on paged stores.
     pub fn for_history(&self, op: &mut OpBuilder<'_>, history: &KvState) -> Result<Value> {
         let [keys, _] = history.read(op)?;
-        let total = Self::extent(op, &keys, 2)?;
+        let total = op.axis_extent(&keys, 2)?;
         self.for_length(op, total)
     }
 

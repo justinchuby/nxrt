@@ -43,7 +43,7 @@ enum Source {
     },
     Produced(Option<String>),
     // The complete chronological range is proven against the reader's version.
-    KeyBias(projection::KeyBias),
+    ScoreRule(projection::ScoreRule),
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +60,7 @@ enum Role {
     Visibility,
     Row,
     Computed,
-    KeyBias(projection::KeyBias),
+    ScoreRule(projection::ScoreRule),
 }
 
 /// A public feed and the axis corresponding to appended KV rows.
@@ -182,16 +182,16 @@ impl KvPlan {
         ids
     }
 
-    pub(super) fn key_bias(&self, id: ValueId) -> Option<projection::KeyBias> {
+    pub(super) fn score_rule(&self, id: ValueId) -> Option<projection::ScoreRule> {
         match self.ports.get(&id)?.source {
-            Source::KeyBias(bias) => Some(bias),
+            Source::ScoreRule(rule) => Some(rule),
             _ => None,
         }
     }
 
-    /// A fused key term consumes only the optional visibility operand.
+    /// A fused score rule consumes only the optional visibility operand.
     pub(super) fn score_input(&self, id: ValueId) -> Option<ValueId> {
-        self.key_bias(id).map_or(Some(id), |bias| bias.visible)
+        self.score_rule(id).map_or(Some(id), |rule| rule.visible)
     }
 
     pub(super) fn reads_feed(&self, id: ValueId) -> bool {
@@ -250,10 +250,10 @@ impl KvPlan {
                         .ok_or_else(|| error(format!("unnamed operand {id:?}")))?;
                     Source::Feed(name, dtype)
                 }
-                (Role::KeyBias(bias), false) => Source::KeyBias(bias),
+                (Role::ScoreRule(rule), false) => Source::ScoreRule(rule),
                 (Role::Visibility, false) => Source::Projected {
                     proof: projection::padding(g, id, shape).ok_or_else(|| error(format!(
-                        "KVAttention mask {id:?} needs a public Boolean mask or [B,L] padding expanded on axes 1 and 2 after an optional integer-to-Boolean Cast"
+                        "KVAttention mask {id:?} needs public Boolean visibility, expanded [B,L] padding or a proven same-chunk mask from this query and KV version"
                     )))?,
                     output: v.name.clone(),
                 },
@@ -335,14 +335,20 @@ impl KvPlan {
                                 )));
                             }
                         };
-                        if dtype == DataType::Float32 && !g.value(mask).is_graph_input() {
-                            let bias = projection::per_key(g, mask, state).ok_or_else(|| error(format!(
-                                "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias or derive the range from this version with optional Where(visibility, bias, -inf)"
-                            )))?;
-                            if let Some(keep) = bias.visible {
+                        let rule = match dtype {
+                            DataType::Float32 if !g.value(mask).is_graph_input() => {
+                                Some(projection::per_key(g, mask, state).ok_or_else(|| error(format!(
+                                    "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias or derive the range from this version with optional Where(visibility, bias, -inf)"
+                                )))?)
+                            }
+                            DataType::Bool => projection::same_chunk(g, mask, state, query),
+                            _ => None,
+                        };
+                        if let Some(rule) = rule {
+                            if let Some(keep) = rule.visible {
                                 add(keep, DataType::Bool, Role::Visibility)?;
                             }
-                            add(mask, dtype, Role::KeyBias(bias))?;
+                            add(mask, dtype, Role::ScoreRule(rule))?;
                         } else if dtype == DataType::Bool {
                             add(mask, dtype, Role::Visibility)?;
                         } else {
@@ -585,7 +591,7 @@ impl KvPlan {
                     ),
                     Source::Projected { proof, .. } => proof.binding(&p.shape),
                     Source::Field { .. } => ("bundle field", DataType::Float32, p.shape.as_slice()),
-                    Source::Produced(_) | Source::KeyBias(_) => {
+                    Source::Produced(_) | Source::ScoreRule(_) => {
                         facts.insert(id, shape);
                         continue;
                     }
@@ -812,10 +818,10 @@ impl KvPlan {
                     if let Some((id, _)) = scores {
                         verify(id, &self.ports[&id], [q[0], q[1], q[2], k[2]], &mut symbols)?;
                     }
-                    // Where(keep, bias, -inf) has two shape obligations.
+                    // A score rule with visibility has two shape obligations.
                     // Bind the public visibility first. Its singleton axes
                     // can broadcast even when declared with dynamic symbols.
-                    let keep = mask.and_then(|id| self.key_bias(id)?.visible);
+                    let keep = mask.and_then(|id| self.score_rule(id)?.visible);
                     for id in keep.into_iter().chain(mask) {
                         // A singleton batch, head or query axis broadcasts. Keep
                         // the key axis exact because short masks pad missing keys.
@@ -832,6 +838,15 @@ impl KvPlan {
                             if i != 3 && supplied[i] == Some(1) {
                                 *axis = Some(1);
                             }
+                        }
+                        if matches!(
+                            self.score_rule(id).map(|rule| rule.term),
+                            Some(projection::ScoreTerm::SameChunk(_))
+                        ) {
+                            // Membership always spans every query. Only the
+                            // optional visibility can widen batch and heads.
+                            let axes = keep.map(|id| facts[&id]).unwrap_or([Some(1); 4]);
+                            expected = [axes[0], axes[1], q[2], k[2]];
                         }
                         verify(id, &self.ports[&id], expected, &mut symbols)?;
                         if let Some(&(name, mask)) = masks.get(&id)

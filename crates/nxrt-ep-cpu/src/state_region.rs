@@ -75,16 +75,31 @@ impl StateKernel<KvRowRegion> for RowAttention {
             // holes still filters the bounded interval in logical order.
             let visibility = match reader.score {
                 KvScore::Mask(KvRowMask::Boolean(shape, data)) => Some((shape, data)),
-                KvScore::Linear { visible, .. } => visible,
+                KvScore::Linear { visible, .. } | KvScore::SameChunk { visible, .. } => visible,
                 KvScore::Plain | KvScore::Mask(KvRowMask::Additive(..)) => None,
+            };
+            let key_range = |remaining| {
+                let (lo, hi) = AttentionWindow::kv_range(reader.options.visibility, end, remaining);
+                if let KvScore::SameChunk { size, .. } = reader.score {
+                    // Integer ONNX Div truncates toward zero. A query just
+                    // before key zero still lies in chunk zero. Earlier
+                    // chunks have no keys. Causality independently clips hi.
+                    if remaining.saturating_sub(end) >= size.get() {
+                        return (0, 0);
+                    }
+                    let position = end.saturating_sub(remaining);
+                    let start = position - position % size;
+                    (lo.max(start), hi.min(start.saturating_add(size.get())))
+                } else {
+                    (lo, hi)
+                }
             };
             let span = match visibility {
                 Some(([1, 1, 1, _], visible)) => {
                     // The first query has the earliest window start and
                     // the last query aligns with the final key. Older holes
                     // cannot force per-key filtering inside this chunk.
-                    let (lo, _) =
-                        AttentionWindow::kv_range(reader.options.visibility, end, rows.row_count());
+                    let (lo, _) = key_range(rows.row_count());
                     crate::kernels::attention::boolean_span(visible, lo, end)
                 }
                 _ => None,
@@ -104,11 +119,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 let head = index / rows.row_count();
                 let kv_head = head / group;
                 let token = index % rows.row_count();
-                let (lo, hi) = AttentionWindow::kv_range(
-                    reader.options.visibility,
-                    end,
-                    rows.row_count() - token,
-                );
+                let (lo, hi) = key_range(rows.row_count() - token);
                 let (lo, hi) = (lo.max(first), hi.min(last));
                 let range = |[_, h, u, _]: [usize; 4]| {
                     let start = ((if h == 1 { 0 } else { head * u })
@@ -140,7 +151,9 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     KvScore::Linear { slopes, .. } => Some(ScoreBias::Linear(
                         slopes[if slopes.len() == 1 { 0 } else { head }],
                     )),
-                    KvScore::Plain | KvScore::Mask(KvRowMask::Boolean(..)) => None,
+                    KvScore::Plain
+                    | KvScore::SameChunk { .. }
+                    | KvScore::Mask(KvRowMask::Boolean(..)) => None,
                 };
                 if let Some((shape, data)) = visibility
                     && span.is_none()
