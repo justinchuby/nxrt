@@ -66,7 +66,8 @@ pub use tracker_memory_attention::{
     ImportedSam3TrackerMemoryAttention, import_sam3_tracker_memory_attention_checkpoint,
 };
 pub use tracker_pointers::{
-    ImportedSam3TrackerPointerStage, import_sam3_tracker_pointer_packing_checkpoint,
+    ImportedSam3TrackerPointerStage, import_sam3_tracker_frame_readout_checkpoint,
+    import_sam3_tracker_pointer_packing_checkpoint,
     import_sam3_tracker_pointer_projection_checkpoint,
 };
 pub use tracker_prompts::{

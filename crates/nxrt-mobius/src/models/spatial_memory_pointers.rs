@@ -30,17 +30,25 @@ impl SpatialPointerProjection {
             vec![batch, self.projection.input.input_width().into()],
         )?;
         let score = graph.input("object_score_logits", FLOAT, vec![batch, 1.into()])?;
-        let mut op = graph.ops();
-        let token = self.projection.forward(&mut op, token)?;
-        let visible = op.onnx("Greater", &[(&score).into(), Input::F32(0.)], &[])?;
-        let visible = op.cast(&visible, FLOAT)?;
-        let invisible = op.onnx("Sub", &[Input::F32(1.), (&visible).into()], &[])?;
-        let absent = read_parameter(&mut op, &self.absent, FLOAT)?;
-        let actual = op.mul(&visible, &token)?;
-        let fallback = op.mul(&invisible, &absent)?;
-        let object = op.add(&actual, &fallback)?;
+        let object = self.forward(&mut graph.ops(), token, &score)?;
         graph.output("object_pointer", &object)?;
         graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        token: Value,
+        score: &Value,
+    ) -> Result<Value> {
+        let token = self.projection.forward(op, token)?;
+        let visible = op.onnx("Greater", &[score.into(), Input::F32(0.)], &[])?;
+        let visible = op.cast(&visible, FLOAT)?;
+        let invisible = op.onnx("Sub", &[Input::F32(1.), (&visible).into()], &[])?;
+        let absent = read_parameter(op, &self.absent, FLOAT)?;
+        let actual = op.mul(&visible, &token)?;
+        let fallback = op.mul(&invisible, &absent)?;
+        op.add(&actual, &fallback)
     }
 }
 

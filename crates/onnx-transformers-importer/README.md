@@ -762,6 +762,11 @@ memory-conditioned image features using the video checkpoint's own mask
 decoder and raw skip maps. Pass `None` for propagation without new prompts.
 This graph returns selected mask logits, IoUs, tokens, and object scores;
 it does not publish state or turn raw masks into video predictions.
+Use `import_sam3_tracker_frame_readout_checkpoint` to select the best
+candidate by IoU, gate absent objects, resize mask logits to the video
+input size, and project the corresponding token into a frame pointer.
+It accepts one prompt set per batch lane and returns the tensors used
+by the memory entry encoder and frame-bank writer.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
