@@ -127,7 +127,8 @@ impl Projection {
         };
         let mut result = InvocationOutputs::default();
         for port in outputs {
-            if let Some(root) = port.root {
+            if let Some(version) = port.lineage {
+                let root = version.root;
                 let source = states[&root];
                 let pair = [next()?, next()?];
                 if selected.is_some_and(|ids| !ids.contains(&port.id)) {

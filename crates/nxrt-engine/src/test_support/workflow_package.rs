@@ -77,28 +77,12 @@ fn append(width: i64) -> anyhow::Result<Graph> {
 }
 
 pub fn fixture(root: &Path) -> anyhow::Result<serde_json::Value> {
-    fs::create_dir_all(root)?;
-    for (name, graph) in [
-        ("prompt", adapter(Some(3))?),
-        ("embed", adapter(Some(1))?),
-        ("prefill", append(3)?),
-        ("decode", append(1)?),
-        ("head", adapter(None)?),
-    ] {
-        fs::write(
-            root.join(format!("{name}.onnx")),
-            nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?,
-        )?;
-    }
-    fs::write(root.join("tokenizer.json"), json!({
+    let tokenizer = json!({
         "version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},
         "added_tokens":[{"id":5,"content":"[EOS]","special":true,"normalized":false,"single_word":false,"lstrip":false,"rstrip":false}],
         "model":{"type":"WordLevel","vocab":{"[UNK]":0,"user":1,"hello":2,"assistant":3,"reply":4,"[EOS]":5},"unk_token":"[UNK]"}
-    }).to_string())?;
-    fs::write(
-        root.join("chat.jinja"),
-        "{% for message in messages %}{{ message.role }} {{ message.content }} {% endfor %}{% if add_generation_prompt %}assistant{% endif %}",
-    )?;
+    }).to_string();
+    let template = "{% for message in messages %}{{ message.role }} {{ message.content }} {% endfor %}{% if add_generation_prompt %}assistant{% endif %}";
     let workflow: serde_json::Value = serde_yaml::from_str(
         r#"
 inputs:
@@ -168,6 +152,101 @@ steps:
 "#,
     )?;
     let doc = json!({"schema_version":"v1","model":{"max_sequence_length":32},"package":{"prompt_template":"chat.jinja","tokenizer":{"vocab_size":6,"artifacts":[{"location":"tokenizer.json"}],"special_tokens":{"eos_token_id":[5]}}},"pipeline":{"workflow":workflow}});
+    publish(
+        root,
+        doc,
+        vec![
+            ("encode", adapter(Some(3))?),
+            ("embed", adapter(Some(1))?),
+            ("prefill", append(3)?),
+            ("decode", append(1)?),
+            ("project", adapter(None)?),
+        ],
+        vec![
+            ("tokenizer.json", tokenizer.into_bytes()),
+            ("chat.jinja", template.as_bytes().to_vec()),
+        ],
+    )
+}
+
+/// Test producer for inline graphs. Every file comes from the validated
+/// assembly. The caller controls the temporary directory and fixture names.
+pub fn publish(
+    root: &Path,
+    doc: serde_json::Value,
+    graphs: Vec<(&str, Graph)>,
+    assets: Vec<(&str, Vec<u8>)>,
+) -> anyhow::Result<serde_json::Value> {
+    use nxrt_metadata::{ComponentImplementation, InferenceMetadata};
+    use nxrt_mobius::{
+        assembly::{ModelAssembly, tensor_contract},
+        component::ComponentArtifact,
+    };
+    use std::sync::Arc;
+    let mut metadata: InferenceMetadata = serde_json::from_value(doc)?;
+    let components = &mut metadata.pipeline.as_mut().unwrap().workflow.components;
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let mut assembly: Option<ModelAssembly<_>> = None;
+    for (name, graph) in graphs {
+        let ports = &mut components.get_mut(name).unwrap().ports;
+        for (ids, declared) in [
+            (graph.inputs(), &mut ports.inputs),
+            (graph.outputs(), &mut ports.outputs),
+        ] {
+            for &id in ids {
+                let value = graph.value(id);
+                if value
+                    .declared_type
+                    .as_ref()
+                    .and_then(|t| t.opaque_type())
+                    .is_some()
+                {
+                    continue;
+                }
+                let port = value.name.clone().unwrap();
+                if let std::collections::btree_map::Entry::Vacant(entry) = declared.entry(port) {
+                    entry.insert(tensor_contract(&graph, id, Default::default())?);
+                }
+            }
+        }
+        let component = ComponentArtifact::from_graph(graph);
+        assembly = Some(match assembly {
+            Some(a) => a.component(name, component, weights.clone())?,
+            None => ModelAssembly::new(name, component, weights.clone()),
+        });
+    }
+    let mut assembly = assembly.unwrap().metadata(metadata)?;
+    for (name, bytes) in assets {
+        assembly = assembly.asset(name, bytes.into())?;
+    }
+    let model = assembly.finish()?;
+    let metadata = model.metadata().unwrap();
+    fs::create_dir_all(root)?;
+    let write = |name: &str, bytes: &[u8]| -> anyhow::Result<()> {
+        anyhow::ensure!(
+            nxrt_metadata::schema::is_package_artifact_path(name) && !name.contains('/'),
+            "expected a flat fixture member {name:?}"
+        );
+        fs::write(root.join(name), bytes)?;
+        Ok(())
+    };
+    for (name, c) in model.components() {
+        let ComponentImplementation::Onnx { artifact } =
+            &metadata.pipeline.as_ref().unwrap().workflow.components[name].implementation
+        else {
+            anyhow::bail!("expected a packaged graph for {name}")
+        };
+        write(
+            artifact,
+            &nxrt_loader::encode_model(
+                &nxrt_loader::Model::new(c.component().graph()).with_weights(c.weights()),
+            )?,
+        )?;
+    }
+    for (name, bytes) in model.assets() {
+        write(name, bytes.as_ref())?;
+    }
+    let doc = serde_json::to_value(metadata)?;
     save(root, &doc)?;
     Ok(doc)
 }
