@@ -1,0 +1,203 @@
+//! Random Fourier point and box embeddings for an image mask decoder.
+
+use super::absolute_seq2seq::{dimension, unsqueeze};
+use crate::{
+    MobiusError, Result,
+    builder::{GraphBuilder, Input, Limits, OpBuilder, Parameter, Value},
+    nn::read_parameter,
+};
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
+
+#[derive(Clone, Copy)]
+pub enum SparsePrompts {
+    Points,
+    Boxes,
+    PointsAndBoxes,
+}
+
+pub struct FourierSparsePrompts {
+    pub image_side: usize,
+    pub grid_side: usize,
+    pub width: usize,
+    pub fourier: Parameter,
+    pub labels: Parameter,
+    pub not_a_point: Parameter,
+    pub no_mask: Parameter,
+}
+
+impl FourierSparsePrompts {
+    pub fn build(&self, prompts: SparsePrompts, limits: Limits) -> Result<Graph> {
+        let dim = |n| {
+            i64::try_from(n).ok().filter(|&v| v > 0).ok_or_else(|| {
+                MobiusError::InvalidArgument(
+                    "Fourier prompts require positive image, grid and channel extents within Int64"
+                        .into(),
+                )
+            })
+        };
+        let grid = dim(self.grid_side)?;
+        let width = dim(self.width)?;
+        dim(self.image_side)?;
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let sets = graph.symbol("prompt_sets")?;
+        let points = if matches!(
+            prompts,
+            SparsePrompts::Points | SparsePrompts::PointsAndBoxes
+        ) {
+            let count = graph.symbol("points")?;
+            Some((
+                graph.input(
+                    "input_points",
+                    DataType::Float32,
+                    vec![batch, sets, count, 2.into()],
+                )?,
+                graph.input("input_labels", DataType::Int64, vec![batch, sets, count])?,
+            ))
+        } else {
+            None
+        };
+        let boxes = if matches!(
+            prompts,
+            SparsePrompts::Boxes | SparsePrompts::PointsAndBoxes
+        ) {
+            Some(graph.input(
+                "input_boxes",
+                DataType::Float32,
+                vec![batch, sets, 4.into()],
+            )?)
+        } else {
+            None
+        };
+        let mut op = graph.ops();
+        let matrix = read_parameter(&mut op, &self.fourier, DataType::Float32)?;
+        let table = read_parameter(&mut op, &self.labels, DataType::Float32)?;
+        let missing = read_parameter(&mut op, &self.not_a_point, DataType::Float32)?;
+        let mut parts = Vec::new();
+        if let Some((coords, labels)) = points {
+            let coords = shift(&mut op, &coords)?;
+            let (coords, labels) = if boxes.is_none() {
+                (
+                    pad_points(&mut op, &coords)?,
+                    op.onnx(
+                        "Pad",
+                        &[
+                            (&labels).into(),
+                            Input::Ints(&[0, 0, 0, 0, 0, 1]),
+                            Input::I64(-1),
+                        ],
+                        &[],
+                    )?,
+                )
+            } else {
+                (coords, labels)
+            };
+            parts.push(self.embed(&mut op, &coords, &labels, &matrix, &table, &missing)?);
+        }
+        if let Some(boxes) = boxes {
+            let corners = op.reshape_to(&boxes, &[0, 0, 2, 2])?;
+            let corners = shift(&mut op, &corners)?;
+            let corners = pad_points(&mut op, &corners)?;
+            let labels = op.constant(&TensorData::from_raw(
+                DataType::Int64,
+                vec![3],
+                [2i64, 3, -1]
+                    .into_iter()
+                    .flat_map(i64::to_le_bytes)
+                    .collect(),
+            ))?;
+            parts.push(self.embed(&mut op, &corners, &labels, &matrix, &table, &missing)?);
+        }
+        let sparse = if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            op.onnx(
+                "Concat",
+                &parts.iter().map(Input::from).collect::<Vec<_>>(),
+                &[("axis", Attribute::Int(2))],
+            )?
+        };
+        let batch = dimension(&mut op, &sparse, 0)?;
+        let batch = unsqueeze(&mut op, &batch, &[0])?;
+        let shape = op.onnx(
+            "Concat",
+            &[(&batch).into(), Input::Ints(&[width, grid, grid])],
+            &[("axis", Attribute::Int(0))],
+        )?;
+        let no_mask = read_parameter(&mut op, &self.no_mask, DataType::Float32)?;
+        let no_mask = op.reshape_to(&no_mask, &[1, width, 1, 1])?;
+        let dense = op.onnx("Expand", &[(&no_mask).into(), (&shape).into()], &[])?;
+        graph.output("sparse_embeddings", &sparse)?;
+        graph.output("dense_embeddings", &dense)?;
+        graph.finish()
+    }
+
+    fn embed(
+        &self,
+        op: &mut OpBuilder<'_>,
+        coordinates: &Value,
+        labels: &Value,
+        matrix: &Value,
+        table: &Value,
+        missing: &Value,
+    ) -> Result<Value> {
+        let coords = op.onnx(
+            "Div",
+            &[coordinates.into(), Input::F32(self.image_side as f32)],
+            &[],
+        )?;
+        let coords = op.onnx("Mul", &[(&coords).into(), Input::F32(2.)], &[])?;
+        let coords = op.onnx("Sub", &[(&coords).into(), Input::F32(1.)], &[])?;
+        let phases = op.matmul(&coords, matrix)?;
+        let phases = op.onnx(
+            "Mul",
+            &[(&phases).into(), Input::F32(std::f32::consts::TAU)],
+            &[],
+        )?;
+        let sin = op.unary("Sin", &phases)?;
+        let cos = op.unary("Cos", &phases)?;
+        let encoded = op.onnx(
+            "Concat",
+            &[(&sin).into(), (&cos).into()],
+            &[("axis", Attribute::Int(-1))],
+        )?;
+        let label_is = |op: &mut OpBuilder<'_>, label| {
+            let v = op.onnx("Equal", &[labels.into(), Input::I64(label)], &[])?;
+            unsqueeze(op, &v, &[-1])
+        };
+        let absent = label_is(op, -1)?;
+        let padded = label_is(op, -10)?;
+        let encoded = op.onnx(
+            "Where",
+            &[(&absent).into(), missing.into(), (&encoded).into()],
+            &[],
+        )?;
+        let encoded = op.onnx(
+            "Where",
+            &[(&padded).into(), Input::F32(0.), (&encoded).into()],
+            &[],
+        )?;
+        let keep = op.onnx("GreaterOrEqual", &[labels.into(), Input::I64(0)], &[])?;
+        let keep = unsqueeze(op, &keep, &[-1])?;
+        let ids = op.onnx("Max", &[labels.into(), Input::I64(0)], &[])?;
+        let offset = op.onnx("Gather", &[table.into(), (&ids).into()], &[])?;
+        let offset = op.onnx(
+            "Where",
+            &[(&keep).into(), (&offset).into(), Input::F32(0.)],
+            &[],
+        )?;
+        op.add(&encoded, &offset)
+    }
+}
+
+fn shift(op: &mut OpBuilder<'_>, coords: &Value) -> Result<Value> {
+    op.onnx("Add", &[coords.into(), Input::F32(0.5)], &[])
+}
+
+fn pad_points(op: &mut OpBuilder<'_>, coords: &Value) -> Result<Value> {
+    op.onnx(
+        "Pad",
+        &[coords.into(), Input::Ints(&[0, 0, 0, 0, 0, 0, 1, 0])],
+        &[],
+    )
+}

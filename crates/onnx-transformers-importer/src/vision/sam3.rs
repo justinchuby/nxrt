@@ -31,8 +31,12 @@ pub use geometry::{
 };
 pub use scoring::{ImportedSam3QueryScoring, import_sam3_query_scoring_checkpoint};
 mod tower;
+mod tracker_prompts;
 pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
 pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};
+pub use tracker_prompts::{
+    ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
+};
 
 #[derive(Clone, Copy)]
 enum ImageFamily {

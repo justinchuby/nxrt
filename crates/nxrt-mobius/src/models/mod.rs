@@ -39,6 +39,7 @@ pub mod encodec;
 pub mod encoder;
 pub mod feature_transformer;
 mod fixed_attention;
+pub mod fourier_sparse_prompts;
 pub mod frame_boundary;
 mod grid_rotary_positions;
 pub mod grid_rotary_vision;

@@ -635,6 +635,14 @@ stored tensors. It returns
 in the configured scale order. It does not run prompt or mask heads or
 advance tracking memory.
 
+`import_sam3_tracker_prompts_checkpoint` imports point-only, box-only, or
+combined prompts from `Sam3TrackerModel` without an input mask. Use pixel
+coordinates: `input_points` is `[batch, sets, points, 2]`, `input_labels`
+is `[batch, sets, points]` (0/1, -1 for no point, -10 for padding), and
+`input_boxes` is `[batch, sets, 4]` in corner order. Outputs are sparse
+prompt tokens and a dense no-mask embedding. This does not decode masks
+or update tracker memory.
+
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
 When configured, RepMixer blocks replace the first and last attention
