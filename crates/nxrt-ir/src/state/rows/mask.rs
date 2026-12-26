@@ -8,6 +8,8 @@ use super::*;
 pub enum KvRowMask<'a> {
     Boolean([usize; 4], &'a [u8]),
     Additive([usize; 4], &'a [f32]),
+    /// Little-endian INT32 [1,L] feedback borrowed as [1,1,1,L].
+    Coordinates([usize; 4], &'a [[u8; 4]]),
 }
 
 impl<'a> KvRowMask<'a> {
@@ -23,6 +25,7 @@ impl<'a> KvRowMask<'a> {
         length: usize,
     ) -> Result<(), String> {
         let (shape, len) = match self {
+            Self::Coordinates(shape, data) => (shape, data.len()),
             Self::Boolean(shape, data) => (shape, data.len()),
             Self::Additive(shape, data) => (shape, data.len()),
         };
@@ -43,6 +46,11 @@ impl<'a> KvRowMask<'a> {
 
     pub(super) fn binding(&self) -> Binding<'_> {
         match self {
+            Self::Coordinates(shape, _) => Binding {
+                dtype: DataType::Int32,
+                shape,
+                data: None,
+            },
             Self::Boolean(shape, data) => Binding {
                 dtype: DataType::Bool,
                 shape,
@@ -70,27 +78,60 @@ pub enum KvScoreKind {
     Linear,
     /// Linear bias restricted by a broadcast Boolean visibility operand.
     MaskedLinear,
+    /// Chronological keys in the trailing query's own chunk.
+    SameChunk,
+    /// Same-chunk membership intersected with Boolean visibility.
+    MaskedChunk,
+    PositionOrder,
+    PrefixWindow,
+    PositionDistance,
+}
+
+/// Compare real coordinates, allowing gaps, ties and reversed order.
+/// All three rules require key <= query. Only distance adds a score term.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KvPositionRule<S> {
+    Causal,
+    Prefix { prefix: i64, width: i64 },
+    Distance(S),
 }
 
 /// Checked score operand. A linear term uses one slope or one per query head.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum KvScore<'a> {
     Plain,
+    Positions {
+        keys: &'a [[u8; 4]],
+        rule: KvPositionRule<&'a [f32]>,
+    },
     Mask(KvRowMask<'a>),
+    SameChunk {
+        size: NonZeroUsize,
+        visible: Option<([usize; 4], &'a [u8])>,
+    },
     Linear {
         slopes: &'a [f32],
         visible: Option<([usize; 4], &'a [u8])>,
     },
 }
 
+pub(super) enum RowTerm {
+    Linear(Box<[f32]>),
+    SameChunk(NonZeroUsize),
+}
+
 pub(super) enum ScoreSource {
     Plain,
+    Positions {
+        name: String,
+        rule: KvPositionRule<Box<[f32]>>,
+    },
     Mask {
         name: String,
         kind: KvScoreKind,
     },
-    Linear {
-        slopes: Box<[f32]>,
+    Rule {
+        term: RowTerm,
         visible: Option<String>,
     },
 }
@@ -99,18 +140,25 @@ impl ScoreSource {
     pub(super) fn kind(&self) -> Option<KvScoreKind> {
         match self {
             Self::Plain => None,
+            Self::Positions { rule, .. } => Some(match rule {
+                KvPositionRule::Causal => KvScoreKind::PositionOrder,
+                KvPositionRule::Prefix { .. } => KvScoreKind::PrefixWindow,
+                KvPositionRule::Distance(_) => KvScoreKind::PositionDistance,
+            }),
             Self::Mask { kind, .. } => Some(*kind),
-            Self::Linear { visible: None, .. } => Some(KvScoreKind::Linear),
-            Self::Linear {
-                visible: Some(_), ..
-            } => Some(KvScoreKind::MaskedLinear),
+            Self::Rule { term, visible } => Some(match (term, visible.is_some()) {
+                (RowTerm::Linear(_), false) => KvScoreKind::Linear,
+                (RowTerm::Linear(_), true) => KvScoreKind::MaskedLinear,
+                (RowTerm::SameChunk(_), false) => KvScoreKind::SameChunk,
+                (RowTerm::SameChunk(_), true) => KvScoreKind::MaskedChunk,
+            }),
         }
     }
 
     pub(super) fn input(&self) -> Option<&str> {
         match self {
-            Self::Mask { name, .. } => Some(name),
-            Self::Linear { visible, .. } => visible.as_deref(),
+            Self::Positions { name, .. } | Self::Mask { name, .. } => Some(name),
+            Self::Rule { visible, .. } => visible.as_deref(),
             Self::Plain => None,
         }
     }
@@ -125,7 +173,7 @@ impl ScoreSource {
         let Some(id) = mask else {
             return Some(Self::Plain);
         };
-        let Some(bias) = plan.key_bias(id) else {
+        let Some(rule) = plan.score_rule(id) else {
             if !inputs.contains(&id) {
                 return None;
             }
@@ -143,26 +191,59 @@ impl ScoreSource {
                 kind,
             });
         };
-        // Only immutable inline parameters are available to this profile.
-        // Mapped and converted weights keep their tensor path.
-        let crate::WeightRef::Inline(w) = g.initializer(bias.scale)? else {
-            return None;
-        };
-        let [1, count, 1, 1] = w.dims[..] else {
-            return None;
-        };
-        if (count != 1 && count != heads) || w.data.len() != count.checked_mul(4)? {
-            return None;
-        }
-        let values = crate::read_vec_le::<f32>(&w.data).ok()?;
-        let visible = match bias.visible {
+        let visible = match rule.visible {
             Some(id) if inputs.contains(&id) => Some(g.value(id).name.clone()?),
             Some(_) => return None,
             None => None,
         };
-        values.iter().all(|x| x.is_finite()).then(|| Self::Linear {
-            slopes: values.into_boxed_slice(),
+        let scale = match rule.term {
+            projection::ScoreTerm::SameChunk(size) => {
+                return Some(Self::Rule {
+                    term: RowTerm::SameChunk(size.try_into().ok()?),
+                    visible,
+                });
+            }
+            projection::ScoreTerm::Positions(keys, rule) => {
+                if !inputs.contains(&keys) {
+                    return None;
+                }
+                return Some(Self::Positions {
+                    name: g.value(keys).name.clone()?,
+                    rule: match rule {
+                        KvPositionRule::Causal => KvPositionRule::Causal,
+                        KvPositionRule::Prefix { prefix, width } => {
+                            KvPositionRule::Prefix { prefix, width }
+                        }
+                        KvPositionRule::Distance(id) => {
+                            KvPositionRule::Distance(slopes(g, id, heads)?)
+                        }
+                    },
+                });
+            }
+            projection::ScoreTerm::Linear(scale) => scale,
+        };
+        Some(Self::Rule {
+            term: RowTerm::Linear(slopes(g, scale, heads)?),
             visible,
         })
     }
+}
+
+fn slopes(g: &Graph, scale: ValueId, heads: usize) -> Option<Box<[f32]>> {
+    // Only immutable inline parameters are available to this profile.
+    // Mapped and converted weights keep their tensor path.
+    let crate::WeightRef::Inline(w) = g.initializer(scale)? else {
+        return None;
+    };
+    let [1, count, 1, 1] = w.dims[..] else {
+        return None;
+    };
+    if (count != 1 && count != heads) || w.data.len() != count.checked_mul(4)? {
+        return None;
+    }
+    let values = crate::read_vec_le::<f32>(&w.data).ok()?;
+    values
+        .iter()
+        .all(|x| x.is_finite())
+        .then(|| values.into_boxed_slice())
 }

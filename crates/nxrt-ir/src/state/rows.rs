@@ -1,8 +1,8 @@
 //! Single-lane attention over an input history or a functional append.
 mod group;
 mod mask;
-use mask::ScoreSource;
-pub use mask::{KvRowMask, KvScore, KvScoreKind};
+pub use mask::{KvPositionRule, KvRowMask, KvScore, KvScoreKind};
+use mask::{RowTerm, ScoreSource};
 mod schedule;
 pub use schedule::KvRowWave;
 mod stage;
@@ -145,7 +145,7 @@ impl KvRowRegion {
         outputs: &[ValueId],
         nodes: Vec<NodeId>,
         fields: Vec<KvRowField>,
-        bias_nodes: usize,
+        rule_nodes: usize,
     ) -> Option<Self> {
         let mut dynamic = false;
         let mut required_rows = None;
@@ -172,7 +172,7 @@ impl KvRowRegion {
         let mut readers = 0;
         for op in reads {
             match op {
-                KvOp::Read { state, .. } if state == observed && bias_nodes != 0 => (),
+                KvOp::Read { state, .. } if state == observed && rule_nodes != 0 => (),
                 KvOp::Attention { .. } => readers += 1,
                 _ => return None,
             }
@@ -200,13 +200,16 @@ impl KvRowRegion {
                 continue;
             }
             let dims = g.value(input).tensor_shape()?;
-            if dims.len() != 4 || dims[0].as_static().is_some_and(|n| n != 1) {
+            if dims.first()?.as_static().is_some_and(|n| n != 1) {
                 return None;
             }
             // A key-padding row can be shared by an arbitrary number of
             // queries. Only Q/K/V operands constrain the dispatch width.
             if mask_ports.contains(&input) {
                 continue;
+            }
+            if dims.len() != 4 {
+                return None;
             }
             if !past.contains(&input)
                 && let Some(n) = dims[2].as_static()
@@ -275,7 +278,7 @@ impl KvRowRegion {
             .iter()
             .filter(|reader| reader.log_normalizer)
             .count();
-        if nodes.len() != append_nodes + readers + extents.len() + bias_nodes + reductions
+        if nodes.len() != append_nodes + readers + extents.len() + rule_nodes + reductions
             || inputs.len()
                 != past.len() + step.map_or(0, |s| s.len()) + query_ports.len() + mask_ports.len()
         {
@@ -551,17 +554,43 @@ impl KvRowRegion {
                 .map(|reader| {
                     let score = match &reader.score {
                         ScoreSource::Plain => KvScore::Plain,
-                        ScoreSource::Linear { slopes, visible } => {
+                        ScoreSource::Positions { name, rule } => {
+                            let Some(KvRowMask::Coordinates(_, keys)) = mask_data(name) else {
+                                return Err(error(format!("supply INT32 coordinates {name:?}")));
+                            };
+                            KvScore::Positions {
+                                keys,
+                                rule: match rule {
+                                    KvPositionRule::Causal => KvPositionRule::Causal,
+                                    KvPositionRule::Prefix { prefix, width } => {
+                                        KvPositionRule::Prefix {
+                                            prefix: *prefix,
+                                            width: *width,
+                                        }
+                                    }
+                                    KvPositionRule::Distance(slopes) => {
+                                        KvPositionRule::Distance(slopes)
+                                    }
+                                },
+                            }
+                        }
+                        ScoreSource::Rule { term, visible } => {
                             let visible = visible
                                 .as_deref()
                                 .map(|name| match mask_data(name) {
                                     Some(KvRowMask::Boolean(shape, data)) => Ok((*shape, *data)),
                                     _ => Err(error(format!(
-                                        "supply Boolean visibility {name:?} for this key bias"
+                                        "supply Boolean visibility {name:?} for this score rule"
                                     ))),
                                 })
                                 .transpose()?;
-                            KvScore::Linear { slopes, visible }
+                            match term {
+                                RowTerm::Linear(slopes) => KvScore::Linear { slopes, visible },
+                                RowTerm::SameChunk(size) => KvScore::SameChunk {
+                                    size: *size,
+                                    visible,
+                                },
+                            }
                         }
                         ScoreSource::Mask { name, .. } => {
                             KvScore::Mask(*mask_data(name).ok_or_else(|| {

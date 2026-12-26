@@ -32,9 +32,19 @@ pub use geometry::{
 pub use scoring::{ImportedSam3QueryScoring, import_sam3_query_scoring_checkpoint};
 mod tower;
 mod tracker_decoder;
+mod tracker_frame_bank;
+mod tracker_frame_selection;
 mod tracker_memory;
 mod tracker_memory_attention;
 mod tracker_pointers;
+pub use tracker_frame_bank::{
+    ImportedSam3TrackerFrameBank, import_sam3_tracker_frame_bank_checkpoint,
+    import_sam3_tracker_frame_reader_checkpoint,
+};
+pub use tracker_frame_selection::{
+    Sam3TrackerFrameSelection, Sam3TrackerFrameSelector, Sam3TrackerStoredFrame,
+    import_sam3_tracker_frame_selector,
+};
 mod tracker_prompts;
 
 pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
@@ -45,7 +55,7 @@ pub use tracker_decoder::{
     import_sam3_tracker_image_mask_feedback_checkpoint, import_sam3_tracker_image_masks_checkpoint,
     import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_mask_feedback_checkpoint,
     import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
-    import_sam3_tracker_two_way_checkpoint,
+    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_masks_checkpoint,
 };
 pub use tracker_memory::{
     ImportedSam3TrackerMemoryEncoder, ImportedSam3TrackerMemoryMask,

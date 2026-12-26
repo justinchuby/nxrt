@@ -1990,6 +1990,79 @@ The [score tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs
 compare two readers with different numerical rules against scalar evaluation.
 They check which path exported the history and how many bytes moved.
 
+#### Chunk membership
+
+For chunk size C, a causal query at chronological position p sees keys
+from `p - p % C` through p, intersected with any window and padding.
+Chunk boundaries are independent of page boundaries and invocation size.
+Appending positions 3, 4 and 5 with C = 4 gives these inclusive ranges.
+
+```text
+KV version      0 1 2 3 4 5
+query 3         * * * *
+query 4                 *
+query 5                 * *
+global reader   * * * * * *
+```
+
+The graph uses ordinary ONNX integer arithmetic. Derive L from axis 2
+of the observed key and U from axis 2 of the consuming query. Compare
+`Range(0,L,1) / C` with `Range(L-U,L,1)[:,None] / C` and prepend two
+singleton dimensions. An optional And intersects Boolean visibility.
+Causality is a separate reader option. A query before key zero has
+no visible keys under that option.
+
+The CPU paged path requires the two exact length sources, axes, positive
+identical constant divisors and unit steps. It intersects each chunk
+with the reader window and optional causal bound. Integer division truncates
+toward zero even when U exceeds L. Direct reads avoid materializing both
+the U × L predicate and the full KV tensors. `SameChunk` needs no mask
+input. `MaskedChunk` also consumes Boolean visibility. An observable
+intermediate or an EP without support for this rule can require
+tensor execution, including the full predicate and a history export.
+The [chunk tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/chunk.rs)
+compare direct, decomposed and reloaded tensor graphs on the same inputs.
+
+#### Explicit position history
+
+An append defines storage order. A model can assign different coordinates
+to those rows. With coordinates `[5,9,6,9]`, a query at the first 9 can
+see the later 6 and the tied 9 under position causality alone. Truncating
+the KV read at the query's storage index changes the result.
+
+```text
+past_position_history [B,P] ─┐
+position_ids [B,U] ──────────┴─ Concat(axis 1) ─► present_position_history [B,L]
+         │                                            │
+         └─ query coordinates                 key coordinates
+                 └──────────── reader rule ───────────┘
+                                   │
+past.i ─ KVAppend(K,V) ─► present.i ─ KVAttention(Q, rule)
+```
+
+Mobius emits one INT32 feedback pair for the stack. Retain it with the
+matching KV versions across calls, forks and retries. A length check cannot
+identify coordinates from another branch of the same length. A graph that
+uses only append indices needs no coordinate feedback. A separate key
+padding input and speculative trunk cuts remain disabled for these rules.
+
+|Reader capability|Rule on key k and query q|
+|---|---|
+|`PositionOrder`|Keep k ≤ q. An explicit append window also applies its own causal frontier.|
+|`PrefixWindow`|Keep k ≤ q and either k < prefix or k > q − width. The prefix remains causal.|
+|`PositionDistance`|Keep k ≤ q and add −abs(k − q) × slope after softcap. Slopes can differ by query head.|
+
+The standard tensor graph widens to INT64 before subtraction. The row
+partition proves that the trailing U coordinates are the query input and
+checks B, U and P + U = L against each reader before dispatch. CPU borrows
+the concatenated feedback directly, compares coordinates per key and
+computes unsigned distance over the full INT32 range. This needs one
+4 × B × L byte coordinate result across layers. It avoids a U × L mask
+or H × U × L bias without changing the number of pairwise comparisons.
+An EP may decline the rule and run the tensor graph. A visible mask
+intermediate can also require tensor execution. See the
+[coordinate tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/coordinates.rs).
+
 #### Embedded index inputs
 
 An immutable FP32 table of shape `[N,I]` and public Int32 or Int64 indices
@@ -2842,8 +2915,8 @@ via `bind_chunk`. Standalone steps accept contexts only. Each context
 [1,Hq,U,Dv] is immediately followed by its requested normalizer [1,Hq,U,1].
 `BoundKvRows::output_shapes()` defines the order for completion validation.
 Decline the region if any reader requires an unsupported combination.
-`mask_inputs()` only counts distinct explicit inputs. A linear term
-can apply even when this count is zero.
+`mask_inputs()` only counts distinct explicit inputs. Linear bias or
+chunk membership can apply even when this count is zero.
 The binding check runs before fork. A partial final page uses copy-on-write.
 Additional readers consume that same successor without appending twice.
 Only the explicit export via `materialize_sequence` gathers a full history.

@@ -1,7 +1,7 @@
 //! Portable causal local mask over actual retained KV append indices.
 use crate::{
     MobiusError, Result,
-    builder::{Input, Module, OpBuilder, Value},
+    builder::{Input, KvState, Module, OpBuilder, Value},
 };
 use nxrt_ir::Attribute;
 #[derive(Clone)]
@@ -141,6 +141,78 @@ impl ChunkedAttentionMask {
             })?;
         Ok(Self { chunk_size })
     }
+
+    /// Same-chunk membership for a trailing rank-four query. Pair with
+    /// causal visibility to exclude future keys inside the same chunk.
+    /// The logical key count comes from this exact immutable version.
+    pub fn same_chunk_for_history(
+        &self,
+        op: &mut OpBuilder<'_>,
+        query: &Value,
+        history: &KvState,
+        keep: Option<&Value>,
+    ) -> Result<Value> {
+        if !op.type_info(query)?.is_some_and(|ty| ty.rank() == 4) {
+            return Err(MobiusError::InvalidArgument(
+                "chunked history requires a rank-four [B,H,U,D] query".into(),
+            ));
+        }
+        if let Some(keep) = keep
+            && !op
+                .type_info(keep)?
+                .is_some_and(|ty| ty.dtype == nxrt_ir::DataType::Bool && ty.rank() == 4)
+        {
+            return Err(MobiusError::InvalidArgument(
+                "chunked attention requires rank-four Boolean key visibility, supply projected padding or omit the mask".into(),
+            ));
+        }
+        let [keys, _] = history.read(op)?;
+        let total = op.axis_extent(&keys, 2)?;
+        let count = op.axis_extent(query, 2)?;
+        let start = op.sub(&total, &count)?;
+        let (same, _, _) = self.membership(op, &start, &total)?;
+        let same = op.onnx("Unsqueeze", &[(&same).into(), Input::Ints(&[0, 1])], &[])?;
+        super::PositionMaskValue::restrict_visibility(op, same, keep)
+    }
+
+    fn membership(
+        &self,
+        op: &mut OpBuilder<'_>,
+        past_length: &Value,
+        total: &Value,
+    ) -> Result<(Value, Value, Value)> {
+        let query = op.onnx(
+            "Range",
+            &[
+                Input::Value(past_length),
+                Input::Value(total),
+                Input::I64(1),
+            ],
+            &[],
+        )?;
+        let query = op.onnx("Unsqueeze", &[Input::Value(&query), Input::Ints(&[1])], &[])?;
+        let keys = op.onnx(
+            "Range",
+            &[Input::I64(0), Input::Value(total), Input::I64(1)],
+            &[],
+        )?;
+        let q_chunk = op.onnx(
+            "Div",
+            &[Input::Value(&query), Input::I64(self.chunk_size)],
+            &[],
+        )?;
+        let k_chunk = op.onnx(
+            "Div",
+            &[Input::Value(&keys), Input::I64(self.chunk_size)],
+            &[],
+        )?;
+        let same_chunk = op.onnx(
+            "Equal",
+            &[Input::Value(&k_chunk), Input::Value(&q_chunk)],
+            &[],
+        )?;
+        Ok((same_chunk, keys, query))
+    }
 }
 impl Module for ChunkedAttentionMask {
     type Inputs = WindowInputs;
@@ -174,36 +246,7 @@ impl Module for ChunkedAttentionMask {
             &[("axis", Attribute::Int(0))],
         )?;
         let total = op.add(&past_length, &query_length)?;
-        let query = op.onnx(
-            "Range",
-            &[
-                Input::Value(&past_length),
-                Input::Value(&total),
-                Input::I64(1),
-            ],
-            &[],
-        )?;
-        let query = op.onnx("Unsqueeze", &[Input::Value(&query), Input::Ints(&[1])], &[])?;
-        let keys = op.onnx(
-            "Range",
-            &[Input::I64(0), Input::Value(&total), Input::I64(1)],
-            &[],
-        )?;
-        let q_chunk = op.onnx(
-            "Div",
-            &[Input::Value(&query), Input::I64(self.chunk_size)],
-            &[],
-        )?;
-        let k_chunk = op.onnx(
-            "Div",
-            &[Input::Value(&keys), Input::I64(self.chunk_size)],
-            &[],
-        )?;
-        let same_chunk = op.onnx(
-            "Equal",
-            &[Input::Value(&k_chunk), Input::Value(&q_chunk)],
-            &[],
-        )?;
+        let (same_chunk, keys, query) = self.membership(op, &past_length, &total)?;
         let causal = op.onnx(
             "LessOrEqual",
             &[Input::Value(&keys), Input::Value(&query)],
@@ -250,7 +293,8 @@ impl PrefixWindowMask {
         })
     }
 
-    pub(crate) fn batched(
+    /// Build a [B,1,U,L] visibility rule from actual INT32 coordinates.
+    pub fn batched(
         &self,
         op: &mut OpBuilder<'_>,
         input: super::PositionBiasInputs,

@@ -42,8 +42,9 @@ enum Source {
         index: usize,
     },
     Produced(Option<String>),
+    Coordinates(projection::Coordinates),
     // The complete chronological range is proven against the reader's version.
-    KeyBias(projection::KeyBias),
+    ScoreRule(projection::ScoreRule),
 }
 
 #[derive(Clone, Copy)]
@@ -54,13 +55,13 @@ pub(super) enum Boundary {
     Rows,
 }
 
-#[derive(Clone, Copy)]
 enum Role {
+    Coordinates(projection::Coordinates),
     Input,
     Visibility,
     Row,
     Computed,
-    KeyBias(projection::KeyBias),
+    ScoreRule(projection::ScoreRule),
 }
 
 /// A public feed and the axis corresponding to appended KV rows.
@@ -176,22 +177,32 @@ impl KvPlan {
         let mut ids = self
             .ports
             .iter()
-            .filter_map(|(&id, port)| matches!(port.source, Source::Projected { .. }).then_some(id))
+            .filter_map(|(&id, port)| {
+                matches!(
+                    port.source,
+                    Source::Projected { .. } | Source::Coordinates(_)
+                )
+                .then_some(id)
+            })
             .collect::<Vec<_>>();
         ids.sort_unstable_by_key(|id| id.0);
         ids
     }
 
-    pub(super) fn key_bias(&self, id: ValueId) -> Option<projection::KeyBias> {
+    pub(super) fn score_rule(&self, id: ValueId) -> Option<projection::ScoreRule> {
         match self.ports.get(&id)?.source {
-            Source::KeyBias(bias) => Some(bias),
+            Source::ScoreRule(rule) => Some(rule),
             _ => None,
         }
     }
 
-    /// A fused key term consumes only the optional visibility operand.
+    /// A fused rule borrows at most one compact runtime operand.
     pub(super) fn score_input(&self, id: ValueId) -> Option<ValueId> {
-        self.key_bias(id).map_or(Some(id), |bias| bias.visible)
+        self.score_rule(id)
+            .map_or(Some(id), |rule| match rule.term {
+                projection::ScoreTerm::Positions(keys, _) => Some(keys),
+                _ => rule.visible,
+            })
     }
 
     pub(super) fn reads_feed(&self, id: ValueId) -> bool {
@@ -238,10 +249,17 @@ impl KvPlan {
                     "{id:?} requires a {dtype:?} tensor with no initializer"
                 )));
             }
-            let shape = v
-                .tensor_shape()
-                .and_then(|s| s.as_slice().try_into().ok())
-                .ok_or_else(|| error(format!("{id:?} requires known rank 4")))?;
+            // The concatenated [B,L] coordinate tensor is itself the
+            // feedback result. Borrow it as a broadcast row with no cast.
+            let shape = match (&role, v.tensor_shape().map(|s| s.as_slice())) {
+                (Role::Coordinates(_), Some(&[b, l])) => [b, Dim::Static(1), Dim::Static(1), l],
+                (_, Some(&[b, h, u, d])) => [b, h, u, d],
+                _ => {
+                    return Err(error(format!(
+                        "{id:?} requires known rank 4 or proven [B,L] coordinates"
+                    )));
+                }
+            };
             let source = match (role, v.is_graph_input()) {
                 (Role::Input | Role::Row | Role::Visibility, true) => {
                     let name = v
@@ -250,10 +268,11 @@ impl KvPlan {
                         .ok_or_else(|| error(format!("unnamed operand {id:?}")))?;
                     Source::Feed(name, dtype)
                 }
-                (Role::KeyBias(bias), false) => Source::KeyBias(bias),
+                (Role::Coordinates(info), false) => Source::Coordinates(info),
+                (Role::ScoreRule(rule), false) => Source::ScoreRule(rule),
                 (Role::Visibility, false) => Source::Projected {
                     proof: projection::padding(g, id, shape).ok_or_else(|| error(format!(
-                        "KVAttention mask {id:?} needs a public Boolean mask or [B,L] padding expanded on axes 1 and 2 after an optional integer-to-Boolean Cast"
+                        "KVAttention mask {id:?} needs public Boolean visibility, expanded [B,L] padding, aligned position coordinates or a proven same-chunk mask from this query and KV version"
                     )))?,
                     output: v.name.clone(),
                 },
@@ -335,14 +354,28 @@ impl KvPlan {
                                 )));
                             }
                         };
-                        if dtype == DataType::Float32 && !g.value(mask).is_graph_input() {
-                            let bias = projection::per_key(g, mask, state).ok_or_else(|| error(format!(
-                                "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias or derive the range from this version with optional Where(visibility, bias, -inf)"
-                            )))?;
-                            if let Some(keep) = bias.visible {
+                        let rule = if let Some((keys, term, proof)) =
+                            projection::coordinates(g, mask, query)
+                        {
+                            add(keys, DataType::Int32, Role::Coordinates(proof))?;
+                            Some(projection::ScoreRule {
+                                term: projection::ScoreTerm::Positions(keys, term),
+                                visible: None,
+                            })
+                        } else if dtype == DataType::Bool {
+                            projection::same_chunk(g, mask, state, query)
+                        } else if g.value(mask).is_graph_input() {
+                            None
+                        } else {
+                            Some(projection::per_key(g, mask, state).ok_or_else(|| error(format!(
+                                "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias, aligned position coordinates or derive the range from this version with optional Where(visibility, bias, -inf)"
+                            )))?)
+                        };
+                        if let Some(rule) = rule {
+                            if let Some(keep) = rule.visible {
                                 add(keep, DataType::Bool, Role::Visibility)?;
                             }
-                            add(mask, dtype, Role::KeyBias(bias))?;
+                            add(mask, dtype, Role::ScoreRule(rule))?;
                         } else if dtype == DataType::Bool {
                             add(mask, dtype, Role::Visibility)?;
                         } else {
@@ -574,6 +607,19 @@ impl KvPlan {
                     // The same operand is checked twice. At the graph boundary
                     // prove the source axes. At the kernel boundary bind the
                     // actual projected row under its own SSA name.
+                    Source::Coordinates(info) if matches!(boundary, Boundary::Rows) => (
+                        info.output.as_deref().ok_or_else(|| {
+                            error(format!("unnamed coordinate projection {id:?}"))
+                        })?,
+                        DataType::Int32,
+                        p.shape.as_slice(),
+                    ),
+                    Source::Coordinates(info) => {
+                        let actual = info.bind(&inputs, &mut symbols)?;
+                        verify(id, p, actual, &mut symbols)?;
+                        facts.insert(id, actual);
+                        continue;
+                    }
                     Source::Projected { output, proof } if matches!(boundary, Boundary::Rows) => (
                         output.as_deref().ok_or_else(|| {
                             error(format!(
@@ -585,7 +631,7 @@ impl KvPlan {
                     ),
                     Source::Projected { proof, .. } => proof.binding(&p.shape),
                     Source::Field { .. } => ("bundle field", DataType::Float32, p.shape.as_slice()),
-                    Source::Produced(_) | Source::KeyBias(_) => {
+                    Source::Produced(_) | Source::ScoreRule(_) => {
                         facts.insert(id, shape);
                         continue;
                     }
@@ -812,10 +858,23 @@ impl KvPlan {
                     if let Some((id, _)) = scores {
                         verify(id, &self.ports[&id], [q[0], q[1], q[2], k[2]], &mut symbols)?;
                     }
-                    // Where(keep, bias, -inf) has two shape obligations.
+                    if let Some(projection::ScoreTerm::Positions(keys, _)) =
+                        mask.and_then(|id| self.score_rule(id)).map(|r| r.term)
+                    {
+                        let coords = facts[&keys];
+                        if !agree(coords[0], q[0])
+                            || !agree(coords[3], k[2])
+                            || matches!((q[2],k[2]),(Some(u),Some(l)) if u>l)
+                        {
+                            return Err(error(format!(
+                                "coordinate history {keys:?} {coords:?} must cover the full KV version {k:?} and end with query rows {q:?}"
+                            )));
+                        }
+                    }
+                    // A score rule with visibility has two shape obligations.
                     // Bind the public visibility first. Its singleton axes
                     // can broadcast even when declared with dynamic symbols.
-                    let keep = mask.and_then(|id| self.key_bias(id)?.visible);
+                    let keep = mask.and_then(|id| self.score_rule(id)?.visible);
                     for id in keep.into_iter().chain(mask) {
                         // A singleton batch, head or query axis broadcasts. Keep
                         // the key axis exact because short masks pad missing keys.
@@ -832,6 +891,15 @@ impl KvPlan {
                             if i != 3 && supplied[i] == Some(1) {
                                 *axis = Some(1);
                             }
+                        }
+                        if matches!(
+                            self.score_rule(id).map(|rule| rule.term),
+                            Some(projection::ScoreTerm::SameChunk(_))
+                        ) {
+                            // Membership always spans every query. Only the
+                            // optional visibility can widen batch and heads.
+                            let axes = keep.map(|id| facts[&id]).unwrap_or([Some(1); 4]);
+                            expected = [axes[0], axes[1], q[2], k[2]];
                         }
                         verify(id, &self.ports[&id], expected, &mut symbols)?;
                         if let Some(&(name, mask)) = masks.get(&id)
@@ -880,4 +948,38 @@ fn verify(
         }
     }
     Ok(())
+}
+
+impl projection::Coordinates {
+    fn bind<'a>(
+        &self,
+        inputs: &impl Fn(&str) -> Option<Binding<'a>>,
+        symbols: &mut HashMap<crate::SymbolId, usize>,
+    ) -> Result<[Option<usize>; 4], String> {
+        let mut length = 0usize;
+        let mut batch = None;
+        for (name, shape) in &self.feeds {
+            let feed =
+                inputs(name).ok_or_else(|| error(format!("missing coordinates {name:?}")))?;
+            let [b, n] = *feed.shape else {
+                return Err(error(format!("coordinates {name:?} require rank two")));
+            };
+            if feed.dtype != DataType::Int32
+                || !shape.iter().zip([b, n]).all(|(&dim, v)| match dim {
+                    Dim::Static(d) => d == v,
+                    Dim::Symbolic(s) => *symbols.entry(s).or_insert(v) == v,
+                })
+            {
+                return Err(error(format!(
+                    "coordinates {name:?} require INT32 {shape:?}, got {:?} {:?}",
+                    feed.dtype, feed.shape
+                )));
+            }
+            batch = Some(b);
+            length = length
+                .checked_add(n)
+                .ok_or_else(|| error("coordinate length overflow"))?;
+        }
+        Ok([batch, Some(1), Some(1), Some(length)])
+    }
 }

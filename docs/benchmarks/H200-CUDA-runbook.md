@@ -4,6 +4,19 @@ This archive records the former ORT CUDA experiment. The setup and
 troubleshooting below apply only to that historical build. For current
 Native execution see [the migration guide](../architecture/NATIVE_ONLY.md).
 
+**Package export status:** The Python Mobius commands below are historical,
+not instructions for producing current nxrt packages. Python Mobius currently
+generates graphs for stock ONNX Runtime; its `--runtime onnx-genai` metadata
+does not match nxrt's current contract
+([issue #5257](https://github.com/justinchuby/nxrt/issues/5257)).
+For testing supported models, load GGUF directly with nxrt's
+[in-tree importer](../BARE_GGUF_IMPORT.md) instead.
+
+This is not a replacement for the fixed-state CUDA benchmark: explicit Native
+CUDA rejects `--fixed-attention` for bare GGUF and does not support interpreted
+workflow composition. Use a compatible authored decoder package if available,
+or select another device; these historical steps do not resolve that gap.
+
 > **Status when written (2026-07-12, from a Mac M1 Max):** every step below is
 > assembled from validated component work but **the end-to-end CUDA path has not
 > yet run on real Hopper hardware.** The runtime CUDA EP, CUDA-graph, and
@@ -128,12 +141,9 @@ Expected structure of `models/qwen2.5-0.5b-cuda/` (Sapper's validated package):
 - `inference_metadata.yaml` declares `grouped_query_attention`, fp16 KV,
   `max_sequence_length: 4096`.
 
-> **Caveat (known gap):** `build-gguf` did not yet accept `--runtime nxrt`
-> in the state Sapper validated. If your Mobius rejects that flag, drop it and
-> emit the `inference_metadata.yaml` sidecar separately with the
-> `feat/onnx-genai-metadata-export` emitter (`mobius build ... --runtime
-> nxrt`), then copy it into the package. Confirm the flag support on the
-> branch you checked out before relying on it.
+> **Historical caveat:** `build-gguf` did not yet accept `--runtime nxrt`
+> in the state Sapper validated. The former sidecar-copy workaround is not a
+> way to produce a package compatible with current nxrt metadata.
 > **Note on `--ep cuda`:** for this Qwen graph `--ep cuda` and `--ep webgpu`
 > produce byte-identical ONNX + external-data (both allow fp16 GQA + packed
 > QKV; Qwen triggers no WebGPU-only rewrites). The `cuda` label is intent, not a
@@ -348,7 +358,7 @@ kernel, which is weight-bandwidth bound). Progression this cycle: HTTP decode
 | CUDA graph gives no speedup or errors | growing `attention_mask` each step breaks stable-address replay | `NXRT_CUDA_GRAPH=1` captures a static-shape decode graph (fixed-capacity padded mask + fixed-address `input_ids`/`position_ids`/logits + always-on CUDA device-resident shared-buffer KV) and replays it via `gpu_graph_id`; prefill stays uncaptured (`gpu_graph_id=-1`). |
 | CUDA graph crashes (heap/illegal access) after the first generation on a reused server session | ORT mishandles re-capturing a new graph under a `gpu_graph_id` it still holds | fixed: each generation claims a process-unique annotation id and releases it on reset/rewind/drop while its buffers are still alive — no action needed on current `main` |
 | `onnx.checker` fails on the model | missing GatherBlockQuantized shape/type stamp | use `int/cuda-stacked` @ 380acf2+; it stamps the op |
-| `build-gguf: unrecognized --runtime nxrt` | flag not yet on your branch | emit `inference_metadata.yaml` separately via `feat/onnx-genai-metadata-export`, copy into package |
+| `build-gguf: unrecognized --runtime nxrt` | historical exporter flag unavailable | See the package export status above; do not copy a historical metadata sidecar into a current nxrt package |
 | Mobius weight-shape validation error on Q4_K_M | older Mobius normalizer | use #399 (Q4_K normalization → MatMulNBits) or fall back to Q4_0 and note it |
 | Foundry Local runs on CPU | picked a non-cuda variant | select the explicit `cuda-gpu` model id |
 | nxrt TTFT very high vs llama.cpp | no fused prefill path / fp32 output head | expected; note prefill is the known deficit, profile separately |

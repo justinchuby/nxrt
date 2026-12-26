@@ -14,6 +14,10 @@ use onnx_transformers_importer::{
     Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
 };
 use onnx_transformers_importer::{
+    Sam3TrackerStoredFrame, import_sam3_tracker_frame_bank_checkpoint,
+    import_sam3_tracker_frame_reader_checkpoint, import_sam3_tracker_frame_selector,
+};
+use onnx_transformers_importer::{
     import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
 };
 use onnx_transformers_importer::{
@@ -31,7 +35,7 @@ use onnx_transformers_importer::{
 use onnx_transformers_importer::{
     import_sam3_tracker_image_masks_checkpoint, import_sam3_tracker_mask_decoder_checkpoint,
     import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
-    import_sam3_tracker_two_way_checkpoint,
+    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_masks_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_tracker_pointer_packing_checkpoint,
@@ -2207,6 +2211,217 @@ fn sam3_tracker_video_projects_and_packs_object_pointers() {
 }
 
 #[test]
+fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
+    use nxrt_session::{
+        ExecutionProviderOrder,
+        state::{BundleOwner, InvocationSession, StateValue},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"sam3_tracker_video", "num_maskmem":3, "memory_encoder_output_channels":2,
+        "vision_config":{"backbone_feature_sizes":[[1,2]],"fpn_hidden_size":4}
+    });
+    write_checkpoint(
+        root.path(),
+        &cfg,
+        &[SourceTensor {
+            name: "tracker_model.memory_temporal_positional_encoding".into(),
+            shape: vec![3, 1, 1, 2],
+            dtype: "F32",
+            bytes: [1_f32, 2., 10., 20., 100., 200.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        }],
+        true,
+    );
+    let m = import_sam3_tracker_frame_bank_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        2.try_into().unwrap(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let owner = BundleOwner::new();
+    let mut native = InvocationSession::new(
+        m.graph,
+        m.weights,
+        ExecutionProviderOrder::new(crate::cpu_for_test("none")),
+        &[("prior_frames", owner.clone())],
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let zero = |dtype| Tensor::zeros(dtype, vec![2, 2, 1, 2]).unwrap();
+    let seed = native
+        .initial_fields(
+            "prior_frames",
+            vec![
+                ("features", zero(DataType::BFloat16)),
+                ("positions", zero(DataType::Float32)),
+                (
+                    "pointers",
+                    Tensor::zeros(DataType::Float32, vec![2, 1, 4]).unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+    let indices = |data: &[i64]| {
+        Tensor::from_raw(
+            DataType::Int64,
+            vec![data.len()],
+            &data
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let mut step = |prior: &StateValue,
+                    write: i64,
+                    read: &[i64],
+                    offsets: &[i64],
+                    pointer_slots: &[i64],
+                    value: f32| {
+        let features = Tensor::from_raw(
+            DataType::BFloat16,
+            vec![2, 1, 2],
+            &half::bf16::from_f32(value).to_le_bytes().repeat(4),
+        )
+        .unwrap();
+        let positions = Tensor::from_f32(&[2, 1, 2], &[value, -value, 0., 1.]).unwrap();
+        let pointer = Tensor::from_f32(&[1, 4], &[value, 2., 3., 4.]).unwrap();
+        native
+            .invoke(
+                &[
+                    ("write_slot", &indices(&[write])),
+                    ("read_slots", &indices(read)),
+                    ("read_pointer_slots", &indices(pointer_slots)),
+                    ("relative_offsets", &indices(offsets)),
+                    ("frame_features", &features),
+                    ("frame_positions", &positions),
+                    ("frame_pointer", &pointer),
+                ],
+                &[("prior_frames", prior)],
+            )
+            .unwrap()
+    };
+    let first = step(&seed, 1, &[], &[], &[], 7.);
+    assert_eq!(first.tensor("memory_features").unwrap().shape, [0, 2, 1, 2]);
+    let parent = first.state("next_frames").unwrap().clone();
+    let second = step(&parent, 1, &[1], &[0], &[], 9.);
+    assert_eq!(second.tensor("frame_pointers").unwrap().shape, [0, 1, 4]);
+    assert_eq!(
+        second.tensor("memory_features").unwrap().as_bytes(),
+        half::bf16::from_f32(7.).to_le_bytes().repeat(4)
+    );
+    assert_eq!(
+        second.tensor("memory_positions").unwrap().to_vec_f32(),
+        [107., 193., 100., 201.]
+    );
+    let branch = step(&parent, 0, &[1], &[2], &[1], 3.);
+    assert_eq!(
+        branch.tensor("frame_pointers").unwrap().to_vec_f32(),
+        [7., 2., 3., 4.]
+    );
+    assert_eq!(
+        branch.tensor("memory_positions").unwrap().to_vec_f32(),
+        [17., 13., 10., 21.]
+    );
+    let child = second.state("next_frames").unwrap().clone();
+    let reader = import_sam3_tracker_frame_reader_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        2.try_into().unwrap(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut reader = InvocationSession::new(
+        reader.graph,
+        reader.weights,
+        ExecutionProviderOrder::new(crate::cpu_for_test("none")),
+        &[("prior_frames", owner)],
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for (version, value) in [(&parent, 7.), (&child, 9.)] {
+        let result = reader
+            .invoke(
+                &[
+                    ("read_slots", &indices(&[1])),
+                    ("relative_offsets", &indices(&[0])),
+                    ("read_pointer_slots", &indices(&[1])),
+                ],
+                &[("prior_frames", version)],
+            )
+            .unwrap();
+        assert!(result.state("next_frames").is_err());
+        assert_eq!(
+            result.tensor("frame_pointers").unwrap().to_vec_f32(),
+            [value, 2., 3., 4.]
+        );
+        assert_eq!(
+            result.tensor("memory_positions").unwrap().to_vec_f32(),
+            [100. + value, 200. - value, 100., 201.]
+        );
+    }
+    let third = step(&child, 0, &[1], &[1], &[1], 4.);
+    assert_eq!(
+        third.tensor("frame_pointers").unwrap().to_vec_f32(),
+        [9., 2., 3., 4.]
+    );
+    assert_eq!(
+        third.tensor("memory_positions").unwrap().to_vec_f32(),
+        [10., -7., 1., 3.]
+    );
+}
+
+#[test]
+fn sam3_tracker_video_selects_spatial_and_pointer_history_independently() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("config.json"),
+        json!({
+            "model_type":"sam3_tracker_video",
+            "max_cond_frame_num":3,
+            "num_maskmem":5,
+            "max_object_pointers_in_encoder":4
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let selector =
+        import_sam3_tracker_frame_selector(root.path(), ImportOptions::default()).unwrap();
+    let frame = |frame, slot| Sam3TrackerStoredFrame { frame, slot };
+    let conditioning = [
+        frame(8, 80),
+        frame(2, 20),
+        frame(6, 60),
+        frame(4, 40),
+        frame(9, 90),
+    ];
+    let tracked = [frame(1, 11), frame(3, 31), frame(2, 21), frame(7, 71)];
+    let forward = selector
+        .select(5, false, None, &conditioning, &tracked)
+        .unwrap();
+    assert_eq!(forward.read_slots, [40, 60, 80, 11, 21, 31]);
+    assert_eq!(forward.relative_offsets, [0, 0, 0, 4, 3, 2]);
+    assert_eq!(forward.read_pointer_slots, [20, 40, 31, 21]);
+    assert_eq!(
+        forward.normalized_temporal_offsets.unwrap(),
+        [1., 1. / 3., 2. / 3., 1.]
+    );
+    let reverse = selector
+        .select(5, true, 10.try_into().ok(), &conditioning, &tracked)
+        .unwrap();
+    assert_eq!(reverse.read_slots, [40, 60, 80, 90, 71]);
+    assert_eq!(reverse.relative_offsets, [0, 0, 0, 4, 2]);
+    assert_eq!(reverse.read_pointer_slots, [80, 60, 90, 71]);
+    assert_eq!(
+        reverse.normalized_temporal_offsets.unwrap(),
+        [1., 1. / 3., 4. / 3., 2. / 3.]
+    );
+    assert!(selector.select(5, false, None, &[], &tracked).is_err());
+}
+
+#[test]
 fn sam3_tracker_two_way_first_layer_replaces_tokens_before_cross_attention() {
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({"model_type":"sam3_tracker","mask_decoder_config":{
@@ -2628,6 +2843,47 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
             &a.to_vec_f32(),
             &b.to_vec_f32(),
             "composed tracker with point prompts",
+        );
+    }
+    let video_path = root.path().join("video");
+    fs::create_dir(&video_path).unwrap();
+    let mut video = cfg.clone();
+    video["model_type"] = json!("sam3_tracker_video");
+    video["architectures"] = json!(["Sam3TrackerVideoModel"]);
+    video["image_size"] = json!(4);
+    video["mask_decoder_config"]["model_type"] = json!("sam3_tracker_video_mask_decoder");
+    video["prompt_encoder_config"]["model_type"] = json!("sam3_tracker_video_prompt_encoder");
+    write_checkpoint(&video_path, &video, &tensors, true);
+    let video_no_points = Tensor::from_f32(&[2, 1, 1, 2], &[0.; 4]).unwrap();
+    let video_no_labels = Tensor::from_i64(&[2, 1, 1], &[-1; 2]).unwrap();
+    let mut video_points = shared.to_vec();
+    video_points.extend([
+        ("input_points", &video_no_points),
+        ("input_labels", &video_no_labels),
+    ]);
+    let run_video = |mode, inputs: &[(&str, &Tensor)]| {
+        let model = import_sam3_tracker_video_masks_checkpoint(
+            &video_path,
+            Arc::new(Admission::default()),
+            mode,
+            false,
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        session(model.graph, model.weights, "none")
+            .run(inputs)
+            .unwrap()
+    };
+    let no_prompt = run_video(None, &shared);
+    let padded = run_video(Some(Sam3TrackerSparsePrompts::Points), &video_points);
+    assert_eq!(no_prompt.len(), 4);
+    assert_eq!(no_prompt[0].shape, [2, 1, 1, 8, 8]);
+    for (a, b) in no_prompt.iter().zip(padded) {
+        assert_eq!(a.shape, b.shape);
+        near(
+            &a.to_vec_f32(),
+            &b.to_vec_f32(),
+            "video implicit no-point prompts",
         );
     }
     let (mut backbone, tower) = windowed_tower();

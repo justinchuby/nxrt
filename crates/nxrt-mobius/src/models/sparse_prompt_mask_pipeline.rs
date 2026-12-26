@@ -15,7 +15,7 @@ use crate::{
 use nxrt_ir::{DataType, Graph};
 
 pub enum MaskPrompts<'a> {
-    Sparse(SparsePrompts, &'a Parameter),
+    Sparse(Option<SparsePrompts>, &'a Parameter),
     Feedback(Option<SparsePrompts>, &'a DenseMaskPrompts),
 }
 
@@ -28,7 +28,16 @@ impl MaskPrompts<'_> {
     ) -> Result<[Value; 3]> {
         match self {
             Self::Sparse(mode, image_fourier) => {
-                let [sparse, dense] = prompts.embed_inputs(graph, mode)?;
+                let [sparse, dense] = match mode {
+                    Some(mode) => prompts.embed_inputs(graph, mode)?,
+                    None => {
+                        let mut op = graph.ops();
+                        [
+                            prompts.absent_points(&mut op, image)?,
+                            prompts.absent_mask(&mut op, image)?,
+                        ]
+                    }
+                };
                 let positions =
                     image_positions(&mut graph.ops(), prompts.grid_side, image_fourier)?;
                 Ok([sparse, dense, positions])
@@ -52,7 +61,7 @@ impl MaskPrompts<'_> {
 
 pub fn build(
     prompts: &FourierSparsePrompts,
-    mode: SparsePrompts,
+    mode: Option<SparsePrompts>,
     image_fourier: &Parameter,
     decoder: &TwoWayMaskDecoder,
     selection: MaskSelection,

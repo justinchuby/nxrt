@@ -11,7 +11,7 @@ use nxrt_ep_api::{
         ConvDispatch, KvRowDispatch, KvRowReader, StateCompiler, StateKernel, StateSupport,
     },
 };
-use nxrt_ir::state::{ConvRegion, KvRowMask, KvRowRegion, KvScore};
+use nxrt_ir::state::{ConvRegion, KvPositionRule, KvRowMask, KvRowRegion, KvScore};
 
 impl StateCompiler<ConvRegion> for CpuExecutionProvider {
     fn probe(&self, _: &ConvRegion) -> StateSupport {
@@ -75,16 +75,38 @@ impl StateKernel<KvRowRegion> for RowAttention {
             // holes still filters the bounded interval in logical order.
             let visibility = match reader.score {
                 KvScore::Mask(KvRowMask::Boolean(shape, data)) => Some((shape, data)),
-                KvScore::Linear { visible, .. } => visible,
-                KvScore::Plain | KvScore::Mask(KvRowMask::Additive(..)) => None,
+                KvScore::Linear { visible, .. } | KvScore::SameChunk { visible, .. } => visible,
+                KvScore::Plain
+                | KvScore::Positions { .. }
+                | KvScore::Mask(KvRowMask::Additive(..)) => None,
+                KvScore::Mask(KvRowMask::Coordinates(..)) => {
+                    return Err(EpError::KernelFailed(
+                        "coordinate row requires a position rule".into(),
+                    ));
+                }
+            };
+            let key_range = |remaining| {
+                let (lo, hi) = AttentionWindow::kv_range(reader.options.visibility, end, remaining);
+                if let KvScore::SameChunk { size, .. } = reader.score {
+                    // Integer ONNX Div truncates toward zero. A query just
+                    // before key zero still lies in chunk zero. Earlier
+                    // chunks have no keys. Causality independently clips hi.
+                    if remaining.saturating_sub(end) >= size.get() {
+                        return (0, 0);
+                    }
+                    let position = end.saturating_sub(remaining);
+                    let start = position - position % size;
+                    (lo.max(start), hi.min(start.saturating_add(size.get())))
+                } else {
+                    (lo, hi)
+                }
             };
             let span = match visibility {
                 Some(([1, 1, 1, _], visible)) => {
                     // The first query has the earliest window start and
                     // the last query aligns with the final key. Older holes
                     // cannot force per-key filtering inside this chunk.
-                    let (lo, _) =
-                        AttentionWindow::kv_range(reader.options.visibility, end, rows.row_count());
+                    let (lo, _) = key_range(rows.row_count());
                     crate::kernels::attention::boolean_span(visible, lo, end)
                 }
                 _ => None,
@@ -104,11 +126,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 let head = index / rows.row_count();
                 let kv_head = head / group;
                 let token = index % rows.row_count();
-                let (lo, hi) = AttentionWindow::kv_range(
-                    reader.options.visibility,
-                    end,
-                    rows.row_count() - token,
-                );
+                let (lo, hi) = key_range(rows.row_count() - token);
                 let (lo, hi) = (lo.max(first), hi.min(last));
                 let range = |[_, h, u, _]: [usize; 4]| {
                     let start = ((if h == 1 { 0 } else { head * u })
@@ -127,6 +145,36 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 };
                 let keys = lo..hi;
                 let bias = match reader.score {
+                    KvScore::Positions {
+                        keys: positions,
+                        rule,
+                    } => {
+                        // The plan proved that the queries are the final U
+                        // coordinates. Their numerical order is unconstrained.
+                        let query = i32::from_le_bytes(positions[end - rows.row_count() + token]);
+                        let bias = if let KvPositionRule::Distance(slopes) = rule {
+                            Some(ScoreBias::Distance {
+                                keys: positions,
+                                query,
+                                slope: slopes[if slopes.len() == 1 { 0 } else { head }],
+                            })
+                        } else {
+                            None
+                        };
+                        let visible = keys.filter(|&i| {
+                            let key = i32::from_le_bytes(positions[i]);
+                            key <= query
+                                && match rule {
+                                    KvPositionRule::Prefix { prefix, width } => {
+                                        i64::from(key) < prefix
+                                            || i64::from(query.abs_diff(key)) < width
+                                    }
+                                    _ => true,
+                                }
+                        });
+                        read.attend(visible, bias, &mut scores)?;
+                        continue;
+                    }
                     KvScore::Mask(KvRowMask::Additive(shape, data)) => {
                         let row = &data[range(shape)];
                         // Skip hidden K/V and use the empty-row rule if all keys are hidden.
@@ -140,7 +188,9 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     KvScore::Linear { slopes, .. } => Some(ScoreBias::Linear(
                         slopes[if slopes.len() == 1 { 0 } else { head }],
                     )),
-                    KvScore::Plain | KvScore::Mask(KvRowMask::Boolean(..)) => None,
+                    KvScore::Plain
+                    | KvScore::SameChunk { .. }
+                    | KvScore::Mask(KvRowMask::Coordinates(..) | KvRowMask::Boolean(..)) => None,
                 };
                 if let Some((shape, data)) = visibility
                     && span.is_none()
