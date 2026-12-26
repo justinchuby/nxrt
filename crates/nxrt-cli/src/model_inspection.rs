@@ -7,10 +7,12 @@ use super::resolve_model_dir;
 
 pub(super) fn show(model: &Path, selection: Option<&str>) -> anyhow::Result<()> {
     let model_dir = resolve_model_dir(model)?;
-    let limits = nxrt_engine::OnnxLoadLimits::default();
-    if let Some((assets, _source)) =
-        nxrt_model_io::PipelineAssets::discover_managed(&model_dir, selection, &limits)?
+    let config = nxrt_engine::EngineConfig::default();
+    let limits = &config.onnx_load_limits;
+    if let Some(package) =
+        nxrt_engine::managed::PreparedWorkflowPackage::discover(&model_dir, selection, &config)?
     {
+        let assets = package.assets();
         // Archive member names need not exist on the host filesystem.
         let directory = &assets.directory;
         let workflow = &directory.spec.workflow;
@@ -19,6 +21,17 @@ pub(super) fn show(model: &Path, selection: Option<&str>) -> anyhow::Result<()> 
             Some(key) => println!("selected:        {key:?}"),
             None => println!("selected:        (default root)"),
         }
+        println!("driver checks:   selected declarations and package paths only");
+        for (driver, result) in [
+            ("ManagedWorkflow", package.check_explicit_workflow()),
+            ("text generation", package.check_text_generation()),
+        ] {
+            match result {
+                Ok(()) => println!("  {driver}: eligible"),
+                Err(error) => println!("  {driver}: unavailable ({error:#})"),
+            }
+        }
+        println!("deferred checks: graph contents, providers, resources and request values");
         show_components(directory);
         for (name, input) in &workflow.inputs {
             // Never print literal defaults, credentials or prompt contents.
@@ -79,7 +92,7 @@ pub(super) fn show(model: &Path, selection: Option<&str>) -> anyhow::Result<()> 
     // that called every decoder a one-component pipeline would be accurate about
     // the metadata and misleading about the model.
     if let Some(directory) =
-        PipelineModelDirectory::load_if_declared(&model_dir, &limits)?.filter(|directory| {
+        PipelineModelDirectory::load_if_declared(&model_dir, limits)?.filter(|directory| {
             !directory
                 .metadata
                 .as_ref()
@@ -132,7 +145,7 @@ fn show_metadata(metadata: &nxrt_metadata::InferenceMetadata) {
     if let Some(pipeline) = &metadata.pipeline {
         // These are declarations. Only the selected closure was resolved.
         for name in pipeline.additional_workflows.keys() {
-            println!("workflow key:    {name:?}");
+            println!("declared key:    {name:?} (inspect with --workflow)");
         }
     }
     if let Some(protocol) = metadata

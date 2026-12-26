@@ -116,7 +116,7 @@ pub use turn_transaction::{
 };
 pub(crate) use workflow::{
     GraphPcmHost, PerTokenCursorIneligible, WorkflowGenerationCursor, WorkflowNodeHost,
-    WorkflowNodeRequest, validate_graph_pcm,
+    WorkflowNodeRequest, generation_token_output, validate_graph_pcm,
 };
 pub use workflow::{
     MISSING_REQUIRED_INPUT, WorkflowExecutionPlan, WorkflowPerformanceDiagnostic,

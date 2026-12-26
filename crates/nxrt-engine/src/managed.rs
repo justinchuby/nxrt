@@ -28,6 +28,30 @@ struct BundlePolicy {
 }
 
 impl BundlePolicy {
+    fn resolve(compiled: &nxrt_metadata::lowering::CompiledWorkflow) -> Result<Self> {
+        let mut blocked_branch = None;
+        for (group, g) in compiled.state_plan().tensor_groups() {
+            ensure!(
+                g.extension.is_none() && g.checkpoint.is_none() && g.retention.is_none(),
+                "tensor group {group} needs a retention, checkpoint or extension service"
+            );
+            if g.recovery.branch_access == BranchAccess::Denied {
+                blocked_branch.get_or_insert_with(|| group.to_owned());
+            }
+        }
+
+        for (group, g) in compiled.state_plan().opaque_slots().groups() {
+            ensure!(
+                g.extension.is_none() && g.checkpoint.is_none() && g.retention.is_none(),
+                "slot_groups.{group} requires an extension, checkpoint or retention service unavailable for direct invocation"
+            );
+            if g.recovery.branch_access == BranchAccess::Denied {
+                blocked_branch.get_or_insert_with(|| group.clone());
+            }
+        }
+        Ok(Self { blocked_branch })
+    }
+
     fn require_branch(&self) -> Result<()> {
         if let Some(group) = &self.blocked_branch {
             anyhow::bail!(
@@ -185,25 +209,8 @@ impl ManagedComponents {
             "declare slot_groups before binding managed components"
         );
         let mut slots = BTreeMap::new();
-        let mut blocked_branch = None;
-        for (group, g) in compiled.state_plan().tensor_groups() {
-            ensure!(
-                g.extension.is_none() && g.checkpoint.is_none() && g.retention.is_none(),
-                "tensor group {group} needs a retention, checkpoint or extension service"
-            );
-            if g.recovery.branch_access == BranchAccess::Denied {
-                blocked_branch.get_or_insert_with(|| group.to_owned());
-            }
-        }
-
+        let policy = BundlePolicy::resolve(compiled)?;
         for (group, g) in bindings.groups() {
-            ensure!(
-                g.extension.is_none() && g.checkpoint.is_none() && g.retention.is_none(),
-                "slot_groups.{group} requires an extension, checkpoint or retention service unavailable for direct invocation"
-            );
-            if g.recovery.branch_access == BranchAccess::Denied {
-                blocked_branch.get_or_insert_with(|| group.clone());
-            }
             for (id, slot) in &g.binding.slots {
                 let mut shared: Option<SharedStateInput> = None;
                 for (component, b) in &slot.bindings {
@@ -273,7 +280,7 @@ impl ManagedComponents {
             sessions.keys()
         );
         Ok(Self {
-            policy: Arc::new(BundlePolicy { blocked_branch }),
+            policy: Arc::new(policy),
             slots,
             components,
         })
