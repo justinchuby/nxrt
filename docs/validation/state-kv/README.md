@@ -643,6 +643,24 @@ three-token chunk and a continuation. Backbone cases cover resuming after
 right padding and crossing the selection budget. These are graph and
 numerical checks, not measurements of peak memory or throughput.
 
+#### Reading the same keys in different storage orders
+
+The [reader tests](../../../crates/nxrt-mobius/src/state/tests/conformance/readers.rs)
+compare linear and wrapped banks against scalar GQA calculations for two
+lanes, two query heads and different valid lengths. Cases cover a per-head
+bias, right lookahead, causal clipping, fully hidden rows and maximal INT64
+window bounds. The graph checks that neither a shared per-head bias nor
+per-lane key padding needs query-sized rotation indices. Run
+`bazelisk test //:nxrt-mobius-test` with ORT disabled.
+
+The [portable example](../../../crates/nxrt-mobius/examples/state_kv.rs)
+writes each bank once. Two readers use the successor. One reads a Boolean
+mask with holes. The other applies a local causal rule, scale, softcap and
+a shared five-element key bias. The [reference script](../../../scripts/verify_state_kv.py)
+reorders valid keys in NumPy before selecting the window, independently
+of the graph's physical addressing. It compares each reader and both
+feedback outputs over five steps for each indexed write mode.
+
 #### Visibility for flattened replica queries
 
 The [length tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)

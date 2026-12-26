@@ -57,7 +57,9 @@ def verify_indexed(directory, vectors, mode, steps):
         mask = np.ones((2, 1, 2, 5), dtype=bool)
         mask[:, :, 0, 1::2] = False
         mask[:, :, 1, 0] = False
+        bias = np.array([0.5, -0.25, 0.75, 1.0, -1.5], np.float32)
         feeds = {
+            "bias": bias.reshape(1, 1, 1, 5),
             "past_state.0.key": k,
             "past_state.0.value": v,
             "key": dk,
@@ -71,6 +73,7 @@ def verify_indexed(directory, vectors, mode, steps):
             feeds["oldest"] = np.asarray(oldest, np.int64)
         k, v = k.copy(), v.copy()
         expected = np.empty((2, 1, 2, 3), np.float32)
+        local = np.empty_like(expected)
         for lane in range(2):
             for t in range(count):
                 slot = start[lane][t] if mode == "positions" else start[lane] + t
@@ -89,12 +92,22 @@ def verify_indexed(directory, vectors, mode, steps):
                 expected[lane, 0, row] = np.average(
                     v[lane, 0, slots], axis=0, weights=weights
                 )
-        context, key, value = runner.run(None, feeds)
+                # The second reader uses a two-key causal window. Apply
+                # bias to chronological scores after scaling and softcap.
+                end = valid[lane] - 1 + row
+                window = slice(max(0, end - 2), end)
+                slots = order[window]
+                scores = 2 * np.tanh((k[lane, 0, slots] @ q) / 8) + bias[window]
+                local[lane, 0, row] = np.average(
+                    v[lane, 0, slots], axis=0, weights=np.exp(scores - scores.max())
+                )
+        context, actual_local, key, value = runner.run(None, feeds)
+        np.testing.assert_allclose(actual_local, local, rtol=2e-5, atol=2e-5, strict=True)
         np.testing.assert_array_equal(key, k, strict=True)
         np.testing.assert_array_equal(value, v, strict=True)
         np.testing.assert_allclose(context, expected, rtol=2e-5, atol=2e-5, strict=True)
         if target:
-            backend_case(target, model, index, feeds, [expected, k, v])
+            backend_case(target, model, index, feeds, [expected, local, k, v])
     print(f"{mode} portable passed {len(steps)} fixed-capacity transitions")
 
 

@@ -1943,6 +1943,19 @@ disables capping. A signed or zero source coefficient can be expressed
 by transforming Q before the read. An explicit native scale must be positive.
 
 Use a rank-four graph input broadcastable to [B,Hq,U,L] with exact L.
+The tensor builders `kv_attention_with_options` (append),
+`kv_cross_attention_with_options` (immutable bank) and
+`kv_indexed_attention` (fixed bank) share this convention. Use capacity C
+in place of L for a fixed bank. A [B,1,1,C] keep mask applies to every
+query head and token. A [1,Hq,1,C] FP32 bias varies by head. A last axis
+of one is only valid for a single key. Use `kv_padding` to lift a
+two-dimensional validity input without expanding it over the queries.
+
+An immutable bank has no feedback edge. With a window or causal rule,
+append and immutable tensor readers derive [B] lengths from the observed
+key tensor so unequal query and key counts align at the end. Unrestricted
+reads omit that work.
+
 The single-lane CPU page reader borrows Boolean visibility and FP32
 additive terms directly. It selects one row by query head and token,
 then applies the reader's window. The input shape matters even when
@@ -2283,7 +2296,11 @@ Changing the origin affects the read order even if the bank never changes.
 ```rust,ignore
 let bank = g.indexed_kv_input("cache", 0, spec.circular_slots(), StateAliasing::Forbidden)?;
 let next = g.ops().kv_indexed_update(&bank, &key, &value, &start)?;
-let read = IndexedKvRead::Circular { oldest: &oldest, valid_lengths: &valid };
+let read = IndexedKvRead::Circular {
+    oldest: &oldest,
+    valid_lengths: &valid,
+    options: KvAttentionOptions::default(),
+};
 let y = g.ops().kv_indexed_attention(&query, &next, read, Some(&mask))?;
 g.output("context", &y)?;
 g.kv_output(&bank, &next)?;
@@ -2341,11 +2358,19 @@ chronological read   d    x    y
 ```
 
 For physical slot s the chronological column is `(s - oldest) mod C`.
-The graph checks that column against the valid length and gathers the
-corresponding bit of the optional Boolean `[B,1,U,C]` mask. Column zero
-means the oldest visible-window position. Leave a key visible for every
-query. The graph keeps K and V in slot order. An EP may still need to copy
-the input bank to produce the output.
+Compare that column with the lane's valid length and the reader's window
+around `valid - U + i`. Rotate an optional Boolean keep mask or FP32 bias
+by the same column mapping. False and negative infinity exclude a key.
+A fully hidden row returns zero. Keep scale and softcap on Attention.
+Applying causality again in physical slot order would hide the wrong keys
+after wraparound.
+
+The tensor projection keeps K and V in slot order. For a shared bias or
+per-lane key padding, rotation needs only B × C indices. An unrestricted
+read with key padding keeps its visibility at [B,1,1,C]. A query-dependent
+window can still produce [B,1,U,C] visibility and combining it with a
+per-head bias can produce [B,Hq,U,C]. A provider may also copy the input
+bank to produce the output.
 
 All queries read the same snapshot. When an early causal query needs a
 key that a later write would evict, split the step before that write or
@@ -2708,10 +2733,12 @@ uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py targe
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
 Python checks the native opaque signature and adds a control graph using standard Attention's past and
-present ports directly. ONNX checks all four tensor KV graphs structurally
-and runs strict shape inference. ReferenceEvaluator runs five steps per graph
-against an independent FP64 NumPy reference. The optional vectors include
-these twenty datasets plus three Philox cases covering three known blocks,
+present ports directly. ONNX checks the three indexed graphs, append
+projection and direct control. ReferenceEvaluator runs five steps per graph
+against an independent FP64 NumPy reference. Each indexed step checks both
+explicit holes and a causal two-key reader with scale, softcap and shared
+key bias. The optional vectors include 25 KV datasets across five
+models plus three Philox cases covering three known blocks,
 five loop invocations and six symbolic tensor draws. Native schema validation,
 direct page execution and tensor lowering have separate Rust tests in
 [the engine suite](../../crates/nxrt-engine/tests/state_kv_pages.rs).
