@@ -3439,20 +3439,23 @@ fn ordered_terminal_fallback_uses_closed_host_root_without_reopening_placement()
         Arc::new(provider)
     };
 
-    let configured: Arc<dyn ExecutionProvider> = fallback(None);
-    let mut session = crate::InferenceSession::builder()
-        .model_graph(graph.clone(), weights())
-        .execution_providers(order.clone())
-        .cpu_fallback_provider(configured.clone())
-        .build()
-        .unwrap();
-    assert!(session.exec.adopted_native_host_program());
-    assert!(Arc::ptr_eq(session.exec.allocation_provider(), &configured));
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    assert_eq!(
-        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-        [0., 2., 0., 4.]
-    );
+    for conversion in ["auto", "none"] {
+        let configured: Arc<dyn ExecutionProvider> = fallback(None);
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(order.clone())
+            .cpu_fallback_provider(configured.clone())
+            .option("opset_conversion", conversion)
+            .build()
+            .unwrap();
+        assert!(session.exec.adopted_native_host_program(), "{conversion}");
+        assert!(Arc::ptr_eq(session.exec.allocation_provider(), &configured));
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [0., 2., 0., 4.]
+        );
+    }
 
     let Err(error) = crate::InferenceSession::from_graph_with_providers(
         graph,
@@ -3468,7 +3471,7 @@ fn ordered_terminal_fallback_uses_closed_host_root_without_reopening_placement()
             .to_string()
             .contains("terminal Host compilation failed")
     );
-    assert_eq!(fallback_probes.load(Ordering::Relaxed), 2);
+    assert_eq!(fallback_probes.load(Ordering::Relaxed), 3);
     assert_eq!(requested_probes.load(Ordering::Relaxed), 0);
 }
 
@@ -8102,6 +8105,57 @@ fn ordered_host_root_does_not_bypass_the_candidates_port_or_device_contract() {
 }
 
 #[test]
+fn malformed_authored_cpu_root_keeps_the_ordinary_operator_diagnostic() {
+    let mut graph = build_chain(&["Relu"]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "UnregisteredFixtureOp",
+        vec![Some(graph.inputs()[0])],
+        vec![ValueId(u32::MAX)],
+    ));
+    let error = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .option("opset_conversion", "none")
+        .build()
+        .err()
+        .expect("malformed source cannot be adopted as a root program");
+    assert!(
+        matches!(&error, SessionError::UnsupportedOp { op_type, .. } if op_type == "UnregisteredFixtureOp"),
+        "{error}"
+    );
+}
+
+#[test]
+fn authored_cpu_root_preserves_optional_ml_versions() {
+    let mut graph = build_chain(&["Abs"]);
+    graph.set_opset_import("", 13);
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let y = graph.create_named_value("scaled", DataType::Float32, static_shape([4]));
+    let mut scaler = Node::new(NodeId(0), "Scaler", vec![Some(graph.outputs()[0])], vec![y]);
+    scaler.set_domain("ai.onnx.ml");
+    scaler
+        .attributes
+        .insert("scale".into(), Attribute::Floats(vec![2.]));
+    graph.insert_node(scaler);
+    graph.set_outputs(vec![y]);
+    for (conversion, ml_opset) in [("none", 1), ("auto", 5)] {
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .option("opset_conversion", conversion)
+            .build()
+            .unwrap();
+        assert!(session.exec.adopted_native_host_program());
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(ml_opset));
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [2., 4., 6., 8.]
+        );
+    }
+}
+
+#[test]
 fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
     let mut graph = Graph::new();
     graph.ir_version = Some(8);
@@ -8188,6 +8242,14 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
             (crate::InferenceSession::from_graph(graph).unwrap(), true),
             (
                 cpu_builder().model_bytes(bytes.clone()).build().unwrap(),
+                true,
+            ),
+            (
+                cpu_builder()
+                    .model_bytes(bytes.clone())
+                    .option("opset_conversion", "none")
+                    .build()
+                    .unwrap(),
                 true,
             ),
             (bound, true),
