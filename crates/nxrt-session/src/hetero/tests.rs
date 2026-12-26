@@ -26372,6 +26372,13 @@ fn fixed_governed_device_assignment_checks_modeled_ceiling_before_compile() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn fixed_device_policy_defers_admission_to_assigned_regions() {
+    for conversion in ["auto", "none"] {
+        check_fixed_device_policy_defers_admission(conversion);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_fixed_device_policy_defers_admission(conversion: &str) {
     use crate::PlacementRationale;
 
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -26388,6 +26395,7 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
         crate::InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_providers(order.clone())
+            .option("opset_conversion", conversion)
             .placement_control(control)
             .build()
     };
@@ -26428,6 +26436,19 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
     assert!(
         rejected.is_err(),
         "the deferred route cannot bypass a finite budget"
+    );
+    assert_eq!(stats()[3], 0);
+
+    let mut symbolic = graph.clone();
+    let dim = symbolic.intern_symbol("dynamic_output");
+    symbolic.value_mut(output).set_shape(vec![dim.into()]);
+    let error = build(symbolic, exclusive.clone())
+        .err()
+        .expect("an authored Device cover needs fixed public geometry");
+    assert!(
+        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("(z) has unknown rank or symbolic shape")),
+        "{error}"
     );
     assert_eq!(stats()[3], 0);
 
@@ -26478,8 +26499,9 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
         ),
     ] {
         let before = stats()[3];
-        let mut session = build(graph.clone(), control.clone())
-            .expect("a hard Device owner owns region admission");
+        let mut session = build(graph.clone(), control.clone()).unwrap_or_else(|error| {
+            panic!("a hard Device owner owns region admission with {conversion}: {error}")
+        });
         let report = session.placement_plan().unwrap();
         assert!(report.total_estimated_time.is_none());
         assert!(!report.has_lower_bound_estimates);
