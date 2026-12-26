@@ -353,6 +353,10 @@ pub use vision::sam3::{
     Sam3VideoAssociator, Sam3VideoDetection, Sam3VideoDetectionFilter,
     import_sam3_video_associator, import_sam3_video_detection_filter,
 };
+pub use vision::sam3::{
+    Sam3VideoNewObject, Sam3VideoReconditioningMask, Sam3VideoUpdatePlan, Sam3VideoUpdatePlanner,
+    import_sam3_video_update_planner,
+};
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{
     ImportedSiglip2ImageClassifier, ImportedSiglip2Vision,
