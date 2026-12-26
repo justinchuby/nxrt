@@ -46,7 +46,8 @@ pub use tracker_decoder::{
     import_sam3_tracker_two_way_checkpoint,
 };
 pub use tracker_memory::{
-    ImportedSam3TrackerMemoryMask, import_sam3_tracker_memory_mask_checkpoint,
+    ImportedSam3TrackerMemoryEncoder, ImportedSam3TrackerMemoryMask,
+    import_sam3_tracker_memory_encoder_checkpoint, import_sam3_tracker_memory_mask_checkpoint,
 };
 pub use tracker_prompts::{
     ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,

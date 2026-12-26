@@ -1,3 +1,4 @@
+use super::geometry::linear;
 use crate::{
     ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
     open_checkpoint_weights, resolver::checkpoint_identity, vision::vision_config,
@@ -8,7 +9,10 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     builder::Parameter,
-    models::spatial_mask_downsampler::SpatialMaskDownsampler,
+    models::{
+        spatial_mask_downsampler::SpatialMaskDownsampler,
+        spatial_memory_encoder::{SpatialMemoryBlock, SpatialMemoryEncoder},
+    },
     nn::{Activation, LayerNorm},
 };
 use serde::Deserialize;
@@ -25,6 +29,20 @@ struct Config {
     mask_downsampler_padding: Option<usize>,
     mask_downsampler_total_stride: Option<NonZeroUsize>,
     mask_downsampler_hidden_act: Option<String>,
+    vision_config: Option<VisionGeometry>,
+    memory_encoder_hidden_size: Option<NonZeroUsize>,
+    memory_encoder_output_channels: Option<NonZeroUsize>,
+    memory_fuser_num_layers: Option<usize>,
+    memory_fuser_embed_dim: Option<NonZeroUsize>,
+    memory_fuser_intermediate_dim: Option<NonZeroUsize>,
+    memory_fuser_kernel_size: Option<NonZeroUsize>,
+    memory_fuser_padding: Option<usize>,
+    memory_fuser_hidden_act: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VisionGeometry {
+    backbone_feature_sizes: Option<Vec<[usize; 2]>>,
 }
 
 pub struct ImportedSam3TrackerMemoryMask {
@@ -42,25 +60,7 @@ pub fn import_sam3_tracker_memory_mask_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMemoryMask> {
-    let bytes = vision_config(directory, options)?;
-    ensure!(
-        checkpoint_identity(&bytes)?.model_type == "sam3_tracker_video",
-        "SAM3 tracker memory masks require a built-in Sam3TrackerVideoModel checkpoint"
-    );
-    let config: Config =
-        serde_json::from_slice(&bytes).context("read tracker video mask downsampler config")?;
-    ensure!(
-        config
-            .architectures
-            .as_deref()
-            .is_none_or(|a| matches!(a, [name] if name == "Sam3TrackerVideoModel")),
-        "tracker video mask downsampling requires the Sam3TrackerVideoModel architecture"
-    );
-    let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
-    ensure!(
-        dtype.is_none_or(|dtype| dtype == DataType::Float32),
-        "tracker video mask downsampling supports original Float32 weights, not {dtype:?}"
-    );
+    let config = read_config(directory, options)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let (component, width) = config.bind_mask(&source)?;
     let graph = component
@@ -77,6 +77,66 @@ pub fn import_sam3_tracker_memory_mask_checkpoint(
         weights,
         width,
     })
+}
+
+pub struct ImportedSam3TrackerMemoryEncoder {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub grid: [usize; 2],
+    pub mask_shape: [usize; 2],
+    pub width: usize,
+}
+
+/// Import the learned memory encoder over prepared Float32 NCHW image
+/// features and masks. Returns Float32 spatial memory and sine positions,
+/// before occlusion conditioning, storage conversion, or temporal updates.
+pub fn import_sam3_tracker_memory_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMemoryEncoder> {
+    let config = read_config(directory, options)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let component = config.bind_encoder(&source)?;
+    let graph = component
+        .build(options.graph_limits)
+        .context("build tracker video spatial memory encoder")?;
+    let (artifact, weights) = bind_component(
+        "sam3_tracker_memory_encoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3TrackerMemoryEncoder {
+        graph: artifact.into_parts().0,
+        weights,
+        grid: component.grid,
+        mask_shape: component.mask_shape,
+        width: component.memory_width.get(),
+    })
+}
+
+fn read_config(directory: &Path, options: ImportOptions) -> Result<Config> {
+    let bytes = vision_config(directory, options)?;
+    ensure!(
+        checkpoint_identity(&bytes)?.model_type == "sam3_tracker_video",
+        "SAM3 tracker memory encoding requires a built-in Sam3TrackerVideoModel checkpoint"
+    );
+    let config: Config =
+        serde_json::from_slice(&bytes).context("read tracker video memory encoder config")?;
+    ensure!(
+        config
+            .architectures
+            .as_deref()
+            .is_none_or(|a| matches!(a, [name] if name == "Sam3TrackerVideoModel")),
+        "tracker video memory encoding requires the Sam3TrackerVideoModel architecture"
+    );
+    let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
+    ensure!(
+        dtype.is_none_or(|dtype| dtype == DataType::Float32),
+        "tracker video memory encoding supports original Float32 weights, not {dtype:?}"
+    );
+    Ok(config)
 }
 
 impl Config {
@@ -115,19 +175,10 @@ impl Config {
             remainder == 1,
             "mask_downsampler_total_stride={total} is not an exact power of mask_downsampler_stride={step}; restore checkpoint geometry"
         );
-        let activation = match self
-            .mask_downsampler_hidden_act
-            .as_deref()
-            .unwrap_or("gelu")
-        {
-            "gelu" => Activation::GeluErf,
-            "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
-            "relu" => Activation::Relu,
-            "silu" => Activation::Silu,
-            name => bail!(
-                "unsupported tracker video mask_downsampler_hidden_act={name:?}; use a supported checkpoint activation"
-            ),
-        };
+        let activation = activation(
+            self.mask_downsampler_hidden_act.as_deref(),
+            "mask_downsampler_hidden_act",
+        )?;
         let namespace = mask_namespace(source)?;
         let mut roles = Roles::in_namespace(
             source,
@@ -175,6 +226,160 @@ impl Config {
             width,
         ))
     }
+
+    fn bind_encoder(&self, source: &AdmittedSafeTensors) -> Result<SpatialMemoryEncoder> {
+        let (mask, mask_width) = self.bind_mask(source)?;
+        let input_width = self
+            .memory_encoder_hidden_size
+            .unwrap_or(NonZeroUsize::new(256).unwrap());
+        let memory_width = self
+            .memory_encoder_output_channels
+            .unwrap_or(NonZeroUsize::new(64).unwrap());
+        let hidden = input_width.get();
+        let output = memory_width.get();
+        let grid = match self.vision_config.as_ref().and_then(|c| c.backbone_feature_sizes.as_deref()) {
+            Some(sizes) => *sizes.last().context("tracker vision_config.backbone_feature_sizes must contain the coarsest memory grid")?,
+            None => [72; 2],
+        };
+        let num_blocks = self.memory_fuser_num_layers.unwrap_or(2);
+        let fuser_width = self.memory_fuser_embed_dim.map_or(256, NonZeroUsize::get);
+        let inner = self
+            .memory_fuser_intermediate_dim
+            .map_or(1024, NonZeroUsize::get);
+        let kernel = self.memory_fuser_kernel_size.map_or(7, NonZeroUsize::get);
+        let padding = self.memory_fuser_padding.unwrap_or(3);
+        ensure!(
+            mask_width == hidden && (num_blocks == 0 || fuser_width == hidden),
+            "tracker memory encoder width {hidden}, mask width {mask_width}, and active fuser width {fuser_width} must match"
+        );
+        ensure!(
+            output.is_multiple_of(4)
+                && grid.iter().all(|&n| n > 0)
+                && [hidden, output, inner, kernel, padding, grid[0], grid[1]]
+                    .into_iter()
+                    .all(|n| i64::try_from(n).is_ok()),
+            "tracker memory encoder requires positive Int64 extents and an output width divisible by four for sine positions"
+        );
+        ensure!(
+            num_blocks == 0 || padding.checked_mul(2) == Some(kernel - 1),
+            "memory_fuser_kernel_size={kernel} and memory_fuser_padding={padding} must preserve the residual grid"
+        );
+        let mask_shape = [
+            self.mask_extent(&mask, grid[0])?,
+            self.mask_extent(&mask, grid[1])?,
+        ];
+        let namespace = mask_namespace(source)?
+            .strip_suffix("mask_downsampler.")
+            .context("resolve tracker memory encoder namespace")?;
+        let mut roles = Roles::in_namespace(
+            source,
+            namespace,
+            "feature_projection.weight",
+            Some(DataType::Float32),
+        )?;
+        let feature_projection = conv(&mut roles, "feature_projection", [hidden, hidden, 1, 1])?;
+        let memory_projection = conv(&mut roles, "projection", [output, hidden, 1, 1])?;
+        let activation = activation(
+            self.memory_fuser_hidden_act.as_deref(),
+            "memory_fuser_hidden_act",
+        )?;
+        let mut blocks = Vec::new();
+        for i in 0..num_blocks {
+            let stem = format!("memory_fuser.layers.{i}");
+            let depthwise = conv(
+                &mut roles,
+                &format!("{stem}.depthwise_conv"),
+                [hidden, 1, kernel, kernel],
+            )?;
+            let norm = LayerNorm::new(
+                roles.take_parameter(&format!("{stem}.layer_norm.weight"), &[hidden])?,
+                Some(roles.take_parameter(&format!("{stem}.layer_norm.bias"), &[hidden])?),
+                1e-6,
+                DataType::Float32,
+            )?;
+            blocks.push(SpatialMemoryBlock {
+                depthwise,
+                padding,
+                norm,
+                expand: linear(
+                    &mut roles,
+                    &format!("{stem}.pointwise_conv1"),
+                    inner,
+                    hidden,
+                )?,
+                contract: linear(
+                    &mut roles,
+                    &format!("{stem}.pointwise_conv2"),
+                    hidden,
+                    inner,
+                )?,
+                activation,
+                scale: roles.take_parameter(&format!("{stem}.scale"), &[hidden])?,
+            });
+        }
+        if let Some(key) = roles
+            .source
+            .keys()
+            .find(|k| !k.starts_with("mask_downsampler."))
+        {
+            bail!(
+                "unexpected tracker memory encoder tensor {namespace}{key}; restore the checkpoint config and weights as a matched pair"
+            );
+        }
+        Ok(SpatialMemoryEncoder {
+            input_width,
+            memory_width,
+            grid,
+            mask_shape,
+            mask,
+            feature_projection,
+            blocks,
+            memory_projection,
+        })
+    }
+
+    fn mask_extent(&self, mask: &SpatialMaskDownsampler, grid: usize) -> Result<usize> {
+        let size = grid
+            .checked_mul(
+                self.mask_downsampler_total_stride
+                    .map_or(16, NonZeroUsize::get),
+            )
+            .filter(|&size| i64::try_from(size).is_ok())
+            .context("tracker memory mask extent exceeds ONNX Int64")?;
+        let kernel = self
+            .mask_downsampler_kernel_size
+            .map_or(3, NonZeroUsize::get);
+        let pad = mask
+            .padding
+            .checked_mul(2)
+            .context("tracker memory mask padding overflow")?;
+        let mut extent = size;
+        for _ in &mask.stages {
+            extent = extent
+                .checked_add(pad)
+                .and_then(|x| x.checked_sub(kernel))
+                .context("tracker memory mask padded extent cannot fit the downsampling kernel")?
+                / mask.stride.get()
+                + 1;
+        }
+        ensure!(
+            extent == grid,
+            "tracker memory mask size {size} projects to {extent}, not the declared vision extent {grid}"
+        );
+        Ok(size)
+    }
+}
+
+fn activation(name: Option<&str>, field: &str) -> Result<Activation> {
+    Ok(match name.unwrap_or("gelu") {
+        "gelu" => Activation::GeluErf,
+        "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
+        "relu" => Activation::Relu,
+        "silu" => Activation::Silu,
+        name => bail!(
+            "unsupported tracker video {field}={name:?}; use a supported checkpoint activation"
+        ),
+    })
 }
 
 fn mask_namespace(source: &AdmittedSafeTensors) -> Result<&'static str> {

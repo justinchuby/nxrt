@@ -44,14 +44,14 @@ impl SpatialMaskDownsampler {
         })?;
         for (index, (conv, norm)) in self.stages.iter().enumerate() {
             mask = op.with_scope(format!("stages/{index}"), |op| {
-                let x = convolution(op, &mask, conv, stride, padding)?;
+                let x = convolution(op, &mask, conv, stride, padding, 1)?;
                 let x = op.transpose(&x, &[0, 2, 3, 1])?;
                 let x = norm.forward(op, x)?;
                 let x = self.activation.forward(op, x)?;
                 op.transpose(&x, &[0, 3, 1, 2])
             })?;
         }
-        convolution(op, &mask, &self.projection, 1, 0)
+        convolution(op, &mask, &self.projection, 1, 0, 1)
     }
 }
 
@@ -61,6 +61,7 @@ pub(super) fn convolution(
     [weight, bias]: &[Parameter; 2],
     stride: i64,
     padding: i64,
+    groups: i64,
 ) -> Result<Value> {
     let weight = read_parameter(op, weight, DataType::Float32)?;
     let bias = read_parameter(op, bias, DataType::Float32)?;
@@ -70,6 +71,7 @@ pub(super) fn convolution(
         &[
             ("strides", Attribute::Ints(vec![stride; 2])),
             ("pads", Attribute::Ints(vec![padding; 4])),
+            ("group", Attribute::Int(groups)),
         ],
     )
 }
