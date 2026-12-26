@@ -17,6 +17,19 @@ pub struct HeadGatedReadout {
 }
 
 impl HeadGatedReadout {
+    pub(super) fn matches(
+        &self,
+        hidden: usize,
+        heads: usize,
+        head_width: usize,
+        dtype: DataType,
+    ) -> bool {
+        self.gate.input_width() == hidden
+            && usize::try_from(self.heads).ok() == Some(heads)
+            && usize::try_from(self.head_width).ok() == Some(head_width)
+            && self.dtype == dtype
+    }
+
     pub fn new(
         gate: Parameter,
         output: Parameter,
