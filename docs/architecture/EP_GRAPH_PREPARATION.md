@@ -35,9 +35,10 @@ leaves the graph as received after ingress. External plugins need no ABI change.
   Explicit placement can select closed covers on that authored source when
   the eligible Host providers are compile-only. Excluded standalone Host
   providers do not take part. On eligible flat Host graphs without runtime
-  artifacts or live model-local calls, a pin to a compile-only provider can
-  use a compiler fork from an ordinary Host peer. This includes custom-domain
-  operators. Required private lowering does not change the source imports.
+  compatibility operators or live model-local calls, a required compile-only
+  owner can cover authored custom source, and a pin to a compile-only provider
+  can use a compiler fork from an ordinary Host peer. Required private
+  lowering does not change the source imports.
 - `opset_conversion=strict` requires `optimization=all`. The session checks
   conversion against the configured providers before placement and fails
   the build if it cannot complete the upgrade. Subsequent passes keep those

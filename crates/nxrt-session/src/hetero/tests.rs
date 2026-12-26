@@ -5945,6 +5945,52 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
     };
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     let cpu = cpu_slot(0).provider;
+    let mut exclusive_source = graph.clone();
+    exclusive_source.set_opset_import("", 17);
+    let exclusive = |owner: Arc<dyn ExecutionProvider>| {
+        crate::InferenceSession::builder()
+            .model_graph(exclusive_source.clone(), weights.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(owner))
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
+            .build()
+    };
+    let owner: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let mut exclusive_session =
+        exclusive(owner.clone()).expect("the required Host compiler can cover the authored source");
+    let plan = exclusive_session.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(inv, EpId(1)), (neg, EpId(1))])
+    );
+    assert!(plan.transfers.is_empty());
+    assert!(Arc::ptr_eq(
+        exclusive_session.exec.allocation_provider(),
+        &owner
+    ));
+    assert_eq!(exclusive_session.graph().opset_import(""), Some(17));
+    assert_eq!(
+        exclusive_session.graph().node(inv).domain(),
+        nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN
+    );
+    let x = Tensor::from_f32(&[2, 2], &[2., 0., 0., 4.]).unwrap();
+    assert_eq!(
+        exclusive_session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [-0.5, 0., 0., -0.25]
+    );
+    let error = exclusive(provider("linalg_inv", false))
+        .err()
+        .expect("the standalone registration must not complete an exclusive cover");
+    assert!(
+        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("EpId(1)") && placement_summary.contains("ai.onnx::Neg")),
+        "{error}"
+    );
+    assert_eq!(compiled.load(Ordering::SeqCst), 0);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+
     let mut authored = graph.clone();
     authored.set_opset_import("", 17);
     let authored = crate::InferenceSession::builder()
