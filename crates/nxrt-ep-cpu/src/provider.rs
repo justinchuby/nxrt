@@ -737,6 +737,13 @@ impl ExecutionProvider for CpuExecutionProvider {
         self.standalone.then_some(self)
     }
 
+    /// Opt into uniform, batch-one KV chunks on a claimed dynamic region.
+    /// The compiled kernel must consume head-major inputs and apply each
+    /// query mask to the complete observed version.
+    fn supports_kv_chunks(&self, _region: &nxrt_ir::state::KvRowRegion) -> bool {
+        self.standalone
+    }
+
     /// Synchronous FP32 causal convolution over borrowed raw history.
     fn conv_chunk_compiler(
         &self,

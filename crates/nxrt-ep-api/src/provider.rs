@@ -2008,6 +2008,13 @@ pub trait ExecutionProvider: Send + Sync {
         None
     }
 
+    /// Opt into fixed or dynamic batch-one KV chunks on a claimed region.
+    /// The compiled kernel must consume head-major inputs and apply each
+    /// query mask to the complete observed version.
+    fn supports_kv_chunks(&self, _region: &nxrt_ir::state::KvRowRegion) -> bool {
+        false
+    }
+
     /// One signal path with a caller-selected cut for every raw history.
     fn conv_chain_compiler(
         &self,

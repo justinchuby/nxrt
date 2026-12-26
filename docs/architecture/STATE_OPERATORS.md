@@ -200,9 +200,10 @@ without becoming row operands. A compatible paged store borrows the old
 history and stages one private append. Retained tuple fields need their
 own storage. Any failure discards all candidates.
 
-For a dynamic graph, even one with only opaque inputs, the first wider
-call builds a cached tensor projection. This path exports and imports
-paged KV. An eligible later single row can use the direct path again.
+For dynamic graphs, including graphs with only opaque inputs, the
+[bound row counts](#paged-chunks) determine whether the invocation can
+use pages directly. A call outside the negotiated profile builds a
+cached tensor projection and can transfer the complete history.
 A tensor operation such as negating a context before replacement can run
 after the private append without materializing the history.
 
@@ -319,7 +320,7 @@ against FP64 and exports both histories after each step.
              original plan checks shapes, capacity,
                  masks and each successor length
                     /                   \
-       claimed single row            tensor provider
+       claimed rows                  tensor provider
          private page fork       map opaque ports to K,V
           shared readers           execute and import
                     \                   /
@@ -330,9 +331,9 @@ For page-backed execution use `KvOwner::with_store(limit, store)` with
 an `Arc<PagedKvStore>`. Each store currently supports a single layer
 and batch one with FP32 rows. One graph can use several such histories.
 A complete compatible claim uses the existing EP row compiler. It appends into a private fork, without
-exporting the parent. For dynamic graphs the first wider call builds
-and caches a tensor projection. A later single row can still take the
-direct path. `row_provider()` and `has_tensor_projection()` distinguish
+exporting the parent. The first dynamic call outside the direct profile
+builds and caches a tensor projection. Later compatible calls can still
+take the direct path. `row_provider()` and `has_tensor_projection()` distinguish
 these capabilities. A declined claim, an uncovered graph or an explicit
 dense owner uses tensor execution. This can materialize full histories.
 A failed dispatch or allocation returns an error and drops the candidate.
@@ -342,6 +343,46 @@ The [executable examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke.r
 cover different session lifetimes, paged forks, a tensor-only provider,
 alternating dynamic chunk sizes, nonzero read-only inputs and page limits.
 Ordinary tensor-only applications continue using `InferenceSession::run`.
+
+### Paged chunks
+
+The store and the selected EP must both opt into multi-row calls through
+`KvRowStore::supports_chunks` and `ExecutionProvider::supports_kv_chunks`.
+This applies to both fixed and dynamic row counts. Each query and write
+must have batch one and the same positive token count T. Histories can
+start at different lengths. If an input has a different number of queries
+and writes, or a participant declines chunks, keep tensor execution
+available. A fixed multi-row graph needs a complete chunk claim up front.
+A dynamic graph can keep a singleton claim alongside a lazy tensor plan.
+
+```text
+                 incoming version with P rows
+                     /                 \
+   borrow, read T queries          fork once per append
+       mask [T,P]                 stage all T new K/V rows
+                                             |
+                                  read T queries over P+T
+                                    mask [T,P+T] if present
+                                             |
+                                    immutable successor
+```
+
+Rows arrive in head-major order. The page store reuses at most one
+token of staging space for reordering. It retires the private sequence
+on failure, including a page allocation failure partway through the block.
+No internal history export is needed. The CPU EP shares score scratch
+across queries and heads. An unmasked query can see the entire block.
+For causal evaluation, supply visibility explicitly for each query.
+A read failure cannot publish a partial update or trigger tensor replay.
+
+The [handoff and pressure tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
+drop a fixed prefill session, fork on a partial page in a different
+single-row session, and exhaust a leased pool before retrying.
+The [mixed reads](../../crates/nxrt-engine/tests/state_kv_pages/invoke/borrow.rs)
+check distinct visibility rows on an immutable bank, the old history and
+its private successor. The [three-layer test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)
+alternates recognized tensor and native sessions and counts transfers at
+the store boundary.
 
 ### Sharing a history with a standard ONNX graph
 
@@ -507,8 +548,8 @@ after dispatch discards all private versions without a second execution.
 The [three-history test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs)
 reloads a graph with tied weights, a public first context and residuals
 crossing stage boundaries. It compares logits, the context and each K/V
-pair with dense execution over one, one, two and one rows. Only the two-row
-call transfers full histories. Exhausting the third store after a successful
+pair with dense execution over one, one, two and one rows. This fixture
+uses a singleton-only store, so the two-row call transfers full histories. Exhausting the third store after a successful
 call preserves the published version and both pools' live page counts.
 
 ### Preparing tensor stages
@@ -1709,8 +1750,8 @@ indices ─► Gather ─► RMSNormalization ─► Q/K/V ─► KVAppend + KVA
               └──► logits projection ◄── feed-forward + residual
 ```
 
-Use the bound KV plan to decide whether every write and query has batch
-one and length one. A single write with two queries needs the wider path,
+Use the bound KV plan to check that every write and query has batch
+one and the same positive length. A single write with two queries needs the wider path,
 as does a two-row write with one query. Neither the rank of an index input
 nor an unrelated scalar output selector decides the dispatch.
 
@@ -1758,7 +1799,7 @@ from the same state after a failed lookup.
 
 #### Paged execution with tensor producers
 
-For a single row, a graph can keep its projections and avoid exporting
+For uniform rows, a graph can keep its projections and avoid exporting
 the history. The [IR partition](../../crates/nxrt-ir/src/state/rows/wiring.rs)
 accounts for each source node and each visible output before placement.
 
@@ -1784,7 +1825,7 @@ append still cannot grant recovery at an arbitrary interior row.
 
 The [Native CPU test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
 alternates one and two rows with masked and unmasked grouped attention.
-Only the wider call needs full tensor feedback. A separate
+The singleton-only store exercises tensor feedback on the wider call. A separate
 [mapped bias test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/weights.rs)
 hands a tensor-produced history to a paged row session. A rank-four
 input plus an immutable broadcast bias can also supply a row directly.

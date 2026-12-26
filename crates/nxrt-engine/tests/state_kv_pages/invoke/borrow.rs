@@ -86,6 +86,54 @@ fn open(source: KvOwner, target: KvOwner, paired: bool) -> anyhow::Result<Invoca
 }
 
 #[test]
+fn a_chunk_reads_both_parent_and_successor_with_distinct_mask_rows() -> anyhow::Result<()> {
+    let counts = StoreCounts::chunks();
+    let source = KvOwner::with_store(3.try_into()?, counts.observe(pool(2)?));
+    let target = KvOwner::with_store(5.try_into()?, counts.observe(pool(4)?));
+    let mut native = open(source.clone(), target.clone(), false)?;
+    let mut paired = open(source, target, true)?;
+    let bank = native.initial(
+        "source",
+        [
+            Tensor::zeros(DataType::Float32, vec![1, 1, 3, 2])?,
+            Tensor::from_f32(&[1, 1, 3, 2], &[1., 2., 3., 4., 5., 6.])?,
+        ],
+    )?;
+    let prior = native.initial(
+        "target",
+        [
+            Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?,
+            Tensor::from_f32(&[1, 1, 1, 2], &[2., 4.])?,
+        ],
+    )?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 2, 2, 2])?;
+    let k = Tensor::zeros(DataType::Float32, vec![1, 1, 2, 2])?;
+    let v = Tensor::from_f32(&[1, 1, 2, 2], &[8., 10., 14., 16.])?;
+    let masks = Tensor::from_raw(DataType::Bool, vec![1, 1, 2, 3], &[0, 0, 1, 1, 1, 0])?;
+    for s in [&mut native, &mut paired] {
+        let result = s.invoke(
+            &[("q", &q), ("k", &k), ("v", &v), ("visible", &masks)],
+            &[("source", &bank), ("target", &prior)],
+        )?;
+        assert!(!s.has_tensor_projection());
+        for (name, expected) in [
+            ("cross", [5., 6., 2., 3.]),
+            ("old", [2., 4., 2., 4.]),
+            ("new", [8., 10., 8., 10.]),
+        ] {
+            let tensor = result.tensor(name)?;
+            assert_eq!(tensor.shape, [1, 2, 2, 2]);
+            for (actual, want) in tensor.to_vec_f32().iter().zip(expected.repeat(2)) {
+                assert!((actual - want).abs() < 2e-5, "{name}: {actual} vs {want}");
+            }
+        }
+    }
+    assert_eq!(counts.calls(), (2, 0, 2));
+    assert_eq!(counts.reads(), 4);
+    Ok(())
+}
+
+#[test]
 fn immutable_bank_survives_a_private_append_and_rollback() -> anyhow::Result<()> {
     // The source is at capacity and occupies every available page.
     let pool_source = PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(

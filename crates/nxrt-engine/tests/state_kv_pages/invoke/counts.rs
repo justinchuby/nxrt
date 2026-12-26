@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
 pub(super) struct StoreCounts {
+    chunks: bool,
     imports: AtomicUsize,
     exports: AtomicUsize,
     exported_bytes: AtomicUsize,
@@ -12,6 +13,14 @@ pub(super) struct StoreCounts {
     reads: AtomicUsize,
 }
 impl StoreCounts {
+    // Ordinary observers deliberately exercise singleton-only fallback.
+    pub(super) fn chunks() -> Arc<Self> {
+        Arc::new(Self {
+            chunks: true,
+            ..Self::default()
+        })
+    }
+
     pub(super) fn observe(self: &Arc<Self>, store: PagedKvStore) -> Arc<dyn KvRowStore> {
         Arc::new(CountOperations {
             inner: store,
@@ -42,6 +51,10 @@ struct CountOperations<T> {
 type StoreResult<T> = Result<T, nxrt_session::SessionError>;
 
 impl KvRowStore for CountOperations<PagedKvStore> {
+    fn supports_chunks(&self) -> bool {
+        self.counts.chunks && self.inner.supports_chunks()
+    }
+
     fn import(
         &self,
         history: nxrt_ir::state::KvHistory,

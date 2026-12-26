@@ -54,7 +54,9 @@ pub trait KvRowReader {
 }
 
 pub trait KvRowWriter {
-    /// Stage one append privately. Only the caller can commit its successor.
+    /// Stage one append privately. Each lane is head-major [heads,rows,width].
+    /// The store must opt into chunks before receiving more than one row.
+    /// Only the caller can commit the successor.
     fn append(&mut self, step: [&[f32]; 2]) -> Result<&dyn KvRowReader>;
 }
 

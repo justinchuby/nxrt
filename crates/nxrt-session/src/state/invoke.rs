@@ -290,7 +290,7 @@ impl InvocationSession {
         }
         let state::BoundKvTransitions {
             successors: expected,
-            single_row,
+            uniform_rows,
         } = if let Some(plan) = self.kv_plan() {
             plan.bind_successors(
                 |name| {
@@ -318,14 +318,18 @@ impl InvocationSession {
         };
         match &mut self.execution {
             Execution::Rows { rows, wider } => {
-                if let Some(wider) = wider
-                    && !single_row
-                {
-                    wider
+                if let Some(count) = rows.direct_count(uniform_rows) {
+                    rows.invoke(&self.outputs, &feeds, &values, &expected, selected, count)
+                } else {
+                    let fallback = wider.as_mut().ok_or_else(|| {
+                        rejected(
+                            "KV operands exceed the static row profile, check append and query shapes"
+                                .into(),
+                        )
+                    })?;
+                    fallback
                         .prepare()?
                         .invoke(&self.outputs, tensors, &values, &expected, selected)
-                } else {
-                    rows.invoke(&self.outputs, &feeds, &values, &expected, selected)
                 }
             }
             Execution::Tensor(p) => p.invoke(&self.outputs, tensors, &values, &expected, selected),

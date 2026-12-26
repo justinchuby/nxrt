@@ -32,7 +32,7 @@ impl StateKernel<ConvRegion> for ChunkConvolution {
 
 impl StateCompiler<KvRowRegion> for CpuExecutionProvider {
     fn probe(&self, _: &KvRowRegion) -> StateSupport {
-        // The profile itself proves Boolean visibility, unit step, batch one,
+        // The profile itself proves Boolean visibility, batch one,
         // compatible Q/K dimensions, graph coverage and the exact tensor export order.
         StateSupport::Whole
     }
@@ -70,14 +70,20 @@ impl StateKernel<KvRowRegion> for RowAttention {
         let mut outputs = Vec::with_capacity(self.readers);
         for reader in rows.queries() {
             let mut output = vec![0.; rows.context_len()];
-            for (head, (q, out)) in reader
+            for (index, (q, out)) in reader
                 .values
                 .chunks_exact(key_width)
                 .zip(output.chunks_exact_mut(value_width))
                 .enumerate()
             {
-                let kv_head = head / group;
-                match reader.visibility {
+                // The flattened row order is [query head, token]. All heads
+                // use the same mask for a token, including noncausal reads.
+                let kv_head = index / rows.row_count() / group;
+                let visibility = reader.visibility.map(|mask| {
+                    let start = (index % rows.row_count()) * end;
+                    &mask[start..start + end]
+                });
+                match visibility {
                     Some(mask) => attend(
                         history,
                         kv_head,
