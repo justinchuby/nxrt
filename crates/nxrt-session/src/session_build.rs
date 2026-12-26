@@ -794,6 +794,36 @@ fn build_ordered_with_policy(
         let mut custom_device_declined = false;
         let mut legalized_leaf_source = None;
         if !primary_has_legacy_whole_fallback
+            && selected.fallback_ep.is_some()
+            && portable_host_audit.get() == Some(&true)
+            && let [requested @ .., _] = slots.as_slice()
+            && requested
+                .iter()
+                .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
+            && matches!(
+                crate::hetero::ordered_legacy_shape_refusal(&graph),
+                Ok(None)
+            )
+        {
+            let (source, changed) = nxrt_executor::legalize_for_placement(
+                &graph,
+                &slots,
+                limits,
+                crate::executor::executor_owns_node,
+            )?;
+            if crate::hetero::is_unprepared_region_source(&source) {
+                // The requested compilers cannot contribute standalone work,
+                // so either legacy outcome leads to whole fallback preparation.
+                source.topological_order()?;
+                drop(source);
+                tracing::trace!(
+                    "ordered Host cover declined; preparing the configured whole fallback without standalone discovery"
+                );
+                return build_terminal_fallback(graph, weights, selected, primary_decline);
+            }
+            legalized_leaf_source = Some((source, changed));
+        }
+        if !primary_has_legacy_whole_fallback
             && let Some((requested, plain_source)) =
                 ordered_closed_region_candidates(&graph, &slots, no_terminal_whole_fallback)
         {
