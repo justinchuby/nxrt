@@ -174,11 +174,13 @@ fn rejected_edges_do_not_spend_the_build_budget() -> Result<()> {
         .op(raw, &[(&k).into(), (&v).into()], &[])
         .unwrap_err();
     assert!(err.to_string().contains("typed state edges"), "{err}");
+    assert!(foreign.read(&mut g.ops()).is_err());
     assert!(foreign.append(&mut g.ops(), &k, &v).is_err());
     let mask = g.input("mask", DataType::Int64, vec![1.into(); 4])?;
     assert!(history.attention(&mut g.ops(), &k, Some(&mask)).is_err());
     assert!(g.kv_state_output("passthrough", &history).is_err());
     let next = history.append(&mut g.ops(), &k, &v)?;
+    assert!(next.read(&mut g.ops()).is_err());
     assert!(next.attention(&mut g.ops(), &k, None).is_err());
     g.kv_state_output("next", &next)?;
     assert!(g.kv_state_output("duplicate", &next).is_err());
@@ -290,5 +292,50 @@ fn kv_visibility_rejects_unknown_and_malformed_rules() -> Result<()> {
         let err = nxrt_ir::state::validate_native_schema(&bad).err().unwrap();
         assert!(err.contains(field), "{err}");
     }
+    Ok(())
+}
+
+#[test]
+fn kv_read_is_a_pure_pair_projection() -> Result<()> {
+    use nxrt_ir::state::validate_native_schema;
+    let mut g = builder();
+    let state = g.kv_state_input("bank")?;
+    let [k, v] = state.read(&mut g.ops())?;
+    g.output("k", &k)?;
+    g.output("v", &v)?;
+    let graph = g.finish()?;
+    let [key, value] = <[ValueId; 2]>::try_from(graph.outputs()).unwrap();
+    let id = graph.value(key).producer().unwrap();
+    let plan = inspect_kv(
+        &graph,
+        &[NativeKvInput {
+            input: graph.inputs()[0],
+            capacity: NonZeroUsize::new(8).unwrap(),
+        }],
+    )
+    .unwrap();
+    assert!(
+        matches!(plan.operations(),[KvOp::Import {state,..},KvOp::Read {state:read,outputs}] if state==read && outputs==&[key,value])
+    );
+    let mut bad = graph.clone();
+    bad.node_mut(id)
+        .attributes_mut()
+        .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
+    assert!(validate_native_schema(&bad).is_err());
+    for outputs in [
+        vec![Some(key)],
+        vec![Some(key), None],
+        vec![Some(key), Some(value), None],
+    ] {
+        let mut bad = graph.clone();
+        bad.set_node_outputs(id, outputs);
+        assert!(validate_native_schema(&bad).is_err());
+    }
+    let mut bad = graph.clone();
+    bad.value_mut(value).set_dtype(DataType::Int64);
+    assert!(validate_native_schema(&bad).is_err());
+    let mut bad = graph;
+    bad.value_mut(key).set_shape(vec![1.into(); 3]);
+    assert!(validate_native_schema(&bad).is_err());
     Ok(())
 }
