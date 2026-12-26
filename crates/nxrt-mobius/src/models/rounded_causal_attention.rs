@@ -233,7 +233,7 @@ impl RoundedCausalAttention {
         g.finish_component()
     }
 
-    fn declare(
+    pub(super) fn declare(
         &self,
         g: &mut GraphBuilder,
         name: &str,
@@ -339,7 +339,7 @@ impl RoundedCausalAttention {
         Ok((out, next))
     }
 
-    fn forward(
+    pub(super) fn forward(
         &self,
         op: &mut OpBuilder<'_>,
         qkv: [Value; 3],

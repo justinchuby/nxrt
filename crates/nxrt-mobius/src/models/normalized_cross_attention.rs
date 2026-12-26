@@ -51,7 +51,7 @@ impl NormalizedCrossAttention {
         graph.finish()
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         let width = self.width.get();
         let lanes = self
             .heads

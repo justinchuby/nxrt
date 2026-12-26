@@ -61,14 +61,42 @@ pub fn import_cohere_asr_v2_cross_attention_checkpoint(
         declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?,
     );
     let source = open_checkpoint_weights(directory, admission.clone())?;
+    let model = bind_cross_attention(
+        &source,
+        layer,
+        [hidden, lanes],
+        [heads, width],
+        declared,
+        dec.attention_bias.unwrap_or(false),
+        dec.rms_norm_eps.unwrap_or(2.441_406_2e-10),
+    )?;
+    let graph = model
+        .build(options.graph_limits)
+        .context("build Cohere ASR v2 decoder cross-attention")?;
+    let (artifact, weights) = bind_component(
+        "cohere_asr_v2_cross_attention",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok((artifact.into_parts().0, weights))
+}
+
+pub(super) fn bind_cross_attention(
+    source: &AdmittedSafeTensors,
+    layer: usize,
+    [hidden, lanes]: [usize; 2],
+    [heads, width]: [NonZeroUsize; 2],
+    declared: Option<DataType>,
+    bias: bool,
+    epsilon: f32,
+) -> Result<NormalizedCrossAttention> {
     let path = format!("transf_decoder._decoder.layers.{layer}.cross_attention.");
-    let mut roles = Roles::in_namespace(&source, &path, "q_proj.weight", declared)?;
+    let mut roles = Roles::in_namespace(source, &path, "q_proj.weight", declared)?;
     let dtype = roles.dtype;
     let mut linear = |name, out, input| -> Result<_> {
         let weight = roles.take_parameter(&format!("{name}.weight"), &[out, input])?;
-        let bias = dec
-            .attention_bias
-            .unwrap_or(false)
+        let bias = bias
             .then(|| roles.take_parameter(&format!("{name}.bias"), &[out]))
             .transpose()?;
         Ok(Linear::new(weight, bias, DataType::Float32)?)
@@ -77,7 +105,7 @@ pub fn import_cohere_asr_v2_cross_attention_checkpoint(
         heads,
         width,
         dtype,
-        epsilon: dec.rms_norm_eps.unwrap_or(2.441_406_2e-10),
+        epsilon,
         query: linear("q_proj", lanes, hidden)?,
         key: linear("k_proj", lanes, hidden)?,
         value: linear("v_proj", lanes, hidden)?,
@@ -90,14 +118,5 @@ pub fn import_cohere_asr_v2_cross_attention_checkpoint(
         "unexpected Cohere ASR v2 cross-attention tensor in {path}: {:?}; restore the original projection and head RMS parameters",
         roles.source.keys().next()
     );
-    let graph = model
-        .build(options.graph_limits)
-        .context("build Cohere ASR v2 decoder cross-attention")?;
-    let (artifact, weights) = bind_component(
-        "cohere_asr_v2_cross_attention",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok((artifact.into_parts().0, weights))
+    Ok(model)
 }
