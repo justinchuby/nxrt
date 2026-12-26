@@ -125,6 +125,11 @@ pub enum KvOp<S> {
         step: Pair,
         next: S,
     },
+    /// Read logical K and V in append order without advancing a version.
+    Read {
+        state: S,
+        outputs: Pair,
+    },
     Attention {
         state: S,
         query: ValueId,
