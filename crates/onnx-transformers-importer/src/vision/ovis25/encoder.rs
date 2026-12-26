@@ -1,0 +1,160 @@
+use super::*;
+use nxrt_mobius::{
+    models::grid_rotary_vision::{GridRotaryLayout, frame_encoder::AffineFrameEncoder},
+    nn::LayerNorm,
+};
+
+const POST_NORM: &str = "visual_tokenizer.vit.vision_model.post_layernorm.";
+const POST_KEYS: [&str; 2] = [
+    "visual_tokenizer.vit.vision_model.post_layernorm.weight",
+    "visual_tokenizer.vit.vision_model.post_layernorm.bias",
+];
+
+pub struct ImportedOvis25VisionEncoder {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub dtype: DataType,
+    layout: GridRotaryLayout,
+}
+
+pub struct Ovis25VisionEncoderInputs {
+    pub position_yx: Vec<[i64; 2]>,
+    pub frame_ids: Vec<i64>,
+}
+
+impl ImportedOvis25VisionEncoder {
+    /// Derive coordinates and distinct frame IDs in processor merge order.
+    /// Cap the largest dense score tensor before allocating the metadata.
+    pub fn prepare_inputs(
+        &self,
+        hidden_shape: [usize; 2],
+        grid_thw: &[[i64; 3]],
+        max_attention_elements: usize,
+    ) -> Result<Ovis25VisionEncoderInputs> {
+        self.layout
+            .validate_inputs(hidden_shape, grid_thw, usize::MAX)?;
+        let rows = hidden_shape[0];
+        ensure!(
+            rows.checked_mul(rows)
+                .and_then(|n| n.checked_mul(self.layout.heads))
+                .is_some_and(|n| n <= max_attention_elements),
+            "Ovis2.5 attention for {rows} patch rows and {} heads exceeds the {max_attention_elements}-element budget; split the batch or reduce its grid",
+            self.layout.heads
+        );
+        let mut position_yx = Vec::with_capacity(rows);
+        let mut frame_ids = Vec::with_capacity(rows);
+        let mut frame = 0;
+        for &[t, h, w] in grid_thw {
+            let (h, w) = (h as usize, w as usize);
+            for _ in 0..t {
+                position_yx.extend(
+                    merge_coordinates(h, w, self.layout.spatial_merge)
+                        .map(|[y, x]| [y as i64, x as i64]),
+                );
+                frame_ids.extend(std::iter::repeat_n(frame, h * w));
+                frame += 1;
+            }
+        }
+        Ok(Ovis25VisionEncoderInputs {
+            position_yx,
+            frame_ids,
+        })
+    }
+}
+
+/// Import the published full-attention Ovis2.5 encoder from positioned patches.
+/// Returns both post-normalized features and the final pre-norm tokenizer rows.
+pub fn import_ovis25_vision_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedOvis25VisionEncoder> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Ovis2.5 vision encoder does not use a text context_limit; omit it"
+    );
+    let cfg = Parent::read(directory)?;
+    let v = &cfg.vit_config;
+    let depth = block::depth(v)?;
+    ensure!(
+        depth <= options.graph_limits.max_nodes,
+        "Ovis2.5 vision depth {depth} exceeds the graph node budget; raise the budget or restore the original architecture"
+    );
+    ensure!(
+        v.fullatt_block_indexes.is_none(),
+        "Ovis2.5 encoder import requires the released all-full-attention profile (vit_config.fullatt_block_indexes=null); windowed layers are unsupported"
+    );
+    let hidden = v.hidden_size.get();
+    let heads = v
+        .num_attention_heads
+        .context("missing Ovis2.5 vit_config.num_attention_heads; restore original axial geometry")?
+        .get();
+    let merge = v
+        .hidden_stride
+        .context("missing Ovis2.5 vit_config.hidden_stride; restore original patch packing")?
+        .get();
+    let eps = v.layer_norm_eps.context(
+        "missing Ovis2.5 vit_config.layer_norm_eps; restore original post-normalization geometry",
+    )?;
+    let names = (0..depth).flat_map(block::block_keys).collect::<Vec<_>>();
+    let keys = POST_KEYS
+        .into_iter()
+        .chain(names.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    let source = open_component_weights(
+        directory,
+        "visual_tokenizer.vit.vision_model.encoder.",
+        &keys,
+        admission.clone(),
+    )?;
+    ensure!(
+        source
+            .tensors()
+            .filter(|(k, _)| k.starts_with("visual_tokenizer.vit.vision_model.encoder."))
+            .count()
+            == names.len(),
+        "original Ovis2.5 encoder layer tensors do not match configured depth {depth}; restore the checkpoint index and tensor roles"
+    );
+    let mut roles = Roles::in_namespace(&source, POST_NORM, "weight", cfg.dtype()?)?;
+    let dtype = roles.dtype;
+    let post_norm = LayerNorm::new(
+        roles.take_parameter("weight", &[hidden])?,
+        Some(roles.take_parameter("bias", &[hidden])?),
+        eps,
+        DataType::Float32,
+    )?;
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected Ovis2.5 post-normalization tensor; restore the original weight and bias"
+    );
+    let blocks = (0..depth)
+        .map(|i| block::bind_block(&cfg, &source, i))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        blocks.iter().all(|block| block.dtype == dtype),
+        "Ovis2.5 post-normalization and encoder blocks disagree on checkpoint precision; restore the original homogeneous tensors"
+    );
+    // Full attention is permutation-equivariant within each frame, so the
+    // source's reversible window ordering can be omitted for this profile.
+    let graph = AffineFrameEncoder {
+        blocks,
+        post_norm,
+        theta: 10_000.,
+    }
+    .build(options.graph_limits)
+    .context("build the Ovis2.5 packed vision encoder")?;
+    let (graph, weights) = bind_graph("ovis25_vision_encoder", graph, &source, admission)?;
+    let layout = GridRotaryLayout {
+        patch_width: hidden,
+        hidden_width: hidden,
+        output_width: hidden,
+        heads,
+        spatial_merge: merge,
+    };
+    Ok(ImportedOvis25VisionEncoder {
+        graph,
+        weights,
+        dtype,
+        layout,
+    })
+}

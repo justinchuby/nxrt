@@ -1,7 +1,7 @@
 use super::*;
 use onnx_transformers_importer::{
     import_ovis25_patch_stem_checkpoint, import_ovis25_positions_checkpoint,
-    import_ovis25_vision_block_checkpoint,
+    import_ovis25_vision_block_checkpoint, import_ovis25_vision_encoder_checkpoint,
 };
 
 #[test]
@@ -116,7 +116,7 @@ fn ovis25_patch_stem_preserves_original_affine_kernel_and_bias_rounding() {
 #[test]
 fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
     let root = tempfile::tempdir().unwrap();
-    let config = json!({
+    let mut config = json!({
         "model_type": "ovis2_5", "torch_dtype": "bfloat16",
         "vit_config": {"model_type": "siglip2_navit", "hidden_size": 4, "num_channels": 3,
             "patch_size": 2, "num_patches": -1, "num_hidden_layers": 2, "num_attention_heads": 1,
@@ -221,6 +221,97 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         6.90625,
     ];
     assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&expected));
+
+    let full = tempfile::tempdir().unwrap();
+    config["vit_config"]["hidden_stride"] = json!(1);
+    for pair in tensors.chunks_exact_mut(2) {
+        pair[1].shape = pair[0].shape.clone();
+        pair[1].bytes = pair[0].bytes.clone();
+    }
+    for (role, values) in [
+        ("weight", [0.5, 1., 2., 0.25]),
+        ("bias", [0., 0.25, -0.5, 0.]),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("visual_tokenizer.vit.vision_model.post_layernorm.{role}"),
+            shape: vec![4],
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&values),
+        });
+    }
+    write_checkpoint(full.path(), &config, &tensors, false);
+    let encoder = import_ovis25_vision_encoder_checkpoint(
+        full.path(),
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let grid = [[1, 1, 2], [1, 1, 1]];
+    assert!(encoder.prepare_inputs([3, 4], &grid, 8).is_err());
+    let plan = encoder.prepare_inputs([3, 4], &grid, 9).unwrap();
+    assert_eq!(plan.position_yx, [[0, 0], [0, 1], [0, 0]]);
+    assert_eq!(plan.frame_ids, [0, 0, 1]);
+    let pos = Tensor::from_i64(&[3, 2], plan.position_yx.as_flattened()).unwrap();
+    let ids = Tensor::from_i64(&[3], &plan.frame_ids).unwrap();
+    let out = session(encoder.graph, encoder.weights, "none")
+        .run(&[
+            ("hidden_states", &states),
+            ("position_yx", &pos),
+            ("frame_ids", &ids),
+        ])
+        .unwrap();
+    let factors = |f: fn(f32) -> f32| {
+        Tensor::from_f32(
+            &[3, 2],
+            &plan
+                .position_yx
+                .as_flattened()
+                .iter()
+                .map(|&x| f(x as f32))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let (graph, weights) =
+        import_ovis25_vision_block_checkpoint(full.path(), 0, admission, ImportOptions::default())
+            .unwrap();
+    let mut block = session(graph, weights, "none");
+    let cos = factors(f32::cos);
+    let sin = factors(f32::sin);
+    let mut x = states;
+    for _ in 0..2 {
+        let y = block
+            .run(&[
+                ("hidden_states", &x),
+                ("rotary_cos", &cos),
+                ("rotary_sin", &sin),
+                ("frame_ids", &ids),
+            ])
+            .unwrap();
+        assert_ne!(x.as_bytes(), y[0].as_bytes());
+        x = Tensor::from_raw(DataType::BFloat16, vec![3, 4], y[0].as_bytes()).unwrap();
+    }
+    assert_eq!(out[1].shape, [3, 4]);
+    assert_eq!(out[1].as_bytes(), x.as_bytes());
+    let vals = x
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|b| half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+        .collect::<Vec<_>>();
+    let normalized = vals
+        .chunks_exact(4)
+        .flat_map(|r| {
+            let avg = r.iter().sum::<f32>() / 4.;
+            let den = (r.iter().map(|a| (a - avg).powi(2)).sum::<f32>() / 4. + 0.25).sqrt();
+            [0.5, 1., 2., 0.25]
+                .into_iter()
+                .zip([0., 0.25, -0.5, 0.])
+                .enumerate()
+                .map(move |(i, (s, b))| (r[i] - avg) / den * s + b)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(out[0].shape, [3, 4]);
+    assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&normalized));
 }
 
 #[test]
