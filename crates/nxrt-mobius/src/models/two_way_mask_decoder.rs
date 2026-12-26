@@ -13,6 +13,13 @@ use nxrt_ir::{Attribute, DataType, Graph};
 
 const FLOAT: DataType = DataType::Float32;
 
+pub enum MaskSelection {
+    All,
+    Multimask,
+    Single,
+    StableSingle { delta: f32, threshold: f32 },
+}
+
 pub struct TwoWayMaskDecoder {
     pub transformer: TwoWaySpatialAttention,
     pub output_tokens: [Parameter; 3],
@@ -26,6 +33,10 @@ pub struct TwoWayMaskDecoder {
 
 impl TwoWayMaskDecoder {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        self.build_with_selection(MaskSelection::All, limits)
+    }
+
+    pub fn build_with_selection(&self, selection: MaskSelection, limits: Limits) -> Result<Graph> {
         let width = self.transformer.width.get();
         let c = i64::try_from(width)
             .ok()
@@ -171,12 +182,113 @@ impl TwoWayMaskDecoder {
         let iou = restore(&mut op, &leading, &iou, &[count])?;
         let obj = restore(&mut op, &leading, &obj, &[1])?;
         let mask_tokens = restore(&mut op, &leading, &mask_tokens, &[count, c])?;
+        let [masks, iou, mask_tokens] =
+            select(&mut op, selection, [masks, iou, mask_tokens], count)?;
         graph.output("pred_masks", &masks)?;
         graph.output("iou_scores", &iou)?;
         graph.output("mask_tokens", &mask_tokens)?;
         graph.output("object_score_logits", &obj)?;
         graph.finish()
     }
+}
+
+fn select(
+    op: &mut OpBuilder<'_>,
+    selection: MaskSelection,
+    [masks, iou, tokens]: [Value; 3],
+    count: i64,
+) -> Result<[Value; 3]> {
+    if matches!(selection, MaskSelection::All) {
+        return Ok([masks, iou, tokens]);
+    }
+    if matches!(
+        selection,
+        MaskSelection::Multimask | MaskSelection::StableSingle { .. }
+    ) && count < 2
+    {
+        return Err(MobiusError::InvalidArgument(
+            "mask selection needs a primary candidate and at least one multimask alternative"
+                .into(),
+        ));
+    }
+    if matches!(selection, MaskSelection::Multimask) {
+        return Ok([
+            slice(op, &masks, 2, 1, count)?,
+            slice(op, &iou, 2, 1, count)?,
+            slice(op, &tokens, 2, 1, count)?,
+        ]);
+    }
+    let primary = slice(op, &masks, 2, 0, 1)?;
+    let primary_iou = slice(op, &iou, 2, 0, 1)?;
+    // The upstream single-mask path retains token zero even on fallback.
+    let token = slice(op, &tokens, 2, 0, 1)?;
+    let MaskSelection::StableSingle { delta, threshold } = selection else {
+        return Ok([primary, primary_iou, token]);
+    };
+    if !delta.is_finite() || delta < 0. || !(0. ..=1.).contains(&threshold) {
+        return Err(MobiusError::InvalidArgument(
+            "mask stability requires a finite nonnegative delta and a threshold in [0, 1]".into(),
+        ));
+    }
+    let area = |op: &mut OpBuilder<'_>, boundary| {
+        let keep = op.onnx("Greater", &[(&primary).into(), Input::F32(boundary)], &[])?;
+        let keep = op.cast(&keep, DataType::Int64)?;
+        op.onnx(
+            "ReduceSum",
+            &[(&keep).into(), Input::Ints(&[3, 4])],
+            &[("keepdims", Attribute::Int(0))],
+        )
+    };
+    let inner = area(op, delta)?;
+    let outer = area(op, -delta)?;
+    let empty = op.onnx("Equal", &[(&outer).into(), Input::I64(0)], &[])?;
+    let outer = op.onnx("Max", &[(&outer).into(), Input::I64(1)], &[])?;
+    let inner = op.cast(&inner, FLOAT)?;
+    let outer = op.cast(&outer, FLOAT)?;
+    let ratio = op.onnx("Div", &[(&inner).into(), (&outer).into()], &[])?;
+    let stable = op.onnx(
+        "GreaterOrEqual",
+        &[(&ratio).into(), Input::F32(threshold)],
+        &[],
+    )?;
+    let stable = op.onnx("Or", &[(&stable).into(), (&empty).into()], &[])?;
+    let others = slice(op, &iou, 2, 1, count)?;
+    let best = op.onnx(
+        "ArgMax",
+        &[(&others).into()],
+        &[
+            ("axis", Attribute::Int(2)),
+            ("keepdims", Attribute::Int(1)),
+            ("select_last_index", Attribute::Int(0)),
+        ],
+    )?;
+    let best = op.onnx("Add", &[(&best).into(), Input::I64(1)], &[])?;
+    let best = unsqueeze(op, &best, &[3])?;
+    let gather = |op: &mut OpBuilder<'_>, x: &Value| {
+        op.onnx(
+            "GatherND",
+            &[x.into(), (&best).into()],
+            &[("batch_dims", Attribute::Int(2))],
+        )
+    };
+    let best_masks = gather(op, &masks)?;
+    let best_iou = gather(op, &iou)?;
+    let keep_primary = unsqueeze(op, &stable, &[3, 4])?;
+    let masks = op.onnx(
+        "Where",
+        &[
+            (&keep_primary).into(),
+            (&primary).into(),
+            (&best_masks).into(),
+        ],
+        &[],
+    )?;
+    let iou = op.onnx(
+        "Where",
+        &[(&stable).into(), (&primary_iou).into(), (&best_iou).into()],
+        &[],
+    )?;
+    Ok([masks, iou, token])
 }
 
 fn repeat_map(op: &mut OpBuilder<'_>, x: &Value, leading: &Value, c: i64) -> Result<Value> {

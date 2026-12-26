@@ -664,6 +664,11 @@ and `sparse_prompt_embeddings` as `[batch, sets, tokens, width]`.
 Supply NCHW `high_res_features.0` and `.1` at 4x and 2x the image grid,
 before skip projection. It returns all `pred_masks`, `iou_scores`,
 `mask_tokens`, and `object_score_logits` before mask selection or tracking.
+`import_sam3_tracker_selected_masks_checkpoint` accepts the same tensors.
+Multimask mode returns the alternative candidates. Single-mask mode uses
+the checkpoint's stability threshold when enabled, substituting the
+highest-IoU alternative for an unstable mask while retaining the primary
+mask token, as in Transformers.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

@@ -9,7 +9,7 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     spatial_prompt_encoder::PromptAttention,
-    two_way_mask_decoder::TwoWayMaskDecoder,
+    two_way_mask_decoder::{MaskSelection, TwoWayMaskDecoder},
     two_way_spatial_attention::{SpatialFeedForward, TwoWaySpatialAttention, TwoWaySpatialLayer},
 };
 use nxrt_mobius::{builder::Parameter, nn::LayerNorm};
@@ -36,6 +36,9 @@ struct Decoder {
     num_multimask_outputs: Option<NonZeroUsize>,
     iou_head_hidden_dim: Option<NonZeroUsize>,
     iou_head_depth: Option<NonZeroUsize>,
+    dynamic_multimask_via_stability: Option<bool>,
+    dynamic_multimask_stability_delta: Option<f32>,
+    dynamic_multimask_stability_thresh: Option<f32>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }
@@ -61,6 +64,27 @@ pub fn import_sam3_tracker_mask_decoder_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
+    import_masks(directory, admission, options, None)
+}
+
+/// Import selected tracker masks using the checkpoint's single-mask
+/// stability policy or its multimask alternatives. Single-mask fallback
+/// changes the mask and IoU but retains the primary mask token.
+pub fn import_sam3_tracker_selected_masks_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    multimask_output: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
+    import_masks(directory, admission, options, Some(multimask_output))
+}
+
+fn import_masks(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    multimask_output: Option<bool>,
 ) -> Result<ImportedSam3TrackerMaskDecoder> {
     let bytes = vision_config(directory, options)?;
     let config = read_config(&bytes)?;
@@ -152,8 +176,20 @@ pub fn import_sam3_tracker_mask_decoder_checkpoint(
             "unexpected SAM3 tracker mask decoder tensor {namespace}{key}; restore the weights matching the decoder config"
         );
     }
+    let (selection, mask_candidates) = match multimask_output {
+        None => (MaskSelection::All, count),
+        Some(true) => (MaskSelection::Multimask, count - 1),
+        Some(false) if config.dynamic_multimask_via_stability.unwrap_or(true) => (
+            MaskSelection::StableSingle {
+                delta: config.dynamic_multimask_stability_delta.unwrap_or(0.05),
+                threshold: config.dynamic_multimask_stability_thresh.unwrap_or(0.98),
+            },
+            1,
+        ),
+        Some(false) => (MaskSelection::Single, 1),
+    };
     let graph = component
-        .build(options.graph_limits)
+        .build_with_selection(selection, options.graph_limits)
         .context("build the SAM3 tracker mask candidate decoder")?;
     let (artifact, weights) = bind_component(
         "sam3_tracker_mask_decoder",
@@ -165,7 +201,7 @@ pub fn import_sam3_tracker_mask_decoder_checkpoint(
         graph: artifact.into_parts().0,
         weights,
         width,
-        mask_candidates: count,
+        mask_candidates,
     })
 }
 

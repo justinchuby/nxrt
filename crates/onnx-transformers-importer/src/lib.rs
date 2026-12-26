@@ -321,7 +321,8 @@ pub use vision::sam3::{
 };
 pub use vision::sam3::{
     ImportedSam3TrackerMaskDecoder, ImportedSam3TrackerTwoWay,
-    import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_two_way_checkpoint,
+    import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_selected_masks_checkpoint,
+    import_sam3_tracker_two_way_checkpoint,
 };
 pub use vision::sam3::{
     ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,
