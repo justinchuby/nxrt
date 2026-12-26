@@ -599,6 +599,15 @@ intact. Tokenization and selecting spans from the logits are caller-owned.
 
 ## Specialized feature components
 
+`import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
+frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
+`input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,
+padded to a positive multiple of `frame_samples` at the reported sample rate.
+The graph returns downsampled `audio_embeddings` and a Boolean
+`audio_attention_mask`. Each invocation starts with fresh causal padding;
+cross-chunk state, encoder attention, and transcription are not part of this
+component.
+
 `import_lxmert_region_embeddings_checkpoint` accepts original Float32
 LXMERT weights and projects precomputed `visual_feats` and `visual_pos`
 with matching batch and region axes. `visual_embeddings` averages their
