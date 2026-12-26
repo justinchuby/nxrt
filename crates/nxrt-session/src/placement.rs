@@ -1509,12 +1509,12 @@ impl PlacementPlanner {
         // session ingress and the selected provider still validate semantics.
         source.normalize_domains();
         let plain_source = crate::hetero::is_plain_region_source(&source);
-        let authored_host_pins = scope == SessionRegionScope::AuthoredHostPins;
-        if authored_host_pins && !plain_source {
-            return Ok(None);
-        }
         let unprepared_source =
             plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
+        let authored_host_pins = scope == SessionRegionScope::AuthoredHostPins;
+        if authored_host_pins && !unprepared_source {
+            return Ok(None);
+        }
         let fixed_budget_geometry =
             std::cell::LazyCell::new(|| crate::hetero::has_fixed_source_budget_geometry(&source));
         // Only a competing cover can use a separate Host allocation owner.
