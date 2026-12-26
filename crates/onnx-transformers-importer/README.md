@@ -744,6 +744,13 @@ object scores. `import_sam3_tracker_pointer_packing_checkpoint` packs
 selected frame pointers and temporal positions into the memory attention
 inputs. Temporal offsets, when enabled, must be normalized by the caller
 using the selected pointer window size minus one.
+`import_sam3_tracker_frame_bank_checkpoint` threads a fixed-capacity
+`TensorBundle` of memory features, positions, and pointers between calls.
+Seed `prior_frames` explicitly and carry `next_frames` into the next
+invocation. Provide initialized `read_slots`, their `relative_offsets`,
+and a `write_slot` for the new entry. The graph reads the parent version
+and adds the learned temporal position for each selected frame. The caller
+owns frame selection, slot allocation, and publication.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

@@ -32,9 +32,13 @@ pub use geometry::{
 pub use scoring::{ImportedSam3QueryScoring, import_sam3_query_scoring_checkpoint};
 mod tower;
 mod tracker_decoder;
+mod tracker_frame_bank;
 mod tracker_memory;
 mod tracker_memory_attention;
 mod tracker_pointers;
+pub use tracker_frame_bank::{
+    ImportedSam3TrackerFrameBank, import_sam3_tracker_frame_bank_checkpoint,
+};
 mod tracker_prompts;
 
 pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};

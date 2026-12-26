@@ -4,6 +4,7 @@ use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
+use onnx_transformers_importer::import_sam3_tracker_frame_bank_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_guided_masks_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_memory_attention_checkpoint;
@@ -2204,6 +2205,126 @@ fn sam3_tracker_video_projects_and_packs_object_pointers() {
             "tracker repeated pointer positions",
         );
     }
+}
+
+#[test]
+fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
+    use nxrt_session::{
+        ExecutionProviderOrder,
+        state::{BundleOwner, InvocationSession, StateValue},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"sam3_tracker_video", "num_maskmem":3, "memory_encoder_output_channels":2,
+        "vision_config":{"backbone_feature_sizes":[[1,2]],"fpn_hidden_size":4}
+    });
+    write_checkpoint(
+        root.path(),
+        &cfg,
+        &[SourceTensor {
+            name: "tracker_model.memory_temporal_positional_encoding".into(),
+            shape: vec![3, 1, 1, 2],
+            dtype: "F32",
+            bytes: [1_f32, 2., 10., 20., 100., 200.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        }],
+        true,
+    );
+    let m = import_sam3_tracker_frame_bank_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        2.try_into().unwrap(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut native = InvocationSession::new(
+        m.graph,
+        m.weights,
+        ExecutionProviderOrder::new(crate::cpu_for_test("none")),
+        &[("prior_frames", BundleOwner::new())],
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let zero = |dtype| Tensor::zeros(dtype, vec![2, 2, 1, 2]).unwrap();
+    let seed = native
+        .initial_fields(
+            "prior_frames",
+            vec![
+                ("features", zero(DataType::BFloat16)),
+                ("positions", zero(DataType::Float32)),
+                (
+                    "pointers",
+                    Tensor::zeros(DataType::Float32, vec![2, 1, 4]).unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+    let indices = |data: &[i64]| {
+        Tensor::from_raw(
+            DataType::Int64,
+            vec![data.len()],
+            &data
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let mut step = |prior: &StateValue, write: i64, read: &[i64], offsets: &[i64], value: f32| {
+        let features = Tensor::from_raw(
+            DataType::BFloat16,
+            vec![2, 1, 2],
+            &half::bf16::from_f32(value).to_le_bytes().repeat(4),
+        )
+        .unwrap();
+        let positions = Tensor::from_f32(&[2, 1, 2], &[value, -value, 0., 1.]).unwrap();
+        let pointer = Tensor::from_f32(&[1, 4], &[value, 2., 3., 4.]).unwrap();
+        native
+            .invoke(
+                &[
+                    ("write_slot", &indices(&[write])),
+                    ("read_slots", &indices(read)),
+                    ("relative_offsets", &indices(offsets)),
+                    ("frame_features", &features),
+                    ("frame_positions", &positions),
+                    ("frame_pointer", &pointer),
+                ],
+                &[("prior_frames", prior)],
+            )
+            .unwrap()
+    };
+    let first = step(&seed, 1, &[], &[], 7.);
+    assert_eq!(first.tensor("memory_features").unwrap().shape, [0, 2, 1, 2]);
+    let parent = first.state("next_frames").unwrap().clone();
+    let second = step(&parent, 1, &[1], &[0], 9.);
+    assert_eq!(
+        second.tensor("memory_features").unwrap().as_bytes(),
+        half::bf16::from_f32(7.).to_le_bytes().repeat(4)
+    );
+    assert_eq!(
+        second.tensor("memory_positions").unwrap().to_vec_f32(),
+        [107., 193., 100., 201.]
+    );
+    let branch = step(&parent, 0, &[1], &[2], 3.);
+    assert_eq!(
+        branch.tensor("frame_pointers").unwrap().to_vec_f32(),
+        [7., 2., 3., 4.]
+    );
+    assert_eq!(
+        branch.tensor("memory_positions").unwrap().to_vec_f32(),
+        [17., 13., 10., 21.]
+    );
+    let child = second.state("next_frames").unwrap().clone();
+    let third = step(&child, 0, &[1], &[1], 4.);
+    assert_eq!(
+        third.tensor("frame_pointers").unwrap().to_vec_f32(),
+        [9., 2., 3., 4.]
+    );
+    assert_eq!(
+        third.tensor("memory_positions").unwrap().to_vec_f32(),
+        [10., -7., 1., 3.]
+    );
 }
 
 #[test]
