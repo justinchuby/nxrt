@@ -1553,7 +1553,22 @@ For hybrid models, give each transition its own declaration. For example,
 an audio block must advance convolution and recurrence at the same cut.
 Discarding only the new matrix would combine two different histories.
 The [conformance tests](../../crates/nxrt-mobius/src/state/tests/conformance.rs)
-exercise these choices on Native CPU. The [streaming comparison](../validation/state-kv/README.md#streaming-convolution-across-sessions)
+exercise these choices on Native CPU.
+
+The [two-step comparison](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/portable.rs)
+reloads opaque graphs without inference metadata. One CPU session takes
+explicit tensor feedback from the previous reference call. The other
+binds slots, cancels each candidate before retrying, advances a sibling
+and restores the starting checkpoint to repeat both steps. The cases
+include asymmetric paged KV, causal convolution with gated delta updates,
+RNN, GRU, LSTM, overlapping frames and a stochastic latent update with
+its own Philox slot. Check all exported fields byte for byte. Allow
+2e-5 absolute error on the attention context. Both paths can use the
+same lowering, so the independent numerical oracles still matter.
+A provider without a semantic state inventory fails replay admission
+with `NodeExecutionStateInventory` even if it can run the tensor kernels.
+
+The [streaming comparison](../validation/state-kv/README.md#streaming-convolution-across-sessions)
 follows two convolution histories through CPU and Metal sessions, cancellation,
 fork and reset, and measures the cost against ordinary tensor feedback.
 A successful export does not grant
