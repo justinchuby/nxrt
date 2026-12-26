@@ -1872,16 +1872,7 @@ impl SequentialHybrid {
                 }
             }
         }
-        let attn_mask_4d = if let Some(mask) = attention_mask {
-            let bool_mask = op.cast(mask, DataType::Bool)?;
-            Some(op.onnx(
-                "Unsqueeze",
-                &[Input::Value(&bool_mask), Input::Ints(&[1, 2])],
-                &[],
-            )?)
-        } else {
-            None
-        };
+        let attn_mask_4d = attention_mask.map(|mask| op.kv_padding(mask)).transpose()?;
         let mut hidden = if self.embedding_gain == 1. {
             input.embeddings
         } else {
