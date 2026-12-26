@@ -63,6 +63,12 @@ impl ManagedWorkflow {
         scope: crate::ProcessorAllocationScope,
     ) -> Result<Self> {
         let (w, compiled) = Self::prepare(view, Driver::Explicit)?;
+        for (id, input) in &w.inputs {
+            ensure!(
+                !matches!(input.source, WorkflowInputSource::Artifact { .. }),
+                "input {id} needs an artifact, supply a bound value or use a package loader"
+            );
+        }
         Self::finish(w, compiled, sessions, tensors, allocator, scope, None)
     }
 
@@ -109,10 +115,6 @@ impl ManagedWorkflow {
                     }
                 ),
                 "input {id} selects rows but managed slots currently advance as whole values"
-            );
-            ensure!(
-                !matches!(input.source, WorkflowInputSource::Artifact { .. }),
-                "input {id} needs an artifact, supply a bound value or use a package loader"
             );
         }
         for (id, cell) in &w.state {

@@ -4,6 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 
+- Admit selected workflow tensor inputs from bounded package members. Retain immutable source bytes and materialize private values under the declared contract.
 - Discover managed workflow directories and single-file packages before ordinary source import. Keep source classification and bounded entrypoint resolution together.
 - Resolve and validate declared chat templates and tokenizer assets from the same pinned source as the program.
 - Resolve only the selected graph entrypoint and declared tokenizer from a bounded native document in a directory or pinned ZIP archive. Verify selected ZIP members before mapping. Keep package path confinement independent of runtime policy.

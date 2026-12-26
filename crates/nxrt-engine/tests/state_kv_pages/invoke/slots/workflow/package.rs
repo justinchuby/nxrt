@@ -120,16 +120,37 @@ fn inputs(delta: f32) -> anyhow::Result<nxrt_engine::PipelineTensors> {
 
 #[test]
 fn moved_package_matches_explicit_calls_and_shares_external_weights() -> anyhow::Result<()> {
-    compare_packaged_calls(false)?;
-    compare_packaged_calls(true)
+    for zipped in [false, true] {
+        compare_packaged_calls(zipped, false)?;
+        compare_packaged_calls(zipped, true)?;
+    }
+    Ok(())
 }
 
-fn compare_packaged_calls(zip: bool) -> anyhow::Result<()> {
+fn artifact_seed(root: &Path, doc: &mut serde_json::Value) -> anyhow::Result<()> {
+    let seed = &mut doc["pipeline"]["workflow"]["inputs"]["seed"];
+    seed["source"] = json!({"kind":"artifact","path":"initial.f32"});
+    seed["required"] = json!(true);
+    seed.as_object_mut().unwrap().remove("default");
+    fs::write(
+        root.join("initial.f32"),
+        [3f32, 4.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    save(root, doc)
+}
+
+fn compare_packaged_calls(zip: bool, artifact: bool) -> anyhow::Result<()> {
     let source = tempfile::tempdir()?;
     let clean = tempfile::tempdir()?;
     let root = clean.path().join("moved");
     let original = source.path().join("original");
-    write_package(&original)?;
+    let mut doc = write_package(&original)?;
+    if artifact {
+        artifact_seed(&original, &mut doc)?;
+    }
     let root = if zip {
         let target = root.with_extension("nxpkg");
         pack(&original, &target)?;
@@ -149,6 +170,20 @@ fn compare_packaged_calls(zip: bool) -> anyhow::Result<()> {
     let mut program = ManagedWorkflow::open_package(&root, None, opts)?;
     assert_eq!(grants.0.load(Ordering::Relaxed), 1);
     let mut state = program.start(&[])?;
+    if artifact {
+        if !zip {
+            fs::remove_file(root.join("initial.f32"))?;
+        }
+        let err = program
+            .run_tensors(&mut state, request(1.)?.inputs)
+            .err()
+            .expect("package owns the seed");
+        assert!(
+            format!("{err:#}").contains("externally_suppliable"),
+            "{err:#}"
+        );
+        assert_eq!(state.turn(), 0);
+    }
 
     let owner = KvOwner::dense(16.try_into()?);
     // The explicit reference has no dependency on a packaged file or mapping.
@@ -181,9 +216,56 @@ fn compare_packaged_calls(zip: bool) -> anyhow::Result<()> {
         }
     }
     assert_eq!(state.turn(), 3);
+    let mut fresh = program.start(&[])?;
+    program.run_tensors(&mut fresh, inputs(1.)?)?;
+    assert_eq!(fresh.export_kv("right")?[1].to_vec_f32(), [5., 7., 6.5, 9.]);
+    drop(fresh);
     assert_eq!(fs::read_dir(clean.path())?.count(), 1);
     drop(state);
     assert_eq!(pool.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn supplied_artifact_seed_is_private_to_the_authorized_turn() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("model");
+    let mut doc = write_package(&root)?;
+    doc["pipeline"]["workflow"]["inputs"]["seed"]["externally_suppliable"] = json!(true);
+    artifact_seed(&root, &mut doc)?;
+    let mut program = ManagedWorkflow::open_package(&root, None, options(Default::default())?)?;
+    let mut first = program.start(&[])?;
+    program.run_tensors(&mut first, request(1.)?.inputs)?;
+    assert_eq!(first.export_kv("left")?[1].to_vec_f32(), [2., 3., 3.5, 5.]);
+    let mut second = program.start(&[])?;
+    program.run_tensors(&mut second, inputs(1.)?)?;
+    assert_eq!(second.export_kv("left")?[1].to_vec_f32(), [5., 7., 6.5, 9.]);
+    Ok(())
+}
+
+#[test]
+fn artifact_inputs_are_bounded_and_never_resolved_from_neighbors() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("model");
+    let mut doc = write_package(&root)?;
+    artifact_seed(&root, &mut doc)?;
+    let opts = || options(Default::default());
+    let mut limited = opts()?;
+    limited.limits.inline_tensor_bytes = 7.try_into()?;
+    refuses(&root, None, limited, "inline_tensor_bytes");
+    let member = root.join("initial.f32");
+    fs::rename(&member, temp.path().join("initial.f32"))?;
+    let file = temp.path().join("closed.nxrtpackage");
+    pack(&root, &file)?;
+    refuses(&file, None, opts()?, "initial.f32");
+    for size in [7, 9] {
+        fs::write(&member, vec![0; size])?;
+        refuses(&root, None, opts()?, "exactly 8 bytes");
+    }
+    let seed = &mut doc["pipeline"]["workflow"]["inputs"]["seed"];
+    seed["source"]["path"] = json!("../initial.f32");
+    save(&root, &doc)?;
+    refuses(&root, None, opts()?, "package-relative");
     Ok(())
 }
 
@@ -331,10 +413,18 @@ fn selected_graphs_only_and_declared_tensor_contracts_are_checked() -> anyhow::R
 
 #[test]
 fn corrupt_zip_weights_are_rejected_before_first_dispatch() -> anyhow::Result<()> {
+    for member in ["bias.bin", "initial.f32"] {
+        reject_corrupt_member(member)?;
+    }
+    Ok(())
+}
+
+fn reject_corrupt_member(member: &str) -> anyhow::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("original");
-    write_package(&root)?;
+    let mut doc = write_package(&root)?;
+    artifact_seed(&root, &mut doc)?;
     let path = temp.path().join("fixture.nxpkg");
     pack(&root, &path)?;
     let offset = {
@@ -342,13 +432,13 @@ fn corrupt_zip_weights_are_rejected_before_first_dispatch() -> anyhow::Result<()
             fs::File::open(&path)?,
             Default::default(),
         )?;
-        package.stored_range_unverified("bias.bin", 0..1)?.start
+        package.stored_range_unverified(member, 0..1)?.start
     };
     let mut file = fs::OpenOptions::new().write(true).open(&path)?;
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(&[0xff])?;
     drop(file);
-    refuses(&path, None, options(Default::default())?, "bias.bin");
+    refuses(&path, None, options(Default::default())?, member);
     Ok(())
 }
 

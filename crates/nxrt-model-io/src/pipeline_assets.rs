@@ -1,4 +1,5 @@
 //! Workflow contracts and tokenizer assets from a single admitted directory.
+use crate::input_artifacts::InputArtifacts;
 use crate::{
     GraphIo, GraphIoMetadata, PipelineModelDirectory, Result, Tokenizer, TokenizerAsset,
     graph_io_from_model_path,
@@ -8,6 +9,7 @@ use std::collections::BTreeMap;
 
 /// Loaded package data independent of any executor or session.
 pub struct PipelineAssets {
+    pub(crate) input_artifacts: InputArtifacts,
     pub graph_io_metadata: BTreeMap<String, GraphIoMetadata>,
     pub tokenizers: BTreeMap<String, Tokenizer>,
     /// Declared rendering asset, independent of the generation implementation.
@@ -51,6 +53,16 @@ impl PipelineAssets {
             .collect::<Result<_>>()?;
 
         Ok(Self {
+            input_artifacts: InputArtifacts::load(
+                &directory.spec.workflow,
+                &onnx_load_limits,
+                |path, field, size| {
+                    let member =
+                        nxrt_metadata::resolve_package_artifact(&directory.root, path, field)
+                            .map_err(|e| crate::ModelIoError::InvalidArgument(e.to_string()))?;
+                    InputArtifacts::read_file(&member, size)
+                },
+            )?,
             directory,
             prompt_template: None,
             onnx_load_limits,
@@ -67,6 +79,7 @@ impl PipelineAssets {
         shared_tokenizer: Option<Tokenizer>,
     ) -> Self {
         Self {
+            input_artifacts: Default::default(),
             directory,
             prompt_template: None,
             onnx_load_limits,
@@ -79,6 +92,12 @@ impl PipelineAssets {
     /// Reuse loaded contracts and tokenizers for a named workflow in the same package.
     pub fn sibling(&self, directory: PipelineModelDirectory) -> Self {
         Self {
+            input_artifacts: if directory.root == self.directory.root {
+                self.input_artifacts
+                    .shared_with(&self.directory.spec.workflow, &directory.spec.workflow)
+            } else {
+                Default::default()
+            },
             directory,
             onnx_load_limits: self.onnx_load_limits,
             graph_io_metadata: self.graph_io_metadata.clone(),
@@ -87,6 +106,11 @@ impl PipelineAssets {
             prompt_template: self.prompt_template.clone(),
         }
     }
+    /// Materialize a private turn value using only the admitted workflow assets.
+    pub fn artifact_input(&self, name: &str) -> Result<crate::Value> {
+        self.input_artifacts.value(name)
+    }
+
     /// Return a component-specific tokenizer, falling back to the shared tokenizer.
     pub fn tokenizer_for(&self, component: &str) -> Option<&Tokenizer> {
         self.tokenizers

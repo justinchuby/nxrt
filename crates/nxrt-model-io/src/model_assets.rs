@@ -723,6 +723,19 @@ impl crate::PipelineAssets {
             }
             model_paths.insert(id.clone(), artifact(path, &format!("component {id}"))?);
         }
+        let input_artifacts = crate::input_artifacts::InputArtifacts::load(
+            &workflow,
+            limits,
+            |location, field, size| {
+                let path = artifact(location, field)?;
+                if let Some(source) = &archive {
+                    return source
+                        .read(Path::new(location), size as u64)
+                        .map_err(|e| invalid(e.to_string()));
+                }
+                crate::input_artifacts::InputArtifacts::read_file(&path, size)
+            },
+        )?;
         let shared =
             resolve_declared_tokenizer(&metadata, |path| artifact(path, "package tokenizer"))?;
         let template = metadata
@@ -801,6 +814,7 @@ impl crate::PipelineAssets {
             },
         };
         let mut assets = Self::hosted(directory, *limits, tokenizer);
+        assets.input_artifacts = input_artifacts;
         assets.prompt_template = prompt_template;
         Ok(Some((assets, package)))
     }

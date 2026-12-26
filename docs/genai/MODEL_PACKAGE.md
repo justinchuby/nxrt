@@ -317,6 +317,41 @@ limit and resolves declared special token spellings. The application owns
 message rendering. The [generation API](../architecture/STATE_OPERATORS.md#generating-with-opaque-state)
 accepts the resulting prompt just like any other text or token request.
 
+#### Tensor input assets
+
+An input with source `artifact` supplies a tensor from the selected package.
+For example, a stream processor can start each session with a learned
+accumulator and advance it using the usual workflow carry.
+
+```yaml
+inputs:
+  seed:
+    contract: {dtype: float32, shape: [1, 1, 1, 2]}
+    role: {kind: opaque}
+    source: {kind: artifact, path: initial.f32}
+    required: true
+```
+
+Store exactly the little-endian, row-major bytes of ONNX `TensorProto.raw_data`
+in this member. Here, eight bytes encode two float32 values. No header,
+padding or dimensions are embedded in the file. The contract must supply
+a fixed shape and a supported fixed-width workflow dtype. Booleans use
+one byte per element, either zero or one.
+
+The loader admits required inputs without a second default or a presence
+predicate. It checks the selected package paths, byte lengths and ZIP CRC
+before execution. Each input must fit `binary_bytes` and the inputs together
+must fit `inline_tensor_bytes`. Inputs sharing a member share the immutable
+bytes but each counts toward the total because it can become writable.
+Each turn receives a private tensor. Existing state reuse and publication
+rules decide when a carry consumes its initializer.
+
+Omit the input from requests unless the workflow explicitly sets
+`externally_suppliable: true`. A replacement is local to that request.
+An artifact supplies tensor data only. A required opaque slot still takes
+a live value from the caller. Use `ManagedWorkflow::open_package` to resolve
+assets. The in-memory API has no implicit filesystem access.
+
 #### Inspecting, running and serving the root workflow
 
 For managed text generation, point the CLI or server at the self-contained

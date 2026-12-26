@@ -37,6 +37,15 @@ impl Drop for ActiveAdapterContextGuard<'_> {
 /// constant.
 pub const MISSING_REQUIRED_INPUT: &str = "required workflow package input ";
 
+fn check_artifact_override(name: &str, input: &nxrt_metadata::WorkflowInput) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        input.externally_suppliable
+            || !matches!(input.source, WorkflowInputSource::Artifact { .. }),
+        "workflow input '{name}' is a package artifact, omit it or declare externally_suppliable to allow overrides"
+    );
+    Ok(())
+}
+
 /// True when `error`, or anything it wraps, is a required package input the
 /// request never supplied.
 pub fn is_missing_required_input(error: &anyhow::Error) -> bool {
@@ -818,6 +827,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             .inputs
             .get(package_name)
             .with_context(|| format!("workflow package input '{package_name}' is undeclared"))?;
+        check_artifact_override(package_name, input)?;
         let mut symbols = self.initial_symbols.clone();
         validate_workflow_value(
             package_name,
