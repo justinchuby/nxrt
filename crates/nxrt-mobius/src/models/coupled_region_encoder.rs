@@ -141,6 +141,31 @@ fn invalid(message: &str) -> MobiusError {
 }
 
 impl CoupledRegionEncoder {
+    pub fn build_pretraining_scores(
+        &self,
+        prediction: &NormalizedReadout,
+        relationship: &Linear,
+        answer: Option<&NormalizedReadout>,
+        limits: Limits,
+    ) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let [text, _, pooled] = self.forward(&mut graph)?;
+        let mut op = graph.ops();
+        let prediction = prediction.forward(&mut op, text)?;
+        let relationship = relationship.forward(&mut op, pooled.clone())?;
+        let answer = if let Some(head) = answer {
+            head.forward(&mut op, pooled)?
+        } else {
+            // Preserve the source's scalar placeholder when the answer head is disabled.
+            let first = op.onnx("Gather", &[(&pooled).into(), Input::I64(0)], &[])?;
+            op.onnx("Gather", &[(&first).into(), Input::I64(0)], &[])?
+        };
+        graph.output("prediction_logits", &prediction)?;
+        graph.output("cross_relationship_score", &relationship)?;
+        graph.output("question_answering_score", &answer)?;
+        graph.finish()
+    }
+
     pub fn build_answer_scores(&self, head: &NormalizedReadout, limits: Limits) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         let [_, _, pooled] = self.forward(&mut graph)?;

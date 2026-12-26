@@ -1,4 +1,5 @@
 use super::*;
+use onnx_transformers_importer::import_lxmert_pretraining_checkpoint;
 use onnx_transformers_importer::{
     import_lxmert_encoder_checkpoint, import_lxmert_qa_checkpoint,
     import_lxmert_region_embeddings_checkpoint,
@@ -213,6 +214,106 @@ fn lxmert_encoder_crosses_both_original_streams_with_distinct_key_masks() {
         &row.repeat(2),
         "LXMERT QA GELU and learned answer offsets",
     );
+
+    let pretrain = tempfile::tempdir().unwrap();
+    cfg["architectures"] = json!(["LxmertForPreTraining"]);
+    cfg["task_qa"] = json!(false);
+    cfg["hidden_act"] = json!("relu");
+    for (role, shape, vals) in [
+        ("predictions.transform.dense.weight", vec![3, 3], &zeros[..]),
+        ("predictions.transform.dense.bias", vec![3], &[1., -2., 3.]),
+        ("predictions.transform.LayerNorm.weight", vec![3], &[1.; 3]),
+        ("predictions.transform.LayerNorm.bias", vec![3], &[0.; 3]),
+        ("predictions.bias", vec![3], &[0.25, -0.5, 1.]),
+        (
+            "predictions.decoder.weight",
+            vec![3, 3],
+            words.as_flattened(),
+        ),
+        (
+            "seq_relationship.weight",
+            vec![2, 3],
+            &[1., 0., 0., 0., 1., 0.],
+        ),
+        ("seq_relationship.bias", vec![2], &[0.25, -0.5]),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("cls.{role}"),
+            shape,
+            dtype: "F32",
+            bytes: vals.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    }
+    write_checkpoint(pretrain.path(), &cfg, &tensors, true);
+    let import = || {
+        import_lxmert_pretraining_checkpoint(
+            pretrain.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+        )
+    };
+    {
+        let model = import().unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(
+            model
+                .weights
+                .named_initializer("lxmert.embeddings.word_embeddings.weight")
+                .is_some()
+        );
+        assert!(
+            model
+                .weights
+                .named_initializer("cls.predictions.decoder.weight")
+                .is_none()
+        );
+        assert!(
+            model
+                .weights
+                .named_initializer("answer_head.logit_fc.3.weight")
+                .is_none()
+        );
+        let out = session(model.graph, model.weights, "none")
+            .run(&[
+                ("input_ids", &ids),
+                ("token_type_ids", &tt),
+                ("attention_mask", &tm),
+                ("visual_feats", &feats),
+                ("visual_pos", &feats),
+                ("visual_attention_mask", &vm),
+            ])
+            .unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].shape, [2, 2, 3]);
+        assert_eq!(out[1].shape, [2, 2]);
+        assert!(out[2].shape.is_empty());
+        let h = norm([1., 0., 3.]);
+        let expected = [h[0] - h[1] + 0.25, h[1] - h[2] - 0.5, h[2] - h[0] + 1.];
+        near(
+            &out[0].to_vec_f32(),
+            &expected.repeat(4),
+            "LXMERT tied prediction scores",
+        );
+        let relation = expected_pool.map(|p| [p[0] + 0.25, p[1] - 0.5]);
+        near(
+            &out[1].to_vec_f32(),
+            relation.as_flattened(),
+            "LXMERT image-text relationship",
+        );
+        near(
+            &out[2].to_vec_f32(),
+            &[expected_pool[0][0]],
+            "LXMERT no-QA placeholder",
+        );
+    }
+    tensors
+        .iter_mut()
+        .find(|x| x.name == "cls.predictions.decoder.weight")
+        .unwrap()
+        .bytes[..4]
+        .copy_from_slice(&5f32.to_le_bytes());
+    write_checkpoint(pretrain.path(), &cfg, &tensors, true);
+    let error = import().err().expect("conflicting tied weight must fail");
+    assert!(format!("{error:#}").contains("restore the original checkpoint alias"));
 }
 
 #[test]

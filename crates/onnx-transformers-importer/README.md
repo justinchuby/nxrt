@@ -616,6 +616,13 @@ for visible keys. Outputs are `language_output`, `vision_output`, and
 question-answering checkpoint and returns `question_answering_score`,
 the unnormalized scores over the configured answer labels.
 
+`import_lxmert_pretraining_checkpoint` exposes `prediction_logits`,
+`cross_relationship_score`, and `question_answering_score` from an original
+pretraining checkpoint. The MLM projection retains the original tied word
+embedding when configured; training losses and their visual object heads
+are not part of the graph. With `task_qa=false`, the answer port preserves
+the source's scalar placeholder.
+
 `import_vitpose_patch_stem_checkpoint` accepts original Float32 ViTPose
 backbone or pose-estimation checkpoints. Feed prepared NCHW `pixel_values`
 at the configured height and width. `patch_embeddings` contains raster
