@@ -27,6 +27,7 @@ mod lilt;
 mod lxmert;
 mod minimax_m3_projector;
 mod mistral_large4_indexer;
+mod moonshine_streaming;
 pub use cohere_asr_v2::{
     ImportedCohereAsrV2Boundary, import_cohere_asr_v2_alignment_encoder_checkpoint,
     import_cohere_asr_v2_attention_checkpoint, import_cohere_asr_v2_boundary_checkpoint,
@@ -214,6 +215,9 @@ pub use mistral_large4_projector::{
     ImportedMistral3Projector, ImportedMistralLarge4Projector, MistralLarge4PatchIndices,
     MistralLarge4ProjectorLayout, import_mistral_large4_projector_checkpoint,
     import_mistral3_projector_checkpoint,
+};
+pub use moonshine_streaming::{
+    ImportedMoonshineStreamingFrontend, import_moonshine_streaming_frontend_checkpoint,
 };
 pub use muse_spark_audio::{ImportedMuseSparkAudio, import_muse_spark_audio_checkpoint};
 pub use muse_vision::{

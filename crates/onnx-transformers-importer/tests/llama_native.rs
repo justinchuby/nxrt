@@ -40,6 +40,8 @@ mod llava_onevision15;
 mod lxmert;
 #[path = "support/mistral_large4_indexer_native.rs"]
 mod mistral_large4_indexer;
+#[path = "support/moonshine_streaming_native.rs"]
+mod moonshine_streaming;
 #[path = "support/omniasr_audio_native.rs"]
 mod omniasr_audio;
 #[path = "support/ovis25_native.rs"]

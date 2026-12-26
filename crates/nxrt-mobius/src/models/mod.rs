@@ -13,6 +13,7 @@ pub mod axial_vision_encoder;
 pub mod bounding_box_encoder;
 pub mod causal_audio;
 mod causal_stack;
+pub mod causal_waveform_embedder;
 pub mod clip;
 pub mod clipped_swiglu;
 mod codebook;

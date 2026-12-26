@@ -1,0 +1,118 @@
+use super::*;
+use onnx_transformers_importer::import_moonshine_streaming_frontend_checkpoint;
+
+#[test]
+fn moonshine_streaming_frontend_matches_causal_mask_and_waveform_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = json!({"model_type":"moonshine_streaming", "encoder_config":{
+        "model_type":"moonshine_streaming_encoder","hidden_size":1,"sample_rate":1000,"frame_ms":2.5}});
+    let mut first = [0f32; 10];
+    first[0] = 0.5;
+    first[4] = 1.;
+    first[8] = -0.5;
+    let mut second = [0f32; 10];
+    second[0] = -0.5;
+    second[4] = 1.5;
+    second[8] = 0.75;
+    let keys = [
+        ("linear.weight", vec![1, 2], &[1f32, -0.5][..]),
+        ("comp.log_k", vec![], &[0.75f32.ln()]),
+        ("conv1.weight", vec![2, 1, 5], &first),
+        ("conv1.bias", vec![2], &[0.2, -0.3]),
+        ("conv2.weight", vec![1, 2, 5], &second),
+        ("conv2.bias", vec![1], &[0.6]),
+    ];
+    let tensors = keys.map(|(key, shape, data)| SourceTensor {
+        name: format!("model.encoder.embedder.{key}"),
+        shape,
+        dtype: "F32",
+        bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+    });
+    let windows = write_checkpoint(dir.path(), &config, &tensors, true);
+    let model = import_moonshine_streaming_frontend_checkpoint(
+        dir.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.frame_samples, 2);
+    let key = "model.encoder.embedder.comp.log_k";
+    let param = model.weights.named_initializer(key).unwrap();
+    let WeightRef::External {
+        path, offset, dims, ..
+    } = param.weight()
+    else {
+        panic!("expected released scalar range");
+    };
+    assert_eq!((path, *offset), (&windows[key].0, windows[key].1));
+    assert!(dims.is_empty());
+    let values = (0..56)
+        .map(|i| (i * 7 % 13) as f32 / 4.)
+        .collect::<Vec<_>>();
+    let sample_mask = (0..56).map(|i| i64::from(i < 31)).collect::<Vec<_>>();
+    let wave = Tensor::from_f32(&[2, 28], &values).unwrap();
+    let mask = Tensor::from_i64(&[2, 28], &sample_mask).unwrap();
+    let out = session(model.graph, model.weights, "none")
+        .run(&[("input_values", &wave), ("attention_mask", &mask)])
+        .unwrap();
+    let silu = |x: f32| x / (1. + (-x).exp());
+    let conv =
+        |rows: Vec<Vec<f32>>, valid: Vec<bool>, weights: &[f32], biases: &[f32], activate| {
+            let channels = rows[0].len();
+            let mut next = Vec::new();
+            let mut keep = Vec::new();
+            for end in (0..rows.len()).step_by(2) {
+                let active = valid[end.saturating_sub(4)..=end].iter().any(|&v| v);
+                keep.push(active);
+                next.push(
+                    biases
+                        .iter()
+                        .enumerate()
+                        .map(|(out, &bias)| {
+                            if !active {
+                                return 0.;
+                            }
+                            let mut x = bias;
+                            for k in 0..5 {
+                                if let Some(i) = (end + k).checked_sub(4) {
+                                    for c in 0..channels {
+                                        x += rows[i][c] * weights[(out * channels + c) * 5 + k];
+                                    }
+                                }
+                            }
+                            if activate { silu(x) } else { x }
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            (next, keep)
+        };
+    let mut expected = Vec::new();
+    let mut expected_mask = Vec::new();
+    for (batch, samples) in values.chunks_exact(28).enumerate() {
+        let valid = (0..14).map(|i| batch == 0 || i == 0).collect::<Vec<_>>();
+        let rows = samples
+            .chunks_exact(2)
+            .zip(&valid)
+            .map(|(x, &keep)| {
+                let m = (x[0] + x[1]) * 0.5;
+                let d = (((x[0] - m).powi(2) + (x[1] - m).powi(2)) * 0.5 + 1e-6).sqrt();
+                let a = |i: usize| (0.75 * (x[i] - m) / d).asinh();
+                vec![if keep { silu(a(0) - 0.5 * a(1)) } else { 0. }]
+            })
+            .collect::<Vec<_>>();
+        let (rows, valid) = conv(rows, valid, &first, &[0.2, -0.3], true);
+        let (rows, valid) = conv(rows, valid, &second, &[0.6], false);
+        expected.extend(rows.into_iter().flatten());
+        expected_mask.extend(valid.into_iter().map(u8::from));
+    }
+    assert_eq!(out[0].shape, [2, 4, 1]);
+    assert_eq!(out[1].shape, [2, 4]);
+    near(
+        &out[0].to_vec_f32(),
+        &expected,
+        "Moonshine waveform frontend",
+    );
+    assert_eq!(out[1].dtype, DataType::Bool);
+    assert_eq!(out[1].as_bytes(), expected_mask);
+}
