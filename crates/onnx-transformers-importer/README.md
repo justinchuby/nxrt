@@ -599,6 +599,12 @@ intact. Tokenization and selecting spans from the logits are caller-owned.
 
 ## Specialized feature components
 
+`import_lxmert_region_embeddings_checkpoint` accepts original Float32
+LXMERT weights and projects precomputed `visual_feats` and `visual_pos`
+with matching batch and region axes. `visual_embeddings` averages their
+independently normalized projections. This component does not run an
+object detector, language encoder, or task head.
+
 `import_vitpose_patch_stem_checkpoint` accepts original Float32 ViTPose
 backbone or pose-estimation checkpoints. Feed prepared NCHW `pixel_values`
 at the configured height and width. `patch_embeddings` contains raster

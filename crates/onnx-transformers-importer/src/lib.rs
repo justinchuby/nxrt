@@ -24,6 +24,7 @@ mod idefics3;
 mod jev_head;
 mod lfm3;
 mod lilt;
+mod lxmert;
 mod minimax_m3_projector;
 mod mistral_large4_indexer;
 pub use cohere_asr_v2::{
@@ -200,6 +201,7 @@ pub use lfm3::import_lfm3_checkpoint;
 pub use lilt::{
     ImportedLilt, ImportedLiltEmbeddings, import_lilt_checkpoint, import_lilt_embeddings_checkpoint,
 };
+pub use lxmert::{ImportedLxmertRegionEmbeddings, import_lxmert_region_embeddings_checkpoint};
 pub use minimax_m3_projector::{
     ImportedMiniMaxM3Projector, import_minimax_m3_projector_checkpoint,
 };
