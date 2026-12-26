@@ -4,6 +4,9 @@ use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
 use onnx_transformers_importer::{
+    Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
+};
+use onnx_transformers_importer::{
     import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
 };
 use onnx_transformers_importer::{
@@ -1304,6 +1307,115 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
             &lite.to_vec_f32(),
             &standard.to_vec_f32(),
             "LiteText mixed image readout",
+        );
+    }
+}
+
+#[test]
+fn sam3_tracker_sparse_prompts_distinguish_corners_absent_points_and_padding() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3_tracker","prompt_encoder_config":{
+        "image_size":4,"patch_size":2,"hidden_size":4}});
+    let namespace = "tracker_model.prompt_encoder.";
+    let tensors = [
+        (
+            "shared_embedding.positional_embedding",
+            vec![2, 2],
+            vec![0.5f32, 0., 0., 1.],
+        ),
+        (
+            "point_embed.weight",
+            vec![4, 4],
+            vec![
+                1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 15., 16.,
+            ],
+        ),
+        (
+            "not_a_point_embed.weight",
+            vec![1, 4],
+            vec![-1., -2., -3., -4.],
+        ),
+        ("no_mask_embed.weight", vec![1, 4], vec![1., -2., 3., -4.]),
+    ]
+    .map(|(key, shape, val)| SourceTensor {
+        name: format!("{namespace}{key}"),
+        shape,
+        dtype: "F32",
+        bytes: val.into_iter().flat_map(f32::to_le_bytes).collect(),
+    });
+    let ranges = write_checkpoint(root.path(), &cfg, &tensors, true);
+    let points = Tensor::from_f32(&[1, 1, 4, 2], &[0., 1., 1., 0., 2., 2., 3., 3.]).unwrap();
+    let labels = Tensor::from_i64(&[1, 1, 4], &[0, 1, -1, -10]).unwrap();
+    let boxes = Tensor::from_f32(&[1, 1, 4], &[0., 0., 2., 3.]).unwrap();
+    let encode = |x: f32, y: f32, label: usize| {
+        let a = ((x + 0.5) / 2. - 1.) * std::f32::consts::PI;
+        let b = ((y + 0.5) / 2. - 1.) * std::f32::consts::TAU;
+        [a.sin(), b.sin(), a.cos(), b.cos()]
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| value + (label * 4 + i + 1) as f32)
+            .collect::<Vec<_>>()
+    };
+    let absent = [-1., -2., -3., -4.];
+    let point_rows = [
+        encode(0., 1., 0),
+        encode(1., 0., 1),
+        absent.to_vec(),
+        vec![0.; 4],
+    ]
+    .concat();
+    let box_rows = [encode(0., 0., 2), encode(2., 3., 3), absent.to_vec()].concat();
+    for (mode, feeds, expected) in [
+        (
+            Sam3TrackerSparsePrompts::Points,
+            vec![("input_points", &points), ("input_labels", &labels)],
+            [point_rows.as_slice(), &absent].concat(),
+        ),
+        (
+            Sam3TrackerSparsePrompts::Boxes,
+            vec![("input_boxes", &boxes)],
+            box_rows.clone(),
+        ),
+        (
+            Sam3TrackerSparsePrompts::PointsAndBoxes,
+            vec![
+                ("input_points", &points),
+                ("input_labels", &labels),
+                ("input_boxes", &boxes),
+            ],
+            [point_rows.clone(), box_rows].concat(),
+        ),
+    ] {
+        let m = import_sam3_tracker_prompts_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            mode,
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let key = format!("{namespace}shared_embedding.positional_embedding");
+        let initializer = m.weights.named_initializer(&key).unwrap();
+        let WeightRef::External { path, offset, .. } = initializer.weight() else {
+            panic!("Fourier table must retain original range")
+        };
+        assert_eq!((path, *offset), (&ranges[&key].0, ranges[&key].1));
+        let out = session(m.graph, m.weights, "none").run(&feeds).unwrap();
+        assert_eq!(out[0].shape, [1, 1, expected.len() / 4, 4]);
+        assert_eq!(out[1].shape, [1, 4, 2, 2]);
+        near(
+            &out[0].to_vec_f32(),
+            &expected,
+            "SAM3 tracker sparse Fourier rows",
+        );
+        near(
+            &out[1].to_vec_f32(),
+            &[1.; 4]
+                .into_iter()
+                .chain([-2.; 4])
+                .chain([3.; 4])
+                .chain([-4.; 4])
+                .collect::<Vec<_>>(),
+            "SAM3 tracker no-mask grid",
         );
     }
 }
