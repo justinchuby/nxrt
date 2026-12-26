@@ -612,6 +612,10 @@ same visual inputs plus Int64 `input_ids`, `token_type_ids`,
 for visible keys. Outputs are `language_output`, `vision_output`, and
 `pooled_output`; task heads and image preprocessing are not included.
 
+`import_lxmert_qa_checkpoint` uses the same inputs with an original LXMERT
+question-answering checkpoint and returns `question_answering_score`,
+the unnormalized scores over the configured answer labels.
+
 `import_vitpose_patch_stem_checkpoint` accepts original Float32 ViTPose
 backbone or pose-estimation checkpoints. Feed prepared NCHW `pixel_values`
 at the configured height and width. `patch_embeddings` contains raster

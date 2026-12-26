@@ -202,7 +202,8 @@ pub use lilt::{
     ImportedLilt, ImportedLiltEmbeddings, import_lilt_checkpoint, import_lilt_embeddings_checkpoint,
 };
 pub use lxmert::{
-    ImportedLxmertEncoder, ImportedLxmertRegionEmbeddings, import_lxmert_encoder_checkpoint,
+    ImportedLxmertEncoder, ImportedLxmertQuestionAnswering, ImportedLxmertRegionEmbeddings,
+    import_lxmert_encoder_checkpoint, import_lxmert_qa_checkpoint,
     import_lxmert_region_embeddings_checkpoint,
 };
 pub use minimax_m3_projector::{

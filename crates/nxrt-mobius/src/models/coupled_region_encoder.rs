@@ -7,7 +7,7 @@ use super::{
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    nn::{LayerNorm, Linear, Mlp, read_parameter_rows},
+    nn::{Activation, LayerNorm, Linear, Mlp, read_parameter_rows},
 };
 use nxrt_ir::{Attribute, DataType, Graph};
 use std::num::NonZeroUsize;
@@ -117,11 +117,38 @@ pub struct CoupledRegionEncoder {
     pub pooler: Linear,
 }
 
+pub struct NormalizedReadout {
+    pub hidden: Linear,
+    pub activation: Activation,
+    pub norm: LayerNorm,
+    pub output: Linear,
+}
+
+impl Module for NormalizedReadout {
+    type Inputs = Value;
+    type Outputs = Value;
+
+    fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
+        let x = self.hidden.forward(op, x)?;
+        let x = self.activation.forward(op, x)?;
+        let x = self.norm.forward(op, x)?;
+        self.output.forward(op, x)
+    }
+}
+
 fn invalid(message: &str) -> MobiusError {
     MobiusError::InvalidArgument(format!("coupled region encoder: {message}"))
 }
 
 impl CoupledRegionEncoder {
+    pub fn build_answer_scores(&self, head: &NormalizedReadout, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let [_, _, pooled] = self.forward(&mut graph)?;
+        let answers = head.forward(&mut graph.ops(), pooled)?;
+        graph.output("question_answering_score", &answers)?;
+        graph.finish()
+    }
+
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         let [text, vision, pooled] = self.forward(&mut graph)?;

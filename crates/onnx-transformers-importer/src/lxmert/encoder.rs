@@ -14,7 +14,7 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 #[derive(Deserialize)]
-struct EncoderConfig {
+pub(super) struct EncoderConfig {
     vocab_size: Option<NonZeroUsize>,
     max_position_embeddings: Option<NonZeroUsize>,
     type_vocab_size: Option<NonZeroUsize>,
@@ -70,11 +70,15 @@ pub fn import_lxmert_encoder_checkpoint(
 }
 
 impl EncoderConfig {
-    fn positions(&self) -> usize {
+    pub(super) fn positions(&self) -> usize {
         self.max_position_embeddings.map_or(512, NonZeroUsize::get)
     }
 
-    fn bind(&self, common: &Config, source: &AdmittedSafeTensors) -> Result<CoupledRegionEncoder> {
+    pub(super) fn bind(
+        &self,
+        common: &Config,
+        source: &AdmittedSafeTensors,
+    ) -> Result<CoupledRegionEncoder> {
         let (hidden, features, boxes) = common.geometry();
         let vocab = self.vocab_size.map_or(30522, NonZeroUsize::get);
         let positions = self.positions();
