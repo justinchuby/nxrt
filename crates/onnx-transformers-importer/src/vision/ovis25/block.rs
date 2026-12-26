@@ -8,6 +8,7 @@ use nxrt_mobius::{
 };
 
 const PREFIX: &str = "visual_tokenizer.vit.vision_model.encoder.layers.";
+pub(super) const ROLE_COUNT: usize = ROLES.len();
 const ROLES: [&str; 16] = [
     "layer_norm1.weight",
     "layer_norm1.bias",

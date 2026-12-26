@@ -16,6 +16,18 @@ impl PackedBicubicPositions {
     /// `grid_hw` resizes one spatial grid; `position_order` indexes it in
     /// processor order and may repeat the same grid for multiple frames.
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let (width, dtype) = self.geometry()?;
+        let mut graph = GraphBuilder::new(limits);
+        let rows = graph.symbol("packed_patches")?;
+        let patches = graph.input("patch_hidden_states", dtype, vec![rows, width.into()])?;
+        let grid = graph.input("grid_hw", DataType::Int64, vec![2.into()])?;
+        let order = graph.input("position_order", DataType::Int64, vec![rows])?;
+        let positioned = self.forward(&mut graph.ops(), &patches, &grid, &order)?;
+        graph.output("patch_embeddings", &positioned)?;
+        graph.finish()
+    }
+
+    pub(super) fn geometry(&self) -> Result<(usize, DataType)> {
         let binding = self.table.binding();
         let [rows, width] = *binding.logical_shape.as_slice() else {
             return Err(invalid(
@@ -32,29 +44,21 @@ impl PackedBicubicPositions {
                 "position table needs a square source grid and Float32 or BFloat16 storage",
             ));
         }
-        let mut graph = GraphBuilder::new(limits);
-        let rows = graph.symbol("packed_patches")?;
-        let patches = graph.input("patch_hidden_states", dtype, vec![rows, width.into()])?;
-        let grid = graph.input("grid_hw", DataType::Int64, vec![2.into()])?;
-        let order = graph.input("position_order", DataType::Int64, vec![rows])?;
-        let positioned = self.forward(&mut graph.ops(), &patches, &grid, &order)?;
-        graph.output("patch_embeddings", &positioned)?;
-        graph.finish()
+        Ok((width, dtype))
     }
 
-    fn forward(
+    pub(super) fn forward(
         &self,
         op: &mut OpBuilder<'_>,
         patches: &Value,
         grid: &Value,
         order: &Value,
     ) -> Result<Value> {
-        let binding = self.table.binding();
-        let width = i64::try_from(binding.logical_shape[1])
-            .map_err(|_| invalid("position width must fit Int64"))?;
+        let (width, dtype) = self.geometry()?;
+        let width = i64::try_from(width).map_err(|_| invalid("position width must fit Int64"))?;
         let side =
             i64::try_from(self.side).map_err(|_| invalid("position grid side must fit Int64"))?;
-        let table = read_parameter(op, &self.table, binding.storage_dtype)?;
+        let table = read_parameter(op, &self.table, dtype)?;
         let table = op.reshape_to(&table, &[1, side, side, width])?;
         let table = op.transpose(&table, &[0, 3, 1, 2])?;
         let sizes = op.onnx(

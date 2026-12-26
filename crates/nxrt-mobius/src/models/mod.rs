@@ -68,6 +68,7 @@ pub mod semantic_readout;
 pub mod shifted_window_vision;
 pub mod sigmoid_vision_classifier;
 pub mod soft_patch_tokens;
+pub mod soft_patch_vision;
 pub mod spatial_conv;
 pub mod spatial_fold_projection;
 pub mod spatial_reduction_vision;

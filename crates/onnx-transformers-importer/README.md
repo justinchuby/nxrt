@@ -696,6 +696,13 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_ovis25_vision_checkpoint` composes the released full-attention
+vision stack from prepared Float32 patches through `visual_tokens`.
+Use `prepare_inputs` with one image or video grid to derive the position
+and frame inputs and check both element budgets. It also returns
+normalized `last_hidden_state`. It does not preprocess images, apply
+`vte.weight`, or run the language model.
+
 `import_ovis25_patch_stem_checkpoint` imports the original Ovis2.5
 SigLIP2 NaViT Conv2d weight and bias. Pass Float32 flattened complete
 patches in channel/height/width order. `patch_embeddings` retains

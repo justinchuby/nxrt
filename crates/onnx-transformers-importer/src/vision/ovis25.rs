@@ -25,6 +25,7 @@ mod encoder;
 mod positions;
 mod text;
 mod tokenizer;
+mod vision_pipeline;
 pub use block::import_ovis25_vision_block_checkpoint;
 pub use embedding::{Ovis25VisualEmbeddingInput, import_ovis25_visual_embedding_checkpoint};
 pub use encoder::{
@@ -35,9 +36,12 @@ pub use positions::{
 };
 pub use text::{ImportedOvis25Text, import_ovis25_text_checkpoint};
 pub use tokenizer::import_ovis25_visual_tokenizer_checkpoint;
+pub use vision_pipeline::{
+    ImportedOvis25Vision, Ovis25VisionInputs, import_ovis25_vision_checkpoint,
+};
 
-pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("ovis2_5")
-    .with_explicit_component("import_ovis25_patch_stem_checkpoint");
+pub(crate) const REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("ovis2_5").with_explicit_component("import_ovis25_vision_checkpoint");
 
 #[derive(Deserialize)]
 struct Parent {
@@ -101,10 +105,26 @@ pub fn import_ovis25_patch_stem_checkpoint(
         "Ovis2.5 patch projection does not use a text context_limit; omit it"
     );
     let cfg = Parent::read(directory)?;
-    let v = &cfg.vit_config;
-    let dtype = cfg.dtype()?;
     let source = open_component_weights(directory, NAMESPACE, &KEYS, admission.clone())?;
-    let mut roles = Roles::in_namespace(&source, NAMESPACE, "weight", dtype)?;
+    let (stem, patch_shape) = bind_stem(&cfg, &source)?;
+    let graph = stem
+        .build(options.graph_limits)
+        .context("build the Ovis2.5 patch projection")?;
+    let (graph, weights) = bind_graph("ovis25_patch_stem", graph, &source, admission)?;
+    Ok(ImportedOvis25PatchStem {
+        graph,
+        weights,
+        dtype: stem.dtype(),
+        patch_shape,
+    })
+}
+
+fn bind_stem(
+    cfg: &Parent,
+    source: &nxrt_loader::AdmittedSafeTensors,
+) -> Result<(VideoPatchProjection, [usize; 3])> {
+    let v = &cfg.vit_config;
+    let mut roles = Roles::in_namespace(source, NAMESPACE, "weight", cfg.dtype()?)?;
     let patch = v.patch_size.get();
     let channels = v.num_channels.get();
     let width = v.hidden_size.get();
@@ -115,17 +135,10 @@ pub fn import_ovis25_patch_stem_checkpoint(
         "unexpected Ovis2.5 patch projection tensor {:?}; restore the original weight and bias",
         roles.source.keys().next()
     );
-    let stem = VideoPatchProjection::spatial(weight, Some(bias))?;
-    let graph = stem
-        .build(options.graph_limits)
-        .context("build the Ovis2.5 patch projection")?;
-    let (graph, weights) = bind_graph("ovis25_patch_stem", graph, &source, admission)?;
-    Ok(ImportedOvis25PatchStem {
-        graph,
-        weights,
-        dtype: stem.dtype(),
-        patch_shape: [channels, patch, patch],
-    })
+    Ok((
+        VideoPatchProjection::spatial(weight, Some(bias))?,
+        [channels, patch, patch],
+    ))
 }
 
 fn bind_graph(
