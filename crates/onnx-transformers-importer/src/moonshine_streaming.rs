@@ -14,8 +14,12 @@ use nxrt_mobius::{
 use serde::Deserialize;
 use std::{path::Path, sync::Arc};
 
+mod decoder;
 mod encoder;
 mod memory;
+pub use decoder::{
+    ImportedMoonshineStreamingDecoder, import_moonshine_streaming_decoder_checkpoint,
+};
 pub use encoder::{
     ImportedMoonshineStreamingEncoder, import_moonshine_streaming_encoder_checkpoint,
 };
@@ -127,6 +131,10 @@ fn read_encoder_config(directory: &Path, options: ImportOptions) -> Result<Encod
 }
 
 fn read_config(directory: &Path) -> Result<Config> {
+    Ok(read_config_and_bytes(directory)?.0)
+}
+
+fn read_config_and_bytes(directory: &Path) -> Result<(Config, Vec<u8>)> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     resolver::checkpoint_identity(&bytes)?;
     let cfg: Config =
@@ -136,7 +144,7 @@ fn read_config(directory: &Path) -> Result<Config> {
         dtype.is_none_or(|d| d == DataType::Float32),
         "Moonshine Streaming import does not support {dtype:?}; supply original Float32 checkpoint weights"
     );
-    Ok(cfg)
+    Ok((cfg, bytes))
 }
 impl Encoder {
     fn framing(&self) -> Result<Framing> {

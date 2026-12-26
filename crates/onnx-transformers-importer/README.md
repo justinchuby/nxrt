@@ -618,6 +618,13 @@ from `encoder_hidden_states`. It adds the decoder's learned audio position
 rows before applying the original width projection, when present. The
 `cross_attention_memory` result is not a projected key/value cache.
 
+`import_moonshine_streaming_decoder_checkpoint` imports whole-prefix
+`logits` from a conditional-generation checkpoint. Feed Int64 `input_ids`
+and a binary Int64 `attention_mask`, plus Float32 `encoder_hidden_states`
+and a Boolean `encoder_attention_mask` from the acoustic encoder. The
+decoder already adds audio positions; pass encoder output, not prepared
+cross-attention memory. This route does not expose a KV cache.
+
 `import_lxmert_region_embeddings_checkpoint` accepts original Float32
 LXMERT weights and projects precomputed `visual_feats` and `visual_pos`
 with matching batch and region axes. `visual_embeddings` averages their

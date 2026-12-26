@@ -1,4 +1,4 @@
-use super::read_config;
+use super::{Config, read_config};
 use crate::{ComponentArtifact, ImportOptions, Roles, bind_component, open_checkpoint_weights};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
@@ -30,29 +30,7 @@ pub fn import_moonshine_streaming_memory_checkpoint(
         "Moonshine Streaming cross-attention memory has no text context_limit; omit that option"
     );
     let config = read_config(directory)?;
-    ensure!(
-        config.model_type == "moonshine_streaming",
-        "Moonshine Streaming cross-attention memory needs the parent checkpoint containing decoder weights"
-    );
-    let encoder = config
-        .encoder_config
-        .context("Moonshine Streaming parent needs its original encoder_config")?;
-    ensure!(
-        encoder
-            .model_type
-            .as_deref()
-            .is_none_or(|kind| kind == "moonshine_streaming_encoder"),
-        "Moonshine Streaming encoder_config must describe moonshine_streaming_encoder"
-    );
-    let width = encoder.hidden_size.unwrap_or(320);
-    let output = config.hidden_size.unwrap_or(320);
-    let frames = config.max_position_embeddings.unwrap_or(4096);
-    ensure!(
-        [width, output, frames]
-            .into_iter()
-            .all(|x| x > 0 && i64::try_from(x).is_ok()),
-        "Moonshine Streaming encoder width {width}, decoder width {output}, and position count {frames} must be positive ONNX Int64 dimensions"
-    );
+    let [frames, width, output] = memory_geometry(&config)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut roles = decoder_roles(&source)?;
     let builder = bind_memory(&mut roles, frames, width, output)?;
@@ -72,6 +50,34 @@ pub fn import_moonshine_streaming_memory_checkpoint(
         input_width: width,
         output_width: output,
     })
+}
+
+pub(super) fn memory_geometry(config: &Config) -> Result<[usize; 3]> {
+    ensure!(
+        config.model_type == "moonshine_streaming",
+        "Moonshine Streaming cross-attention memory needs the parent checkpoint containing decoder weights"
+    );
+    let encoder = config
+        .encoder_config
+        .as_ref()
+        .context("Moonshine Streaming parent needs its original encoder_config")?;
+    ensure!(
+        encoder
+            .model_type
+            .as_deref()
+            .is_none_or(|kind| kind == "moonshine_streaming_encoder"),
+        "Moonshine Streaming encoder_config must describe moonshine_streaming_encoder"
+    );
+    let width = encoder.hidden_size.unwrap_or(320);
+    let output = config.hidden_size.unwrap_or(320);
+    let frames = config.max_position_embeddings.unwrap_or(4096);
+    ensure!(
+        [width, output, frames]
+            .into_iter()
+            .all(|x| x > 0 && i64::try_from(x).is_ok()),
+        "Moonshine Streaming encoder width {width}, decoder width {output}, and position count {frames} must be positive ONNX Int64 dimensions"
+    );
+    Ok([frames, width, output])
 }
 
 pub(super) fn decoder_roles(source: &AdmittedSafeTensors) -> Result<Roles<'_>> {
