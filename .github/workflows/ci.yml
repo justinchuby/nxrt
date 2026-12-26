@@ -859,6 +859,9 @@ jobs:
       - name: Test ORT-backed workspace crates
         env:
           NXRT_REQUIRE_ORT_TESTS: "1"
+          # Match runtime-conformance for unoptimized Native draft execution.
+          # The CLI subprocess regression separately exercises its own default.
+          RUST_MIN_STACK: "16777216"
           # Four concurrent links hit SIGBUS in run 51995306039. Bound
           # linker concurrency separately from the serial test harness.
           CARGO_BUILD_JOBS: "2"
