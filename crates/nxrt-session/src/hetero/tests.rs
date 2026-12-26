@@ -12797,6 +12797,35 @@ fn compile_only_host_search_reserves_a_later_whole_offer() {
             [1, 1]
         );
     }
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        let admission_calls = Arc::new(AtomicUsize::new(0));
+        let calls = admission_calls.clone();
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(host(None)).then(host(Some(
+                    nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                ))),
+            )
+            .option("optimization", "none")
+            .compiled_host_placement(move |plan| {
+                assert!(plan.is_compiled_host_cover());
+                let [region] = plan.partitions.as_slice() else {
+                    panic!("the complete whole offer should reach resource admission");
+                };
+                assert_eq!(region.ep, EpId(1));
+                assert!(plan.transfers.is_empty());
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            })
+            .build()
+            .expect("explicit homogeneous placement must reach the reserved whole offer");
+        assert_eq!(admission_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
+            [1, 1]
+        );
+    }
 }
 
 #[test]
