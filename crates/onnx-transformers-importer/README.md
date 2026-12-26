@@ -710,6 +710,11 @@ layer's convolution branch. Pass already normalized checkpoint-dtype
 layer's bidirectional QK-normalized rotary attention. Feed the same normalized
 hidden layout and a Boolean key mask with at least one valid frame per row.
 The result is `attention_output` before residual addition.
+`import_cohere_asr_v2_encoder_checkpoint` composes the subsampler and all
+Macaron encoder layers with their final RMS norm. Feed the same mel inputs
+and a right-padding mask with at least one valid frame per row. The outputs
+are checkpoint-dtype `hidden_states` and the Int32 `output_attention_mask`.
+Waveform preprocessing, text decoding, and alignment are separate.
 
 `import_image_feature_checkpoint` accepts standalone Float32
 `InternVLVisionModel` checkpoints at their configured square image resolution.
