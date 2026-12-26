@@ -275,6 +275,28 @@ impl Value {
         }
     }
 
+    /// Copy facts into a fresh graph without copying the source fan-out.
+    /// A tied initializer can have users in every region of the source.
+    pub(crate) fn detached(&self, id: ValueId) -> Self {
+        Self {
+            id,
+            name: self.name.clone(),
+            metadata_props: self.metadata_props.clone(),
+            initializer_metadata_props: self.initializer_metadata_props.clone(),
+            declared_type: self.declared_type.clone(),
+            dtype: self.dtype,
+            shape: self.shape.clone(),
+            tensor_type_known: self.tensor_type_known,
+            tensor_shape_known: self.tensor_shape_known,
+            layout: self.layout.clone(),
+            device: self.device,
+            producer: None,
+            consumers: Consumers::default(),
+            is_graph_input: false,
+            is_graph_output: false,
+        }
+    }
+
     /// Arena identity of this value within its owning [`Graph`](crate::Graph).
     #[inline]
     pub const fn id(&self) -> ValueId {

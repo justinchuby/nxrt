@@ -1,6 +1,8 @@
 //! The mutable graph model: node/value arenas, edge-consistent mutation,
 //! topological ordering, and validation.
 
+mod compact;
+
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -984,12 +986,21 @@ impl Graph {
     /// in `inputs`. Used to extract subgraphs for EP capability claims.
     pub fn nodes_between(&self, inputs: &[ValueId], outputs: &[ValueId]) -> Vec<NodeId> {
         let boundary: HashSet<ValueId> = inputs.iter().copied().collect();
+        self.nodes_until(outputs, |v| boundary.contains(&v))
+    }
+
+    /// The caller may already have a boundary index shared across many walks.
+    pub(crate) fn nodes_until(
+        &self,
+        outputs: &[ValueId],
+        stop: impl Fn(ValueId) -> bool,
+    ) -> Vec<NodeId> {
         let mut nodes = Vec::new();
         let mut seen_nodes = HashSet::new();
         let mut seen_values = HashSet::new();
         let mut stack: Vec<ValueId> = outputs.to_vec();
         while let Some(v) = stack.pop() {
-            if boundary.contains(&v) || !seen_values.insert(v) {
+            if stop(v) || !seen_values.insert(v) {
                 continue;
             }
             let Some(val) = self.values.get(v) else {

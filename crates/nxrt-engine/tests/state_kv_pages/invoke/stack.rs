@@ -7,11 +7,21 @@ use nxrt_ir::{
 use nxrt_mobius::functional::{WeightOrientation, linear};
 use nxrt_session::state::{SlotBinding, StateSlots, WriteOutcome};
 
-fn reload(read_back: bool) -> anyhow::Result<(Graph, Arc<nxrt_loader::WeightStore>)> {
+enum Edges {
+    Sequential,
+    ReadBack,
+    Join,
+}
+
+fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::WeightStore>)> {
     let mut g = GraphBuilder::new(Limits {
-        max_nodes: 128,
-        max_inline_bytes: 4096,
+        max_nodes: 128 + 32 * extra,
+        max_inline_bytes: 4096 + 128 * extra,
     });
+    let mut more = Vec::new();
+    for i in (0..extra).rev() {
+        more.push(g.kv_state_input(&format!("more_{i}"))?);
+    }
     let c = g.kv_state_input("c")?;
     let b = g.kv_state_input("b")?;
     let a = g.kv_state_input("a")?;
@@ -31,7 +41,8 @@ fn reload(read_back: bool) -> anyhow::Result<(Graph, Arc<nxrt_loader::WeightStor
     let wk = weight(&[3, 2], &[1., 0., 0., 1., 0., -1.])?;
     let wv = weight(&[2, 3], &[0., 1., 0., -1., 0., 2.])?;
     let mut layers = Vec::new();
-    for history in [a, b, c] {
+    let mut branch = None;
+    for history in [a, b, c].into_iter().chain(more.into_iter().rev()) {
         let mut project = |w, orientation, heads| {
             let z = linear(&mut op, &x, w, None, orientation)?;
             let split = op.reshape_to(&z, &[0, 0, heads, 2])?;
@@ -45,15 +56,26 @@ fn reload(read_back: bool) -> anyhow::Result<(Graph, Arc<nxrt_loader::WeightStor
         let merged = op.transpose(&context, &[0, 2, 1, 3])?;
         let merged = op.reshape_to(&merged, &[0, 0, 4])?;
         let y = linear(&mut op, &merged, &wq, None, WeightOrientation::InputOutput)?;
-        x = op.add(&x, &y)?;
+        let residual = op.add(&x, &y)?;
+        if matches!(edges, Edges::Join) && layers.is_empty() {
+            branch = Some(residual);
+        } else if let Some(left) = branch.take() {
+            let sum = op.add(&left, &residual)?;
+            x = op.add(&sum, &sum)?;
+        } else {
+            x = residual;
+        }
         layers.push((next, context, q));
     }
     let logits = linear(&mut op, &x, &wq, None, WeightOrientation::OutputInput)?;
-    if read_back {
+    if matches!(edges, Edges::ReadBack) {
         // Query C depends on the first read of A via B. A single row
         // kernel cannot consume that query while also producing its input.
         let extra = layers[0].0.attention(&mut op, &layers[2].2, None)?;
         g.output("extra", &extra)?;
+    }
+    for (i, (next, _, _)) in layers.iter().skip(3).enumerate() {
+        g.kv_state_output(&format!("more_out_{i}"), next)?;
     }
     g.kv_state_output("b_out", &layers[1].0)?;
     g.output("logits", &logits)?;
@@ -69,7 +91,7 @@ fn reload(read_back: bool) -> anyhow::Result<(Graph, Arc<nxrt_loader::WeightStor
 }
 
 fn open(ab: KvOwner, c: KvOwner) -> anyhow::Result<InvocationSession> {
-    let (g, weights) = reload(false)?;
+    let (g, weights) = stack(Edges::Sequential, 0)?;
     Ok(InvocationSession::new(
         g,
         weights,
@@ -80,7 +102,7 @@ fn open(ab: KvOwner, c: KvOwner) -> anyhow::Result<InvocationSession> {
 
 #[test]
 fn dispatch_order_and_last_use_follow_tensor_edges() -> anyhow::Result<()> {
-    let (mut g, _) = reload(false)?;
+    let (mut g, _) = stack(Edges::Sequential, 0)?;
     let roots = g.inputs()[..3]
         .iter()
         .map(|&input| NativeKvInput {
@@ -93,13 +115,13 @@ fn dispatch_order_and_last_use_follow_tensor_edges() -> anyhow::Result<()> {
         .partition_kv_rows()
         .expect("three dependent histories");
     assert_eq!(part.waves.len(), 3);
-    let mut nodes = part.consumers.as_ref().unwrap().graph.num_nodes();
+    let mut nodes = part.consumers.as_ref().unwrap().nodes().len();
     for (index, wave) in part.waves.iter().enumerate() {
         assert_eq!(wave.regions, index..index + 1);
         let (region, wire) = &part.regions[index];
         assert_eq!(wire.history, roots[2 - index].input);
-        let stage = &wave.projections.as_ref().unwrap().graph;
-        nodes += stage.num_nodes() + region.nodes().len();
+        let stage = wave.projections.as_ref().unwrap();
+        nodes += stage.nodes().len() + region.nodes().len();
         for (_, id) in &wire.projections {
             assert!(wave.release.contains(id));
         }
@@ -107,12 +129,12 @@ fn dispatch_order_and_last_use_follow_tensor_edges() -> anyhow::Result<()> {
     }
     assert_eq!(nodes, g.num_nodes());
     // The intermediate hidden input is also the next residual connection.
-    let second = &part.waves[1].projections.as_ref().unwrap().graph;
-    let third = &part.waves[2].projections.as_ref().unwrap().graph;
+    let second = part.waves[1].projections.as_ref().unwrap();
+    let third = part.waves[2].projections.as_ref().unwrap();
     let skip = second
         .outputs()
         .iter()
-        .find(|id| third.inputs().contains(id))
+        .find(|id| third.input_ids().contains(id))
         .unwrap();
     assert!(!part.waves[1].release.contains(skip));
     assert!(part.waves[2].release.contains(skip));
@@ -134,7 +156,7 @@ fn dispatch_order_and_last_use_follow_tensor_edges() -> anyhow::Result<()> {
 
 #[test]
 fn grouping_readers_can_introduce_a_cycle_in_an_acyclic_graph() -> anyhow::Result<()> {
-    let (g, weights) = reload(true)?;
+    let (g, weights) = stack(Edges::ReadBack, 0)?;
     let owner = KvOwner::with_store(8.try_into()?, Arc::new(pool(8)?));
     let mut session = InvocationSession::new(
         g,
@@ -269,5 +291,95 @@ fn last_store_failure_releases_all_private_layers_without_retry() -> anyhow::Res
     for name in ["a", "b", "c"] {
         assert_eq!(base.get().get(name)?.history()?.length, 1);
     }
+    Ok(())
+}
+
+#[test]
+fn compact_stages_scale_with_live_values_and_share_the_original_weights() -> anyhow::Result<()> {
+    use nxrt_ir::WeightRef;
+    let mut slots = Vec::new();
+    for depth in [3, 6, 33] {
+        let (g, _weights) = stack(Edges::Sequential, depth - 3)?;
+        let roots = g.inputs()[..depth]
+            .iter()
+            .map(|&input| NativeKvInput {
+                input,
+                capacity: 8.try_into().unwrap(),
+            })
+            .collect::<Vec<_>>();
+        let admitted = NativeStateGraph::new(g, &roots).map_err(anyhow::Error::msg)?;
+        let src = admitted.graph();
+        let plan = admitted.partition_kv_rows().expect("dependent histories");
+        assert_eq!(plan.waves.len(), depth);
+        let mut total = 0;
+        let mut remapped = false;
+        for stage in plan
+            .waves
+            .iter()
+            .map(|w| w.projections.as_ref().unwrap())
+            .chain(plan.consumers.iter())
+        {
+            let local = stage.materialize()?;
+            assert_eq!(local.nodes().capacity(), stage.nodes().len());
+            assert_eq!(local.values().capacity(), local.values().len());
+            total += local.nodes().capacity() + local.values().capacity();
+            assert_eq!(local.inputs().len(), stage.input_ids().len());
+            assert_eq!(local.outputs().len(), stage.outputs().len());
+            for (&old, &new) in stage
+                .input_ids()
+                .iter()
+                .chain(stage.outputs())
+                .zip(local.inputs().iter().chain(local.outputs()))
+            {
+                remapped |= old != new;
+                assert_eq!(src.value(old).name, local.value(new).name);
+                assert_eq!(
+                    src.value(old).tensor_shape(),
+                    local.value(new).tensor_shape()
+                );
+                assert_eq!(src.value(old).declared_type, local.value(new).declared_type);
+            }
+            assert_eq!(local.initializers().len(), stage.initializers().len());
+            for &id in stage.initializers() {
+                let WeightRef::Inline(original) = src.initializer(id).unwrap() else {
+                    panic!("inline fixture")
+                };
+                assert!(
+                    local
+                        .initializers()
+                        .values()
+                        .any(|w| matches!(w,WeightRef::Inline(t) if Arc::ptr_eq(t,original)))
+                );
+            }
+        }
+        assert!(remapped);
+        slots.push(total);
+    }
+    // Repeating the same block ten times adds ten times as many slots.
+    assert_eq!(slots[2] - slots[0], 10 * (slots[1] - slots[0]), "{slots:?}");
+    Ok(())
+}
+
+#[test]
+fn independent_branches_join_before_a_shared_projection() -> anyhow::Result<()> {
+    let (g, _) = stack(Edges::Join, 0)?;
+    let roots = g.inputs()[..3]
+        .iter()
+        .map(|&input| NativeKvInput {
+            input,
+            capacity: 8.try_into().unwrap(),
+        })
+        .collect::<Vec<_>>();
+    let graph = NativeStateGraph::new(g, &roots).map_err(anyhow::Error::msg)?;
+    let plan = graph.partition_kv_rows().expect("two branches and a join");
+    assert_eq!(plan.waves.len(), 2);
+    assert_eq!(plan.waves[0].regions, 0..2);
+    assert_eq!(plan.waves[1].regions, 2..3);
+    let join = plan.waves[1].projections.as_ref().unwrap();
+    for (_, wire) in &plan.regions[..2] {
+        assert!(join.input_ids().contains(&wire.contexts[0]));
+    }
+    assert_eq!(plan.regions[2].1.history, roots[0].input);
+    join.materialize()?;
     Ok(())
 }
