@@ -24,7 +24,7 @@ struct Wave {
 struct Group {
     program: StateProgram<KvRowRegion>,
     wiring: KvRowWiring,
-    successor_port: usize,
+    successor_port: Option<usize>,
     // A context consumed by a replacement must stay available until all
     // tuple checks finish. Otherwise write directly into the named result.
     context_ports: Vec<Option<usize>>,
@@ -150,7 +150,7 @@ impl Rows {
             .zip(wirings)
             .map(|(program, wiring)| Group {
                 program,
-                successor_port: output_index[&wiring.successor],
+                successor_port: wiring.successor.map(|id| output_index[&id]),
                 context_ports: wiring
                     .contexts
                     .iter()
@@ -225,11 +225,15 @@ impl Rows {
             let mut pending = SmallVec::<[(_, _); 2]>::new();
             for (group, past, bound) in ready {
                 let wiring = &group.wiring;
-                let (next, contexts) =
-                    past.advance(&group.program, &bound, expected[&wiring.successor])?;
-                result
-                    .states
-                    .insert(outputs[group.successor_port].name.clone(), next);
+                let (next, contexts) = past.dispatch_rows(
+                    &group.program,
+                    &bound,
+                    wiring.successor.map(|id| expected[&id]),
+                )?;
+                if let Some(next) = next {
+                    let index = group.successor_port.expect("proven append output");
+                    result.states.insert(outputs[index].name.clone(), next);
+                }
                 let shape = [1, bound.region().query_heads(), 1, bound.value_width()];
                 for ((&id, port), data) in wiring
                     .contexts

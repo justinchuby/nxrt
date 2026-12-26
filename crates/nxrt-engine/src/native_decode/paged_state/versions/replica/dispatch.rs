@@ -86,6 +86,10 @@ impl PagedKvStore {
         storage: impl FnOnce(&InferenceSession, &ReaderPorts) -> Result<Storage>,
     ) -> Result<ReplicaRowSession> {
         ensure!(
+            region.appends(),
+            "paged replica steps require an append, use InvocationSession for read-only attention"
+        );
+        ensure!(
             layout.queries == layout.batch,
             "paged row dispatch needs one table row per query, set batch and queries to the total token count"
         );
@@ -232,7 +236,11 @@ impl ReplicaRowSession {
             // A nonfinite suffix would then corrupt an earlier context.
             for (offset, row) in rows[start..].iter().enumerate().skip(1) {
                 ensure!(
-                    row.step().into_iter().flatten().all(|v| v.is_finite()),
+                    row.step()
+                        .expect("validated chunk append")
+                        .into_iter()
+                        .flatten()
+                        .all(|v| v.is_finite()),
                     "paged row {index} token {offset} contains nonfinite future KV, use sequential dispatch"
                 );
             }
@@ -251,7 +259,7 @@ impl ReplicaRowSession {
             let child = fork.sequence();
             for row in &rows[start..start + count] {
                 ticket.ensure_active()?;
-                let [key, value] = row.step();
+                let [key, value] = row.step().expect("validated chunk append");
                 fork.cache
                     .append_token_kv(child, &[LayerKv { key, value }])?;
             }

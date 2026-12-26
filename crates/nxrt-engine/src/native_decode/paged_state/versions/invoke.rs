@@ -1,11 +1,12 @@
 //! Single-layer bridge from immutable raw results to the existing page pool.
-use super::super::{Candidate, LayerWriter, geometry};
+use super::super::{Candidate, LayerWriter, checked_row, geometry};
 use super::{PagedHistory, PagedKvStore};
+use nxrt_ep_api::state_region::KvRowReader;
 use nxrt_ir::{DataType, state::KvHistory};
-use nxrt_kv::{LayerKv, PagedKvCache};
+use nxrt_kv::{KvKind, LayerKv, PagedKvCache, SequenceId};
 use nxrt_session::{
     SessionError, Tensor,
-    state::{ExactKvPrefixes, KvRowStore, RowAppend, StoredKv},
+    state::{ExactKvPrefixes, KvRowStore, RowAppend, RowRead, StoredKv},
 };
 
 type Result<T> = std::result::Result<T, SessionError>;
@@ -101,7 +102,44 @@ impl ExactKvPrefixes for PagedHistory {
     }
 }
 
+/// Only an immutable view of the admitted layer is visible to the EP.
+struct BorrowedLayer<'a> {
+    cache: &'a PagedKvCache,
+    sequence: SequenceId,
+}
+impl KvRowReader for BorrowedLayer<'_> {
+    fn key(&self, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
+        checked_row(
+            self.cache
+                .head_token_row(self.sequence, 0, KvKind::Key, head, position),
+            head,
+            position,
+        )
+    }
+    fn value(&self, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
+        checked_row(
+            self.cache
+                .head_token_row(self.sequence, 0, KvKind::Value, head, position),
+            head,
+            position,
+        )
+    }
+}
 impl StoredKv for PagedHistory {
+    fn read(&self, request: RowRead<'_>) -> Result<()> {
+        let mut loan = self.store.borrow().map_err(failure)?;
+        let cache = loan.cache();
+        let h = request.history();
+        check(cache, h).map_err(failure)?;
+        cache
+            .validate_attention_cut(self.sequence, h.length, 0, 0)
+            .map_err(failure)?;
+        request.dispatch(&BorrowedLayer {
+            cache,
+            sequence: self.sequence,
+        })
+    }
+
     fn exact_prefixes(&self) -> Option<&dyn ExactKvPrefixes> {
         // Raw dispatch admits full-history FP32 layers only.
         Some(self)

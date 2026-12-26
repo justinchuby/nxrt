@@ -55,6 +55,10 @@ impl PagedKvStore {
             "paged store has {layers} layers but got {} programs, bind one per exported KV pair in order",
             programs.len()
         );
+        ensure!(
+            programs.iter().all(|p| p.region().appends()),
+            "every paged layer must append, use InvocationSession for read-only attention"
+        );
         Ok(PagedLayers {
             store: self.clone(),
             steps: programs.into_iter().map(PagedKvStep::new).collect(),

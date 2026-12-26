@@ -1,7 +1,7 @@
 //! Immutable values retain their own store or dense Host backing across
 //! session teardown. Sharing an owner authorizes handoff, never publication.
 use super::*;
-use nxrt_ep_api::state_region::{KvRowDispatch, KvRowWriter};
+use nxrt_ep_api::state_region::{KvRowDispatch, KvRowReader, KvRowWriter};
 use nxrt_ir::state::BoundKvRows;
 use std::num::NonZeroUsize;
 
@@ -21,6 +21,9 @@ pub trait KvRowStore: Send + Sync {
 /// Host projection is explicit even on a unified-memory device.
 pub trait StoredKv: Send + Sync {
     fn export(&self) -> Result<[Tensor; 2]>;
+    /// Pin the complete current version for synchronous access. A borrow
+    /// cannot allocate a successor or expose a writer to the provider.
+    fn read(&self, request: RowRead<'_>) -> Result<()>;
     /// Fork privately. Run the supplied dispatch exactly once and retain
     /// the child only after the writer and its synchronous reads succeed.
     fn append(&self, request: RowAppend<'_>) -> Result<Box<dyn StoredKv>>;
@@ -40,14 +43,14 @@ pub trait ExactKvPrefixes {
     fn fork_prefix(&self, rows: usize) -> Result<Box<dyn StoredKv>>;
 }
 
-/// The store supplies the private writer. Only the selected provider
+/// A single-use read of an immutable version. Only the selected provider
 /// receives the checked inputs and can complete this particular request.
-pub struct RowAppend<'a> {
+pub struct RowRead<'a> {
     program: &'a StateProgram<KvRowRegion>,
     rows: &'a BoundKvRows<'a>,
     result: &'a mut Option<Vec<Vec<f32>>>,
 }
-impl RowAppend<'_> {
+impl RowRead<'_> {
     pub fn history(&self) -> KvHistory {
         KvHistory {
             batch: 1,
@@ -57,10 +60,26 @@ impl RowAppend<'_> {
             value_width: self.rows.value_width(),
         }
     }
-    pub fn dispatch(self, writer: &mut dyn KvRowWriter) -> Result<()> {
+    pub fn dispatch(self, reader: &dyn KvRowReader) -> Result<()> {
         *self.result = Some(
             self.program
-                .dispatch(KvRowDispatch::new(self.rows, writer))?,
+                .dispatch(KvRowDispatch::for_read(self.rows, reader))?,
+        );
+        Ok(())
+    }
+}
+
+/// An append needs a private writer. The provider reads its staged result.
+pub struct RowAppend<'a>(RowRead<'a>);
+impl RowAppend<'_> {
+    pub fn history(&self) -> KvHistory {
+        self.0.history()
+    }
+    pub fn dispatch(self, writer: &mut dyn KvRowWriter) -> Result<()> {
+        *self.0.result = Some(
+            self.0
+                .program
+                .dispatch(KvRowDispatch::for_append(self.0.rows, writer))?,
         );
         Ok(())
     }
@@ -352,12 +371,12 @@ impl StateValue {
         }))
     }
 
-    pub(super) fn advance(
+    pub(super) fn dispatch_rows(
         &self,
         program: &StateProgram<KvRowRegion>,
         rows: &BoundKvRows<'_>,
-        history: KvHistory,
-    ) -> Result<(Self, Vec<Vec<f32>>)> {
+        successor: Option<KvHistory>,
+    ) -> Result<(Option<Self>, Vec<Vec<f32>>)> {
         let kv = self.kv()?;
         let Backing::Stored { value: source, .. } = &kv.backing else {
             return Err(rejected(
@@ -365,22 +384,28 @@ impl StateValue {
             ));
         };
         let mut result = None;
-        let next = source.append(RowAppend {
+        let request = RowRead {
             program,
             rows,
             result: &mut result,
-        })?;
+        };
+        let next = if let Some(history) = successor {
+            let value = source.append(RowAppend(request))?;
+            Some(Self::from_kv(KvSnapshot {
+                owner: kv.owner.clone(),
+                history,
+                backing: Backing::Stored {
+                    value,
+                    appended: true,
+                },
+            }))
+        } else {
+            source.read(request)?;
+            None
+        };
         let contexts = result.ok_or_else(|| {
             rejected("KV store omitted dispatch, discard the candidate and check the store implementation".into())
         })?;
-        let value = KvSnapshot {
-            owner: kv.owner.clone(),
-            history,
-            backing: Backing::Stored {
-                value: next,
-                appended: true,
-            },
-        };
-        Ok((Self::from_kv(value), contexts))
+        Ok((next, contexts))
     }
 }

@@ -118,7 +118,7 @@ impl KvPlan {
         })
     }
 
-    /// Restrict an admitted plan to a closed append and its readers. Reuse
+    /// Restrict an admitted plan to one history version and its readers. Reuse
     /// the source proofs, including field ordinals and projection geometry.
     /// The full plan still guards shared dimensions across regions.
     pub(super) fn row_slice(
