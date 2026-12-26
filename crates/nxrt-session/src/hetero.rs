@@ -5154,6 +5154,11 @@ fn select_priority_regions<'a>(
         let is_requested_fork = !is_terminal
             && matches!(&prepare, Some(HostCandidatePreparation::Requested { .. }))
             && slot.provider.host_region_compiler().is_none();
+        // An exclusive provider can't add work to an existing split or
+        // participate in the recovery of one.
+        let skip_exclusive = !regions.is_empty()
+            && matches!(&prepare, Some(HostCandidatePreparation::Requested { .. }))
+            && slot.provider.requires_exclusive_graph_claim();
         let slot = match &prepare {
             Some(HostCandidatePreparation::Terminal(prepare)) if last => {
                 if regions.is_empty() {
@@ -5161,6 +5166,9 @@ fn select_priority_regions<'a>(
                     return Ok(PriorityRegionSelection::NoRetainedRegion);
                 }
                 prepare()?
+            }
+            Some(HostCandidatePreparation::Requested { .. }) if skip_exclusive && !is_terminal => {
+                slot
             }
             Some(HostCandidatePreparation::Requested { prepare, .. }) => {
                 if is_terminal {
@@ -5175,6 +5183,9 @@ fn select_priority_regions<'a>(
                     // Requested recovery already ran. The fallback can only
                     // complete the regions we retained, not replace them.
                     recovery_batches = None;
+                    if skip_exclusive {
+                        return Ok(PriorityRegionSelection::NoRetainedRegion);
+                    }
                 }
                 // The leading slot may seed a split. A later fork only
                 // completes retained work, and cannot skip an unavailable slot.
@@ -5189,7 +5200,7 @@ fn select_priority_regions<'a>(
             _ => slot,
         };
         if let Some(discovery) = &host_discovery
-            && let Some(compiler) = slot.provider.host_region_compiler()
+            && (skip_exclusive || slot.provider.host_region_compiler().is_some())
         {
             if !slot.provider.device_id().is_host_accessible() {
                 return Err(SessionError::HeterogeneousExecutionUnsupported {
@@ -5204,14 +5215,21 @@ fn select_priority_regions<'a>(
                 .map(|region| region.nodes.as_slice())
                 .collect();
             let unseeded = retained.is_empty();
-            let mut offers = SourceRegionClaim::query_with_retained_regions(
-                slot.provider.as_ref(),
-                graph,
-                discovery.initializers,
-                discovery.model_path,
-                &retained,
-            )?;
-            if matches!(discovery.mode, HostOfferMode::Automatic) {
+            let exclusive = slot.provider.requires_exclusive_graph_claim();
+            let mut offers = if skip_exclusive {
+                Vec::new()
+            } else {
+                SourceRegionClaim::query_with_retained_regions(
+                    slot.provider.as_ref(),
+                    graph,
+                    discovery.initializers,
+                    discovery.model_path,
+                    &retained,
+                )?
+            };
+            if matches!(discovery.mode, HostOfferMode::Automatic)
+                && let Some(compiler) = slot.provider.host_region_compiler()
+            {
                 offers.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
             }
             if !matches!(discovery.mode, HostOfferMode::All) {
@@ -5267,7 +5285,6 @@ fn select_priority_regions<'a>(
             let validate_completion = |candidate: &[&SourceRegionClaim]| {
                 validate_host_completion(graph, slot, &regions, candidate)
             };
-            let exclusive = slot.provider.requires_exclusive_graph_claim();
             let selected = select_host_offers(
                 &offer_view,
                 &regions,
@@ -5294,10 +5311,12 @@ fn select_priority_regions<'a>(
             if covered.len() < graph.num_nodes()
                 && let Some(batches) = &mut recovery_batches
             {
-                batches.push(HostRecoveryBatch {
-                    slot,
-                    unseeded_offers: unseeded.then_some(offers),
-                });
+                if !skip_exclusive {
+                    batches.push(HostRecoveryBatch {
+                        slot,
+                        unseeded_offers: unseeded.then_some(offers),
+                    });
+                }
                 // Give the original single-fork prefix its existing recovery
                 // opportunity before consulting later registrations.
                 if (first_fork_completion || end_of_requested)
