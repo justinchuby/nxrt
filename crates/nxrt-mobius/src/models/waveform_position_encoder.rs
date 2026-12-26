@@ -8,7 +8,7 @@ use crate::{
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Value},
     component::{LinearWeights, TensorBinding},
     functional::{ConvGeometry, conv},
-    nn::Activation,
+    nn::{Activation, Linear},
 };
 use nxrt_ir::{DataType, Graph};
 use std::{collections::BTreeMap, num::NonZeroUsize};
@@ -94,6 +94,22 @@ impl WaveformPositionEncoder {
     /// With a mask, each batch item must have a nonempty valid span after
     /// subsampling. Sample masks are binary and right padded.
     pub fn build(&self, masked: bool, limits: Limits) -> Result<Graph> {
+        self.build_readout(masked, None, limits)
+    }
+
+    /// Replace the feature output with frame-wise vocabulary logits.
+    pub fn build_ctc(&self, head: &Linear, masked: bool, limits: Limits) -> Result<Graph> {
+        if head.input_width() != self.hidden.get() {
+            return Err(invalid(format!(
+                "waveform CTC head accepts {} lanes, but encoder emits {}; use the original head for this encoder",
+                head.input_width(),
+                self.hidden
+            )));
+        }
+        self.build_readout(masked, Some(head), limits)
+    }
+
+    fn build_readout(&self, masked: bool, head: Option<&Linear>, limits: Limits) -> Result<Graph> {
         let hidden = dim(self.hidden.get())?;
         let heads = dim(self.heads.get())?;
         let kernel = dim(self.position.kernel.get())?;
@@ -170,11 +186,16 @@ impl WaveformPositionEncoder {
             })?;
         }
         let out = weights.norm(op, &self.final_norm, x)?;
+        let (name, out) = if let Some(head) = head {
+            ("logits", head.forward(op, out)?)
+        } else {
+            ("last_hidden_state", out)
+        };
         let mask = visible
             .as_ref()
             .map(|x| op.cast(x, DataType::Int32))
             .transpose()?;
-        graph.output("last_hidden_state", &out)?;
+        graph.output(name, &out)?;
         if let Some(mask) = mask {
             graph.output("attention_mask", &mask)?;
         }

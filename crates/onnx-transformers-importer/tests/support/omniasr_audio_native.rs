@@ -1,11 +1,12 @@
 use super::*;
-use onnx_transformers_importer::import_omniasr_audio_checkpoint;
+use onnx_transformers_importer::{import_omniasr_audio_checkpoint, import_omniasr_ctc_checkpoint};
 
 #[test]
 fn omniasr_preserves_original_weights_and_subsamples_padding_before_position_conv() {
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({
         "model_type": "omniasr_ctc", "dtype": "float32", "architectures": ["OmniASRForCTC"],
+        "vocab_size": 3, "blank_token_id": 2,
         "audio_config": {"model_type": "omniasr_audio", "hidden_size": 2,
             "conv_dim": [2], "conv_kernel": [2], "conv_stride": [1], "conv_bias": true,
             "num_attention_heads": 1, "num_hidden_layers": 1, "num_conv_pos_embeddings": 2,
@@ -62,12 +63,18 @@ fn omniasr_preserves_original_weights_and_subsamples_padding_before_position_con
         add(&format!("layers.0.{layer}.weight"), &[2, 2], &weight);
         add(&format!("layers.0.{layer}.bias"), &[2], &[0.; 2]);
     }
-    tensors.push(SourceTensor {
-        name: "ctc_head.bias".into(),
-        shape: vec![1],
-        dtype: "F32",
-        bytes: vec![0; 4],
-    });
+    let audio_roles = tensors.len();
+    for (role, shape, data) in [
+        ("weight", vec![3, 2], vec![1f32, 2., 0., 1., -1., 0.]),
+        ("bias", vec![3], vec![0.125, 0.25, -0.5]),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("ctc_head.{role}"),
+            shape,
+            dtype: "F32",
+            bytes: data.into_iter().flat_map(f32::to_le_bytes).collect(),
+        });
+    }
     write_checkpoint(root.path(), &cfg, &tensors, true);
     let import = |masked| {
         import_omniasr_audio_checkpoint(
@@ -81,7 +88,7 @@ fn omniasr_preserves_original_weights_and_subsamples_padding_before_position_con
     let model = import(true);
     assert_eq!(model.minimum_samples, 2);
     assert!(model.weights.named_initializer("ctc_head.bias").is_none());
-    for t in &tensors[..tensors.len() - 1] {
+    for t in &tensors[..audio_roles] {
         let w = model.weights.named_initializer(&t.name).unwrap();
         assert_eq!(model.weights.bytes(w.weight()).unwrap(), t.bytes);
     }
@@ -91,6 +98,31 @@ fn omniasr_preserves_original_weights_and_subsamples_padding_before_position_con
     let y = masked
         .run(&[("input_values", &x), ("padding_mask", &keep)])
         .unwrap();
+    let ctc = import_omniasr_ctc_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        true,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(ctc.vocab_size.get(), 3);
+    assert_eq!(ctc.blank_token_id, 2);
+    assert_eq!(ctc.minimum_samples, 2);
+    for t in &tensors[audio_roles..] {
+        let w = ctc.weights.named_initializer(&t.name).unwrap();
+        assert_eq!(ctc.weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let ctc = session(ctc.graph, ctc.weights, "none")
+        .run(&[("input_values", &x), ("padding_mask", &keep)])
+        .unwrap();
+    assert_eq!(ctc[0].shape, [1, 5, 3]);
+    assert_eq!(ctc[1].as_bytes(), y[1].as_bytes());
+    let expected = y[0]
+        .to_vec_f32()
+        .chunks_exact(2)
+        .flat_map(|r| [r[0] + 2. * r[1] + 0.125, r[1] + 0.25, -r[0] - 0.5])
+        .collect::<Vec<_>>();
+    near(&ctc[0].to_vec_f32(), &expected, "OmniASR CTC affine");
     assert_eq!(y[0].shape, [1, 5, 2]);
     assert_eq!(y[1].dtype, DataType::Int32);
     assert_eq!(
