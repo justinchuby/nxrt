@@ -625,6 +625,14 @@ and a Boolean `encoder_attention_mask` from the acoustic encoder. The
 decoder already adds audio positions; pass encoder output, not prepared
 cross-attention memory. This route does not expose a KV cache.
 
+`import_moonshine_streaming_self_attention_checkpoint` splits one decoder
+layer's self-attention at the projected Q/K/V rows. Its first graph applies
+the source normalization, projections and RoPE from `hidden_states` and
+`position_ids`. Its second graph accepts those rows, a caller-provided
+Boolean causal mask, and opaque `past` history, and returns the projected
+`attention_update` before the layer residual plus opaque `present` history.
+This component is not an incremental full decoder.
+
 `import_lxmert_region_embeddings_checkpoint` accepts original Float32
 LXMERT weights and projects precomputed `visual_feats` and `visual_pos`
 with matching batch and region axes. `visual_embeddings` averages their

@@ -1,5 +1,8 @@
 use super::*;
-use onnx_transformers_importer::import_moonshine_streaming_decoder_checkpoint;
+use onnx_transformers_importer::{
+    import_moonshine_streaming_decoder_checkpoint,
+    import_moonshine_streaming_self_attention_checkpoint,
+};
 
 #[test]
 fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
@@ -97,6 +100,101 @@ fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
         &x.map(|a| (a - mean) / s),
         "decoder value-before-gate projection order",
     );
+
+    use nxrt_ir::state::KvHistory;
+    use nxrt_session::{
+        ExecutionProviderOrder, cpu_allocator,
+        state::{InvocationSession, KvOwner},
+    };
+    let model = import_moonshine_streaming_self_attention_checkpoint(
+        dir.path(),
+        0,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(
+        model
+            .projection_weights
+            .named_initializer("proj_out.weight")
+            .is_none()
+    );
+    let mut project = session(model.projection_graph, model.projection_weights, "none");
+    let mut read = InvocationSession::new(
+        model.attention_graph,
+        model.attention_weights,
+        ExecutionProviderOrder::new(cpu_allocator()),
+        &[(
+            "past",
+            KvOwner::dense(std::num::NonZeroUsize::new(4).unwrap()),
+        )],
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut state = read
+        .empty_with(
+            "past",
+            KvHistory {
+                batch: 1,
+                heads: 1,
+                length: 0,
+                key_width: 4,
+                value_width: 4,
+            },
+        )
+        .unwrap();
+    let mut keys = Vec::new();
+    let mut values = Vec::new();
+    for step in 0..2 {
+        let hidden = Tensor::from_f32(&[1, 1, 4], &identity[4 * step..4 * (step + 1)]).unwrap();
+        let position = Tensor::from_i64(&[1, 1], &[step as i64]).unwrap();
+        let rows = project
+            .run(&[("hidden_states", &hidden), ("position_ids", &position)])
+            .unwrap();
+        let v = std::array::from_fn::<_, 4, _>(|i| if i == step { a } else { -a / 3. });
+        let (sin, cos) = (step as f32).sin_cos();
+        let q = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos, v[2], v[3]];
+        near(
+            &rows[0].to_vec_f32(),
+            &q,
+            "Moonshine projected adjacent-pair rotary",
+        );
+        near(&rows[1].to_vec_f32(), &q, "Moonshine projected key rotary");
+        near(&rows[2].to_vec_f32(), &v, "Moonshine unrotated values");
+        keys.push(q);
+        values.push(v);
+        let scores = keys
+            .iter()
+            .map(|k| (q.iter().zip(k).map(|(x, y)| x * y).sum::<f32>() * 0.5).exp())
+            .collect::<Vec<_>>();
+        let total = scores.iter().sum::<f32>();
+        let expected = std::array::from_fn::<_, 4, _>(|i| {
+            values
+                .iter()
+                .zip(&scores)
+                .map(|(v, s)| v[i] * s / total)
+                .sum()
+        });
+        let mask =
+            Tensor::from_raw(DataType::Bool, vec![1, 1, 1, step + 1], &[1, 1][..step + 1]).unwrap();
+        let out = read
+            .invoke(
+                &[
+                    ("query", &rows[0]),
+                    ("key", &rows[1]),
+                    ("value", &rows[2]),
+                    ("attention_mask", &mask),
+                ],
+                &[("past", &state)],
+            )
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        near(
+            &out.tensor("attention_update").unwrap().to_vec_f32(),
+            &expected,
+            "Moonshine typed attention replay",
+        );
+        state = out.state("present").unwrap().clone();
+        assert_eq!(state.history().unwrap().length, step + 1);
+    }
 }
 use onnx_transformers_importer::{
     import_moonshine_streaming_encoder_checkpoint, import_moonshine_streaming_frontend_checkpoint,
