@@ -61,6 +61,18 @@ fn rejected(reason: String) -> SessionError {
     SessionError::UnsupportedExecutionState { reason }
 }
 
+/// Verify the prepared provider inventory before promising that retrying
+/// from explicit inputs cannot spend an implicit node cursor.
+fn require_explicit_state(session: &InferenceSession) -> Result<()> {
+    session.visit_initial_node_execution_states(|path, codec| {
+        Err(format!(
+            "implicit node state at {path} ({}) cannot be rolled back by the caller. Supply explicit state ports through every enclosing subgraph or use ordinary execution without transactional replay",
+            codec.portable_schema()
+        )
+        .into())
+    })
+}
+
 /// Check imported requirements and malformed nodes lacking a domain import
 /// before dead code, local function or control-flow rewriting can hide them.
 pub(super) fn require_portable(graph: &Graph) -> Result<()> {
@@ -116,6 +128,7 @@ impl StateSession {
             ));
         }
         let session = builder.model_graph(graph, weights).build()?;
+        require_explicit_state(&session)?;
         Ok(Self {
             session,
             plan,
