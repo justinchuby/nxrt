@@ -368,6 +368,14 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             {
                 return Ok(Vec::new());
             }
+            if let Err(errors) = graph.validate() {
+                tracing::trace!(
+                    provider = leaf_provider.name(),
+                    ?errors,
+                    "leaving malformed Host source to ordinary preparation"
+                );
+                return Ok(Vec::new());
+            }
             if let Err(reason) = Self::validate_root_host_program(graph, leaf_provider) {
                 tracing::trace!(provider = leaf_provider.name(), %reason, "declining root Host offer");
                 return Ok(Vec::new());
