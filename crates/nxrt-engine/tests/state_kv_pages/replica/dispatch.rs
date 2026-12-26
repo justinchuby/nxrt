@@ -1,5 +1,7 @@
 #[path = "dispatch/chunks.rs"]
 mod chunks;
+#[path = "dispatch/lengths.rs"]
+mod lengths;
 use super::*;
 use nxrt_session::state::WriteTicket;
 
