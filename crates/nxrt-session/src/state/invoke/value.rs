@@ -194,6 +194,19 @@ pub(super) fn check_pair(h: KvHistory, pair: &[Tensor; 2]) -> Result<()> {
     Ok(())
 }
 
+fn kv_export_bytes(h: KvHistory) -> Result<usize> {
+    // Empty histories have no payload, regardless of the configured capacity.
+    let lane = h
+        .length
+        .checked_mul(h.batch)
+        .and_then(|n| n.checked_mul(h.heads))
+        .and_then(|n| n.checked_mul(size_of::<f32>()));
+    lane.and_then(|n| n.checked_mul(h.key_width)?.checked_add(n.checked_mul(h.value_width)?))
+        .ok_or_else(|| rejected(format!(
+            "FP32 KV export payload exceeds usize for {h:?}, shorten the history or export fewer lanes"
+        )))
+}
+
 impl StateValue {
     fn from_kv(kv: KvSnapshot) -> Self {
         Self(Arc::new(Snapshot::Kv(kv)))
@@ -217,6 +230,30 @@ impl StateValue {
 
     pub(super) fn from_bundle(binding: BundleBinding, fields: Box<[Tensor]>) -> Self {
         Self(Arc::new(Snapshot::Bundle(binding, fields)))
+    }
+
+    // Scoped to one borrow of a live snapshot. Never persist this key or
+    // substitute owner identity, since sibling snapshots can diverge.
+    pub(super) fn snapshot_key(&self) -> impl Eq + std::hash::Hash + '_ {
+        Arc::as_ptr(&self.0)
+    }
+
+    /// Logical payload bytes of one explicit Host export. Does not read a
+    /// store or allocate output tensors. Excludes names, allocation padding,
+    /// physical storage and any provider-specific transfer or scratch costs.
+    pub fn export_bytes(&self) -> Result<usize> {
+        match self.0.as_ref() {
+            Snapshot::Kv(kv) => kv_export_bytes(kv.history),
+            Snapshot::Bundle(binding, fields) => fields.iter().try_fold(0usize, |sum, t| {
+                sum.checked_add(t.try_as_host_bytes()?.len())
+                    .ok_or_else(|| {
+                        rejected(format!(
+                            "bundle {:?} export payload exceeds usize, reduce field extents",
+                            binding.spec.schema
+                        ))
+                    })
+            }),
+        }
     }
 
     /// Explicitly copy independent writable Host tensors in schema order.
@@ -407,5 +444,34 @@ impl StateValue {
             rejected("KV store omitted dispatch, discard the candidate and check the store implementation".into())
         })?;
         Ok((next, contexts))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_export_checks_combined_size_without_touching_storage() {
+        let mut h = KvHistory {
+            batch: 2,
+            heads: 3,
+            length: 7,
+            key_width: 4,
+            value_width: 5,
+        };
+        assert_eq!(kv_export_bytes(h).unwrap(), 2 * 3 * 7 * 9 * 4);
+        h.length = usize::MAX;
+        assert!(kv_export_bytes(h).is_err());
+        h.length = 1;
+        h.key_width = usize::MAX / 24;
+        assert!(
+            kv_export_bytes(h)
+                .unwrap_err()
+                .to_string()
+                .contains("export payload")
+        );
+        h.length = 0;
+        assert_eq!(kv_export_bytes(h).unwrap(), 0);
     }
 }

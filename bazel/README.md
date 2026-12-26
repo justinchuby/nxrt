@@ -182,6 +182,14 @@ and model fixtures into each test directory without invoking a shell.
 The [rules_rust patch](rules_rust_msvc_ldflags.patch) preserves MSVC library
 paths with spaces when passing `LDFLAGS` to C build scripts. Remove it once the pinned rules_rust release handles that quoting.
 
+CI doesn't cover Windows ARM64 hosts. On them, also install the Visual Studio
+*C++ Clang Compiler for Windows* component, because ring compiles its C code
+with Clang on that target. Build scripts receive the MSVC toolchain's
+cl.exe-style `CFLAGS`, which ring 0.17's GNU-style `clang` rejects
+([briansmith/ring#2215](https://github.com/briansmith/ring/issues/2215)). The
+[ring patch](ring_windows_aarch64_clang_cl.patch) makes ring use clang-cl in
+place of cl.exe. Remove it once the locked ring release no longer needs it.
+
 ## CI
 
 The [Bazel workflow](../.github/workflows/bazel.yml) checks the inventory and
@@ -239,6 +247,16 @@ bazelisk test //...
 python bazel/generate.py --check
 bazelisk test --lockfile_mode=error //...
 git diff -- Cargo.lock MODULE.bazel.lock bazel/packages.bzl
+```
+
+crate_universe's lock check covers the root manifest, Cargo.lock and the
+`MODULE.bazel` settings, but not member manifests. If a member manifest change
+leaves Cargo.lock unchanged, such as moving a dependency between target tables,
+`--lockfile_mode=error` still passes against stale dependency records. Force a
+repin and commit the updated `MODULE.bazel.lock`:
+
+```sh
+CARGO_BAZEL_REPIN=true CARGO_BAZEL_REPIN_ONLY=crates bazelisk build --nobuild //...
 ```
 
 The generator reads locked Cargo metadata, the normal dependency tree for

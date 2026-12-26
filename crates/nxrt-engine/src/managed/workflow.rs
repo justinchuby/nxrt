@@ -37,6 +37,12 @@ pub struct ManagedWorkflowState {
 }
 
 impl ManagedWorkflowState {
+    /// Logical payload bytes of one Host export of this committed slot.
+    /// Querying a paged history never reads its pages.
+    pub fn export_bytes(&self, slot: &str) -> Result<usize> {
+        Ok(self.slots.get(slot)?.export_bytes()?)
+    }
+
     /// Export independent Host copies of one committed KV pair. No writable alias
     /// or branch authority escapes from the workflow.
     pub fn export_kv(&self, slot: &str) -> Result<[Tensor; 2]> {

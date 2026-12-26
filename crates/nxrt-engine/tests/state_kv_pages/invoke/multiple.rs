@@ -292,3 +292,37 @@ fn chunk_cut_and_capacity_use_the_whole_plan() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn cloned_inputs_share_only_the_projection_of_the_same_snapshot() -> anyhow::Result<()> {
+    let counts = Arc::new(StoreCounts::default());
+    let owner = KvOwner::with_store(12.try_into()?, counts.observe(pool(32)?));
+    let mut s = open(owner.clone(), owner)?;
+    let seed = || Tensor::from_f32(&[1, 1, 1, 2], &[8., 9.]);
+    let parent = s.initial("a", [seed()?, seed()?])?;
+    let sibling = parent.clone();
+    assert_eq!(sibling.export_bytes()?, 16);
+    assert_eq!((counts.calls(), counts.reads()), ((1, 0, 0), 0));
+    let data = inputs(2, 3)?;
+    let first = s.invoke(&feeds(&data), &[("a", &parent), ("b", &sibling)])?;
+    // One row with two FP32 keys and two FP32 values, exported once.
+    assert_eq!(counts.exported_bytes(), 16);
+    assert_eq!(counts.calls(), (3, 1, 0));
+    let a = first.state("a_out")?;
+    let b = first.state("b_out")?;
+    // Equal owner, length, and geometry do not make these the same version.
+    let next = inputs(2, 5)?;
+    let second = s.invoke(&feeds(&next), &[("b", b), ("a", a)])?;
+    assert_eq!(counts.exported_bytes(), 16 + 2 * 48);
+    assert_eq!(counts.calls(), (5, 3, 0));
+    // Clones share no projection cache between calls.
+    let retry = s.invoke(&feeds(&data), &[("b", &parent), ("a", &sibling)])?;
+    assert_eq!(counts.exported_bytes(), 16 + 2 * 48 + 16);
+    assert_eq!(counts.calls(), (7, 4, 0));
+    assert_eq!(first.tensor("y")?.as_bytes(), retry.tensor("y")?.as_bytes());
+    for (name, tail) in [("a_out", [-3., 1., 6., 2.]), ("b_out", [2., 3., 4., 5.])] {
+        let [_, v] = second.state(name)?.export()?;
+        assert_eq!(v.to_vec_f32(), [&[8., 9.][..], &tail, &tail].concat());
+    }
+    Ok(())
+}
