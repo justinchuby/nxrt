@@ -2,6 +2,85 @@ use super::*;
 use onnx_transformers_importer::import_cohere_asr_v2_subsampler_checkpoint;
 
 #[test]
+fn cohere_asr_v2_convolution_masks_glu_before_depthwise_and_uses_running_statistics() {
+    use onnx_transformers_importer::import_cohere_asr_v2_convolution_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "cohere_asr_v2", "dtype": "bfloat16",
+        "encoder_config": {
+            "model_type": "cohere_asr_v2_encoder", "hidden_size": 1, "num_mel_bins": 4,
+            "subsampling_factor": 4, "subsampling_conv_channels": 1,
+            "subsampling_conv_kernel_size": 3, "subsampling_conv_stride": 2,
+            "num_hidden_layers": 1, "conv_kernel_size": 3, "convolution_bias": true
+        }
+    });
+    let mut tensors: Vec<_> = [
+        ("pointwise_conv1.weight", vec![2, 1, 1], vec![1., 0.]),
+        ("pointwise_conv1.bias", vec![2], vec![0.5, 0.]),
+        ("depthwise_conv.weight", vec![1, 1, 3], vec![0.5, 1., 0.25]),
+        ("depthwise_conv.bias", vec![1], vec![0.125]),
+        ("pointwise_conv2.weight", vec![1, 1, 1], vec![-2.]),
+        ("pointwise_conv2.bias", vec![1], vec![0.25]),
+        ("batch_norm.weight", vec![1], vec![1.5]),
+        ("batch_norm.bias", vec![1], vec![0.25]),
+        ("batch_norm.running_mean", vec![1], vec![0.375]),
+        ("batch_norm.running_var", vec![1], vec![4.]),
+    ]
+    .into_iter()
+    .map(|(key, shape, data)| SourceTensor {
+        name: format!("encoder.layers.0.conv.{key}"),
+        shape,
+        dtype: "BF16",
+        bytes: voxtral_bf16_bytes(&data),
+    })
+    .collect();
+    let counter = "encoder.layers.0.conv.batch_norm.num_batches_tracked";
+    tensors.push(SourceTensor {
+        name: counter.into(),
+        shape: vec![],
+        dtype: "I64",
+        bytes: 7i64.to_le_bytes().to_vec(),
+    });
+    write_checkpoint(root.path(), &cfg, &tensors, false);
+    let (graph, weights) = import_cohere_asr_v2_convolution_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        0,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(weights.named_initializer(counter).is_none());
+    for t in &tensors[..10] {
+        let w = weights.named_initializer(&t.name).unwrap();
+        assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let mut native = session(graph, weights, "none");
+    let mask = Tensor::from_raw(DataType::Bool, vec![1, 3], &[1, 1, 0]).unwrap();
+    let mut run = |pad| {
+        let hidden = Tensor::from_raw(
+            DataType::BFloat16,
+            vec![1, 3, 1],
+            &voxtral_bf16_bytes(&[1., -1.5, pad]),
+        )
+        .unwrap();
+        native
+            .run(&[("hidden_states", &hidden), ("attention_mask", &mask)])
+            .unwrap()
+    };
+    let a = run(31.);
+    let b = run(-63.);
+    assert_eq!(a[0].shape, [1, 3, 1]);
+    assert_eq!(a[0].as_bytes(), b[0].as_bytes());
+    let round = |x| half::bf16::from_f32(x).to_f32();
+    let expected = [0.75f32, 0., -0.125].map(|x| {
+        let y = round((x - 0.375) * 1.5 / (4f32 + 1e-5).sqrt() + 0.25);
+        let z = round(y / (1. + (-y).exp()));
+        round(-2. * z + 0.25)
+    });
+    assert_eq!(a[0].as_bytes(), voxtral_bf16_bytes(&expected));
+}
+
+#[test]
 fn cohere_asr_v2_subsampler_preserves_bf16_and_masks_each_stage() {
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({

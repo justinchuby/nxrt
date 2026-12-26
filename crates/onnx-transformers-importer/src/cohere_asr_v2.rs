@@ -9,6 +9,7 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
+    models::conformer_convolution::{AffineConv1d, ConformerConvolution},
     models::mel_subsample::{DepthwiseMelStage, DepthwiseMelSubsample},
     nn::{Activation, Linear},
 };
@@ -38,6 +39,129 @@ struct Encoder {
     subsampler_hidden_act: Option<String>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+    num_hidden_layers: Option<NonZeroUsize>,
+    conv_kernel_size: Option<NonZeroUsize>,
+    convolution_bias: Option<bool>,
+    hidden_act: Option<String>,
+}
+
+impl Config {
+    fn read(directory: &Path) -> Result<Self> {
+        let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+        ensure!(
+            resolver::checkpoint_identity(&bytes)?.model_type == "cohere_asr_v2",
+            "Cohere ASR v2 encoder requires the original cohere_asr_v2 parent config"
+        );
+        let cfg: Self =
+            serde_json::from_slice(&bytes).context("read original Cohere ASR v2 encoder config")?;
+        ensure!(
+            cfg.encoder_config.model_type == "cohere_asr_v2_encoder",
+            "Cohere ASR v2 parent must declare the original cohere_asr_v2_encoder"
+        );
+        Ok(cfg)
+    }
+
+    fn dtype(&self) -> Result<Option<DataType>> {
+        Ok(declared_dtype(
+            self.encoder_config.dtype.as_deref(),
+            self.encoder_config.torch_dtype.as_deref(),
+        )?
+        .or(declared_dtype(
+            self.dtype.as_deref(),
+            self.torch_dtype.as_deref(),
+        )?))
+    }
+}
+
+/// Import one Conformer convolution branch from the original parent.
+/// The caller supplies the branch's already normalized states and a valid-row mask.
+pub fn import_cohere_asr_v2_convolution_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Cohere ASR v2 convolution does not take a context_limit"
+    );
+    let cfg = Config::read(directory)?;
+    let enc = &cfg.encoder_config;
+    let depth = enc
+        .num_hidden_layers
+        .context("Cohere ASR v2 convolution requires encoder_config.num_hidden_layers")?
+        .get();
+    ensure!(
+        layer < depth,
+        "Cohere ASR v2 convolution layer {layer} is outside encoder depth {depth}"
+    );
+    let kernel = enc
+        .conv_kernel_size
+        .context("Cohere ASR v2 convolution requires encoder_config.conv_kernel_size")?
+        .get();
+    let activation = match enc.hidden_act.as_deref().unwrap_or("silu") {
+        "silu" | "swish" => Activation::Silu,
+        other => anyhow::bail!(
+            "unsupported Cohere ASR v2 Conformer activation {other:?}; restore the original SiLU configuration"
+        ),
+    };
+    let width = enc.hidden_size.get();
+    let expanded = width
+        .checked_mul(2)
+        .context("Cohere ASR v2 convolution expansion width overflow")?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let name = format!("encoder.layers.{layer}.conv.");
+    let mut roles = Roles::in_namespace(&source, &name, "pointwise_conv1.weight", cfg.dtype()?)?;
+    let mut conv = |role: &str, shape: [usize; 3]| -> Result<_> {
+        Ok(AffineConv1d {
+            weight: roles.take_parameter(&format!("{role}.weight"), &shape)?,
+            bias: enc
+                .convolution_bias
+                .unwrap_or(true)
+                .then(|| roles.take_parameter(&format!("{role}.bias"), &[shape[0]]))
+                .transpose()?,
+        })
+    };
+    let (expand, depthwise, project) = (
+        conv("pointwise_conv1", [expanded, width, 1])?,
+        conv("depthwise_conv", [width, 1, kernel])?,
+        conv("pointwise_conv2", [width, width, 1])?,
+    );
+    let mut batch_norm = |role: &str| roles.take_parameter(&format!("batch_norm.{role}"), &[width]);
+    let normalization = [
+        batch_norm("weight")?,
+        batch_norm("bias")?,
+        batch_norm("running_mean")?,
+        batch_norm("running_var")?,
+    ];
+    if let Some(counter) = roles.source.remove("batch_norm.num_batches_tracked") {
+        ensure!(
+            counter.dtype == DataType::Int64 && counter.shape.is_empty(),
+            "Cohere ASR v2 {name}batch_norm.num_batches_tracked must be an original Int64 scalar"
+        );
+    }
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected original Cohere ASR v2 convolution tensor in {name}: {:?}",
+        roles.source.keys().next()
+    );
+    let graph = ConformerConvolution {
+        expand,
+        depthwise,
+        project,
+        normalization,
+        activation,
+        dtype: roles.dtype,
+    }
+    .build(options.graph_limits)
+    .context("build Cohere ASR v2 Conformer convolution")?;
+    let (artifact, weights) = bind_component(
+        "cohere_asr_v2_convolution",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok((artifact.into_parts().0, weights))
 }
 
 /// Import the parent checkpoint's mel subsampler, before the encoder blocks.
@@ -52,23 +176,14 @@ pub fn import_cohere_asr_v2_subsampler_checkpoint(
         options.context_limit.is_none(),
         "Cohere ASR v2 mel subsampling does not take a context_limit"
     );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == "cohere_asr_v2",
-        "Cohere ASR v2 subsampler requires the original cohere_asr_v2 parent config"
-    );
-    let cfg: Config =
-        serde_json::from_slice(&bytes).context("read original Cohere ASR v2 subsampler config")?;
-    let enc = cfg.encoder_config;
+    let cfg = Config::read(directory)?;
+    let enc = &cfg.encoder_config;
     let factor = enc.subsampling_factor.get();
     let channels = enc.subsampling_conv_channels.get();
     let kernel = enc.subsampling_conv_kernel_size.get();
     let stride = enc.subsampling_conv_stride;
     ensure!(
-        enc.model_type == "cohere_asr_v2_encoder"
-            && factor >= 2
-            && factor.is_power_of_two()
-            && kernel % 2 == 1,
+        factor >= 2 && factor.is_power_of_two() && kernel % 2 == 1,
         "Cohere ASR v2 subsampler requires the original encoder with a power-of-two factor >= 2 and an odd kernel"
     );
     let count = factor.ilog2();
@@ -88,9 +203,7 @@ pub fn import_cohere_asr_v2_subsampler_checkpoint(
             "unsupported Cohere ASR v2 subsampler activation {other:?}; use the original SiLU configuration"
         ),
     };
-    let declared = declared_dtype(enc.dtype.as_deref(), enc.torch_dtype.as_deref())?.or(
-        declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?,
-    );
+    let declared = cfg.dtype()?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut roles = Roles::in_namespace(&source, "encoder.pre_encode.", "conv.0.weight", declared)?;
     let dtype = roles.dtype;

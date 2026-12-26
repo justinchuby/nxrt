@@ -702,6 +702,10 @@ the original Cohere Transcribe 2.0 parent. Pass checkpoint-dtype
 right-padding `attention_mask` shaped `[batch, frames]`. The graph returns
 subsampled `hidden_states` and `output_attention_mask`. The encoder blocks,
 waveform preprocessing, and text decoder are separate.
+`import_cohere_asr_v2_convolution_checkpoint` imports a selected encoder
+layer's convolution branch. Pass already normalized checkpoint-dtype
+`hidden_states` `[batch, frames, hidden]` and a Boolean valid-row mask
+`[batch, frames]`. The result is `convolution_output` before residual addition.
 
 `import_image_feature_checkpoint` accepts standalone Float32
 `InternVLVisionModel` checkpoints at their configured square image resolution.
