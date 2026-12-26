@@ -23,6 +23,7 @@ mod block;
 mod embedding;
 mod encoder;
 mod positions;
+mod text;
 mod tokenizer;
 pub use block::import_ovis25_vision_block_checkpoint;
 pub use embedding::{Ovis25VisualEmbeddingInput, import_ovis25_visual_embedding_checkpoint};
@@ -32,6 +33,7 @@ pub use encoder::{
 pub use positions::{
     ImportedOvis25Positions, Ovis25PositionInputs, import_ovis25_positions_checkpoint,
 };
+pub use text::{ImportedOvis25Text, import_ovis25_text_checkpoint};
 pub use tokenizer::import_ovis25_visual_tokenizer_checkpoint;
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("ovis2_5")
@@ -44,6 +46,7 @@ struct Parent {
     auto_map: Option<PublishedMap>,
     vit_config: Vision,
     hidden_size: Option<NonZeroUsize>,
+    llm_config: Option<serde_json::Value>,
     visual_vocab_size: Option<NonZeroUsize>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
