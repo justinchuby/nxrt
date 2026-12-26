@@ -16,25 +16,42 @@ pub struct VideoPatchProjection {
 impl VideoPatchProjection {
     /// Interpret a biasless Conv3d kernel as one projection per complete patch.
     pub fn new(weight: Parameter) -> Result<Self> {
+        Self::from_kernel(weight, 5)
+    }
+
+    /// Interpret a biasless Conv2d kernel as one projection per complete patch.
+    pub fn spatial(weight: Parameter) -> Result<Self> {
+        Self::from_kernel(weight, 4)
+    }
+
+    fn from_kernel(weight: Parameter, rank: usize) -> Result<Self> {
         let mut binding = weight.binding().clone();
-        let [output, channels, time, height, width] = *binding.storage_shape.as_slice() else {
+        let [output, patch @ ..] = binding.storage_shape.as_slice() else {
             return Err(invalid(
-                "video patch projection requires original [out, channels, time, height, width] weights",
+                "patch projection requires a nonempty original convolution weight",
             ));
         };
+        if binding.storage_shape.len() != rank {
+            return Err(invalid(format!(
+                "patch projection needs rank {rank} original convolution weights, got {:?}",
+                binding.storage_shape
+            )));
+        }
+        let output = *output;
         dim(output)?;
-        let patch_width = [channels, time, height, width]
-            .into_iter()
+        let patch_width = patch
+            .iter()
+            .copied()
             .try_fold(1usize, usize::checked_mul)
             .filter(|&n| dim(n).is_ok())
-            .ok_or_else(|| invalid("video patch width must be positive and fit Int64"))?;
+            .ok_or_else(|| invalid("patch width must be positive and fit Int64"))?;
         let dtype = binding.storage_dtype;
         if !matches!(dtype, F32 | DataType::BFloat16)
             || binding.logical_shape != binding.storage_shape
             || binding.packed_format.is_some()
         {
             return Err(invalid(
-                "video patch projection requires unmodified Float32 or BFloat16 Conv3d weights",
+                "patch projection requires unmodified Float32 or BFloat16 convolution weights",
             ));
         }
         binding.logical_shape = vec![output, patch_width];
