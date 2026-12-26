@@ -809,6 +809,8 @@ vocabulary readout. Feed the embedding graph's Float32 `inputs_embeds`,
 `position_ids`, and each layer's prior KV. For the published 45-layer model,
 set `ImportOptions.graph_limits.max_nodes` to at least 600,000 to allow the
 unrolled expert dispatch. The optional proposal layers are not imported.
+Use unpadded, contiguous token chunks: causal and sliding visibility follow
+KV append order, and the decoder does not accept a padding mask.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as
