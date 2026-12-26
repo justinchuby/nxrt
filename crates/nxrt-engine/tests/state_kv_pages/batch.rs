@@ -559,7 +559,6 @@ fn invalid_late_masks_release_all_writers_before_dispatch() -> anyhow::Result<()
         &[("a", valid), ("q", valid)],
         &[("a", valid), ("b", &[1])],
         &[("a", valid), ("b", &[1, 0, 0])],
-        &[("a", valid), ("b", &[0, 0])],
         &[("a", valid), ("b", &[1, 2])],
     ] {
         let bad = KvRowInputs { rows: &rows, masks };

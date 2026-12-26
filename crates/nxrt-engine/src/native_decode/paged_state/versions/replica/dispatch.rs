@@ -348,11 +348,20 @@ impl RowReader {
                 }
                 let (live, padding) =
                     mask[i * capacity..(i + 1) * capacity].split_at_mut(row.prefix() + 1);
-                if let Some(visible) = query.visibility {
-                    live.copy_from_slice(visible);
+                // This tensor reader has an explicit one-row mask ABI.
+                // Intersect the rule with the supplied mask before padding.
+                let (lo, hi) = nxrt_ep_api::attention_window::AttentionWindow::kv_range(
+                    query.visibility,
+                    live.len(),
+                    1,
+                );
+                live[..lo].fill(0);
+                if let Some(visible) = query.mask {
+                    live[lo..hi].copy_from_slice(&visible[lo..hi]);
                 } else {
-                    live.fill(1);
+                    live[lo..hi].fill(1);
                 }
+                live[hi..].fill(0);
                 padding.fill(0);
             }
             let result;

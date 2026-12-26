@@ -146,7 +146,8 @@ impl ExecutionProvider for Mock {
 
 impl StateCompiler<KvRowRegion> for Mock {
     fn probe(&self, region: &KvRowRegion) -> StateSupport {
-        if region.mask_inputs() != 0 {
+        if region.mask_inputs() != 0 || region.visibilities().any(|rule| rule != Default::default())
+        {
             StateSupport::Decline("only unrestricted reads supported")
         } else if matches!(self.fault, Fault::Decline) {
             StateSupport::Decline("unavailable row profile")
@@ -208,6 +209,23 @@ fn one_masked_reader_requires_whole_region_support() -> anyhow::Result<()> {
         "only unrestricted reads supported"
     );
     let selected = StateProgram::select(proof(), &[&ep, &cpu])?;
+    assert_eq!(selected.program.unwrap().provider(), cpu.name());
+
+    let (mut native, input) = super::native::reload()?;
+    let reader = native.value(native.outputs()[1]).producer().unwrap();
+    native
+        .node_mut(reader)
+        .attributes_mut()
+        .insert("left_window_size".into(), nxrt_ir::Attribute::Int(0));
+    let region = KvRowRegion::native(&native, input)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    assert_eq!(region.mask_inputs(), 0);
+    let selected = StateProgram::select(region, &[&ep, &cpu])?;
+    assert_eq!(
+        selected.declines[0].reason,
+        "only unrestricted reads supported"
+    );
     assert_eq!(selected.program.unwrap().provider(), cpu.name());
     Ok(())
 }

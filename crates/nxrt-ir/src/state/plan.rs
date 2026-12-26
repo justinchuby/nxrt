@@ -695,6 +695,7 @@ impl KvPlan {
                     query,
                     mask,
                     output,
+                    ..
                 } => {
                     let (_, k, v) = versions[state.index()];
                     let q = facts[&query];
@@ -728,12 +729,10 @@ impl KvPlan {
                                     .into_iter()
                                     .try_fold(1usize, |n, v| n.checked_mul(v?))
                                     != Some(mask.len())
-                                || mask
-                                    .chunks_exact(width)
-                                    .any(|row| !row.contains(&1) || row.iter().any(|&x| x > 1))
+                                || mask.iter().any(|&x| x > 1)
                             {
                                 return Err(error(format!(
-                                    "KVAttention mask {name:?} ({id:?}) requires Boolean [B,1,U,L] with L={width}, got {} bytes. Supply 0 or 1 with at least one visible key per row",
+                                    "KVAttention mask {name:?} ({id:?}) requires Boolean [B,1,U,L] with L={width}, got {} bytes. Supply only 0 or 1",
                                     mask.len()
                                 )));
                             }

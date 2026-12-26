@@ -203,12 +203,12 @@ fn preflight_late_failure_and_cancel_leave_both_slots_unchanged() -> anyhow::Res
         let mut bound = s.bind_slots(&SLOTS)?;
         let base = head.pin()?;
         let mut bad = inputs(1, 1)?;
-        bad[4] = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 1], &[0])?;
+        bad[4] = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 1], &[2])?;
         let err = bound
             .stage(head.reserve(base.version())?, &feeds(&bad))
             .err()
             .unwrap();
-        assert!(err.to_string().contains("visible key"), "{err}");
+        assert!(err.to_string().contains("0 or 1"), "{err}");
         assert_eq!(counts.calls(), (2, 0, 0));
         let ticket = head.reserve(base.version())?;
         let receipt = ticket.receipt();
