@@ -312,9 +312,9 @@ impl FusedAttentionKernel {
             return Err(EpError::KernelFailed("FusedAttention score K needs rank >=2 with matching strides; provide a complete matrix view".into()));
         }
         let rank = k.shape.len();
-        let mut shape = smallvec::SmallVec::<[usize; 8]>::from_slice(k.shape);
+        let mut shape = smallvec::SmallVec::<usize, 8>::from(k.shape);
         shape.swap(rank - 2, rank - 1);
-        let mut strides = smallvec::SmallVec::<[i64; 8]>::from_slice(k.strides);
+        let mut strides = smallvec::SmallVec::<i64, 8>::from(k.strides);
         strides.swap(rank - 2, rank - 1);
         let kt = TensorView::new(k.data, k.dtype, &shape, &strides, k.device)
             .with_byte_offset(k.byte_offset);

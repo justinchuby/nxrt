@@ -416,7 +416,7 @@ impl<'view, 'storage, T: Copy> StorageRead<'view, 'storage, T> {
                 consume(index, unsafe { origin.add(index).read_unaligned() })?;
             }
         } else {
-            let mut coordinates = smallvec::SmallVec::<[usize; 8]>::new();
+            let mut coordinates = smallvec::SmallVec::<usize, 8>::new();
             coordinates.resize(self.view.shape.len(), 0);
             for index in 0..self.count {
                 let offset = elem_offset(self.view.strides, &coordinates);

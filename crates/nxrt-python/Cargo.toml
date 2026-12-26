@@ -35,7 +35,7 @@ nxrt-engine = { workspace = true, optional = true }
 nxrt-tracer = { workspace = true, optional = true }
 
 [dependencies.pyo3]
-version = "0.29"
+version = "0.30"
 # ABI choice belongs to the wheel build, not this unconditional dependency.
 # pyproject.toml requests abi3-py310; a separate free-threaded build requests
 # abi3t-py315. Normal Cargo tests can link the active interpreter without the

@@ -11,7 +11,7 @@ publish = false
 completion-test-probe = []
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.build-dependencies]
-bindgen = "0.72"
+bindgen = "0.73"
 cc = "1"
 
 [lints]

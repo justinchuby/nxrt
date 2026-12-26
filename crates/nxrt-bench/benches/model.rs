@@ -1,8 +1,7 @@
-use criterion::{
-    BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
-};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use nxrt_bench::fixture_path;
 use nxrt_engine::{Engine, EngineConfig, GeneratePrompt, GenerateRequest};
+use std::hint::black_box;
 
 fn request(prompt: impl Into<GeneratePrompt>, max_new_tokens: usize) -> GenerateRequest {
     let mut request = GenerateRequest::new(prompt);

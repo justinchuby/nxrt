@@ -16,6 +16,8 @@ that filename for the maintained package's own source manifest.
 
 The audited compiler changes:
 
+- Use the referencing 0.67 registry builder with an owned root resource and the optional caller-supplied retriever. Resolve references relative to the active resource URI.
+
 - Object-key lexemes recognize legal JSON quoting consistently and reuse those
   lexemes for known-name exclusion from pattern/additional properties. Raw
   spelling is retained; schemas and model-specific text are not rewritten.

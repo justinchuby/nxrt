@@ -209,7 +209,7 @@ impl ResidentFeedbackSession {
         &self,
         base: &'a ResidentState,
         feeds: &[&'a PluginDeviceTensor],
-    ) -> Result<smallvec::SmallVec<[&'a PluginDeviceTensor; 8]>> {
+    ) -> Result<smallvec::SmallVec<&'a PluginDeviceTensor, 8>> {
         self.check(base)?;
         let expected = self.layout.inputs.len() - base.values.len();
         if feeds.len() != expected {

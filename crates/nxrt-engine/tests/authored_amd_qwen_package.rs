@@ -24,7 +24,7 @@ fn export_original_qwen_as_authored_engine_package() -> Result<()> {
         )?);
     let tokenizer = std::fs::read(root.join("tokenizer.json"))?;
     assert_eq!(
-        format!("{:x}", Sha256::digest(&tokenizer)),
+        hex::encode(Sha256::digest(&tokenizer)),
         "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
         "use the Qwen tokenizer revision in the authored AMD qualification recipe"
     );

@@ -2413,7 +2413,7 @@ unsafe fn prepare_workspace<'k>(
                 .workspace_requirement(metadata, outputs)
                 .map_err(|e| format!("{node_label}: workspace_requirement failed: {e}"))
         })?;
-    let metadata: smallvec::SmallVec<[TensorMetadata<'_>; 16]> = inputs
+    let metadata: smallvec::SmallVec<TensorMetadata<'_>, 16> = inputs
         .iter()
         .map(|view| TensorMetadata::new(view.dtype, view.shape, !view.is_absent()))
         .collect();

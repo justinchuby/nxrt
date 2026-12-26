@@ -294,11 +294,11 @@ impl RoutedProgram for RoutedMoe<SoftmaxFirst> {
         context: nxrt_ep_api::resources::KernelExecutionContext<'_>,
         driver: &mut dyn RoutedDriver,
     ) -> Result<()> {
-        let metadata: smallvec::SmallVec<[_; 8]> = inputs
+        let metadata: smallvec::SmallVec<_, 8> = inputs
             .iter()
             .map(|v| TensorMetadata::new(v.dtype, v.shape, !v.is_absent()))
             .collect();
-        let facts: smallvec::SmallVec<[_; 1]> =
+        let facts: smallvec::SmallVec<_, 1> =
             outputs.iter().map(OutputMetadata::from_view).collect();
         let g = Geometry::new(self, &metadata, &facts)?;
         if g.tokens == 0 {

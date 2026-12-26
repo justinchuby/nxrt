@@ -54,7 +54,7 @@ pub use selected::NativeGraphCompiler;
 use selected::{HostArenaTicket, test_build as session_build};
 pub use workspace::{WorkspaceBounds, WorkspacePreparationReport};
 
-pub type DeviceBindingOutputs = smallvec::SmallVec<[Option<Tensor>; 16]>;
+pub type DeviceBindingOutputs = smallvec::SmallVec<Option<Tensor>, 16>;
 
 /// Which selected-executor container holds the allocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

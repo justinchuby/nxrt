@@ -52,6 +52,7 @@ prost = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+hex.workspace = true
 # Direct kernel fixtures only. Hosts discover the provider at runtime.
 nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.9", default-features = false }
 nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }

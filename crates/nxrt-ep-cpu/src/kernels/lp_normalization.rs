@@ -500,11 +500,11 @@ impl LpNormalizationKernel {
         let metadata = inputs
             .iter()
             .map(|x| TensorMetadata::new(x.dtype, x.shape, !x.is_absent()))
-            .collect::<smallvec::SmallVec<[_; 1]>>();
+            .collect::<smallvec::SmallVec<_, 1>>();
         let facts = outputs
             .iter()
             .map(OutputMetadata::from_view)
-            .collect::<smallvec::SmallVec<[_; 1]>>();
+            .collect::<smallvec::SmallVec<_, 1>>();
         let geometry = self.geometry(&metadata, &facts)?;
         crate::dtype::validate_f32_widen_input("LpNormalization", &inputs[0]).map_err(|e| {
             EpError::KernelFailed(format!(

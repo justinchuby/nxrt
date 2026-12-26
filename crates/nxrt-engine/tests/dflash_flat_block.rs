@@ -21,7 +21,7 @@ use nxrt_engine::{
     package_execution_error,
 };
 use rand::rngs::StdRng;
-use rand::{Rng as _, SeedableRng as _};
+use rand::{RngExt as _, SeedableRng as _};
 
 const TARGET: &str = r#"
 ir_version: 8

@@ -18,7 +18,7 @@ ort-bridge = ["dep:libloading", "dep:nxrt-api"]
 staged-kv-tail-test-probe = []
 
 [dependencies]
-getrandom = "0.3"
+getrandom = "0.4"
 nxrt-cost-model = { workspace = true }
 nxrt-memory-api = { workspace = true }
 nxrt-memory-governor = { workspace = true }

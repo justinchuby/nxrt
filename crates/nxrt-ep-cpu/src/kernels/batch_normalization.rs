@@ -672,11 +672,11 @@ impl BatchNormalization {
         let metadata = inputs
             .iter()
             .map(|x| TensorMetadata::new(x.dtype, x.shape, !x.is_absent()))
-            .collect::<smallvec::SmallVec<[_; 5]>>();
+            .collect::<smallvec::SmallVec<_, 5>>();
         let facts = outputs
             .iter()
             .map(OutputMetadata::from_view)
-            .collect::<smallvec::SmallVec<[_; 1]>>();
+            .collect::<smallvec::SmallVec<_, 1>>();
         let geometry = Geometry::new(&metadata, &facts)?;
         validate_f32_widen_input(OP, &inputs[0])
             .map_err(|e| fail(format!("invalid X: {e}; bind valid floating Host input")))?;

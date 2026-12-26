@@ -50,7 +50,7 @@ impl SchemaAuthority {
 
 fn verify_authority(authority: &str) -> Result<(), SchemaAuthorityError> {
     let authority = canonical_line_endings(authority);
-    let actual = format!("{:x}", Sha256::digest(authority.as_bytes()));
+    let actual = hex::encode(Sha256::digest(authority.as_bytes()));
     if actual != AUTHORITY_SHA256 {
         return Err(SchemaAuthorityError::Digest {
             expected: AUTHORITY_SHA256,

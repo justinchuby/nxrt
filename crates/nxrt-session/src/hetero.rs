@@ -7706,7 +7706,7 @@ impl SessionPlan {
         }
 
         let mut copies = HashSet::new();
-        let mut native = smallvec::SmallVec::<[Executor; 1]>::with_capacity(
+        let mut native = smallvec::SmallVec::<Executor, 1>::with_capacity(
             plan.partitions.len().saturating_sub(device_kernels.len()),
         );
         let mut steps = Vec::with_capacity(plan.partitions.len());
@@ -7879,7 +7879,7 @@ impl RegionRouting {
     /// fresh generation, its private compiler products and its own workspace.
     pub(crate) fn verify_context(&self, native_count: usize) -> Result<SessionPlan> {
         let program = &self.program;
-        let mut native = smallvec::SmallVec::<[Executor; 1]>::with_capacity(native_count);
+        let mut native = smallvec::SmallVec::<Executor, 1>::with_capacity(native_count);
         let mut host_preparation = None;
         for (partition, part, index) in program.native_steps() {
             let provider = &program.providers[&partition.ep];
@@ -8286,8 +8286,8 @@ impl RegionRouting {
         }
         batch.before_consumer(&consumer)?;
         let output_values = &part.output_values;
-        let mut normal_inputs = smallvec::SmallVec::<[(&str, RegionFeed<'_>); 4]>::new();
-        let mut loans = smallvec::SmallVec::<[(&str, crate::HostTensorRef<'_>); 4]>::new();
+        let mut normal_inputs = smallvec::SmallVec::<(&str, RegionFeed<'_>), 4>::new();
+        let mut loans = smallvec::SmallVec::<(&str, crate::HostTensorRef<'_>), 4>::new();
         for RegionInput {
             value,
             name,
@@ -8367,7 +8367,7 @@ impl RegionRouting {
             batch.outputs.push((slot, value, resident));
         }
 
-        let mut buffers = smallvec::SmallVec::<[RegionBuffer<'_>; 4]>::new();
+        let mut buffers = smallvec::SmallVec::<RegionBuffer<'_>, 4>::new();
         for RegionInput {
             value,
             name,

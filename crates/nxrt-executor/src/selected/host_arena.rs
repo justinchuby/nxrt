@@ -110,7 +110,7 @@ struct HostArenaStorage {
     scratch_input_views: ParkedViewVec<TensorView<'static>>,
     scratch_output_views: ParkedViewVec<TensorMut<'static>>,
     scratch_output_shapes: Vec<Vec<usize>>,
-    scratch_output_strides: Vec<SmallVec<[i64; 6]>>,
+    scratch_output_strides: Vec<SmallVec<i64, 6>>,
     scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
     port_storage: PortStorage,
     scratch_resolved_shapes: FastMap<ValueId, Vec<usize>>,
@@ -792,7 +792,7 @@ impl HostArenaTicket {
         funding: &ResourceFunding,
         maximum_runs: usize,
     ) -> Result<Self> {
-        let mut pending = smallvec::SmallVec::<[HostArenaOwner; 1]>::new();
+        let mut pending = smallvec::SmallVec::<HostArenaOwner, 1>::new();
         let mut permit = None;
         for region in regions.iter_mut() {
             let frame = region.prepare_host_arena(funding, maximum_runs, &mut permit)?;

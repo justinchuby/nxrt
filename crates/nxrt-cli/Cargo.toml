@@ -95,10 +95,10 @@ zip = { version = "9.0.5", default-features = false }
 # nix is already in the dependency tree via ctrlc; no version bump needed.
 # Features: "term" for nix::pty::openpty, "fs" for nix::unistd::dup,
 #            "poll" for nix::poll::poll (used for read timeouts in drain_pty_master).
-nix = { version = "0.31", default-features = false, features = ["term", "fs", "poll"] }
+nix = { version = "0.32", default-features = false, features = ["term", "fs", "poll"] }
 
 [dependencies.pyo3]
-version = "0.29"
+version = "0.30"
 # `abi3-py310` builds against the limited API (a single cp310-abi3 module usable
 # on standard CPython 3.10+).
 features = ["abi3-py310"]

@@ -36,8 +36,8 @@ struct Group {
 struct Operands<'a> {
     past: &'a StateValue,
     history: KvHistory,
-    rows: SmallVec<[(&'a str, &'a [f32]); 4]>,
-    masks: SmallVec<[(&'a str, KvRowMask<'a>); 1]>,
+    rows: SmallVec<(&'a str, &'a [f32]), 4>,
+    masks: SmallVec<(&'a str, KvRowMask<'a>), 1>,
 }
 
 impl Group {
@@ -268,13 +268,13 @@ impl Rows {
             let args = groups
                 .iter()
                 .map(|g| g.prepare(feeds, states, &computed, count))
-                .collect::<Result<SmallVec<[_; 1]>>>()?;
+                .collect::<Result<SmallVec<_, 1>>>()?;
             let ready = groups
                 .iter()
                 .zip(&args)
                 .map(|(g, args)| Ok((g, args.past, g.bind(args, count)?)))
-                .collect::<Result<SmallVec<[_; 1]>>>()?;
-            let mut pending = SmallVec::<[(_, _); 2]>::new();
+                .collect::<Result<SmallVec<_, 1>>>()?;
+            let mut pending = SmallVec::<(_, _), 2>::new();
             for (group, past, bound) in ready {
                 let wiring = &group.wiring;
                 let (next, contexts) = past.dispatch_rows(

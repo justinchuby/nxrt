@@ -773,7 +773,7 @@ fn bank_manifest(files: &Files) -> Result<Value> {
         if tensor.data_location != 1 || !tensor.raw_data.is_empty() {
             return Err(reject("bank must remain a true external initializer"));
         }
-        banks.push(json!({"name":tensor.name,"dtype":tensor.data_type,"shape":tensor.dims,"location":location,"view_offset":offset,"view_bytes":length,"file_bytes":payload.len(),"file_sha256":format!("{:x}",Sha256::digest(&payload)),"view_sha256":format!("{:x}",Sha256::digest(view))}));
+        banks.push(json!({"name":tensor.name,"dtype":tensor.data_type,"shape":tensor.dims,"location":location,"view_offset":offset,"view_bytes":length,"file_bytes":payload.len(),"file_sha256":hex::encode(Sha256::digest(&payload)),"view_sha256":hex::encode(Sha256::digest(view))}));
     }
     if banks.len() != 6 {
         return Err(reject(

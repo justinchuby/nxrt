@@ -16,8 +16,8 @@ prost = { workspace = true }
 
 [build-dependencies]
 prost = { workspace = true }
-prost-build = "0.13"
-protox = "0.7"
+prost-build = "0.14"
+protox = "0.10"
 
 [dev-dependencies]
 nxrt-einsum-conformance = { workspace = true }

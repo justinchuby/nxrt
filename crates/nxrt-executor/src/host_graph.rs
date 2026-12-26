@@ -168,7 +168,7 @@ impl<E: ScopedHostGraph> NativeGraphKernel<E> {
         &'a self,
         values: &'a [TensorView<'_>],
         output_slots: usize,
-    ) -> nxrt_ep_api::Result<SmallVec<[(&'a str, HostTensorRef<'a>); 8]>> {
+    ) -> nxrt_ep_api::Result<SmallVec<(&'a str, HostTensorRef<'a>), 8>> {
         if values.len() != self.input_slots || output_slots != self.output_slots {
             return Err(EpError::KernelFailed(format!(
                 "native graph expected {} input and {} output slots, got {} and {}; preserve the compiled ONNX boundary",
@@ -178,7 +178,7 @@ impl<E: ScopedHostGraph> NativeGraphKernel<E> {
                 output_slots
             )));
         }
-        let mut inputs: SmallVec<[(&str, HostTensorRef<'_>); 8]> = SmallVec::new();
+        let mut inputs: SmallVec<(&str, HostTensorRef<'_>), 8> = SmallVec::new();
         for (name, slot) in &self.inputs {
             let value = &values[*slot];
             if !value.device.is_host_accessible() || !value.is_contiguous() {
