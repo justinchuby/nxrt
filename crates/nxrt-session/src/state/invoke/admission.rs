@@ -45,6 +45,7 @@ type PortNames<'a> = HashMap<ValueId, Option<&'a str>>;
 fn ports(
     graph: &Graph,
     ids: &[ValueId],
+    schema: &state::NativeSchema,
     aliases: &PortNames<'_>,
     resolve: impl Fn(ValueId) -> Option<(NativeStateVersion, StateRequirements)>,
 ) -> Result<Vec<InvocationPort>> {
@@ -99,6 +100,12 @@ fn ports(
                 name,
                 kind,
                 lineage,
+                append: schema.bundle_append(id).map(|a| {
+                    (
+                        a.axis,
+                        graph.value(a.step).name.clone().expect("named public step"),
+                    )
+                }),
             })
         })
         .collect()
@@ -289,8 +296,8 @@ impl InvocationSession {
             Some((v, specs[&v.root].clone()))
         };
         Ok((
-            ports(graph, graph.inputs(), aliases, resolve)?,
-            ports(graph, graph.outputs(), aliases, resolve)?,
+            ports(graph, graph.inputs(), schema, aliases, resolve)?,
+            ports(graph, graph.outputs(), schema, aliases, resolve)?,
         ))
     }
 }

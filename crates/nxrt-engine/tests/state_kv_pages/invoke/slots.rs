@@ -453,3 +453,6 @@ mod sequence;
 
 #[path = "slots/portable.rs"]
 mod portable;
+
+#[path = "slots/coordinates.rs"]
+mod coordinates;

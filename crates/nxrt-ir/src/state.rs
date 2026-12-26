@@ -4,7 +4,7 @@ use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, TypeProto, ValueId, o
 use std::collections::{HashMap, HashSet};
 mod bundle;
 mod tensor_loop;
-pub use bundle::{BundleField, BundleOp, BundleSpec, bundle_type};
+pub use bundle::{BundleAppend, BundleField, BundleOp, BundleSpec, bundle_type};
 pub use tensor_loop::validate_tensor_loop_body;
 mod conv;
 mod effects;

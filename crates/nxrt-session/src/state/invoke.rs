@@ -63,6 +63,7 @@ pub struct InvocationPort {
     pub kind: InvocationType,
     id: ValueId,
     lineage: Option<NativeStateVersion>,
+    append: Option<(usize, String)>,
 }
 
 #[derive(Default)]
