@@ -4,7 +4,7 @@ use nxrt_session::{
     state::{BundleOwner, InvocationSession, StateHandle, StateValue},
 };
 use onnx_transformers_importer::{
-    import_sam3_tracker_frame_writer_checkpoint,
+    ImportedSam3TrackerVideoComponents, import_sam3_tracker_video_components,
     import_sam3_tracker_video_override_pointer_gate_checkpoint,
 };
 
@@ -182,9 +182,27 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         "tracker_config": config,
     });
     write_checkpoint(&path, &config, &tensors, true);
-    let parent_vision =
-        import_sam3_tracker_video_vision_checkpoint(&path, admission.clone(), options)
-            .unwrap_or_else(|e| panic!("{e:#}"));
+    let ImportedSam3TrackerVideoComponents {
+        vision: parent_vision,
+        initial_masks: initial,
+        propagation_masks: masks,
+        readout,
+        predicted_memory: entry,
+        attention,
+        pointer_packing: packing,
+        reader,
+        writer,
+        selector,
+        ..
+    } = import_sam3_tracker_video_components(
+        &path,
+        admission.clone(),
+        3.try_into().unwrap(),
+        Sam3TrackerSparsePrompts::Points,
+        false,
+        options,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
     assert!(
         parent_vision
             .weights
@@ -197,20 +215,6 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             .named_initializer("detector_model.vision_encoder.neck.fpn_layers.0.proj2.bias")
             .is_none()
     );
-    let mode = Sam3TrackerSparsePrompts::Points;
-    let initial = import_sam3_tracker_video_initial_masks_checkpoint(
-        &path,
-        admission.clone(),
-        mode,
-        false,
-        options,
-    )
-    .unwrap();
-    let masks =
-        import_sam3_tracker_video_masks_checkpoint(&path, admission.clone(), None, false, options)
-            .unwrap();
-    let readout =
-        import_sam3_tracker_frame_readout_checkpoint(&path, admission.clone(), options).unwrap();
     let external =
         import_sam3_tracker_video_mask_override_checkpoint(&path, admission.clone(), options)
             .unwrap();
@@ -228,22 +232,8 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         options,
     )
     .unwrap();
-    let entry =
-        import_sam3_tracker_memory_entry_checkpoint(&path, admission.clone(), false, options)
-            .unwrap();
-    let attention =
-        import_sam3_tracker_memory_attention_checkpoint(&path, admission.clone(), true, options)
-            .unwrap();
-    let packing =
-        import_sam3_tracker_pointer_packing_checkpoint(&path, admission.clone(), options).unwrap();
-    let slots = 3.try_into().unwrap();
-    let reader =
-        import_sam3_tracker_frame_reader_checkpoint(&path, admission.clone(), slots, options)
-            .unwrap();
-    let writer = import_sam3_tracker_frame_writer_checkpoint(&path, slots, options).unwrap();
     assert_eq!(writer.graph.inputs().len(), 5);
     assert_eq!(writer.graph.outputs().len(), 1);
-    let selector = import_sam3_tracker_frame_selector(&path, options).unwrap();
     let mut invalid = config;
     invalid["tracker_config"]["auto_map"] = json!({"AutoModel":"custom.Tracker"});
     fs::write(path.join("config.json"), invalid.to_string()).unwrap();
