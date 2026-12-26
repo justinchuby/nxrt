@@ -30,6 +30,7 @@ impl PackedFrameProjector {
                 "packed audio projection requires complete frame groups and matching affine width",
             ));
         }
+
         let width = i64::try_from(merged)
             .map_err(|_| invalid("packed audio projection width exceeds Int64"))?;
         let x = op.reshape_to(&x, &[-1, width])?;
@@ -52,6 +53,39 @@ impl PackedFrameProjector {
         graph.output("audio_embeds", &y)?;
         graph.finish()
     }
+}
+
+/// Preserve streams and accept a dynamic number of already grouped frames.
+pub fn build_grouped_frame_projector(
+    up: Linear,
+    down: Linear,
+    activation: Activation,
+    frame_width: NonZeroUsize,
+    dtype: DataType,
+    limits: Limits,
+) -> Result<Graph> {
+    let merged = up.input_width();
+    let group = merged / frame_width.get();
+    if group == 0 || !merged.is_multiple_of(frame_width.get()) {
+        return Err(invalid(
+            "grouped audio projection requires a whole number of encoder frames per affine input",
+        ));
+    }
+    let merged = i64::try_from(merged).map_err(|_| invalid("grouped audio width exceeds Int64"))?;
+    let mlp = Mlp::new(up, down, activation)?;
+    let mut graph = GraphBuilder::new(limits);
+    let batch = graph.symbol("batch")?;
+    let groups = graph.symbol("audio_tokens")?;
+    let x = graph.input(
+        "audio_hidden_states",
+        dtype,
+        vec![batch, groups, group.into(), frame_width.get().into()],
+    )?;
+    let op = &mut graph.ops();
+    let x = op.reshape_to(&x, &[0, 0, merged])?;
+    let y = mlp.forward(op, x)?;
+    graph.output("audio_embeds", &y)?;
+    graph.finish()
 }
 
 pub enum ReadoutFrames {

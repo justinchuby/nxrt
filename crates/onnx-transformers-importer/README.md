@@ -826,6 +826,10 @@ are separate.
 audio-placeholder graph. Feed `audio_embeds` as `projected_features` in
 placeholder order; pass zero rows for text-only steps. The resulting
 `inputs_embeds` feed the decoder with ordinary positions and explicit KV.
+`import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
+readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,
+hidden]` in checkpoint dtype. It preserves streams and accepts a dynamic
+number of complete groups. The streaming encoder and its caches are separate.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as

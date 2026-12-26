@@ -1,0 +1,146 @@
+use super::{PROJECTION_KEYS, bind_projector, projector_activation, projector_prefix};
+use crate::{
+    CONFIG, ComponentArtifact, INDEX, ImportOptions, ShardIndex, bind_component,
+    config::declared_dtype, open_checkpoint_weights, read_checkpoint_metadata, resolver,
+};
+use anyhow::{Context, Result, ensure};
+use nxrt_ir::{DataType, Graph};
+use nxrt_loader::WeightStore;
+use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+use nxrt_mobius::models::mel_transformer_encoder::projector::build_grouped_frame_projector;
+use serde::Deserialize;
+use std::{num::NonZeroUsize, path::Path, sync::Arc};
+
+#[derive(Deserialize)]
+struct Config {
+    architectures: Option<Vec<String>>,
+    audio_config: Geometry,
+    text_config: Geometry,
+    downsample_factor: Option<NonZeroUsize>,
+    projector_hidden_act: Option<String>,
+    dtype: Option<String>,
+    torch_dtype: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Geometry {
+    model_type: String,
+    hidden_size: NonZeroUsize,
+    dtype: Option<String>,
+    torch_dtype: Option<String>,
+}
+
+pub struct ImportedVoxtralRealtimeProjector {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub dtype: DataType,
+    pub frames_per_token: NonZeroUsize,
+}
+
+/// Import Realtime's batch-preserving projection of complete frame groups.
+/// Feed checkpoint-dtype `audio_hidden_states` in
+/// `[streams, audio_tokens, frames_per_token, hidden]` order. This component
+/// consumes already encoded frames and has no streaming cache of its own.
+pub fn import_voxtral_realtime_projector_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedVoxtralRealtimeProjector> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Voxtral Realtime projector does not take a text context_limit"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    ensure!(
+        resolver::checkpoint_identity(&bytes)?.model_type == "voxtral_realtime",
+        "Voxtral Realtime projector requires the original voxtral_realtime parent"
+    );
+    let cfg: Config = serde_json::from_slice(&bytes)
+        .context("read Voxtral Realtime's original audio and text projection geometry")?;
+    ensure!(
+        cfg.audio_config.model_type == "voxtral_realtime_encoder"
+            && cfg.text_config.model_type == "voxtral_realtime_text"
+            && cfg
+                .architectures
+                .as_deref()
+                .is_none_or(|a| a == ["VoxtralRealtimeForConditionalGeneration"]
+                    || a == ["VoxtralRealtimeModel"]),
+        "Voxtral Realtime projector requires the original realtime encoder and text configs"
+    );
+    let group = cfg
+        .downsample_factor
+        .unwrap_or(NonZeroUsize::new(4).unwrap());
+    let hidden = cfg.audio_config.hidden_size;
+    let inner = hidden
+        .get()
+        .checked_mul(group.get())
+        .filter(|&w| i64::try_from(w).is_ok())
+        .context("Voxtral Realtime hidden_size times downsample_factor must fit Int64")?;
+    let output = cfg.text_config.hidden_size.get();
+    ensure!(
+        i64::try_from(output).is_ok(),
+        "Voxtral Realtime text width must fit Int64"
+    );
+    let dtype = declared_dtype(
+        cfg.audio_config.dtype.as_deref(),
+        cfg.audio_config.torch_dtype.as_deref(),
+    )?
+    .or(declared_dtype(
+        cfg.dtype.as_deref(),
+        cfg.torch_dtype.as_deref(),
+    )?);
+    let text_dtype = declared_dtype(
+        cfg.text_config.dtype.as_deref(),
+        cfg.text_config.torch_dtype.as_deref(),
+    )?;
+    let (source, prefix) = if directory
+        .join(INDEX)
+        .try_exists()
+        .context("inspect Voxtral Realtime SafeTensors index")?
+    {
+        let index: ShardIndex = serde_json::from_slice(&read_checkpoint_metadata(
+            directory,
+            INDEX,
+            64 * 1024 * 1024,
+        )?)
+        .context("read the original Voxtral Realtime SafeTensors index")?;
+        let prefix = projector_prefix(|key| index.weight_map.contains_key(key))?;
+        let keys = PROJECTION_KEYS.map(|key| format!("{prefix}{key}"));
+        let source = index.open_selected(
+            directory,
+            keys.iter().map(String::as_str),
+            admission.clone(),
+        )?;
+        (source, prefix)
+    } else {
+        let source = open_checkpoint_weights(directory, admission.clone())?;
+        let prefix = projector_prefix(|key| source.tensors().any(|(name, _)| name == key))?;
+        (source, prefix)
+    };
+    let (up, down, dtype) = bind_projector(&source, prefix, dtype, inner, output)?;
+    ensure!(
+        text_dtype.is_none_or(|text| text == dtype),
+        "Voxtral Realtime projector {dtype:?} disagrees with text dtype {text_dtype:?}; restore matching original configs"
+    );
+    let graph = build_grouped_frame_projector(
+        up,
+        down,
+        projector_activation(cfg.projector_hidden_act.as_deref())?,
+        hidden,
+        dtype,
+        options.graph_limits,
+    )
+    .context("build the batch-preserving Voxtral Realtime projector with ONNX opset 29")?;
+    let (artifact, weights) = bind_component(
+        "voxtral_realtime_projector",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedVoxtralRealtimeProjector {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype,
+        frames_per_token: group,
+    })
+}
