@@ -1,9 +1,9 @@
-//! Per-patch RMS normalization followed by a grouped GELU projection.
+//! Per-patch normalization followed by a grouped GELU projection.
 use super::{AxialRmsNorm, F32, dim, invalid, linear_source, round_source};
 use crate::{
     Result,
-    builder::{GraphBuilder, Limits, Module, OpBuilder, Value},
-    nn::{Activation, Linear},
+    builder::{GraphBuilder, Limits, Module, OpBuilder, Parameter, Value},
+    nn::{Activation, LayerNorm, Linear},
 };
 use nxrt_ir::{DataType, Graph};
 
@@ -11,9 +11,18 @@ pub struct AxialPatchMerger {
     pub hidden: usize,
     pub group: usize,
     pub dtype: DataType,
-    pub norm: AxialRmsNorm,
+    pub norm: PatchNorm,
     pub input: Linear,
     pub output: Linear,
+}
+
+pub enum PatchNorm {
+    Rms(AxialRmsNorm),
+    Layer {
+        scale: Parameter,
+        bias: Parameter,
+        epsilon: f32,
+    },
 }
 
 impl AxialPatchMerger {
@@ -41,8 +50,12 @@ impl AxialPatchMerger {
                 "patch merger grouped width must be positive and fit Int64",
             ));
         };
+        let scale = match &self.norm {
+            PatchNorm::Rms(norm) => &norm.weight,
+            PatchNorm::Layer { scale, .. } => scale,
+        };
         if !matches!(self.dtype, F32 | DataType::BFloat16)
-            || self.norm.weight.binding().logical_shape != [self.hidden]
+            || scale.binding().logical_shape != [self.hidden]
             || self.input.input_width() != wide as usize
             || self.output.input_width() != self.input.output_width()
         {
@@ -51,7 +64,18 @@ impl AxialPatchMerger {
             ));
         }
         let x = op.cast(&x, F32)?;
-        let x = self.norm.forward_source(op, x, self.dtype)?;
+        let x = match &self.norm {
+            PatchNorm::Rms(norm) => norm.forward_source(op, x, self.dtype)?,
+            PatchNorm::Layer {
+                scale,
+                bias,
+                epsilon,
+            } => {
+                let x = LayerNorm::new(scale.clone(), Some(bias.clone()), *epsilon, F32)?
+                    .forward(op, x)?;
+                round_source(op, x, self.dtype)?
+            }
+        };
         let x = op.reshape_to(&x, &[0, wide])?;
         let x = linear_source(op, &self.input, x, self.dtype)?;
         let x = Activation::GeluErf.forward(op, x)?;

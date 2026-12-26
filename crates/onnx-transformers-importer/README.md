@@ -700,8 +700,12 @@ perform multi-token prefill in a single invocation.
 Rice-ViT patch projection from a LLaVA OneVision 1.5 Transformers parent.
 Pass Float32 `pixel_values` rows flattened in channel/height/width order
 and arranged in processor order. `patch_embeddings` retains row order
-and checkpoint precision. CLS insertion, rotary attention and the merger
-are separate.
+and checkpoint precision. CLS insertion and rotary attention are separate.
+`import_llava_onevision15_merger_checkpoint` takes post-encoder
+`patch_hidden_states` of shape `[groups, spatial_merge_size², hidden_size]`
+in checkpoint precision and processor merge order, without CLS rows. It
+applies affine LayerNorm per patch, groups adjacent patches, and returns
+the exact-GELU projection as `pooler_output` in checkpoint precision.
 
 `import_parakeet_subsampler_checkpoint` imports the Float32 mel subsampler
 from the original Parakeet TDT parent. Pass Float32 `[batch, frames, mel_bins]`
