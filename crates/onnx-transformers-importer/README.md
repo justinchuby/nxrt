@@ -696,6 +696,13 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_cohere_compass_vision_checkpoint` composes the full Compass vision
+tower for a parent or standalone checkpoint. Feed flattened Float32
+`pixel_values` and the interpolation taps, coordinates, and frame IDs from
+`prepare_inputs`. It returns `last_hidden_state`, `pooler_output`, and
+`deepstack_features.N` in configured tap order. The graph takes prepared
+patches, not raw images, and does not run the text decoder.
+
 `import_cohere_compass_patch_stem_checkpoint` imports the biased Compass
 Conv3d stem from a North Micro Vision parent or standalone vision
 checkpoint with scalar patch geometry. Feed Float32 flattened complete
