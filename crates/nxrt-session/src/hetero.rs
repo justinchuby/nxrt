@@ -1920,6 +1920,8 @@ impl From<bool> for DeviceCoverVisit {
 pub(crate) enum PinnedDeviceHostAssignment<'a> {
     /// Pins fix every owner and there is no standalone alternative.
     Required(&'a HashMap<NodeId, EpId>),
+    /// Pins fix every owner, but a clean decline can still use compatibility.
+    FixedTrial(&'a HashMap<NodeId, EpId>),
     Trial {
         owners: &'a HashMap<NodeId, EpId>,
         order: DeviceHostTrialOrder,
@@ -1931,7 +1933,7 @@ impl PinnedDeviceHostAssignment<'_> {
         match result {
             Ok(value) => Ok(Some(value)),
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
-                if matches!(self, Self::Trial { .. }) =>
+                if !matches!(self, Self::Required(_)) =>
             {
                 tracing::trace!(%placement_summary, "declining trial Device/Host geometry");
                 Ok(None)
@@ -2053,6 +2055,9 @@ impl SessionPlan {
             PinnedDeviceHostAssignment::Required(owners) => {
                 (owners, true, DeviceHostTrialOrder::HostFirst)
             }
+            PinnedDeviceHostAssignment::FixedTrial(owners) => {
+                (owners, false, DeviceHostTrialOrder::HostFirst)
+            }
             PinnedDeviceHostAssignment::Trial { owners, order } => (owners, false, order),
         };
         if host.provider.requires_exclusive_graph_claim() {
@@ -2155,18 +2160,19 @@ impl SessionPlan {
             {
                 return Ok(None);
             }
-            if require_complete_cover
+            let refine = !raw_candidates
                 && placement.len() == graph.num_nodes()
-                && !raw_candidates
-                && let Some(budget) = budget.as_deref_mut()
-            {
-                // Required exact cuts do not spend the optional search budget.
-                // The provider may spend it on a finer cover of a declined cut.
+                && (require_complete_cover
+                    || matches!(assignment, PinnedDeviceHostAssignment::FixedTrial(_)));
+            if refine && let Some(budget) = budget.as_deref_mut() {
+                // The exact owned cuts already have one trial. Only finer
+                // alternatives spend the optional search budget.
                 return Ok(Some(plugin.pinned_device_cover_offers(
                     graph,
                     &resolver,
                     build.model_path,
                     claims,
+                    require_complete_cover,
                     budget,
                 )?));
             }
@@ -2309,10 +2315,18 @@ impl SessionPlan {
                 }
                 selected
             } else {
+                let expected_members: usize = claims.iter().map(|claim| claim.node_ids.len()).sum();
                 let Some(offers) = discover(claims, budget, raw_candidates)? else {
                     return Ok(None);
                 };
-                if !raw_candidates && !require_complete_cover && offers.len() != expected {
+                if !raw_candidates
+                    && !require_complete_cover
+                    && offers
+                        .iter()
+                        .map(|offer| offer.claim().node_ids.len())
+                        .sum::<usize>()
+                        != expected_members
+                {
                     return Ok(None);
                 }
                 offers
@@ -2435,7 +2449,8 @@ impl SessionPlan {
             return match confirm(
                 claims,
                 None,
-                require_complete_cover.then_some(remaining),
+                (!matches!(assignment, PinnedDeviceHostAssignment::Trial { .. }))
+                    .then_some(remaining),
                 false,
                 &mut confirmed_cuts,
                 &mut declined_cuts,
