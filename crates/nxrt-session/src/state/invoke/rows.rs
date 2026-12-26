@@ -12,6 +12,7 @@ pub(super) struct Rows {
     pub(super) plan: Arc<KvPlan>,
     groups: Vec<Group>,
     replacements: HashMap<ValueId, Vec<KvRowOperand>>,
+    private_fields: HashSet<ValueId>,
     waves: Vec<Wave>,
     consumers: Option<TensorStage>,
     chunks: bool,
@@ -200,6 +201,20 @@ impl Rows {
                     .iter()
                     .any(|id| output_index.contains_key(id))
             });
+        // Once all consumers have run, a private computed value with
+        // exactly one destination can move into that field. Other results
+        // must remain available for public outputs or sibling replacements.
+        let mut shared = HashSet::new();
+        let mut private_fields = HashSet::new();
+        for operand in partition.replacements.values().flatten() {
+            if let KvRowOperand::Computed(id) = operand
+                && !output_index.contains_key(id)
+                && !private_fields.insert(*id)
+            {
+                shared.insert(*id);
+            }
+        }
+        private_fields.retain(|id| !shared.contains(id));
         let groups = offer
             .compile_all(regions)?
             .into_iter()
@@ -232,6 +247,7 @@ impl Rows {
             plan: partition.plan,
             groups,
             replacements: partition.replacements,
+            private_fields,
             waves,
             consumers,
             chunks,
@@ -332,18 +348,27 @@ impl Rows {
             };
             let prior = states[&port.lineage.expect("tuple lineage").root];
             let binding = prior.bundle().expect("validated tuple");
-            let sources = operands
-                .iter()
-                .map(|op| operand(op, feeds, states, &computed));
+            let transition = port.prior(prior, |name| feeds.get(name).copied().flatten())?;
             if selected.is_some_and(|ids| !ids.contains(&port.id)) {
-                binding.check(sources, prior.dense())?;
+                let sources = operands
+                    .iter()
+                    .map(|op| operand(op, feeds, states, &computed));
+                binding.check(sources, Some(transition))?;
             } else {
-                let fields = sources
-                    .map(Tensor::try_clone)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let fields = operands
+                    .iter()
+                    .map(|op| -> Result<Tensor> {
+                        if let KvRowOperand::Computed(id) = op
+                            && self.private_fields.contains(id)
+                        {
+                            return Ok(computed.remove(id).expect("single retained field"));
+                        }
+                        Ok(operand(op, feeds, states, &computed).try_clone()?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 result
                     .states
-                    .insert(port.name.clone(), binding.retain(fields, prior.dense())?);
+                    .insert(port.name.clone(), binding.retain(fields, Some(transition))?);
             }
         }
         for port in outputs {

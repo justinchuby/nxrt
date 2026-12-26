@@ -45,6 +45,7 @@ type PortNames<'a> = HashMap<ValueId, Option<&'a str>>;
 fn ports(
     graph: &Graph,
     ids: &[ValueId],
+    schema: &state::NativeSchema,
     aliases: &PortNames<'_>,
     resolve: impl Fn(ValueId) -> Option<(NativeStateVersion, StateRequirements)>,
 ) -> Result<Vec<InvocationPort>> {
@@ -99,6 +100,12 @@ fn ports(
                 name,
                 kind,
                 lineage,
+                append: schema.bundle_append(id).map(|a| {
+                    (
+                        a.axis,
+                        graph.value(a.step).name.clone().expect("named public step"),
+                    )
+                }),
             })
         })
         .collect()
@@ -216,6 +223,13 @@ impl InvocationSession {
             });
             direct = Rows::select(&admitted, &out_ports, &providers, &weights, chunks)?;
         }
+        let mut bindings = HashMap::with_capacity(owners.len());
+        for port in &in_ports {
+            if let Some(owner) = owners.remove(&port.id) {
+                let input = SharedStateInput::bind(port, owner, admitted.source().1.schema())?;
+                bindings.insert(port.id, input);
+            }
+        }
         let execution = if let Some(rows) = direct {
             let wider = rows
                 .dynamic_rows()
@@ -228,12 +242,6 @@ impl InvocationSession {
             let projection = Projection::new(admitted, weights, providers)?;
             Execution::Tensor(Box::new(projection))
         };
-        let mut bindings = HashMap::with_capacity(owners.len());
-        for port in &in_ports {
-            if let Some(owner) = owners.remove(&port.id) {
-                bindings.insert(port.id, SharedStateInput::bind(port, owner)?);
-            }
-        }
         Ok(Self {
             inputs: in_ports,
             by_name,
@@ -289,8 +297,8 @@ impl InvocationSession {
             Some((v, specs[&v.root].clone()))
         };
         Ok((
-            ports(graph, graph.inputs(), aliases, resolve)?,
-            ports(graph, graph.outputs(), aliases, resolve)?,
+            ports(graph, graph.inputs(), schema, aliases, resolve)?,
+            ports(graph, graph.outputs(), schema, aliases, resolve)?,
         ))
     }
 }

@@ -724,7 +724,6 @@ impl ResolvedDecoder {
         &self,
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
-        max_inline_bytes: usize,
     ) -> bool {
         match &self.model {
             ResolvedKind::Hybrid { facts, module, .. } => {
@@ -732,14 +731,11 @@ impl ResolvedDecoder {
                 let context = self
                     .context_limit
                     .map_or(g.context, |limit| g.context.min(limit.get()));
-                let fixed_qsa = prefer_fixed_qsa
-                    && module.fixed_qsa_eligible(context)
-                    && context <= max_inline_bytes / std::mem::size_of::<i64>();
-                let fixed_sparse_qsa = prefer_fixed_sparse_qsa
-                    && !fixed_qsa
-                    && context > 0
-                    && i64::try_from(context).is_ok();
-                fixed_qsa || fixed_sparse_qsa
+                module.supports_valid_tokens_for_qsa(
+                    context,
+                    prefer_fixed_qsa,
+                    prefer_fixed_sparse_qsa,
+                )
             }
             _ => false,
         }
@@ -838,11 +834,7 @@ impl ResolvedDecoder {
             ));
         }
         if valid_tokens_input.is_some()
-            && !self.supports_valid_tokens_for_qsa(
-                prefer_fixed_qsa,
-                prefer_fixed_sparse_qsa,
-                limits.max_inline_bytes,
-            )
+            && !self.supports_valid_tokens_for_qsa(prefer_fixed_qsa, prefer_fixed_sparse_qsa)
         {
             return Err(MobiusError::InvalidArgument(
                 "this decoder task/profile does not support valid_tokens prefix masking".into(),
@@ -943,12 +935,7 @@ impl ResolvedDecoder {
                     "fixed full attention at capacity {context} cannot supply the sparse indexer's pooled history or raw tail. Choose a capacity at most {limit} or use the standard decoder"
                 )));
             }
-            if context > limits.max_inline_bytes / std::mem::size_of::<i64>() {
-                return Err(MobiusError::InvalidArgument(format!(
-                    "fixed attention at capacity {context} exceeds the inline byte limit {} for position slots. Raise the limit or choose a smaller capacity",
-                    limits.max_inline_bytes
-                )));
-            }
+
             let built = self.build_with_cache_profile(
                 nxrt_metadata::SequenceInputKind::TokenIds,
                 limits,

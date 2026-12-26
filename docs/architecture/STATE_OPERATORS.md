@@ -124,7 +124,7 @@ A clone pins one immutable version. Explicit export returns new writable
 Host tensors, including a copy of the stream. The caller chooses which
 version to consume next.
 
-A managed workflow declares a `TensorBundle` slot with `initializer: required`.
+A managed workflow declares a fixed `TensorBundle` slot with `initializer: required`.
 Use `ManagedWorkflow::initial_fields` followed by `start`. A package creates a
 fresh owner per slot by default. Set `ManagedLoadOptions::owners` to the
 same owner used by a raw session for an explicit handoff. The engine entry
@@ -134,6 +134,57 @@ For an earlier cut, retain each overwritten fixed value. A row prefix
 cannot restore it. A snapshot limit failure aborts the entire attempt.
 The [Native tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 cover mixed rollback, a moved archive, branch isolation and owner rejection.
+
+## Appending a tensor field
+
+Some state grows with each observation. Position histories and time-major
+features are two examples. Keep the ordinary tensor expression visible
+and make the extent change explicit on the replacement.
+
+```text
+step [U,D] ───────────┐
+prior ─ StateRead ─ [P,D] ─ Concat(axis=0) ─ [P+U,D] ─┬─ other readers
+  │                                                  │
+  └───────────────────── StateReplace(append_axis=0) ◄─┘
+                                  │
+                                  ▼
+                               successor
+```
+
+The optional integer `append_axis` on `StateReplace` authorizes one
+single-field transition from a graph input. Use a nonnegative axis.
+The operands of standard `Concat` must be the field read from that exact
+version followed by a public tensor input. Match the axes, dtype, rank
+and every dimension outside the append axis. The previous and successor
+lengths use distinct symbols. The successor must still be compatible
+with the input schema under symbol renaming.
+
+`NativeSchema::bundle_append` identifies the step and axis. The session
+checks the concrete result against the previous length plus the bound
+step length before retaining it. This includes discarded results. A
+missing attribute keeps the fixed-shape contract. Use one append per
+lineage per call and carry its result into the next call. A sibling
+append may independently read the same parent.
+
+Use `session.empty("prior")` or declare `initializer: empty` and call
+`start(&[])` when no other slot requires a seed. Each bound component
+must establish an append on this input with every other axis fixed.
+The example above starts at [0,D] for a known D. This determines the
+geometry only. The caller still chooses an entrypoint that accepts zero
+rows. A read-only binding, an unknown width or a nonempty prefix calls
+for `initializer: required` and `initial_fields`. The runtime never
+substitutes an empty field for a missing required value.
+
+The tensor graph retains the Concat. A paged reader can borrow its
+result before publication. Once all readers finish, a private result
+with one destination can move into the retained bundle. Shared and public
+results require independent storage. Whole-invocation recovery pins
+the previous tensor. The append proof alone grants no interior cut,
+bounded retention or right to evict. Account for the full tensor and
+any pinned versions when sizing a trajectory.
+
+See [Mobius construction](MOBIUS_MODELING.md#appending-observations) and
+the [session tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/coordinates.rs).
 
 ## Mixed state in one graph
 
@@ -1880,8 +1931,8 @@ Tensor export shares a `Shape` / `Expand` length vector [B] per observed
 version for bounded or causal reads. This supplies ONNX Attention's
 `nonpad_kv_seqlen` so a projected full cache has the correct query offset.
 Neither path requires a generated [B,1,U,L] mask. The synchronous
-[replica reader](#run-the-reader-before-publication) also accepts compact
-lengths when one compiled window covers the readers.
+[replica reader](#run-the-reader-before-publication) shares compact
+lengths across different windows.
 
 #### Scores and padding
 
@@ -2031,34 +2082,52 @@ see the later 6 and the tied 9 under position causality alone. Truncating
 the KV read at the query's storage index changes the result.
 
 ```text
-past_position_history [B,P] ─┐
-position_ids [B,U] ──────────┴─ Concat(axis 1) ─► present_position_history [B,L]
-         │                                            │
-         └─ query coordinates                 key coordinates
-                 └──────────── reader rule ───────────┘
-                                   │
+past_position_history ─ StateRead ─ [B,P] ─┐
+position_ids [B,U] ────────────────► Concat(axis 1)
+       │                                  ├─ StateReplace ─► present_position_history
+       └─ query coordinates         key coordinates [B,L]
+                └────── reader rule ──────┘
+                             │
 past.i ─ KVAppend(K,V) ─► present.i ─ KVAttention(Q, rule)
 ```
 
-Mobius emits one INT32 feedback pair for the stack. Retain it with the
-matching KV versions across calls, forks and retries. A length check cannot
-identify coordinates from another branch of the same length. A graph that
-uses only append indices needs no coordinate feedback. A separate key
-padding input and speculative trunk cuts remain disabled for these rules.
+Mobius emits one [appendable bundle](#appending-a-tensor-field) for the
+stack. Its schema is `pkg.nxrt.position_history.v1` with one INT32 field
+`positions`. For a known batch B, `initializer: empty` creates [B,0].
+For dynamic B, supply [B,0] explicitly to start empty. Bind its two ports
+to one slot in the same handle as the KV slots. This keeps the matched
+versions together across sessions, forks, cancellation and restore.
+Raw invocation still lets the caller choose independent snapshots. A
+length check cannot identify a different branch of equal length. A graph that
+uses only append indices needs no coordinate feedback. Coordinate order
+alone cannot authorize speculative trunk cuts.
 
-|Reader capability|Rule on key k and query q|
+|`KvScoreKind::Positions` rule|Rule on key k and query q|
 |---|---|
-|`PositionOrder`|Keep k ≤ q. An explicit append window also applies its own causal frontier.|
-|`PrefixWindow`|Keep k ≤ q and either k < prefix or k > q − width. The prefix remains causal.|
-|`PositionDistance`|Keep k ≤ q and add −abs(k − q) × slope after softcap. Slopes can differ by query head.|
+|`Causal`|Keep k ≤ q. An explicit append window also applies its own causal frontier.|
+|`Prefix`|Keep k ≤ q and either k < prefix or k > q − width. The prefix remains causal.|
+|`Distance`|Keep k ≤ q and add −abs(k − q) × slope after softcap. Slopes can differ by query head.|
+
+All three rules can also require key padding (`masked: true`). Intersect
+Boolean results with `And(keep, rule)`. Select additive results with
+`Where(keep, bias, -∞)`. The compact reader accepts Boolean [B,1,1,L]
+validity, optionally shared across batches. Its key extent must match the
+observed KV length independently of the coordinate check. On keys
+`[5,9,6,9]`, padding `[1,0,1,1]` hides the first 9 only. A query at 9
+can still see the later 9 under position causality. Padding neither changes
+coordinates nor authorizes eviction.
 
 The standard tensor graph widens to INT64 before subtraction. The row
 partition proves that the trailing U coordinates are the query input and
 checks B, U and P + U = L against each reader before dispatch. CPU borrows
 the concatenated feedback directly, compares coordinates per key and
 computes unsigned distance over the full INT32 range. This needs one
-4 × B × L byte coordinate result across layers. It avoids a U × L mask
-or H × U × L bias without changing the number of pairwise comparisons.
+4 × B × L byte coordinate result across layers. A projected padding row
+adds B × L Boolean bytes. CPU narrows contiguous visibility once per reader
+and checks holes before loading keys. The direct path avoids a U × L
+predicate or H × U × L bias. For 32,768 keys, 128 queries and two heads,
+the compact operands occupy 160 KiB per lane. A dense FP32 bias alone
+would occupy 32 MiB. These sizes exclude inputs, KV pages and scratch.
 An EP may decline the rule and run the tensor graph. A visible mask
 intermediate can also require tensor execution. See the
 [coordinate tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/coordinates.rs).
@@ -2223,10 +2292,45 @@ g.kv_output(&bank, &next)?;
 The caller supplies Int64 vectors of length B. Each lane writes T rows
 starting at a nonnegative offset. Require 1 ≤ T ≤ C for capacity C.
 Linear writes must end within the bank. Read them with
-`IndexedKvRead::Prefix { valid_lengths: &valid }`. For a ring, supply the
+`IndexedKvRead::Prefix { valid_lengths: &valid, options }`. Use
+`KvAttentionOptions::default()` to read the whole valid prefix. For a ring, supply the
 oldest nonnegative position of the version being read. Each valid length
 must be in 1..=C. Keep these controls together with the corresponding
 snapshot when forking or restoring it.
+
+For contiguous writes, fixed Dense, LFM3 and all-visible hybrid attention
+compute one post-write length per lane. Eligible layers in a graph share
+that vector.
+
+```text
+positions [B,U] → first position ──────┬─→ TensorScatter(K,V) → full banks
+                                       │                          │
+                     count U ─── Add ←─┘                          │
+                                  ↓                               ↓
+                           INT64 lengths [B] ────→ Attention(Q, K, V, …)
+                                                   per-reader window
+```
+
+ONNX `nonpad_kv_seqlen` sets the valid end and aligns query i to
+`start + i`. For a causal window of width W use left distance W−1.
+With U = 128 and C = 32,768, one Boolean [1,1,U,C] occupies 4 MiB.
+The shared length takes 8 bytes. This compares graph operands only.
+K/V still occupy their full banks and a provider can use score scratch.
+Explicit holes can be passed separately. A circular origin or arbitrary
+position order cannot be inferred from a prefix length.
+
+Hybrid right padding uses consecutive physical positions for all U rows.
+For example, writing two real rows and two padding rows at start 5 gives
+length 9. Query 0 sees through slot 5 and query 1 through slot 6. Passing
+length 7 instead would shift both causal boundaries back by two. Only the
+real prefix advances recurrent state and the caller resumes at 7, replacing
+tentative rows. Keep this commit cursor separate from the attention length.
+
+For a single sequence, `lower_fixed_attention_prefix` verifies the
+length comes from the same positions as the linear writes, then reuses it
+as the slice end for K/V before any storage casts. Full scatter outputs
+stay available to the next call. The pass also accepts a proved explicit
+slot mask. It checks all readers before modifying the graph.
 
 ```text
 C = 5, start = 4, T = 2, oldest = 3, valid = 3
@@ -3199,18 +3303,22 @@ separate from the synchronous Rust EP row callback.
 
 The contract covers one FP32 layer, a fixed total query count and
 independent output readers. Use `stage` for one position per lineage or
-`stage_chunks` for different counts. All readers share the compiled scale
-and softcap. Use `InvocationSession` if those attributes differ.
+`stage_chunks` for different counts. Each reader owns its window, scale
+and softcap. Each flattened query sees the prefix ending at that token,
+so a right bound cannot exclude any additional keys.
 
-Each flattened query sees the prefix ending at that token. When no reader
-takes a mask and all agree on the left extent, the adapter supplies ONNX
-`nonpad_kv_seqlen` as one INT64 per query. Right bounds cannot exclude any
-additional keys. Persistent bindings upload this vector once per batch.
-For head-shared Boolean masks or different windows, each reader gets a Boolean row
-intersected with its own bounds and live prefix. Drift can index the
-replica pages directly with either representation. The replica compiler
-declines head-specific visibility and score biases before reserving
-storage. Use `InvocationSession` for those readers.
+All readers without explicit masks share ONNX `nonpad_kv_seqlen`, one
+INT64 per query uploaded once per bound batch. A different left window
+changes an Attention attribute without creating a mask. Only a reader
+with explicit holes needs a Boolean row intersected with its window and
+live prefix. Both paths can use Drift indexed reads. Use `InvocationSession`
+for head-specific visibility, score biases or a log normalizer.
+
+Identical compiled policies reuse one set of bindings serially. Different
+policies run in one graph with shared page views, one Q per distinct graph
+input and one context per reader. Drift can remove a shared view when
+every consumer reads it through the indexed kernel. Other consumers keep
+the ordinary tensor projection.
 
 For example, a three-token chunk appended after 15 rows binds
 `[16,17,18]`, even though all three queries reference the same final
@@ -3281,7 +3389,8 @@ without replay. Drop the candidate to accept zero. See the
 When the executor accepts persistent I/O and synchronous ranged writes,
 the same reader can keep its page pool at stable addresses. Use
 `store.compile_bound_rows(layout, region, builder, binding_byte_limit, try_capture)`.
-The limit covers the six binding payloads. Host scratch and executor
+The limit covers all input and output binding payloads, including the
+additional contexts for different policies. Host scratch and executor
 workspace have separate allocators. Select ordinary `compile_rows` for an
 executor that cannot provide these bindings.
 
@@ -3290,7 +3399,7 @@ private forks → one placement for the batch
                   ├─ changed K/V slots via one page-component scratch buffer
                   └─ changed spans of the local INT32 table
                                    ↓
-            Q + lengths or mask → same read graph → completed Host context
+          Q + lengths and/or masks → read graph → all Host contexts
                                    ↓
                          return pending steps
 ```

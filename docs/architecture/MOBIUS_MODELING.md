@@ -320,6 +320,11 @@ table is the indexer's fixed scatter or growing masked overwrite, and the
 compression tail is the unfinished raw key/rotary group selected by the
 completed-group count. Standalone indexer modules use the same lowering with
 caller-owned tensors. All-visible fixed QSA declares neither index edge.
+When every complete group fits the selection budget at maximum capacity,
+the backbone and MTP draft use the same contiguous causal reader as Dense.
+The reader needs one end position per lane, independent of capacity.
+Above that budget a selected set can have holes. Keep the index history
+and explicit selection mask for those reads.
 
 The streaming audio downsampler feeds a fixed Float32 `[1, C, F, kernel_y -
 stride]` overlap into each spatial convolution. The typed feedback is the raw
@@ -498,8 +503,12 @@ a query-by-key mask. Pass `Some("attention_mask")` to declare an INT64
 [batch,total_tokens] input for key padding, including past tokens. This
 works with learned sinks. In a composed graph call `op.kv_padding(&valid)?`
 once and share the resulting Boolean [B,1,1,L] across readers.
-Position IDs used for embeddings may skip indices. Explicit position-ordered
-visibility still needs the tensor task.
+Position IDs used for embeddings may skip indices. For explicit position
+order, use INT32 position IDs and bind the position history alongside KV.
+The same optional key padding works with position causality, prefix windows
+and distance bias. It indexes keys in storage order, including past rows.
+Hiding a row leaves its coordinate and its place in the history unchanged.
+See [the compact coordinate reader](STATE_OPERATORS.md#explicit-position-history).
 
 For causal chunks, use `CausalMaskPolicy::Chunked { chunk_size }` on
 the participating layers. A chunk is aligned to chronological key zero.
@@ -580,6 +589,36 @@ Use ordinary tensor math between reads and replacements. The
 [round-trip test](../../crates/nxrt-mobius/src/state/tests/bundle.rs)
 uses standard ONNX LSTM with the same stream primitive. See the
 [wire and execution limits](STATE_OPERATORS.md#fixed-tensor-bundles).
+
+## Appending observations
+
+Use one symbolic length for previous frames and another for the new
+observations. Give the joined tensor to every reader and to the state
+output. The builder checks the actual Concat at graph completion.
+
+```rust
+let p = g.symbol("past")?;
+let u = g.symbol("step")?;
+let history = g.bundle_input("previous", BundleSpec {
+    schema: "example.features.v1".into(),
+    fields: vec![BundleField {
+        name: "frames".into(), dtype: DataType::Float32, shape: vec![p, 2.into()],
+    }],
+})?;
+let step = g.input("features", DataType::Float32, vec![u, 2.into()])?;
+let mut op = g.ops();
+let old = history.read(&mut op)?;
+let all = op.onnx("Concat", &[(&old[0]).into(), (&step).into()],
+    &[("axis", nxrt_ir::Attribute::Int(0))])?;
+g.bundle_append_output("next", &history, 0, &all)?;
+let graph = g.finish()?;
+```
+
+Here `initializer: empty` constructs [0,2] because the feature width is
+fixed. Use `initializer: required` to supply an existing prefix or a
+dynamic width. Use a shared owner and compatible signatures for
+cross-session handoff.
+See [the transition contract](STATE_OPERATORS.md#appending-a-tensor-field).
 
 ## KV and fixed fields in one graph
 

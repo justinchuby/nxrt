@@ -34,6 +34,7 @@ mod tower;
 mod tracker_decoder;
 mod tracker_frame_bank;
 mod tracker_frame_selection;
+mod tracker_mask_override;
 mod tracker_memory;
 mod tracker_memory_attention;
 mod tracker_pointers;
@@ -45,9 +46,14 @@ pub use tracker_frame_selection::{
     Sam3TrackerFrameSelection, Sam3TrackerFrameSelector, Sam3TrackerStoredFrame,
     import_sam3_tracker_frame_selector,
 };
+pub use tracker_mask_override::{
+    ImportedSam3TrackerMaskOverride, import_sam3_tracker_video_mask_override_checkpoint,
+};
 mod tracker_prompts;
 
-pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
+pub use pyramid::{
+    ImportedSam3Vision, import_sam3_tracker_video_vision_checkpoint, import_sam3_vision_checkpoint,
+};
 pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};
 pub use tracker_decoder::{
     ImportedSam3TrackerImageMasks, ImportedSam3TrackerMaskDecoder, ImportedSam3TrackerTwoWay,
@@ -55,7 +61,8 @@ pub use tracker_decoder::{
     import_sam3_tracker_image_mask_feedback_checkpoint, import_sam3_tracker_image_masks_checkpoint,
     import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_mask_feedback_checkpoint,
     import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
-    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_masks_checkpoint,
+    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_initial_masks_checkpoint,
+    import_sam3_tracker_video_mask_feedback_checkpoint, import_sam3_tracker_video_masks_checkpoint,
 };
 pub use tracker_memory::{
     ImportedSam3TrackerMemoryEncoder, ImportedSam3TrackerMemoryMask,
@@ -66,8 +73,10 @@ pub use tracker_memory_attention::{
     ImportedSam3TrackerMemoryAttention, import_sam3_tracker_memory_attention_checkpoint,
 };
 pub use tracker_pointers::{
-    ImportedSam3TrackerPointerStage, import_sam3_tracker_pointer_packing_checkpoint,
+    ImportedSam3TrackerPointerStage, import_sam3_tracker_frame_readout_checkpoint,
+    import_sam3_tracker_pointer_packing_checkpoint,
     import_sam3_tracker_pointer_projection_checkpoint,
+    import_sam3_tracker_video_override_pointer_gate_checkpoint,
 };
 pub use tracker_prompts::{
     ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,
@@ -107,6 +116,10 @@ pub(crate) const IMAGE: FamilyRegistration = FamilyRegistration::new("sam3")
     .with_explicit_component("import_sam3_text_prompted_image_checkpoint");
 pub(crate) const TRACKER: FamilyRegistration = FamilyRegistration::new("sam3_tracker")
     .with_explicit_component("import_sam3_vision_checkpoint");
+pub(crate) const TRACKER_VIDEO: FamilyRegistration = FamilyRegistration::new("sam3_tracker_video")
+    .with_explicit_component("import_sam3_tracker_video_vision_checkpoint");
+pub(crate) const VIDEO: FamilyRegistration = FamilyRegistration::new("sam3_video")
+    .with_explicit_component("import_sam3_tracker_video_vision_checkpoint");
 
 #[derive(Deserialize)]
 struct Config {

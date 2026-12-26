@@ -7,23 +7,33 @@ pub(in crate::state) type PositionRule = KvPositionRule<ValueId>;
 
 #[derive(Debug, Clone)]
 pub(in crate::state) struct Coordinates {
-    pub feeds: [(String, [Dim; 2]); 2],
+    pub feeds: [(CoordinateSource, [Dim; 2]); 2],
     pub output: Option<String>,
 }
 
-fn feed(g: &Graph, id: ValueId) -> Option<(String, [Dim; 2])> {
+#[derive(Debug, Clone)]
+pub(in crate::state) enum CoordinateSource {
+    Input(String),
+    Field(ValueId, usize),
+}
+
+fn feed(
+    g: &Graph,
+    id: ValueId,
+    field: Option<&(ValueId, usize)>,
+) -> Option<(CoordinateSource, [Dim; 2])> {
     let v = g.value(id);
-    if !v.is_graph_input()
-        || v.producer().is_some()
-        || g.is_initializer(id)
-        || v.tensor_dtype()? != DataType::Int32
-    {
+    if g.is_initializer(id) || v.tensor_dtype()? != DataType::Int32 {
         return None;
     }
-    Some((
-        v.name.clone()?,
-        v.tensor_shape()?.as_slice().try_into().ok()?,
-    ))
+    let source = match field {
+        Some(&(root, index)) if !v.is_graph_input() => CoordinateSource::Field(root, index),
+        None if v.is_graph_input() && v.producer().is_none() => {
+            CoordinateSource::Input(v.name.clone()?)
+        }
+        _ => return None,
+    };
+    Some((source, v.tensor_shape()?.as_slice().try_into().ok()?))
 }
 
 fn matrix(g: &Graph, id: ValueId, axes: &[i64]) -> Option<ValueId> {
@@ -96,10 +106,40 @@ fn distance(g: &Graph, id: ValueId, k: ValueId, q: ValueId) -> Option<(ValueId, 
     .then_some((scale, Dim::Static(h)))
 }
 
+/// Peel only the outer intersection with a compact key mask. The inner
+/// rule must still prove the complete coordinate expression. In particular
+/// the local part of a prefix window cannot stand in for key padding.
 pub(in crate::state) fn coordinates(
     g: &Graph,
     mask: ValueId,
     query: ValueId,
+    fields: &HashMap<ValueId, (ValueId, usize)>,
+) -> Option<(ValueId, PositionRule, Coordinates, Option<ValueId>)> {
+    if let Some((keys, rule, proof)) = position_rule(g, mask, query, fields) {
+        return Some((keys, rule, proof, None));
+    }
+    let [keep, inner] = binary(g, mask, "And", DataType::Bool)
+        .or_else(|| restricted(g, mask).map(|(k, v)| [k, v]))?;
+    let (keys, rule, proof) = position_rule(g, inner, query, fields)?;
+    let [batch, Dim::Static(1), Dim::Static(1), _] = g.value(keep).tensor_shape()?[..] else {
+        return None;
+    };
+    let target = g.value(inner).tensor_shape()?;
+    if (batch != target[0] && batch != Dim::Static(1))
+        || g.value(keep).tensor_dtype()? != DataType::Bool
+        || g.value(mask).tensor_dtype()? != g.value(inner).tensor_dtype()?
+        || g.value(mask).tensor_shape()?.get(..3)? != target.get(..3)?
+    {
+        return None;
+    }
+    Some((keys, rule, proof, Some(keep)))
+}
+
+fn position_rule(
+    g: &Graph,
+    mask: ValueId,
+    query: ValueId,
+    fields: &HashMap<ValueId, (ValueId, usize)>,
 ) -> Option<(ValueId, PositionRule, Coordinates)> {
     let (local, causal, bias) =
         if let Some([local, causal]) = binary(g, mask, "And", DataType::Bool) {
@@ -119,7 +159,7 @@ pub(in crate::state) fn coordinates(
     if cat.attributes.len() != 1 || cat.attr("axis")?.as_int()? != 1 || current != *step {
         return None;
     }
-    let feeds = [feed(g, *past)?, feed(g, current)?];
+    let feeds = [feed(g, *past, fields.get(past))?, feed(g, current, None)?];
     let [batch, rows] = feeds[1].1;
     let [qb, _, u, _] = g.value(query).tensor_shape()?[..] else {
         return None;
@@ -138,6 +178,9 @@ pub(in crate::state) fn coordinates(
     } else {
         (PositionRule::Causal, Dim::Static(1))
     };
+    if g.value(mask).tensor_shape()?.len() != 4 {
+        return None;
+    }
     // The computed sum P+U can have distinct anonymous symbols after
     // serialization. Both key axes are checked against the bound version.
     (g.value(mask).tensor_shape()?.get(..3)? == [batch, heads, rows]).then_some((

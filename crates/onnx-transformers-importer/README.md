@@ -762,6 +762,48 @@ memory-conditioned image features using the video checkpoint's own mask
 decoder and raw skip maps. Pass `None` for propagation without new prompts.
 This graph returns selected mask logits, IoUs, tokens, and object scores;
 it does not publish state or turn raw masks into video predictions.
+Use `import_sam3_tracker_video_mask_feedback_checkpoint` to re-decode
+conditioned features with prior mask logits and optional correction clicks.
+This is not the external mask override path.
+`import_sam3_tracker_video_mask_override_checkpoint` prepares a supplied
+binary mask as the prediction. It returns mask logits and presence scores
+without using the decoder's prediction, and returns the checkpoint's
+learned downsampled mask input for separate pointer decoding. For that
+decode, use the raw coarse map, no sparse prompts, and multimask selection
+with `import_sam3_tracker_video_mask_feedback_checkpoint`. Run the normal
+frame readout on the decoder outputs, then pass its pointer and the
+override preparation's scores to
+`import_sam3_tracker_video_override_pointer_gate_checkpoint`. Encode memory
+from the override's high-resolution logits, with `mask_from_points=false`,
+and commit the gated pointer. If occlusion is enabled, squeeze the
+override object scores to `[batch, 1]` for memory encoding.
+For the initial conditioning frame, use
+`import_sam3_tracker_video_initial_masks_checkpoint` with the raw coarse
+map instead. It adds the learned no-memory embedding when `num_maskmem`
+is nonzero; it does not read the frame bank.
+Use `import_sam3_tracker_frame_readout_checkpoint` to select the best
+candidate by IoU, gate absent objects, resize mask logits to the video
+input size, and project the corresponding token into a frame pointer.
+It accepts one prompt set per batch lane and returns the tensors used
+by the memory entry encoder and frame-bank writer.
+For staged playback over prepared features, initialize with sparse prompts,
+read out the first prediction, encode its memory from the **raw** coarse
+features, and commit it. For later frames, select and read committed
+history, pack the pointers, condition the current frame, then decode and
+encode its new entry before publishing a successor version. Keep the
+memory-conditioned map for decoding, not for encoding the new entry.
+The tracker prompt, decoder, memory, pointer, and frame-bank imports also
+accept the nested `tracker_config` and original `tracker_model.*` weights
+from a built-in `Sam3VideoModel` checkpoint.
+`import_sam3_tracker_video_vision_checkpoint` prepares those features from
+normalized NCHW `pixel_values`. It keeps the first three pyramid levels
+and returns raw skip maps, the coarse NCHW map, and its raster-major
+feature and position rows. On a parent checkpoint it uses the detector's
+shared backbone and the separate tracker neck, not the detector neck.
+It does not run detection, decode video files, or process prompts. For
+parent detection over prepared prompts and detector feature maps, use
+`import_sam3_image_head_checkpoint` on the same checkpoint. That route
+binds the original `detector_model.*` head weights, not tracker weights.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

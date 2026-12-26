@@ -196,13 +196,19 @@ impl KvPlan {
         }
     }
 
-    /// A fused rule borrows at most one compact runtime operand.
-    pub(super) fn score_input(&self, id: ValueId) -> Option<ValueId> {
-        self.score_rule(id)
-            .map_or(Some(id), |rule| match rule.term {
-                projection::ScoreTerm::Positions(keys, _) => Some(keys),
-                _ => rule.visible,
-            })
+    /// A score may borrow both the actual coordinates and key visibility.
+    pub(super) fn score_inputs(&self, id: ValueId) -> impl Iterator<Item = ValueId> {
+        let inputs = match self.score_rule(id) {
+            Some(rule) => [
+                match rule.term {
+                    projection::ScoreTerm::Positions(keys, _) => Some(keys),
+                    _ => None,
+                },
+                rule.visible,
+            ],
+            None => [Some(id), None],
+        };
+        inputs.into_iter().flatten()
     }
 
     pub(super) fn reads_feed(&self, id: ValueId) -> bool {
@@ -354,13 +360,13 @@ impl KvPlan {
                                 )));
                             }
                         };
-                        let rule = if let Some((keys, term, proof)) =
-                            projection::coordinates(g, mask, query)
+                        let rule = if let Some((keys, term, proof, visible)) =
+                            projection::coordinates(g, mask, query, field_reads)
                         {
                             add(keys, DataType::Int32, Role::Coordinates(proof))?;
                             Some(projection::ScoreRule {
                                 term: projection::ScoreTerm::Positions(keys, term),
-                                visible: None,
+                                visible,
                             })
                         } else if dtype == DataType::Bool {
                             projection::same_chunk(g, mask, state, query)
@@ -615,7 +621,7 @@ impl KvPlan {
                         p.shape.as_slice(),
                     ),
                     Source::Coordinates(info) => {
-                        let actual = info.bind(&inputs, &mut symbols)?;
+                        let actual = info.bind(&inputs, &fields, &mut symbols)?;
                         verify(id, p, actual, &mut symbols)?;
                         facts.insert(id, actual);
                         continue;
@@ -954,15 +960,19 @@ impl projection::Coordinates {
     fn bind<'a>(
         &self,
         inputs: &impl Fn(&str) -> Option<Binding<'a>>,
+        fields: &impl Fn(ValueId, usize) -> Option<Binding<'a>>,
         symbols: &mut HashMap<crate::SymbolId, usize>,
     ) -> Result<[Option<usize>; 4], String> {
         let mut length = 0usize;
         let mut batch = None;
-        for (name, shape) in &self.feeds {
-            let feed =
-                inputs(name).ok_or_else(|| error(format!("missing coordinates {name:?}")))?;
+        for (source, shape) in &self.feeds {
+            let feed = match source {
+                projection::CoordinateSource::Input(name) => inputs(name),
+                projection::CoordinateSource::Field(root, index) => fields(*root, *index),
+            }
+            .ok_or_else(|| error(format!("missing coordinates {source:?}")))?;
             let [b, n] = *feed.shape else {
-                return Err(error(format!("coordinates {name:?} require rank two")));
+                return Err(error(format!("coordinates {source:?} require rank two")));
             };
             if feed.dtype != DataType::Int32
                 || !shape.iter().zip([b, n]).all(|(&dim, v)| match dim {
@@ -971,7 +981,7 @@ impl projection::Coordinates {
                 })
             {
                 return Err(error(format!(
-                    "coordinates {name:?} require INT32 {shape:?}, got {:?} {:?}",
+                    "coordinates {source:?} require INT32 {shape:?}, got {:?} {:?}",
                     feed.dtype, feed.shape
                 )));
             }

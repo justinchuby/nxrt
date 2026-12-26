@@ -73,9 +73,7 @@ impl RowGroup {
                                 if plan.score_rule(id).is_some() {
                                     group.rules.push(id);
                                 }
-                                if let Some(input) = plan.score_input(id) {
-                                    group.inputs.push(input);
-                                }
+                                group.inputs.extend(plan.score_inputs(id));
                             }
                             group.outputs.push(output);
                             if let Some((id, mode)) = scores {

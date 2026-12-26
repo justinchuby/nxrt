@@ -90,6 +90,7 @@ pub fn validate_native_schema(graph: &Graph) -> Result<(), String> {
 pub struct NativeSchema {
     pub(super) lineage: HashMap<ValueId, NativeStateVersion>,
     pub(super) specs: HashMap<ValueId, BundleSpec>,
+    pub(super) appends: HashMap<ValueId, BundleAppend>,
 }
 
 impl NativeSchema {
@@ -98,7 +99,37 @@ impl NativeSchema {
     }
 
     pub fn bundle_spec(&self, id: ValueId) -> Option<&BundleSpec> {
-        self.specs.get(&self.version(id)?.root)
+        let root = self.version(id)?.root;
+        self.specs.get(&id).or_else(|| self.specs.get(&root))
+    }
+
+    /// A proved extent change on this particular output version.
+    pub fn bundle_append(&self, id: ValueId) -> Option<BundleAppend> {
+        self.appends.get(&id).copied()
+    }
+
+    /// Geometry for an explicitly requested empty history. A symbolic
+    /// extent alone does not make a field a history. An actual append
+    /// must establish its axis, with no other dimensions left to guess.
+    pub fn empty_bundle_shape(&self, input: ValueId) -> Option<Vec<usize>> {
+        let [field] = self.bundle_spec(input)?.fields.as_slice() else {
+            return None;
+        };
+        let axis = self.appends.iter().find_map(|(&output, append)| {
+            (self.version(output)?.root == input).then_some(append.axis)
+        })?;
+        // Every proved append needs a symbolic axis. With just one
+        // symbol occurrence all sibling appends necessarily agree.
+        field
+            .shape
+            .iter()
+            .enumerate()
+            .map(|(i, dim)| match dim {
+                Dim::Static(n) => Some(*n),
+                Dim::Symbolic(_) if i == axis => Some(0),
+                Dim::Symbolic(_) => None,
+            })
+            .collect()
     }
 }
 

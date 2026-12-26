@@ -7,7 +7,9 @@ mod score;
 use super::*;
 use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
 pub(super) use hidden::Origins;
-pub(super) use score::{Coordinates, ScoreRule, ScoreTerm, coordinates, per_key, same_chunk};
+pub(super) use score::{
+    CoordinateSource, Coordinates, ScoreRule, ScoreTerm, coordinates, per_key, same_chunk,
+};
 
 #[derive(Debug, Clone)]
 pub(super) enum Projection {

@@ -189,7 +189,7 @@ pub(super) fn bind_image_fourier(source: &AdmittedSafeTensors, width: usize) -> 
 }
 
 impl PromptConfig {
-    fn geometry(&self) -> Result<(usize, usize, usize)> {
+    pub(super) fn geometry(&self) -> Result<(usize, usize, usize)> {
         let image_side = square(self.image_size.as_ref(), 1008, "image_size")?;
         let patch = square(self.patch_size.as_ref(), 14, "patch_size")?;
         ensure!(

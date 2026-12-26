@@ -120,6 +120,7 @@ fn indexed(address: Address) -> Result<Graph, Box<dyn Error>> {
     } else {
         IndexedKvRead::Prefix {
             valid_lengths: &valid,
+            options: Default::default(),
         }
     };
     let y = g.ops().kv_indexed_attention(&q, &next, read, Some(&mask))?;

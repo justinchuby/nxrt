@@ -75,10 +75,10 @@ impl StateKernel<KvRowRegion> for RowAttention {
             // holes still filters the bounded interval in logical order.
             let visibility = match reader.score {
                 KvScore::Mask(KvRowMask::Boolean(shape, data)) => Some((shape, data)),
-                KvScore::Linear { visible, .. } | KvScore::SameChunk { visible, .. } => visible,
-                KvScore::Plain
-                | KvScore::Positions { .. }
-                | KvScore::Mask(KvRowMask::Additive(..)) => None,
+                KvScore::Positions { visible, .. }
+                | KvScore::Linear { visible, .. }
+                | KvScore::SameChunk { visible, .. } => visible,
+                KvScore::Plain | KvScore::Mask(KvRowMask::Additive(..)) => None,
                 KvScore::Mask(KvRowMask::Coordinates(..)) => {
                     return Err(EpError::KernelFailed(
                         "coordinate row requires a position rule".into(),
@@ -148,6 +148,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     KvScore::Positions {
                         keys: positions,
                         rule,
+                        ..
                     } => {
                         // The plan proved that the queries are the final U
                         // coordinates. Their numerical order is unconstrained.
@@ -161,7 +162,15 @@ impl StateKernel<KvRowRegion> for RowAttention {
                         } else {
                             None
                         };
+                        // A contiguous padding span already narrowed the range.
+                        // For holes intersect padding before loading the coordinate.
+                        let keep = visibility
+                            .filter(|_| span.is_none())
+                            .map(|(shape, bytes)| &bytes[range(shape)]);
                         let visible = keys.filter(|&i| {
+                            if keep.is_some_and(|row| row[i] == 0) {
+                                return false;
+                            }
                             let key = i32::from_le_bytes(positions[i]);
                             key <= query
                                 && match rule {

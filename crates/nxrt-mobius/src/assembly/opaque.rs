@@ -79,7 +79,9 @@ pub(super) fn check(
                 })?;
                 let input = graph.port(&graph.inputs, &binding.input, &spec.value_type, &path)?;
                 if let Some(actual) = graph.schema.bundle_spec(input) {
-                    if spec.initializer != nxrt_metadata::SlotInitializer::Required {
+                    if spec.initializer == nxrt_metadata::SlotInitializer::Empty
+                        && graph.schema.empty_bundle_shape(input).is_none()
+                    {
                         return Err(invalid(format_args!(
                             "{path} needs a complete TensorBundle, use initializer required"
                         )));
@@ -173,6 +175,67 @@ mod tests {
             BTreeMap::from([("prior", g.inputs()[0])]),
             BTreeMap::new(),
         )
+    }
+
+    #[test]
+    fn empty_append_slot_needs_concrete_non_history_axes() -> Result<()> {
+        let workflow: WorkflowSpec = serde_json::from_value(serde_json::json!({
+            "components": {},
+            "slot_groups": {"group": {"binding": {"slots": {"memory": {
+                "value_type": {"domain":"pkg.nxrt.state", "name":"TensorBundle"},
+                "initializer":"empty",
+                "bindings":{"step":{"input":"prior", "successor":"next"}}
+            }}}}}
+        }))
+        .unwrap();
+        for dynamic in [false, true] {
+            let mut g = GraphBuilder::new(Limits {
+                max_nodes: 8,
+                max_inline_bytes: 64,
+            });
+            let batch = if dynamic {
+                g.symbol("batch")?
+            } else {
+                2.into()
+            };
+            let p = g.symbol("previous")?;
+            let state = g.bundle_input(
+                "prior",
+                BundleSpec {
+                    schema: "example.events.v1".into(),
+                    fields: vec![BundleField {
+                        name: "events".into(),
+                        dtype: DataType::Int32,
+                        shape: vec![batch, p],
+                    }],
+                },
+            )?;
+            let step = g.input("step", DataType::Int32, vec![batch, 1.into()])?;
+            let mut op = g.ops();
+            let old = state.read(&mut op)?;
+            let all = op.onnx(
+                "Concat",
+                &[(&old[0]).into(), (&step).into()],
+                &[("axis", nxrt_ir::Attribute::Int(1))],
+            )?;
+            g.bundle_append_output("next", &state, 1, &all)?;
+            let graph = g.finish()?;
+            let mut ports = boundary(&graph)?;
+            ports.outputs.insert("next", graph.outputs()[0]);
+            let bindings = BTreeMap::from([("step".into(), ports)]);
+            let result = check("main", &workflow, &bindings);
+            if dynamic {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("initializer required")
+                );
+            } else {
+                result?;
+            }
+        }
+        Ok(())
     }
 
     #[test]

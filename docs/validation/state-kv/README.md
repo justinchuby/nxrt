@@ -549,15 +549,17 @@ at 16 and 19 committed rows.
 
 Run `cargo test --locked -p nxrt-engine --test state_kv_pages replica::dispatch`.
 The same two-reader fixture above exercises Native CPU persistent I/O with
-each source encoding. The six ports require 2,160 bytes. A 2,159-byte
-limit fails before binding allocation. Counts below are bytes per batch
+each source encoding. The two distinct queries and contexts, one explicit
+mask and shared length input bring the total to 2,336 binding bytes
+(previously 2,160 with serial reuse). A 2,335-byte limit fails before
+binding allocation. Counts below are bytes per batch
 observed through the binding API, excluding executor workspace and private
 copies.
 
-|Batch|Live K/V|Zero fill|Query and mask uploads|Context downloads|
+|Batch|Live K/V|Zero fill|Q + mask + lengths uploads|Context downloads|
 |---|---:|---:|---:|---:|
-|First|720|1,200|256|192|
-|Reversed, after one branch commits|120|0|256|192|
+|First|720|1,200|128 + 64 + 16|192|
+|Reversed, after one branch commits|120|0|128 + 64 + 16|192|
 
 The initial INT32 block table costs 16 more bytes. Subsequent writes cover
 changed words. The second batch keeps the common 16 rows in place. It
@@ -566,12 +568,16 @@ Both readers share each update.
 
 The mock provider fails after a ranged write has modified its destination.
 The retry must initialize the entire pool and table. A second test fails
-inside reader two, checks both heads and page counts, and retries with
+inside reader two in both serial and multi-output graphs, checks both
+heads and page counts, and retries with
 new values on a fresh bound session. The ordinary tensor session also
 supports retry on its original executor. These tests cover synchronous
 CPU transfers.
 
-#### Persistent Host bindings versus shared tensors on Metal
+#### Historical Metal control with serial reader bindings
+
+These packing measurements predate the multi-output graph. The commands
+apply to the earlier checkout. For current binding counts see below.
 
 On the same M5 Ultra, both readers ran exclusively on Drift Metal.
 The persistent executor binds **Host** buffers. Its second batch uploaded
@@ -606,27 +612,60 @@ for mode in 1 0; do
 done
 ```
 
+#### Linear fixed banks
+
+The [linear prefix fixture](../../../crates/nxrt-mobius/src/state/tests/conformance.rs)
+writes two tokens into each of two four-slot banks. The lanes start at
+0 and 2. Both readers take lengths [2,4], a two-key causal window,
+scale 0.25 and softcap 2. Only the second reader takes explicit holes.
+The scalar check covers different K/V widths, unwritten slots filled
+with 99 and a fully hidden final row. Neither reader builds a slot grid.
+
+Run `bazelisk test //:nxrt-mobius-test //:onnx-gguf-importer-test-lfm3_native`.
+The mixed local/global model checks shared length identity and compares
+chunked fixed logits against the growing decoder. The scalar fixture
+also passed with exclusive Drift Metal placement on Apple M5 Ultra in
+both partition modes. With the trusted Metal environment and host lock
+above, run the following for each mode.
+
+```sh
+cargo test --locked -p nxrt-mobius --lib -- --ignored --test-threads=1 \
+    state::tests::conformance::metal_linear_prefix_
+```
+
+Run `bazelisk test //:onnx-gguf-importer-test-qwen4exp_causal_native` for
+hybrid attention. Synthetic backbone and MTP graphs at capacities 16 and
+4,096 fit a 16 KiB inline limit with the same node count within each pair.
+The previous 4,096-entry INT64 slot array alone needed 32 KiB. Check the
+two linear writes, the absence of a slot comparison and the length input.
+The CPU draft compares logits and hidden states with a growing cache on a
+three-token chunk and a continuation. Backbone cases cover resuming after
+right padding and crossing the selection budget. These are graph and
+numerical checks, not measurements of peak memory or throughput.
+
 #### Visibility for flattened replica queries
 
 The [length tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
 append two tokens after one committed row. Both queries reference a single
 frozen page table. The first sees length 2 and the second length 3. For a
 two-key window the expected values come from [1,3] and [3,9]. The test uses
-one uniform and one nonuniform query head with scale 0.25 and softcap 1.
+one uniform and one nonuniform query head, scales 0.25 and 0.5, and
+softcaps of 1, 2 or none.
 It checks both contexts of each reader against scalar math (absolute
 tolerance 0.00003) and checks the committed version remains unchanged.
 
-|Reader policy, capacity 32|Successful Host uploads to the visibility binding|
-|---|---:|
-|Two readers with the same window|2 × 8 = 16 bytes per batch|
-|Two different windows using explicit rows|2 × 2 × 32 = 128 bytes per batch|
+|Two readers, capacity 32|Visibility uploads per batch|Q uploads per batch|Binding budget|
+|---|---:|---:|---:|
+|Identical policies, serial reuse|16 bytes|64 bytes|864 bytes|
+|Different windows, scales or softcaps, same Q|16 bytes|32 bytes|896 bytes|
 
 These are binding counters on Native CPU and Drift Metal, Apple M5 Ultra,
 macOS 27.2.1, debug build, ORT disabled. The cases exercise different
-visibility policies. The byte counts exclude Q, page updates, provider
-packing and score workspace. They do not establish a latency improvement.
-The previous Boolean ABI would also require 128 bytes for equal windows.
-With shared bounds the length vector grows only with query count.
+visibility policies. The previous different-window path uploaded
+2 × 2 × 32 = 128 Boolean bytes. Lengths grow only with query count.
+The extra context binding costs 32 bytes here. The binding budget
+includes pages and the block table, excluding provider packing and
+workspace. These figures do not establish a latency improvement.
 
 Use the Metal environment and lock above, with timing disabled. Repeat the
 first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control.

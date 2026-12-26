@@ -57,7 +57,7 @@ pub fn import_sam3_detr_decoder_checkpoint(
 ) -> Result<ImportedSam3DetrDecoder> {
     let bytes = vision_config(directory, options)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let component = bind(&bytes, &source)?;
+    let component = bind(&bytes, &source, "")?;
     let width = component.width.get();
     let num_queries = component.queries.get();
     let graph = component
@@ -77,7 +77,11 @@ pub fn import_sam3_detr_decoder_checkpoint(
     })
 }
 
-pub(super) fn bind(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<SpatialQueryDecoder> {
+pub(super) fn bind(
+    bytes: &[u8],
+    source: &AdmittedSafeTensors,
+    prefix: &str,
+) -> Result<SpatialQueryDecoder> {
     let family = ImageFamily::read(bytes)?;
     let decoder_type = match family {
         ImageFamily::Standard => "sam3_detr_decoder",
@@ -126,9 +130,10 @@ pub(super) fn bind(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<Spatial
         "SAM3 DETR needs hidden_size divisible by four and an Int64 query count with room for presence"
     );
     let activation = activation(decoder.hidden_act.as_deref())?;
+    let namespace = format!("{prefix}detr_decoder.");
     let mut roles = Roles::in_namespace(
         source,
-        "detr_decoder.",
+        &namespace,
         "query_embed.weight",
         Some(DataType::Float32),
     )?;

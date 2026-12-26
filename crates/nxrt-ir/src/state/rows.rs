@@ -190,9 +190,10 @@ impl KvRowRegion {
         let mask_ports = reads
             .iter()
             .filter_map(|op| match op {
-                KvOp::Attention { mask: Some(id), .. } => plan.score_input(*id),
+                KvOp::Attention { mask: Some(id), .. } => Some(*id),
                 _ => None,
             })
+            .flat_map(|id| plan.score_inputs(id))
             .collect::<HashSet<_>>();
         let mut widths = [None, None];
         for &input in inputs {
@@ -349,6 +350,12 @@ impl KvRowRegion {
         self.queries.len()
     }
 
+    /// Logical query sources in context output order. Equal names in a
+    /// region denote one binding even when the readers use different rules.
+    pub fn reader_queries(&self) -> impl Iterator<Item = &str> + '_ {
+        self.queries.iter().map(|q| q.query.as_str())
+    }
+
     /// One requirement per context output. A provider must implement the
     /// complete set, including any reduced score outputs.
     pub fn reader_options(&self) -> impl Iterator<Item = KvReaderOptions> + '_ {
@@ -361,9 +368,7 @@ impl KvRowRegion {
 
     /// Distinguish an FP32 score operand from a query or append row.
     pub fn is_mask(&self, name: &str) -> bool {
-        self.queries
-            .iter()
-            .any(|reader| reader.score.input() == Some(name))
+        self.queries.iter().any(|reader| reader.score.uses(name))
     }
 
     pub fn mask_inputs(&self) -> usize {
@@ -554,26 +559,6 @@ impl KvRowRegion {
                 .map(|reader| {
                     let score = match &reader.score {
                         ScoreSource::Plain => KvScore::Plain,
-                        ScoreSource::Positions { name, rule } => {
-                            let Some(KvRowMask::Coordinates(_, keys)) = mask_data(name) else {
-                                return Err(error(format!("supply INT32 coordinates {name:?}")));
-                            };
-                            KvScore::Positions {
-                                keys,
-                                rule: match rule {
-                                    KvPositionRule::Causal => KvPositionRule::Causal,
-                                    KvPositionRule::Prefix { prefix, width } => {
-                                        KvPositionRule::Prefix {
-                                            prefix: *prefix,
-                                            width: *width,
-                                        }
-                                    }
-                                    KvPositionRule::Distance(slopes) => {
-                                        KvPositionRule::Distance(slopes)
-                                    }
-                                },
-                            }
-                        }
                         ScoreSource::Rule { term, visible } => {
                             let visible = visible
                                 .as_deref()
@@ -585,6 +570,19 @@ impl KvRowRegion {
                                 })
                                 .transpose()?;
                             match term {
+                                RowTerm::Positions { name, rule } => {
+                                    let Some(KvRowMask::Coordinates(_, keys)) = mask_data(name)
+                                    else {
+                                        return Err(error(format!(
+                                            "supply INT32 coordinates {name:?}"
+                                        )));
+                                    };
+                                    KvScore::Positions {
+                                        keys,
+                                        rule: rule.map(Box::as_ref),
+                                        visible,
+                                    }
+                                }
                                 RowTerm::Linear(slopes) => KvScore::Linear { slopes, visible },
                                 RowTerm::SameChunk(size) => KvScore::SameChunk {
                                     size: *size,

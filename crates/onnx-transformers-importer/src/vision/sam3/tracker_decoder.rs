@@ -1,6 +1,7 @@
 use super::{
     geometry::{linear, norm},
     pyramid::PyramidConfig,
+    tracker_memory::tracker_video_config,
     tracker_prompts::{
         Sam3TrackerSparsePrompts, bind_image_fourier, read_prompt_config, read_prompt_config_for,
     },
@@ -31,6 +32,13 @@ struct Config {
     dtype: Option<String>,
     torch_dtype: Option<String>,
     mask_decoder_config: Option<Decoder>,
+}
+
+#[derive(Clone, Copy)]
+enum PreparedFrame {
+    Image,
+    Video,
+    InitialVideo,
 }
 
 #[derive(Default, Deserialize)]
@@ -165,12 +173,12 @@ pub fn import_sam3_tracker_sparse_mask_checkpoint(
         Some(mode),
         multimask_output,
         options,
-        false,
+        PreparedFrame::Image,
     )
 }
 
 /// Decode Tracker Video masks from prepared image maps, where the low-resolution
-/// map already includes memory conditioning or the initial no-memory embedding.
+/// map already includes memory conditioning.
 /// Pass `None` for propagation without new prompts, or select points or boxes.
 /// Supply raw high-resolution skip maps, before the decoder's skip projections.
 /// Outputs are selected raw logits, IoUs, mask tokens, and object scores.
@@ -181,7 +189,35 @@ pub fn import_sam3_tracker_video_masks_checkpoint(
     multimask_output: bool,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMaskDecoder> {
-    import_sparse_masks(directory, admission, mode, multimask_output, options, true)
+    import_sparse_masks(
+        directory,
+        admission,
+        mode,
+        multimask_output,
+        options,
+        PreparedFrame::Video,
+    )
+}
+
+/// Decode the first conditioning frame of a Tracker Video checkpoint.
+/// Supply the raw coarse image map, raw skip maps, and the chosen sparse
+/// prompts. This graph adds the checkpoint's learned no-memory embedding
+/// to the coarse map when temporal memory is enabled.
+pub fn import_sam3_tracker_video_initial_masks_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: Sam3TrackerSparsePrompts,
+    multimask_output: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
+    import_sparse_masks(
+        directory,
+        admission,
+        Some(mode),
+        multimask_output,
+        options,
+        PreparedFrame::InitialVideo,
+    )
 }
 
 fn import_sparse_masks(
@@ -190,30 +226,50 @@ fn import_sparse_masks(
     mode: Option<Sam3TrackerSparsePrompts>,
     multimask_output: bool,
     options: ImportOptions,
-    video: bool,
+    frame: PreparedFrame,
 ) -> Result<ImportedSam3TrackerMaskDecoder> {
-    let bytes = vision_config(directory, options)?;
+    #[derive(Deserialize)]
+    struct MemoryConfig {
+        num_maskmem: Option<usize>,
+    }
+    let video = !matches!(frame, PreparedFrame::Image);
+    let bytes = if video {
+        tracker_video_config(directory, options)?
+    } else {
+        vision_config(directory, options)?
+    };
     let config = read_config_for(&bytes, video)?;
     let prompts = read_prompt_config_for(&bytes, video)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let prompts = prompts.bind_sparse(&source)?;
     let image_fourier = bind_image_fourier(&source, prompts.width)?;
+    let no_memory = if matches!(frame, PreparedFrame::InitialVideo)
+        && serde_json::from_slice::<MemoryConfig>(&bytes)
+            .context("read Tracker Video num_maskmem for initial conditioning")?
+            .num_maskmem
+            != Some(0)
+    {
+        Some(bind_no_memory(&source, prompts.width)?)
+    } else {
+        None
+    };
     let (decoder, selection, mask_candidates) =
         config.bind_masks(&source, Some(multimask_output))?;
     let graph = sparse_prompt_mask_pipeline::build(
         &prompts,
         mode,
         &image_fourier,
+        no_memory.as_ref(),
         &decoder,
         selection,
         options.graph_limits,
     )
     .context("compose SAM3 tracker sparse prompts and mask decoding")?;
     let (artifact, weights) = bind_component(
-        if video {
-            "sam3_tracker_video_masks"
-        } else {
-            "sam3_tracker_sparse_mask"
+        match frame {
+            PreparedFrame::Video => "sam3_tracker_video_masks",
+            PreparedFrame::InitialVideo => "sam3_tracker_video_initial_masks",
+            PreparedFrame::Image => "sam3_tracker_sparse_mask",
         },
         ComponentArtifact::from_graph(graph),
         &source,
@@ -238,9 +294,39 @@ pub fn import_sam3_tracker_mask_feedback_checkpoint(
     multimask_output: bool,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMaskDecoder> {
-    let bytes = vision_config(directory, options)?;
-    let config = read_config(&bytes)?;
-    let prompt_config = read_prompt_config(&bytes)?;
+    import_mask_feedback(directory, admission, mode, multimask_output, options, false)
+}
+
+/// Refine Tracker Video masks using the prior low-resolution mask logits
+/// (`input_masks`, Float32 `[batch, 1, H, W]`) and optional sparse prompts.
+/// Feed the current memory-conditioned coarse map and raw high-resolution
+/// skips. This is a decoder correction, not an external ground-truth mask
+/// override, and does not publish a new frame-bank version.
+pub fn import_sam3_tracker_video_mask_feedback_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: Option<Sam3TrackerSparsePrompts>,
+    multimask_output: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
+    import_mask_feedback(directory, admission, mode, multimask_output, options, true)
+}
+
+fn import_mask_feedback(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: Option<Sam3TrackerSparsePrompts>,
+    multimask_output: bool,
+    options: ImportOptions,
+    video: bool,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
+    let bytes = if video {
+        tracker_video_config(directory, options)?
+    } else {
+        vision_config(directory, options)?
+    };
+    let config = read_config_for(&bytes, video)?;
+    let prompt_config = read_prompt_config_for(&bytes, video)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let prompts = prompt_config.bind_sparse(&source)?;
     let dense = prompt_config.bind_dense(&source)?;
@@ -256,7 +342,11 @@ pub fn import_sam3_tracker_mask_feedback_checkpoint(
     )
     .context("compose SAM3 tracker mask feedback and decode selected masks")?;
     let (artifact, weights) = bind_component(
-        "sam3_tracker_mask_feedback",
+        if video {
+            "sam3_tracker_video_mask_feedback"
+        } else {
+            "sam3_tracker_mask_feedback"
+        },
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
@@ -374,12 +464,7 @@ fn import_image_masks(
             MaskPrompts::Feedback(mode, &dense)
         }
     };
-    let prefix = decoder_namespace(&source)?
-        .strip_suffix("mask_decoder.")
-        .context("resolve tracker no-memory weight namespace")?;
-    let key = format!("{prefix}no_memory_embedding");
-    let mut roles = Roles::new(&source, &key, Some(DataType::Float32))?;
-    let no_memory = roles.take_parameter(&key, &[1, 1, prompts.width])?;
+    let no_memory = bind_no_memory(&source, prompts.width)?;
     let (decoder, selection, mask_candidates) =
         config.bind_masks(&source, Some(multimask_output))?;
     let graph = sparse_prompt_mask_pipeline::build_from_pixels(
@@ -404,6 +489,14 @@ fn import_image_masks(
         prompt_image_side: prompts.image_side,
         mask_candidates,
     })
+}
+
+fn bind_no_memory(source: &AdmittedSafeTensors, width: usize) -> Result<Parameter> {
+    let prefix = decoder_namespace(source)?
+        .strip_suffix("mask_decoder.")
+        .context("resolve tracker no-memory weight namespace")?;
+    let key = format!("{prefix}no_memory_embedding");
+    Roles::new(source, &key, Some(DataType::Float32))?.take_parameter(&key, &[1, 1, width])
 }
 
 impl Decoder {

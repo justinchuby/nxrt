@@ -304,10 +304,12 @@ pub use vision::qwen4_vision::{
     ImportedQwen3_5Vision, ImportedQwen4Vision, import_qwen3_5_vision_checkpoint,
     import_qwen4_vision_checkpoint,
 };
+pub use vision::sam3::import_sam3_tracker_frame_readout_checkpoint;
 pub use vision::sam3::{
     ImportedSam3BoxEmbedding, ImportedSam3Vision, ImportedSam3Vit, ImportedSam3VitPatchStem,
-    import_sam3_box_embedding_checkpoint, import_sam3_vision_checkpoint,
-    import_sam3_vit_checkpoint, import_sam3_vit_patch_stem_checkpoint,
+    import_sam3_box_embedding_checkpoint, import_sam3_tracker_video_vision_checkpoint,
+    import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
+    import_sam3_vit_patch_stem_checkpoint,
 };
 pub use vision::sam3::{ImportedSam3DetrDecoder, import_sam3_detr_decoder_checkpoint};
 pub use vision::sam3::{ImportedSam3DetrEncoder, import_sam3_detr_encoder_checkpoint};
@@ -330,7 +332,11 @@ pub use vision::sam3::{
     import_sam3_tracker_image_mask_feedback_checkpoint, import_sam3_tracker_image_masks_checkpoint,
     import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_mask_feedback_checkpoint,
     import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
-    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_masks_checkpoint,
+    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_initial_masks_checkpoint,
+    import_sam3_tracker_video_mask_feedback_checkpoint, import_sam3_tracker_video_masks_checkpoint,
+};
+pub use vision::sam3::{
+    ImportedSam3TrackerMaskOverride, import_sam3_tracker_video_mask_override_checkpoint,
 };
 pub use vision::sam3::{
     ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerMemoryAttention,
@@ -340,6 +346,7 @@ pub use vision::sam3::{
     import_sam3_tracker_memory_encoder_checkpoint, import_sam3_tracker_memory_entry_checkpoint,
     import_sam3_tracker_memory_mask_checkpoint, import_sam3_tracker_pointer_packing_checkpoint,
     import_sam3_tracker_pointer_projection_checkpoint, import_sam3_tracker_prompts_checkpoint,
+    import_sam3_tracker_video_override_pointer_gate_checkpoint,
 };
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{

@@ -83,7 +83,7 @@ fn read(g: &Graph, output: ValueId) -> Option<Read> {
             && n.overload.is_empty()
             && !n.has_runtime_artifact()
             && n.outputs() == [Some(id)]
-            && g.uses(id).len() == 1
+            && (id == output || g.uses(id).len() == 1)
             && !g.outputs().contains(&id))
         .then_some(n)
     };
@@ -166,7 +166,12 @@ fn read(g: &Graph, output: ValueId) -> Option<Read> {
     })
 }
 
-fn group(g: &Graph, n: &Node) -> Option<(Vec<NodeId>, Node)> {
+struct Candidate {
+    reads: [(ValueId, Vec<NodeId>); 2],
+    fused: Node,
+}
+
+fn group(g: &Graph, n: &Node) -> Option<Candidate> {
     if n.op_type != "Attention" || !n.overload.is_empty() || n.has_runtime_artifact() {
         return None;
     }
@@ -177,8 +182,9 @@ fn group(g: &Graph, n: &Node) -> Option<(Vec<NodeId>, Node)> {
     if spec.present || spec.has_past || spec.data_rank()? != 4 {
         return None;
     }
-    let k = read(g, k)?;
-    let v = read(g, v)?;
+    let (key, value) = (k, v);
+    let k = read(g, key)?;
+    let v = read(g, value)?;
     if k.table != v.table || k.physical[..3] != v.physical[..3] {
         return None;
     }
@@ -245,10 +251,10 @@ fn group(g: &Graph, n: &Node) -> Option<(Vec<NodeId>, Node)> {
         pages,
         external_cache: spec.external_cache,
     }));
-    let mut nodes = k.nodes;
-    nodes.extend(v.nodes);
-    nodes.push(n.id());
-    Some((nodes, fused))
+    Some(Candidate {
+        reads: [(key, k.nodes), (value, v.nodes)],
+        fused,
+    })
 }
 
 impl OptimizationPass for Fuse {
@@ -260,12 +266,37 @@ impl OptimizationPass for Fuse {
         if !g.subgraphs().is_empty() {
             return Ok(());
         }
-        let groups = g
+        let candidates = g
             .nodes()
             .values()
             .filter_map(|n| group(g, n))
             .collect::<Vec<_>>();
-        if !groups.is_empty() {
+        if !candidates.is_empty() {
+            // A logical pair can serve several differently windowed readers.
+            // Remove each projection once, only if every use of its final
+            // view is a K/V operand replaced in this batch. Other consumers
+            // keep the original view even when a sibling fuses.
+            let selected = candidates
+                .iter()
+                .map(|c| c.fused.id())
+                .collect::<std::collections::HashSet<_>>();
+            let mut seen = std::collections::HashSet::new();
+            let groups = candidates
+                .into_iter()
+                .map(|candidate| {
+                    let mut nodes = vec![candidate.fused.id()];
+                    for (view, chain) in candidate.reads {
+                        if seen.insert(view)
+                            && g.uses(view).iter().all(|&(user, port)| {
+                                matches!(port, 1 | 2) && selected.contains(&user)
+                            })
+                        {
+                            nodes.extend(chain);
+                        }
+                    }
+                    (nodes, candidate.fused)
+                })
+                .collect();
             g.ensure_opset_import(crate::drift::DRIFT_DOMAIN, 1);
             g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
         }
@@ -377,6 +408,54 @@ mod tests {
     fn rewrite(g: &mut Graph) {
         Fuse.run(g, &PassContext::new()).unwrap();
         g.validate().unwrap();
+    }
+
+    #[test]
+    fn shared_views_disappear_only_after_the_last_indexed_reader() {
+        for external in [false, true] {
+            let mut g = with_heads(2, 4);
+            let first = g.node(g.value(g.outputs()[0]).producer().unwrap());
+            let mut inputs = first.inputs().to_vec();
+            let key = inputs[1].unwrap();
+            let lengths = g.create_value(DataType::Int64, static_shape([2]));
+            g.add_input(lengths);
+            inputs.extend([None, None, None, Some(lengths)]);
+            let out = g.create_value(DataType::Float32, static_shape([2, 4, 1, 3]));
+            let mut other = Node::new(NodeId(0), "Attention", inputs, vec![out]);
+            other
+                .attributes
+                .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
+            other
+                .attributes
+                .insert("left_window_size".into(), nxrt_ir::Attribute::Int(1));
+            g.insert_node(other);
+            g.add_output(out);
+            if external {
+                let copy = g.create_value(DataType::Float32, g.value(key).shape().to_vec());
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Identity",
+                    vec![Some(key)],
+                    vec![copy],
+                ));
+                g.add_output(copy);
+            }
+            rewrite(&mut g);
+            assert_eq!(
+                g.nodes()
+                    .values()
+                    .filter(|n| Plan::resolve(&g, n).is_some())
+                    .count(),
+                2
+            );
+            assert_eq!(
+                g.nodes().values().filter(|n| n.op_type == "Gather").count(),
+                usize::from(external)
+            );
+            if external {
+                assert!(g.value(key).producer().is_some());
+            }
+        }
     }
 
     #[test]
