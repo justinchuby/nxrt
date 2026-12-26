@@ -36,7 +36,7 @@ impl From<BundleOwner> for StateOwner {
 #[derive(Clone)]
 enum Input {
     Kv(KvOwner, KvRequirements),
-    Bundle(BundleBinding),
+    Bundle(BundleBinding, Option<Arc<[usize]>>),
 }
 
 /// Intersection of the graph constraints on one immutable value. An empty
@@ -52,7 +52,11 @@ impl InvocationSession {
 }
 
 impl SharedStateInput {
-    pub(super) fn bind(port: &InvocationPort, owner: StateOwner) -> Result<Self> {
+    pub(super) fn bind(
+        port: &InvocationPort,
+        owner: StateOwner,
+        schema: &state::NativeSchema,
+    ) -> Result<Self> {
         match (&port.kind, owner) {
             (
                 InvocationType::State {
@@ -67,10 +71,13 @@ impl SharedStateInput {
                     ..
                 },
                 StateOwner::Bundle(owner),
-            ) => Ok(Self(Input::Bundle(BundleBinding {
-                owner,
-                spec: spec.clone(),
-            }))),
+            ) => Ok(Self(Input::Bundle(
+                BundleBinding {
+                    owner,
+                    spec: spec.clone(),
+                },
+                schema.empty_bundle_shape(port.id).map(Arc::from),
+            ))),
             _ => Err(rejected(format!(
                 "input {:?} requires an owner matching its opaque type, got incompatible owner",
                 port.name
@@ -80,9 +87,11 @@ impl SharedStateInput {
 
     pub fn intersect(self, other: Self) -> Result<Self> {
         match (self.0, other.0) {
-            (Input::Bundle(a), Input::Bundle(b)) => {
+            (Input::Bundle(a, shape), Input::Bundle(b, other)) => {
                 a.accepts(&b)?;
-                Ok(Self(Input::Bundle(a)))
+                // Every consumer must independently prove the same seed.
+                let common = if shape == other { shape } else { None };
+                Ok(Self(Input::Bundle(a, common)))
             }
             (Input::Kv(owner, a), Input::Kv(other, b)) => {
                 if !owner.same_owner(&other) {
@@ -104,7 +113,7 @@ impl SharedStateInput {
     pub(super) fn kv(&self) -> Result<(&KvOwner, KvRequirements)> {
         match &self.0 {
             Input::Kv(owner, r) => Ok((owner, *r)),
-            Input::Bundle(_) => Err(rejected(
+            Input::Bundle(..) => Err(rejected(
                 "TensorBundle requires all fields, supply initial_fields instead of a KV history"
                     .into(),
             )),
@@ -117,14 +126,19 @@ impl SharedStateInput {
 
     pub fn bundle_spec(&self) -> Option<&state::BundleSpec> {
         match &self.0 {
-            Input::Bundle(b) => Some(&b.spec),
+            Input::Bundle(b, _) => Some(&b.spec),
             _ => None,
         }
     }
 
+    /// True when an empty initializer cannot supply the bundle fields.
+    pub fn requires_bundle_seed(&self) -> bool {
+        matches!(self.0, Input::Bundle(_, None))
+    }
+
     pub fn initial_fields(&self, fields: Vec<(&str, Tensor)>) -> Result<StateValue> {
         match &self.0 {
-            Input::Bundle(b) => b.initial(fields),
+            Input::Bundle(b, _) => b.initial(fields),
             _ => Err(rejected(
                 "KVCache requires a key/value pair, use initial".into(),
             )),
@@ -147,7 +161,7 @@ impl SharedStateInput {
                 }
                 Ok(())
             }
-            Input::Bundle(b) => b.accepts(
+            Input::Bundle(b, _) => b.accepts(
                 value
                     .bundle()
                     .ok_or_else(|| rejected("expected TensorBundle, got KVCache".into()))?,
@@ -196,6 +210,14 @@ impl SharedStateInput {
         name: &str,
         supplied: Option<KvHistory>,
     ) -> Result<StateValue> {
+        if let (Input::Bundle(binding, shape), None) = (&self.0, supplied) {
+            let shape = shape.as_ref().ok_or_else(|| rejected(format!(
+                "cannot initialize empty TensorBundle {name:?} without a proven append and fixed remaining dimensions, supply initial_fields"
+            )))?;
+            let field = &binding.spec.fields[0];
+            let empty = Tensor::zeros(field.dtype, shape.to_vec())?;
+            return binding.initial(vec![(&field.name, empty)]);
+        }
         let (owner, r) = self.kv()?;
         let history = match supplied {
             None => r.empty_history().map_err(|why| {

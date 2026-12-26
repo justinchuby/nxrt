@@ -124,7 +124,7 @@ A clone pins one immutable version. Explicit export returns new writable
 Host tensors, including a copy of the stream. The caller chooses which
 version to consume next.
 
-A managed workflow declares a `TensorBundle` slot with `initializer: required`.
+A managed workflow declares a fixed `TensorBundle` slot with `initializer: required`.
 Use `ManagedWorkflow::initial_fields` followed by `start`. A package creates a
 fresh owner per slot by default. Set `ManagedLoadOptions::owners` to the
 same owner used by a raw session for an explicit handoff. The engine entry
@@ -165,6 +165,15 @@ step length before retaining it. This includes discarded results. A
 missing attribute keeps the fixed-shape contract. Use one append per
 lineage per call and carry its result into the next call. A sibling
 append may independently read the same parent.
+
+Use `session.empty("prior")` or declare `initializer: empty` and call
+`start(&[])` when no other slot requires a seed. Each bound component
+must establish an append on this input with every other axis fixed.
+The example above starts at [0,D] for a known D. This determines the
+geometry only. The caller still chooses an entrypoint that accepts zero
+rows. A read-only binding, an unknown width or a nonempty prefix calls
+for `initializer: required` and `initial_fields`. The runtime never
+substitutes an empty field for a missing required value.
 
 The tensor graph retains the Concat. A paged reader can borrow its
 result before publication. Once all readers finish, a private result
@@ -2084,7 +2093,8 @@ past.i ─ KVAppend(K,V) ─► present.i ─ KVAttention(Q, rule)
 
 Mobius emits one [appendable bundle](#appending-a-tensor-field) for the
 stack. Its schema is `pkg.nxrt.position_history.v1` with one INT32 field
-`positions`. Seed it with [B,0] for an empty history. Bind its two ports
+`positions`. For a known batch B, `initializer: empty` creates [B,0].
+For dynamic B, supply [B,0] explicitly to start empty. Bind its two ports
 to one slot in the same handle as the KV slots. This keeps the matched
 versions together across sessions, forks, cancellation and restore.
 Raw invocation still lets the caller choose independent snapshots. A

@@ -277,7 +277,7 @@ impl ManagedComponents {
                 }
                 let shared = shared.context("missing slot binding")?;
                 ensure!(
-                    slot.initializer == SlotInitializer::Required || shared.bundle_spec().is_none(),
+                    slot.initializer == SlotInitializer::Required || !shared.requires_bundle_seed(),
                     "slot {id:?} requires an explicit TensorBundle seed, set initializer to required"
                 );
                 slots.insert(id.clone(), (slot.initializer, shared));
