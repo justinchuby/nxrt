@@ -1600,10 +1600,15 @@ impl PlacementPlanner {
                             && compile_only_host_compiler(candidate.provider.as_ref())
                     })
             });
-        // A pinned live call or an unpinned compile-only cohort can keep
-        // independent custom operators; each still needs its own closed offer.
+        // Exact pins constrain source owners without forcing call expansion.
+        // Standalone peers still need a live-call pin to enter this path.
         let host_function_source = function_pin_requires_cover
-            || (unpinned && can_audit_host_function_source)
+            || (can_audit_host_function_source
+                && self
+                    .candidates
+                    .iter()
+                    .filter(|candidate| !hard.excluded.contains(&candidate.ep))
+                    .all(|candidate| compile_only_host_compiler(candidate.provider.as_ref())))
             || (function_source_with_exact_pins
                 && crate::hetero::is_flat_host_region_source(&source));
         let pin_requires_cover = function_pin_requires_cover
