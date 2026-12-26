@@ -689,6 +689,13 @@ same selected mask outputs. The checkpoint must have three matching 4x,
 `prompt_image_side` for prompt coordinates; it can differ from the
 pixel input side. Mask feedback and temporal state are not included.
 
+`import_sam3_tracker_mask_feedback_checkpoint` uses the three prepared
+image feature maps and a Float32 `input_masks` tensor `[batch, 1, height, width]`.
+It accepts mask-only input or additional sparse prompts, resizes masks
+to the configured prompt resolution with antialiased bilinear sampling,
+and returns selected masks and scores. Feedback is explicit: callers
+pass the mask to use on each invocation.
+
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
 When configured, RepMixer blocks replace the first and last attention

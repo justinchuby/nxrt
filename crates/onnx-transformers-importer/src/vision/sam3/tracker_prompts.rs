@@ -212,74 +212,8 @@ pub fn import_sam3_tracker_mask_prompt_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMaskPrompt> {
     let prompt = read_prompt_config(&vision_config(directory, options)?)?;
-    let (image_side, patch, grid_side) = prompt.geometry()?;
-    let mask_side = image_side
-        .checked_mul(4)
-        .map(|side| side / patch)
-        .filter(|&side| i64::try_from(side).is_ok())
-        .context("SAM3 tracker mask input side must fit ONNX Int64")?;
-    let width = prompt.hidden_size.unwrap_or(256);
-    let channels = prompt.mask_input_channels.unwrap_or(16);
-    ensure!(
-        width > 0
-            && width.is_multiple_of(2)
-            && channels > 0
-            && channels.is_multiple_of(4)
-            && [width, channels]
-                .into_iter()
-                .all(|n| i64::try_from(n).is_ok()),
-        "SAM3 tracker mask encoding needs a positive even hidden_size and mask_input_channels divisible by four"
-    );
-    let epsilon = prompt.layer_norm_eps.unwrap_or(1e-6);
-    let activation = match prompt.hidden_act.as_deref().unwrap_or("gelu") {
-        "gelu" => Activation::GeluErf,
-        "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
-        "relu" => Activation::Relu,
-        "silu" => Activation::Silu,
-        name => anyhow::bail!(
-            "SAM3 tracker mask encoding does not support hidden_act={name:?}; use the original supported activation"
-        ),
-    };
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let (namespace, _) = prompt_namespaces(&source)?;
-    let namespace = format!("{namespace}mask_embed.");
-    let mut roles =
-        Roles::in_namespace(&source, &namespace, "conv1.weight", Some(DataType::Float32))?;
-    let mut conv = |name, out, input, kernel| {
-        Ok::<_, anyhow::Error>([
-            roles.take_parameter(&format!("{name}.weight"), &[out, input, kernel, kernel])?,
-            roles.take_parameter(&format!("{name}.bias"), &[out])?,
-        ])
-    };
-    let inner = channels / 4;
-    let convolutions = [
-        conv("conv1", inner, 1, 2)?,
-        conv("conv2", channels, inner, 2)?,
-        conv("conv3", width, channels, 1)?,
-    ];
-    let mut norm = |name, size| {
-        Ok::<_, anyhow::Error>(LayerNorm::new(
-            roles.take_parameter(&format!("{name}.weight"), &[size])?,
-            Some(roles.take_parameter(&format!("{name}.bias"), &[size])?),
-            epsilon,
-            DataType::Float32,
-        )?)
-    };
-    let norms = [norm("layer_norm1", inner)?, norm("layer_norm2", channels)?];
-    if let Some(key) = roles.source.keys().next() {
-        anyhow::bail!(
-            "unexpected SAM3 tracker mask tensor {namespace}{key}; restore the original mask prompt checkpoint"
-        );
-    }
-    let image_fourier = bind_image_fourier(&source, width)?;
-    let component = DenseMaskPrompts {
-        mask_side,
-        grid_side,
-        convolutions,
-        norms,
-        activation,
-        image_fourier,
-    };
+    let component = prompt.bind_dense(&source)?;
     let graph = component
         .build(options.graph_limits)
         .context("build SAM3 tracker mask prompts and image position grid")?;
@@ -292,10 +226,82 @@ pub fn import_sam3_tracker_mask_prompt_checkpoint(
     Ok(ImportedSam3TrackerMaskPrompt {
         graph: artifact.into_parts().0,
         weights,
-        mask_side,
-        grid_side,
-        width,
+        mask_side: component.mask_side,
+        grid_side: component.grid_side,
+        width: prompt.hidden_size.unwrap_or(256),
     })
+}
+
+impl PromptConfig {
+    pub(super) fn bind_dense(&self, source: &AdmittedSafeTensors) -> Result<DenseMaskPrompts> {
+        let (image_side, patch, grid_side) = self.geometry()?;
+        let mask_side = image_side
+            .checked_mul(4)
+            .map(|side| side / patch)
+            .filter(|&side| i64::try_from(side).is_ok())
+            .context("SAM3 tracker mask input side must fit ONNX Int64")?;
+        let width = self.hidden_size.unwrap_or(256);
+        let channels = self.mask_input_channels.unwrap_or(16);
+        ensure!(
+            width > 0
+                && width.is_multiple_of(2)
+                && channels > 0
+                && channels.is_multiple_of(4)
+                && [width, channels]
+                    .into_iter()
+                    .all(|n| i64::try_from(n).is_ok()),
+            "SAM3 tracker mask encoding needs a positive even hidden_size and mask_input_channels divisible by four"
+        );
+        let epsilon = self.layer_norm_eps.unwrap_or(1e-6);
+        let activation = match self.hidden_act.as_deref().unwrap_or("gelu") {
+            "gelu" => Activation::GeluErf,
+            "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
+            "relu" => Activation::Relu,
+            "silu" => Activation::Silu,
+            name => anyhow::bail!(
+                "SAM3 tracker mask encoding does not support hidden_act={name:?}; use the original supported activation"
+            ),
+        };
+        let (namespace, _) = prompt_namespaces(source)?;
+        let namespace = format!("{namespace}mask_embed.");
+        let mut roles =
+            Roles::in_namespace(source, &namespace, "conv1.weight", Some(DataType::Float32))?;
+        let mut conv = |name, out, input, kernel| {
+            Ok::<_, anyhow::Error>([
+                roles.take_parameter(&format!("{name}.weight"), &[out, input, kernel, kernel])?,
+                roles.take_parameter(&format!("{name}.bias"), &[out])?,
+            ])
+        };
+        let inner = channels / 4;
+        let convolutions = [
+            conv("conv1", inner, 1, 2)?,
+            conv("conv2", channels, inner, 2)?,
+            conv("conv3", width, channels, 1)?,
+        ];
+        let mut norm = |name, size| {
+            Ok::<_, anyhow::Error>(LayerNorm::new(
+                roles.take_parameter(&format!("{name}.weight"), &[size])?,
+                Some(roles.take_parameter(&format!("{name}.bias"), &[size])?),
+                epsilon,
+                DataType::Float32,
+            )?)
+        };
+        let norms = [norm("layer_norm1", inner)?, norm("layer_norm2", channels)?];
+        if let Some(key) = roles.source.keys().next() {
+            anyhow::bail!(
+                "unexpected SAM3 tracker mask tensor {namespace}{key}; restore the original mask prompt checkpoint"
+            );
+        }
+        let image_fourier = bind_image_fourier(source, width)?;
+        Ok(DenseMaskPrompts {
+            mask_side,
+            grid_side,
+            convolutions,
+            norms,
+            activation,
+            image_fourier,
+        })
+    }
 }
 
 fn square(size: Option<&Size>, default: usize, field: &str) -> Result<usize> {

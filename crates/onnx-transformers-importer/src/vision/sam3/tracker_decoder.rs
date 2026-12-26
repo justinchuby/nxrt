@@ -153,6 +153,48 @@ pub fn import_sam3_tracker_sparse_mask_checkpoint(
     })
 }
 
+/// Decode selected tracker masks using prepared image maps and a dense
+/// Float32 `input_masks` prompt `[batch, 1, height, width]`. Supply `mode`
+/// for additional point or box prompts, or `None` for a mask-only call.
+/// Input masks resize to the checkpoint's prompt size before encoding.
+pub fn import_sam3_tracker_mask_feedback_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: Option<Sam3TrackerSparsePrompts>,
+    multimask_output: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
+    let bytes = vision_config(directory, options)?;
+    let config = read_config(&bytes)?;
+    let prompt_config = read_prompt_config(&bytes)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let prompts = prompt_config.bind_sparse(&source)?;
+    let dense = prompt_config.bind_dense(&source)?;
+    let (decoder, selection, mask_candidates) =
+        config.bind_masks(&source, Some(multimask_output))?;
+    let graph = sparse_prompt_mask_pipeline::build_with_mask(
+        &prompts,
+        mode,
+        &dense,
+        &decoder,
+        selection,
+        options.graph_limits,
+    )
+    .context("compose SAM3 tracker mask feedback and decode selected masks")?;
+    let (artifact, weights) = bind_component(
+        "sam3_tracker_mask_feedback",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3TrackerMaskDecoder {
+        graph: artifact.into_parts().0,
+        weights,
+        width: prompts.width,
+        mask_candidates,
+    })
+}
+
 pub struct ImportedSam3TrackerImageMasks {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,

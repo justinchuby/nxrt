@@ -3,6 +3,7 @@ use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
+use onnx_transformers_importer::import_sam3_tracker_mask_feedback_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
 use onnx_transformers_importer::{
     Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
@@ -1920,6 +1921,20 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
         }
     }
     put("no_memory_embedding".into(), &[1, 1, 8], 0.);
+    for (role, shape, value) in [
+        ("conv1.weight", &[4, 1, 2, 2][..], 0.),
+        ("conv1.bias", &[4], 0.),
+        ("conv2.weight", &[16, 4, 2, 2], 0.),
+        ("conv2.bias", &[16], 0.),
+        ("conv3.weight", &[8, 16, 1, 1], 0.),
+        ("conv3.bias", &[8], 0.25),
+        ("layer_norm1.weight", &[4], 1.),
+        ("layer_norm1.bias", &[4], 0.),
+        ("layer_norm2.weight", &[16], 1.),
+        ("layer_norm2.bias", &[16], 0.),
+    ] {
+        put(format!("prompt_encoder.mask_embed.{role}"), shape, value);
+    }
     let path = root.path().join("pixels");
     fs::create_dir(&path).unwrap();
     write_checkpoint(&path, &cfg, &tensors, true);
@@ -1954,6 +1969,7 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
             "tracker first-frame pixel composition",
         );
     }
+    check_sam3_mask_feedback(&path, &image, &fine, &mid, &pos);
     cfg["vision_config"]["backbone_feature_sizes"][2] = json!([3, 3]);
     fs::write(path.join("config.json"), cfg.to_string()).unwrap();
     let error = import_sam3_tracker_image_masks_checkpoint(
@@ -1969,6 +1985,64 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
         error.to_string().contains("tracker declares feature sizes"),
         "{error:#}"
     );
+}
+
+fn check_sam3_mask_feedback(
+    path: &Path,
+    image: &Tensor,
+    fine: &Tensor,
+    mid: &Tensor,
+    pos: &Tensor,
+) {
+    let admission = Arc::new(Admission::default());
+    let opts = ImportOptions::default();
+    let staged =
+        import_sam3_tracker_selected_masks_checkpoint(path, admission.clone(), false, opts)
+            .unwrap();
+    let sparse = Tensor::from_f32(&[2, 1, 2, 8], &[0.; 32]).unwrap();
+    let dense = Tensor::from_f32(&[2, 8, 2, 2], &[0.25; 64]).unwrap();
+    let shares = [
+        ("image_embeddings", image),
+        ("high_res_features.0", fine),
+        ("high_res_features.1", mid),
+    ];
+    let expected = session(staged.graph, staged.weights, "none")
+        .run(&[
+            shares[0],
+            shares[1],
+            shares[2],
+            ("dense_prompt_embeddings", &dense),
+            ("sparse_prompt_embeddings", &sparse),
+            ("image_positions", pos),
+        ])
+        .unwrap();
+    let m =
+        import_sam3_tracker_mask_feedback_checkpoint(path, admission, None, false, opts).unwrap();
+    assert!(
+        m.weights
+            .named_initializer("prompt_encoder.no_mask_embed.weight")
+            .is_none()
+    );
+    assert!(
+        m.weights
+            .named_initializer("prompt_encoder.mask_embed.conv3.weight")
+            .is_some()
+    );
+    let mut native = session(m.graph, m.weights, "none");
+    for shape in [[2, 1, 8, 8], [2, 1, 13, 17]] {
+        let input = Tensor::from_f32(&shape, &vec![0.5; shape.iter().product()]).unwrap();
+        let out = native
+            .run(&[shares[0], shares[1], shares[2], ("input_masks", &input)])
+            .unwrap();
+        for (actual, expected) in out.iter().zip(&expected) {
+            assert_eq!(actual.shape, expected.shape);
+            near(
+                &actual.to_vec_f32(),
+                &expected.to_vec_f32(),
+                "tracker mask-only feedback",
+            );
+        }
+    }
 }
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {

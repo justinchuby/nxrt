@@ -3,7 +3,7 @@
 use super::{absolute_seq2seq::unsqueeze, fourier_sparse_prompts::encode_fourier};
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Limits, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     nn::{Activation, LayerNorm, read_parameter},
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
@@ -19,26 +19,65 @@ pub struct DenseMaskPrompts {
 
 impl DenseMaskPrompts {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let [dense, positions] = self.embed_inputs(&mut graph, false)?;
+        graph.output("dense_embeddings", &dense)?;
+        graph.output("image_positions", &positions)?;
+        graph.finish()
+    }
+
+    pub(super) fn embed_inputs(
+        &self,
+        graph: &mut GraphBuilder,
+        resize: bool,
+    ) -> Result<[Value; 2]> {
         let side = self.grid_side;
-        if side == 0 || self.mask_side / 4 != side || i64::try_from(self.mask_side).is_err() {
+        let mask_side = i64::try_from(self.mask_side)
+            .ok()
+            .filter(|_| side > 0 && self.mask_side / 4 == side);
+        let Some(mask_side) = mask_side else {
             return Err(MobiusError::InvalidArgument(
                 "mask prompt requires a positive mask side whose two stride-two stages produce the configured image grid".into(),
             ));
-        }
-        let mut graph = GraphBuilder::new(limits);
+        };
         let batch = graph.symbol("batch")?;
+        let [height, width] = if resize {
+            [
+                graph.symbol("input_mask_height")?,
+                graph.symbol("input_mask_width")?,
+            ]
+        } else {
+            [self.mask_side.into(); 2]
+        };
         let mask = graph.input(
             "input_masks",
             DataType::Float32,
-            vec![
-                batch,
-                1.into(),
-                self.mask_side.into(),
-                self.mask_side.into(),
-            ],
+            vec![batch, 1.into(), height, width],
         )?;
         let mut op = graph.ops();
-        let mut dense = mask;
+        let mut dense = if resize {
+            op.onnx(
+                "Resize",
+                &[
+                    (&mask).into(),
+                    Input::Missing,
+                    Input::Missing,
+                    Input::Ints(&[mask_side; 2]),
+                ],
+                &[
+                    ("axes", Attribute::Ints(vec![2, 3])),
+                    ("mode", Attribute::String(b"linear".to_vec())),
+                    (
+                        "coordinate_transformation_mode",
+                        Attribute::String(b"half_pixel".to_vec()),
+                    ),
+                    ("antialias", Attribute::Int(1)),
+                    ("exclude_outside", Attribute::Int(1)),
+                ],
+            )?
+        } else {
+            mask
+        };
         for (conv, norm) in self.convolutions.iter().zip(&self.norms) {
             dense = convolution(&mut op, &dense, conv, 2)?;
             dense = op.transpose(&dense, &[0, 2, 3, 1])?;
@@ -48,9 +87,7 @@ impl DenseMaskPrompts {
         }
         let dense = convolution(&mut op, &dense, &self.convolutions[2], 1)?;
         let positions = image_positions(&mut op, side, &self.image_fourier)?;
-        graph.output("dense_embeddings", &dense)?;
-        graph.output("image_positions", &positions)?;
-        graph.finish()
+        Ok([dense, positions])
     }
 }
 
