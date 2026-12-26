@@ -93,6 +93,11 @@ pub enum TokenPool {
     FirstMatch { token_id: i64 },
 }
 
+pub enum TextReadout<'a> {
+    Pooled(TokenPool, &'a LinearWeights),
+    PerToken(&'a LinearWeights),
+}
+
 pub struct DecoderStack {
     pub input: TokenInput,
     pub layers: Vec<CrossDecoderLayer>,
@@ -252,17 +257,16 @@ impl AbsoluteSequence {
         Ok((hidden, pooled))
     }
 
-    /// Build bidirectional masked text features and a projected token readout.
-    pub fn build_bidirectional_pooled_text(
+    /// Build bidirectional masked text features and a projected readout.
+    pub fn build_bidirectional_text(
         &self,
         encoder: &EncoderStack,
         mixers: Option<&TextMixerEdges>,
-        pool: TokenPool,
-        projection: &LinearWeights,
+        readout: TextReadout<'_>,
         limits: Limits,
     ) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
-        graph.set_name("bidirectional_pooled_text");
+        graph.set_name("bidirectional_text");
         let (ids, mut hidden, bias) = self.token_features(&mut graph, &encoder.input, false)?;
         let mut op = graph.ops();
         if let Some(mixers) = mixers {
@@ -280,15 +284,20 @@ impl AbsoluteSequence {
             hidden = op.with_scope("last_mixer", |op| last.forward(op, hidden))?;
         }
         let hidden = self.finish_stack(&mut op, hidden, &encoder.input.stack_norm)?;
-        let pooled = Self::pool_text(
-            &mut op,
-            &ids,
-            &hidden,
-            pool,
-            Some(&self.linear(projection)?),
-        )?;
+        let output = match readout {
+            TextReadout::Pooled(pool, projection) => Self::pool_text(
+                &mut op,
+                &ids,
+                &hidden,
+                pool,
+                Some(&self.linear(projection)?),
+            )?,
+            TextReadout::PerToken(projection) => {
+                self.linear(projection)?.forward(&mut op, hidden.clone())?
+            }
+        };
         graph.output("last_hidden_state", &hidden)?;
-        graph.output("pooler_output", &pooled)?;
+        graph.output("pooler_output", &output)?;
         graph.finish()
     }
 
