@@ -19,6 +19,7 @@ enum Fault {
     MissingAccess,
     Duplicate,
     SecondTensorRead,
+    NoInventory,
     Rewrite(fn(&mut nxrt_ir::Graph)),
 }
 
@@ -34,6 +35,9 @@ impl ExecutionProvider for Mock {
         Some(self)
     }
     fn kv_row_compiler(&self) -> Option<&dyn StateCompiler<KvRowRegion>> {
+        if matches!(self.fault, Fault::NoInventory) {
+            return None;
+        }
         if matches!(self.fault, Fault::Rewrite(_)) {
             return self.inner.kv_row_compiler();
         }
@@ -58,6 +62,12 @@ impl ExecutionProvider for Mock {
         node: &Node,
         opset: u64,
     ) -> EpResult<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+        if matches!(self.fault, Fault::NoInventory) {
+            return Err(EpError::KernelFailed(format!(
+                "test_state_ep cannot inventory {}, select a provider with replay support",
+                node.op_type
+            )));
+        }
         self.inner.create_node_run_state(node, opset)
     }
 
@@ -608,9 +618,17 @@ impl Kernel for FailSecondRead {
 pub(super) fn rewriting(
     rewrite: fn(&mut nxrt_ir::Graph),
 ) -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
+    order(Fault::Rewrite(rewrite))
+}
+
+pub(super) fn no_inventory() -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
+    order(Fault::NoInventory)
+}
+
+fn order(fault: Fault) -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
     Ok(nxrt_session::ExecutionProviderOrder::new(Arc::new(Mock {
         inner: CpuExecutionProvider::new()?,
-        fault: Fault::Rewrite(rewrite),
+        fault,
         fail_upload: None,
         pause: None,
     })))

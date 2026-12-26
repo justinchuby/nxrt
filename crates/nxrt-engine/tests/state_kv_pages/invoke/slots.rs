@@ -450,3 +450,6 @@ mod framing;
 
 #[path = "slots/sequence.rs"]
 mod sequence;
+
+#[path = "slots/portable.rs"]
+mod portable;
