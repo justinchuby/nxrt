@@ -714,8 +714,13 @@ by this text-only route.
 decoder with Float32 `inputs_embeds` and Int64 `[3,batch,tokens]`
 `position_ids` in temporal, height, width order. This route supports the
 shared stride-three rotary section layout and preserves NoPE layers.
-The caller assembles the prompt and coordinates; DeepStack residual
-injection is not part of this graph.
+The caller assembles the prompt and coordinates. To apply the vision
+tower's intermediate residuals, use
+`import_cohere_compass_deepstack_decoder_checkpoint` instead. Pass a
+Boolean `visual_pos_mask` and Float32 `deepstack_features.N` rows in
+batch-major mask order. Slot N is added after decoder block N. For
+text-only continuation on this graph, pass an all-false mask and
+zero rows for every feature input.
 
 `import_cohere_compass_patch_stem_checkpoint` imports the biased Compass
 Conv3d stem from a North Micro Vision parent or standalone vision

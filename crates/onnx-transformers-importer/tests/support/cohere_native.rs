@@ -4,8 +4,8 @@ use super::{
 };
 use nxrt_ir::{Attribute, DataType};
 use onnx_transformers_importer::{
-    ImportOptions, import_cohere_compass_multimodal_decoder_checkpoint,
-    import_cohere_compass_text_checkpoint,
+    ImportOptions, import_cohere_compass_deepstack_decoder_checkpoint,
+    import_cohere_compass_multimodal_decoder_checkpoint, import_cohere_compass_text_checkpoint,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -40,7 +40,7 @@ fn compass_text_keeps_window_and_rotary_schedules_independent() {
                 );
             }
             json!({"model_type": "cohere_compass", "architectures":["CohereCompassForConditionalGeneration"],
-                "text_config": config})
+                "text_config": config, "vision_config": {"depth":3, "deepstack_visual_indexes":[2]}})
         } else {
             config.clone()
         };
@@ -86,6 +86,7 @@ fn compass_text_keeps_window_and_rotary_schedules_independent() {
         );
         if parent {
             check_compass_axes(root.path(), &fixture, &tensors, base);
+            check_compass_deepstack(root.path(), &fixture, &tensors);
         }
         check_trace(
             imported.model.graph,
@@ -99,6 +100,112 @@ fn compass_text_keeps_window_and_rotary_schedules_independent() {
             invalid["rope_parameters"]["full_attention"]["rope_type"] = json!("linear");
             write_config(root.path(), &invalid);
             reject(root.path(), "scaled rotary is unsupported");
+        }
+    }
+}
+
+fn check_compass_deepstack(
+    root: &std::path::Path,
+    fixture: &oracle::Fixture,
+    tensors: &[super::SourceTensor],
+) {
+    use super::{Tensor, session};
+    let model = import_cohere_compass_deepstack_decoder_checkpoint(
+        root,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut native = session(model.model.graph, model.weights, "none");
+    let plain = import_cohere_compass_multimodal_decoder_checkpoint(
+        root,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let mut plain = session(plain.model.graph, plain.weights, "none");
+    let table = tensors
+        .iter()
+        .find(|t| t.name == "model.language_model.embed_tokens.weight")
+        .unwrap();
+    let width = fixture.hidden;
+    let stride = width * 4;
+    let x = Tensor::from_raw(
+        DataType::Float32,
+        vec![1, 2, width],
+        &table.bytes[stride..3 * stride],
+    )
+    .unwrap();
+    let pos = Tensor::from_i64(&[3, 1, 2], &[0, 1, 0, 2, 0, 3]).unwrap();
+    let head = fixture.head_dims[0];
+    let empty = Tensor::zeros(DataType::Float32, vec![1, fixture.kv_heads, 0, head]).unwrap();
+    let media = Tensor::from_f32(
+        &[1, width],
+        &(0..width).map(|i| (i as f32 - 9.) / 7.).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let none = Tensor::zeros(DataType::Float32, vec![0, width]).unwrap();
+    let mask = |bytes: [u8; 2]| Tensor::from_raw(DataType::Bool, vec![1, 2], &bytes).unwrap();
+    let common = [
+        ("inputs_embeds", &x),
+        ("position_ids", &pos),
+        ("past_key_values.0.key", &empty),
+        ("past_key_values.0.value", &empty),
+        ("past_key_values.1.key", &empty),
+        ("past_key_values.1.value", &empty),
+    ];
+    let expected = plain.run(&common).unwrap();
+    let mut run = |mask: &Tensor, features: &Tensor| {
+        let args = common
+            .into_iter()
+            .chain([
+                ("visual_pos_mask", mask),
+                ("deepstack_features.0", features),
+            ])
+            .collect::<Vec<_>>();
+        native.run(&args).map_err(Box::new)
+    };
+    let without = run(&mask([0, 0]), &none).unwrap();
+    let with = run(&mask([1, 0]), &media).unwrap();
+    assert!(
+        run(&mask([1, 1]), &media).is_err(),
+        "must not broadcast one feature row to two visual tokens"
+    );
+    assert!(
+        run(&mask([0, 0]), &media).is_err(),
+        "a text-only step must not discard extra visual rows"
+    );
+    for (i, port) in native.outputs().iter().enumerate() {
+        assert_eq!(
+            without[i].as_bytes(),
+            expected[i].as_bytes(),
+            "{}",
+            port.name
+        );
+        if port.name.starts_with("present.0.") {
+            assert_eq!(
+                with[i].as_bytes(),
+                without[i].as_bytes(),
+                "injection must follow block 0 KV projection"
+            );
+        } else if port.name.starts_with("present.1.") {
+            let a = with[i].to_vec_f32();
+            let b = without[i].to_vec_f32();
+            let mut changed = false;
+            for (a, b) in a.chunks_exact(2 * head).zip(b.chunks_exact(2 * head)) {
+                changed |= a[..head] != b[..head];
+                assert_eq!(
+                    &a[head..],
+                    &b[head..],
+                    "unmasked row must not receive the residual"
+                );
+            }
+            assert!(
+                changed,
+                "block 1 must consume the injected block 0 residual"
+            );
+        } else if port.name == "logits" {
+            assert_ne!(with[i].as_bytes(), without[i].as_bytes());
         }
     }
 }

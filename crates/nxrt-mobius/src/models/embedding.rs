@@ -242,9 +242,26 @@ fn replace_masked_rows(
     replace_indexed_rows(op, embeddings, &indices, features)
 }
 
-fn mask_indices(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+pub(super) fn mask_indices(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
     let indices = op.onnx("NonZero", &[mask.into()], &[])?;
     op.transpose(&indices, &[1, 0])
+}
+
+pub(super) fn add_indexed_rows(
+    op: &mut OpBuilder<'_>,
+    embeddings: Value,
+    indices: &Value,
+    features: &Value,
+) -> Result<Value> {
+    let rows = op.onnx("GatherND", &[(&embeddings).into(), indices.into()], &[])?;
+    let shape = op.shape(&rows)?;
+    let features = op.onnx(
+        "Reshape",
+        &[features.into(), (&shape).into()],
+        &[("allowzero", Attribute::Int(1))],
+    )?;
+    let updates = op.add(&rows, &features)?;
+    replace_indexed_rows(op, embeddings, indices, &updates)
 }
 
 fn replace_indexed_rows(
