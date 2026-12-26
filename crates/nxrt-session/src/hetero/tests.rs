@@ -2299,6 +2299,7 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
     extra.compiled_host_source_domain = Some(domain);
     extra.return_host_artifact = true;
     let extra = Arc::new(extra);
+    let installed = linked_compile_only_cpu(&weights, limits);
     if !crate::session_build::hetero_placement_env_enabled(true) {
         assert!(result.is_err());
         assert!(
@@ -2306,6 +2307,7 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
             "the pinned provider cannot cover both calls alone"
         );
         assert!(build_with_extra(&custom_graph, cpu, extra.clone(), limits).is_err());
+        assert!(build_with_extra(&custom_graph, installed, extra.clone(), limits).is_err());
         assert!(extra.compiled_host_claims.lock().unwrap().is_empty());
         assert_eq!(forks.load(Ordering::SeqCst), 0);
         assert_eq!(compiles.load(Ordering::SeqCst), 0);
@@ -2363,9 +2365,14 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
     // The registered source and a private audit retaining Second fit. The
     // ordinary audit must still charge expansion of the unpinned call.
     let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
-    for (source, peer) in [
-        (&two_call_graph, unused.clone()),
-        (&custom_graph, extra.clone()),
+    for (source, compiler, peer) in [
+        (
+            &two_call_graph,
+            cpu.clone() as Arc<dyn ExecutionProvider>,
+            unused.clone(),
+        ),
+        (&custom_graph, cpu.clone(), extra.clone()),
+        (&custom_graph, installed.clone(), extra.clone()),
     ] {
         let limited = OnnxLoadLimits {
             expanded_nodes: (1..30)
@@ -2386,14 +2393,15 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
         };
         assert!(nxrt_executor::validate_portable_function_expansion(source, &limited).is_err());
         assert!(matches!(
-            build_with_extra(source, cpu.clone(), peer, limited),
+            build_with_extra(source, compiler, peer, limited),
             Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
                 limit: "expanded_nodes",
+                maximum,
                 ..
-            }))
+            })) if maximum == limited.expanded_nodes.get()
         ));
     }
-    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 2);
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 3);
     assert_eq!(forks.load(Ordering::SeqCst), 3);
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
     assert!(
@@ -2432,29 +2440,49 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
 
     let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
-    let mut custom_session = build_with_extra(&custom_graph, cpu.clone(), extra.clone(), limits)
-        .expect("a declared custom operator can receive its own closed offer beside live calls");
-    let plan = custom_session.heterogeneous_plan().unwrap();
-    assert!(plan.is_compiled_host_cover());
-    assert_eq!(
-        plan.node_placement,
-        HashMap::from([(call, EpId(1)), (neg, EpId(0)), (custom, EpId(2))])
-    );
-    assert_eq!(plan.transfers.len(), 2);
-    assert_eq!(custom_session.graph().opset_import(domain), Some(1));
-    assert_eq!(custom_session.graph().node(custom).domain(), domain);
-    assert_eq!(
-        custom_session.graph().node(call).op_type,
-        "OuterFusedAddRelu"
-    );
-    assert_eq!(custom_session.graph().node(neg).op_type, "Second");
-    assert_eq!(extra.compiled_host_claims.lock().unwrap().len(), 1);
-    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
+    for (index, peer) in [cpu.clone() as Arc<dyn ExecutionProvider>, installed]
+        .into_iter()
+        .enumerate()
+    {
+        let mut custom_session = build_with_extra(
+            &custom_graph,
+            peer.clone(),
+            extra.clone(),
+            limits,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "custom source with {conversion}/{optimization} and installed compiler={}: {error}",
+                index == 1
+            )
+        });
+        let plan = custom_session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(call, EpId(1)), (neg, EpId(0)), (custom, EpId(2))])
+        );
+        assert_eq!(plan.transfers.len(), 2);
+        assert!(Arc::ptr_eq(
+            custom_session.exec.allocation_provider(),
+            &peer
+        ));
+        assert_eq!(plan.host_compiler_forks.len(), usize::from(index == 0));
+        assert_eq!(custom_session.graph().opset_import(domain), Some(1));
+        assert_eq!(custom_session.graph().node(custom).domain(), domain);
+        assert_eq!(
+            custom_session.graph().node(call).op_type,
+            "OuterFusedAddRelu"
+        );
+        assert_eq!(custom_session.graph().node(neg).op_type, "Second");
+        assert_eq!(
+            custom_session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [-1., 0., -15., -60.]
+        );
+    }
+    assert_eq!(extra.compiled_host_claims.lock().unwrap().len(), 2);
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 2);
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
-    assert_eq!(
-        custom_session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-        [-1., 0., -15., -60.]
-    );
     let compiled = compiles.load(Ordering::SeqCst);
     let error = build(&custom_graph, cpu, limits)
         .err()
@@ -20575,6 +20603,142 @@ fn ordered_host_cover_leaves_fallback_available_after_an_ineligible_prefix() {
         session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [1., 0., 3., 0.]
     );
+}
+
+#[test]
+fn ordered_host_covers_keep_live_calls_beside_independently_offered_custom_ops() {
+    let mut graph = kept_fused_add_relu_graph(true);
+    let call = graph.nodes().keys().next().unwrap();
+    let tail_input = graph.outputs()[0];
+    let tail_output = graph.create_named_value("positive", DataType::Float32, static_shape([4]));
+    let tail = graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(tail_input)],
+        vec![tail_output],
+    ));
+    let domain = "fixture.neg";
+    graph.set_opset_import(domain, 1);
+    let output = graph.create_named_value("negative", DataType::Float32, static_shape([4]));
+    let mut neg = Node::new(NodeId(0), "Neg", vec![Some(tail_output)], vec![output]);
+    neg.set_domain(domain);
+    let neg = graph.insert_node(neg);
+    graph.set_outputs(vec![output]);
+
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiles = Arc::new(AtomicUsize::new(0));
+    let head = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                op: "OuterFusedAddRelu",
+                requires_retained: false,
+                compiled: compiles.clone(),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let mut custom = AcceleratorEp::new(vec![]);
+    custom.device = DeviceId::cpu();
+    custom.compiled_regions_only = true;
+    custom.host_model_paths = Some(ModelPathLog::default());
+    custom.host_offers = Some(vec![SourceRegionClaim {
+        node_ids: vec![neg],
+        input_values: vec![tail_output],
+        output_values: vec![output],
+        lowered_work: None,
+    }]);
+    custom.compiled_host_source_domain = Some(domain);
+    custom.return_host_artifact = true;
+    let custom = Arc::new(custom);
+    let installed = linked_compile_only_cpu(&weights, limits);
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut ordinary = AcceleratorEp::new(vec!["Relu"]);
+    ordinary.device = DeviceId::cpu();
+    ordinary.host_compiler_forks = Some(forks.clone());
+    ordinary.legacy_optimizer_decline = Some("fixture supports only a source region");
+    let build =
+        |peer: Arc<dyn ExecutionProvider>, include_custom: bool, limits: &OnnxLoadLimits| {
+            let order = crate::ExecutionProviderOrder::new(head.clone()).then(peer);
+            crate::session_build::build_ordered_with_mode(
+                graph.clone(),
+                weights.clone(),
+                if include_custom {
+                    order.then(custom.clone())
+                } else {
+                    order
+                },
+                false,
+                true,
+                None,
+                None,
+                limits,
+            )
+        };
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(8).unwrap(),
+        ..limits
+    };
+    let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+    let input = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
+    let custom_queries = |provider: &AcceleratorEp| {
+        provider
+            .host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len()
+    };
+    let peers: [Arc<dyn ExecutionProvider>; 2] = [installed.clone(), Arc::new(ordinary)];
+    for (index, peer) in peers.into_iter().enumerate() {
+        let queries = custom_queries(&custom);
+        assert!(matches!(
+            build(peer.clone(), true, &limited),
+            Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                maximum: 8,
+                ..
+            }))
+        ));
+        assert_eq!(compiles.load(Ordering::SeqCst), index);
+        assert_eq!(forks.load(Ordering::SeqCst), 0);
+        assert_eq!(custom_queries(&custom), queries);
+        let legacy = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let mut session = build(peer, true, &limits).unwrap_or_else(|error| {
+            panic!(
+                "ordered Host source with compiler fork={}: {error}",
+                index == 1
+            )
+        });
+        let plan = &session.routing().unwrap().program.plan;
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(call, EpId(0)), (tail, EpId(1)), (neg, EpId(2))])
+        );
+        assert_eq!(plan.transfers.len(), 2);
+        let source = plan.legalized_graph.as_deref().unwrap();
+        assert_eq!(source.node(call).op_type, "OuterFusedAddRelu");
+        assert_eq!(source.node(neg).domain(), domain);
+        assert_eq!(source.opset_import(domain), Some(1));
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [-0., -1., -5., -80.]
+        );
+        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), legacy);
+    }
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 4);
+    assert!(matches!(
+        build(installed, false, &limits),
+        Err(SessionError::UnsupportedOp { domain: missing_domain, op_type, .. })
+            if missing_domain == domain && op_type == "Neg"
+    ));
+    assert_eq!(compiles.load(Ordering::SeqCst), 2);
+    assert_eq!(forks.load(Ordering::SeqCst), 1);
+    assert_eq!(custom.compiled_host_claims.lock().unwrap().len(), 2);
 }
 
 #[test]
