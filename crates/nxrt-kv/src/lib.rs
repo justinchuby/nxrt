@@ -405,6 +405,17 @@ pub enum KvError {
         start: usize,
         sink_len: usize,
     },
+    /// A read-only projection must start on a page boundary and fit the live sequence.
+    #[error(
+        "sequence {seq} cannot project rows {start}..{end} of {length}, use an ordered range within the sequence starting at a multiple of {block_size}"
+    )]
+    PagedInvalidRange {
+        seq: SequenceId,
+        start: usize,
+        end: usize,
+        length: usize,
+        block_size: usize,
+    },
     /// More query tokens were requested than the sequence currently holds.
     #[error(
         "sequence {seq} query_len {query_len} exceeds its context length {context_len}; append \

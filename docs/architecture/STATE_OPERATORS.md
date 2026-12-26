@@ -3349,9 +3349,19 @@ independent output readers. Use `stage` for one position per lineage or
 and softcap. Each flattened query sees the prefix ending at that token,
 so a right bound cannot exclude any additional keys.
 
-All readers without explicit masks share ONNX `nonpad_kv_seqlen`, one
-INT64 per query uploaded once per bound batch. A different left window
-changes an Attention attribute without creating a mask.
+For each query, intersect each reader's left window with its logical
+chunk, if any. Round the earliest start across readers down to a page
+boundary. The replica projects pages from there through the query. A
+single global reader keeps the entire prefix in scope. Explicit holes
+cannot shorten the projection. The source sequence remains intact.
+
+Ordinary readers share ONNX `nonpad_kv_seqlen`, one INT64 per query
+relative to the first projected page. A different left window changes
+an Attention attribute without creating a mask. When all readers use
+the same page-aligned chunk size, the table itself enforces the chunk
+boundary. Otherwise the chunk reader stages Boolean visibility over the
+projection. It intersects any explicit visibility using absolute logical
+positions, including when the chunk size does not divide the page size.
 
 An explicit Boolean visibility row or FP32 additive bias uses the reader's
 own binding. Host staging intersects the operand with the window and live
@@ -3362,9 +3372,13 @@ same frozen fork invisible to an earlier query.
 The graph determines the budget. A singleton head axis uses one row per
 query. An explicit per-head or symbolic axis reserves all query heads.
 For a symbolic axis each token can supply either one row or one per head.
-The private binding spans the configured page capacity, so prefer length
-and window attributes when they describe the visibility exactly.
-Use `InvocationSession` for computed score rules or a log normalizer.
+For new persistent bindings, `blocks_per_sequence` and `blocks` are upper
+bounds. Cap the former at the widest reader's worst-case page count and
+the latter at the total table entries. This bounds the pools, table,
+explicit mask bindings and any dense fallback. A preallocated tensor
+replica keeps its original shapes. If a query exceeds the available
+width, staging fails before any fork. Use `InvocationSession` for
+computed linear or coordinate rules, or a log normalizer.
 
 Identical compiled policies reuse one set of bindings serially. Different
 policies run in one graph with shared page views, one Q per distinct graph
@@ -3372,9 +3386,19 @@ input and one context per reader. Drift can remove a shared view when
 every consumer reads it through the indexed kernel. Other consumers keep
 the ordinary tensor projection.
 
-For example, a three-token chunk appended after 15 rows binds
-`[16,17,18]`, even though all three queries reference the same final
-page table. The first query cannot read a future token in that table.
+For example, append two tokens after 31 rows with 16 rows per page.
+Each line refers to the same private history at a different query.
+
+```text
+                          global reader         all readers in chunks of 16
+logical query position    page IDs   length     page IDs   length
+31                        0,1        32         1          16
+32                        0,1,2      33         2           1
+```
+
+Page IDs here are logical. A physical replica can pack the two local
+pages into two slots and bind one column per query. Accepting the first
+token still publishes a complete 32-row history.
 
 The runtime holds the tickets and private sequences until all synchronous
 reads return. A binding, capacity, append, dispatch or completion error
@@ -3422,7 +3446,7 @@ for chunk in chunks {
 ```
 
 Validate all rows before forking. Append to one private sequence per
-ticket, then repeat its block table references for the queries. Only
+ticket, then project its page table at each query's cut. Only
 the table, pools, Q and visibility enter the read graph. A query at position
 `p` can see at most positions `0..=p`, even when the final page contains
 later values. A dense reader may multiply hidden values by zero, so reject

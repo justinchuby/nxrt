@@ -81,6 +81,29 @@ impl AttentionWindow {
         )
     }
 
+    /// Chronological bounds before explicit holes and coordinate predicates.
+    /// Evaluate these on the logical sequence, before rebasing a physical view.
+    pub fn reader_range(
+        reader: &nxrt_ir::state::KvQueryRow<'_>,
+        end: usize,
+        remaining: usize,
+    ) -> (usize, usize) {
+        let (lo, hi) = Self::kv_range(reader.options.visibility, end, remaining);
+        if let nxrt_ir::state::KvScore::SameChunk { size, .. } = reader.score {
+            // Integer ONNX Div truncates toward zero. A query just
+            // before key zero still lies in chunk zero. Earlier
+            // chunks have no keys. Causality independently clips hi.
+            if remaining.saturating_sub(end) >= size.get() {
+                return (0, 0);
+            }
+            let position = end.saturating_sub(remaining);
+            let start = position - position % size;
+            (lo.max(start), hi.min(start.saturating_add(size.get())))
+        } else {
+            (lo, hi)
+        }
+    }
+
     /// Half-open intersection with the valid key interval; an empty row has
     /// equal endpoints. A negative query position is meaningful for external KV.
     pub fn key_range(self, position: i64, valid_keys: usize, causal: bool) -> (usize, usize) {
