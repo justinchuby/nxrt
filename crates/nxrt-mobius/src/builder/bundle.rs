@@ -13,6 +13,9 @@ pub struct StateBundle {
 impl GraphBuilder {
     pub fn bundle_input(&mut self, name: &str, spec: BundleSpec) -> Result<StateBundle> {
         spec.validate().map_err(invalid)?;
+        for field in &spec.fields {
+            self.check_source_shape(&field.name, &field.shape)?;
+        }
         let edge = self.opaque_input(name, bundle_type())?;
         Ok(StateBundle {
             edge,
@@ -62,11 +65,7 @@ impl StateBundle {
         let mut outputs = Vec::with_capacity(self.spec.fields.len());
         for field in &self.spec.fields {
             let id = op.builder.auto_value();
-            let dims = field
-                .shape
-                .iter()
-                .map(|&n| DimExpr::from(Dim::Static(n)))
-                .collect();
+            let dims = field.shape.iter().copied().map(DimExpr::from).collect();
             op.builder
                 .facts
                 .insert(id, NodeIo::typed(TypeInfo::new(field.dtype, dims)));
@@ -96,11 +95,11 @@ impl StateBundle {
             if *name != expected.name
                 || !ty.is_some_and(|ty| {
                     ty.dtype == expected.dtype
-                        && ty
+                        && ty.shape.iter().cloned().eq(expected
                             .shape
                             .iter()
-                            .map(|d| d.as_const())
-                            .eq(expected.shape.iter().map(|&n| Some(n as i64)))
+                            .copied()
+                            .map(DimExpr::from))
                 })
             {
                 return Err(invalid(format!(

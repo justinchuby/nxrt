@@ -4,7 +4,10 @@ mod kv;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{MobiusError, ModelGraphInfo, Result, assembly::check_tensor, builder::Value};
-use nxrt_ir::{DataType, Graph, ValueId};
+use nxrt_ir::{
+    DataType, Graph, Shape, ValueId,
+    state::{BundleSpec, NativeStateVersion, native_schema},
+};
 use nxrt_metadata::{DecoderStateGroup, PortRole, ShapeRecurrence, WorkflowSpec};
 
 /// Original keyed initializer geometry. Storage and decoded logical dimensions
@@ -56,6 +59,59 @@ pub struct ComponentArtifact {
     origin: std::sync::Arc<()>,
 }
 
+// A binding transform preserves graph-local IDs, including symbolic axes.
+// Keep this separate from the tensor-only ModelGraphInfo projection.
+#[derive(PartialEq)]
+enum PortType {
+    Tensor(DataType, Shape),
+    State(NativeStateVersion, Option<BundleSpec>),
+}
+
+fn interface(graph: &Graph) -> Result<Vec<(String, PortType)>> {
+    let mut native = None;
+    graph
+        .inputs()
+        .iter()
+        .chain(graph.outputs())
+        .map(|&id| {
+            let value = graph
+                .try_value(id)
+                .ok_or_else(|| invalid(format_args!("missing public value {id:?}")))?;
+            let name = value
+                .name
+                .clone()
+                .ok_or_else(|| invalid(format_args!("unnamed public value {id:?}")))?;
+            let ty = if value
+                .declared_type
+                .as_ref()
+                .and_then(|t| t.opaque_type())
+                .is_some()
+            {
+                if native.is_none() {
+                    native = Some(native_schema(graph).map_err(invalid)?);
+                }
+                let schema = native.as_ref().unwrap();
+                let version = schema
+                    .version(id)
+                    .ok_or_else(|| invalid(format_args!("unknown state port {name:?}")))?;
+                PortType::State(version, schema.bundle_spec(id).cloned())
+            } else {
+                let (dtype, shape) = value
+                    .tensor_dtype()
+                    .filter(|t| *t != DataType::Undefined)
+                    .zip(value.tensor_shape())
+                    .ok_or_else(|| {
+                        invalid(format_args!(
+                            "public port {name:?} needs a ranked tensor or a typed state value"
+                        ))
+                    })?;
+                PortType::Tensor(dtype, shape.clone())
+            };
+            Ok((name, ty))
+        })
+        .collect()
+}
+
 impl ComponentArtifact {
     pub(crate) fn new(
         graph: Graph,
@@ -104,14 +160,14 @@ impl ComponentArtifact {
     where
         E: From<MobiusError>,
     {
-        let interface = self.graph_info()?;
+        let original = interface(&self.graph)?;
         let inputs = self.graph.inputs().to_vec();
         let outputs = self.graph.outputs().to_vec();
         let (graph, result) = transform(self.graph)?;
         self.graph = graph;
         if self.graph.inputs() != inputs
             || self.graph.outputs() != outputs
-            || self.graph_info()? != interface
+            || interface(&self.graph)? != original
         {
             return Err(invalid(format_args!("{operation} changed public port identity; preserve named public ports or supply an explicit graph remap")).into());
         }

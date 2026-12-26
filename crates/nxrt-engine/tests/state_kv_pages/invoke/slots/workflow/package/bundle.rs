@@ -11,7 +11,7 @@ fn source(schema: &str) -> anyhow::Result<Vec<u8>> {
     let field = |name: &str| BundleField {
         name: name.into(),
         dtype: DataType::Float32,
-        shape: vec![1],
+        shape: vec![1.into()],
     };
     let state = g.bundle_input(
         "prior",
@@ -23,7 +23,7 @@ fn source(schema: &str) -> anyhow::Result<Vec<u8>> {
                 BundleField {
                     name: "rng".into(),
                     dtype: DataType::Uint32,
-                    shape: vec![6],
+                    shape: vec![6.into()],
                 },
             ],
         },

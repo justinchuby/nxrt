@@ -271,7 +271,7 @@ fn project_stream(graph: Graph) -> Graph {
         [BundleField {
             name: "stream".into(),
             dtype: DataType::Uint32,
-            shape: vec![6],
+            shape: vec![6.into()],
         }]
     );
     let name = native.graph().value(id).name.clone();

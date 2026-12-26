@@ -205,7 +205,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
     let mut versions = HashSet::new();
     let mut schema = NativeSchema::default();
     let mut bundles = Vec::new();
-    let mut field_reads = HashSet::new();
+    let mut field_reads = HashMap::new();
     for &id in graph.inputs() {
         if graph
             .value(id)
@@ -279,7 +279,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
                 && let BundleOp::Read { state, outputs, .. } = &op
                 && graph.value(*state).is_graph_input()
             {
-                field_reads.extend(outputs.iter().copied());
+                field_reads.extend(outputs.iter().enumerate().map(|(i, &id)| (id, (*state, i))));
             }
             bundles.push(op);
             continue;

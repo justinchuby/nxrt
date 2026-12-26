@@ -61,11 +61,23 @@ fn parakeet_tdt_step_initializes_on_blank_and_replays_on_later_blanks() {
         assert_eq!(imported.weights.bytes(w.weight()).unwrap(), t.bytes);
     }
     let (graph, groups) = imported.component.into_parts();
-    assert_eq!(
-        groups.iter().map(|g| g.ports.len()).collect::<Vec<_>>(),
-        [2, 2]
-    );
-    let mut native = session(graph, imported.weights, "none");
+    assert!(groups.is_empty());
+    let [_, _, prediction, lstm] = *graph.inputs() else {
+        panic!("expected two opaque inputs")
+    };
+    let flat = nxrt_ir::state::NativeStateGraph::new(graph, &[])
+        .unwrap()
+        .lower()
+        .unwrap();
+    let names = [prediction, lstm].map(|id| {
+        let fields = &flat.plan.schema().bundle_spec(id).unwrap().fields;
+        assert_eq!(fields.len(), 2);
+        flat.bundle_ports[&id]
+            .iter()
+            .map(|&p| flat.graph.value(p).name.clone().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut native = session(flat.graph, imported.weights, "none");
     let frame = Tensor::from_f32(&[1, 1, 2], &[0.75, 0.25]).unwrap();
     let initial = [
         Tensor::zeros(DataType::Float32, vec![1, 1, 1]).unwrap(),
@@ -79,10 +91,10 @@ fn parakeet_tdt_step_initializes_on_blank_and_replays_on_later_blanks() {
             .run(&[
                 ("encoder_frame", &frame),
                 ("decoder_input_ids", &ids),
-                ("past_prediction", &s[0]),
-                ("past_prediction_initialized", &s[1]),
-                ("past_hidden.0", &s[2]),
-                ("past_cell.0", &s[3]),
+                (&names[0][0], &s[0]),
+                (&names[0][1], &s[1]),
+                (&names[1][0], &s[2]),
+                (&names[1][1], &s[3]),
             ])
             .unwrap()
     };

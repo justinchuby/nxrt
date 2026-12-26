@@ -1,48 +1,43 @@
 //! Projected prediction carry and initialization for blank-skipping transducers.
-use super::{
-    Edge,
-    sequence::{fixed_port, replacement},
-};
+use super::{BundleField, BundleSpec, StateBundle};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, OpBuilder, Value},
 };
 use nxrt_ir::{DataType, Dim};
-use nxrt_metadata::ScalarValue;
 
-pub(crate) struct PredictionState(Edge<2>);
+pub(crate) struct PredictionState {
+    prior: StateBundle,
+    value: Value,
+    initialized: Value,
+}
 
 impl GraphBuilder {
     pub(crate) fn prediction_input(&mut self, batch: Dim, width: usize) -> Result<PredictionState> {
-        Ok(PredictionState(self.declare(
-            replacement("prediction_output"),
-            [
-                fixed_port(
-                    "past_prediction",
-                    "present_prediction",
-                    DataType::Float32,
-                    vec![batch, 1.into(), width.into()],
-                    Some(0),
-                    Some(ScalarValue::Float(0.)),
-                ),
-                fixed_port(
-                    "past_prediction_initialized",
-                    "present_prediction_initialized",
-                    DataType::Bool,
-                    vec![batch, 1.into()],
-                    Some(0),
-                    Some(ScalarValue::Bool(false)),
-                ),
-            ],
-        )?))
-    }
-
-    pub(crate) fn prediction_output(
-        &mut self,
-        past: &PredictionState,
-        next: &PredictionState,
-    ) -> Result<()> {
-        self.bind(&past.0, &next.0)
+        let prior = self.bundle_input(
+            "past_prediction",
+            BundleSpec {
+                schema: "pkg.nxrt.transducer.prediction.v1".into(),
+                fields: vec![
+                    BundleField {
+                        name: "prediction".into(),
+                        dtype: DataType::Float32,
+                        shape: vec![batch, 1.into(), width.into()],
+                    },
+                    BundleField {
+                        name: "initialized".into(),
+                        dtype: DataType::Bool,
+                        shape: vec![batch, 1.into()],
+                    },
+                ],
+            },
+        )?;
+        let fields = prior.read(&mut self.ops())?;
+        Ok(PredictionState {
+            prior,
+            value: fields[0].clone(),
+            initialized: fields[1].clone(),
+        })
     }
 }
 
@@ -53,9 +48,8 @@ impl PredictionState {
         token: &Value,
         blank: i64,
     ) -> Result<Value> {
-        op.builder.check_write(&self.0)?;
         let blank = op.onnx("Equal", &[token.into(), blank.into()], &[])?;
-        let skip = op.onnx("And", &[(&blank).into(), (&self.0.values[1]).into()], &[])?;
+        let skip = op.onnx("And", &[(&blank).into(), (&self.initialized).into()], &[])?;
         op.unary("Not", &skip)
     }
 
@@ -64,19 +58,21 @@ impl PredictionState {
         op: &mut OpBuilder<'_>,
         active: &Value,
         candidate: &Value,
-    ) -> Result<(Value, Self)> {
-        op.builder.check_write(&self.0)?;
+    ) -> Result<(Value, StateBundle)> {
         let active_rows = op.onnx("Unsqueeze", &[active.into(), Input::Ints(&[2])], &[])?;
         let value = op.onnx(
             "Where",
             &[
                 (&active_rows).into(),
                 candidate.into(),
-                (&self.0.values[0]).into(),
+                (&self.value).into(),
             ],
             &[],
         )?;
-        let initialized = op.onnx("Or", &[active.into(), (&self.0.values[1]).into()], &[])?;
-        Ok((value.clone(), Self(self.0.successor([value, initialized]))))
+        let initialized = op.onnx("Or", &[active.into(), (&self.initialized).into()], &[])?;
+        let next = self
+            .prior
+            .replace(op, &[("prediction", &value), ("initialized", &initialized)])?;
+        Ok((value, next))
     }
 }

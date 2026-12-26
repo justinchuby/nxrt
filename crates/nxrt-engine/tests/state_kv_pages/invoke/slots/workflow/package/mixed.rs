@@ -10,10 +10,18 @@ use nxrt_session::state::{BundleOwner, StateOwner};
 const SHAPE: [usize; 4] = [1, 1, 1, 2];
 
 fn bytes() -> anyhow::Result<Vec<u8>> {
+    model(false)
+}
+
+fn model(dynamic_rows: bool) -> anyhow::Result<Vec<u8>> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 12,
         max_inline_bytes: 0,
     });
+    let mut shape = SHAPE.map(Into::into);
+    if dynamic_rows {
+        shape[2] = g.symbol("chunk")?;
+    }
     let carry = g.bundle_input(
         "prior",
         BundleSpec {
@@ -22,17 +30,13 @@ fn bytes() -> anyhow::Result<Vec<u8>> {
                 .map(|name| BundleField {
                     name: name.into(),
                     dtype: DataType::Float32,
-                    shape: SHAPE.into(),
+                    shape: shape.into(),
                 })
                 .into(),
         },
     )?;
     // Compete for the preferred projection names. Interleave port types.
-    let x = g.input(
-        "kv_tensor_0",
-        DataType::Float32,
-        SHAPE.map(Into::into).into(),
-    )?;
+    let x = g.input("kv_tensor_0", DataType::Float32, shape.into())?;
     let history = g.kv_state_input("history")?;
     let mut op = g.ops();
     let old = carry.read(&mut op)?;
@@ -301,6 +305,48 @@ pipeline:
         let [k, v] = s.export_kv("history")?;
         assert_eq!(k.to_vec_f32(), [0., 0., 1., 2.]);
         assert_eq!(v.to_vec_f32(), [1., 2., x[0], x[1]]);
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_dynamic_row_operands_bind_the_actual_tuple_before_dispatch() -> anyhow::Result<()> {
+    let (graph, weights) =
+        nxrt_loader::load_model_ir_bytes_with_weights(&model(true)?, ".", &Default::default())?;
+    let owners: [(&str, StateOwner); 2] = [
+        ("history", KvOwner::dense(2.try_into()?).into()),
+        ("prior", BundleOwner::new().into()),
+    ];
+    let mut s = InvocationSession::new(graph, weights, cpu()?, &owners)?;
+    let empty = s.empty("history")?;
+    let field = |n| Tensor::zeros(DataType::Float32, vec![1, 1, n, 2]);
+    assert!(
+        s.initial_fields("prior", vec![("context", field(2)?), ("last", field(1)?)])
+            .is_err()
+    );
+    let init = |n| -> anyhow::Result<_> {
+        Ok(s.initial_fields("prior", vec![("context", field(n)?), ("last", field(n)?)])?)
+    };
+    let [one, two, three] = [init(1)?, init(2)?, init(3)?];
+    let mut run = |carry, x: &Tensor| -> anyhow::Result<_> {
+        Ok(s.invoke(
+            &[("kv_tensor_0", x)],
+            &[("prior", carry), ("history", &empty)],
+        )?)
+    };
+    let mismatch = run(&two, &field(1)?).err().unwrap();
+    assert!(
+        mismatch.to_string().contains("must match state extent"),
+        "{mismatch}"
+    );
+    assert!(run(&three, &field(3)?).is_err());
+    for (carry, rows) in [(&two, 2), (&one, 1), (&two, 2)] {
+        let out = run(carry, &field(rows)?)?;
+        assert_eq!(out.state("extended")?.history()?.length, rows);
+        assert_eq!(
+            out.state("next")?.export_fields()?[0].1.shape,
+            [1, 1, rows, 2]
+        );
     }
     Ok(())
 }
