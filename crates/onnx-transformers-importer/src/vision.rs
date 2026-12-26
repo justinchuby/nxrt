@@ -35,6 +35,7 @@ pub(crate) mod step3p7_projector;
 pub(crate) mod step3p7_stem;
 pub(crate) mod swiftformer;
 pub(crate) mod swin;
+pub(crate) mod uvdoc;
 pub(crate) mod vit;
 
 use crate::{

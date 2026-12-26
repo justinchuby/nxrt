@@ -696,6 +696,13 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_uvdoc_checkpoint` imports the UVDoc document rectification grid
+from original Float32 checkpoint tensors. Feed prepared Float32 NCHW
+`pixel_values` at or above `minimum_image_side`. The `last_hidden_state`
+output has two coordinate channels; each spatial dimension is the input
+dimension ceiling-divided by `grid_stride`. Preprocessing and image
+resampling are not part of the graph.
+
 `import_cohere_compass_vision_checkpoint` composes the full Compass vision
 tower for a parent or standalone checkpoint. Feed flattened Float32
 `pixel_values` and the interpolation taps, coordinates, and frame IDs from
