@@ -319,6 +319,7 @@ pub use vision::sam3::{
     ImportedSam3TextPromptedImage, import_sam3_text_and_box_prompted_image_checkpoint,
     import_sam3_text_prompted_image_checkpoint,
 };
+pub use vision::sam3::{ImportedSam3TrackerFrameBank, import_sam3_tracker_frame_bank_checkpoint};
 pub use vision::sam3::{
     ImportedSam3TrackerImageMasks, ImportedSam3TrackerMaskDecoder, ImportedSam3TrackerTwoWay,
     import_sam3_tracker_guided_masks_checkpoint, import_sam3_tracker_guided_two_way_checkpoint,
