@@ -50,6 +50,8 @@ mod qwen3_5;
 mod superpoint;
 #[path = "support/uvdoc_native.rs"]
 mod uvdoc;
+#[path = "support/vitpose_native.rs"]
+mod vitpose;
 #[path = "support/voxtral_realtime_text_native.rs"]
 mod voxtral_realtime_text;
 

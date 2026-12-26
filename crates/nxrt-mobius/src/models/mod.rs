@@ -49,6 +49,7 @@ pub mod mobilenet;
 pub mod normalized_cross_attention;
 pub mod normalized_cross_decoder;
 pub mod normalized_qkv;
+pub mod offset_patch_stem;
 pub mod ordered_experts;
 pub mod packed_bicubic_positions;
 pub mod patch_audio_encoder;
