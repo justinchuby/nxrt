@@ -84,8 +84,10 @@ more than one requested provider. The fallback is not queried before the
 requested providers have had their existing recovery opportunity.
 Each requested fork can retry its own overlapping offers to finish the
 remaining work before a lower-priority provider is queried.
-Once work is retained, an exclusive provider cannot reserve part of the
-remaining work in this trial.
+An exclusive provider queried before any work is retained must offer a
+complete single-provider cover. Its incomplete offers cannot block a later
+provider. Once work is retained, an exclusive provider cannot reserve part
+of the remainder in the requested-fork trial.
 A declined compiler or cover leaves the original ordered fallback path
 available; the new trial does not select a whole-provider replacement.
 Flat sources with live model-local calls may use this trial after a
