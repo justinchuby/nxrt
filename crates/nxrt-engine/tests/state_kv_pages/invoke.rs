@@ -429,3 +429,6 @@ fn unknown_batch_requires_initial_facts_and_real_operand_shapes() -> anyhow::Res
 
 #[path = "invoke/slots.rs"]
 mod slots;
+
+#[path = "invoke/window.rs"]
+mod window;
