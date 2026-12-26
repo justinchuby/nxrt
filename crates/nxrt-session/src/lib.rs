@@ -1606,7 +1606,7 @@ impl SessionBuilder {
             && self.weight_sharing_group.is_none()
             && sources.is_none_or(|sources| sources.is_empty());
         let prefer_compiled_host_root =
-            allows_compiled_placement && opset_conversion == OpsetConversionPolicy::Auto;
+            allows_compiled_placement && opset_conversion != OpsetConversionPolicy::Strict;
         let can_plan_controlled_regions = allows_compiled_placement
             && self.cpu_fallback_provider.is_none()
             && self.execution_resources.is_none()
