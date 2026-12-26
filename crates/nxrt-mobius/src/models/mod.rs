@@ -14,6 +14,7 @@ pub mod bounding_box_encoder;
 pub mod causal_audio;
 mod causal_stack;
 pub mod clip;
+pub mod clipped_swiglu;
 mod codebook;
 pub mod conv_norm;
 pub mod convnext;

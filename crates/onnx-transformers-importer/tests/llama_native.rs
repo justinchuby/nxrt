@@ -1794,6 +1794,77 @@ enum PlaceholderDecoder {
     Qianfan,
 }
 
+#[test]
+fn step3p7_ffn_binds_dense_or_shared_expert_and_clips_after_silu() {
+    use onnx_transformers_importer::import_step3p7_feed_forward_checkpoint;
+
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "step3p7", "image_token_id": 3, "text_config": {
+            "model_type": "step3p5", "hidden_size": 2, "vocab_size": 4, "dtype": "bfloat16",
+            "num_hidden_layers": 2, "intermediate_size": 1, "share_expert_dim": 1,
+            "moe_layers_enum": "1", "swiglu_limits_shared": [0, 1],
+        },
+    });
+    let enc = |x: &[f32]| {
+        x.iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let round = |x| half::bf16::from_f32(x).to_f32();
+    let tensors: Vec<_> = [(0, "mlp"), (1, "share_expert")]
+        .into_iter()
+        .flat_map(|(layer, branch)| {
+            [
+                ("gate", [1, 2], [1., 0.]),
+                ("up", [1, 2], [0., 1.]),
+                ("down", [2, 1], [0.5, -1.]),
+            ]
+            .map(|(stem, shape, value)| SourceTensor {
+                name: format!("model.layers.{layer}.{branch}.{stem}_proj.weight"),
+                shape: shape.to_vec(),
+                dtype: "BF16",
+                bytes: enc(&value),
+            })
+        })
+        .collect();
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let x: [f32; 8] = [2., 3., 2., -3., -2., 3., 0.5, -0.5];
+    let input = Tensor::from_raw(DataType::BFloat16, vec![1, 4, 2], &enc(&x)).unwrap();
+    for layer in 0..2 {
+        let m = import_step3p7_feed_forward_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+            layer,
+        )
+        .unwrap();
+        assert_eq!(m.shared_expert, layer == 1);
+        for tensor in &tensors[3 * layer..][..3] {
+            let bound = m.weights.named_initializer(&tensor.name).unwrap();
+            assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
+            assert_eq!(m.weights.bytes(bound.weight()).unwrap(), tensor.bytes);
+        }
+        let expected: Vec<_> = x
+            .chunks_exact(2)
+            .flat_map(|v| {
+                let gate = round(v[0] / (1. + (-v[0]).exp()));
+                let (gate, up) = if layer == 1 {
+                    (gate.min(1.), v[1].clamp(-1., 1.))
+                } else {
+                    (gate, v[1])
+                };
+                let product = round(gate * up);
+                [round(0.5 * product), -product]
+            })
+            .collect();
+        let mut m = session(m.graph, m.weights, "none");
+        let out = m.run(&[("hidden_states", &input)]).unwrap();
+        assert_eq!(out[0].shape, [1, 4, 2]);
+        assert_eq!(out[0].as_bytes(), enc(&expected));
+    }
+}
+
 fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
     use onnx_transformers_importer::{
         import_audioflamingo3_text_checkpoint, import_moss_transcribe_diarize_text_checkpoint,
