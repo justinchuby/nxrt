@@ -6,6 +6,7 @@ use std::cell::Cell;
 enum Filter {
     Exact([usize; 2]),
     AtLeast(usize),
+    TotalBytes,
 }
 thread_local! {
     static FILTER: Cell<Filter> = const { Cell::new(Filter::Exact([0; 2])) };
@@ -24,6 +25,10 @@ fn observe(bytes: usize) {
                         value[1] += usize::from(bytes == sizes[1]);
                     }
                     Filter::AtLeast(minimum) => value[0] += usize::from(bytes >= minimum),
+                    Filter::TotalBytes => {
+                        value[0] = value[0].saturating_add(bytes);
+                        value[1] = value[1].max(bytes);
+                    }
                 }
                 counts.set(value);
             });
@@ -59,6 +64,12 @@ pub fn watched<T>(sizes: [usize; 2], run: impl FnOnce() -> T) -> (T, [usize; 2])
 pub fn at_least<T>(minimum: usize, run: impl FnOnce() -> T) -> (T, usize) {
     let (result, counts) = measured(Filter::AtLeast(minimum), run);
     (result, counts[0])
+}
+/// Total and largest request on the calling thread. A realloc contributes its
+/// entire new size, even when the allocator grows the existing backing.
+#[allow(dead_code)]
+pub fn requested_bytes<T>(run: impl FnOnce() -> T) -> (T, [usize; 2]) {
+    measured(Filter::TotalBytes, run)
 }
 fn measured<T>(filter: Filter, run: impl FnOnce() -> T) -> (T, [usize; 2]) {
     struct Stop;
