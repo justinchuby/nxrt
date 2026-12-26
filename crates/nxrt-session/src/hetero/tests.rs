@@ -25306,7 +25306,7 @@ fn mixed_partial_pin_keeps_verified_functions_on_device_and_completes_the_host_t
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn mixed_partial_pins_charge_portable_host_calls_but_not_retained_device_calls() {
+fn mixed_pins_charge_portable_host_calls_but_not_retained_device_calls() {
     if !crate::session_build::hetero_placement_env_enabled(true) {
         return;
     }
@@ -25314,7 +25314,7 @@ fn mixed_partial_pins_charge_portable_host_calls_but_not_retained_device_calls()
         "mixed-device-native-host-portable-functions",
         "plugin_ordered_regions.c",
     );
-    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (fixture, ledger, stats) = deferred_region_provider(path.clone(), "ordered");
     let (mut source, projection) = retained_device_projection_source(false);
     let projected = source.outputs()[0];
     let negated = source.create_named_value("negated", DataType::Float32, static_shape([1, 1]));
@@ -25373,12 +25373,20 @@ fn mixed_partial_pins_charge_portable_host_calls_but_not_retained_device_calls()
         crate::RegionSelector::Nodes([local, second].into()),
         EpId(0),
     );
-    let build = |graph, control, max_nodes| {
+    let pinned_all = pinned_both
+        .clone()
+        .pin_region(crate::RegionSelector::Nodes([abs].into()), EpId(0));
+    let build = |graph, control, max_nodes, conversion| {
+        let order = crate::ExecutionProviderOrder::new(host.clone()).then(device.clone());
+        let order = if conversion == "none" {
+            order.then(accel_slot(2, vec!["Abs"]).provider)
+        } else {
+            order
+        };
         crate::InferenceSession::builder()
             .model_graph(graph, weights.clone())
-            .execution_providers(
-                crate::ExecutionProviderOrder::new(host.clone()).then(device.clone()),
-            )
+            .execution_providers(order)
+            .option("opset_conversion", conversion)
             .load_limits(OnnxLoadLimits {
                 expanded_nodes: std::num::NonZeroUsize::new(max_nodes).unwrap(),
                 ..OnnxLoadLimits::default()
@@ -25386,12 +25394,16 @@ fn mixed_partial_pins_charge_portable_host_calls_but_not_retained_device_calls()
             .placement_control(control)
             .build()
     };
-    for (control, limit) in [
-        (pinned_device, max_nodes),
-        (pinned_both.clone(), max_nodes - 1),
+    for (control, limit, conversion) in [
+        (pinned_device, max_nodes, "auto"),
+        (pinned_both.clone(), max_nodes - 1, "auto"),
+        (pinned_all.clone(), max_nodes - 1, "auto"),
+        (pinned_all.clone(), max_nodes - 1, "none"),
     ] {
-        let Err(error) = build(source.clone(), control, limit) else {
-            panic!("the portable Host calls must be pinned and their expansions funded");
+        let Err(error) = build(source.clone(), control, limit, conversion) else {
+            panic!(
+                "the portable Host calls must be pinned and their expansions funded under {conversion}"
+            );
         };
         assert!(
             matches!(
@@ -25411,7 +25423,7 @@ fn mixed_partial_pins_charge_portable_host_calls_but_not_retained_device_calls()
         nxrt_ir::Dim::Static(1),
         nxrt_ir::Dim::Symbolic(extent),
     ]);
-    let Err(error) = build(conflict, pinned_both.clone(), max_nodes) else {
+    let Err(error) = build(conflict, pinned_both.clone(), max_nodes, "auto") else {
         panic!("opposite pins cannot split a non-fixed projection");
     };
     assert!(
@@ -25427,31 +25439,109 @@ fn mixed_partial_pins_charge_portable_host_calls_but_not_retained_device_calls()
     );
     assert_eq!(stats()[3], 0);
 
-    let mut session = build(source, pinned_both, max_nodes)
-        .expect("only the pinned portable Host calls need expansion funding");
+    for (run, (pins, conversion)) in [
+        (pinned_both, "auto"),
+        (pinned_all.clone(), "auto"),
+        (pinned_all, "none"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+        let mut session = build(source.clone(), pins, max_nodes, conversion).unwrap_or_else(|error| {
+        panic!("only the pinned portable Host calls need expansion funding under {conversion}: {error}")
+    });
+        let plan = session.heterogeneous_plan().unwrap();
+        let [device, host] = plan.partitions.as_slice() else {
+            panic!("expected the retained Device call and privately expanded Host tail");
+        };
+        assert_eq!(
+            (device.ep, device.nodes.as_slice()),
+            (EpId(1), &[projection][..])
+        );
+        assert!(device.is_compiled_device());
+        assert_eq!(
+            (host.ep, host.nodes.as_slice()),
+            (EpId(0), &[local, second, abs][..])
+        );
+        let [transfer] = plan.transfers.as_slice() else {
+            panic!("only the fixed projection can cross the cut");
+        };
+        assert_eq!(transfer.value, projected);
+        assert_eq!(session.graph().node(local).op_type, "LocalNeg");
+        assert_eq!(session.graph().node(second).op_type, "LocalNeg");
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
+        let x = Tensor::from_f32(&[1, 32], &[1.; 32]).unwrap();
+        let output = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(output[0].to_vec_f32(), [-64.]);
+        assert_eq!(output[1].to_vec_f32(), [64.]);
+        drop(session);
+        assert_eq!(stats()[3], run + 1);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+
+    // SAFETY: the exact test image owns these hooks for its future offers.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+    let (mut portable, first) = deferred_device_graph();
+    let intermediate = portable.outputs()[0];
+    let boundary = portable.create_named_value("boundary", DataType::Float32, static_shape([1]));
+    let mut next = Node::new(
+        NodeId(0),
+        "Deferred",
+        vec![Some(intermediate)],
+        vec![boundary],
+    );
+    next.set_domain("fixture");
+    let next = portable.insert_node(next);
+    let output = portable.create_named_value("result", DataType::Float32, static_shape([1]));
+    let mut tail = Node::new(NodeId(0), "LocalNeg", vec![Some(boundary)], vec![output]);
+    tail.set_domain("test.local");
+    let tail = portable.insert_node(tail);
+    portable.set_opset_import("test.local", 1);
+    portable.set_outputs(vec![output]);
+    let key = ModelFunctionKey::new("test.local", "LocalNeg", "");
+    let function = source.model_functions[&key].clone();
+    let max_nodes =
+        portable.num_nodes() + function.declaration.node.len() + function.body.num_nodes() + 5;
+    portable.model_functions.insert(key, function);
+    let pins = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([first, next].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([tail].into()), EpId(0));
+    let before = stats()[3];
+    let error = build(portable.clone(), pins.clone(), max_nodes - 1, "none")
+        .err()
+        .expect("even with no retained calls, portable expansion must be funded");
+    assert!(
+        matches!(error, SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+        limit: "expanded_nodes", maximum, ..
+    }) if maximum == max_nodes - 1)
+    );
+    assert_eq!(stats()[3], before);
+    let mut session = build(portable, pins, max_nodes, "none")
+        .expect("two adjacent Device cuts may refine around a portable Host call");
     let plan = session.heterogeneous_plan().unwrap();
-    let [device, host] = plan.partitions.as_slice() else {
-        panic!("expected the retained Device call and privately expanded Host tail");
-    };
     assert_eq!(
-        (device.ep, device.nodes.as_slice()),
-        (EpId(1), &[projection][..])
+        plan.partitions
+            .iter()
+            .map(|part| (part.ep, part.nodes.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            (EpId(1), &[first][..]),
+            (EpId(1), &[next][..]),
+            (EpId(0), &[tail][..])
+        ]
     );
-    assert!(device.is_compiled_device());
-    assert_eq!(
-        (host.ep, host.nodes.as_slice()),
-        (EpId(0), &[local, second, abs][..])
-    );
-    let [transfer] = plan.transfers.as_slice() else {
-        panic!("only the fixed projection can cross the cut");
-    };
-    assert_eq!(transfer.value, projected);
-    let x = Tensor::from_f32(&[1, 32], &[1.; 32]).unwrap();
-    let output = session.run(&[("x", &x)]).unwrap();
-    assert_eq!(output[0].to_vec_f32(), [-64.]);
-    assert_eq!(output[1].to_vec_f32(), [64.]);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, boundary);
+    assert_eq!(stats()[3] - before, 2);
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-5.]);
     drop(session);
-    assert_eq!(stats()[3], 1);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 
