@@ -11752,6 +11752,88 @@ fn strict_controlled_placement_selects_a_closed_host_cover() {
 }
 
 #[test]
+fn strict_controlled_host_cover_preserves_flat_custom_source() {
+    let (mut graph, [inv, neg]) = custom_inverse_negation_graph();
+    graph.set_opset_import("", 11);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let probes = ProbeLog::default();
+    let mut standalone = AcceleratorEp::new(vec!["Neg"]);
+    standalone.probes = Some(probes.clone());
+    let standalone = Arc::new(standalone);
+    let build = |owner: Arc<dyn ExecutionProvider>, control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(standalone.clone()).then(owner))
+            .option("opset_conversion", "strict")
+            .placement_control(control)
+            .build()
+    };
+    let scored = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let controls = [
+        PlacementControl::new().require_exclusive(EpId(1)),
+        PlacementControl::new().exclude_ep(EpId(0)),
+    ];
+    for control in controls.iter().cloned() {
+        let mut session = build(cpu.clone(), control)
+            .expect("the required Host compiler can cover the converted and custom nodes");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert!(plan.transfers.is_empty());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(inv, EpId(1)), (neg, EpId(1))])
+        );
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        let domain = nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN;
+        assert_eq!(session.graph().opset_import(domain), Some(1));
+        assert_eq!(session.graph().node(inv).domain(), domain);
+        let input = Tensor::from_f32(&[2, 2], &[2., 0., 0., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [-0.5, 0., 0., -0.25]
+        );
+    }
+    let compiled = Arc::new(AtomicUsize::new(0));
+    let partial = |op| {
+        Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(SubsetCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                    op,
+                    requires_retained: false,
+                    compiled: compiled.clone(),
+                    fail_compile: Arc::new(Default::default()),
+                    work_requests: None,
+                })),
+        )
+    };
+    for control in controls {
+        let error = build(partial("linalg_inv"), control.clone())
+            .err()
+            .expect("the required Host compiler must admit the converted node");
+        assert!(
+            matches!(&error, SessionError::OpsetConversion { diagnostics } if diagnostics.contains("Neg")),
+            "{error}"
+        );
+        let error = build(partial("Neg"), control)
+            .err()
+            .expect("strict evidence for the changed node alone is not a complete cover");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("pkg.torch.aten::linalg_inv")
+                    && placement_summary.contains("Host offer")),
+            "{error}"
+        );
+    }
+    assert_eq!(compiled.load(Ordering::SeqCst), 0);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), scored);
+    assert!(probes.lock().unwrap().is_empty());
+}
+
+#[test]
 fn controlled_host_cover_with_conversion_disabled_preserves_the_source_opset() {
     let graph = fixed_private_if_graph();
     let store = weights();
