@@ -299,7 +299,7 @@ fn guarded_session_rejects_invalid_bindings_and_retries_from_same_parent() -> Re
     };
     let before = run(2, 1, 8).unwrap();
     for (p, visible, count, reason) in [
-        (2, 0, 8, "visible key"),
+        (2, 2, 8, "0 or 1"),
         (CAP, 1, 8, "capacity"),
         (2, 1, 7, "missing binding"),
         (2, 1, 9, "duplicate"),

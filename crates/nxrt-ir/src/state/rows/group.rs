@@ -42,6 +42,7 @@ impl RowGroup {
                     query,
                     mask,
                     output,
+                    ..
                 } => {
                     let index = if let Some(&index) = by_version.get(&state) {
                         index

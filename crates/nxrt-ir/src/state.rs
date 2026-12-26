@@ -8,6 +8,8 @@ pub use bundle::{BundleField, BundleOp, BundleSpec, bundle_type};
 pub use tensor_loop::validate_tensor_loop_body;
 mod conv;
 mod effects;
+mod visibility;
+pub use visibility::KvVisibility;
 mod fixed_prefix;
 mod lower;
 pub use lower::{KvTensorGraph, NativeStateGraph, StateTensorGraph, lower_kv};
@@ -127,6 +129,7 @@ pub enum KvOp<S> {
         state: S,
         query: ValueId,
         mask: Option<ValueId>,
+        visibility: KvVisibility,
         output: ValueId,
     },
 }

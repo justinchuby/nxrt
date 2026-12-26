@@ -62,6 +62,25 @@ impl AttentionWindow {
         !self.is_active() || (is_causal && self.right.is_none())
     }
 
+    /// A state reader aligns the last query to the last key of the
+    /// observed version. Count the current row in `remaining`.
+    pub fn kv_range(
+        rule: nxrt_ir::state::KvVisibility,
+        valid_keys: usize,
+        remaining: usize,
+    ) -> (usize, usize) {
+        let window = Self {
+            left: rule.left,
+            right: rule.right,
+        };
+        // The signed frontier can precede the first key for external KV.
+        window.key_range(
+            (valid_keys as i64).saturating_sub(remaining as i64),
+            valid_keys,
+            rule.causal,
+        )
+    }
+
     /// Half-open intersection with the valid key interval; an empty row has
     /// equal endpoints. A negative query position is meaningful for external KV.
     pub fn key_range(self, position: i64, valid_keys: usize, causal: bool) -> (usize, usize) {

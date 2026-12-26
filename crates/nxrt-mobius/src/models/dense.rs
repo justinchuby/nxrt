@@ -3043,7 +3043,7 @@ pub struct DenseOutputs<C = KvCache> {
 enum StackMask<'a> {
     Indexed(usize),
     Padding(Option<&'a Value>),
-    Visibility(Value),
+    Visibility(Option<Value>),
 }
 struct BlockInputs<C> {
     hidden: Value,
@@ -3285,12 +3285,17 @@ impl LayerHistory for KvState {
         [query, key, value]: [Value; 3],
         input: &BlockInputs<Self>,
     ) -> Result<(Value, Self)> {
-        let mask = input.attention_mask.as_ref().ok_or_else(|| {
-            invalid(
-                "visibility",
-                "supply the complete causal mask for each KV query",
-            )
-        })?;
+        let ResolvedCausalMask::AppendOrder { window } = &layer.mask else {
+            return Err(invalid(
+                "opaque KV history",
+                "only append-order queries have an implicit causal frontier",
+            ));
+        };
+        let rule = nxrt_ir::state::KvVisibility {
+            causal: true,
+            left: window.as_ref().map(SlidingWindowMask::left_extent),
+            right: None,
+        };
         let extent = |n| {
             i64::try_from(n).map_err(|_| invalid("head geometry", "reshape extents must fit INT64"))
         };
@@ -3302,7 +3307,7 @@ impl LayerHistory for KvState {
         let k = split(&key, layer.kv_heads, layer.width)?;
         let v = split(&value, layer.kv_heads, layer.value_width)?;
         let next = self.append(op, &k, &v)?;
-        let read = next.attention(op, &q, Some(mask))?;
+        let read = next.attention_with_visibility(op, &q, rule, input.attention_mask.as_ref())?;
         let read = op.transpose(&read, &[0, 2, 1, 3])?;
         let width = layer
             .query_heads
@@ -4263,16 +4268,14 @@ impl DenseDecoder {
                 let AttentionModule::Causal(layer) = &self.blocks[i].attention else {
                     return false;
                 };
-                matches!(layer.mask, ResolvedCausalMask::AppendOrder { window: None })
-                    && layer.attention_scale.is_none()
-                    && layer.attention_softcap.is_none()
+                layer.attention_scale.is_none() && layer.attention_softcap.is_none()
             })
     }
 
     fn validate_attention_inputs(&self, fixed: bool, masked: bool) -> Result<()> {
         if fixed {
             let supported = self.supports_history() && self.cache_layers.iter().all(|&i| {
-                matches!(&self.blocks[i].attention, AttentionModule::Causal(layer) if layer.width == layer.value_width)
+                matches!(&self.blocks[i].attention, AttentionModule::Causal(layer) if layer.width == layer.value_width && matches!(layer.mask, ResolvedCausalMask::AppendOrder {window: None}))
             });
             require(
                 "fixed KV",
@@ -4388,18 +4391,18 @@ impl DenseForward<'_> {
     }
 
     /// Compose the same decoder stack with immutable KV versions in a caller's
-    /// graph. Supply the complete visibility input described by
-    /// [CausalLMTask::build_with_history], and one state per causal block.
+    /// graph. Supply one state per causal block. Optional Boolean visibility
+    /// further restricts each layer's own causal and local-window rules.
     pub fn forward_with_history(
         &self,
         op: &mut OpBuilder<'_>,
         input: DenseInputs<KvState>,
-        visibility: Value,
+        visibility: Option<Value>,
     ) -> Result<DenseOutputs<KvState>> {
         require(
             "opaque KV history",
             self.decoder.supports_history() && input.position_history.is_none(),
-            "requires full append-order attention with default scale, no score softcap, sinks or position history. Use the tensor task for other attention semantics",
+            "requires append-order attention with default scale, no score softcap, sinks or position history. Use the tensor task for other attention semantics",
         )?;
         let embeddings = self.validate_sequence(op, &input)?;
         if self.decoder.rotary_sections.is_none() {
@@ -4629,7 +4632,7 @@ impl DenseForward<'_> {
                 )
             }
             StackMask::Padding(None) => (None, None),
-            StackMask::Visibility(mask) => (None, Some(mask)),
+            StackMask::Visibility(mask) => (None, mask),
         };
         let visual_locations = visual_residuals
             .map(|(mask, _)| crate::models::embedding::mask_indices(op, mask))
@@ -4724,10 +4727,9 @@ struct ResidualProfile<'a> {
 
 impl CausalLMTask {
     /// Build an opaque KV graph. Each attention layer consumes past.i and
-    /// publishes present.i, indexed by source block. The caller supplies the
-    /// complete `Bool [batch,1,tokens,total_tokens]` attention_mask. For causal
-    /// visibility allow j <= past_len + i on query row i, excluding padding.
-    /// Provide at least one visible key per row. Positions are independent.
+    /// publishes present.i, indexed by source block. For contiguous, unpadded
+    /// calls the graph derives visibility from each observed KV version.
+    /// For an explicit mask use [DenseForward::forward_with_history].
     pub fn build_with_history(
         self,
         module: &DenseDecoder,
@@ -4740,13 +4742,7 @@ impl CausalLMTask {
         let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
         let tokens = graph.symbol("tokens")?;
-        let total = graph.symbol("total_tokens")?;
         let (embeddings, positions) = self.sequence_inputs(&mut graph, module, batch, tokens)?;
-        let mask = graph.input(
-            "attention_mask",
-            DataType::Bool,
-            vec![batch, 1.into(), tokens, total],
-        )?;
         let caches = module
             .cache_layers
             .iter()
@@ -4760,7 +4756,7 @@ impl CausalLMTask {
                 caches,
                 position_history: None,
             },
-            mask,
+            None,
         )?;
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
@@ -5554,7 +5550,11 @@ mod tests {
             unreachable!()
         };
         layer.mask = CausalMaskPolicy::AppendOrder { window: Some(4) };
-        for def in [scaled, capped, windowed] {
+        let module = DenseDecoder::new(resolve(windowed, 4, 64)?, 4096)?;
+        let graph = CausalLMTask::default().build_with_history(&module, limits)?;
+        assert!(graph.nodes().values().any(|n| n.op_type == "KVAttention"
+            && n.attr("left_window_size").and_then(Attribute::as_int) == Some(3)));
+        for def in [scaled, capped] {
             let module = DenseDecoder::new(resolve(def, 4, 64)?, 4096)?;
             assert!(!module.supports_history());
             let task = CausalLMTask::default();

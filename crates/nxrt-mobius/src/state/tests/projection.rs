@@ -118,10 +118,10 @@ fn projected_attention_guards_hidden_rows_across_reload_and_session_handoff() ->
                 assert_eq!(&y[0].to_vec_f32()[..2], &[3., 1.]);
             }
         }
-        let bad = bools(vec![2, 1, 2, p + 2], &vec![0; visible.len()]);
+        let hidden = bools(vec![2, 1, 2, p + 2], &vec![0; visible.len()]);
         let mut invalid = feeds;
-        invalid[3].1 = &bad;
-        assert!(a.run(&invalid).is_err());
+        invalid[3].1 = &hidden;
+        assert_eq!(a.run(&invalid).unwrap()[0].to_vec_f32(), [0.; 16]);
         let short_mask = bools(vec![2, 1, 2, 1], &[1; 4]);
         invalid[3].1 = &short_mask;
         assert!(a.run(&invalid).is_err());

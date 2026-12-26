@@ -1155,7 +1155,7 @@ impl OpBuilder<'_> {
 
     /// Read a valid prefix or a circular window. The optional Bool
     /// `[B,1,U,C]` mask uses chronological order (column zero is oldest).
-    /// Supply at least one visible key per query. This reads one version:
+    /// Fully masked queries return zero context. This reads one version:
     /// split a chunk if a later write would evict a key needed by an earlier query.
     pub fn kv_indexed_attention(
         &mut self,
