@@ -1,5 +1,104 @@
 use super::*;
-use onnx_transformers_importer::import_moonshine_streaming_frontend_checkpoint;
+use onnx_transformers_importer::{
+    import_moonshine_streaming_encoder_checkpoint, import_moonshine_streaming_frontend_checkpoint,
+};
+
+#[test]
+fn moonshine_encoder_uses_exclusive_windows_and_unit_offset_scale() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = json!({"model_type":"moonshine_streaming_encoder","hidden_size":2,
+        "sample_rate":1000,"frame_ms":2.0,"num_hidden_layers":1,"num_attention_heads":1,
+        "num_key_value_heads":1,"intermediate_size":2,"sliding_windows":[[1,2]]});
+    let mut first = [0f32; 40];
+    first[4] = 1.;
+    first[19] = 1.;
+    let mut second = [0f32; 40];
+    second[4] = 1.;
+    second[29] = 1.;
+    let id = [1f32, 0., 0., 1.];
+    let zeros = [0f32; 4];
+    let keys = [
+        ("embedder.linear.weight", vec![2, 2], &id[..]),
+        ("embedder.comp.log_k", vec![], &[0.]),
+        ("embedder.conv1.weight", vec![4, 2, 5], &first),
+        ("embedder.conv1.bias", vec![4], &[0.; 4]),
+        ("embedder.conv2.weight", vec![2, 4, 5], &second),
+        ("embedder.conv2.bias", vec![2], &[0.; 2]),
+        ("layers.0.input_layernorm.gamma", vec![2], &[0.5, 1.]),
+        ("layers.0.post_attention_layernorm.gamma", vec![2], &[0.; 2]),
+        ("layers.0.self_attn.q_proj.weight", vec![2, 2], &zeros),
+        ("layers.0.self_attn.k_proj.weight", vec![2, 2], &zeros),
+        ("layers.0.self_attn.v_proj.weight", vec![2, 2], &id),
+        ("layers.0.self_attn.o_proj.weight", vec![2, 2], &id),
+        ("layers.0.mlp.fc1.weight", vec![2, 2], &zeros),
+        ("layers.0.mlp.fc1.bias", vec![2], &[0.; 2]),
+        ("layers.0.mlp.fc2.weight", vec![2, 2], &zeros),
+        ("layers.0.mlp.fc2.bias", vec![2], &[0.25, -0.25]),
+        ("final_norm.gamma", vec![2], &[0.25, -0.5]),
+    ];
+    let tensors = keys.map(|(key, shape, vals)| SourceTensor {
+        name: key.into(),
+        shape,
+        dtype: "F32",
+        bytes: vals.iter().flat_map(|x| x.to_le_bytes()).collect(),
+    });
+    write_checkpoint(dir.path(), &config, &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let frontend = import_moonshine_streaming_frontend_checkpoint(
+        dir.path(),
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let model = import_moonshine_streaming_encoder_checkpoint(
+        dir.path(),
+        admission,
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut w = [0.; 24];
+    w[0] = 1.;
+    w[9] = 1.;
+    w[16] = 1.;
+    let wave = Tensor::from_f32(&[1, 24], &w).unwrap();
+    let mask = Tensor::from_i64(&[1, 24], &[1; 24]).unwrap();
+    let inputs = [("input_values", &wave), ("attention_mask", &mask)];
+    let x = session(frontend.graph, frontend.weights, "none")
+        .run(&inputs)
+        .unwrap();
+    let base = x[0].to_vec_f32();
+    let norm = |a: f32, b: f32, scale: [f32; 2]| {
+        let d = (a - b) * 0.5;
+        let z = d / (d * d + 1e-5).sqrt();
+        [z * scale[0], -z * scale[1]]
+    };
+    let projected = base
+        .chunks_exact(2)
+        .map(|z| norm(z[0], z[1], [1.5, 2.]))
+        .collect::<Vec<_>>();
+    let reference = (0..3)
+        .flat_map(|i| {
+            let next = (i + 1).min(2);
+            let y = (projected[i][0] + projected[next][0]) * 0.5;
+            let z = (projected[i][1] + projected[next][1]) * 0.5;
+            norm(
+                base[i * 2] + y + 0.25,
+                base[i * 2 + 1] + z - 0.25,
+                [1.25, 0.5],
+            )
+        })
+        .collect::<Vec<_>>();
+    let out = session(model.graph, model.weights, "none")
+        .run(&inputs)
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 3, 2]);
+    near(
+        &out[0].to_vec_f32(),
+        &reference,
+        "Moonshine local attention and final norm",
+    );
+    assert_eq!(out[1].as_bytes(), &[1, 1, 1]);
+}
 
 #[test]
 fn moonshine_streaming_frontend_matches_causal_mask_and_waveform_reference() {

@@ -48,6 +48,14 @@ pub struct CausalWaveformEmbedder {
 
 impl CausalWaveformEmbedder {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let (x, mask) = self.forward(&mut graph)?;
+        graph.output("audio_embeddings", &x)?;
+        graph.output("audio_attention_mask", &mask)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(&self, graph: &mut GraphBuilder) -> Result<(Value, Value)> {
         let frame = i64::try_from(self.projection.input_width()).map_err(|_| {
             MobiusError::InvalidArgument("waveform frame size exceeds ONNX Int64".into())
         })?;
@@ -67,7 +75,6 @@ impl CausalWaveformEmbedder {
                 "waveform embedder needs a scalar log scale and matching five-tap causal convolutions".into(),
             ));
         }
-        let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
         let samples = graph.symbol("samples")?;
         let values = graph.input("input_values", FLOAT, vec![batch, samples])?;
@@ -116,8 +123,6 @@ impl CausalWaveformEmbedder {
         let x = op.transpose(&x, &[0, 2, 1])?;
         let mask = op.onnx("Squeeze", &[(&mask).into(), Input::Ints(&[1])], &[])?;
         let mask = op.cast(&mask, DataType::Bool)?;
-        graph.output("audio_embeddings", &x)?;
-        graph.output("audio_attention_mask", &mask)?;
-        graph.finish()
+        Ok((x, mask))
     }
 }
