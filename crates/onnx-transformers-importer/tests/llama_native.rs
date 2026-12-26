@@ -3200,8 +3200,14 @@ fn step3p7_assembles_projected_image_rows_in_placeholder_order() {
 enum PlaceholderDecoder {
     AudioFlamingo,
     Moss,
+    FunAsrNano,
     Qianfan,
     Voxtral,
+}
+
+#[test]
+fn fun_asr_nano_replaces_audio_placeholders_and_replays_tied_qwen3_kv() {
+    check_media_placeholder_decoder(PlaceholderDecoder::FunAsrNano);
 }
 
 #[test]
@@ -3277,11 +3283,14 @@ fn step3p7_ffn_binds_dense_or_shared_expert_and_clips_after_silu() {
 
 fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
     use onnx_transformers_importer::{
-        import_audioflamingo3_text_checkpoint, import_moss_transcribe_diarize_text_checkpoint,
-        import_qianfan_ocr_text_checkpoint, import_voxtral_text_checkpoint,
+        import_audioflamingo3_text_checkpoint, import_fun_asr_nano_text_checkpoint,
+        import_moss_transcribe_diarize_text_checkpoint, import_qianfan_ocr_text_checkpoint,
+        import_voxtral_text_checkpoint,
     };
 
     let moss = matches!(kind, PlaceholderDecoder::Moss);
+    let fun = matches!(kind, PlaceholderDecoder::FunAsrNano);
+    let tied = moss || fun;
     let qianfan = matches!(kind, PlaceholderDecoder::Qianfan);
     let voxtral = matches!(kind, PlaceholderDecoder::Voxtral);
     let root = tempfile::tempdir().unwrap();
@@ -3289,18 +3298,18 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
     let fixture = if voxtral {
         fixture()
     } else {
-        oracle::qwen(moss || qianfan, false)
+        oracle::qwen(tied || qianfan, false)
     };
     let mut text = if voxtral {
         config()
     } else {
-        qwen_config(moss || qianfan, false)
+        qwen_config(tied || qianfan, false)
     };
-    text["tie_word_embeddings"] = json!(moss);
+    text["tie_word_embeddings"] = json!(tied);
     text["dtype"] = json!("bfloat16");
     text.as_object_mut().unwrap().remove("torch_dtype");
     let mut tensors = hf_tensors(&fixture, false, "BF16");
-    if moss {
+    if tied {
         tensors.retain(|tensor| tensor.name != HEAD_KEY);
     }
     write_checkpoint(standalone.path(), &text, &tensors, false);
@@ -3311,7 +3320,7 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
     let width = fixture.hidden;
     let audio = embedding.bytes[3 * width * 2..4 * width * 2].to_vec();
     for tensor in &mut tensors {
-        tensor.name = if moss {
+        tensor.name = if tied {
             format!(
                 "model.language_model.{}",
                 tensor.name.strip_prefix("model.").unwrap()
@@ -3324,7 +3333,7 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
     if qianfan {
         text["ep_size"] = json!(1);
         text["micro_forward"] = json!(false);
-    } else if !moss && !voxtral {
+    } else if !tied && !voxtral {
         text["model_max_length"] = json!(CONTEXT);
     }
     let cfg = if voxtral {
@@ -3334,6 +3343,11 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
         json!({
             "model_type": "qianfan_ocr", "architectures": ["QianfanOCRForConditionalGeneration"],
             "torch_dtype": "bfloat16", "text_config": text, "image_token_id": 2,
+        })
+    } else if fun {
+        json!({
+            "model_type": "fun_asr_nano", "architectures": ["FunAsrNanoForConditionalGeneration"],
+            "dtype": "bfloat16", "text_config": text, "audio_token_id": 2, "tie_word_embeddings": true,
         })
     } else {
         json!({
@@ -3398,6 +3412,28 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
             m.decoder,
             m.image_token_id,
         )
+    } else if fun {
+        let m = import_fun_asr_nano_text_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+            DataType::BFloat16,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        for t in &tensors {
+            let bound = m.decoder.weights.named_initializer(&t.name).unwrap();
+            let WeightRef::External { path, offset, .. } = bound.weight() else {
+                panic!("expected external Fun-ASR tensor {}", t.name);
+            };
+            assert_eq!((path, *offset), (&windows[&t.name].0, windows[&t.name].1));
+            assert_eq!(m.decoder.weights.bytes(bound.weight()).unwrap(), t.bytes);
+        }
+        (
+            m.embeddings,
+            m.embedding_weights,
+            m.decoder,
+            m.audio_token_id,
+        )
     } else if moss {
         let m = import_moss_transcribe_diarize_text_checkpoint(
             root.path(),
@@ -3438,7 +3474,7 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
             .sum::<usize>(),
         2 * fixture.head_dims.len()
     );
-    let key = if moss {
+    let key = if tied {
         "model.language_model.embed_tokens.weight"
     } else {
         "language_model.model.embed_tokens.weight"
@@ -3450,7 +3486,7 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
             .external_mmap_provenance(bound.weight())
             .is_some()
     );
-    if moss {
+    if tied {
         assert!(
             imported.weights.named_initializer(key).is_some(),
             "tied output must share the source embedding"
