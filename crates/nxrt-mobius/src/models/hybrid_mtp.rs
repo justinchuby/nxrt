@@ -106,12 +106,12 @@ impl HybridMtpTask {
         g.validate()?;
         block.layer.validate_task_geometry(g)?;
         let context = task.effective_context(g.context);
-        let fixed_qsa = prefer_fixed_qsa
-            && block.fixed_qsa_eligible(context)
-            && context <= limits.max_inline_bytes / std::mem::size_of::<i64>();
-        let fixed_sparse_qsa =
-            prefer_fixed_sparse_qsa && !fixed_qsa && context > 0 && i64::try_from(context).is_ok();
-        let fixed_kv = fixed_qsa || fixed_sparse_qsa;
+        let profile = IndexedCacheProfile::select(
+            context,
+            prefer_fixed_qsa && block.fixed_qsa_eligible(context),
+            prefer_fixed_sparse_qsa,
+        );
+        let fixed_kv = profile.fixed();
 
         let frequency_bytes = (g.rope_width / 2)
             .checked_mul(std::mem::size_of::<f32>())
@@ -137,13 +137,6 @@ impl HybridMtpTask {
             None
         };
 
-        let profile = if fixed_sparse_qsa {
-            IndexedCacheProfile::FixedSparse
-        } else if fixed_kv {
-            IndexedCacheProfile::FixedDense
-        } else {
-            IndexedCacheProfile::Append
-        };
         let binding = IndexedBinding::declare(&mut graph, "mtp.0", 0, g, context, profile)?;
         let state = binding.state(|| {
             // Dense all-groups-visible QSA carries no pooled/tail feedback.
@@ -258,7 +251,6 @@ impl HybridMtpTask {
         let res_hc = op.reshape_to(&res_hc, &[0, 0, hidden_width])?;
 
         // Single QSA + MoE layer (blk.40)
-        let mut causal_mask = None;
         let (next_hc, next_state) = block.layer.forward_indexed(
             &mut op,
             res_hc,
@@ -268,7 +260,6 @@ impl HybridMtpTask {
             state,
             Some((context, &total)),
             fixed_kv.then_some(&positions),
-            &mut causal_mask,
         )?;
 
         let head_hidden = block.head.forward(&mut op, next_hc.clone())?;

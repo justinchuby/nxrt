@@ -16,7 +16,28 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, Dim};
 
-use super::hybrid_causal::HybridTaskGeometry;
+use super::{
+    fixed_attention::{CausalReader, Positions},
+    hybrid_causal::HybridTaskGeometry,
+};
+
+// Every fixed layer receives the same contiguous position rows. Build the
+// shared write offset and length only if a layer can read the whole prefix.
+struct FixedRows<'a> {
+    ids: &'a Value,
+    prefix: Option<Positions>,
+}
+impl<'a> FixedRows<'a> {
+    fn new(ids: &'a Value) -> Self {
+        Self { ids, prefix: None }
+    }
+    fn prefix(&mut self, op: &mut OpBuilder<'_>) -> Result<&Positions> {
+        Ok(match self.prefix {
+            Some(ref prefix) => prefix,
+            None => self.prefix.insert(Positions::new(op, self.ids)?),
+        })
+    }
+}
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("hybrid stream backbone: {detail}"))
 }
@@ -206,8 +227,7 @@ impl IndexedMixer {
         counts: &Value,
         state: IndexedLayerState,
         contiguous_context: Option<(usize, &Value)>,
-        fixed_positions: Option<&Value>,
-        causal_mask: &mut Option<Value>,
+        fixed: Option<&mut FixedRows<'_>>,
     ) -> Result<(Value, IndexedLayerState, Option<IndexedDiagnostics>)> {
         let projected = self.query_gate.forward(op, hidden.clone())?;
         let query = self.query_norm.forward(op, projected.query)?;
@@ -227,24 +247,28 @@ impl IndexedMixer {
         let query = op.reshape_to(&query, &[0, 0, self.query_width as i64])?;
         let key = op.reshape_to(&key, &[0, 0, self.kv_width as i64])?;
         let value = self.value.forward(op, hidden.clone())?;
-        let (context, state, diagnostics) = if let Some(positions) = fixed_positions
-            && contiguous_context
-                .is_some_and(|(capacity, _)| self.attention.all_groups_visible(capacity))
+        let (context, state, diagnostics) = if contiguous_context
+            .is_some_and(|(capacity, _)| self.attention.all_groups_visible(capacity))
+            && let Some(rows) = fixed
         {
-            let (capacity, _) = contiguous_context
-                .ok_or_else(|| invalid("fixed QSA cache requires a context ceiling"))?;
-            let mask = match causal_mask {
-                Some(mask) => mask,
-                None => causal_mask.insert(IndexedSparseAttention::fixed_causal_mask(
-                    op, positions, capacity,
-                )?),
-            };
-            let (context, cache) = self.attention.forward_fixed(
+            // A right-padded chunk still writes U physical rows. Earlier
+            // queries cannot see its suffix. Only the accepted prefix advances
+            // the caller's cursor, so the next write replaces tentative rows.
+            let prefix = rows.prefix(op)?;
+            let (context, cache) = CausalReader {
+                heads: self.config.query_heads,
+                kv_heads: self.config.kv_heads,
+                head_width: self.config.head_width,
+                value_width: self.config.head_width,
+                left: None,
+                scale: Some(self.config.attention_scale),
+                softcap: None,
+            }
+            .forward_state(
                 op,
-                [&query, &key, &value],
+                crate::nn::ProjectionValues { query, key, value },
+                prefix,
                 state.cache.declared()?,
-                positions,
-                mask,
             )?;
             (
                 context,
@@ -268,7 +292,7 @@ impl IndexedMixer {
                 [&query, &key, &value],
                 state.cache,
                 contiguous_context,
-                fixed_positions,
+                fixed.map(|rows| rows.ids),
             )?;
             (
                 attention.context,
@@ -479,7 +503,6 @@ impl HybridLayer {
         state: IndexedLayerState,
         contiguous_context: Option<(usize, &Value)>,
         fixed_positions: Option<&Value>,
-        causal_mask: &mut Option<Value>,
     ) -> Result<(Value, IndexedLayerState)> {
         let residual = self.attention_residual.forward(op, hyper)?;
         let (mixed, next_state) = match &self.mixer.inner {
@@ -492,8 +515,7 @@ impl HybridLayer {
                     boundary_counts,
                     state,
                     contiguous_context,
-                    fixed_positions,
-                    causal_mask,
+                    fixed_positions.map(FixedRows::new).as_mut(),
                 )?;
                 (output, next)
             }
@@ -906,8 +928,7 @@ impl HybridBackbone {
         let mut diagnostics = Vec::with_capacity(self.layers.len());
         let mut tap_hiddens = Vec::with_capacity(tap_layers.len());
         let mut verify_traces = Vec::with_capacity(self.layers.len());
-        // All fixed dense layers in this graph use the same positions and capacity.
-        let mut causal_mask = None;
+        let mut fixed = fixed_positions.map(FixedRows::new);
         for (layer_idx, (layer, state)) in self.layers.iter().zip(input.states).enumerate() {
             if tap_layers.contains(&layer_idx) {
                 // DFlash2 / EAGLE-3 target taps collapse the parallel residual
@@ -995,8 +1016,7 @@ impl HybridBackbone {
                                     &input.boundary_counts,
                                     state,
                                     contiguous_context,
-                                    fixed_positions,
-                                    &mut causal_mask,
+                                    fixed.as_mut(),
                                 )
                             })?;
                             let tail_in = if record_verify_trajectories {

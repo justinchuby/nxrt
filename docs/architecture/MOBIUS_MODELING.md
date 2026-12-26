@@ -320,6 +320,11 @@ table is the indexer's fixed scatter or growing masked overwrite, and the
 compression tail is the unfinished raw key/rotary group selected by the
 completed-group count. Standalone indexer modules use the same lowering with
 caller-owned tensors. All-visible fixed QSA declares neither index edge.
+When every complete group fits the selection budget at maximum capacity,
+the backbone and MTP draft use the same contiguous causal reader as Dense.
+The reader needs one end position per lane, independent of capacity.
+Above that budget a selected set can have holes. Keep the index history
+and explicit selection mask for those reads.
 
 The streaming audio downsampler feeds a fixed Float32 `[1, C, F, kernel_y -
 stride]` overlap into each spatial convolution. The typed feedback is the raw

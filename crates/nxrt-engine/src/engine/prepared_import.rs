@@ -1819,11 +1819,7 @@ impl PreparedImport {
         let fixed_sparse_qsa = fixed_qsa && (1..=1_048_576).contains(&profile_context);
         let valid_tokens = (device.admits_host_valid_tokens()
             && logits_indices.is_some()
-            && module.supports_valid_tokens_for_qsa(
-                fixed_qsa,
-                fixed_sparse_qsa,
-                options.max_inline_bytes,
-            ))
+            && module.supports_valid_tokens_for_qsa(fixed_qsa, fixed_sparse_qsa))
         .then_some("valid_tokens");
         let export_mtp_hidden = (valid_tokens.is_some() || module.supports_unpadded_mtp_hidden())
             && (config.speculative_pool.needs_mtp_hidden()
