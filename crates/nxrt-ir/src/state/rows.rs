@@ -1,7 +1,7 @@
 //! Single-lane attention over an input history or a functional append.
 mod group;
 mod mask;
-pub use mask::{KvRowMask, KvScore, KvScoreKind};
+pub use mask::{KvPositionRule, KvRowMask, KvScore, KvScoreKind};
 use mask::{RowTerm, ScoreSource};
 mod schedule;
 pub use schedule::KvRowWave;
@@ -200,13 +200,16 @@ impl KvRowRegion {
                 continue;
             }
             let dims = g.value(input).tensor_shape()?;
-            if dims.len() != 4 || dims[0].as_static().is_some_and(|n| n != 1) {
+            if dims.first()?.as_static().is_some_and(|n| n != 1) {
                 return None;
             }
             // A key-padding row can be shared by an arbitrary number of
             // queries. Only Q/K/V operands constrain the dispatch width.
             if mask_ports.contains(&input) {
                 continue;
+            }
+            if dims.len() != 4 {
+                return None;
             }
             if !past.contains(&input)
                 && let Some(n) = dims[2].as_static()
@@ -551,6 +554,26 @@ impl KvRowRegion {
                 .map(|reader| {
                     let score = match &reader.score {
                         ScoreSource::Plain => KvScore::Plain,
+                        ScoreSource::Positions { name, rule } => {
+                            let Some(KvRowMask::Coordinates(_, keys)) = mask_data(name) else {
+                                return Err(error(format!("supply INT32 coordinates {name:?}")));
+                            };
+                            KvScore::Positions {
+                                keys,
+                                rule: match rule {
+                                    KvPositionRule::Causal => KvPositionRule::Causal,
+                                    KvPositionRule::Prefix { prefix, width } => {
+                                        KvPositionRule::Prefix {
+                                            prefix: *prefix,
+                                            width: *width,
+                                        }
+                                    }
+                                    KvPositionRule::Distance(slopes) => {
+                                        KvPositionRule::Distance(slopes)
+                                    }
+                                },
+                            }
+                        }
                         ScoreSource::Rule { term, visible } => {
                             let visible = visible
                                 .as_deref()

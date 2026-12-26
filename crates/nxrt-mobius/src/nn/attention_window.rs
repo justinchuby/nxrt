@@ -293,7 +293,8 @@ impl PrefixWindowMask {
         })
     }
 
-    pub(crate) fn batched(
+    /// Build a [B,1,U,L] visibility rule from actual INT32 coordinates.
+    pub fn batched(
         &self,
         op: &mut OpBuilder<'_>,
         input: super::PositionBiasInputs,

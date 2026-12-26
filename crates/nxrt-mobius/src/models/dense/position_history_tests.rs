@@ -580,3 +580,57 @@ fn rotary_phases_deduplicate_identical_configs_and_preserve_distinct_ones() -> R
     );
     Ok(())
 }
+
+#[test]
+fn opaque_histories_preserve_position_rules_and_explicit_feedback() -> Result<()> {
+    use nxrt_ir::state::{NativeKvInput, NativeStateGraph};
+    let mut prefix = position_definition(None, None);
+    causal(&mut prefix.layers[0]).mask = CausalMaskPolicy::PrefixWindow {
+        prefix: 2,
+        window: 3,
+    };
+    for def in [
+        position_definition(None, None),
+        position_definition(Some(vec![0., 0.25, -0.5, 1.]), Some(4)),
+        prefix,
+    ] {
+        let module = DenseDecoder::new(resolve(def, 4, 64)?, 4096)?;
+        assert!(!module.supports_attention_mask());
+        assert_eq!(module.speculative_trunk_layers(), None);
+        let limits = Limits {
+            max_nodes: 1024,
+            max_inline_bytes: 4096,
+        };
+        assert!(
+            CausalLMTask::default()
+                .build_with_history(&module, limits, Some("valid"))
+                .is_err()
+        );
+        let g = CausalLMTask::default().build_with_history(&module, limits, None)?;
+        for (ports, name) in [
+            (g.inputs(), "past_position_history"),
+            (g.outputs(), "present_position_history"),
+        ] {
+            let port = ports
+                .iter()
+                .map(|&id| g.value(id))
+                .find(|v| v.name.as_deref() == Some(name))
+                .unwrap();
+            assert_eq!(port.tensor_dtype(), Some(DataType::Int32));
+        }
+        let roots = g
+            .inputs()
+            .iter()
+            .filter(|&&id| g.value(id).name.as_deref().unwrap().starts_with("past."))
+            .map(|&input| NativeKvInput {
+                input,
+                capacity: 64.try_into().unwrap(),
+            })
+            .collect::<Vec<_>>();
+        assert!(!roots.is_empty());
+        let plan = NativeStateGraph::new(g, &roots).unwrap();
+        assert!(plan.partition_kv_rows().is_some());
+        plan.lower().unwrap();
+    }
+    Ok(())
+}

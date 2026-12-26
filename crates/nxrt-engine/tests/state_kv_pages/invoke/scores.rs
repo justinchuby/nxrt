@@ -2,6 +2,8 @@
 //! terms after score capping. Verify both against independent scalar scores.
 #[path = "scores/chunk.rs"]
 mod chunk;
+#[path = "scores/coordinates.rs"]
+mod coordinates;
 #[path = "scores/normalizer.rs"]
 mod normalizer;
 

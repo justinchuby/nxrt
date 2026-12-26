@@ -569,6 +569,11 @@ pub fn sdpa_decode_row_accessor<'a>(
 #[derive(Clone, Copy)]
 pub enum ScoreBias<'a> {
     Linear(f32),
+    Distance {
+        keys: &'a [[u8; 4]],
+        query: i32,
+        slope: f32,
+    },
     Additive(&'a [f32]),
 }
 
@@ -602,6 +607,9 @@ pub fn try_sdpa_decode_row_accessor<'a, E>(
         }
         match bias {
             Some(ScoreBias::Linear(slope)) => score += slope * ks as f32,
+            Some(ScoreBias::Distance { keys, query, slope }) => {
+                score += -(query.abs_diff(i32::from_le_bytes(keys[ks])) as f32) * slope
+            }
             Some(ScoreBias::Additive(values)) => score += values[ks],
             None => {}
         }
