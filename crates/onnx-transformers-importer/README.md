@@ -792,6 +792,10 @@ features, and commit it. For later frames, select and read committed
 history, pack the pointers, condition the current frame, then decode and
 encode its new entry before publishing a successor version. Keep the
 memory-conditioned map for decoding, not for encoding the new entry.
+The tracker prompt, decoder, memory, pointer, and frame-bank imports also
+accept the nested `tracker_config` and original `tracker_model.*` weights
+from a built-in `Sam3VideoModel` checkpoint. This does not import the
+parent detector or its shared vision backbone.
 `import_sam3_tracker_video_vision_checkpoint` prepares those features from
 normalized NCHW `pixel_values`. It keeps the first three pyramid levels
 and returns raw skip maps, the coarse NCHW map, and its raster-major

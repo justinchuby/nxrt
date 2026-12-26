@@ -1,6 +1,7 @@
 use super::{
     geometry::{linear, norm},
     pyramid::PyramidConfig,
+    tracker_memory::tracker_video_config,
     tracker_prompts::{
         Sam3TrackerSparsePrompts, bind_image_fourier, read_prompt_config, read_prompt_config_for,
     },
@@ -231,8 +232,12 @@ fn import_sparse_masks(
     struct MemoryConfig {
         num_maskmem: Option<usize>,
     }
-    let bytes = vision_config(directory, options)?;
     let video = !matches!(frame, PreparedFrame::Image);
+    let bytes = if video {
+        tracker_video_config(directory, options)?
+    } else {
+        vision_config(directory, options)?
+    };
     let config = read_config_for(&bytes, video)?;
     let prompts = read_prompt_config_for(&bytes, video)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
@@ -315,7 +320,11 @@ fn import_mask_feedback(
     options: ImportOptions,
     video: bool,
 ) -> Result<ImportedSam3TrackerMaskDecoder> {
-    let bytes = vision_config(directory, options)?;
+    let bytes = if video {
+        tracker_video_config(directory, options)?
+    } else {
+        vision_config(directory, options)?
+    };
     let config = read_config_for(&bytes, video)?;
     let prompt_config = read_prompt_config_for(&bytes, video)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
