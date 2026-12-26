@@ -1637,6 +1637,84 @@ fn voxtral_replays_nested_llama_with_audio_placeholders() {
 }
 
 #[test]
+fn voxtral_realtime_stem_replays_both_convolution_histories() {
+    use onnx_transformers_importer::import_voxtral_realtime_stem_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"voxtral_realtime", "dtype":"bfloat16",
+        "audio_config":{"model_type":"voxtral_realtime_encoder","hidden_size":1,"num_mel_bins":1},
+        "text_config":{"model_type":"voxtral_realtime_text","hidden_size":2},
+    });
+    let enc = |x: &[f32]| {
+        x.iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let tensors: Vec<_> = [
+        ("conv1.weight", vec![1, 1, 3], vec![0.5, 0.25, 1.]),
+        ("conv1.bias", vec![1], vec![0.125]),
+        ("conv2.weight", vec![1, 1, 3], vec![-0.5, 1., 0.25]),
+        ("conv2.bias", vec![1], vec![0.25]),
+    ]
+    .into_iter()
+    .map(|(key, shape, x)| SourceTensor {
+        name: format!("audio_tower.embedder.{key}"),
+        shape,
+        dtype: "BF16",
+        bytes: enc(&x),
+    })
+    .collect();
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let (artifact, weights) = import_voxtral_realtime_stem_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    for t in tensors {
+        let w = weights.named_initializer(&t.name).unwrap();
+        assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let (graph, groups) = artifact.into_parts();
+    assert_eq!(groups.len(), 2);
+    assert!(groups.iter().all(|g| g.ports.len() == 1));
+    let mut m = session(graph, weights, "none");
+    let mut h1 = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2]).unwrap();
+    let mut h2 = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 1]).unwrap();
+    let samples = [0.5f32, 1., -2., 3., 0.25, -0.5];
+    let input = |rows: &[f32]| {
+        Tensor::from_raw(
+            DataType::BFloat16,
+            vec![1, 1, rows.len() / 2, 2],
+            &enc(rows),
+        )
+        .unwrap()
+    };
+    let mut run = |x: &Tensor, h1: &Tensor, h2: &Tensor| {
+        m.run(&[
+            ("input_features", x),
+            ("past_state.0.convolution", h1),
+            ("past_state.1.convolution", h2),
+        ])
+        .unwrap()
+    };
+    let all = run(&input(&samples), &h1, &h2);
+    assert_eq!(all[0].shape, [1, 3, 1]);
+    assert_eq!(all[1].to_vec_f32(), samples[4..]);
+    let mut chunked = Vec::new();
+    for rows in [&samples[..2], &samples[2..]] {
+        let out = run(&input(rows), &h1, &h2);
+        chunked.extend_from_slice(out[0].as_bytes());
+        h1 = out[1].clone();
+        h2 = out[2].clone();
+    }
+    assert_eq!(chunked, all[0].as_bytes());
+    assert_eq!(h1.as_bytes(), all[1].as_bytes());
+    assert_eq!(h2.as_bytes(), all[2].as_bytes());
+    assert_ne!(h2.to_vec_f32(), [0.]);
+}
+
+#[test]
 fn voxtral_offline_adds_original_float32_positions_before_bf16_rounding() {
     use onnx_transformers_importer::import_voxtral_audio_checkpoint;
     let root = tempfile::tempdir().unwrap();

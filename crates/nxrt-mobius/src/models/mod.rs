@@ -65,6 +65,7 @@ pub mod spatial_vector_quantizer;
 pub mod speaker_fusion;
 pub mod spectrogram_patches;
 pub mod squeeze_excited_mbconv;
+pub mod streaming_mel_stem;
 pub mod trajectory_transformer;
 
 pub mod causal_glu_conv;
