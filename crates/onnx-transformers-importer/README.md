@@ -605,8 +605,15 @@ Float32 weights. Feed Int64 `input_ids`, `token_type_ids`, and
 `[batch, sequence, 4]` `bbox` in left/top/right/bottom order. IDs and box
 coordinates must be nonnegative and within the original table ranges;
 left must not exceed right and top must not exceed bottom. The outputs are
-`text_embeddings` and `layout_embeddings`. The coupled encoder and task
-heads are not part of this route.
+`text_embeddings` and `layout_embeddings`.
+
+`import_lilt_checkpoint` composes those streams with the full encoder and the
+checkpoint's base pooler, sequence classifier, token classifier, or extractive
+QA head. Supply the same inputs plus an Int64 `[batch, sequence]`
+`attention_mask` (one for visible keys). The base returns
+`last_hidden_state` and `pooler_output`, classification returns `logits`,
+and QA returns `start_logits` and `end_logits`. This route takes prepared
+document inputs, not OCR or tokenization.
 
 These entry points keep each model's original input contract instead of
 substituting a text or image-classifier graph:

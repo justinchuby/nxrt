@@ -68,6 +68,7 @@ pub mod rotary_frame_encoder;
 pub mod rotary_register_vision;
 pub mod rounded_causal_attention;
 pub mod semantic_readout;
+pub mod shared_score_encoder;
 pub mod shifted_window_vision;
 pub mod sigmoid_vision_classifier;
 pub mod soft_patch_tokens;

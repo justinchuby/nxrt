@@ -16,8 +16,13 @@ use nxrt_mobius::{
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
+mod encoder;
+pub use encoder::{ImportedLilt, import_lilt_checkpoint};
+
 pub(crate) const REGISTRATION: FamilyRegistration =
-    FamilyRegistration::new("lilt").with_explicit_component("import_lilt_embeddings_checkpoint");
+    FamilyRegistration::new("lilt").with_explicit_component("import_lilt_checkpoint");
+
+const WORDS: &str = "embeddings.word_embeddings.weight";
 
 #[derive(Deserialize)]
 struct Config {
@@ -50,33 +55,11 @@ pub fn import_lilt_embeddings_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedLiltEmbeddings> {
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == "lilt",
-        "LiLT embeddings require the original lilt checkpoint config"
-    );
-    let cfg: Config =
-        serde_json::from_slice(&bytes).context("read LiLT text and layout embedding geometry")?;
-    ensure!(cfg.architectures.as_deref().is_none_or(|a| matches!(a, [name] if matches!(name.as_str(),
-        "LiltModel" | "LiltForSequenceClassification" | "LiltForTokenClassification" | "LiltForQuestionAnswering")))
-        && cfg.position_embedding_type.as_deref().is_none_or(|t| t == "absolute"),
-        "LiLT embeddings require an original LiLT architecture with absolute positions");
-    let dtype = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
-    ensure!(
-        dtype.is_none_or(|d| d == DataType::Float32),
-        "LiLT embeddings require original Float32 checkpoint storage"
-    );
-    let pad = cfg.pad_token_id.unwrap_or(0);
-    let context = pad
-        .checked_add(1)
-        .and_then(|n| cfg.max_position_embeddings.get().checked_sub(n))
-        .filter(|&n| n > 0 && pad < cfg.vocab_size.get() && i64::try_from(pad).is_ok())
-        .context(
-            "LiLT padding ID must be inside the vocabulary and leave nonpadding position rows",
-        )?;
+    let (cfg, _) = read_config(directory)?;
+    let (pad, context) = cfg.context()?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let graph = cfg
-        .bind(&source, pad)?
+        .bind(&source, &mut model_roles(&source)?, pad)?
         .build(options.graph_limits)
         .context("build the LiLT text and layout embeddings")?;
     let (artifact, weights) = bind_component(
@@ -94,43 +77,119 @@ pub fn import_lilt_embeddings_checkpoint(
     })
 }
 
+fn read_config(directory: &Path) -> Result<(Config, Vec<u8>)> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    ensure!(
+        resolver::checkpoint_identity(&bytes)?.model_type == "lilt",
+        "LiLT import requires the original lilt checkpoint config"
+    );
+    let cfg: Config =
+        serde_json::from_slice(&bytes).context("read LiLT text and layout embedding geometry")?;
+    cfg.architecture()?;
+    ensure!(
+        cfg.position_embedding_type
+            .as_deref()
+            .is_none_or(|t| t == "absolute"),
+        "LiLT position_embedding_type={:?} is unsupported; use a checkpoint with absolute positions",
+        cfg.position_embedding_type
+    );
+    let dtype = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
+    ensure!(
+        dtype.is_none_or(|d| d == DataType::Float32),
+        "LiLT config declares {dtype:?}; supply a checkpoint with original Float32 weights"
+    );
+    Ok((cfg, bytes))
+}
+
+#[derive(Clone, Copy)]
+enum Architecture {
+    Base,
+    Sequence,
+    Token,
+    Qa,
+}
+
+fn model_roles(source: &AdmittedSafeTensors) -> Result<Roles<'_>> {
+    let bare = source.tensors().any(|(key, _)| key == WORDS);
+    let wrapped = source
+        .tensors()
+        .any(|(key, _)| key == "lilt.embeddings.word_embeddings.weight");
+    ensure!(
+        bare != wrapped,
+        "LiLT needs exactly one original embedding namespace, bare or under lilt."
+    );
+    Roles::in_namespace(
+        source,
+        if bare { "" } else { "lilt." },
+        WORDS,
+        Some(DataType::Float32),
+    )
+}
+
+fn linear(roles: &mut Roles<'_>, stem: &str, output: usize, input: usize) -> Result<Linear> {
+    Ok(Linear::new(
+        roles.take_parameter(&format!("{stem}.weight"), &[output, input])?,
+        Some(roles.take_parameter(&format!("{stem}.bias"), &[output])?),
+        DataType::Float32,
+    )?)
+}
+
 impl Config {
-    fn bind(&self, source: &AdmittedSafeTensors, pad: usize) -> Result<DocumentEmbeddings> {
+    fn architecture(&self) -> Result<Architecture> {
+        Ok(match self.architectures.as_deref() {
+            None => Architecture::Base,
+            Some([name]) if name == "LiltModel" => Architecture::Base,
+            Some([name]) if name == "LiltForSequenceClassification" => Architecture::Sequence,
+            Some([name]) if name == "LiltForTokenClassification" => Architecture::Token,
+            Some([name]) if name == "LiltForQuestionAnswering" => Architecture::Qa,
+            other => anyhow::bail!(
+                "LiLT architectures={other:?} is unsupported; use an original LiLT base, classification, or extractive QA checkpoint"
+            ),
+        })
+    }
+
+    fn context(&self) -> Result<(i64, usize)> {
+        let pad = self.pad_token_id.unwrap_or(0);
+        let positions = self.max_position_embeddings.get();
+        let context = pad.checked_add(1).and_then(|n| positions.checked_sub(n))
+            .filter(|&n| n > 0 && pad < self.vocab_size.get() && i64::try_from(positions).is_ok())
+            .with_context(|| format!(
+                "LiLT pad_token_id={pad} must be inside vocab_size={} and leave nonpadding position rows within max_position_embeddings={positions}",
+                self.vocab_size,
+            ))?;
+        Ok((pad as i64, context))
+    }
+
+    fn shrink(&self) -> usize {
+        self.channel_shrink_ratio.map_or(4, NonZeroUsize::get)
+    }
+
+    fn norm(&self, roles: &mut Roles<'_>, name: &str, width: usize) -> Result<LayerNorm> {
+        Ok(LayerNorm::new(
+            roles.take_parameter(&format!("{name}.weight"), &[width])?,
+            Some(roles.take_parameter(&format!("{name}.bias"), &[width])?),
+            self.layer_norm_eps.unwrap_or(1e-12),
+            DataType::Float32,
+        )?)
+    }
+
+    fn bind(
+        &self,
+        source: &AdmittedSafeTensors,
+        roles: &mut Roles<'_>,
+        pad: i64,
+    ) -> Result<DocumentEmbeddings> {
         let hidden = self.hidden_size.get();
-        let shrink = self.channel_shrink_ratio.map_or(4, NonZeroUsize::get);
+        let shrink = self.shrink();
         let width = hidden / shrink;
         ensure!(
             hidden.is_multiple_of(6) && hidden.is_multiple_of(shrink) && width > 0,
             "LiLT hidden_size {hidden} must be divisible by six and channel_shrink_ratio {shrink}"
         );
-        const WORDS: &str = "embeddings.word_embeddings.weight";
-        let bare = source.tensors().any(|(key, _)| key == WORDS);
-        let wrapped = source
-            .tensors()
-            .any(|(key, _)| key == "lilt.embeddings.word_embeddings.weight");
-        ensure!(
-            bare != wrapped,
-            "LiLT needs exactly one original embedding namespace, bare or under lilt."
-        );
-        let mut roles = Roles::in_namespace(
-            source,
-            if bare { "" } else { "lilt." },
-            WORDS,
-            Some(DataType::Float32),
-        )?;
         let positions = self.max_position_embeddings.get();
         let spatial = self
             .max_2d_position_embeddings
             .map_or(1024, NonZeroUsize::get);
-        let epsilon = self.layer_norm_eps.unwrap_or(1e-12);
-        let norm = |r: &mut Roles<'_>, name, width| {
-            Ok::<_, anyhow::Error>(LayerNorm::new(
-                r.take_parameter(&format!("{name}.weight"), &[width])?,
-                Some(r.take_parameter(&format!("{name}.bias"), &[width])?),
-                epsilon,
-                DataType::Float32,
-            )?)
-        };
         let mut field = |axis| {
             roles.take_parameter(
                 &format!("layout_embeddings.{axis}_position_embeddings.weight"),
@@ -153,20 +212,15 @@ impl Config {
                 &[positions, width],
             )?,
             box_fields,
-            box_projection: Linear::new(
-                roles.take_parameter(
-                    "layout_embeddings.box_linear_embeddings.weight",
-                    &[width, hidden],
-                )?,
-                Some(
-                    roles
-                        .take_parameter("layout_embeddings.box_linear_embeddings.bias", &[width])?,
-                ),
-                DataType::Float32,
+            box_projection: linear(
+                roles,
+                "layout_embeddings.box_linear_embeddings",
+                width,
+                hidden,
             )?,
-            text_norm: norm(&mut roles, "embeddings.LayerNorm", hidden)?,
-            box_norm: norm(&mut roles, "layout_embeddings.LayerNorm", width)?,
-            padding_id: pad as i64,
+            text_norm: self.norm(roles, "embeddings.LayerNorm", hidden)?,
+            box_norm: self.norm(roles, "layout_embeddings.LayerNorm", width)?,
+            padding_id: pad,
         };
         roles.omit_position_ids(source, "embeddings.position_ids", positions)?;
         ensure!(
