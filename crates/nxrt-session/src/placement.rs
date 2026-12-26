@@ -732,6 +732,7 @@ pub(crate) struct SessionRegionPlanning<'a> {
 enum SessionRegionScope {
     General,
     AuthoredRestricted,
+    AuthoredDevicePins,
 }
 
 struct PricedRegionCover {
@@ -1521,6 +1522,7 @@ impl PlacementPlanner {
         let unprepared_source =
             plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
         let authored_host_pins = scope == SessionRegionScope::AuthoredRestricted;
+        let authored_device_pins = scope == SessionRegionScope::AuthoredDevicePins;
         // Structural selectors can match nodes introduced by expansion.
         let function_source_with_exact_pins = !unprepared_source && hard.pins_use_source_node_ids();
         let can_audit_host_function_source = function_source_with_exact_pins
@@ -1531,7 +1533,9 @@ impl PlacementPlanner {
                 slot.provider.device_id().is_host_accessible()
                     && resident_device_plugin(slot.provider.as_ref()).is_none()
             });
-        if authored_host_pins && !unprepared_source && !can_audit_host_function_source {
+        if !unprepared_source
+            && (authored_device_pins || (authored_host_pins && !can_audit_host_function_source))
+        {
             return Ok(None);
         }
         let fixed_budget_geometry =
@@ -1574,7 +1578,7 @@ impl PlacementPlanner {
         let hetero_enabled = crate::session_build::hetero_placement_env_enabled(true);
         let can_compete = hetero_enabled && !restricted_allocator;
         if let Err(error) = hard.validate_source(&source) {
-            if can_compete && !caller_byte_ceilings && !authored_host_pins {
+            if can_compete && !caller_byte_ceilings && scope == SessionRegionScope::General {
                 return Err(error);
             }
             // Legacy function expansion can introduce the referenced ID.
@@ -1647,6 +1651,7 @@ impl PlacementPlanner {
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
         if (!caller_byte_ceilings || budgeted_device_cover)
             && (can_compete || allow_homogeneous_comparison)
+            && (!authored_device_pins || fully_pinned)
             && !source.nodes().is_empty()
         {
             // Unpinned work may choose an owner only if none of the
@@ -1681,7 +1686,7 @@ impl PlacementPlanner {
                     .all(|slot| slot.provider.requires_closed_source_regions())
                 && (unprepared_source || pinned_calls.is_some() || unpinned_portable_source);
             let defer_device_certification = unpinned && !context.compare_unpinned_covers;
-            if (fully_pinned || region_only)
+            if (region_only || (fully_pinned && !authored_device_pins))
                 && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
                 && assigned.iter().all(|slot| {
                     if budgeted_device_cover && slot.ep != host.ep {
@@ -2031,6 +2036,9 @@ impl PlacementPlanner {
                     });
                 }
             }
+        }
+        if authored_device_pins {
+            return Ok(None);
         }
         let pinned_exclusive = self
             .candidates
@@ -2953,8 +2961,21 @@ impl PlacementPlanner {
         } else {
             None
         };
+        // Resolve authored Device pins in the source planner. This scope
+        // permits only a complete pinned Device/Host assignment, not Host forks.
+        let scope = if !general_scope
+            && hard.exclusive.is_none()
+            && hard.pins_use_source_node_ids()
+            && provider_slots.iter().any(|slot| {
+                hard.pins.iter().any(|(_, ep)| *ep == slot.ep) && fixed_device_candidate(slot)
+            }) {
+            SessionRegionScope::AuthoredDevicePins
+        } else {
+            scope
+        };
         let region_planning = region_planning.filter(|_| {
             general_scope
+                || scope == SessionRegionScope::AuthoredDevicePins
                 || (hard.exclusive.is_none()
                     && !graph.nodes().is_empty()
                     && graph.subgraphs().is_empty()
