@@ -648,6 +648,13 @@ and `vision_positions` maps. It inserts CLS immediately after valid boxes,
 runs the geometry transformer, and returns `last_hidden_state` and a Boolean
 `attention_mask` of length `boxes + 1`.
 
+`import_sam3_detr_encoder_checkpoint` runs the prompt-conditioned vision
+encoder from `Sam3Model`. Flatten detector pyramid features and positions
+into `[batch, vision_rows, hidden]` in the same level and raster order.
+Supply the prepared `prompt_features` and Boolean `prompt_mask`. The
+encoder returns `last_hidden_state` in the same vision row order for
+the detector decoder, which is not part of this graph.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,

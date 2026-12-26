@@ -154,24 +154,8 @@ pub fn import_sam3_geometry_encoder_checkpoint(
         .unwrap_or(NonZeroUsize::new(8).unwrap());
     let inner = config.intermediate_size.unwrap_or(2048);
     let depth = config.num_layers.unwrap_or(3);
-    ensure!(
-        width > 0
-            && width.is_multiple_of(heads.get())
-            && i64::try_from(width).is_ok()
-            && inner > 0
-            && i64::try_from(inner).is_ok()
-            && (1..=512).contains(&depth),
-        "SAM3 geometry needs 1..=512 layers, positive Int64 widths and hidden_size divisible by num_attention_heads"
-    );
-    let activation = match config.hidden_act.as_deref().unwrap_or("relu") {
-        "relu" => Activation::Relu,
-        "gelu" => Activation::GeluErf,
-        "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
-        "silu" => Activation::Silu,
-        other => anyhow::bail!(
-            "SAM3 geometry hidden_act={other:?} is unsupported; use a built-in activation"
-        ),
-    };
+    let width_type = validate_layers(width, inner, heads, depth)?;
+    let activation = activation(config.hidden_act.as_deref())?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut roles = Roles::in_namespace(
         &source,
@@ -179,31 +163,9 @@ pub fn import_sam3_geometry_encoder_checkpoint(
         "cls_embed.weight",
         Some(DataType::Float32),
     )?;
-    let layers = (0..depth)
-        .map(|i| {
-            let name = |role: &str| format!("layers.{i}.{role}");
-            Ok(SpatialPromptLayer {
-                self_attention: attention(&mut roles, &name("self_attn"), width)?,
-                cross_attention: attention(&mut roles, &name("cross_attn"), width)?,
-                norms: [
-                    norm(&mut roles, &name("layer_norm1"), width)?,
-                    norm(&mut roles, &name("layer_norm2"), width)?,
-                    norm(&mut roles, &name("layer_norm3"), width)?,
-                ],
-                mlp: Mlp::new(
-                    linear(&mut roles, &name("mlp.fc1"), inner, width)?,
-                    linear(&mut roles, &name("mlp.fc2"), width, inner)?,
-                    activation,
-                )?,
-            })
-        })
-        .collect::<Result<_>>()?;
-    ensure!(
-        !roles.source.keys().any(|key| key.starts_with("layers.")),
-        "SAM3 geometry weights contain unexpected layers; restore the matching geometry config"
-    );
+    let layers = bind_layers(&mut roles, width, inner, depth, activation)?;
     let component = SpatialPromptEncoder {
-        width: NonZeroUsize::new(width).context("SAM3 geometry requires nonzero hidden_size")?,
+        width: width_type,
         heads,
         cls: roles.take_parameter("cls_embed.weight", &[1, width])?,
         projection: linear(&mut roles, "final_proj", width, width)?,
@@ -225,6 +187,69 @@ pub fn import_sam3_geometry_encoder_checkpoint(
         weights,
         width,
     })
+}
+
+pub(super) fn validate_layers(
+    width: usize,
+    inner: usize,
+    heads: NonZeroUsize,
+    depth: usize,
+) -> Result<NonZeroUsize> {
+    ensure!(
+        width.is_multiple_of(heads.get())
+            && i64::try_from(width).is_ok()
+            && inner > 0
+            && i64::try_from(inner).is_ok()
+            && (1..=512).contains(&depth),
+        "SAM3 prompt-conditioned layers need 1..=512 layers, positive Int64 widths and hidden_size divisible by num_attention_heads"
+    );
+    NonZeroUsize::new(width).context("SAM3 prompt-conditioned layers require positive hidden_size")
+}
+
+pub(super) fn activation(name: Option<&str>) -> Result<Activation> {
+    Ok(match name.unwrap_or("relu") {
+        "relu" => Activation::Relu,
+        "gelu" => Activation::GeluErf,
+        "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
+        "silu" => Activation::Silu,
+        other => anyhow::bail!(
+            "SAM3 prompt-conditioned layers do not support hidden_act={other:?}; use a built-in activation"
+        ),
+    })
+}
+
+pub(super) fn bind_layers(
+    roles: &mut Roles<'_>,
+    width: usize,
+    inner: usize,
+    depth: usize,
+    activation: Activation,
+) -> Result<Vec<SpatialPromptLayer>> {
+    let layers = (0..depth)
+        .map(|i| {
+            let name = |role: &str| format!("layers.{i}.{role}");
+            Ok(SpatialPromptLayer {
+                self_attention: attention(roles, &name("self_attn"), width)?,
+                cross_attention: attention(roles, &name("cross_attn"), width)?,
+                norms: [
+                    norm(roles, &name("layer_norm1"), width)?,
+                    norm(roles, &name("layer_norm2"), width)?,
+                    norm(roles, &name("layer_norm3"), width)?,
+                ],
+                mlp: Mlp::new(
+                    linear(roles, &name("mlp.fc1"), inner, width)?,
+                    linear(roles, &name("mlp.fc2"), width, inner)?,
+                    activation,
+                )?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    if let Some(key) = roles.source.keys().find(|key| key.starts_with("layers.")) {
+        anyhow::bail!(
+            "unexpected SAM3 layer tensor {key:?}; restore the weights matching the layer configuration"
+        );
+    }
+    Ok(layers)
 }
 
 fn linear(roles: &mut Roles<'_>, name: &str, out: usize, input: usize) -> Result<Linear> {

@@ -11,7 +11,9 @@ use nxrt_mobius::models::tiled_patch_stem::TiledPatchStem;
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
+mod detr_encoder;
 mod geometry;
+pub use detr_encoder::{ImportedSam3DetrEncoder, import_sam3_detr_encoder_checkpoint};
 mod pyramid;
 pub use geometry::{
     ImportedSam3BoxEmbedding, ImportedSam3GeometryEncoder, import_sam3_box_embedding_checkpoint,

@@ -1,4 +1,5 @@
 use super::*;
+use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::{
     import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
 };
@@ -509,6 +510,94 @@ fn sam3_geometry_inserts_cls_at_each_valid_length_and_masks_padding() {
         &out[0].to_vec_f32(),
         &expected,
         "SAM3 right-padded CLS, self mask, and positioned cross keys",
+    );
+}
+
+#[test]
+fn sam3_detr_encoder_positions_self_keys_and_masks_cross_prompts() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3","detr_encoder_config":{
+        "hidden_size":2,"num_attention_heads":1,"num_layers":1,"intermediate_size":2}});
+    let mut tensors = Vec::new();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        tensors.push(SourceTensor {
+            name: format!("detr_encoder.layers.0.{key}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    for norm in ["layer_norm1", "layer_norm2", "layer_norm3"] {
+        add(&format!("{norm}.weight"), &[2], &[1., 1.]);
+        add(&format!("{norm}.bias"), &[2], &[0., 0.]);
+    }
+    for role in [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "cross_attn.q_proj",
+        "cross_attn.k_proj",
+        "cross_attn.v_proj",
+        "cross_attn.o_proj",
+        "mlp.fc1",
+        "mlp.fc2",
+    ] {
+        let w = if role.starts_with("self_attn.")
+            || matches!(role, "cross_attn.v_proj" | "cross_attn.o_proj")
+        {
+            [1., 0., 0., 1.]
+        } else {
+            [0.; 4]
+        };
+        add(&format!("{role}.weight"), &[2, 2], &w);
+        add(&format!("{role}.bias"), &[2], &[0., 0.]);
+    }
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_detr_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let vision =
+        Tensor::from_f32(&[2, 2, 2], &[0.2, -0.2, -0.4, 0.4, 0.2, -0.2, -0.4, 0.4]).unwrap();
+    let positions =
+        Tensor::from_f32(&[2, 2, 2], &[-0.5, 0.5, 0.7, -0.7, -0.5, 0.5, 0.7, -0.7]).unwrap();
+    let prompts = Tensor::from_f32(
+        &[2, 3, 2],
+        &[0.1, 0.2, 8., -7., 0.3, -0.4, 0.1, 0.2, 0.2, 0.4, 0.3, -0.4],
+    )
+    .unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![2, 3], &[1, 0, 1, 0, 0, 0]).unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[
+            ("vision_features", &vision),
+            ("vision_positions", &positions),
+            ("prompt_features", &prompts),
+            ("prompt_mask", &mask),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 2, 2]);
+    let norm = |x: f32| x / (x * x + 1e-5).sqrt();
+    let x = [0.2, -0.4];
+    let v = x.map(norm);
+    let qk = [v[0] - 0.5, v[1] + 0.7];
+    let expected = [[0.2, -0.1], [0.2, 0.2 / 3.]]
+        .into_iter()
+        .flat_map(|cross| {
+            x.into_iter().zip(qk).flat_map(move |(input, q)| {
+                let a = (q * qk[0] * std::f32::consts::SQRT_2).exp();
+                let b = (q * qk[1] * std::f32::consts::SQRT_2).exp();
+                let y = input + (a * v[0] + b * v[1]) / (a + b);
+                [y + cross[0], -y + cross[1]]
+            })
+        })
+        .collect::<Vec<_>>();
+    near(
+        &out[0].to_vec_f32(),
+        &expected,
+        "SAM3 DETR positioned self-attention and masked cross-attention",
     );
 }
 
