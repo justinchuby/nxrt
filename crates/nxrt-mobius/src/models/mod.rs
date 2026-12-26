@@ -68,6 +68,7 @@ pub mod spectrogram_patches;
 pub mod squeeze_excited_mbconv;
 pub mod streaming_frame_encoder;
 pub mod streaming_mel_stem;
+pub mod temperature_indexer;
 pub mod trajectory_transformer;
 
 pub mod causal_glu_conv;
