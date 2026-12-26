@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::conformer_convolution::{AffineConv1d, ConformerConvolution},
@@ -17,10 +17,12 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 mod attention;
+mod encoder;
 pub use attention::import_cohere_asr_v2_attention_checkpoint;
+pub use encoder::import_cohere_asr_v2_encoder_checkpoint;
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("cohere_asr_v2")
-    .with_explicit_component("import_cohere_asr_v2_subsampler_checkpoint");
+    .with_explicit_component("import_cohere_asr_v2_encoder_checkpoint");
 
 #[derive(Deserialize)]
 struct Config {
@@ -102,6 +104,25 @@ pub fn import_cohere_asr_v2_convolution_checkpoint(
         layer < depth,
         "Cohere ASR v2 convolution layer {layer} is outside encoder depth {depth}"
     );
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let graph = bind_convolution(&cfg, &source, layer)?
+        .build(options.graph_limits)
+        .context("build Cohere ASR v2 Conformer convolution")?;
+    let (artifact, weights) = bind_component(
+        "cohere_asr_v2_convolution",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok((artifact.into_parts().0, weights))
+}
+
+fn bind_convolution(
+    cfg: &Config,
+    source: &AdmittedSafeTensors,
+    layer: usize,
+) -> Result<ConformerConvolution> {
+    let enc = &cfg.encoder_config;
     let kernel = enc
         .conv_kernel_size
         .context("Cohere ASR v2 convolution requires encoder_config.conv_kernel_size")?
@@ -116,9 +137,8 @@ pub fn import_cohere_asr_v2_convolution_checkpoint(
     let expanded = width
         .checked_mul(2)
         .context("Cohere ASR v2 convolution expansion width overflow")?;
-    let source = open_checkpoint_weights(directory, admission.clone())?;
     let name = format!("encoder.layers.{layer}.conv.");
-    let mut roles = Roles::in_namespace(&source, &name, "pointwise_conv1.weight", cfg.dtype()?)?;
+    let mut roles = Roles::in_namespace(source, &name, "pointwise_conv1.weight", cfg.dtype()?)?;
     let mut conv = |role: &str, shape: [usize; 3]| -> Result<_> {
         Ok(AffineConv1d {
             weight: roles.take_parameter(&format!("{role}.weight"), &shape)?,
@@ -152,23 +172,14 @@ pub fn import_cohere_asr_v2_convolution_checkpoint(
         "unexpected original Cohere ASR v2 convolution tensor in {name}: {:?}",
         roles.source.keys().next()
     );
-    let graph = ConformerConvolution {
+    Ok(ConformerConvolution {
         expand,
         depthwise,
         project,
         normalization,
         activation,
         dtype: roles.dtype,
-    }
-    .build(options.graph_limits)
-    .context("build Cohere ASR v2 Conformer convolution")?;
-    let (artifact, weights) = bind_component(
-        "cohere_asr_v2_convolution",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok((artifact.into_parts().0, weights))
+    })
 }
 
 /// Import the parent checkpoint's mel subsampler, before the encoder blocks.
@@ -184,6 +195,20 @@ pub fn import_cohere_asr_v2_subsampler_checkpoint(
         "Cohere ASR v2 mel subsampling does not take a context_limit"
     );
     let cfg = Config::read(directory)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let graph = bind_subsampler(&cfg, &source)?
+        .build(options.graph_limits)
+        .context("build Cohere ASR v2 mask-aware mel subsampling")?;
+    let (artifact, weights) = bind_component(
+        "cohere_asr_v2_subsampler",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok((artifact.into_parts().0, weights))
+}
+
+fn bind_subsampler(cfg: &Config, source: &AdmittedSafeTensors) -> Result<DepthwiseMelSubsample> {
     let enc = &cfg.encoder_config;
     let factor = enc.subsampling_factor.get();
     let channels = enc.subsampling_conv_channels.get();
@@ -211,8 +236,7 @@ pub fn import_cohere_asr_v2_subsampler_checkpoint(
         ),
     };
     let declared = cfg.dtype()?;
-    let source = open_checkpoint_weights(directory, admission.clone())?;
-    let mut roles = Roles::in_namespace(&source, "encoder.pre_encode.", "conv.0.weight", declared)?;
+    let mut roles = Roles::in_namespace(source, "encoder.pre_encode.", "conv.0.weight", declared)?;
     let dtype = roles.dtype;
     let mut conv = |i, shape: &[usize]| -> Result<_> {
         Ok((
@@ -241,21 +265,12 @@ pub fn import_cohere_asr_v2_subsampler_checkpoint(
         "unexpected Cohere ASR v2 subsampler tensor {:?}; restore the original pre_encode namespace",
         roles.source.keys().next()
     );
-    let graph = DepthwiseMelSubsample {
+    Ok(DepthwiseMelSubsample {
         mel_bins: enc.num_mel_bins,
         stride,
         stages,
         activation,
         projection,
         dtype,
-    }
-    .build(options.graph_limits)
-    .context("build Cohere ASR v2 mask-aware mel subsampling")?;
-    let (artifact, weights) = bind_component(
-        "cohere_asr_v2_subsampler",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok((artifact.into_parts().0, weights))
+    })
 }

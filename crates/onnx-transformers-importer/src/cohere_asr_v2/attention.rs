@@ -5,19 +5,19 @@ use nxrt_mobius::{
 };
 
 #[derive(Deserialize)]
-struct AttentionConfig {
-    encoder_config: AttentionFields,
+pub(super) struct AttentionConfig {
+    pub(super) encoder_config: AttentionFields,
 }
 
 #[derive(Deserialize)]
-struct AttentionFields {
+pub(super) struct AttentionFields {
     num_attention_heads: NonZeroUsize,
     num_key_value_heads: Option<NonZeroUsize>,
     head_dim: Option<NonZeroUsize>,
     attention_bias: Option<bool>,
     attention_output_bias: Option<bool>,
     qk_norm: Option<bool>,
-    rms_norm_eps: Option<f32>,
+    pub(super) rms_norm_eps: Option<f32>,
     rope_parameters: Rope,
 }
 
@@ -54,6 +54,25 @@ pub fn import_cohere_asr_v2_attention_checkpoint(
         layer < depth,
         "Cohere ASR v2 attention layer {layer} is outside encoder depth {depth}"
     );
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let graph = bind_attention(&cfg, &fields, &source, layer)?
+        .build(options.graph_limits)
+        .context("build Cohere ASR v2 bidirectional attention")?;
+    let (artifact, weights) = bind_component(
+        "cohere_asr_v2_attention",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok((artifact.into_parts().0, weights))
+}
+
+pub(super) fn bind_attention(
+    cfg: &Config,
+    fields: &AttentionFields,
+    source: &AdmittedSafeTensors,
+    layer: usize,
+) -> Result<ConformerAttention> {
     let hidden = cfg.encoder_config.hidden_size.get();
     let heads = fields.num_attention_heads;
     ensure!(
@@ -79,9 +98,8 @@ pub fn import_cohere_asr_v2_attention_checkpoint(
         .filter(|&w| i64::try_from(w).is_ok())
         .context("Cohere ASR v2 attention projected width exceeds Int64")?;
     let rotary = SplitRotary::new(width, fields.rope_parameters.rope_theta, None)?;
-    let source = open_checkpoint_weights(directory, admission.clone())?;
     let name = format!("encoder.layers.{layer}.self_attn.");
-    let mut roles = Roles::in_namespace(&source, &name, "linear_q.weight", cfg.dtype()?)?;
+    let mut roles = Roles::in_namespace(source, &name, "linear_q.weight", cfg.dtype()?)?;
     let mut linear = |name, out, input, bias: bool| -> Result<_> {
         Ok(Linear::new(
             roles.take_parameter(&format!("{name}.weight"), &[out, input])?,
@@ -109,7 +127,7 @@ pub fn import_cohere_asr_v2_attention_checkpoint(
         "unexpected original Cohere ASR v2 attention tensor in {name}: {:?}",
         roles.source.keys().next()
     );
-    let graph = ConformerAttention {
+    Ok(ConformerAttention {
         heads,
         width,
         dtype: roles.dtype,
@@ -119,14 +137,5 @@ pub fn import_cohere_asr_v2_attention_checkpoint(
         q_norm,
         k_norm,
         readout,
-    }
-    .build(options.graph_limits)
-    .context("build Cohere ASR v2 bidirectional attention")?;
-    let (artifact, weights) = bind_component(
-        "cohere_asr_v2_attention",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok((artifact.into_parts().0, weights))
+    })
 }

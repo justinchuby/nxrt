@@ -34,10 +34,19 @@ impl ClippedSwiGlu {
         dtype: DataType,
         limit: Option<f32>,
     ) -> Result<Self> {
+        Self::with_biases([gate, up, down], [None, None, bias], dtype, limit)
+    }
+
+    pub fn with_biases(
+        [gate, up, down]: [Parameter; 3],
+        [gate_bias, up_bias, down_bias]: [Option<Parameter>; 3],
+        dtype: DataType,
+        limit: Option<f32>,
+    ) -> Result<Self> {
         let f32 = DataType::Float32;
-        let gate = Linear::new(gate, None, f32)?;
-        let up = Linear::new(up, None, f32)?;
-        let down = Linear::new(down, bias, f32)?;
+        let gate = Linear::new(gate, gate_bias, f32)?;
+        let up = Linear::new(up, up_bias, f32)?;
+        let down = Linear::new(down, down_bias, f32)?;
         if !matches!(dtype, DataType::Float32 | DataType::BFloat16)
             || limit.is_some_and(|x| !x.is_finite() || x <= 0.)
             || gate.input_width() != up.input_width()
