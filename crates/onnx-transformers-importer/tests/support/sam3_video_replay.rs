@@ -152,16 +152,48 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let path = root.join("wrapped_video_replay");
     fs::create_dir(&path).unwrap();
     for weight in &mut tensors {
-        if !weight.name.starts_with("vision_encoder.") {
-            weight.name = format!("tracker_model.{}", weight.name);
-        }
+        weight.name = if let Some(role) = weight.name.strip_prefix("vision_encoder.neck.") {
+            format!("tracker_neck.{role}")
+        } else if weight.name.starts_with("vision_encoder.backbone.") {
+            format!("detector_model.{}", weight.name)
+        } else {
+            format!("tracker_model.{}", weight.name)
+        };
     }
+    tensors.extend(
+        tensors
+            .iter()
+            .filter_map(|weight| {
+                let role = weight.name.strip_prefix("tracker_neck.")?;
+                let mut unused = weight.clone();
+                unused.name = format!("detector_model.vision_encoder.neck.{role}");
+                unused.bytes.fill(0);
+                Some(unused)
+            })
+            .collect::<Vec<_>>(),
+    );
     let config = json!({
         "model_type": "sam3_video",
         "architectures": ["Sam3VideoModel"],
+        "detector_config": {"model_type": "sam3", "vision_config": config["vision_config"]},
         "tracker_config": config,
     });
     write_checkpoint(&path, &config, &tensors, true);
+    let parent_vision =
+        import_sam3_tracker_video_vision_checkpoint(&path, admission.clone(), options)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(
+        parent_vision
+            .weights
+            .named_initializer("tracker_neck.fpn_layers.0.proj2.bias")
+            .is_some()
+    );
+    assert!(
+        parent_vision
+            .weights
+            .named_initializer("detector_model.vision_encoder.neck.fpn_layers.0.proj2.bias")
+            .is_none()
+    );
     let mode = Sam3TrackerSparsePrompts::Points;
     let initial = import_sam3_tracker_video_initial_masks_checkpoint(
         &path,
@@ -248,6 +280,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         .unwrap();
     let mut initial_masks = session(initial.graph, initial.weights, "none");
     let mut vision_session = session(vision.graph, vision.weights, "none");
+    let mut parent_vision = session(parent_vision.graph, parent_vision.weights, "none");
     let mut masks = session(masks.graph, masks.weights, "none");
     let mut readout = session(readout.graph, readout.weights, "none");
     let mut external = session(external.graph, external.weights, "none");
@@ -268,7 +301,13 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             .map(|pixel| 0.5 + frame as f32 * 0.25 + pixel as f32 * 0.0625)
             .collect::<Vec<_>>();
         let pixels = Tensor::from_f32(&[1, 1, 4, 4], &pixels).unwrap();
-        let features = vision_session.run(&[("pixel_values", &pixels)]).unwrap();
+        let features = parent_vision.run(&[("pixel_values", &pixels)]).unwrap();
+        let standalone = vision_session.run(&[("pixel_values", &pixels)]).unwrap();
+        assert_eq!(features.len(), standalone.len());
+        for (actual, expected) in features.iter().zip(standalone) {
+            assert_eq!(actual.shape, expected.shape);
+            assert_eq!(actual.as_bytes(), expected.as_bytes());
+        }
         let [fine, middle, coarse, vision, vision_pos] = features.as_slice() else {
             panic!("expected three maps and two raster outputs");
         };
