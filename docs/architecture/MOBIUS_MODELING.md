@@ -283,7 +283,7 @@ together, where they go and what the runtime may do with them.
 
 | Example | Operator or subgraph | State contract across calls |
 |---|---|---|
-| LSTM | Gates and cell equations | H and C share one replacement group |
+| LSTM | Gates and cell equations | H and C share one [opaque successor](STATE_OPERATORS.md#forward-recurrent-state) |
 | Linear attention | Matrix update and readout | Matrix port, shape recurrence and seed |
 | Causal convolution | Kernel and dilation determine history width | Actual history tensor and replacement |
 | Philox | Counter advancement and word order | [Versioned stream](STATE_OPERATORS.md#stochastic-workloads) with one caller-supplied UINT32[6] field |
@@ -493,8 +493,8 @@ use nxrt_mobius::state::{BundleField, BundleSpec, RngDistribution};
 let prior = g.bundle_input("prior", BundleSpec {
     schema: "example.random_sum.v1".into(),
     fields: vec![
-        BundleField { name: "sum".into(), dtype: DataType::Float32, shape: vec![4] },
-        BundleField { name: "stream".into(), dtype: DataType::Uint32, shape: vec![6] },
+        BundleField { name: "sum".into(), dtype: DataType::Float32, shape: vec![4.into()] },
+        BundleField { name: "stream".into(), dtype: DataType::Uint32, shape: vec![6.into()] },
     ],
 })?;
 let mut op = g.ops();
@@ -508,6 +508,8 @@ let source = NativeStateGraph::new(g.finish()?, &[])?;
 let portable = source.lower()?; // Only for a tensor consumer.
 ```
 
+Use `g.symbol("batch")?` for a shared dynamic extent in the field shapes
+and ordinary inputs. Preserve every extent through each replacement.
 Use ordinary tensor math between reads and replacements. The
 [round-trip test](../../crates/nxrt-mobius/src/state/tests/bundle.rs)
 uses standard ONNX LSTM with the same stream primitive. See the

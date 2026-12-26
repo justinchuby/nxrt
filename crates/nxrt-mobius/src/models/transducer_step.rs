@@ -7,7 +7,7 @@ use crate::{
     nn::{Activation, Linear, read_parameter},
     state::{
         HiddenStateSpec, RecurrentCell, RecurrentDirection, RecurrentInputs, RecurrentLayout,
-        RecurrentOptions, StateNames,
+        RecurrentOptions,
     },
 };
 use nxrt_ir::{Attribute, DataType};
@@ -111,17 +111,7 @@ impl TransducerStep {
             layout: RecurrentLayout::TimeMajor,
         };
         let states = (0..self.layers.len())
-            .map(|i| {
-                graph.hidden_state_input(
-                    StateNames {
-                        group: &format!("prediction_lstm.{i}"),
-                        input: &format!("past_hidden.{i}"),
-                        output: &format!("present_hidden.{i}"),
-                    },
-                    spec,
-                    Some((&format!("past_cell.{i}"), &format!("present_cell.{i}"))),
-                )
-            })
+            .map(|i| graph.hidden_state_input(&format!("past_lstm.{i}"), spec))
             .collect::<Result<Vec<_>>>()?;
         let op = &mut graph.ops();
         let active = prediction.active(op, &token, self.blank_token_id)?;
@@ -178,9 +168,9 @@ impl TransducerStep {
         let logits = self.joint.forward(op, x)?;
         let logits = unsqueeze(op, &logits, 2)?;
         graph.output("logits", &logits)?;
-        graph.prediction_output(&prediction, &prediction_next)?;
-        for (past, next) in states.iter().zip(&next) {
-            graph.hidden_state_output(past, next)?;
+        graph.bundle_output("present_prediction", &prediction_next)?;
+        for (i, next) in next.iter().enumerate() {
+            graph.hidden_state_output(&format!("present_lstm.{i}"), next)?;
         }
         graph.finish_component()
     }

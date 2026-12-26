@@ -1,7 +1,7 @@
-//! Immutable fixed tensor state. A binding identifies both the authorization
+//! Immutable shape-invariant tensor state. A binding identifies both the authorization
 //! to share and the exact schema that its graph proved before execution.
 use super::*;
-use nxrt_ir::state::BundleSpec;
+use nxrt_ir::{Dim, SymbolId, state::BundleSpec};
 
 /// A fresh owner grants one sharing domain. Clone this token to permit
 /// handoff between sessions that also agree on the full logical schema.
@@ -52,7 +52,7 @@ impl BundleBinding {
             }
             values.push(value);
         }
-        self.retain(values)
+        self.retain(values, None)
     }
 
     fn check_count(&self, count: usize) -> Result<()> {
@@ -67,28 +67,72 @@ impl BundleBinding {
         Ok(())
     }
 
-    pub(super) fn check(&self, fields: &[Tensor]) -> Result<()> {
+    pub(super) fn check(&self, fields: &[Tensor], prior: Option<&[Tensor]>) -> Result<()> {
         self.check_count(fields.len())?;
-        for (f, t) in self.spec.fields.iter().zip(fields) {
-            if t.dtype != f.dtype || t.shape != f.shape {
+        for (i, (f, t)) in self.spec.fields.iter().zip(fields).enumerate() {
+            if t.dtype != f.dtype
+                || t.shape.len() != f.shape.len()
+                || f.shape
+                    .iter()
+                    .zip(&t.shape)
+                    .any(|(&d, &n)| d.as_static().is_some_and(|k| k != n))
+            {
                 return Err(rejected(format!(
                     "bundle {:?} field {:?} requires {:?} {:?}, got {:?} {:?}",
                     self.spec.schema, f.name, f.dtype, f.shape, t.dtype, t.shape
                 )));
             }
+            if let Some(old) = prior
+                && t.shape != old[i].shape
+            {
+                return Err(rejected(format!(
+                    "bundle {:?} field {:?} changed shape from {:?} to {:?}, preserve the bound extents",
+                    self.spec.schema, f.name, old[i].shape, t.shape
+                )));
+            }
             t.try_as_host_bytes()?;
+        }
+        if prior.is_none() {
+            bind_symbols(&self.spec, fields, &mut HashMap::new())?;
         }
         Ok(())
     }
 
     // Validate every result before retaining any. Detach views and aliases
     // from the EP workspace, sibling fields, public outputs and caller feeds.
-    pub(super) fn retain(&self, fields: Vec<Tensor>) -> Result<StateValue> {
-        self.check(&fields)?;
+    pub(super) fn retain(
+        &self,
+        fields: Vec<Tensor>,
+        prior: Option<&[Tensor]>,
+    ) -> Result<StateValue> {
+        self.check(&fields, prior)?;
         let fields = fields
             .into_iter()
             .map(Tensor::into_owned_host_contiguous)
             .collect::<std::result::Result<Box<[_]>, _>>()?;
         Ok(StateValue::from_bundle(self.clone(), fields))
     }
+}
+
+// Use the receiving graph's symbols. The owner may have been initialized
+// by another component whose symbol IDs are unrelated.
+pub(super) fn bind_symbols(
+    spec: &BundleSpec,
+    values: &[Tensor],
+    symbols: &mut HashMap<SymbolId, usize>,
+) -> Result<()> {
+    for (field, t) in spec.fields.iter().zip(values) {
+        for (axis, (&dim, &extent)) in field.shape.iter().zip(&t.shape).enumerate() {
+            if let Dim::Symbolic(id) = dim {
+                let expected = *symbols.entry(id).or_insert(extent);
+                if expected != extent {
+                    return Err(rejected(format!(
+                        "bundle {:?} field {:?} axis {axis} needs extent {expected} for {id:?}, got {extent}",
+                        spec.schema, field.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -77,12 +77,23 @@ In a flat IR 14+ graph with standard opset 29 and `pkg.nxrt.state`
 opset 2, use `opaque(pkg.nxrt.state, TensorBundle)` for the root and each
 successor. Both operations declare a versioned UTF-8 `schema` string and
 an ordered `fields` list of unique nonempty UTF-8 names. Each field has a
-fixed shape and byte-addressable dtype from the corresponding tensor's
+known rank and byte-addressable dtype from the corresponding tensor's
 type information. Preserve interior ValueInfo when saving. Every use of
 one root must agree on the entire signature. A read returns all fields,
 and a replacement consumes the previous version plus all new fields.
 Two replacements of the same version produce siblings. Readers of the
 parent still see the original values. A write alone never selects feedback.
+
+Fixed here means shape-invariant for the lifetime of a version lineage.
+A model can declare symbolic axes such as batch. One initialization can
+bind batch 2 and another can bind batch 5. Every successor preserves the
+concrete input shapes. For a changed batch, supply a new complete tuple
+with the desired lane mapping. Within a graph, reuse the exact same
+symbols in all reads and replacements. Invocation checks matching extents
+across ordinary inputs and all supplied bundles before dispatch. Across
+graphs, the symbol numbers may differ. A one-to-one renaming must preserve
+the entire pattern of equalities. For example, [B,H] and [B,H] cannot be
+shared with [X,H] and [Y,H] even if X and Y happen to be equal today.
 
 [Mobius](MOBIUS_MODELING.md#authoring-a-fixed-bundle) checks declarations
 and cross-component slot compatibility. A shared bundle requires an
@@ -160,7 +171,8 @@ let committed = step.run(head.reserve(&head.version()?)?, &feeds)?;
 
 `NativeStateGraph` checks both families against the same dependency order.
 Direct reads of incoming fixed fields can supply Q, K or V because the
-session verifies the complete input tuple. This proof does not extend to
+session verifies the complete input tuple. The KV plan binds each row
+from its actual source input and field index. This proof does not extend to
 an arbitrary internal tensor or a read after a computed replacement.
 The latter still needs a proof of its actual dimensions.
 
@@ -1348,9 +1360,9 @@ Concrete shapes must agree with all declared symbols.
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
 Batch, head counts, widths and query length must be positive. Masks
-are public inputs. Indexed banks, quantized caches,
-recurrent tuples, windows and RNG retain their standard tensor paths.
-Fixed tuples also support the [bundle contract](#fixed-tensor-bundles).
+are public inputs. Indexed banks, quantized caches and streaming windows
+use standard tensor paths. Forward recurrent cells and Philox streams use
+the [bundle contract](#fixed-tensor-bundles) with standard tensor export.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
 
 ### Producers without a local reader
@@ -1468,6 +1480,45 @@ key that a later write would evict, split the step before that write or
 retain the earlier version. A mask cannot recover overwritten data.
 The [portable example](../../crates/nxrt-mobius/examples/state_kv.rs)
 exercises both modes with unequal per-lane positions.
+
+## Forward recurrent state
+
+RNN and GRU return one `h` field. LSTM returns `h` and `c` on a single
+edge. Use one `BundleOwner` per sharing domain. The schema includes the
+ONNX cell name and layout, for example `pkg.nxrt.LSTM.time_major.v1`.
+Equal shapes at batch 1 cannot make different layouts compatible.
+
+```text
+                 ┌── prior ── StateRead ── H, C ───────┐
+                 │                                      ▼
+X, lengths, W, R ┼──────────────────────────────► forward LSTM ─► Y
+                 │                                      │
+                 │                     retain old H, C for inactive lanes
+                 │                                      │
+                 └──────────────────────────────► StateReplace ─► next
+```
+
+With time-major X [T,B,I], state fields have shape [1,B,H]. With
+batch-major X [B,T,I], fields have shape [B,1,H]. Use one batch symbol B
+across X, lengths and both fields. Sequence length T can change between
+calls. A lane with zero active frames keeps its previous values. A
+reverse or bidirectional chunk requires future input and is rejected.
+For a batch reorder, apply the same permutation to both fields, lengths
+and inputs. Initialize every field for a reset lane. The caller supplies
+that mapping. A batch size alone cannot identify a stream.
+
+```rust,ignore
+let prior = g.hidden_state_input("prior", spec)?;
+let step = g.ops().recurrent(inputs, &prior, options)?;
+if let Some(y) = step.sequence { g.output("y", &y)?; }
+g.hidden_state_output("next", &step.next)?;
+let graph = g.finish()?;
+```
+
+The [CPU test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/hidden.rs)
+saves and reloads all three cells, checks cancellation and resumes from
+a second session. The [ONNX export](../../crates/nxrt-mobius/examples/state_stream.rs)
+uses the source-to-tensor port map for the same state transitions.
 
 ## Stream checkpoints
 

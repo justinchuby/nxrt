@@ -914,11 +914,15 @@ inputs as the subsampler and returns `last_hidden_state` plus the reduced
 Int32 `output_attention_mask`.
 `import_parakeet_tdt_step_checkpoint` imports the separate predictor/joint
 graph. Feed one Float32 `encoder_frame` `[batch, 1, encoder_width]` and
-one Int64 `decoder_input_ids` token per lane. Initialize the declared state
-before the first step and replay its projected prediction and atomic H/C
-successors. The first blank runs the predictor; later blanks keep the
-cached state. `logits` place vocabulary lanes before configured duration
-lanes; the caller owns token selection and frame advancement.
+one Int64 `decoder_input_ids` token per lane. Initialize `past_prediction`
+with zero Float32 `prediction` [batch, 1, hidden] and false `initialized`
+[batch, 1]. Give each `past_lstm.{i}` a zero Float32 pair `h`, `c`
+[1, batch, hidden]. Feed the complete `present_prediction` and
+`present_lstm.{i}` bundles to the next call. The first blank runs the
+predictor. Later blanks keep the cached state. `logits` place vocabulary
+lanes before configured duration lanes. The caller owns token selection
+and frame advancement. Use [tensor export](../../docs/architecture/STATE_OPERATORS.md#forward-recurrent-state)
+for consumers requiring ordinary ONNX ports.
 
 `import_omniasr_audio_checkpoint` imports the Float32 waveform tower from the
 original OmniASR CTC parent. Pass normalized mono `input_values` shaped

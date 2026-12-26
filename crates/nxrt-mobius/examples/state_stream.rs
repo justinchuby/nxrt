@@ -33,11 +33,7 @@ fn recurrent(cell: RecurrentCell) -> Result<Graph> {
     let r = g.input("r", DataType::Float32, static_shape([1, gates * 2, 2]))?;
     let b = g.input("b", DataType::Float32, static_shape([1, gates * 4]))?;
     let state = g.hidden_state_input(
-        StateNames {
-            group: "memory",
-            input: "h",
-            output: "next_h",
-        },
+        "carry",
         HiddenStateSpec {
             cell,
             batch: 3.into(),
@@ -45,7 +41,6 @@ fn recurrent(cell: RecurrentCell) -> Result<Graph> {
             dtype: DataType::Float32,
             layout: RecurrentLayout::TimeMajor,
         },
-        (cell == RecurrentCell::Lstm).then_some(("c", "next_c")),
     )?;
     let step = g.ops().recurrent(
         RecurrentInputs {
@@ -66,8 +61,22 @@ fn recurrent(cell: RecurrentCell) -> Result<Graph> {
     if let Some(sequence) = step.sequence {
         g.output("sequence", &sequence)?;
     }
-    g.hidden_state_output(&state, &step.next)?;
-    Ok(g.finish_component()?.into_parts().0)
+    g.hidden_state_output("successor", &step.next)?;
+    let graph = g.finish()?;
+    let input = *graph.inputs().last().unwrap();
+    let output = *graph.outputs().last().unwrap();
+    let mut export = nxrt_ir::state::NativeStateGraph::new(graph, &[])?.lower()?;
+    // Give the projected fields the names used by the ONNX reference cases.
+    for (id, prefix) in [(input, ""), (output, "next_")] {
+        let spec = export.plan.schema().bundle_spec(id).unwrap();
+        for (&port, field) in export.bundle_ports[&id].iter().zip(&spec.fields) {
+            export
+                .graph
+                .value_mut(port)
+                .set_name(Some(format!("{prefix}{}", field.name)));
+        }
+    }
+    Ok(export.graph)
 }
 
 fn window(tail: WindowTail) -> Result<Graph> {

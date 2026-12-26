@@ -406,21 +406,7 @@ fn recurrent_cells_carry_active_lanes_and_keep_lstm_tuple_atomic() {
             dtype: DataType::Float32,
             layout,
         };
-        if lstm {
-            assert!(
-                g.hidden_state_input(names("state", "h", "next_h"), spec, None)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("both H and C")
-            );
-        }
-        let h = g
-            .hidden_state_input(
-                names("state", "h", "next_h"),
-                spec,
-                lstm.then_some(("c", "next_c")),
-            )
-            .unwrap();
+        let h = g.hidden_state_input("memory", spec).unwrap();
         let mut op = g.ops();
         let gates = if lstm {
             4
@@ -467,19 +453,27 @@ fn recurrent_cells_carry_active_lanes_and_keep_lstm_tuple_atomic() {
             )
             .unwrap();
         assert!(
-            g.hidden_state_output(&h, &h)
+            g.hidden_state_output("invalid", &h)
                 .unwrap_err()
                 .to_string()
-                .contains("original input")
+                .contains("successor")
         );
         if let Some(y) = &result.sequence {
             g.output("sequence", y).unwrap();
         }
-        g.hidden_state_output(&h, &result.next).unwrap();
-        let (graph, groups) = g.finish_component().unwrap().into_parts();
-        assert_replacement(&groups[0]);
-        assert_eq!(groups[0].ports.len(), if lstm { 2 } else { 1 });
-        assert_eq!(groups[0].aliasing, StateAliasing::Forbidden);
+        g.hidden_state_output("next", &result.next).unwrap();
+        let graph = g.finish().unwrap();
+        let root = *graph.inputs().last().unwrap();
+        let flat = nxrt_ir::state::NativeStateGraph::new(graph, &[])
+            .unwrap()
+            .lower()
+            .unwrap();
+        let spec = flat.plan.schema().bundle_spec(root).unwrap();
+        assert_eq!(spec.fields.len(), if lstm { 2 } else { 1 });
+        let mut graph = flat.graph;
+        for (&id, field) in flat.bundle_ports[&root].iter().zip(&spec.fields) {
+            graph.value_mut(id).set_name(Some(field.name.clone()));
+        }
         let op_type = if lstm {
             "LSTM"
         } else if gru {
