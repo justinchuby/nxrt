@@ -16,8 +16,11 @@ use nxrt_mobius::{
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
-pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("lxmert")
-    .with_explicit_component("import_lxmert_region_embeddings_checkpoint");
+mod encoder;
+pub use encoder::{ImportedLxmertEncoder, import_lxmert_encoder_checkpoint};
+
+pub(crate) const REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("lxmert").with_explicit_component("import_lxmert_encoder_checkpoint");
 
 const FEATURE_WEIGHT: &str = "encoder.visn_fc.visn_fc.weight";
 
@@ -49,35 +52,10 @@ pub fn import_lxmert_region_embeddings_checkpoint(
         options.context_limit.is_none(),
         "LXMERT region embeddings have no text context_limit; omit that option"
     );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == "lxmert",
-        "LXMERT region import requires an original lxmert checkpoint"
-    );
-    let cfg: Config =
-        serde_json::from_slice(&bytes).context("read the LXMERT visual embedding geometry")?;
-    ensure!(
-        cfg.architectures
-            .as_deref()
-            .is_none_or(|a| matches!(a, [name] if matches!(name.as_str(),
-        "LxmertModel" | "LxmertForPreTraining" | "LxmertForQuestionAnswering"))),
-        "LXMERT region import does not support architectures={:?}; supply an original base, pretraining, or QA checkpoint",
-        cfg.architectures
-    );
-    let dtype = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
-    ensure!(
-        dtype.is_none_or(|d| d == DataType::Float32),
-        "LXMERT region import does not support {dtype:?}; supply original Float32 tensors"
-    );
+    let (cfg, _) = read_config(directory)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut roles = region_roles(&source)?;
     let (hidden, features, boxes) = cfg.geometry();
-    ensure!(
-        [hidden, features, boxes]
-            .into_iter()
-            .all(|n| i64::try_from(n).is_ok()),
-        "LXMERT hidden_size={hidden}, visual_feat_dim={features}, and visual_pos_dim={boxes} must fit ONNX Int64"
-    );
     let graph = bind_embeddings(&mut roles, hidden, features, boxes)?
         .build(options.graph_limits)
         .context("build the LXMERT appearance and box projections")?;
@@ -93,6 +71,37 @@ pub fn import_lxmert_region_embeddings_checkpoint(
         visual_feat_dim: features,
         visual_pos_dim: boxes,
     })
+}
+
+fn read_config(directory: &Path) -> Result<(Config, Vec<u8>)> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    ensure!(
+        resolver::checkpoint_identity(&bytes)?.model_type == "lxmert",
+        "LXMERT import requires an original lxmert checkpoint"
+    );
+    let cfg: Config =
+        serde_json::from_slice(&bytes).context("read the LXMERT visual embedding geometry")?;
+    ensure!(
+        cfg.architectures
+            .as_deref()
+            .is_none_or(|a| matches!(a, [name] if matches!(name.as_str(),
+        "LxmertModel" | "LxmertForPreTraining" | "LxmertForQuestionAnswering"))),
+        "LXMERT region import does not support architectures={:?}; supply an original base, pretraining, or QA checkpoint",
+        cfg.architectures
+    );
+    let dtype = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
+    ensure!(
+        dtype.is_none_or(|d| d == DataType::Float32),
+        "LXMERT import does not support {dtype:?}; supply original Float32 tensors"
+    );
+    let (hidden, features, boxes) = cfg.geometry();
+    ensure!(
+        [hidden, features, boxes]
+            .into_iter()
+            .all(|n| i64::try_from(n).is_ok()),
+        "LXMERT hidden_size={hidden}, visual_feat_dim={features}, and visual_pos_dim={boxes} must fit ONNX Int64"
+    );
+    Ok((cfg, bytes))
 }
 
 impl Config {
@@ -129,21 +138,15 @@ fn bind_embeddings(
     boxes: usize,
 ) -> Result<RegionEmbeddings> {
     let mut pair = |projection, norm, input| -> Result<_> {
-        let linear = Linear::new(
-            roles.take_parameter(
-                &format!("encoder.visn_fc.{projection}.weight"),
-                &[width, input],
+        Ok((
+            linear(
+                roles,
+                &format!("encoder.visn_fc.{projection}"),
+                width,
+                input,
             )?,
-            Some(roles.take_parameter(&format!("encoder.visn_fc.{projection}.bias"), &[width])?),
-            DataType::Float32,
-        )?;
-        let norm = LayerNorm::new(
-            roles.take_parameter(&format!("encoder.visn_fc.{norm}.weight"), &[width])?,
-            Some(roles.take_parameter(&format!("encoder.visn_fc.{norm}.bias"), &[width])?),
-            1e-12,
-            DataType::Float32,
-        )?;
-        Ok((linear, norm))
+            layer_norm(roles, &format!("encoder.visn_fc.{norm}"), width)?,
+        ))
     };
     let (appearance, appearance_norm) = pair("visn_fc", "visn_layer_norm", features)?;
     let (boxes, box_norm) = pair("box_fc", "box_layer_norm", boxes)?;
@@ -153,4 +156,21 @@ fn bind_embeddings(
         boxes,
         box_norm,
     })
+}
+
+fn linear(roles: &mut Roles<'_>, name: &str, out: usize, input: usize) -> Result<Linear> {
+    Ok(Linear::new(
+        roles.take_parameter(&format!("{name}.weight"), &[out, input])?,
+        Some(roles.take_parameter(&format!("{name}.bias"), &[out])?),
+        DataType::Float32,
+    )?)
+}
+
+fn layer_norm(roles: &mut Roles<'_>, name: &str, width: usize) -> Result<LayerNorm> {
+    Ok(LayerNorm::new(
+        roles.take_parameter(&format!("{name}.weight"), &[width])?,
+        Some(roles.take_parameter(&format!("{name}.bias"), &[width])?),
+        1e-12,
+        DataType::Float32,
+    )?)
 }

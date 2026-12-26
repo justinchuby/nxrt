@@ -605,6 +605,13 @@ with matching batch and region axes. `visual_embeddings` averages their
 independently normalized projections. This component does not run an
 object detector, language encoder, or task head.
 
+`import_lxmert_encoder_checkpoint` adds the language and vision towers,
+shared bidirectional cross-attention, and the first-token pooler. Feed the
+same visual inputs plus Int64 `input_ids`, `token_type_ids`,
+`attention_mask`, and `visual_attention_mask`. Masks are binary with one
+for visible keys. Outputs are `language_output`, `vision_output`, and
+`pooled_output`; task heads and image preprocessing are not included.
+
 `import_vitpose_patch_stem_checkpoint` accepts original Float32 ViTPose
 backbone or pose-estimation checkpoints. Feed prepared NCHW `pixel_values`
 at the configured height and width. `patch_embeddings` contains raster

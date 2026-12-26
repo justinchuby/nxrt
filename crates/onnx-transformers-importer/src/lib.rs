@@ -201,7 +201,10 @@ pub use lfm3::import_lfm3_checkpoint;
 pub use lilt::{
     ImportedLilt, ImportedLiltEmbeddings, import_lilt_checkpoint, import_lilt_embeddings_checkpoint,
 };
-pub use lxmert::{ImportedLxmertRegionEmbeddings, import_lxmert_region_embeddings_checkpoint};
+pub use lxmert::{
+    ImportedLxmertEncoder, ImportedLxmertRegionEmbeddings, import_lxmert_encoder_checkpoint,
+    import_lxmert_region_embeddings_checkpoint,
+};
 pub use minimax_m3_projector::{
     ImportedMiniMaxM3Projector, import_minimax_m3_projector_checkpoint,
 };
