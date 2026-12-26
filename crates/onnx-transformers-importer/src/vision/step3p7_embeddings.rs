@@ -15,6 +15,7 @@ use nxrt_mobius::models::{
     normalized_qkv::{NormalizedQkv, SplitRotary},
     ordered_experts::OrderedExperts,
     rms_lm_readout::build_rms_lm_readout,
+    rounded_causal_attention::RoundedCausalAttention,
 };
 use nxrt_mobius::nn::{Linear, build_corrected_sigmoid_router};
 use serde::Deserialize;
@@ -63,6 +64,8 @@ struct Text {
     partial_rotary_factors: Option<Vec<f64>>,
     rope_scaling: Option<RopeScaling>,
     yarn_only_types: Option<Vec<String>>,
+    max_position_embeddings: Option<NonZeroUsize>,
+    sliding_window: Option<NonZeroUsize>,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +95,45 @@ pub struct ImportedStep3p7Qkv {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
     pub dtype: DataType,
+}
+
+/// Build the selected layer's causal attention over already-rotated Q/K and V.
+/// Feedback uses the generic append KV contract; local layers mask older keys
+/// without truncating the returned cache. This graph has no checkpoint weights.
+pub fn import_step3p7_attention_context_checkpoint(
+    directory: &Path,
+    options: ImportOptions,
+    layer: usize,
+) -> Result<crate::ComponentArtifact> {
+    let cfg = Config::read(directory)?;
+    let text = &cfg.text_config;
+    let (heads, width, local) = text.head_geometry(layer)?;
+    let kv_heads = text.kv_heads(local)?;
+    let dtype = cfg
+        .dtype()?
+        .context("Step3.7 attention context requires the original text dtype declaration")?;
+    let released_limit = text
+        .max_position_embeddings
+        .context("Step3.7 attention context requires max_position_embeddings")?;
+    let context_limit = options
+        .context_limit
+        .map_or(released_limit, |n| n.min(released_limit));
+    let window = local
+        .map(|_| {
+            text.sliding_window
+                .context("Step3.7 sliding attention requires a positive sliding_window")
+        })
+        .transpose()?;
+    RoundedCausalAttention {
+        heads,
+        kv_heads,
+        width,
+        dtype,
+        context_limit,
+        window,
+    }
+    .build(layer, options.graph_limits)
+    .context("build Step3.7 causal attention with typed append KV feedback")
 }
 
 /// Import one layer's Q/K/V projections and offset RMS on Q and K.
@@ -131,12 +173,7 @@ fn import_qkv(
     let text = &cfg.text_config;
     let hidden = text.geometry()?.1;
     let (heads, width, local) = text.head_geometry(layer)?;
-    let kv = if let Some(local) = local {
-        local.num_attention_groups
-    } else {
-        text.num_attention_groups
-    }
-    .context("Step3.7 QKV requires num_attention_groups for the selected layer")?;
+    let kv = text.kv_heads(local)?;
     ensure!(
         heads.get().is_multiple_of(kv.get()),
         "Step3.7 query heads {heads} must be divisible by KV heads {kv}"
@@ -284,6 +321,15 @@ pub fn import_step3p7_attention_readout_checkpoint(
 }
 
 impl Text {
+    fn kv_heads(&self, local: Option<&SlidingAttention>) -> Result<NonZeroUsize> {
+        if let Some(local) = local {
+            local.num_attention_groups
+        } else {
+            self.num_attention_groups
+        }
+        .context("Step3.7 attention requires num_attention_groups for the selected layer")
+    }
+
     fn rotary(&self, layer: usize, head: NonZeroUsize, local: bool) -> Result<SplitRotary> {
         let depth = self
             .num_hidden_layers
