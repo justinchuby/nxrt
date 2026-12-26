@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn fast_index_precomputes_loop_carry_and_compact_state_group_metadata() {
         let yaml = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

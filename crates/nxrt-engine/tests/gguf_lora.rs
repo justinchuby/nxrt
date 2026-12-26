@@ -71,7 +71,7 @@ fn package() -> tempfile::TempDir {
     doc["adapters"]["targets"]["manifest"]["targets"][0]["rank"] = serde_yaml::to_value(2).unwrap();
     doc["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] =
         serde_yaml::to_value(4.0).unwrap();
-    doc["schema_version"] = serde_yaml::Value::String("v1".into());
+    doc["schema_version"] = serde_yaml::Value::String("v2".into());
     doc["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::Value::String("commit_only".into());
     doc["pipeline"]["workflow"]["outputs"]["result"]["family"] =
@@ -609,7 +609,7 @@ fn q8_package(both: bool, baked: bool) -> tempfile::TempDir {
     let path = root.path().join("inference_metadata.yaml");
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    doc["schema_version"] = serde_yaml::to_value("v1").unwrap();
+    doc["schema_version"] = serde_yaml::to_value("v2").unwrap();
     let rank = if both { 32 } else { 2 };
     let alpha = if both { 64.0 } else { 4.0 };
     doc["adapters"]["artifacts"]["gguf"]["rank"] = serde_yaml::to_value(rank).unwrap();
@@ -1230,7 +1230,7 @@ fn signed_metadata(root: &Path, name: &str, alpha: f64) {
     let file = root.join("inference_metadata.yaml");
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    doc["schema_version"] = serde_yaml::to_value("v1").unwrap();
+    doc["schema_version"] = serde_yaml::to_value("v2").unwrap();
     doc["adapters"]["artifacts"][name]["alpha"] = serde_yaml::to_value(alpha).unwrap();
     doc["adapters"]["artifacts"][name]["bindings"][0]["alpha"] =
         serde_yaml::to_value(alpha).unwrap();

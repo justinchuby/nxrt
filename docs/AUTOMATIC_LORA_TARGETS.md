@@ -7,7 +7,7 @@ handwritten per-layer target manifest or an adapter-aware replacement workflow.
 The existing `/lora-adapters` and per-request `lora` interfaces are unchanged.
 
 ```yaml
-schema_version: v1.22
+schema_version: v2
 adapters:
   targets:
     kind: discover

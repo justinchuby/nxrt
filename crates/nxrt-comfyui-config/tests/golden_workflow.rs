@@ -37,12 +37,12 @@ fn normalize_line_endings(document: &str) -> String {
 #[test]
 fn golden_comparison_normalizes_only_platform_line_endings() {
     assert_eq!(
-        normalize_line_endings("schema_version: v1\r\npipeline:\r\n"),
-        normalize_line_endings("schema_version: v1\npipeline:\n")
+        normalize_line_endings("schema_version: v2\r\npipeline:\r\n"),
+        normalize_line_endings("schema_version: v2\npipeline:\n")
     );
     assert_ne!(
-        normalize_line_endings("schema_version: v1\r\npipeline:\r\n"),
-        normalize_line_endings("schema_version: v1\nmodel:\n")
+        normalize_line_endings("schema_version: v2\r\npipeline:\r\n"),
+        normalize_line_endings("schema_version: v2\nmodel:\n")
     );
 }
 

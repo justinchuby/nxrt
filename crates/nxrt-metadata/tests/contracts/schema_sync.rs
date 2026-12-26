@@ -25,6 +25,16 @@ fn committed_inference_metadata_schema_is_current() {
 fn generated_schema_preserves_all_root_constraints() {
     let schema = &*crate::SCHEMA;
 
+    assert_eq!(schema["required"], serde_json::json!(["schema_version"]));
+    assert_eq!(
+        schema["properties"]["schema_version"]["$ref"],
+        "#/$defs/MetadataRevision"
+    );
+    assert_eq!(
+        schema["$defs"]["MetadataRevision"]["enum"],
+        serde_json::json!([nxrt_metadata::SCHEMA_VERSION])
+    );
+
     // `ModelCapabilities` denies unknown fields directly, so retired `model.io`
     // and `model.runtime_configurable` are rejected natively by the schema
     // without a root `allOf` patch.
@@ -116,8 +126,7 @@ fn generated_schema_preserves_all_root_constraints() {
         !output["required"]
             .as_array()
             .is_some_and(|required| required.contains(&serde_json::json!("family"))),
-        "the nested output schema cannot condition requiredness on the root schema_version; \
-         parser and typed-admission tests enforce v1.5 while legacy documents omit family"
+        "an omitted family defaults to materialized"
     );
     assert!(serialized.contains("\"retract\""));
     assert!(serialized.contains("\"finalize\""));

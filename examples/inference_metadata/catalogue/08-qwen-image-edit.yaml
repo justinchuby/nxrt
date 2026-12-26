@@ -1,5 +1,5 @@
 # Qwen Image Edit image-conditioned diffusion; source-image features are graph-visible.
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

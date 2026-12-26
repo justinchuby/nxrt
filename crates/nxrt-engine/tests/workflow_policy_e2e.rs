@@ -658,6 +658,7 @@ opset_import { domain: "" version: 13 }
 #[test]
 fn workflow_materializes_image_adapter_outputs_as_ssa_values() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 preprocessing:
   image:
     transforms:
@@ -784,7 +785,7 @@ pipeline:
 #[test]
 fn encoded_video_adapter_fails_closed_at_the_registered_runtime_boundary() -> anyhow::Result<()> {
     let metadata = r#"
-schema_version: v1
+schema_version: v2
 preprocessing:
   video:
     transforms:
@@ -869,6 +870,7 @@ pipeline:
 #[test]
 fn optional_media_presence_selects_real_or_empty_features() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -947,6 +949,7 @@ pipeline:
 #[test]
 fn workflow_executes_real_greedy_policy_artifact() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -1114,6 +1117,7 @@ pipeline:
 #[test]
 fn decoder_present_kv_is_direct_loop_carry() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -1217,6 +1221,7 @@ pipeline:
 #[test]
 fn native_policy_chain_reports_component_execution() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -1360,6 +1365,7 @@ pipeline:
 #[test]
 fn native_workflow_references_external_weights_without_inlining() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -1439,6 +1445,7 @@ pipeline:
 #[test]
 fn native_workflow_disambiguates_sanitized_value_names() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -1512,6 +1519,7 @@ pipeline:
 #[test]
 fn workflow_scalar_literal_materializes_unbound_symbol_as_singleton() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -1548,6 +1556,7 @@ pipeline:
 #[test]
 fn workflow_component_symbols_are_scoped_per_invocation() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -1608,6 +1617,7 @@ pipeline:
 #[test]
 fn workflow_component_symbols_ignore_package_dynamic_symbol_names() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -1686,6 +1696,7 @@ pipeline:
 #[test]
 fn workflow_executes_autoregressive_rng_and_eos_loop() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -1869,6 +1880,7 @@ pipeline:
 #[test]
 fn workflow_executes_diffusion_solver_policy_artifact() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -1987,6 +1999,7 @@ pipeline:
 #[test]
 fn workflow_nested_loops_materialize_lexical_induction_values() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -2052,6 +2065,7 @@ pipeline:
 #[test]
 fn workflow_executes_masked_and_speculative_policy_artifacts() -> anyhow::Result<()> {
     let masked_metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -2157,7 +2171,7 @@ pipeline:
     );
 
     let speculative_metadata = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -2259,6 +2273,7 @@ pipeline:
 #[test]
 fn workflow_selects_bounded_state_prefix_through_branch_phi() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -2393,6 +2408,7 @@ fn combined_speculation_grammar_case(
     backend: nxrt_engine::EngineDecodeBackend,
 ) -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -2806,6 +2822,7 @@ pipeline:
 #[test]
 fn workflow_executes_generic_telemetry_adapter() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -2872,7 +2889,7 @@ pipeline:
 #[test]
 fn workflow_threads_loop_branch_effects_and_session_state() -> anyhow::Result<()> {
     let metadata = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -3138,6 +3155,7 @@ pipeline:
 #[test]
 fn workflow_world_model_checkpoints_and_replays_semantic_state() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -3368,6 +3386,7 @@ pipeline:
 #[test]
 fn workflow_branch_joins_speculative_values_and_effects() -> anyhow::Result<()> {
     let metadata = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -3553,6 +3572,7 @@ pipeline:
 }
 
 const GENERIC_OUTPUT_LOOP: &str = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {adapter_abis: {}}
@@ -3592,7 +3612,6 @@ pipeline:
 
 fn token_stream_package(
     name: &str,
-    version: &str,
     shape: &str,
     layout: &str,
     family: &str,
@@ -3600,7 +3619,7 @@ fn token_stream_package(
 ) -> anyhow::Result<Engine> {
     let metadata = format!(
         r#"
-schema_version: {version}
+schema_version: v2
 pipeline:
   workflow:
     manifest: {{adapter_abis: {{}}}}
@@ -3650,7 +3669,6 @@ fn token_stream_request(
 fn servingless_generation_rejects_expanded_token_lanes() -> anyhow::Result<()> {
     let mut engine = token_stream_package(
         "expanded-token-lanes",
-        "v1",
         "[2, 1]",
         "{kind: request_expanded, axis: 0, factor: 2}",
         "",
@@ -3686,7 +3704,6 @@ fn servingless_generation_rejects_request_axis_growth_in_guarded_append() -> any
         );
         let mut engine = token_stream_package(
             "guarded-token-append",
-            "v1",
             "[1, 1]",
             "{kind: request_aligned, axis: 0}",
             "",
@@ -3727,7 +3744,6 @@ fn servingless_generation_rejects_conflicting_named_token_streams() -> anyhow::R
         );
         let mut engine = token_stream_package(
             "named-token-revisions",
-            "v1",
             "[Any]",
             "{kind: shared}",
             "family: {kind: revisions, version: \"1\"}",
@@ -3972,7 +3988,7 @@ fn output_stops_reject_missing_text_tokenizers_but_accept_inert_controls() -> an
 }
 
 const STATEFUL_OUTPUT_LOOP: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     publication_mode: commit_only

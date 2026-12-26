@@ -36,7 +36,7 @@
 #
 # `final_logit_softcapping` and `tie_word_embeddings` are graph-internal to the
 # decoder artifact and are not restated as metadata.
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

@@ -130,7 +130,7 @@ graph {
     // v1.27 omnimodal workflow metadata: root = Reasoner, additional_workflows share backbone!
     std::fs::write(
         dir.path().join("inference_metadata.yaml"),
-        r#"schema_version: v1
+        r#"schema_version: v2
 package:
   tokenizer:
     algorithm: word_level

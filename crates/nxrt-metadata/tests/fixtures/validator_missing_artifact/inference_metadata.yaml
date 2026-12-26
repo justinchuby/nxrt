@@ -1,3 +1,4 @@
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

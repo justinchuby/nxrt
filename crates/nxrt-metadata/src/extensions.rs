@@ -210,7 +210,7 @@ pub enum ExtensionAdmissionError {
     },
 }
 
-const V1: SchemaVersion = SUPPORTED_SCHEMA_VERSION;
+const CORE: SchemaVersion = SUPPORTED_SCHEMA_VERSION;
 
 pub const TAGGED_JSON_V1: ExtensionId = ExtensionId::new("tagged-json", "v1");
 pub const TAGGED_FUNCTION_XML_V1: ExtensionId = ExtensionId::new("tagged-function-xml", "v1");
@@ -291,7 +291,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: AUXILIARY_COMPUTE_V1,
         surface: ExtensionSurface::ComponentContract,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.contract + parameters.purpose + optional state_history: empty on state_initialization",
         normative_reference: "§15: logical decoder execution observation",
         admission_consumer: "nxrt_metadata::execution_semantics::auxiliary_compute_contract",
@@ -301,7 +301,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: TAGGED_JSON_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -311,7 +311,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: TAGGED_FUNCTION_XML_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -321,7 +321,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: SEED_FUNCTION_XML_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -331,7 +331,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: GLM_ARG_XML_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -341,7 +341,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: GEMMA4_CALL_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -351,7 +351,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: HARMONY_CALL_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -361,7 +361,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: MISTRAL_TOOL_CALLS_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -371,7 +371,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: DEEPSEEK_TOOL_CALLS_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -381,7 +381,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: GRANITE_TOOL_CALL_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -391,7 +391,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: PYTHONIC_CALL_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -401,7 +401,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: FUNCTION_KEY_JSON_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "docs/genai/INFERENCE_METADATA_DECISIONS.md#function-name-as-key-json-function-key-jsonv1",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -412,7 +412,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: CHANNEL_XML_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "docs/genai/INFERENCE_METADATA_DECISIONS.md#channel-xmlv1",
         admission_consumer: "nxrt_metadata::tool_protocol::channel_xml::ChannelXmlCursor",
@@ -424,7 +424,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: ATEM_XML_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "nxrt_metadata::tool_protocol::resolve",
@@ -434,7 +434,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: TOKEN_CONTEXT_V1,
         surface: ExtensionSurface::ComponentContract,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.contract",
         normative_reference: "§12, §15",
         admission_consumer: "nxrt_metadata::validate_token_context_component",
@@ -444,7 +444,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: SPECULATIVE_V1,
         surface: ExtensionSurface::Speculative,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "speculative.identity + speculative.version",
         normative_reference: "§13",
         admission_consumer: "nxrt_engine::WorkflowExecutionAdmission",
@@ -454,7 +454,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: MASKED_BLOCK_V1,
         surface: ExtensionSurface::Speculative,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "speculative.proposal_execution { kind: masked_block, version }",
         normative_reference: "§13",
         admission_consumer: "nxrt_engine::WorkflowExecutionAdmission",
@@ -464,7 +464,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: MASKED_BLOCK_V2,
         surface: ExtensionSurface::Speculative,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "speculative.proposal_execution { kind: masked_block, version }",
         normative_reference: "§13",
         admission_consumer: "nxrt_engine::WorkflowExecutionAdmission",
@@ -474,7 +474,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: GRAMMAR_GUIDANCE_V1,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "§7",
         admission_consumer: "nxrt_engine::pipeline::workflow",
@@ -484,7 +484,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: TELEMETRY_V1,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "§7",
         admission_consumer: "nxrt_engine::pipeline::workflow",
@@ -494,7 +494,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: PARAMETER_OVERLAY_V1,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "§7, §9",
         admission_consumer: "nxrt_engine::pipeline::workflow",
@@ -504,7 +504,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: IMAGE_PREPROCESS_V1,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "§10, §15",
         admission_consumer: "nxrt_engine::pipeline::workflow",
@@ -514,7 +514,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: IMAGE_PREPROCESS_V2,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "§10.5, §15",
         admission_consumer: "nxrt_engine::pipeline::workflow",
@@ -524,7 +524,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: IMAGE_PREPROCESS_V3,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }; encoded:uint8[bytes], offsets:int64[images+1]",
         normative_reference: "§10.5, §15",
         admission_consumer: "nxrt_engine::pipeline::workflow",
@@ -534,7 +534,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: VIDEO_PREPROCESS_V1,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "§10, §15",
         admission_consumer: "nxrt_engine::pipeline::workflow",
@@ -544,7 +544,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: AUDIO_PREPROCESS_V1,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "§10, §15",
         admission_consumer: "nxrt_engine::pipeline::workflow",
@@ -554,7 +554,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: AUDIO_PREPROCESS_V2,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "§10.8, §15",
         admission_consumer: "nxrt_engine::pipeline::workflow",
@@ -564,7 +564,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: TEXT_ASSEMBLY_V1,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "§7",
         admission_consumer: "nxrt_engine::pipeline::workflow",
@@ -574,7 +574,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: STREAMING_AUDIO_V1,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "docs/genai/MOBIUS_WORKFLOW_PRODUCER.md#streaming-audio; tensor state and explicit scalar parameters",
         admission_consumer: "nxrt_engine::pipeline::workflow::streaming_audio",
@@ -584,7 +584,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: ADAPTERS_V1,
         surface: ExtensionSurface::PackageAdapter,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "adapters.application_capability",
         normative_reference: "§9",
         admission_consumer: "nxrt_metadata::validate_adapter_service",
@@ -594,7 +594,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: ADAPTERS_JSON_V1,
         surface: ExtensionSurface::AdapterLoader,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "adapters.artifacts.<name>.weights[].loader_capability",
         normative_reference: "§9",
         admission_consumer: "nxrt_metadata::validate_adapter_service",
@@ -604,7 +604,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: ORT_LORA_ADAPTER_V1,
         surface: ExtensionSurface::AdapterLoader,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "adapters.artifacts.<name>.weights[].loader_capability",
         normative_reference: "§9",
         admission_consumer: "nxrt_metadata::validate_adapter_service",
@@ -614,7 +614,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: ADAPTERS_GGUF_V1,
         surface: ExtensionSurface::AdapterLoader,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "adapters.artifacts.<name>.weights[].loader_capability",
         normative_reference: "§9",
         admission_consumer: "nxrt_metadata::validate_adapter_service",
@@ -624,7 +624,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: ADAPTERS_HF_PEFT_V1,
         surface: ExtensionSurface::AdapterLoader,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "adapters.artifacts.<name>.weights[].loader_capability",
         normative_reference: "§9",
         admission_consumer: "nxrt_metadata::validate_adapter_service",
@@ -634,7 +634,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: ADAPTERS_SAFETENSORS_V1,
         surface: ExtensionSurface::AdapterLoader,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "adapters.artifacts.<name>.weights[].loader_capability",
         normative_reference: "§9",
         admission_consumer: "nxrt_metadata::validate_adapter_service",
@@ -644,7 +644,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: KV_CHECKPOINT_V1,
         surface: ExtensionSurface::StateCheckpoint,
-        schema_floor: V1,
+        schema_floor: CORE,
         declaration: "pipeline.workflow.serving.state_service.groups.<name>.checkpoint",
         normative_reference: "§12.6",
         admission_consumer: "nxrt_metadata::validation::validate_checkpoint_extension",
@@ -653,10 +653,10 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     },
 ];
 
-/// The unified v1 core conformance obligations a reader owns without negotiation.
+/// The unified v2 core conformance obligations a reader owns without negotiation.
 pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[(
-    V1,
-    "unified v1 core: typed workflow SSA/dataflow, shape-as-rank TensorContract, batch layouts and ownership levels, semantic state groups (dense/sliding/MLA/compressed/recurrent), output families and transactional publication mode, package token/infill/tool-protocol/graph-weights/adapter/speculative/profile declarations, and fail-closed validation",
+    CORE,
+    "unified v2 core: typed workflow SSA/dataflow, shape-as-rank TensorContract, batch layouts and ownership levels, semantic state groups (dense/sliding/MLA/compressed/recurrent), output families and transactional publication mode, package token/infill/tool-protocol/graph-weights/adapter/speculative/profile declarations, and fail-closed validation",
 )];
 
 /// Look up a built-in extension by its exact declared identity and version.

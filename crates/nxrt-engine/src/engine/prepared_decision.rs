@@ -341,7 +341,7 @@ pub(super) fn build_decision_workflow(
     }
 
     let document = serde_json::json!({
-        "schema_version": nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string(),
+        "schema_version": nxrt_metadata::SCHEMA_VERSION,
         "model": {
             "max_sequence_length": built.max_sequence_length,
             "vocab_size": tokenizer_vocab

@@ -298,7 +298,6 @@ fn accepted_conditioning_contract() -> InferenceMetadata {
         ProposalState, ShapeRecurrence, SpeculativeRecurrenceBinding, StateKind, StateUpdate,
     };
     let mut metadata = accepted_mtp_contract();
-    metadata.schema_version = Some("v1".into());
     let workflow = &mut metadata.pipeline.as_mut().unwrap().workflow;
     workflow.publication_mode = nxrt_metadata::WorkflowPublicationMode::CommitOnly;
     let contract = workflow.components["mtp"].ports.inputs["hidden_states"].clone();
@@ -430,7 +429,7 @@ fn mtp_conditioning_round_trips_through_model_and_pipeline_loaders() {
         std::fs::read_to_string("../../tests/fixtures/tiny-mtp-full/inference_metadata.yaml")
             .unwrap();
     let mut document: serde_json::Value = serde_yaml::from_str(&source).unwrap();
-    document["schema_version"] = serde_json::json!("v1");
+    document["schema_version"] = serde_json::json!("v2");
     document["speculative"] = serde_json::to_value(explicit.speculative.as_ref().unwrap()).unwrap();
     document["pipeline"]["workflow"]["publication_mode"] = serde_json::json!("commit_only");
     let parsed = parse_metadata_json(&document).expect("v1 understands explicit conditioning");

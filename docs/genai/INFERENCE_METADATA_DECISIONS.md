@@ -139,7 +139,7 @@ tokenizer, or adapter bytes must not require rewriting the semantic contract.
 ### 4.1 Document shape
 
 ```yaml
-schema_version: v1          # required
+schema_version: v2          # required
 model: {...}                # package-wide baked facts (attention geometry, vocab, MoE, sharding)
 quantization: {...}         # model-weight quantization intent
 pipeline: {workflow: {...}} # the executable workflow: the only graph ABI
@@ -261,20 +261,24 @@ comment never creates an extension point or changes the canonical YAML object.
 
 ### 4.3 Versioning and forward evolution
 
-The core schema uses a single unified `v1` (`schema_version: v1` or `1.0`)
-contract without linear minor-version feature floors. Every core schema struct
-enforces `deny_unknown_fields`, so an unrecognized core field or unsupported
-major/minor version fails closed before execution.
+The required core wire spelling is `schema_version: v2`. This revision splits
+group management from typed bindings and introduces native opaque state slots.
+The [rebuild guide](AUTHORING_GUIDE.md#rebuilding-a-v1-document) lists the
+changes. Writers emit the revision even if no optional section is present.
+Readers check it before interpreting fields. Missing, null and noncanonical
+revisions fail closed. A well-formed older or newer revision raises
+`UnsupportedSchemaVersion`. Version numbers from earlier design notes in
+this document describe history and do not select alternate readers.
 
 Forward evolution follows a strict **4-tier model** so new model architectures,
 modalities, speculative schemes, and edge-accelerator hints can ship without
-mutating core `v1` or recreating a linear minor-version staircase:
+mutating core `v2` or recreating a linear minor-version staircase:
 
 1. **Core schema version (`schema_version`)**:
    - Bump **major** (`v1` → `v2`) only for breaking core structural or semantic
-     changes. A `v1` reader refuses `v2` before `serde` with a typed
+     changes. A `v2` reader refuses `v1` before `serde` with a typed
      `UnsupportedSchemaVersion` refusal.
-   - Bump **minor** (`v1.0` → `v1.1`) only if a new *core* field is ever added.
+   - Bump **minor** (`v2.0` → `v2.1`) only if a new *core* field is ever added.
      An older reader refuses a higher minor version before `serde` rather than
      failing with a misleading `unknown field` error.
    - Prefer Tiers 2–4 below so new capabilities require **no core version bump**.
@@ -319,8 +323,8 @@ every package remains self-contained across future runtime versions.
 
 ### 4.3a Core conformance and extension admission
 
-`schema_version: v1` selects unified core reader conformance. A reader that
-accepts `v1` **MUST** implement its typed SSA/dataflow, shape/rank, state
+`schema_version: v2` selects unified core reader conformance. A reader that
+accepts `v2` **MUST** implement its typed SSA/dataflow, shape/rank, state
 (including compact `port_templates`, `Invoke.state_groups`, and
 `Loop.carried_groups` expansion at load), transaction, output-family, and
 validation semantics. These are not capability flags: the package **MUST NOT**
@@ -821,7 +825,7 @@ including media-token expansion authored inside the workflow. Negative or
 unrepresentable counts fail. Version 1 text-pair profiles retain tokenizer-owned
 non-padding counts and do not admit images.
 
-The `onnx-genai.image-preprocess@2` component adapter requires schema v1.12.
+The `onnx-genai.image-preprocess@2` component adapter uses core schema v2.
 `preprocessing.image.outputs[].name` names an adapter output port, scoped to that
 component; each invocation maps it to a distinct workflow SSA value. The adapter
 may be invoked repeatedly, including inside branches, while every invocation
@@ -1140,7 +1144,7 @@ be narrower than the portable contract, but that limits only those backends.
 
 ### 12.2d Block-compressed attention records
 
-The current v1 schema defines the `compressed_attention` kind, its
+The current v2 schema defines the `compressed_attention` kind, its
 `compression` contract and the `compressed_kv`, `compression_carry`,
 `index_key` and `index_carry` roles. Unknown future versions fail closed.
 
@@ -1647,7 +1651,7 @@ data**, not metadata. What metadata carries is everything needed to interpret
 that request data correctly:
 
 ```yaml
-schema_version: v1.2
+schema_version: v2
 package:
   tokenizer:
     algorithm: bpe
@@ -1674,8 +1678,7 @@ not repeated in metadata.
 The numeric fields are `pad_token_id`, `bos_token_id`, the ordered
 `eos_token_id` list, optional preferred `eot_token_id`, `sep_token_id`, `decoder_start_token_id`,
 `image_token_id`, `video_token_id`, `audio_token_id`, and
-`vision_start_token_id`. The optional `eot_token_id` requires schema v1.9 or
-newer; parser and typed validation enforce this version gate. It must also be present in the ordered
+`vision_start_token_id`. The optional `eot_token_id` must be present in the ordered
 `eos_token_id` stop set; it selects the preferred forced ending for infill without
 creating another stop authority. A producer
 derives them from the package's authoritative source configuration. When more
@@ -1726,7 +1729,7 @@ The declaration is an exact pair under `package`, not an implementation
 registry entry:
 
 ```yaml
-schema_version: v1.3
+schema_version: v2
 package:
   tool_protocol:
     identity: tagged-json
@@ -1862,7 +1865,7 @@ producer, and MUST NOT own a causal decoder state transition. Input preparation
 may produce token IDs for a later decoder, which is distinct from selecting
 emitted generation. Unsupported versions/purposes, conflicting roles, bindings,
 or causal-state claims fail metadata admission with the component and repair.
-A package using the extension requires core schema v1.7 or newer.
+A package using the extension uses core schema v2.
 For `input_preparation` and `feature_encoding`, version 1.0 additionally promises
 that derived values preserve any inherited causal logical-history identity and
 length. These purposes MUST NOT append, erase, rewind or reset materialized
@@ -2025,7 +2028,7 @@ specification.
 ### A.1 Minimal request-aligned decode loop
 
 ```yaml
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -2439,7 +2442,7 @@ different adapters cannot accidentally share an incompatible prefix cache.
 Decision v2 adds explicit `decision.images` endpoint order and requires a
 `prompt_tokens` output alongside calibrated probabilities. Encoded image inputs
 are opaque application uint8 vectors; workflow steps own vision preprocessing.
-Both typed admission and parser gates require core v1.14. The shared encoded-image
+The core document declares v2. The shared encoded-image
 endpoint resolver also serves reranking, with no model-name inference or
 backward aliases. Task-owned media does not become an ordinary chat Media role.
 See [SystemOne](../SYSTEMONE.md) for preparation, request order, limits and usage.
@@ -2456,7 +2459,7 @@ ABI v1 retains its single-invocation, workflow-output-name contract. Unknown
 output-scope versions fail with a component/ABI/version diagnostic.
 
 This optional semantic extension uses existing core fields and needs no new
-core schema version. Its registry floor is v1; the fixture uses the current
+core schema version. Its registry floor is v2; the fixture uses the current
 explicit publication contract. This is a prerequisite for state audio and spoken
 decision questions; the SystemOne HTTP audio contract is declared by decision v3
 below.

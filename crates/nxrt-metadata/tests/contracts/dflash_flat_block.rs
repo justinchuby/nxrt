@@ -3,7 +3,7 @@ use nxrt_metadata::{
     parse_metadata, validate_metadata,
 };
 
-fn document(version: &str, contract_version: &str, probabilities: bool) -> String {
+fn document(contract_version: &str, probabilities: bool) -> String {
     let probability_port = if probabilities {
         r#"
             proposal_probabilities:
@@ -25,7 +25,7 @@ fn document(version: &str, contract_version: &str, probabilities: bool) -> Strin
     };
     format!(
         r#"
-schema_version: {version}
+schema_version: v2
 package:
   tokenizer:
     special_tokens:
@@ -299,7 +299,7 @@ speculative:
 
 #[test]
 fn dflash_uses_exact_version_schema_and_extension_registry() {
-    let metadata = parse_metadata(&document("v1", "1", true), Some("yaml")).expect("parses");
+    let metadata = parse_metadata(&document("1", true), Some("yaml")).expect("parses");
     validate_metadata(&metadata).expect("valid DFlash contract");
     let wire = serde_json::to_value(&metadata).expect("serialize existing package");
     assert_eq!(
@@ -308,8 +308,7 @@ fn dflash_uses_exact_version_schema_and_extension_registry() {
     );
     assert_eq!(MASKED_BLOCK_V1.identity, "onnx-genai.masked-block");
     assert_eq!(MASKED_BLOCK_V1.version, "1");
-    let retired =
-        document("v1", "1", true).replace("kind: masked_block", "kind: dflash_flat_block");
+    let retired = document("1", true).replace("kind: masked_block", "kind: dflash_flat_block");
     assert!(parse_metadata(&retired, Some("yaml")).is_err());
     assert!(find("onnx-genai.dflash-flat-block", "1").is_none());
     assert!(
@@ -320,7 +319,7 @@ fn dflash_uses_exact_version_schema_and_extension_registry() {
 
 #[test]
 fn unknown_or_implicit_structural_versions_fail_closed() {
-    let unknown = parse_metadata(&document("v1", "17", true), Some("yaml")).expect("parses");
+    let unknown = parse_metadata(&document("17", true), Some("yaml")).expect("parses");
     let errors = validate_metadata(&unknown).expect_err("unknown DFlash version");
     assert!(
         errors
@@ -329,7 +328,7 @@ fn unknown_or_implicit_structural_versions_fail_closed() {
         "{errors:#?}"
     );
 
-    let implicit = document("v1", "1", true).replace(
+    let implicit = document("1", true).replace(
         "structure: { kind: base }",
         "structure:\n      kind: selector_convolution_v1\n      selector:\n        selected_tokens_output: selected_ids\n        candidate_ids_output: selected_ids\n        top_k: 1\n        rank: 2\n      convolution:\n        kernel_size: 2\n        group_size: 1\n        first_position_reads_anchor: true",
     );
@@ -345,7 +344,7 @@ fn unknown_or_implicit_structural_versions_fail_closed() {
 
 #[test]
 fn selector_and_convolution_semantics_require_and_admit_exact_version_two() {
-    let document = document("v1", "2", false)
+    let document = document("2", false)
         .replace(
             "            selected_ids:\n              dtype: int64\n              shape: [batch, proposal]\n              batch_layout: { kind: request_aligned, axis: 0 }",
             "            selected_ids:\n              dtype: int64\n              shape: [batch, proposal]\n              batch_layout: { kind: request_aligned, axis: 0 }\n            selector_candidates:\n              dtype: int64\n              shape: [batch, proposal, 3]\n              batch_layout: { kind: request_aligned, axis: 0 }\n            selector_probabilities:\n              dtype: float32\n              shape: [batch, proposal, 3]\n              batch_layout: { kind: request_aligned, axis: 0 }",
@@ -364,7 +363,7 @@ fn selector_and_convolution_semantics_require_and_admit_exact_version_two() {
 
 #[test]
 fn conditioning_and_state_provenance_are_not_inferred_from_names() {
-    let forged = document("v1", "1", true).replace(
+    let forged = document("1", true).replace(
         "layer_alpha: hidden_states",
         "layer_alpha: encoder_hidden_states",
     );
@@ -377,7 +376,7 @@ fn conditioning_and_state_provenance_are_not_inferred_from_names() {
         "{errors:#?}"
     );
 
-    let omitted = document("v1", "1", true).replace(
+    let omitted = document("1", true).replace(
         "rollback_state: [target_cache, draft_cache]",
         "rollback_state: [target_cache]",
     );

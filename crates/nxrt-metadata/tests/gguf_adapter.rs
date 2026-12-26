@@ -7,7 +7,7 @@ fn document() -> serde_json::Value {
     let yaml: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let mut doc = serde_json::to_value(yaml).unwrap();
-    doc["schema_version"] = json!("v1");
+    doc["schema_version"] = json!("v2");
     doc["pipeline"]["workflow"]["publication_mode"] = json!("commit_only");
     doc["pipeline"]["workflow"]["outputs"]["result"]["family"] = json!({"kind":"materialized"});
     doc["adapters"]["artifacts"]["peft"]["weights"] = json!([{"format":"gguf","location":"adapters/peft/adapter.gguf","loader_capability":"onnx-genai.adapters.gguf@1","scale_encoding":"alpha_over_rank"}]);

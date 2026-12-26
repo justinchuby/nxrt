@@ -1,5 +1,5 @@
 # Operator ABI comparison: graph-visible scatter/GQA/Attention/explicit paging versus runtime-private paging.
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

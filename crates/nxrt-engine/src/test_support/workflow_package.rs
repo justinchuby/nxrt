@@ -151,7 +151,7 @@ steps:
     carried: [{cell: active, next: next.active}, {cell: features, next: next.features}]
 "#,
     )?;
-    let doc = json!({"schema_version":"v1","model":{"max_sequence_length":32},"package":{"prompt_template":"chat.jinja","tokenizer":{"vocab_size":6,"artifacts":[{"location":"tokenizer.json"}],"special_tokens":{"eos_token_id":[5]}}},"pipeline":{"workflow":workflow}});
+    let doc = json!({"schema_version":"v2","model":{"max_sequence_length":32},"package":{"prompt_template":"chat.jinja","tokenizer":{"vocab_size":6,"artifacts":[{"location":"tokenizer.json"}],"special_tokens":{"eos_token_id":[5]}}},"pipeline":{"workflow":workflow}});
     publish(
         root,
         doc,

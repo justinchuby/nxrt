@@ -74,6 +74,7 @@ fn export_original_qwen_as_authored_engine_package() -> Result<()> {
         })
         .collect();
     let mut metadata: InferenceMetadata = serde_json::from_value(serde_json::json!({
+        "schema_version": nxrt_metadata::SCHEMA_VERSION,
         "model": {"max_sequence_length": CONTEXT, "vocab_size": VOCAB},
         "package": {"tokenizer": {"special_tokens": {"eos_token_id": [151645]}}}
     }))?;

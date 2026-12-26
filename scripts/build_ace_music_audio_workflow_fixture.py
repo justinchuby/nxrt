@@ -82,7 +82,7 @@ def build_fixture(out):
         ],
     }
     metadata = {
-        "schema_version": "v1",
+        "schema_version": "v2",
         "pipeline": {
             "workflow": root,
             "additional_workflows": {"render_audio": render},

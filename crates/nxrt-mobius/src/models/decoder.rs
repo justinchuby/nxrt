@@ -48,7 +48,6 @@ impl BuiltModel {
     /// supplied separately by the Engine's prepared tokenizer/source product.
     pub fn metadata_facts(&self) -> nxrt_metadata::InferenceMetadata {
         let mut metadata = nxrt_metadata::InferenceMetadata::default();
-        metadata.schema_version = Some(nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string());
         metadata.model = Some(nxrt_metadata::ModelCapabilities {
             max_sequence_length: Some(self.max_sequence_length),
             vocab_size: Some(self.output_vocab),

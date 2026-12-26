@@ -478,7 +478,6 @@ mod tests {
 
     fn multimodal_metadata() -> InferenceMetadata {
         let mut document = metadata();
-        document.schema_version = Some("v1".into());
         let profile = document.profiles.get_mut("relevance").unwrap();
         profile.version = "2".into();
         profile.reranking = Some(crate::schema::RerankingSpec {

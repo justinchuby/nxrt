@@ -62,7 +62,7 @@ fn write_package(root: &Path) -> anyhow::Result<serde_json::Value> {
     spec["inputs"]["seed"]["source"] = json!({"kind":"literal"});
     spec["inputs"]["seed"]["default"] = json!([3.0, 4.0]);
     spec["inputs"]["seed"]["required"] = json!(false);
-    let doc = json!({"schema_version":"v1", "pipeline":{"workflow":spec}});
+    let doc = json!({"schema_version":"v2", "pipeline":{"workflow":spec}});
     save(root, &doc)?;
     Ok(doc)
 }
@@ -110,7 +110,7 @@ fn assemble_accumulator(
     root: &Path,
     edit: impl FnOnce(&mut serde_json::Value),
 ) -> anyhow::Result<()> {
-    let mut doc = json!({"schema_version":"v1","pipeline":{"workflow":workflow()?}});
+    let mut doc = json!({"schema_version":"v2","pipeline":{"workflow":workflow()?}});
     for (id, component) in doc["pipeline"]["workflow"]["components"]
         .as_object_mut()
         .unwrap()

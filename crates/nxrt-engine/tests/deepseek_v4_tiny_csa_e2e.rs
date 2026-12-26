@@ -752,7 +752,7 @@ fn malformed_state_metadata_refuses_before_cuda_provider_and_vmm_construction() 
         ),
         (
             "unsupported-version",
-            document.replacen("schema_version: v1", "schema_version: v2", 1),
+            document.replacen("schema_version: v2", "schema_version: v3", 1),
             ExpectedRefusal::Unsupported,
         ),
     ];
@@ -809,7 +809,7 @@ fn malformed_state_metadata_refuses_before_cuda_provider_and_vmm_construction() 
                         source.family,
                         nxrt_metadata::SchemaFamily::InferenceMetadata
                     );
-                    assert_eq!(source.observed, nxrt_metadata::SchemaVersion::new(1, 9));
+                    assert_eq!(source.observed, nxrt_metadata::SchemaVersion::new(3, 0));
                     assert_eq!(source.supported, nxrt_metadata::SUPPORTED_SCHEMA_VERSIONS);
                     assert!(matches!(
                         source.document,

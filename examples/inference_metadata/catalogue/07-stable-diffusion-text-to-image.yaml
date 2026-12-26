@@ -1,5 +1,5 @@
 # Stable Diffusion text-to-image denoising loop and VAE decode.
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

@@ -182,7 +182,7 @@ fn package_with_original(
     artifact["weights"] = serde_yaml::to_value(vec![weight]).unwrap();
     doc["adapters"]["artifacts"] = serde_yaml::to_value(json!({})).unwrap();
     doc["adapters"]["artifacts"]["red"] = artifact;
-    doc["schema_version"] = serde_yaml::Value::String("v1".into());
+    doc["schema_version"] = serde_yaml::Value::String("v2".into());
     doc["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::Value::String("commit_only".into());
     for output in doc["pipeline"]["workflow"]["outputs"]
@@ -286,7 +286,7 @@ fn packed_http_package(
     } else {
         sign * rank as f32
     };
-    doc["schema_version"] = serde_yaml::to_value("v1").unwrap();
+    doc["schema_version"] = serde_yaml::to_value("v2").unwrap();
     doc["adapters"]["artifacts"]["red"]["rank"] = serde_yaml::to_value(rank).unwrap();
     doc["adapters"]["artifacts"]["red"]["alpha"] = serde_yaml::to_value(alpha).unwrap();
     doc["adapters"]["artifacts"]["red"]["weights"][0]["loader_capability"] =

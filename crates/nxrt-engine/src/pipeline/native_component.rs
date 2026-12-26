@@ -3247,7 +3247,7 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
             let file = format!("weights.{format}");
             std::fs::write(root.path().join(&file), bytes)?;
             let metadata = nxrt_metadata::parse_metadata_json(&serde_json::json!({
-                "schema_version": "v1", "graph_weights":{"head.onnx":[{
+                "schema_version": "v2", "graph_weights":{"head.onnx":[{
                     "path":file,"format":format,"renames":{"container.parameter":name}
                 }]}
             }))?;

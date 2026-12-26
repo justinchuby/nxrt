@@ -279,7 +279,7 @@ TOKENIZER = {
 }
 
 METADATA = f"""\
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -369,7 +369,7 @@ package:
 
 
 _MANIFEST_AND_INPUTS = """\
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest:

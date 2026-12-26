@@ -736,6 +736,7 @@ pub(crate) mod tests {
         std::fs::write(
             root.path().join("inference_metadata.yaml"),
             r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: { adapter_abis: {} }

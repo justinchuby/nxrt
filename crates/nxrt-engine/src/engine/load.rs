@@ -3766,7 +3766,7 @@ mod metadata_admission_tests {
     fn structural_defect_still_fails_closed() {
         let metadata: InferenceMetadata = serde_yaml::from_str(
             r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -3797,7 +3797,7 @@ pipeline:
         // cannot execute it, so decoding as the base model is forbidden.
         let metadata: InferenceMetadata = serde_yaml::from_str(
             r#"
-schema_version: v1
+schema_version: v2
 adapters:
   targets:
     kind: explicit
@@ -3867,7 +3867,7 @@ adapters:
         // present, so this bare path cannot pass it through as base-model work.
         let metadata: InferenceMetadata = serde_yaml::from_str(
             r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest:

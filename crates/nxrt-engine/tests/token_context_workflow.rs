@@ -492,7 +492,7 @@ opset_import { version: 18 }
 fn metadata(geometry: Geometry) -> String {
     format!(
         r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {{}}

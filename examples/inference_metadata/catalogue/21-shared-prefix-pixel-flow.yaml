@@ -2,7 +2,7 @@
 # conditional/unconditional prefix state once, then alternating generation
 # branches read the same frozen state throughout a classifier-free-guidance
 # flow-matching loop.
-schema_version: v1
+schema_version: v2
 preprocessing:
   image:
     transforms:

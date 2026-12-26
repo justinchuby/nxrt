@@ -33,7 +33,7 @@ fn errors(document: &str) -> Vec<String> {
 /// FP8: nothing about the contract changes with the element type, which is the
 /// point of the FP8 tests below.
 const STATIC_CACHE_WORKFLOW: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -326,7 +326,7 @@ package:
 /// and it is strictly safer than carrying two cells, because a row that stops
 /// advancing parks on one slot instead of walking past capacity.
 const MOBIUS_STATIC_CACHE: &str = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

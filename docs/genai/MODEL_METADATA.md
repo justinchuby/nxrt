@@ -26,13 +26,13 @@ post-adapter.
 
 ## Components and graph
 
-All packages declare `schema_version: v1` (the single unified `v1.0` core
-contract; every core struct enforces `deny_unknown_fields`). `graph_weights`
+All packages declare `schema_version: v2` in inference metadata. See the
+[v2 rebuild guide](AUTHORING_GUIDE.md#rebuilding-a-v1-document). `graph_weights`
 declares an explicit mapping from package-relative ONNX graph paths to immutable
 GGUF or SafeTensors containers:
 
 ```yaml
-schema_version: v1
+schema_version: v2
 graph_weights:
   decoder.onnx:
     - path: weights/decoder.gguf
@@ -119,25 +119,25 @@ Policy artifact port contracts and minimal workflows are specified in
 is [INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md), and the
 practical model-author & builder guide is [AUTHORING_GUIDE.md](AUTHORING_GUIDE.md).
 
-## Non-generative decision profiles (v1.10)
+## Non-generative decision profiles
 
 `profiles.<name>.decision` declares the prompt, option bound, variant ensemble,
 confidence formulas and score policy for a `kind: decision`, `version: '1'`
-profile. This core field requires schema v1.10; unknown required profiles and
+profile. Unknown required profiles and
 unsupported versions fail before execution. The workflow supplies calibrated
 floating probabilities, independent of model architecture or execution provider.
 See [the SystemOne contract](../SYSTEMONE.md) and the executable
 `tests/fixtures/onnx_genai_workflows/decision` package for precise input/output
 roles, shape/resource admission, and remaining multimodal/entry-point work.
 
-### Explicit infill context (core schema v1.18)
+### Explicit infill context
 
 `package.infill` declares exact tokenizer control spellings and ordering.
 `extra_context_template` is optional; omit it when extra file context is not
 part of the model's prompt format. Budgets remain server configuration.
 
 ```yaml
-schema_version: "1.18"
+schema_version: v2
 package:
   infill:
     prefix_token: "<model-prefix>"
@@ -167,7 +167,7 @@ Prepared-token FIM execution can carry the already rendered context.
 
 ## Per-factor GGUF adapter storage
 
-Schema `v1.20` adds `adapters.artifacts.<name>.bindings[].factor_storage`.
+Schema `v2` supports `adapters.artifacts.<name>.bindings[].factor_storage`.
 An authored pair names both A and B saved encodings (`float32`, `float16`,
 `bfloat16`, `gguf:q4_0`, `gguf:q4_1`, `gguf:q5_0`, `gguf:q5_1`, `gguf:q8_0`, `gguf:q2_k`, `gguf:q3_k`, `gguf:q4_k`, `gguf:q5_k`, or `gguf:q6_k`); absence keeps the artifact's uniform storage dtype.
 The field is supported only for GGUF-only artifacts under the one canonical
@@ -177,7 +177,7 @@ logical matrix shape. See [GGUF LoRA](../GGUF_LORA.md) for block layout, mixed
 storage, scale rules, limits and the remaining quantized-format gaps.
 
 
-Schema v1.21 introduces signed nonzero adapter alpha semantics. Negative values
+Schema v2 supports signed nonzero adapter alpha semantics. Negative values
 in artifact `alpha`, binding overrides, target policies or output-slice policies
 require that explicit reader floor in both raw parsing and typed validation.
 All alpha policies remain finite and nonzero; ordinary application preserves
@@ -188,7 +188,7 @@ valid. GGUF and HF PEFT retain their existing loader identities.
 
 ## Tokenizer source representations
 
-Schema `v1.23` adds an explicit `format` to `package.tokenizer.artifacts`.
+Schema `v2` supports an explicit `format` to `package.tokenizer.artifacts`.
 A standalone Hugging Face tokenizer JSON uses `hugging_face_json`; omission
 retains that representation for existing packages. The path extension does
 not select a parser.
@@ -197,7 +197,7 @@ To load Hugging Face JSON embedded in a GGUF container, declare exactly one
 canonical tokenizer artifact:
 
 ```yaml
-schema_version: v1.23
+schema_version: v2
 package:
   tokenizer:
     byte_level: false

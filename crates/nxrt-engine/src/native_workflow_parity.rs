@@ -303,6 +303,7 @@ opset_import { domain: "" version: 24 }
 // ── metadata ─────────────────────────────────────────────────────────────────
 
 const SINGLE_PASS_META: &str = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -370,6 +371,7 @@ pipeline:
 "#;
 
 const BRANCH_LOOP_STATE_META: &str = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:
@@ -491,6 +493,7 @@ pipeline:
 "#;
 
 const TOPK_INT64_META: &str = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:

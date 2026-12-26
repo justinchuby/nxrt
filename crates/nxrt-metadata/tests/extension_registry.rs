@@ -97,7 +97,7 @@ fn registry_lists_exact_current_optional_semantic_extensions() {
 }
 
 #[test]
-fn core_conformance_covers_unified_v1_schema() {
+fn core_conformance_covers_unified_v2_schema() {
     assert_eq!(CORE_CONFORMANCE.len(), 1);
     assert_eq!(CORE_CONFORMANCE[0].0, SUPPORTED_SCHEMA_VERSION);
     assert!(!CORE_CONFORMANCE[0].1.trim().is_empty());
@@ -245,7 +245,7 @@ fn schema_no_longer_exposes_negotiable_core_capability_lists() {
 #[test]
 fn retired_capability_lists_have_actionable_typed_extension_migration() {
     let error = parse_metadata(
-        "schema_version: v1\nrequired_capabilities: [workflow_ssa]\n",
+        "schema_version: v2\nrequired_capabilities: [workflow_ssa]\n",
         None,
     )
     .expect_err("the core capability list is retired")
@@ -258,7 +258,7 @@ fn retired_capability_lists_have_actionable_typed_extension_migration() {
     );
 
     let error = parse_metadata(
-        "schema_version: v1\npipeline:\n  workflow:\n    manifest:\n      capabilities: [typed_emit]\n",
+        "schema_version: v2\npipeline:\n  workflow:\n    manifest:\n      capabilities: [typed_emit]\n",
         None,
     )
     .expect_err("workflow core capability list is retired")

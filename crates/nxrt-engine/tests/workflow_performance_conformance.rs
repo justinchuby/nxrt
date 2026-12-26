@@ -317,6 +317,7 @@ fn workflow_metadata(first_component: &str, first_artifact: &str) -> String {
     };
     format!(
         r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest:

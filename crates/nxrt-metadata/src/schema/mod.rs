@@ -36,26 +36,29 @@ pub use package::*;
 pub use pipeline::*;
 pub use weights::*;
 
+/// Revision of the core document. Extensions carry independent versions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub enum MetadataRevision {
+    #[default]
+    #[serde(rename = "v2")]
+    V2,
+}
+
 /// ONNX inference metadata consumed by runtimes and emitted by model builders.
 ///
-/// Every top-level section is optional for incremental adoption. The v1 surface
+/// Only the version is required. The v2 surface
 /// is closed so removed scheduling and model-family fields fail fast.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(
     deny_unknown_fields,
     title = "ONNX Inference Metadata",
-    description = "Portable, runtime-agnostic inference metadata for ONNX generative models. The v1 top-level surface is closed; executable composite packages use pipeline.workflow.",
-    extend("$id" = "https://github.com/onnx/onnx/issues/8184")
+    description = "Portable, runtime-agnostic inference metadata for ONNX generative models. The v2 top-level surface is closed. Executable composite packages use pipeline.workflow.",
+    extend("$id" = "https://github.com/justinchuby/nxrt/schema/inference_metadata/v2")
 )]
 pub struct InferenceMetadata {
-    /// Schema version of this inference-metadata document (`"v1"` or `"1.0"`).
-    ///
-    /// Unified `v1` is the single core contract; every core struct enforces
-    /// `deny_unknown_fields` so unknown fields or unsupported versions fail
-    /// closed at parse time. Absence normalizes to `v1` (`1.0`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_version: Option<String>,
+    /// Required on disk. Programmatic builders emit the current revision by default.
+    pub schema_version: MetadataRevision,
 
     /// Build-time model properties (attention geometry, vocab, MoE, sharding).
     #[serde(default, skip_serializing_if = "Option::is_none")]

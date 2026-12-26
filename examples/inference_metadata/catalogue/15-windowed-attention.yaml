@@ -1,5 +1,5 @@
 # Windowed attention contrast: local non-streaming operator has no state; streaming attention has bounded sliding state.
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

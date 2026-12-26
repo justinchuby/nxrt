@@ -4,7 +4,7 @@
 # (plan -> optional ABC score -> 25 Hz music tokens), optional DSpark 5-layer parallel
 # block drafter, and overlapping 30.72 s streaming windows (2B Flow-Matching DiT x 16
 # steps -> 48 kHz stereo EAR-VAE2 convolutional + iSTFT audio decoder).
-schema_version: v1
+schema_version: v2
 hardware_requirements:
   min_memory_gb: 8.0
   weight_memory_mb: 8600.0

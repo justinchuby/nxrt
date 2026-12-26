@@ -5,18 +5,8 @@
 mod draft_cache;
 pub use draft_cache::ProposalCacheMode;
 
-/// The spelling of the base schema version that emitters stamp.
-///
-/// It stays `v1` because that is what every writer in this repository already
-/// stamps and what 19 in-tree documents already say. Readers normalize the
-/// spellings in the wild — absent, `v1`, `1`, `1.0` — onto
-/// [`INITIAL_SCHEMA_VERSION`], so changing what is emitted would rewrite bytes
-/// and semantic identities to say something no reader distinguishes.
-///
-/// A package that uses a field a later version introduced states that later
-/// version instead, and must: see [`version`] and its typed feature-floor
-/// constants, including [`COMPRESSED_STATE_SCHEMA_VERSION`].
-pub const SCHEMA_VERSION: &str = "v1";
+/// Required wire spelling for the inference metadata core contract.
+pub const SCHEMA_VERSION: &str = "v2";
 
 pub mod builder;
 pub mod cache;

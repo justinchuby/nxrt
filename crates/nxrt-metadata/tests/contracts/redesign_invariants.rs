@@ -71,7 +71,7 @@ fn image_value_range_is_rejected_on_non_image_outputs() {
 fn workflow_manifest_rejects_facts_owned_by_schema_and_onnx_artifacts() {
     for duplicated in ["ir_version: '1.0'", "onnx_opsets: {ai.onnx: 24}"] {
         let document = format!(
-            "schema_version: v1\npipeline:\n  workflow:\n    manifest:\n      \
+            "schema_version: v2\npipeline:\n  workflow:\n    manifest:\n      \
              {duplicated}\n    components: {{}}\n    steps: []\n"
         );
         let error = serde_yaml::from_str::<InferenceMetadata>(&document)
@@ -85,7 +85,7 @@ fn workflow_manifest_rejects_facts_owned_by_schema_and_onnx_artifacts() {
 /// result, a native grammar component, and a generation-affecting profile.
 /// Every one of those is a cache correctness dependency.
 const MULTIMODAL_ADAPTER_WORKFLOW: &str = r#"
-schema_version: v1
+schema_version: v2
 adapters:
   targets:
     kind: explicit
@@ -327,7 +327,7 @@ fn cache_dependencies_shrink_when_a_contributing_fact_is_removed() {
 fn serving_workflow(aliasing: &str, recovery: &str, effects: &str, speculative: &str) -> String {
     format!(
         r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {{}}
@@ -491,7 +491,7 @@ fn tensor_abi_and_management_are_distinct_closed_contracts() {
             } else {
                 entry.as_object_mut().unwrap().remove("binding");
             }
-            let mut doc = serde_json::json!({"pipeline":{}});
+            let mut doc = serde_json::json!({"schema_version":"v2","pipeline":{}});
             let mut workflow = &mut doc["pipeline"];
             for key in path.split('.') {
                 workflow = &mut workflow[key];
@@ -517,7 +517,7 @@ fn tensor_abi_and_management_are_distinct_closed_contracts() {
 #[test]
 fn retired_group_promises_are_rejected_in_every_workflow() {
     for path in ["workflow", "additional_workflows.alternate"] {
-        let mut document = serde_json::json!({"schema_version":"v1", "pipeline":{}});
+        let mut document = serde_json::json!({"schema_version":"v2", "pipeline":{}});
         let mut workflow = &mut document["pipeline"];
         for key in path.split('.') {
             workflow = &mut workflow[key];
@@ -735,8 +735,8 @@ fn graph_visible_state_representation_is_separate_from_runtime_storage() {
     // naming the conversion, which is a stronger rejection than an unknown
     // field inside a block that no longer exists.
     for retired in [
-        "kv_cache: { native_dtype: float16 }\n",
-        "model:\n  runtime_configurable:\n    kv_cache: { dtype: [float16] }\n",
+        "schema_version: v2\nkv_cache: { native_dtype: float16 }\n",
+        "schema_version: v2\nmodel:\n  runtime_configurable:\n    kv_cache: { dtype: [float16] }\n",
     ] {
         assert!(
             serde_yaml::from_str::<InferenceMetadata>(retired).is_err(),
@@ -746,8 +746,9 @@ fn graph_visible_state_representation_is_separate_from_runtime_storage() {
 
     // Model-weight quantization intent is unaffected: it is a property of the
     // shipped weights, not of a runtime's private cache.
-    let weights: InferenceMetadata = serde_yaml::from_str("quantization:\n  default: int4\n")
-        .expect("weight quantization intent survives");
+    let weights: InferenceMetadata =
+        serde_yaml::from_str("schema_version: v2\nquantization:\n  default: int4\n")
+            .expect("weight quantization intent survives");
     assert_eq!(
         weights
             .quantization
@@ -793,6 +794,7 @@ fn equivalence_class_gates_automatic_implementation_substitution() {
 #[test]
 fn generation_overrides_are_structural_and_fail_loud() {
     let base = r#"
+schema_version: v2
 generation:
   defaults:
     temperature: 0.7
@@ -844,7 +846,7 @@ pipeline:
 #[test]
 fn constraint_dialect_and_tokenizer_artifact_are_representable() {
     let document = r#"
-schema_version: v1
+schema_version: v2
 package:
   tokenizer:
     algorithm: bpe
@@ -912,6 +914,7 @@ pipeline:
 fn retired_top_level_tokens_have_an_actionable_migration() {
     let error = parse_metadata(
         r#"
+schema_version: v2
 tokens:
   eos_token_id: [2]
 "#,
@@ -1024,8 +1027,8 @@ fn eos_authority_rejects_duplicates_and_workflow_literals() {
 #[test]
 fn numeric_token_facts_reject_non_numeric_or_negative_ids() {
     for document in [
-        "schema_version: v1\ntokens:\n  eos_token_id: [-1]\n",
-        "schema_version: v1\ntokens:\n  eos_token_id: [eos]\n",
+        "schema_version: v2\ntokens:\n  eos_token_id: [-1]\n",
+        "schema_version: v2\ntokens:\n  eos_token_id: [eos]\n",
     ] {
         parse_metadata(document, Some("yaml"))
             .expect_err("token ids must be non-negative integers");
@@ -1037,6 +1040,7 @@ fn unknown_optional_profiles_are_skippable_and_unknown_core_fields_are_not() {
     // A strict reader must be able to skip a profile it does not understand,
     // without the document as a whole becoming unreadable.
     let ignorable = r#"
+schema_version: v2
 profiles:
   future:
     kind: some.future.task
@@ -1057,31 +1061,33 @@ profiles:
 
     // Unknown *core* fields still fail closed regardless of profile handling.
     assert!(
-        serde_yaml::from_str::<InferenceMetadata>("some_future_core_section: {}\n").is_err(),
+        serde_yaml::from_str::<InferenceMetadata>(
+            "schema_version: v2\nsome_future_core_section: {}\n"
+        )
+        .is_err(),
         "unknown core fields must fail closed"
     );
 
     // And a skipped profile must not change the semantic identity, or a strict
     // reader and a permissive one would disagree about plan compatibility.
-    let without = "schema_version: v1\n";
-    let with = format!("schema_version: v1{ignorable}");
+    let without = "schema_version: v2\n";
     assert_eq!(
         semantic_identity_of_str(without).expect("identity"),
-        semantic_identity_of_str(&with).expect("identity")
+        semantic_identity_of_str(ignorable).expect("identity")
     );
 }
 
 #[test]
 fn semantic_identity_tracks_meaning_not_formatting() {
-    let yaml = "schema_version: v1\nmodel:\n  name: m\n";
-    let json = r#"{"model": {"name": "m"}, "schema_version": "v1"}"#;
+    let yaml = "schema_version: v2\nmodel:\n  name: m\n";
+    let json = r#"{"model": {"name": "m"}, "schema_version": "v2"}"#;
     assert_eq!(
         semantic_identity_of_str(yaml).expect("identity"),
         semantic_identity_of_str(json).expect("identity"),
         "encoding and key order must not change plan compatibility"
     );
 
-    let changed = "schema_version: v1\nmodel:\n  name: n\n";
+    let changed = "schema_version: v2\nmodel:\n  name: n\n";
     assert_ne!(
         semantic_identity_of_str(yaml).expect("identity"),
         semantic_identity_of_str(changed).expect("identity"),
@@ -1100,6 +1106,7 @@ fn semantic_identity_tracks_meaning_not_formatting() {
 #[test]
 fn session_scope_and_release_boundaries_remain_normative() {
     let document = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -1623,7 +1630,7 @@ fn semantic_identity_ignores_how_a_number_was_spelled() {
 /// encoder consumes that tensor. The program is data — no model-family name and
 /// no runtime branch appears anywhere in the document.
 const AUDIO_PREPROCESSING_WORKFLOW: &str = r#"
-schema_version: v1
+schema_version: v2
 preprocessing:
   audio:
     transforms:
@@ -1716,7 +1723,7 @@ fn an_audio_adapter_without_a_program_is_rejected() {
     let document = AUDIO_PREPROCESSING_WORKFLOW
         .split("pipeline:")
         .nth(1)
-        .map(|rest| format!("schema_version: v1\npipeline:{rest}"))
+        .map(|rest| format!("schema_version: v2\npipeline:{rest}"))
         .expect("the fixture declares a pipeline");
 
     let errors = errors(&document);
@@ -1787,7 +1794,7 @@ fn preferred_end_of_turn_token_must_belong_to_the_generation_stop_set() {
         "../../../../tests/fixtures/onnx_genai_workflows/decoder/inference_metadata.yaml"
     ))
     .unwrap();
-    document["schema_version"] = serde_yaml::Value::String("v1".into());
+    document["schema_version"] = serde_yaml::Value::String("v2".into());
     document["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::Value::String("commit_only".into());
     for output in document["pipeline"]["workflow"]["outputs"]

@@ -1,4 +1,4 @@
-# Inference Metadata Authoring Guide (`v1`)
+# Inference Metadata Authoring Guide (`v2`)
 
 This guide shows how to author or programmatically generate self-contained,
 validated `inference_metadata.yaml` (or `.json`) documents for every major model
@@ -14,9 +14,36 @@ For the JSON Schema, see
 
 ---
 
+## Rebuilding a v1 document
+
+A bare ONNX graph needs no inference metadata. A document supplied as JSON or
+YAML must declare `schema_version: v2`. Regenerate it from the graph and
+workflow source. Changing the version string alone cannot migrate state.
+
+| Existing declaration | Where it belongs in v2 |
+| --- | --- |
+| Tensor loop carry | `workflow.state` with its tensor contract and shape recurrence |
+| External tensor group layout, axes and aliases | `workflow.serving.state_service.groups.<group>.binding` |
+| Native opaque graph state | `workflow.slot_groups.<group>.binding.slots.<slot>` with a qualified type, initializer and per-component bindings |
+| Permission to branch and groups that must recover together | Group `recovery.branch_access` and `recovery.coordinate_with` |
+| Static snapshot, fork or rollback depth promises | Remove them. Check live support for the requested operation on every participating resource. |
+
+Rust builders use `StateGroupContract::new(binding)` with the same management
+defaults as YAML. Use [`WorkflowBuilder::slot_group`](../../crates/nxrt-metadata/src/builder.rs)
+for `OpaqueStateBinding` or `WorkflowBuilder::state_group` for a
+`TensorStateGroup`. The former requires no serving interface. A new
+`InferenceMetadata` defaults to `MetadataRevision::V2` in Rust.
+
+For example, a native cache slot can bind `populate.a` and `inspect.bank`
+to one committed value as shown [below](#opaque-slots-shared-by-graph-components).
+Declaring `layout: opaque` on the group or adding `rollback_positions: 8`
+to its recovery policy is invalid. Neither is a portable fact about that slot.
+Independent extension versions, ONNX opsets and the outer package manifest
+version are unchanged.
+
 ## Core principles
 
-1. **Single unified `v1` schema**: Stamp `schema_version: v1`. Every core struct
+1. **Single unified `v2` schema**: Stamp `schema_version: v2`. Every core struct
    enforces `deny_unknown_fields`, so typos and unsupported fields fail closed at
    load time.
 2. **Self-contained documents**: Semantic fields (`scope`, `recurrence`, `stage`,
@@ -40,7 +67,7 @@ For the JSON Schema, see
 ## 1. Single-Component Model (Encoder / Embedding / Classifier / Reranker)
 
 ```yaml
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     inputs:
@@ -176,7 +203,7 @@ full-attention FP8-quantized KV layers, per-group sliding-window attention with
 attention sinks (StreamingLLM), and recurrent/SSM layers:
 
 ```yaml
-schema_version: v1
+schema_version: v2
 hardware_requirements:
   weight_memory_mb: 1800
   max_activation_memory_mb: 192
@@ -1084,8 +1111,8 @@ let yaml = MetadataBuilder::new()
 
 ## 7. Forward Evolution & Custom Extensions
 
-Core `v1` rejects unknown fields so typos fail immediately. Extend it through
-declared extension points instead of adding arbitrary core fields. A `v1` reader
+Core `v2` rejects unknown fields so typos fail immediately. Extend it through
+declared extension points instead of adding arbitrary core fields. A `v2` reader
 that knows the extension mechanism can handle a new extension ID or version
 according to its admission rule. An older implementation that predates the
 mechanism may reject the `extensions` field or a typed `extension` variant
@@ -1223,7 +1250,7 @@ Separately, this encoder workflow shows a component-scoped accelerator hint
 and a named task profile:
 
 ```yaml
-schema_version: v1
+schema_version: v2
 profiles:
   future_task:
     kind: spatial_audio

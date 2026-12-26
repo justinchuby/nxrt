@@ -153,7 +153,8 @@
   }
   function diagnostics(d){
     const out=[],add=(level,message,path)=>out.push({level,message,path});
-    if(!own(d,"schema_version"))add("error","Missing schema_version.","$.schema_version");
+    if(!own(d,"schema_version"))add("error","Missing schema_version. Rebuild the metadata with v2.","$.schema_version");
+    else if(d.schema_version!=="v2")add("error","Unsupported schema_version. Rebuild the metadata with v2.","$.schema_version");
     for(const retired of ["hash","ir_version","onnx_opsets"])if(own(d,retired))add("warning",`“${retired}” is retired metadata; use current hashless schema fields.`,`$.${retired}`);
     const w=workflowOf(d),components=isObj(w?.components)?w.components:{},state=isObj(w?.state)?w.state:{};
     flattenSteps(w?.steps).forEach(({step},i)=>{if(step.kind==="invoke"&&step.component&&!own(components,step.component))add("error",`Step ${i+1} references missing component “${safeLabel(step.component)}”.`,"$.pipeline.workflow.steps");});
@@ -176,7 +177,7 @@
 (function(){
   "use strict";
   const H=globalThis.VisualizerHelpers,$=id=>document.getElementById(id);let doc=null,sourceName="",renderedPaths=new Set();
-  const sample=`schema_version: v1
+  const sample=`schema_version: v2
 model:
   architecture: decoder
   max_sequence_length: 4096

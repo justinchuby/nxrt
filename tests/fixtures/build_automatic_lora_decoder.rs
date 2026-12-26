@@ -235,7 +235,7 @@ pub fn build(root: &Path, source: &Path) -> anyhow::Result<FixtureTokens> {
     }
     doc["package"]["tokenizer"]["special_tokens"]["eos_token_id"] =
         serde_yaml::to_value(json!([eos]))?;
-    doc["schema_version"] = serde_yaml::to_value("v1")?;
+    doc["schema_version"] = serde_yaml::to_value("v2")?;
     doc["adapters"] = serde_yaml::to_value(
         json!({"targets":{"kind":"discover","component":component,"source_identity":{"kind":"original_parameter_names","metadata_property":"fixture.original_parameter"},"source_storage":{"kind":"metadata_property","metadata_property":"fixture.storage_axes"}},"selection":{"kind":"request","max_adapters":2},"application_capability":"onnx-genai.adapters@1","artifacts":artifacts}),
     )?;

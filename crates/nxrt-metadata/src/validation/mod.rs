@@ -230,7 +230,6 @@ pub fn validate_metadata_with_extensions(
             &mut errors,
         );
     }
-    validate_schema_version(metadata, &mut errors);
     validate_preprocessing_workflow(metadata, &mut errors);
     validate_token_authority(metadata, &mut errors);
     validate_generation_contract(metadata, &mut errors);
@@ -386,25 +385,6 @@ fn validate_extensions_and_admission(
                  this runtime does not implement"
             ));
         }
-    }
-}
-
-fn validate_schema_version(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
-    let declared = match crate::version::normalize(metadata.schema_version.as_deref()) {
-        Ok(version) => version,
-        Err(error) => {
-            errors.push(error);
-            return;
-        }
-    };
-    if declared.major != crate::version::SUPPORTED_SCHEMA_VERSION.major
-        || declared.minor > crate::version::SUPPORTED_SCHEMA_VERSION.minor
-    {
-        errors.push(format!(
-            "this package declares inference-metadata schema version {declared}, and this build \
-             reads up to {}",
-            crate::version::SUPPORTED_SCHEMA_VERSION
-        ));
     }
 }
 

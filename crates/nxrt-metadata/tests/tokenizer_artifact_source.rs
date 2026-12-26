@@ -60,7 +60,7 @@ fn explicit_container_format_requires_its_declared_schema_version() {
         ("gguf_vocabulary", TokenizerArtifactFormat::GgufVocabulary),
     ] {
         let document = serde_json::json!({
-            "schema_version": "v1",
+            "schema_version": "v2",
             "model":{"vocab_size":8},
             "package":{"tokenizer":{"byte_level":false,"artifacts":[
                 {"location":"tokenizer.json", "format":format}
