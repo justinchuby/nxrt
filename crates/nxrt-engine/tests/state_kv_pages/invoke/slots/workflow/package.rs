@@ -108,13 +108,9 @@ fn write_package(root: &Path) -> anyhow::Result<serde_json::Value> {
     Ok(doc)
 }
 
-fn save(root: &Path, doc: &serde_json::Value) -> anyhow::Result<()> {
-    fs::write(
-        root.join("inference_metadata.json"),
-        serde_json::to_vec(doc)?,
-    )?;
-    Ok(())
-}
+#[path = "../../../../../src/test_support/workflow_package.rs"]
+mod workflow_package;
+use workflow_package::{pack, save};
 
 fn inputs(delta: f32) -> anyhow::Result<nxrt_engine::PipelineTensors> {
     let mut inputs = request(delta)?.inputs;
@@ -126,24 +122,6 @@ fn inputs(delta: f32) -> anyhow::Result<nxrt_engine::PipelineTensors> {
 fn moved_package_matches_explicit_calls_and_shares_external_weights() -> anyhow::Result<()> {
     compare_packaged_calls(false)?;
     compare_packaged_calls(true)
-}
-
-fn pack(root: &Path, path: &Path) -> anyhow::Result<()> {
-    let mut writer = onnx_model_package::archive::PackageWriter::new(fs::File::create_new(path)?);
-    let mut paths = fs::read_dir(root)?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<Result<Vec<_>, _>>()?;
-    paths.sort();
-    for path in paths {
-        let file = fs::File::open(&path)?;
-        writer = writer.add_file(
-            path.file_name().unwrap().to_str().unwrap(),
-            file.metadata()?.len(),
-            file,
-        )?;
-    }
-    writer.finish()?;
-    Ok(())
 }
 
 fn compare_packaged_calls(zip: bool) -> anyhow::Result<()> {

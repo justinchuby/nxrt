@@ -93,19 +93,44 @@ impl ManagedLoadOptions {
     }
 }
 
-impl crate::Engine {
-    /// Open a managed Native CPU entrypoint for ordinary workflow execution
-    /// and generation. The caller chooses the maximum logical slot capacity.
-    pub fn from_workflow_package(
-        root: &Path,
-        entrypoint: Option<&str>,
-        config: &crate::EngineConfig,
+/// A single selected closure with its original mapping source and load
+/// limits. Move it into an owner thread after inspecting the request contract.
+pub struct PreparedWorkflowPackage {
+    assets: PipelineAssets,
+    source: nxrt_loader::PackageRoot,
+    config: crate::EngineConfig,
+}
+
+impl PreparedWorkflowPackage {
+    pub fn discover(root: &Path, config: &crate::EngineConfig) -> Result<Option<Self>> {
+        Ok(
+            PipelineAssets::discover_managed(root, &config.onnx_load_limits)
+                .with_context(|| format!("discover managed workflow at '{}'", root.display()))?
+                .map(|(assets, source)| Self {
+                    assets,
+                    source,
+                    config: config.clone(),
+                }),
+        )
+    }
+
+    pub fn assets(&self) -> &PipelineAssets {
+        &self.assets
+    }
+
+    /// Bind graph sessions on the execution thread without reopening the archive.
+    pub fn into_engine(
+        self,
         capacity: NonZeroUsize,
         authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
-    ) -> Result<Self> {
-        let (options, governor) = ManagedLoadOptions::native_host(config, authority, capacity)?;
-        let limit = options.capacity;
-        let program = ManagedWorkflow::load(root, entrypoint, options, Driver::Engine)?;
+    ) -> Result<crate::Engine> {
+        let (options, governor) =
+            ManagedLoadOptions::native_host(&self.config, authority, capacity)?;
+        // KV storage enforces its own capacity for every graph invocation.
+        // Only an explicit generation ceiling requires a host selection clock.
+        let limit = self.config.context_limit;
+        let program =
+            ManagedWorkflow::bind_package(self.assets, self.source, options, Driver::Engine)?;
         for (id, (init, _)) in &program.graphs.slots {
             ensure!(
                 *init == SlotInitializer::Empty,
@@ -117,7 +142,39 @@ impl crate::Engine {
             program,
             histories: Default::default(),
         });
-        Self::from_workflow(runtime, governor, Some(limit)).map(|engine| *engine)
+        let engine = crate::Engine::from_workflow(runtime, governor, limit)?;
+        #[cfg(feature = "workflow-test-support")]
+        let engine = {
+            let mut engine = engine;
+            engine.workflow_selection_test_gate =
+                self.config.__test_hooks.workflow_selection_test_gate;
+            engine
+        };
+        Ok(*engine)
+    }
+}
+
+impl crate::Engine {
+    /// Open a managed Native CPU entrypoint for ordinary workflow execution
+    /// and generation. The caller chooses the maximum logical slot capacity.
+    pub fn from_workflow_package(
+        root: &Path,
+        entrypoint: Option<&str>,
+        config: &crate::EngineConfig,
+        capacity: NonZeroUsize,
+        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+    ) -> Result<Self> {
+        let (assets, source) =
+            PipelineAssets::load_entrypoint(root, entrypoint, &config.onnx_load_limits)
+                .with_context(|| {
+                    format!("load workflow {entrypoint:?} under '{}'", root.display())
+                })?;
+        PreparedWorkflowPackage {
+            assets,
+            source,
+            config: config.clone(),
+        }
+        .into_engine(capacity, authority)
     }
 }
 
@@ -129,19 +186,19 @@ impl ManagedWorkflow {
         entrypoint: Option<&str>,
         options: ManagedLoadOptions,
     ) -> Result<Self> {
-        Self::load(root, entrypoint, options, Driver::Explicit)
-    }
-
-    fn load(
-        root: &Path,
-        entrypoint: Option<&str>,
-        mut options: ManagedLoadOptions,
-        driver: Driver,
-    ) -> Result<Self> {
         let (assets, root_source) =
             PipelineAssets::load_entrypoint(root, entrypoint, &options.limits).with_context(
                 || format!("load workflow {entrypoint:?} under '{}'", root.display()),
             )?;
+        Self::bind_package(assets, root_source, options, Driver::Explicit)
+    }
+
+    fn bind_package(
+        assets: PipelineAssets,
+        root_source: nxrt_loader::PackageRoot,
+        mut options: ManagedLoadOptions,
+        driver: Driver,
+    ) -> Result<Self> {
         let directory = &assets.directory;
         let metadata = directory
             .metadata

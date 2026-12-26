@@ -372,9 +372,7 @@ pub mod fixtures {
         tokio::task::JoinHandle<()>,
     ) {
         use axum::{Router, extract::Request, response::IntoResponse, routing::get};
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures")
-            .join(fixture_name);
+        let fixture = super::super::fixtures::fixture_root().join(fixture_name);
         let mut files = BTreeMap::new();
         for variant in ["large", "small"] {
             for name in [

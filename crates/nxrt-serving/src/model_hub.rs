@@ -939,7 +939,11 @@ pub mod fixtures {
     pub use super::package::fixtures::{package_hub, unpruned_control, variant_hub};
     use super::*;
     use serde_json::json;
-    use std::path::Path;
+    // Both Cargo and Bazel run from the consuming crate directory. A
+    // dependency's compile-time manifest path can point into a build sandbox.
+    pub(super) fn fixture_root() -> &'static std::path::Path {
+        std::path::Path::new("../../tests/fixtures")
+    }
     #[derive(Clone, Copy)]
     pub enum Transfer {
         Valid,
@@ -953,8 +957,7 @@ pub mod fixtures {
     }
     pub async fn hub(transfer: Transfer) -> (HubClient, tokio::task::JoinHandle<()>) {
         use axum::{Router, extract::Request, response::IntoResponse, routing::get};
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/onnx_genai_workflows/decision");
+        let fixture = fixture_root().join("onnx_genai_workflows/decision");
         let mut files = std::collections::BTreeMap::new();
         let mut siblings = Vec::new();
         for name in [

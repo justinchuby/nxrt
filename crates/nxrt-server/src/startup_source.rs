@@ -899,10 +899,7 @@ mod tests {
             ..config(root.path())
         };
         assert_eq!(handle.model_max_context, Some(8));
-        assert_eq!(
-            handle.generation_defaults.as_ref().unwrap().temperature,
-            Some(0.)
-        );
+        assert_eq!(handle.generation_defaults().unwrap().temperature, Some(0.));
         for (temperature, expected, greedy) in [(None, 0.0, true), (Some(0.5), 0.5, false)] {
             let mut body = json!({"model":"served","prompt":[0],"max_tokens":2});
             if let Some(temperature) = temperature {

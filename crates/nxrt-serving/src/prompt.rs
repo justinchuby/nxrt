@@ -1,4 +1,5 @@
 //! Transport-independent prompt preparation shared by serving clients.
+use crate::registry::GenerationPolicy;
 use crate::{
     registry::ModelHandle,
     state::{DEFAULT_MAX_OUTPUT_TOKENS, RuntimeConfig},
@@ -11,7 +12,6 @@ use nxrt_engine::{
     MirostatConfig, MirostatVersion, NgramSimpleConfig, SamplingOverrides, SpeculativeMode,
     XtcConfig, multimodal::MultimodalInput, response_template,
 };
-use nxrt_metadata::GenerationDefaults;
 use nxrt_model_io::{ChatMessage as TemplateChatMessage, ChatTemplate, Tokenizer};
 use std::sync::Arc;
 const MAX_CHAT_TOP_LOGPROBS: usize = 20;
@@ -284,7 +284,7 @@ pub async fn prepare_chat_input(
         response_template: handle.response_template.as_ref(),
         tool_protocol: handle.tool_protocol.as_ref(),
         image_placeholder: placeholder.as_deref(),
-        generation_defaults: handle.generation_defaults.as_ref(),
+        generation_policy: handle.generation_policy.as_ref(),
         default_reasoning_effort: config.default_reasoning_effort,
     };
     let (mut prepared, insertion) = if let Some(contract) = span_contract {
@@ -489,7 +489,7 @@ pub(crate) fn prepare_windowed_audio_chat_input(
         response_template: handle.response_template.as_ref(),
         tool_protocol: None,
         image_placeholder: None,
-        generation_defaults: handle.generation_defaults.as_ref(),
+        generation_policy: handle.generation_policy.as_ref(),
         default_reasoning_effort: config.default_reasoning_effort,
     };
     let mut prepared = prepare_generate_request_with_prompt(
@@ -594,7 +594,7 @@ pub(crate) async fn prepare_projected_media_chat_input(
         response_template: handle.response_template.as_ref(),
         tool_protocol: None,
         image_placeholder: None,
-        generation_defaults: handle.generation_defaults.as_ref(),
+        generation_policy: handle.generation_policy.as_ref(),
         default_reasoning_effort: config.default_reasoning_effort,
     };
     let mut prepared = prepare_generate_request_with_prompt(
@@ -662,7 +662,7 @@ async fn prepare_windowed_chat_input(
         response_template: handle.response_template.as_ref(),
         tool_protocol: handle.tool_protocol.as_ref(),
         image_placeholder: None,
-        generation_defaults: handle.generation_defaults.as_ref(),
+        generation_policy: handle.generation_policy.as_ref(),
         default_reasoning_effort: config.default_reasoning_effort,
     };
     let render = |image| {
@@ -1282,6 +1282,33 @@ pub fn validate_request_processors(
     }
 }
 
+pub(crate) fn resolve_sampling(
+    options: &mut GenerateOptions,
+    policy: Option<&GenerationPolicy>,
+    request: &ChatCompletionRequest,
+) -> Result<(), InputError> {
+    let overrides = chat_sampling_overrides(request);
+    match policy {
+        Some(GenerationPolicy::Package(contract)) => options
+            .resolve_generation_contract(
+                Some(contract),
+                &SamplingOverrides {
+                    // Chat has no do_sample field. Its heuristic for choosing the
+                    // fallback sampler is already reflected in options.greedy.
+                    // Do not turn a temperature into a second wire override.
+                    greedy: None,
+                    ..overrides
+                },
+            )
+            .map_err(|error| InputError::invalid_request(error.to_string()))?,
+        Some(GenerationPolicy::Preset(defaults)) => {
+            options.resolve_sampling_defaults(Some(defaults), &overrides)
+        }
+        None => options.resolve_sampling_defaults(None, &overrides),
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub struct PromptContext<'a> {
     pub processor_validation: ProcessorValidation,
@@ -1290,7 +1317,7 @@ pub struct PromptContext<'a> {
     pub response_template: Option<&'a Arc<response_template::ResponseTemplate>>,
     pub tool_protocol: Option<&'a ToolProtocol>,
     pub image_placeholder: Option<&'a str>,
-    pub generation_defaults: Option<&'a GenerationDefaults>,
+    pub generation_policy: Option<&'a GenerationPolicy>,
     /// Applied when the request omits `reasoning_effort`.
     pub default_reasoning_effort: Option<ReasoningEffort>,
 }
@@ -1350,12 +1377,7 @@ pub fn prepare_generate_request_with_prompt(
     let prompt_tokens = token_ids.len();
     let mut options = build_generate_options_with_tokenizer(request, tokenizer, output_budget)?;
     options.max_constraint_bytes = response_buffer_bytes;
-    // Honor the model's declared sampling regime (e.g. a reasoning model that
-    // ships do_sample=true); explicit request fields still win.
-    options.resolve_sampling_defaults(
-        context.generation_defaults,
-        &chat_sampling_overrides(request),
-    );
+    resolve_sampling(&mut options, context.generation_policy, request)?;
     if let Some(protocol) = context.tool_protocol {
         apply_tool_output_constraint(&mut options, protocol, request)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -1891,7 +1913,7 @@ pub fn render_model_prompt(
             response_template: handle.response_template.as_ref(),
             tool_protocol: handle.tool_protocol.as_ref(),
             image_placeholder: placeholder.as_deref(),
-            generation_defaults: handle.generation_defaults.as_ref(),
+            generation_policy: handle.generation_policy.as_ref(),
             default_reasoning_effort,
         },
     )
@@ -2179,7 +2201,7 @@ mod structured_media_span_tests {
                     response_template: None,
                     tool_protocol: None,
                     image_placeholder: Some(marker),
-                    generation_defaults: None,
+                    generation_policy: None,
                     default_reasoning_effort: None,
                 },
             )
@@ -2222,7 +2244,7 @@ mod structured_media_span_tests {
             response_template: None,
             tool_protocol: None,
             image_placeholder: None,
-            generation_defaults: None,
+            generation_policy: None,
             default_reasoning_effort: None,
         };
         let (before, after) = render_verified_image_chunks(&request, &context).unwrap();
@@ -2298,7 +2320,7 @@ pub fn render_model_media_preview(
         response_template: handle.response_template.as_ref(),
         tool_protocol: handle.tool_protocol.as_ref(),
         image_placeholder: None,
-        generation_defaults: handle.generation_defaults.as_ref(),
+        generation_policy: handle.generation_policy.as_ref(),
         default_reasoning_effort,
     };
     let (before, after) = render_verified_image_chunks(request, &context)?;
@@ -2418,12 +2440,11 @@ pub fn prepare_completion(
     })?;
     crate::lora::apply_request(&request.sampling, handle, &mut options, false)?;
     options.max_context = handle.model_max_context;
-    // Honor the model's declared sampling regime (e.g. a reasoning model that
-    // ships do_sample=true); explicit request fields still win.
-    options.resolve_sampling_defaults(
-        handle.generation_defaults.as_ref(),
-        &chat_sampling_overrides(&request.sampling),
-    );
+    resolve_sampling(
+        &mut options,
+        handle.generation_policy.as_ref(),
+        &request.sampling,
+    )?;
     crate::reasoning_request::ReasoningRequest::extract(&request.sampling)
         .map(|controls| {
             controls.with_defaults(

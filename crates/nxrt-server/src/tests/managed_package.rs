@@ -1,0 +1,276 @@
+//! The real HTTP routes and normal owner worker consume the same closed
+//! package as a local Engine. No test-only transport or package adapter.
+use super::*;
+use nxrt_engine::{
+    GenerateOptions, GeneratePrompt, GenerateRequest,
+    test_support::workflow_package::{fixture, pack, save},
+};
+use std::{fs, path::Path};
+
+fn local(root: &Path) -> anyhow::Result<String> {
+    let config = EngineConfig {
+        decode_backend: EngineDecodeBackend::Native,
+        ..Default::default()
+    };
+    let mut engine = Engine::from_workflow_package(root, None, &config, 32.try_into()?, None)?;
+    let result = engine.generate(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(vec![1, 2, 3]),
+        options: GenerateOptions {
+            temperature: 0.,
+            max_new_tokens: 3,
+            ..Default::default()
+        },
+    })?;
+    assert_eq!(result.token_ids.as_slice(), [4, 5]);
+    Ok(result.text.as_str().to_owned())
+}
+
+async fn post(url: &str, body: Value) -> anyhow::Result<String> {
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()?
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    anyhow::ensure!(status.is_success(), "{url} returned {status}: {text}");
+    Ok(text)
+}
+
+async fn exercise(root: &Path, expected: &str) -> anyhow::Result<()> {
+    let state = AppState::load(root, Some("served".into()))?;
+    let handle = state.registry.lookup_loaded("served")?.unwrap();
+    assert_eq!(
+        handle.generation_defaults().and_then(|d| d.do_sample),
+        Some(false)
+    );
+    assert_eq!(
+        handle.tool_protocol.as_ref().unwrap().parsed(),
+        nxrt_metadata::ToolProtocol::TaggedJsonV1
+    );
+    drop(handle);
+    let router = app(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let chat = format!("http://{address}/v1/chat/completions");
+    let completion = format!("http://{address}/v1/completions");
+    let request =
+        json!({"model":"served","messages":[{"role":"user","content":"hello"}],"max_tokens":3});
+    let mut streaming = request.clone();
+    streaming["stream"] = json!(true);
+    let mut invalid = request.clone();
+    invalid["temperature"] = json!(0.0);
+    let denied = post(&chat, invalid).await.unwrap_err();
+    assert!(
+        denied.to_string().contains("400") && denied.to_string().contains("temperature"),
+        "{denied:#}"
+    );
+    let (first, second, third) = tokio::join!(
+        post(&chat, request),
+        post(&chat, streaming),
+        post(
+            &completion,
+            json!({"model":"served","prompt":[1,2,3],"max_tokens":3})
+        ),
+    );
+    server.abort();
+    let _ = server.await;
+    let buffered: Value = serde_json::from_str(&first?)?;
+    assert_eq!(
+        buffered["choices"][0]["message"]["content"], expected,
+        "{buffered}"
+    );
+    assert_eq!(buffered["choices"][0]["finish_reason"], "stop");
+    let text: Value = serde_json::from_str(&third?)?;
+    assert_eq!(text["choices"][0]["text"], expected, "{text}");
+    let stream = second?;
+    let mut fragments = String::new();
+    let mut finish = false;
+    let mut done = false;
+    for data in stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+    {
+        assert!(!done);
+        if data == "[DONE]" {
+            done = true;
+            continue;
+        }
+        let chunk: Value = serde_json::from_str(data)?;
+        assert!(chunk.get("error").is_none(), "{chunk}");
+        let choice = &chunk["choices"][0];
+        if let Some(delta) = choice["delta"]["content"].as_str() {
+            fragments.push_str(delta);
+        }
+        finish |= choice["finish_reason"] == "stop";
+    }
+    assert!(finish && done, "{stream}");
+    assert_eq!(fragments, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_uses_the_same_generation_after_relocation_and_restart() -> anyhow::Result<()> {
+    let source = tempfile::tempdir()?;
+    let clean = tempfile::tempdir()?;
+    let original = source.path().join("program");
+    let mut metadata = fixture(&original)?;
+    metadata["generation"] = json!({"defaults":{"do_sample":false}});
+    metadata["package"]["tool_protocol"] = json!({"identity":"tagged-json","version":"v1"});
+    save(&original, &metadata)?;
+    let expected = local(&original)?;
+    assert!(!expected.is_empty());
+    let archive = clean.path().join("only.nxrtpackage");
+    pack(&original, &archive)?;
+    source.close()?;
+    exercise(&archive, &expected).await?;
+    exercise(&archive, &expected).await?;
+    let dir = clean.path().join("expanded");
+    fixture(&dir)?;
+    save(&dir, &metadata)?;
+    fs::write(dir.join("chat_template.jinja"), "{% invalid %}")?;
+    exercise(&dir, &expected).await?;
+    Ok(())
+}
+
+#[test]
+fn malformed_packages_fail_before_publication() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let original = fixture(dir.path())?;
+    let reject = |path: &Path, what: &str| -> anyhow::Result<()> {
+        let err = AppState::load(path, Some("invalid".into()))
+            .err()
+            .expect("package unexpectedly admitted");
+        assert!(format!("{err:#}").contains(what), "{err:#}");
+        Ok(())
+    };
+    let mut bad = original.clone();
+    bad["pipeline"]["workflow"]["slot_groups"]["history"]["binding"]["slots"]["left"]["bindings"]
+        ["decode"]["input"] = json!("no_such_port");
+    save(dir.path(), &bad)?;
+    reject(dir.path(), "no_such_port")?;
+    bad = original.clone();
+    bad["profiles"] = json!({"bad":{"kind":"unknown-service","requirement":"required","version":"1","outputs":{"tokens":"tokens"}}});
+    save(dir.path(), &bad)?;
+    reject(dir.path(), "unknown-service")?;
+    bad = original.clone();
+    bad["package"]["tool_protocol"] = json!({"identity":"tagged-json","version":"not-supported"});
+    save(dir.path(), &bad)?;
+    reject(dir.path(), "not-supported")?;
+    save(dir.path(), &original)?;
+    let outside = tempfile::tempdir()?;
+    fs::rename(
+        dir.path().join("chat.jinja"),
+        outside.path().join("chat.jinja"),
+    )?;
+    let archive = outside.path().join("model.nxpkg");
+    pack(dir.path(), &archive)?;
+    reject(&archive, "chat.jinja")?;
+    reject(dir.path(), "chat.jinja")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn disconnect_cancels_real_selection_and_the_owner_can_retry() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    fixture(directory.path())?;
+    let expected = local(directory.path())?;
+    // Hold the first real selection, after prefill has already built private
+    // history. Only the TCP disconnect can cancel this turn.
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let first = std::sync::Mutex::new(Some((send, wait)));
+    let gate = nxrt_engine::test_support::WorkflowSelectionTestGate::new(move |_, control| {
+        if let Some((send, wait)) = first.lock().unwrap().take() {
+            let _ = send.send(control);
+            let _ = wait.recv_timeout(Duration::from_secs(15));
+        }
+    });
+    let state = AppState::load_with_config(
+        directory.path(),
+        Some("served".into()),
+        ServerConfig {
+            engine_config: EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                ..Default::default()
+            }
+            .with_workflow_selection_test_gate(Some(gate)),
+            ..Default::default()
+        },
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1/chat/completions", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, app(state)).await });
+    let request = json!({"model":"served","messages":[{"role":"user","content":"hello"}],"temperature":0,"max_tokens":3});
+    let client = tokio::spawn({
+        let mut streaming = request.clone();
+        streaming["stream"] = json!(true);
+        let url = url.clone();
+        async move { post(&url, streaming).await }
+    });
+    let probe = timeout(Duration::from_secs(8), recv)
+        .await??
+        .expect("HTTP request must carry cancellation");
+    client.abort();
+    assert!(client.await.unwrap_err().is_cancelled());
+    timeout(Duration::from_secs(5), async {
+        while !probe.observe()? {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    release.send(())?;
+    let retry: Value = serde_json::from_str(&post(&url, request).await?)?;
+    server.abort();
+    let _ = server.await;
+    assert_eq!(retry["choices"][0]["message"]["content"], expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn declared_protocol_delivers_the_selected_tool_over_http() -> anyhow::Result<()> {
+    let source = tempfile::tempdir()?;
+    let clean = tempfile::tempdir()?;
+    let mut metadata = fixture(source.path())?;
+    metadata["package"]["tool_protocol"] = json!({"identity":"tagged-json","version":"v1"});
+    save(source.path(), &metadata)?;
+    let path = source.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+    let reply = vocab.remove("reply").unwrap();
+    vocab.insert(
+        r#"<tool_call>{"name":"ping","arguments":{}}</tool_call>"#.into(),
+        reply,
+    );
+    fs::write(path, serde_json::to_vec(&tokenizer)?)?;
+    let archive = clean.path().join("tool.nxpkg");
+    pack(source.path(), &archive)?;
+    source.close()?;
+    let router = app(AppState::load(&archive, Some("served".into()))?);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1/chat/completions", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let body = json!({
+        "model":"served","messages":[{"role":"user","content":"hello"}],
+        "temperature":0,"max_tokens":3,"tools":[{"type":"function","function":{
+            "name":"ping","parameters":{"type":"object","properties":{},"additionalProperties":false}
+        }}]
+    });
+    let response = post(&url, body).await;
+    server.abort();
+    let _ = server.await;
+    let wire: Value = serde_json::from_str(&response?)?;
+    let choice = &wire["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls", "{wire}");
+    assert_eq!(
+        choice["message"]["tool_calls"][0]["function"]["name"], "ping",
+        "{wire}"
+    );
+    Ok(())
+}

@@ -19,7 +19,9 @@ use std::{
     sync::Arc,
 };
 pub(crate) use workflow::ManagedBackend;
-pub use workflow::{ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState};
+pub use workflow::{
+    ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,
+};
 
 struct BundlePolicy {
     blocked_branch: Option<String>,

@@ -4,6 +4,8 @@ Follow the repository [rules](../../RULES.md), especially the layer boundaries i
 
 ## Owns
 
+- Admit self-contained managed workflows through the ordinary model registry and driver. Bind serving prompts, tool protocols and sampling contracts to the same selected assets that reach the owner.
+
 - Create independent Native workers through the Engine factory. Share the server memory authority and keep mutable sessions on their owner threads.
 - Transport-independent model discovery, cache publication, lazy loading, warmup, eviction and shutdown.
 - Engine owner threads, worker selection, admission and backfill, session placement and leases, cancellation, streaming and execution snapshots.
