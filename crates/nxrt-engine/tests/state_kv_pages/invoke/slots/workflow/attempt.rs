@@ -71,10 +71,10 @@ fn cell() -> anyhow::Result<Graph> {
 
 fn sampler() -> anyhow::Result<Graph> {
     let mut g = graph_builder();
-    let stream = g.rng_input("sampler", "stream", "next")?;
-    let (draw, next) = g.ops().rng_draw(&stream, &[4], RngDistribution::Raw)?;
+    let stream = g.input("stream", DataType::Uint32, vec![6.into()])?;
+    let (draw, next) = g.ops().philox_draw(&stream, &[4], RngDistribution::Raw)?;
     g.output("draw", &draw)?;
-    g.rng_output(&stream, &next)?;
+    g.output("next", &next)?;
     Ok(g.finish_component()?.into_parts().0)
 }
 

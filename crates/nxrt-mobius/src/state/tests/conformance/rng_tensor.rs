@@ -2,7 +2,7 @@ use super::*;
 
 fn graph(shape: Option<&[usize]>, distribution: RngDistribution) -> Graph {
     let mut g = builder();
-    let state = g.rng_input("noise", "state", "next").unwrap();
+    let state = g.rng_input("state").unwrap();
     let (samples, next) = match shape {
         Some(dims) => g.ops().rng_draw(&state, dims, distribution),
         None => {
@@ -13,8 +13,8 @@ fn graph(shape: Option<&[usize]>, distribution: RngDistribution) -> Graph {
     }
     .unwrap();
     g.output("samples", &samples).unwrap();
-    g.rng_output(&state, &next).unwrap();
-    g.finish_component().unwrap().into_parts().0
+    g.rng_output("next", &next).unwrap();
+    rng_projection(g)
 }
 
 fn optimized(graph: Graph) -> InferenceSession {
@@ -104,7 +104,7 @@ fn denoising_tensor_uses_one_round_sequence_regardless_of_resolution() {
 #[test]
 fn invalid_sizes_and_foreign_shapes_fail_before_a_valid_draw() {
     let mut g = builder();
-    let state = g.rng_input("noise", "state", "next").unwrap();
+    let state = g.rng_input("state").unwrap();
     let mut foreign = builder();
     let like = foreign
         .input("like", DataType::Float32, vec![2.into()])
@@ -123,8 +123,17 @@ fn invalid_sizes_and_foreign_shapes_fail_before_a_valid_draw() {
             .is_err()
     );
     let (_, next) = op.rng_draw(&state, &[9], RngDistribution::Uniform).unwrap();
-    g.rng_output(&state, &next).unwrap();
-    let mut s = optimized(g.finish_component().unwrap().into_parts().0);
+    g.rng_output("next", &next).unwrap();
+    let graph = g.finish().unwrap();
+    assert_eq!(
+        graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "StateRead")
+            .count(),
+        1
+    );
+    let mut s = optimized(project_stream(graph));
     let input = stream([0; 6]);
     let out = s.run(&[("state", &input)]).unwrap();
     assert_eq!(out[0].as_bytes(), stream([3, 0, 0, 0, 0, 0]).as_bytes());
@@ -133,7 +142,7 @@ fn invalid_sizes_and_foreign_shapes_fail_before_a_valid_draw() {
 #[test]
 fn live_successor_counts_two_separate_partial_draws_even_with_unused_samples() {
     let mut g = builder();
-    let noise = g.rng_input("noise", "state", "next").unwrap();
+    let noise = g.rng_input("state").unwrap();
     let jobs = g.symbol("jobs").unwrap();
     let like = g
         .input("like", DataType::Float32, vec![jobs, 1.into(), 5.into()])
@@ -144,8 +153,8 @@ fn live_successor_counts_two_separate_partial_draws_even_with_unused_samples() {
         .unwrap();
     let (sample, next) = op.rng_draw(&first, &[], RngDistribution::Raw).unwrap();
     g.output("sample", &sample).unwrap();
-    g.rng_output(&noise, &next).unwrap();
-    let mut s = optimized(g.finish_component().unwrap().into_parts().0);
+    g.rng_output("next", &next).unwrap();
+    let mut s = optimized(rng_projection(g));
     let seed = Tensor::zeros(DataType::Uint32, vec![6]).unwrap();
     let mut oracle = session(graph(Some(&[4]), RngDistribution::Raw));
     for (jobs, blocks) in [(1, 2_u32), (0, 0), (2, 3)] {

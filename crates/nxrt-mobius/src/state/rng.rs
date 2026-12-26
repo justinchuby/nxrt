@@ -1,11 +1,10 @@
 //! Portable Philox4x32-10 blocks and FP32 distribution transforms.
-use super::{Edge, Port, group, invalid};
+use super::{BundleField, BundleSpec, StateBundle, invalid};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, OpBuilder, Value},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
-use nxrt_metadata::{StateAliasing, StateKind, StateUpdate};
 use std::{collections::BTreeSet, num::NonZeroU64};
 
 const WORDS: usize = 6;
@@ -65,39 +64,47 @@ pub enum RngDistribution {
 
 /// A graph-local version of the caller's explicit Philox stream.
 #[derive(Clone, Debug)]
-pub struct RngState(Edge<1>);
+pub struct RngState(StateBundle);
+
+impl RngState {
+    /// A stream belongs to this exact profile even when a different algorithm
+    /// would fit in the same six words.
+    pub const SCHEMA: &'static str = "pkg.nxrt.philox4x32-10.v1";
+    pub const FIELD: &'static str = "stream";
+
+    fn draw(
+        &self,
+        op: &mut OpBuilder<'_>,
+        emit: impl FnOnce(&mut OpBuilder<'_>, &Value) -> Result<(Value, Value)>,
+    ) -> Result<(Value, Self)> {
+        let fields = self.0.read(op)?;
+        let (samples, words) = emit(op, &fields[0])?;
+        let next = self.0.replace(op, &[(Self::FIELD, &words)])?;
+        Ok((samples, Self(next)))
+    }
+}
 
 impl GraphBuilder {
-    /// Declares caller-supplied state; there is deliberately no implicit seed.
-    pub fn rng_input(&mut self, name: &str, input: &str, next: &str) -> Result<RngState> {
-        let group = group(
-            name.into(),
-            StateKind::Recurrent,
-            "explicit",
-            StateUpdate::Replace,
-            StateAliasing::Forbidden,
-            None,
-        );
-        self.declare(
-            group,
-            [Port {
-                input: input.into(),
-                output: next.into(),
-                shape: vec![WORDS.into()],
-                dtype: DataType::Uint32,
-                role: None,
-                layer: None,
-                batch_axis: None,
-                initial: None,
-                empty_axis: None,
-                growth: None,
-            }],
+    /// Declare one caller-supplied opaque stream. No implicit seed or feedback.
+    pub fn rng_input(&mut self, name: &str) -> Result<RngState> {
+        self.bundle_input(
+            name,
+            BundleSpec {
+                schema: RngState::SCHEMA.into(),
+                fields: vec![BundleField {
+                    name: RngState::FIELD.into(),
+                    shape: vec![WORDS],
+                    dtype: DataType::Uint32,
+                }],
+            },
         )
         .map(RngState)
     }
 
-    pub fn rng_output(&mut self, input: &RngState, next: &RngState) -> Result<()> {
-        self.bind(&input.0, &next.0)
+    /// Expose a successor. The graph determines its source and the caller
+    /// chooses which branch to publish.
+    pub fn rng_output(&mut self, name: &str, next: &RngState) -> Result<()> {
+        self.bundle_output(name, &next.0)
     }
 }
 
@@ -164,38 +171,15 @@ fn advance(
     Ok([lo, low(op, &hi, mask)?])
 }
 
-impl OpBuilder<'_> {
-    /// Draw one row-major tensor. An empty dimension consumes no blocks,
-    /// a scalar consumes one. Discard the final block's unused lanes.
-    /// The counter wraps modulo 2^64. Retire the stream before reusing blocks.
-    pub fn rng_draw(
-        &mut self,
-        state: &RngState,
-        shape: &[usize],
-        distribution: RngDistribution,
-    ) -> Result<(Value, RngState)> {
-        self.builder.check_write(&state.0)?;
-        let (samples, next) = self.philox_draw(&state.0.values[0], shape, distribution)?;
-        Ok((samples, RngState(state.0.successor([next]))))
-    }
+// Reject an invalid request before adding a StateRead to the graph.
+struct DrawShape<'a> {
+    shape: &'a [usize],
+    dims: Vec<i64>,
+    n: i64,
+}
 
-    /// Use the same portable Philox computation inside an opaque bundle.
-    /// Supply one UINT32[6] stream and bind its complete successor.
-    pub fn philox_draw(
-        &mut self,
-        input: &Value,
-        shape: &[usize],
-        distribution: RngDistribution,
-    ) -> Result<(Value, Value)> {
-        if !self.type_info(input)?.is_some_and(|ty| {
-            ty.dtype == DataType::Uint32
-                && ty.rank() == 1
-                && ty.shape[0].as_const() == Some(WORDS as i64)
-        }) {
-            return Err(invalid(
-                "Philox needs a UINT32[6] stream with counter, label and key",
-            ));
-        }
+impl<'a> DrawShape<'a> {
+    fn new(shape: &'a [usize]) -> Result<Self> {
         let dims = shape
             .iter()
             .map(|&d| {
@@ -213,6 +197,57 @@ impl OpBuilder<'_> {
                     "Philox output exceeds addressable tensor bytes; reduce the requested shape",
                 )
             })?;
+        Ok(Self { shape, dims, n })
+    }
+}
+
+impl OpBuilder<'_> {
+    /// Draw one row-major tensor. An empty dimension consumes no blocks,
+    /// a scalar consumes one. Discard the final block's unused lanes.
+    /// The counter wraps modulo 2^64. Retire the stream before reusing blocks.
+    pub fn rng_draw(
+        &mut self,
+        state: &RngState,
+        shape: &[usize],
+        distribution: RngDistribution,
+    ) -> Result<(Value, RngState)> {
+        let checked = DrawShape::new(shape)?;
+        state.draw(self, |op, input| {
+            op.draw_fixed(input, checked, distribution)
+        })
+    }
+
+    fn check_stream(&self, input: &Value) -> Result<()> {
+        if !self.type_info(input)?.is_some_and(|ty| {
+            ty.dtype == DataType::Uint32
+                && ty.rank() == 1
+                && ty.shape[0].as_const() == Some(WORDS as i64)
+        }) {
+            return Err(invalid(
+                "Philox needs a UINT32[6] stream with counter, label and key",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Tensor operation for an ONNX loop body, a composite tuple or a portable graph.
+    /// Supply one UINT32[6] stream and bind its complete successor.
+    pub fn philox_draw(
+        &mut self,
+        input: &Value,
+        shape: &[usize],
+        distribution: RngDistribution,
+    ) -> Result<(Value, Value)> {
+        self.check_stream(input)?;
+        self.draw_fixed(input, DrawShape::new(shape)?, distribution)
+    }
+
+    fn draw_fixed(
+        &mut self,
+        input: &Value,
+        DrawShape { shape, dims, n }: DrawShape<'_>,
+        distribution: RngDistribution,
+    ) -> Result<(Value, Value)> {
         if n == 0 {
             let dtype = match distribution {
                 RngDistribution::Raw => DataType::Uint32,
@@ -249,7 +284,27 @@ impl OpBuilder<'_> {
         like: &Value,
         distribution: RngDistribution,
     ) -> Result<(Value, RngState)> {
-        self.builder.check_write(&state.0)?;
+        self.builder.check(like)?;
+        state.draw(self, |op, input| op.draw_like(input, like, distribution))
+    }
+
+    /// Tensor counterpart of rng_draw_like. Only the shape of like is read.
+    pub fn philox_draw_like(
+        &mut self,
+        input: &Value,
+        like: &Value,
+        distribution: RngDistribution,
+    ) -> Result<(Value, Value)> {
+        self.check_stream(input)?;
+        self.draw_like(input, like, distribution)
+    }
+
+    fn draw_like(
+        &mut self,
+        input: &Value,
+        like: &Value,
+        distribution: RngDistribution,
+    ) -> Result<(Value, Value)> {
         let shape = self.shape(like)?;
         let size = self.unary("Size", like)?;
         // Keep ceil(n/4) exact for the full INT64 Size range without n+3.
@@ -258,8 +313,7 @@ impl OpBuilder<'_> {
         let lanes = self.onnx("Mod", &inputs, &[])?;
         let tail = self.onnx("Min", &[(&lanes).into(), Input::I64(1)], &[])?;
         let blocks = self.add(&full, &tail)?;
-        let (samples, next) =
-            self.philox(&state.0.values[0], Some((&blocks).into()), distribution)?;
+        let (samples, next) = self.philox(input, Some((&blocks).into()), distribution)?;
         let end = self.onnx("Unsqueeze", &[(&size).into(), Input::Ints(&[0])], &[])?;
         let live = self.onnx(
             "Slice",
@@ -271,7 +325,7 @@ impl OpBuilder<'_> {
             &[(&live).into(), (&shape).into()],
             &[("allowzero", Attribute::Int(1))],
         )?;
-        Ok((output, RngState(state.0.successor([next]))))
+        Ok((output, next))
     }
 
     // A single known block needs no Range or vector reshaping. Otherwise

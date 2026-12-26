@@ -286,7 +286,7 @@ together, where they go and what the runtime may do with them.
 | LSTM | Gates and cell equations | H and C share one replacement group |
 | Linear attention | Matrix update and readout | Matrix port, shape recurrence and seed |
 | Causal convolution | Kernel and dilation determine history width | Actual history tensor and replacement |
-| Philox | Counter advancement and word order | Explicitly seeded uint32[6] feedback |
+| Philox | Counter advancement and word order | [Versioned stream](STATE_OPERATORS.md#stochastic-workloads) with one caller-supplied UINT32[6] field |
 | Audio framing | Hop, padding and end-of-stream logic | Overlap, cursor, origin and EOS form one group |
 | Sliding KV | Mask and position calculation | Optional `retention` describes the window and pinned prefix |
 | Compressed KV | How to compute each record | `compression` maps tokens to records and pairs records with carries |
