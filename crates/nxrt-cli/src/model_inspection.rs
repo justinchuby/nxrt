@@ -5,26 +5,67 @@ use nxrt_model_io::{ModelDirectory, PipelineModelDirectory, discover_model_direc
 
 use super::resolve_model_dir;
 
-pub(super) fn show(model: &Path) -> anyhow::Result<()> {
+pub(super) fn show(model: &Path, selection: Option<&str>) -> anyhow::Result<()> {
     let model_dir = resolve_model_dir(model)?;
     let limits = nxrt_engine::OnnxLoadLimits::default();
     if let Some((assets, _source)) =
-        nxrt_model_io::PipelineAssets::discover_managed(&model_dir, &limits)?
+        nxrt_model_io::PipelineAssets::discover_managed(&model_dir, selection, &limits)?
     {
         // Archive member names need not exist on the host filesystem.
         let directory = &assets.directory;
         let workflow = &directory.spec.workflow;
         println!("package:         {}", model_dir.display());
+        match selection {
+            Some(key) => println!("selected:        {key:?}"),
+            None => println!("selected:        (default root)"),
+        }
         show_components(directory);
-        for name in workflow.inputs.keys() {
-            println!("input:           {name}");
+        for (name, input) in &workflow.inputs {
+            // Never print literal defaults, credentials or prompt contents.
+            println!(
+                "input:           {name} {} {} source={} required={} role={}",
+                input.contract.dtype,
+                serde_json::to_string(&input.contract.shape)?,
+                serde_json::to_string(&input.source)?,
+                input.required,
+                serde_json::to_string(&input.role)?
+            );
         }
-        for name in workflow.outputs.keys() {
-            println!("output:          {name}");
+        for (name, output) in &workflow.outputs {
+            println!(
+                "output:          {name} {} {} role={} family={}",
+                output.contract.dtype,
+                serde_json::to_string(&output.contract.shape)?,
+                serde_json::to_string(&output.role)?,
+                serde_json::to_string(&output.family)?
+            );
         }
-        for group in workflow.slot_groups.keys() {
+        for (group, contract) in &workflow.slot_groups {
             println!("state group:     {group}");
+            if let Some(service) = &contract.extension {
+                println!("  service: {}@{}", service.identity, service.version);
+            }
+            for (name, slot) in &contract.binding.slots {
+                println!(
+                    "  {name}: {}::{} initializer={}",
+                    slot.value_type.domain,
+                    slot.value_type.name,
+                    serde_json::to_string(&slot.initializer)?
+                );
+            }
         }
+        for (name, component) in &workflow.components {
+            if let Some(contract) = &component.contract {
+                println!(
+                    "contract:        {name} {}@{}",
+                    contract.id, contract.version
+                );
+            }
+        }
+        println!(
+            "publication:     {}",
+            serde_json::to_string(&workflow.publication_mode)?
+        );
         println!("tokenizer:       {}", assets.shared_tokenizer.is_some());
         println!("prompt template: {}", assets.prompt_template.is_some());
         if let Some(metadata) = &directory.metadata {
@@ -88,6 +129,25 @@ fn show_components(directory: &PipelineModelDirectory) {
 }
 
 fn show_metadata(metadata: &nxrt_metadata::InferenceMetadata) {
+    if let Some(pipeline) = &metadata.pipeline {
+        // These are declarations. Only the selected closure was resolved.
+        for name in pipeline.additional_workflows.keys() {
+            println!("workflow key:    {name:?}");
+        }
+    }
+    if let Some(protocol) = metadata
+        .package
+        .as_ref()
+        .and_then(|p| p.tool_protocol.as_ref())
+    {
+        println!(
+            "tool protocol:   {}@{}",
+            protocol.identity, protocol.version
+        );
+    }
+    if let Some(requirements) = &metadata.hardware_requirements {
+        println!("hardware:        {requirements:?}");
+    }
     if let Some(model_caps) = &metadata.model {
         if let Some(max_len) = model_caps.max_sequence_length {
             println!("max sequence:    {max_len}");

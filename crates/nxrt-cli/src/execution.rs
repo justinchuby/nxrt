@@ -121,10 +121,14 @@ pub(super) struct Backend {
 
 impl Backend {
     /// Load `model_dir`, preferring its declared pipeline when it has one.
-    pub(super) fn load(model_dir: &Path, config: EngineConfig) -> anyhow::Result<Self> {
+    pub(super) fn load(
+        model_dir: &Path,
+        workflow: Option<&str>,
+        config: EngineConfig,
+    ) -> anyhow::Result<Self> {
         let audio_decode_limits = config.audio_decode_limits;
         if let Some(package) =
-            nxrt_engine::managed::PreparedWorkflowPackage::discover(model_dir, &config)?
+            nxrt_engine::managed::PreparedWorkflowPackage::discover(model_dir, workflow, &config)?
         {
             let capacity = package.generation_capacity()?;
             let assets = package.assets();

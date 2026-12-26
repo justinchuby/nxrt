@@ -346,6 +346,10 @@ struct GenerateArgs {
     /// Model directory, config file, GGUF source or .nxpkg/.nxrtpackage workflow.
     model: PathBuf,
 
+    /// Exact managed workflow key under pipeline.additional_workflows. Defaults to the root.
+    #[arg(long, value_name = "NAME")]
+    workflow: Option<String>,
+
     #[command(flatten)]
     sampling: SamplingArgs,
 
@@ -489,8 +493,12 @@ struct TranscribeArgs {
 
 #[derive(Debug, Args)]
 struct ShowArgs {
-    /// Model directory, or a config file inside it (e.g. inference_metadata.yaml).
+    /// Model directory, config file or .nxpkg/.nxrtpackage archive.
     model: PathBuf,
+
+    /// Inspect an exact additional workflow key instead of the default root.
+    #[arg(long, value_name = "NAME")]
+    workflow: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -670,7 +678,7 @@ fn run_command(args: Vec<String>) -> anyhow::Result<()> {
             generate(*generate_args, prompt, &profiling)
         }
         Commands::Transcribe(transcribe_args) => transcribe(*transcribe_args, &profiling),
-        Commands::Show(show_args) => show(&show_args.model),
+        Commands::Show(show_args) => show(&show_args.model, show_args.workflow.as_deref()),
         Commands::List(list_args) => list(&list_args.models_dir),
         Commands::Version => {
             version();
@@ -691,8 +699,9 @@ mod tests {
             let archive = root.path().join(name);
             std::fs::write(&archive, b"corrupt package").unwrap();
             assert_eq!(super::resolve_model_dir(&archive).unwrap(), archive);
-            assert!(super::model_inspection::show(&archive).is_err());
-            let Err(error) = super::execution::Backend::load(&archive, Default::default()) else {
+            assert!(super::model_inspection::show(&archive, None).is_err());
+            let Err(error) = super::execution::Backend::load(&archive, None, Default::default())
+            else {
                 panic!("a damaged package must never fall back to the containing directory");
             };
             assert!(
@@ -736,6 +745,41 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn explicit_workflow_keys_never_fall_back_to_ordinary_model_discovery() {
+        let key = "audio.render";
+        let show = Cli::try_parse_from(["nxrt", "show", "model.nxpkg", "--workflow", key]).unwrap();
+        let generate = Cli::try_parse_from([
+            "nxrt",
+            "generate",
+            "model.nxpkg",
+            "--workflow",
+            key,
+            "hello",
+        ])
+        .unwrap();
+        assert!(
+            matches!(show.command, Commands::Show(args) if args.workflow.as_deref() == Some(key))
+        );
+        assert!(
+            matches!(generate.command, Commands::Generate(args) if args.workflow.as_deref() == Some(key))
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("model.gguf");
+        std::fs::write(&file, b"GGUF").unwrap();
+        let error = super::model_inspection::show(&file, Some(key)).unwrap_err();
+        assert!(error.to_string().contains(key), "{error:#}");
+        let Err(error) = super::execution::Backend::load(&file, Some(key), Default::default())
+        else {
+            panic!("an explicit workflow must never run a different model");
+        };
+        assert!(
+            format!("{error:#}").contains("package directory"),
+            "{error:#}"
+        );
+    }
 
     #[test]
     fn workflow_sampling_validates_only_the_flags_the_caller_supplied() {

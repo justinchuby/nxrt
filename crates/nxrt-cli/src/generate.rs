@@ -59,7 +59,7 @@ fn generate_text(
 
     let load_started = std::time::Instant::now();
     let engine_config = load_config(&args)?;
-    let mut backend = Backend::load(model_dir, engine_config)?;
+    let mut backend = Backend::load(model_dir, args.workflow.as_deref(), engine_config)?;
     profile.execution_provider = backend.execution_provider_status();
     profile.decode_backend = Some(decode_backend_name(backend.decode_backend()).to_string());
     profile.phase("model load", load_started.elapsed());
