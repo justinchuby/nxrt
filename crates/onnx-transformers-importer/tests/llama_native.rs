@@ -1632,6 +1632,78 @@ fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
 }
 
 #[test]
+fn step3p7_router_ranks_with_f32_correction_but_mixes_with_unbiased_scores() {
+    use onnx_transformers_importer::import_step3p7_router_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "step3p7", "image_token_id": 3, "text_config": {
+            "model_type": "step3p5", "hidden_size": 2, "vocab_size": 4, "dtype": "bfloat16",
+            "num_hidden_layers": 2, "moe_layers_enum": [1], "moe_num_experts": 3, "moe_top_k": 2,
+            "need_fp32_gate": true, "use_moe_router_bias": true, "moe_router_activation": "sigmoid",
+            "moe_router_scaling_factor": 3.0,
+        },
+    });
+    let bf16 = |x: &[f32]| {
+        x.iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let tensors = [
+        SourceTensor {
+            name: "model.layers.1.moe.gate.weight".into(),
+            shape: vec![3, 2],
+            dtype: "BF16",
+            bytes: bf16(&[1., 0., 0., 0., -1., 0.]),
+        },
+        SourceTensor {
+            name: "model.layers.1.moe.router_bias".into(),
+            shape: vec![3],
+            dtype: "F32",
+            bytes: [0f32, 0., 0.61]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        },
+    ];
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let import = |layer| {
+        import_step3p7_router_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+            layer,
+        )
+    };
+    assert!(format!("{:#}", import(0).err().unwrap()).contains("dense"));
+    let m = import(1).unwrap();
+    for tensor in tensors {
+        let bound = m.weights.named_initializer(&tensor.name).unwrap();
+        assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
+        assert_eq!(m.weights.bytes(bound.weight()).unwrap(), tensor.bytes);
+    }
+    let input =
+        Tensor::from_raw(DataType::BFloat16, vec![1, 2, 2], &bf16(&[1., 2., -1., 1.])).unwrap();
+    let mut m = session(m.graph, m.weights, "none");
+    let out = m.run(&[("hidden_states", &input)]).unwrap();
+    assert_eq!(out[0].shape, [1, 2, 2]);
+    assert_eq!(out[0].dtype, DataType::Int64);
+    assert_eq!(
+        out[0].as_bytes(),
+        [2i64, 0, 2, 1]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    let p = |x: f32| 1. / (1. + (-x).exp());
+    let expected = [[p(-1.), p(1.)], [p(1.), 0.5]]
+        .into_iter()
+        .flat_map(|[a, b]| [3. * a / (a + b), 3. * b / (a + b)])
+        .collect::<Vec<_>>();
+    assert_eq!(out[1].dtype, DataType::Float32);
+    near(&out[1].to_vec_f32(), &expected, "routing_weights");
+}
+
+#[test]
 fn step3p7_rounds_offset_rms_before_original_vocabulary_projection() {
     use onnx_transformers_importer::import_step3p7_readout_checkpoint;
 
