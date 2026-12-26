@@ -252,7 +252,12 @@ pub(super) fn bind_layers(
     Ok(layers)
 }
 
-fn linear(roles: &mut Roles<'_>, name: &str, out: usize, input: usize) -> Result<Linear> {
+pub(super) fn linear(
+    roles: &mut Roles<'_>,
+    name: &str,
+    out: usize,
+    input: usize,
+) -> Result<Linear> {
     Ok(Linear::new(
         roles.take_parameter(&format!("{name}.weight"), &[out, input])?,
         Some(roles.take_parameter(&format!("{name}.bias"), &[out])?),
@@ -260,7 +265,7 @@ fn linear(roles: &mut Roles<'_>, name: &str, out: usize, input: usize) -> Result
     )?)
 }
 
-fn norm(roles: &mut Roles<'_>, name: &str, width: usize) -> Result<LayerNorm> {
+pub(super) fn norm(roles: &mut Roles<'_>, name: &str, width: usize) -> Result<LayerNorm> {
     Ok(LayerNorm::new(
         roles.take_parameter(&format!("{name}.weight"), &[width])?,
         Some(roles.take_parameter(&format!("{name}.bias"), &[width])?),
