@@ -2084,6 +2084,128 @@ fn check_step3p7_block(routed: bool) {
             block_value = out[2].clone();
         }
     }
+    if routed {
+        check_step3p7_decoder_stack(root.path(), cfg, tensors, &enc);
+    }
+}
+
+fn check_step3p7_decoder_stack(
+    root: &Path,
+    mut cfg: Value,
+    mut tensors: Vec<SourceTensor>,
+    enc: &impl Fn(&[f32]) -> Vec<u8>,
+) {
+    use onnx_transformers_importer::{
+        import_step3p7_decoder_checkpoint, import_step3p7_dense_block_checkpoint,
+        import_step3p7_readout_checkpoint, import_step3p7_routed_block_checkpoint,
+    };
+    let text = cfg["text_config"].as_object_mut().unwrap();
+    text["num_hidden_layers"] = json!(2);
+    text["layer_types"] = json!(["sliding_attention", "full_attention"]);
+    text["rope_theta"] = json!([10000, 10000]);
+    text["partial_rotary_factors"] = json!([1., 1.]);
+    text["swiglu_limits"] = json!([1., 0.]);
+    let dense: Vec<_> = tensors
+        .iter()
+        .filter(|t| !t.name.contains(".moe."))
+        .cloned()
+        .map(|mut t| {
+            t.name = t
+                .name
+                .replace("model.layers.0.", "model.layers.1.")
+                .replace(".share_expert.", ".mlp.");
+            t
+        })
+        .collect();
+    tensors.extend(dense);
+    tensors.extend([
+        SourceTensor {
+            name: "model.norm.weight".into(),
+            shape: vec![2],
+            dtype: "BF16",
+            bytes: enc(&[0.25, -0.5]),
+        },
+        SourceTensor {
+            name: HEAD_KEY.into(),
+            shape: vec![4, 2],
+            dtype: "BF16",
+            bytes: enc(&[1., 0., 0., 1., 0.5, 1., -1., 0.5]),
+        },
+        SourceTensor {
+            name: "model.layers.2.optional_proposal.weight".into(),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: enc(&[1.]),
+        },
+    ]);
+    write_checkpoint(root, &cfg, &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let opts = ImportOptions::default();
+    let (artifact, weights) =
+        import_step3p7_decoder_checkpoint(root, admission.clone(), opts).unwrap();
+    assert!(
+        weights
+            .named_initializer("model.layers.2.optional_proposal.weight")
+            .is_none()
+    );
+    let (graph, groups) = artifact.into_parts();
+    assert_eq!(groups.len(), 2);
+    for (layer, group) in groups.iter().enumerate() {
+        assert_eq!(group.ports.len(), 2);
+        assert!(group.ports.iter().all(|p| p.layer == Some(layer)));
+    }
+    let mut stack = session(graph, weights, "none");
+    let mut stages = [
+        import_step3p7_routed_block_checkpoint,
+        import_step3p7_dense_block_checkpoint,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(layer, import)| {
+        let (graph, weights) = import(root, admission.clone(), opts, layer).unwrap();
+        session(graph.into_parts().0, weights, "none")
+    })
+    .collect::<Vec<_>>();
+    let head = import_step3p7_readout_checkpoint(root, admission, opts).unwrap();
+    let mut head = session(head.graph, head.weights, "none");
+    let empty = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap();
+    let mut cache = [empty.clone(), empty.clone(), empty.clone(), empty];
+    let names = [
+        "past_key_values.0.key",
+        "past_key_values.0.value",
+        "past_key_values.1.key",
+        "past_key_values.1.value",
+    ];
+    for step in 0..3 {
+        let x = [0.5 + step as f32, -2.25];
+        let pos = Tensor::from_i64(&[1, 1], &[step]).unwrap();
+        let x_f32 = Tensor::from_f32(&[1, 1, 2], &x).unwrap();
+        let kv = names.iter().copied().zip(&cache);
+        let inputs: Vec<_> = [("inputs_embeds", &x_f32), ("position_ids", &pos)]
+            .into_iter()
+            .chain(kv)
+            .collect();
+        let actual = stack.run(&inputs).unwrap();
+        let mut hidden = Tensor::from_raw(DataType::BFloat16, vec![1, 1, 2], &enc(&x)).unwrap();
+        for (i, stage) in stages.iter_mut().enumerate() {
+            let j = i * 2;
+            let out = stage
+                .run(&[
+                    ("hidden_states", &hidden),
+                    ("position_ids", &pos),
+                    (names[j], &cache[j]),
+                    (names[j + 1], &cache[j + 1]),
+                ])
+                .unwrap();
+            hidden = out[0].clone();
+            assert_eq!(actual[j + 1].as_bytes(), out[1].as_bytes());
+            assert_eq!(actual[j + 2].as_bytes(), out[2].as_bytes());
+        }
+        let expected = head.run(&[("hidden_states", &hidden)]).unwrap();
+        assert_eq!(actual[0].shape, [1, 1, 4]);
+        assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+        cache.clone_from_slice(&actual[1..]);
+    }
 }
 
 #[test]

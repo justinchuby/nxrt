@@ -804,6 +804,11 @@ residuals and dense SwiGLU for a non-routed layer.
 `import_step3p7_routed_block_checkpoint` uses the same inputs and feedback
 for a routed layer, combining expert routing, ordered expert execution, and
 the shared FFN before the second residual.
+`import_step3p7_decoder_checkpoint` combines the main decoder stack and
+vocabulary readout. Feed the embedding graph's Float32 `inputs_embeds`,
+`position_ids`, and each layer's prior KV. For the published 45-layer model,
+set `ImportOptions.graph_limits.max_nodes` to at least 600,000 to allow the
+unrolled expert dispatch. The optional proposal layers are not imported.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as
