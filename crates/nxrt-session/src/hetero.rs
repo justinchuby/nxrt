@@ -3963,12 +3963,20 @@ impl HostRegionOffers {
             .with_cost_model(model)
             .with_control(control);
         let constraints = planner.host_cover_constraints(&self.source)?;
+        let reserved_whole_owners = if allow_split {
+            BTreeSet::new()
+        } else {
+            self.candidates
+                .iter()
+                .map(|candidate| candidate.ep)
+                .collect()
+        };
         self.search_with_recovery(
             &planner,
             &constraints,
             HostCoverSearchPolicy {
                 allow_split,
-                reserved_whole_owners: &BTreeSet::new(),
+                reserved_whole_owners: &reserved_whole_owners,
                 priority_only: false,
             },
             retry_partial_pins.then_some(|_, _: &[NodeId]| true),
