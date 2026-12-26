@@ -372,11 +372,12 @@ model names carry no scheduling information.
 ```
 
 The [axis proof](../../crates/nxrt-ir/src/state/projection/hidden.rs)
-traces each hidden input back to a public FP32 tensor. A context follows
+traces each hidden input back to a public FP32 tensor or an integer index tensor. A context follows
 its already proven query through a head merge (transpose `[0,2,1,3]`,
 reshape `[0,0,H*Dv]`). Constant matrix projections, equal-shape Add/Mul,
-fixed feature biases or scales, Relu, Sigmoid and Tanh preserve the batch
-and time axes. Residual paths must agree on the same source. Stale output
+fixed feature biases or scales, last-axis RMSNormalization and LayerNormalization,
+and pointwise activations (Relu, Sigmoid, Tanh, Swish, Gelu) preserve the
+batch and time axes. Residual paths must agree on the same source. Stale output
 annotations alone cannot prove those axes. Native admission requires
 proven geometry even when execution uses the tensor path.
 
@@ -1540,9 +1541,10 @@ hidden [B,T,I] ─── Gemm-29 ─── optional Add ─── [B,T,H*D]
 ```
 
 Each projection takes a rank-three FP32 tensor with fixed feature width.
-It can come from a public input or a [proven earlier computation](#dependent-paged-histories). The recognizer checks both stored matrix orientations, an optional
-vector bias, the immutable split vector, axis order and symbolic identity.
-Batch and row count therefore come from the actual hidden input. The
+It can come from a public input or a [proven earlier computation](#dependent-paged-histories).
+The recognizer checks both stored matrix orientations, an optional vector
+bias, the immutable split vector, axis order and symbolic identity.
+Batch and row count therefore come from the original input. The
 runtime can reject an oversized append before running Gemm. A change to
 the permutation or an overridable split vector invalidates the proof even
 if the graph retains the original shape annotations. The standard path
@@ -1563,6 +1565,33 @@ after appending T rows to P cached rows, the mask ends in P+T. For causal
 self-attention supply true at key j when j ≤ P+i for query i. The
 [executable example](../../crates/nxrt-mobius/src/state/tests/projection.rs)
 uses two batches, multiple query heads and different K/V widths.
+
+#### Embedded index inputs
+
+An immutable FP32 table of shape `[N,I]` and public Int32 or Int64 indices
+of shape `[B,T]` give an ordinary axis-zero Gather of shape `[B,T,I]`.
+The plan checks these axes without reading the table or the indices.
+The tensor program still performs the lookup and validates index values.
+
+```text
+indices ─► Gather ─► RMSNormalization ─► Q/K/V ─► KVAppend + KVAttention
+              ▲                                         │
+         tied table                     output projection + residual
+              │                                         │
+              └──► logits projection ◄── feed-forward + residual
+```
+
+Use the bound KV plan to decide whether every write and query has batch
+one and length one. A single write with two queries needs the wider path,
+as does a two-row write with one query. Neither the rank of an index input
+nor an unrelated scalar output selector decides the dispatch.
+
+The [Native CPU fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)
+reloads three blocks with a tied table, normalization, gated feed-forward
+layers and explicit causal masks. It compares paged and dense outputs and
+all histories for both integer types. Lowering to tensor feedback and
+recognizing it again yields the same logical operations. Changing the
+Gather or normalization axis invalidates this proof on both paths.
 
 #### Paged execution with tensor producers
 

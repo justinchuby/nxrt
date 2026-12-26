@@ -53,13 +53,6 @@ impl TensorStage {
         })
     }
 
-    pub(super) fn feed_names(&self) -> impl Iterator<Item = &str> {
-        self.inputs.iter().filter_map(|(_, op)| match op {
-            KvRowOperand::Feed(name) => Some(name.as_str()),
-            _ => None,
-        })
-    }
-
     pub(super) fn run<'a>(
         &mut self,
         resolve: impl Fn(&KvRowOperand) -> &'a Tensor,
