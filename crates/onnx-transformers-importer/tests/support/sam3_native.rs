@@ -4,7 +4,6 @@ use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
-use onnx_transformers_importer::import_sam3_tracker_frame_bank_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_guided_masks_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_memory_attention_checkpoint;
@@ -13,6 +12,10 @@ use onnx_transformers_importer::import_sam3_tracker_memory_entry_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_memory_mask_checkpoint;
 use onnx_transformers_importer::{
     Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
+};
+use onnx_transformers_importer::{
+    Sam3TrackerStoredFrame, import_sam3_tracker_frame_bank_checkpoint,
+    import_sam3_tracker_frame_selector,
 };
 use onnx_transformers_importer::{
     import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
@@ -2271,7 +2274,12 @@ fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
         )
         .unwrap()
     };
-    let mut step = |prior: &StateValue, write: i64, read: &[i64], offsets: &[i64], value: f32| {
+    let mut step = |prior: &StateValue,
+                    write: i64,
+                    read: &[i64],
+                    offsets: &[i64],
+                    pointer_slots: &[i64],
+                    value: f32| {
         let features = Tensor::from_raw(
             DataType::BFloat16,
             vec![2, 1, 2],
@@ -2285,6 +2293,7 @@ fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
                 &[
                     ("write_slot", &indices(&[write])),
                     ("read_slots", &indices(read)),
+                    ("read_pointer_slots", &indices(pointer_slots)),
                     ("relative_offsets", &indices(offsets)),
                     ("frame_features", &features),
                     ("frame_positions", &positions),
@@ -2294,10 +2303,11 @@ fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
             )
             .unwrap()
     };
-    let first = step(&seed, 1, &[], &[], 7.);
+    let first = step(&seed, 1, &[], &[], &[], 7.);
     assert_eq!(first.tensor("memory_features").unwrap().shape, [0, 2, 1, 2]);
     let parent = first.state("next_frames").unwrap().clone();
-    let second = step(&parent, 1, &[1], &[0], 9.);
+    let second = step(&parent, 1, &[1], &[0], &[], 9.);
+    assert_eq!(second.tensor("frame_pointers").unwrap().shape, [0, 1, 4]);
     assert_eq!(
         second.tensor("memory_features").unwrap().as_bytes(),
         half::bf16::from_f32(7.).to_le_bytes().repeat(4)
@@ -2306,7 +2316,7 @@ fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
         second.tensor("memory_positions").unwrap().to_vec_f32(),
         [107., 193., 100., 201.]
     );
-    let branch = step(&parent, 0, &[1], &[2], 3.);
+    let branch = step(&parent, 0, &[1], &[2], &[1], 3.);
     assert_eq!(
         branch.tensor("frame_pointers").unwrap().to_vec_f32(),
         [7., 2., 3., 4.]
@@ -2316,7 +2326,7 @@ fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
         [17., 13., 10., 21.]
     );
     let child = second.state("next_frames").unwrap().clone();
-    let third = step(&child, 0, &[1], &[1], 4.);
+    let third = step(&child, 0, &[1], &[1], &[1], 4.);
     assert_eq!(
         third.tensor("frame_pointers").unwrap().to_vec_f32(),
         [9., 2., 3., 4.]
@@ -2325,6 +2335,54 @@ fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
         third.tensor("memory_positions").unwrap().to_vec_f32(),
         [10., -7., 1., 3.]
     );
+}
+
+#[test]
+fn sam3_tracker_video_selects_spatial_and_pointer_history_independently() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("config.json"),
+        json!({
+            "model_type":"sam3_tracker_video",
+            "max_cond_frame_num":3,
+            "num_maskmem":5,
+            "max_object_pointers_in_encoder":4
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let selector =
+        import_sam3_tracker_frame_selector(root.path(), ImportOptions::default()).unwrap();
+    let frame = |frame, slot| Sam3TrackerStoredFrame { frame, slot };
+    let conditioning = [
+        frame(8, 80),
+        frame(2, 20),
+        frame(6, 60),
+        frame(4, 40),
+        frame(9, 90),
+    ];
+    let tracked = [frame(1, 11), frame(3, 31), frame(2, 21), frame(7, 71)];
+    let forward = selector
+        .select(5, false, None, &conditioning, &tracked)
+        .unwrap();
+    assert_eq!(forward.read_slots, [40, 60, 80, 11, 21, 31]);
+    assert_eq!(forward.relative_offsets, [0, 0, 0, 4, 3, 2]);
+    assert_eq!(forward.read_pointer_slots, [20, 40, 31, 21]);
+    assert_eq!(
+        forward.normalized_temporal_offsets.unwrap(),
+        [1., 1. / 3., 2. / 3., 1.]
+    );
+    let reverse = selector
+        .select(5, true, 10.try_into().ok(), &conditioning, &tracked)
+        .unwrap();
+    assert_eq!(reverse.read_slots, [40, 60, 80, 90, 71]);
+    assert_eq!(reverse.relative_offsets, [0, 0, 0, 4, 2]);
+    assert_eq!(reverse.read_pointer_slots, [80, 60, 90, 71]);
+    assert_eq!(
+        reverse.normalized_temporal_offsets.unwrap(),
+        [1., 1. / 3., 4. / 3., 2. / 3.]
+    );
+    assert!(selector.select(5, false, None, &[], &tracked).is_err());
 }
 
 #[test]

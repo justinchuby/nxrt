@@ -29,7 +29,7 @@ pub struct ImportedSam3TrackerFrameBank {
 
 /// Import an indexed Tracker Video memory bank with an explicit TensorBundle
 /// seed. The caller owns frame-to-slot mapping and may read only initialized
-/// slots. Supply nonnegative `read_slots` and a single `write_slot`, all below
+/// slots. Supply nonnegative `read_slots`, `read_pointer_slots`, and a single `write_slot`, all below
 /// capacity. `relative_offsets` are zero for conditioning frames and otherwise
 /// in `1..temporal_rows`. Reads use the parent state, even at the write slot.
 pub fn import_sam3_tracker_frame_bank_checkpoint(

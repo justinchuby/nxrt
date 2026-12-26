@@ -33,11 +33,16 @@ pub use scoring::{ImportedSam3QueryScoring, import_sam3_query_scoring_checkpoint
 mod tower;
 mod tracker_decoder;
 mod tracker_frame_bank;
+mod tracker_frame_selection;
 mod tracker_memory;
 mod tracker_memory_attention;
 mod tracker_pointers;
 pub use tracker_frame_bank::{
     ImportedSam3TrackerFrameBank, import_sam3_tracker_frame_bank_checkpoint,
+};
+pub use tracker_frame_selection::{
+    Sam3TrackerFrameSelection, Sam3TrackerFrameSelector, Sam3TrackerStoredFrame,
+    import_sam3_tracker_frame_selector,
 };
 mod tracker_prompts;
 
