@@ -15,9 +15,11 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 mod encoder;
+mod text;
 pub use encoder::{
     import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
 };
+pub use text::import_voxtral_realtime_text_checkpoint;
 
 const STEM_KEYS: [&str; 4] = ["conv1.weight", "conv1.bias", "conv2.weight", "conv2.bias"];
 

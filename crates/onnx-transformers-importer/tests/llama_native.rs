@@ -28,6 +28,8 @@ use std::{
 mod learned_decoder;
 #[path = "support/qwen3_5_native.rs"]
 mod qwen3_5;
+#[path = "support/voxtral_realtime_text_native.rs"]
+mod voxtral_realtime_text;
 
 #[path = "support/gptj_native.rs"]
 mod gptj;

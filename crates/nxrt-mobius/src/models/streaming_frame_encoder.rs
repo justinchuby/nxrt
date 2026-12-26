@@ -46,12 +46,19 @@ impl StreamingFrameEncoder<'_> {
             vec![batch, frames, hidden.into()],
         )?;
         let positions = graph.input("position_ids", DataType::Int64, vec![batch, frames])?;
-        let (y, feedback) = self.forward(&mut graph, x, &positions, window)?;
+        let (y, feedback) = self.forward(
+            &mut graph,
+            x,
+            &positions,
+            window,
+            "audio_attention",
+            |_, _, x| Ok(x),
+        )?;
         graph.output("audio_hidden_states", &y)?;
         bind_frame_feedback(&mut graph, feedback)?;
         graph.finish_component()
     }
-    fn geometry(&self) -> Result<(usize, NonZeroUsize)> {
+    pub(super) fn geometry(&self) -> Result<(usize, NonZeroUsize)> {
         let Self {
             attention,
             rotary,
@@ -97,12 +104,14 @@ impl StreamingFrameEncoder<'_> {
         Ok((hidden, window))
     }
 
-    fn forward(
+    pub(super) fn forward(
         &self,
         graph: &mut GraphBuilder,
         mut x: Value,
         positions: &Value,
         window: NonZeroUsize,
+        state_group: &str,
+        mut adjust_ffn: impl FnMut(usize, &mut OpBuilder<'_>, Value) -> Result<Value>,
     ) -> Result<(Value, FrameFeedback)> {
         let Self {
             attention,
@@ -125,7 +134,7 @@ impl StreamingFrameEncoder<'_> {
         let mut feedback = Vec::with_capacity(layers.len());
         for (i, layer) in layers.iter().enumerate() {
             let past = graph.local_kv_input(
-                &format!("audio_attention.{i}"),
+                &format!("{state_group}.{i}"),
                 i,
                 KvSpec {
                     batch,
@@ -157,6 +166,7 @@ impl StreamingFrameEncoder<'_> {
                 let a = op.cast(&a, dtype)?;
                 let residual = op.add(&x, &a)?;
                 let ffn = normalize(op, &residual, &layer.ffn_norm)?;
+                let ffn = adjust_ffn(i, op, ffn)?;
                 let ffn = layer.ffn.forward(op, ffn)?;
                 Ok((op.add(&residual, &ffn)?, next))
             })?;
@@ -167,7 +177,7 @@ impl StreamingFrameEncoder<'_> {
     }
 }
 
-fn bind_frame_feedback(graph: &mut GraphBuilder, feedback: FrameFeedback) -> Result<()> {
+pub(super) fn bind_frame_feedback(graph: &mut GraphBuilder, feedback: FrameFeedback) -> Result<()> {
     for (past, next) in feedback {
         graph.kv_output(&past, &next)?;
     }
@@ -214,7 +224,14 @@ pub fn build_streaming_audio_encoder(
         )?;
         op.onnx("Unsqueeze", &[(&positions).into(), Input::Ints(&[0])], &[])?
     };
-    let (x, frame_feedback) = encoder.forward(&mut graph, frames, &positions, window)?;
+    let (x, frame_feedback) = encoder.forward(
+        &mut graph,
+        frames,
+        &positions,
+        window,
+        "audio_attention",
+        |_, _, x| Ok(x),
+    )?;
     let op = &mut graph.ops();
     let groups = op.reshape_to(&x, &[0, -1, merged])?;
     let y = projector.forward(op, groups)?;
