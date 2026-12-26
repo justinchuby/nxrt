@@ -438,3 +438,6 @@ mod weights;
 
 #[path = "slots/workflow.rs"]
 mod workflow;
+
+#[path = "slots/chunk.rs"]
+mod chunk;

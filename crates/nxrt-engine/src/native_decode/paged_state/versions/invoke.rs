@@ -30,6 +30,11 @@ fn check(cache: &PagedKvCache, h: KvHistory) -> anyhow::Result<()> {
 }
 
 impl KvRowStore for PagedKvStore {
+    fn supports_import_prefixes(&self) -> bool {
+        // Import admits only a complete, untrimmed FP32 history.
+        true
+    }
+
     fn import(&self, history: KvHistory, tensors: &[Tensor; 2]) -> Result<Box<dyn StoredKv>> {
         let mut loan = self.borrow().map_err(failure)?;
         let cache = loan.cache();
@@ -171,7 +176,7 @@ mod tests {
             max_inline_bytes: 0,
         });
         let a = g.kv_state_input("history")?;
-        let shape = vec![1.into(), 1.into(), 1.into(), 2.into()];
+        let shape = vec![1.into(), 1.into(), g.symbol("rows")?, 2.into()];
         let k = g.input("k", DataType::Float32, shape.clone())?;
         let v = g.input("v", DataType::Float32, shape.clone())?;
         let q = g.input("q", DataType::Float32, shape)?;
@@ -203,6 +208,47 @@ mod tests {
         ))
     }
 
+    fn evict_private_page(store: &PagedKvStore) -> anyhow::Result<()> {
+        let mut loan = store.borrow()?;
+        let cache = loan.cache();
+        let seq = cache
+            .page_table
+            .sequences
+            .keys()
+            .copied()
+            .find(|&s| cache.page_table.sequence_len(s) == Some(3))
+            .unwrap();
+        cache.apply_sliding_window(seq, 1)?;
+        assert_eq!(cache.retained_range(seq)?, 2..3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_page_invalidates_an_interior_chunk_cut() -> anyhow::Result<()> {
+        let (store, mut program) = writer("history")?;
+        let head = StateSlots::start(&[("history", program.session().empty("history")?)])?;
+        let base = head.version()?;
+        let x = Tensor::from_f32(&[1, 1, 3, 2], &[1., 2., 3., 4., 5., 6.])?;
+        let feeds = [("k", &x), ("v", &x), ("q", &x)];
+        let chunk = program.stage_kv_chunk(head.reserve(&base)?, &feeds)?;
+        evict_private_page(&store)?;
+        let error = chunk.publish(2.try_into()?).err().unwrap();
+        assert!(
+            matches!(&error, SessionError::SlotRecoveryFailed { slot, step: 1, rows: 2, .. } if slot == "history"),
+            "{error}"
+        );
+        assert_eq!(head.version()?, base);
+        assert_eq!(store.live_page_counts()?, (0, 0));
+        let cut = program
+            .stage_kv_chunk(head.reserve(&base)?, &feeds)?
+            .publish(2.try_into()?)?;
+        assert_eq!(
+            cut.get().get("history")?.export()?[0].to_vec_f32(),
+            [1., 2., 3., 4.]
+        );
+        Ok(())
+    }
+
     #[test]
     fn evicted_prefix_aborts_the_entire_recovery_after_the_first_fork() -> anyhow::Result<()> {
         let (left, mut a) = writer("a")?;
@@ -232,19 +278,7 @@ mod tests {
 
         // Inject a lost page after planning. Only the unpublished sequence
         // is damaged. Its cursor still covers the requested cut.
-        {
-            let mut loan = right.borrow()?;
-            let cache = loan.cache();
-            let seq = cache
-                .page_table
-                .sequences
-                .keys()
-                .copied()
-                .find(|&s| cache.page_table.sequence_len(s) == Some(3))
-                .unwrap();
-            cache.apply_sliding_window(seq, 1)?;
-            assert_eq!(cache.retained_range(seq)?, 2..3);
-        }
+        evict_private_page(&right)?;
         let error = attempt
             .publish(cut)
             .err()

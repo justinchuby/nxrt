@@ -55,6 +55,28 @@ impl KvPlan {
         self.effects.source_operations()
     }
 
+    /// Exact appends whose two row operands are public feeds. A prefix of
+    /// the new rows depends only on the corresponding input rows. This says
+    /// nothing about a reader's outputs, which may see the entire append.
+    pub fn direct_appends(&self) -> impl Iterator<Item = (KvSource, KvSource, [&str; 2])> {
+        self.source_operations().filter_map(|op| {
+            let KvOp::Update {
+                write: KvWrite::Append,
+                past,
+                next,
+                step: [k, v],
+            } = op
+            else {
+                return None;
+            };
+            let feed = |id| match &self.ports[&id].source {
+                Source::Feed(name, _) => Some(name.as_str()),
+                _ => None,
+            };
+            Some((past, next, [feed(k)?, feed(v)?]))
+        })
+    }
+
     pub(super) fn source(&self, id: StateValueId) -> KvSource {
         self.effects.source(id)
     }

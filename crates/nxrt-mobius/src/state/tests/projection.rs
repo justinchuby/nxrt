@@ -71,6 +71,9 @@ fn feedback(g: &Graph) -> KvBinding {
 fn projected_attention_guards_hidden_rows_across_reload_and_session_handoff() -> Result<()> {
     let portable = graph()?;
     let binding = feedback(&portable);
+    // Proving a full append does not make the hidden vector a K/V row feed.
+    let plan = recognize_kv(&portable, &[binding]).unwrap();
+    assert_eq!(plan.direct_appends().count(), 0);
     let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&portable)).unwrap();
     let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
     let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);

@@ -196,14 +196,7 @@ impl SlotTrajectory {
                 *tip = match method {
                     SlotRecovery::Retained => source.clone(),
                     SlotRecovery::ExactPrefix { rows } => {
-                        source.fork_prefix(rows).map_err(|source| {
-                            crate::SessionError::SlotRecoveryFailed {
-                                slot: slot.to_string(),
-                                step: step.get(),
-                                rows,
-                                source: Box::new(source),
-                            }
-                        })?
+                        source.recover_prefix(slot, step, rows)?
                     }
                 };
             }

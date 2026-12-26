@@ -329,6 +329,15 @@ fn portable_recognition_is_structural_and_never_rewrites_on_miss() -> Result<()>
         .set_name(Some("unrelated".into()));
     let plan = recognize_kv(&g, &[binding]).unwrap();
     assert_eq!(plan.operations().len(), 6);
+    // Both branches are direct appends. Only the second is published.
+    let direct = plan.direct_appends().collect::<Vec<_>>();
+    assert_eq!(direct.len(), 2);
+    assert!(direct.iter().any(|(_, _, inputs)| *inputs == ["ka", "va"]));
+    assert!(direct.contains(&(
+        nxrt_ir::state::KvSource::Tensors(binding.past),
+        nxrt_ir::state::KvSource::Tensors(binding.present.unwrap()),
+        ["kb", "vb"],
+    )));
     let mut swapped = binding;
     swapped.present.as_mut().unwrap().swap(0, 1);
     assert!(recognize_kv(&g, &[swapped]).is_none());
