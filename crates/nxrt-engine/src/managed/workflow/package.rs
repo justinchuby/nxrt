@@ -20,6 +20,107 @@ pub struct ManagedLoadOptions {
     pub owners: BTreeMap<String, KvOwner>,
 }
 
+impl ManagedLoadOptions {
+    /// Construct an independent Native Host owner over the deployment's
+    /// shared authority. Mapped sources, tensor allocations and processor
+    /// work all use this same governor.
+    fn native_host(
+        config: &crate::EngineConfig,
+        provider: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        capacity: NonZeroUsize,
+    ) -> Result<(Self, crate::EngineResourceGovernor)> {
+        use crate::{DeviceCompatibilityDomain, DevicePolicy, NativeDecodeDevice};
+        ensure!(
+            config.decode_backend == crate::EngineDecodeBackend::Native
+                && matches!(config.native_device, None | Some(NativeDecodeDevice::Cpu))
+                && matches!(config.device_policy, DevicePolicy::Auto | DevicePolicy::Cpu)
+                && config.host_placement.is_none()
+                && config.host_prefill.is_none()
+                && config.prefill_load.is_none()
+                && config.fixed_pipeline.is_none(),
+            "managed Host execution needs Native CPU placement without a separate prefill or fixed pipeline, select CPU"
+        );
+        ensure!(
+            config.package_variant.is_none()
+                && config.startup_lora.is_empty()
+                && config.mmproj.is_none()
+                && config.native_state_files != crate::NativeStateFilePolicy::Required
+                && matches!(config.speculative_mode, crate::SpeculativeMode::None)
+                && config.draft_model.is_none()
+                && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null),
+            "managed Host execution requires a self-contained default workflow without adapters, state files, draft models or external KV, remove these deployment options"
+        );
+        let domain = DeviceCompatibilityDomain::Host;
+        crate::engine::validate_shared_authority_limit(
+            provider.as_ref(),
+            &domain,
+            config.limits.vram_limit,
+        )?;
+        // Actual external backing is charged at mapping admission, once per file.
+        let governor = crate::engine::component_governor(
+            config,
+            None,
+            0,
+            0,
+            None,
+            provider.as_ref(),
+            &domain,
+            None,
+        )?;
+        let cpu = Arc::new(
+            nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+                governor.managed_cpu_memory_resources(Default::default())?,
+            )?,
+        );
+        let allocator = HostTensorAllocator::new(cpu.clone())?;
+        let scope = crate::ProcessorAllocationScope::host(
+            Arc::new(governor.memory().clone()),
+            &governor.process_memory_manager(),
+            allocator.clone(),
+        )?;
+        Ok((
+            Self {
+                providers: ExecutionProviderOrder::new(cpu),
+                allocator,
+                scope,
+                limits: config.onnx_load_limits,
+                mapping_admission: Some(governor.mapping_admission()),
+                capacity: config.context_limit.map_or(capacity, |n| n.min(capacity)),
+                owners: Default::default(),
+            },
+            governor,
+        ))
+    }
+}
+
+impl crate::Engine {
+    /// Open a managed Native CPU entrypoint for ordinary workflow execution
+    /// and generation. The caller chooses the maximum logical slot capacity.
+    pub fn from_workflow_package(
+        root: &Path,
+        entrypoint: Option<&str>,
+        config: &crate::EngineConfig,
+        capacity: NonZeroUsize,
+        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+    ) -> Result<Self> {
+        let (options, governor) = ManagedLoadOptions::native_host(config, authority, capacity)?;
+        let limit = options.capacity;
+        let program = ManagedWorkflow::load(root, entrypoint, options, Driver::Engine)?;
+        for (id, (init, _)) in &program.graphs.slots {
+            ensure!(
+                *init == SlotInitializer::Empty,
+                "slot {id} requires external initialization, use ManagedWorkflow::start"
+            );
+        }
+        let mut runtime = program.plan.worker();
+        runtime.bind_managed_backend(ManagedBackend {
+            program,
+            histories: Default::default(),
+        });
+        Self::from_workflow(runtime, governor, Some(limit)).map(|engine| *engine)
+    }
+}
+
 impl ManagedWorkflow {
     /// Open the root program (None) or one named additional workflow.
     /// All graph files and external backing must remain immutable while in use.
@@ -28,18 +129,19 @@ impl ManagedWorkflow {
         entrypoint: Option<&str>,
         options: ManagedLoadOptions,
     ) -> Result<Self> {
+        Self::load(root, entrypoint, options, Driver::Explicit)
+    }
+
+    fn load(
+        root: &Path,
+        entrypoint: Option<&str>,
+        mut options: ManagedLoadOptions,
+        driver: Driver,
+    ) -> Result<Self> {
         let (assets, root_source) =
             PipelineAssets::load_entrypoint(root, entrypoint, &options.limits).with_context(
                 || format!("load workflow {entrypoint:?} under '{}'", root.display()),
             )?;
-        Self::bind_package(assets, root_source, options)
-    }
-
-    pub(crate) fn bind_package(
-        assets: PipelineAssets,
-        root_source: nxrt_loader::PackageRoot,
-        mut options: ManagedLoadOptions,
-    ) -> Result<Self> {
         let directory = &assets.directory;
         let metadata = directory
             .metadata
@@ -50,9 +152,9 @@ impl ManagedWorkflow {
                 && metadata.preprocessing.is_none()
                 && metadata.speculative.is_none()
                 && metadata.hardware_requirements.is_none(),
-            "this graph-only entrypoint cannot admit adapters, preprocessing, speculative drivers or hardware requirements, select a compatible runtime"
+            "this managed entrypoint cannot admit adapters, preprocessing, speculative drivers or hardware requirements, select a compatible runtime"
         );
-        let (w, compiled) = Self::prepare(directory.spec.root_workflow())?;
+        let (w, compiled) = Self::prepare(directory.spec.root_workflow(), driver)?;
         let slots = compiled.state_plan().opaque_slots();
         ensure!(
             !slots.groups().is_empty(),

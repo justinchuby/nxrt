@@ -8,6 +8,7 @@ use super::*;
 pub(super) struct ControlledWorkflowHost<'a, 'b> {
     pub(super) inner: &'a mut Option<&'b mut dyn WorkflowNodeHost>,
     pub(super) control: &'a GenerationControl,
+    pub(super) invocations: Option<&'a mut dyn WorkflowNodeHost>,
 }
 
 impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
@@ -42,6 +43,10 @@ impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
         self.inner
             .as_deref()
             .is_some_and(|host| host.hosts_invocation(component, inputs, outputs))
+            || self
+                .invocations
+                .as_deref()
+                .is_some_and(|host| host.hosts_invocation(component, inputs, outputs))
     }
 
     fn validate_generation_tokens(
@@ -129,6 +134,9 @@ impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
     }
 
     fn commit_participants(&mut self) {
+        if let Some(graphs) = self.invocations.as_deref_mut() {
+            graphs.commit_participants();
+        }
         if let Some(host) = self.inner.as_deref_mut() {
             host.commit_participants();
         }
@@ -166,6 +174,11 @@ impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
     }
 
     fn execute_contract_node(&mut self, request: WorkflowNodeRequest<'_>) -> anyhow::Result<bool> {
+        if let Some(graphs) = self.invocations.as_deref_mut()
+            && graphs.hosts_invocation(request.component, request.inputs, request.outputs)
+        {
+            return graphs.execute_contract_node(request);
+        }
         match self.inner.as_deref_mut() {
             Some(host) => host.execute_contract_node(request),
             None => Ok(false),

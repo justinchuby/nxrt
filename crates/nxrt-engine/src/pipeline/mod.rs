@@ -1953,6 +1953,14 @@ impl WorkflowRuntime {
         authority: nxrt_memory_governor::MemoryAuthorityId,
         manager: &nxrt_memory_governor::ProcessMemoryManager,
     ) -> anyhow::Result<Option<nxrt_session::HostTensorAllocator>> {
+        if let Some(backend) = &self.backend.managed {
+            return Ok(Some(
+                backend
+                    .try_borrow()
+                    .context("cannot configure allocations during an active managed turn")?
+                    .allocator(),
+            ));
+        }
         self.backend.native_components.as_ref()
             .context("Native workflow processor payloads require loaded Native components; reload the package with its declared Native backend")?
             .borrow().host_tensor_allocator(authority, manager)
@@ -2130,11 +2138,20 @@ impl WorkflowRuntime {
         self.worker.session_leases.borrow().contains(session_id)
     }
 
+    fn require_tensor_checkpoint(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.backend.managed.is_none(),
+            "tensor checkpoints cannot capture or restore opaque slots, use ManagedWorkflow::fork for explicit branches"
+        );
+        Ok(())
+    }
+
     fn capture_committed_maps(
         &self,
         session_id: &str,
         scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<CommittedWorkflowSessionState> {
+        self.require_tensor_checkpoint()?;
         anyhow::ensure!(
             !self.session_has_active_turn(session_id),
             "cannot capture workflow session '{session_id}' during an active turn; wait for commit or abort"
@@ -2271,6 +2288,7 @@ impl WorkflowRuntime {
         session_id: &str,
         snapshot: WorkflowSessionSnapshot,
     ) -> anyhow::Result<()> {
+        self.require_tensor_checkpoint()?;
         self.require_session_idle(session_id)?;
         anyhow::ensure!(
             !self
@@ -2473,6 +2491,12 @@ impl WorkflowRuntime {
         Ok(())
     }
     fn clear_committed_session_data(&self, session_id: &str) -> anyhow::Result<()> {
+        if let Some(backend) = &self.backend.managed {
+            backend
+                .try_borrow_mut()
+                .context("cannot clear managed history during a turn, wait for completion")?
+                .forget(session_id);
+        }
         if let Some(components) = self.backend.native_components.as_ref() {
             components.borrow_mut().forget_semantic_owner(session_id)?;
         }
@@ -2856,6 +2880,7 @@ impl WorkflowRuntime {
         &self,
         session_id: &str,
     ) -> anyhow::Result<WorkflowSessionCheckpoint> {
+        self.require_tensor_checkpoint()?;
         let encoder_epoch = (self.plan.decode_backend == crate::EngineDecodeBackend::Native
             && self.has_session_encoder_source())
             .then(|| {
@@ -2943,6 +2968,7 @@ impl WorkflowRuntime {
         session_id: &str,
         checkpoint: &WorkflowSessionCheckpoint,
     ) -> anyhow::Result<()> {
+        self.require_tensor_checkpoint()?;
         self.require_session_idle(session_id)?;
         if !self.plan.workflow.manifest.session_input_cells.is_empty()
             || !checkpoint

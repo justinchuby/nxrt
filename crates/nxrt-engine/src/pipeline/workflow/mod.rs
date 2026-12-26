@@ -914,15 +914,35 @@ impl<'a> WorkflowExecutionPlan<'a> {
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         let control = self.generation_control.clone();
         let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
-        if let Some(control) = control.as_ref() {
-            let mut controlled = ControlledWorkflowHost {
-                inner: host,
-                control,
-            };
-            self.execute_controlled_pass(&mut Some(&mut controlled), before_commit)
-        } else {
-            self.execute_controlled_pass(host, before_commit)
+        let engine = self.engine;
+        if control.is_none() && engine.backend.managed.is_none() {
+            return self.execute_controlled_pass(host, before_commit);
         }
+        let mut backend = engine
+            .backend
+            .managed
+            .as_ref()
+            .map(|b| b.try_borrow_mut())
+            .transpose()
+            .context(
+                "managed components are executing another turn, wait before reusing the worker",
+            )?;
+        let mut graphs = if let Some(owner) = backend.as_mut() {
+            anyhow::ensure!(
+                self.request_count == 1,
+                "opaque slots require one request per turn, submit each sequence separately"
+            );
+            Some(owner.turn(self.session_id.as_deref())?)
+        } else {
+            None
+        };
+        let control = control.unwrap_or_default();
+        let mut controlled = ControlledWorkflowHost {
+            inner: host,
+            control: &control,
+            invocations: graphs.as_mut().map(|g| g as &mut dyn WorkflowNodeHost),
+        };
+        self.execute_controlled_pass(&mut Some(&mut controlled), before_commit)
     }
 
     fn execute_controlled_pass(

@@ -86,6 +86,10 @@ pub struct PackageFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer: Option<TokenizerFacts>,
 
+    /// Optional package-relative Jinja asset for application prompt rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_template: Option<String>,
+
     /// Explicit fill-in-the-middle control roles and extra-context serialization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infill: Option<InfillSpec>,
@@ -337,10 +341,6 @@ pub struct TaskProfile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, String>,
 
-    /// Token-at-a-time chat profile. Output role "logits" is declared in outputs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chat: Option<ChatSpec>,
-
     /// Pooling applied to a sequence-valued output, when the task needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pooling: Option<PoolingSpec>,
@@ -373,22 +373,6 @@ pub struct TaskProfile {
     /// without failing deserialization on older readers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config: BTreeMap<String, serde_json::Value>,
-}
-
-/// Chat v1 advances the same state for every prompt and generated token.
-/// The template contains any special-token spellings and is a package asset.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ChatSpec {
-    /// Omit to use the root workflow.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow: Option<String>,
-    pub template: String,
-    /// Workflow input id, independent of its application-facing alias.
-    pub token_input: String,
-    /// Allow committed incremental text delivery in addition to whole replies.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub streaming: bool,
 }
 
 /// Model-authored query/document image positions. Each name references an
