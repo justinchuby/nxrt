@@ -1,6 +1,6 @@
 use super::audio_reference::{Rows, filter, transpose};
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_hifi_gan_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -209,8 +209,7 @@ fn hifi_gan_matches_dilated_branches_and_exact_upsample_geometry() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             assert_eq!(session.outputs()[0].name, "waveform");
@@ -355,8 +354,7 @@ fn fastspeech2_hifi_gan_uses_family_defaults_and_admits_the_paired_namespace() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.graph.clone(), model.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             let actual = session.run(&[("spectrogram", &input)]).unwrap();

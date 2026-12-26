@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_lightglue_assignment_checkpoint};
 use serde_json::json;
 use std::sync::Arc;
@@ -60,8 +60,7 @@ fn lightglue_assignment_respects_reciprocity_and_empty_masked_pairs() {
     );
     let mut session = InferenceSession::builder()
         .model_graph(imported.graph, imported.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let pair = [1., 0., 0., 1., 0., 1., 1., 0.];

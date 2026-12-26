@@ -55,7 +55,15 @@ pub struct CurrentOpset {
 /// Convert a private copy of `source` as [`require_current_opset`] does.
 /// `None` means `source` already executes at the current opset.
 pub fn current_opset(source: &Graph) -> std::result::Result<Option<CurrentOpset>, ConvertError> {
-    let domain = OpsetDomain::Standard;
+    current_domain(source, OpsetDomain::Standard)
+}
+
+/// Prepare one domain for a private region, including the origin of each
+/// adapter node. Providers choose which domains their compiler requires.
+pub fn current_domain(
+    source: &Graph,
+    domain: OpsetDomain,
+) -> std::result::Result<Option<CurrentOpset>, ConvertError> {
     if !has_opset_domain_nodes(source, domain) {
         return Ok(None);
     }

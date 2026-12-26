@@ -9,20 +9,17 @@
 //! encodes it to ONNX bytes, and runs it through the production
 //! `nxrt-session` pipeline TWO ways:
 //!
-//! * `optimization="none"` — the unfused reference (standalone `Mul`, `Div`,
+//! * `CpuExecutionProvider::unfused()` — the reference (standalone `Mul`, `Div`,
 //!   `Erf`, `Add` kernels);
-//! * `optimization="all"` — the full device-independent pipeline, which fuses
+//! * the default CPU pipeline, which fuses
 //!   the five ops into a single `com.microsoft::Gelu` node backed by the CPU
 //!   kernel.
 //!
 //! We assert the two outputs are numerically identical (both paths route
 //! through the SAME `erf` helper, so this is byte-identical, bounded by a tight
 //! `1e-6` atol), that the fused output matches an independent hand computation,
-//! AND that the `"all"` graph really fused: exactly one `Gelu` node and zero
+//! AND that the default CPU graph really fused: exactly one `Gelu` node and zero
 //! surviving standalone `Erf`/`Div`/`Add`/`Mul` for the region.
-//!
-//! Nothing here special-cases any model: the graph is a generic fixture and
-//! `"optimization"` is a generic, model-agnostic option.
 
 use std::f64::consts::SQRT_2;
 
@@ -118,7 +115,7 @@ fn reference_gelu(x: f32) -> f32 {
 }
 
 /// End-to-end: the fused `"all"` output equals the unfused `"none"` output and a
-/// hand-computed GELU, and the `"all"` graph collapsed the decomposition into a
+/// hand-computed GELU, and the default CPU graph collapsed the decomposition into a
 /// single `Gelu` node.
 #[test]
 fn gelu_parity_and_fusion_fires() {
@@ -130,7 +127,7 @@ fn gelu_parity_and_fusion_fires() {
     // (a) Unfused reference: Mul + Div + Erf + Add + Mul standalone kernels.
     let mut unfused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .expect("build unfused session");
     let unfused_out = unfused.run(&[("X", &x)]).expect("run unfused");
@@ -138,7 +135,6 @@ fn gelu_parity_and_fusion_fires() {
     // (b) Fused: the full pipeline emits a single Gelu.
     let mut fused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "all")
         .build()
         .expect("build fused session");
 

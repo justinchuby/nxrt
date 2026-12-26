@@ -90,7 +90,7 @@ impl CpuWorkerPlan {
             self.model_metadata.clone(),
             crate::SessionExecutionConfig {
                 try_host_root: false,
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
                 load_limits: self.load_limits,
                 runtime_policy: self.runtime_policy,
                 sibling_storage: Some(sibling_storage),

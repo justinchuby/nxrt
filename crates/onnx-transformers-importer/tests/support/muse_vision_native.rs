@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, add, norm, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_muse_vision_checkpoint};
 use serde_json::json;
 use std::{fs, sync::Arc};
@@ -262,8 +262,7 @@ fn muse_vision_preserves_window_and_frame_isolation_and_channel_major_merge() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(m.graph.clone(), m.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             let y = session

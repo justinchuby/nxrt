@@ -360,7 +360,6 @@ fn check_loaded_sources(q4: bool) {
         .execution_provider(configured.clone())
         .execution_resources(envelope.clone())
         .external_weight_mapping_admission(admission)
-        .option("optimization", "none")
         .build()
         .unwrap();
     assert!(

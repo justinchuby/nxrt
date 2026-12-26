@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, linear};
 use nxrt_ir::{Attribute, DataType};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_image_classification_checkpoint, import_image_feature_checkpoint,
 };
@@ -432,8 +432,7 @@ fn efficientnet_native_matches_unfused_scalar_mbconv_and_pooling() {
         }
         let mut session = InferenceSession::builder()
             .model_graph(imported.graph, imported.weights)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         for (h, w) in [(15, 22), (16, 17)] {

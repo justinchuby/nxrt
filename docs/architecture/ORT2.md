@@ -2261,8 +2261,7 @@ nxrt validate model.onnx --inputs input.npz --reference-output ort_output.npz --
 
 ### 18.1 Pass Pipeline
 
-The session validates the source graph. With `optimization=all` it handles
-explicit strict conversion and [eligible contrib lowering](MICROSOFT_DOMAIN_LOWERING.md)
+The session validates the source graph. It handles [eligible contrib lowering](MICROSOFT_DOMAIN_LOWERING.md)
 before placement. Each ordered provider gets its own candidate. Mixed placement
 assigns source nodes first and prepares private partitions afterward.
 

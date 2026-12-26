@@ -176,8 +176,7 @@ fn cut(graph: &Graph, external: &[ValueId], outputs: &[ValueId]) -> Graph {
 fn cpu(graph: Graph) -> InferenceSession {
     InferenceSession::builder()
         .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap()
 }
@@ -945,8 +944,7 @@ fn pinned_qwen35_q8_corridor_driverless() {
     let cpu = |g: Graph| {
         InferenceSession::builder()
             .model_graph(g, Arc::new(nxrt_loader::WeightStore::new()))
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
     };

@@ -38,8 +38,6 @@ fn native_cpu_plugin_executes_a_region_and_a_singleton() -> Result<(), Box<dyn s
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(plugin)
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .build()?;
         assert_eq!(session.graph().num_nodes(), 1);
         assert!(session.graph().nodes().values().all(is_plugin_fused_node));
@@ -78,8 +76,6 @@ fn legacy_cpu_region_uses_the_lowered_kernels(
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
         .build()?;
     assert_eq!(session.graph().opset_import(""), Some(11));
     assert_eq!(session.graph().num_nodes(), 1);

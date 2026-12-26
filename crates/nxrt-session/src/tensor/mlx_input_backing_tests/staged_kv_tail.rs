@@ -660,7 +660,6 @@ fn mlx_staged_kv_tail_through_native() {
             .execution_resources(Arc::new(
                 ExecutionResources::new(domain.clone(), resources).unwrap(),
             ))
-            .option("optimization", "none")
             .build()
             .unwrap();
         if token_decoder {

@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -303,8 +303,7 @@ fn poolformer_keeps_border_averages_and_classifier_only_normalization() {
             .map(|(graph, weights)| {
                 InferenceSession::builder()
                     .model_graph(graph, weights)
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", opt)
+                    .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap()
             });

@@ -2172,14 +2172,12 @@ fn load_native_component(
         None => None,
     };
     let host_allocator = nxrt_session::HostTensorAllocator::new(Arc::clone(&cpu))?;
-    let optimization = source.optimization_for("none");
     let mut builder = source
         .configure(
             InferenceSession::builder().sibling_executor_storage(sibling_storage),
             keyed_weight_files,
         )
         .load_limits(*limits)
-        .option("optimization", optimization)
         .cpu_fallback_provider(Arc::clone(&cpu));
     if let Some(admission) = mapping_admission {
         builder = builder.external_weight_mapping_admission(admission);

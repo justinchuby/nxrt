@@ -1,3 +1,5 @@
+#[path = "support/legacy_cpu.rs"]
+mod legacy_cpu;
 use std::sync::Arc;
 
 use nxrt_ir::{DataType, Graph, Node, NodeId, static_shape};
@@ -122,14 +124,7 @@ fn layernorm_and_skip_share_one_governed_peak_and_readmit_after_reclamation() {
         .with_workspace_pool(pool.clone())
         .unwrap();
         let cpu = nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
-        let mut session = InferenceSession::builder()
-            .model_bytes(bytes.to_vec())
-            // Keep the legacy com.microsoft::SkipLayerNormalization node unlowered
-            // so this test exercises its 80-byte governed workspace peak directly.
-            .option("optimization", "none")
-            .execution_provider(Arc::new(cpu))
-            .build()
-            .unwrap();
+        let mut session = legacy_cpu::build(&bytes, cpu);
         if budget < 80 {
             assert!(
                 session
@@ -410,8 +405,7 @@ fn cpu_scoped_layernorm_fusion_runs_broadcast_coefficients_with_one_admitted_buf
             nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
         let mut session = InferenceSession::builder()
             .model_bytes(bytes.to_vec())
-            .execution_provider(Arc::new(provider))
-            .option("optimization", "none")
+            .execution_provider(Arc::new(provider.without_optional_passes()))
             .build()
             .unwrap();
         assert_eq!(

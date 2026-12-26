@@ -6,7 +6,7 @@ use nxrt_mobius::component::{LinearWeights, TensorBinding};
 use nxrt_mobius::models::dense::{
     self, DenseDefinition, DenseLayerDefinition, DenseWeights, NormalizationWeights, QueryKeyNorm,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path};
 // The canonical scalar fixture also carries reusable wire helpers. This test
 // deliberately uses only its parameter arrays and independent scalar math.
@@ -299,8 +299,7 @@ fn shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complet
     }
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(model.graph, vec![file])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     // Every executable source is the one actual SafeTensors map. No GGUF source
@@ -396,8 +395,7 @@ fn fixed_dense_native_prefill_and_decode_preserve_unwritten_kv_rows() {
     }
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(model.graph, vec![file])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let shape = [1, 1, 5, 4];
@@ -583,15 +581,13 @@ fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
                     source
                 }],
             )
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let mut token_cache = BTreeMap::new();
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(model.graph, vec![file])
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let mut cache = BTreeMap::new();

@@ -84,6 +84,7 @@ mod cpu_workers;
 mod load_limit_tests;
 pub use cpu_workers::CpuWorkerPlan;
 pub use external_tensor_binding::ExternalTensorBinding;
+pub use nxrt_ep_cpu::CpuExecutionProvider;
 pub use nxrt_executor::selected::RegionInputs;
 
 /// Authority for one bounded private replay on the issuing session.
@@ -267,11 +268,6 @@ mod error {
             value: String,
             expected: String,
         },
-
-        #[error(
-            "ONNX opset conversion failed: {diagnostics}; correct the listed nodes or set opset_conversion=none to retain their source revisions"
-        )]
-        OpsetConversion { diagnostics: String },
 
         #[error("no model source: set a path or bytes on the builder")]
         NoModelSource,
@@ -803,56 +799,6 @@ pub enum DecodePrecision {
     Fp16,
 }
 
-/// Limit portable graph rewrites with the `"optimization"` option on
-/// [`SessionBuilder::option`]. Each provider chooses passes for its private
-/// candidate. The default provider hook leaves the candidate unchanged.
-/// Required partition handling and provider-specific compilation remain separate.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OptimizationLevel {
-    /// Skip ingress lowering and the provider optimization hook.
-    None,
-    /// Skip ingress lowering. Allow only constant folding and dead-node
-    /// elimination in the hook, preserving operator versions.
-    Basic,
-    /// Lower eligible Microsoft operators at ingress and allow the provider
-    /// to select portable optimizations, including fusion.
-    #[default]
-    All,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum OpsetConversionPolicy {
-    #[default]
-    Auto,
-    Strict,
-    None,
-}
-
-impl OpsetConversionPolicy {
-    fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "strict" => Some(Self::Strict),
-            "none" | "off" | "0" => Some(Self::None),
-            _ => None,
-        }
-    }
-}
-
-impl OptimizationLevel {
-    /// Parse the `"optimization"` option value. Accepts `"none"`, `"basic"`,
-    /// and `"all"` (case-insensitive).
-    fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "none" | "off" | "0" => Some(Self::None),
-            "basic" => Some(Self::Basic),
-            "all" => Some(Self::All),
-            _ => None,
-        }
-    }
-}
-
 pub use nxrt_loader::KeyedWeightFile;
 
 type Provider = std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>;
@@ -913,10 +859,14 @@ impl SessionRuntimePolicy {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct PreparationOptions {
-    level: OptimizationLevel,
-    conversion: OpsetConversionPolicy,
+/// Fixed covers are already priced or compiled against their source graph.
+/// Export may optimize privately but must keep serializable source imports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PreparationOptions {
+    #[default]
+    Provider,
+    Fixed,
+    Export,
 }
 
 struct SessionExecutionConfig {
@@ -1277,8 +1227,7 @@ impl SessionBuilder {
     /// Select a complete Host cover from the explicitly configured providers'
     /// compiled offers, instead of assigning individual nodes. Uses any hard
     /// `placement_control` and `placement_cost_model` supplied to this builder.
-    /// Region work is priced only for `optimization=none`. With optional
-    /// rewrites, the compiled work is unknown and placement keeps priority.
+    /// Selected offers retain their priced work through compilation.
     /// `admit_resources` checks memory and residency for complete alternatives
     /// before requesting missing lowered-work estimates or pricing. It must
     /// not compile, mutate providers, or reserve resources for a trial cover.
@@ -1303,20 +1252,11 @@ impl SessionBuilder {
     ///
     /// | Key                     | Values                       | Default  | Effect |
     /// |-------------------------|------------------------------|----------|--------|
-    /// | `"optimization"`        | `"none"`, `"basic"`, `"all"` | `"all"`  | Graph optimization level (see [`OptimizationLevel`]). |
-    /// | `"opset_conversion"`    | `"auto"`, `"strict"`, `"none"` | `"auto"` | Upgrade `ai.onnx` to opset 29 and `ai.onnx.ml` to opset 5 when proven compatible. |
     /// | `"ep.context_enable"`   | `"0"`/`"1"`/`"false"`/`"true"` | `"0"`  | Dump a `*_ctx.onnx` EPContext model after compile. |
     /// | `"ep.context_file_path"`| any path                     | `<orig>_ctx.onnx` | Output path for the generated context model. |
     /// | `"ep.context_embed_mode"`| `"0"` (external) / `"1"` (embed) | `"1"` | How the compiled blob is stored in each EPContext node. |
     ///
-    /// `"optimization"` limits the provider hook. The default hook leaves the
-    /// candidate unchanged. See [`OptimizationLevel`] for each level.
-    /// `"opset_conversion" = "strict"` requires `"optimization" = "all"` and
-    /// a complete upgrade before placement.
-    /// Automatic conversion upgrades only opted-in candidates and accepts
-    /// later operand types when semantics and provider support permit it.
-    /// Export suppresses automatic upgrades. Set `"opset_conversion"` to
-    /// `"none"` to preserve authored versions while allowing folding.
+    /// Each provider prepares its own executable graph. Use ONNX tooling for explicit model conversion.
     pub fn option(mut self, key: &str, value: &str) -> Self {
         self.options.insert(key.to_string(), value.to_string());
         self
@@ -1324,49 +1264,18 @@ impl SessionBuilder {
 
     /// Parse every set session option in a single pass, rejecting any unknown
     /// key or unparseable value up front (no silent compat shim — an
-    /// unrecognized key is a typo, never a no-op). Returns the resolved
-    /// [`OptimizationLevel`] and the EPContext dump config
-    /// driven by the `ep.context_*` keys.
+    /// unrecognized key is a typo, never a no-op).
     ///
-    /// # Recognized keys
-    ///
-    /// * `"optimization"` → [`OptimizationLevel`] (`none` / `basic` / `all`).
     /// * `"ep.context_enable"` → [`EpContextDumpConfig::enable`]
     ///   (`1`/`0`/`true`/`false`, case-insensitive).
     /// * `"ep.context_file_path"` → [`EpContextDumpConfig::file_path`] (an empty
     ///   value clears it back to the `<orig>_ctx.onnx` default).
     /// * `"ep.context_embed_mode"` → [`EpContextDumpConfig::embed_mode`]
     ///   (`0` external file / `1` embed; any other value is rejected).
-    fn parse_options(
-        options: &HashMap<String, String>,
-    ) -> Result<(
-        OptimizationLevel,
-        EpContextDumpConfig,
-        OpsetConversionPolicy,
-    )> {
-        let mut level = OptimizationLevel::All;
+    fn parse_options(options: &HashMap<String, String>) -> Result<EpContextDumpConfig> {
         let mut ctx = EpContextDumpConfig::default();
-        let mut conversion = OpsetConversionPolicy::Auto;
         for (key, value) in options {
             match key.as_str() {
-                "optimization" => {
-                    level = OptimizationLevel::parse(value).ok_or_else(|| {
-                        SessionError::InvalidOption {
-                            key: key.clone(),
-                            value: value.clone(),
-                            expected: "none, basic, all".to_string(),
-                        }
-                    })?;
-                }
-                "opset_conversion" => {
-                    conversion = OpsetConversionPolicy::parse(value).ok_or_else(|| {
-                        SessionError::InvalidOption {
-                            key: key.clone(),
-                            value: value.clone(),
-                            expected: "auto, strict, none".to_string(),
-                        }
-                    })?;
-                }
                 "ep.context_enable" => {
                     ctx.enable = parse_bool_option(key, value)?;
                 }
@@ -1386,7 +1295,7 @@ impl SessionBuilder {
                 _ => return Err(SessionError::UnknownOption { key: key.clone() }),
             }
         }
-        Ok((level, ctx, conversion))
+        Ok(ctx)
     }
 
     /// Load and validate the source, then prepare a private candidate
@@ -1562,7 +1471,7 @@ impl SessionBuilder {
         InferenceSession,
         Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
     )> {
-        let (level, ep_context_config, opset_conversion) = Self::parse_options(&self.options)?;
+        let ep_context_config = Self::parse_options(&self.options)?;
         if self.compiled_host_placement.is_some() {
             let unsupported = [
                 (
@@ -1615,8 +1524,20 @@ impl SessionBuilder {
             && self.sibling_storage.is_none()
             && self.weight_sharing_group.is_none()
             && sources.is_none_or(|sources| sources.is_empty());
-        let prefer_compiled_host_root =
-            allows_compiled_placement && opset_conversion != OpsetConversionPolicy::Strict;
+        let preparation = if ep_context_config.enable {
+            PreparationOptions::Export
+        } else if self.placement_cost_model.is_some()
+            || self.compiled_host_placement.is_some()
+            || self.placement_control.as_ref().is_some_and(|c| {
+                !c.pinned_regions.is_empty()
+                    || !c.excluded_eps.is_empty()
+                    || c.require_exclusive.is_some()
+            })
+        {
+            PreparationOptions::Fixed
+        } else {
+            PreparationOptions::Provider
+        };
         let can_plan_controlled_regions = allows_compiled_placement
             && self.cpu_fallback_provider.is_none()
             && self.execution_resources.is_none()
@@ -1687,10 +1608,7 @@ impl SessionBuilder {
                 model_path.as_deref(),
                 providers,
                 admit_resources,
-                PreparationOptions {
-                    level,
-                    conversion: opset_conversion,
-                },
+                preparation,
             )?;
             session.model_metadata = model_metadata;
             session.ep_context_config = ep_context_config;
@@ -1698,68 +1616,8 @@ impl SessionBuilder {
             return Ok((session, parameter_inputs));
         }
 
-        // Provider probes and explicit placement must agree on source IDs.
-        // Only caller-mandated conversion and ingress legalization precede them.
-        let host_cover_source = std::cell::LazyCell::new(|| {
-            hetero::is_plain_region_tree(&graph)
-                || (graph.subgraphs().is_empty()
-                    && hetero::can_skip_closed_provider_leaf_discovery(&graph))
-        });
-        let fixed_host_owner = if can_plan_controlled_regions
-            && (opset_conversion == OpsetConversionPolicy::None
-                || (opset_conversion == OpsetConversionPolicy::Strict
-                    && level == OptimizationLevel::All))
-            && let Some(control) = &self.placement_control
-            && *host_cover_source
-        {
-            PlacementPlanner::fixed_compile_only_host_owner(&providers, control)?
-        } else {
-            None
-        };
-        let fixed_host = fixed_host_owner.map(|owner| [owner.as_ref()]);
-        let controlled_hosts = if can_plan_controlled_regions
-            && (opset_conversion == OpsetConversionPolicy::None
-                || (opset_conversion == OpsetConversionPolicy::Strict
-                    && level == OptimizationLevel::All
-                    && *host_cover_source))
-            && let Some(control) = &self.placement_control
-        {
-            PlacementPlanner::controlled_compile_only_host_cohort(
-                &providers,
-                control,
-                opset_conversion == OpsetConversionPolicy::Strict,
-            )?
-        } else {
-            None
-        };
-        let selected_hosts = fixed_host
-            .as_ref()
-            .map(|owner| owner.as_slice())
-            .or(controlled_hosts.as_deref());
-        let has_selected_hosts = selected_hosts.is_some();
-        let conversion_providers = ConversionProviders {
-            order: &providers,
-            cpu_fallback: self.cpu_fallback_provider.as_deref(),
-            require_cuda: self.runtime_policy.require_cuda,
-            whole_device_offers_only: ep_context_config.enable,
-            primary_cache_requested: self.ep_context_cache_dir.is_some()
-                && parameter_inputs.is_empty(),
-            model_path: model_path.as_deref(),
-        };
-        let admission = match (opset_conversion, selected_hosts) {
-            (OpsetConversionPolicy::Strict, Some(hosts)) => {
-                StrictAdmission::ControlledHosts(conversion_providers, hosts)
-            }
-            _ => StrictAdmission::Legacy(conversion_providers),
-        };
-        prepare_ingress(
-            &mut graph,
-            &weights,
-            level,
-            !ep_context_config.enable,
-            opset_conversion,
-            admission,
-        )?;
+        // Required interchange lowering precedes source-coordinate placement.
+        lower_ingress(&mut graph, &weights, !ep_context_config.enable)?;
 
         let mut providers = providers;
         let shared_weight_guard: Option<std::sync::Arc<SharedWeightSessionGuard>> =
@@ -1842,15 +1700,9 @@ impl SessionBuilder {
                 control.shared_weight_group = Some(group.clone());
             }
             let candidates = placement_candidates(&providers);
-            let can_plan_closed_regions = can_plan_controlled_regions
-                && (opset_conversion == OpsetConversionPolicy::Auto
-                    || has_selected_hosts
-                    || candidates.iter().all(|candidate| {
-                        placement::compile_only_host_compiler(candidate.provider.as_ref())
-                    }));
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
             let cost_model = self.placement_cost_model.take();
-            let compare_unpinned_covers = cost_model.is_some() && level == OptimizationLevel::None;
+            let compare_unpinned_covers = cost_model.is_some();
             if let Some(cost_model) = cost_model {
                 planner = planner.with_cost_model(cost_model);
             }
@@ -1858,26 +1710,14 @@ impl SessionBuilder {
                 model_path: model_path.as_deref(),
                 weights: &weights,
                 compare_unpinned_covers,
-                preparation: PreparationOptions {
-                    level,
-                    conversion: opset_conversion,
-                },
+                preparation,
             };
-            Some(
-                if !can_plan_closed_regions
-                    && can_plan_controlled_regions
-                    && opset_conversion == OpsetConversionPolicy::None
-                {
-                    planner.plan_for_authored_source(&graph, &self.load_limits, region_planning)?
-                } else {
-                    planner.plan_for_session(
-                        &graph,
-                        Some(weights.as_ref()),
-                        &self.load_limits,
-                        can_plan_closed_regions.then_some(region_planning),
-                    )?
-                },
-            )
+            Some(planner.plan_for_session(
+                &graph,
+                Some(weights.as_ref()),
+                &self.load_limits,
+                can_plan_controlled_regions.then_some(region_planning),
+            )?)
         } else {
             None
         };
@@ -2018,11 +1858,8 @@ impl SessionBuilder {
             ep_context_config,
             model_metadata,
             SessionExecutionConfig {
-                try_host_root: prefer_compiled_host_root,
-                preparation: PreparationOptions {
-                    level,
-                    conversion: opset_conversion,
-                },
+                try_host_root: allows_compiled_placement,
+                preparation,
                 load_limits: self.load_limits,
                 runtime_policy: self.runtime_policy,
                 sibling_storage: self.sibling_storage,
@@ -2064,14 +1901,7 @@ impl SessionBuilder {
         admit_resources: HostCoverAdmission,
         preparation: PreparationOptions,
     ) -> Result<InferenceSession> {
-        prepare_ingress(
-            &mut graph,
-            &weights,
-            preparation.level,
-            true,
-            preparation.conversion,
-            StrictAdmission::CompiledHostCover,
-        )?;
+        lower_ingress(&mut graph, &weights, true)?;
         executor::prepare_execution(&mut graph)?;
         graph.normalize_domains();
         nxrt_loader::validate_model_for_native_execution(&graph)?;
@@ -2373,8 +2203,7 @@ fn parse_bool_option(key: &str, value: &str) -> Result<bool> {
 
 /// Parse the `ep.context_embed_mode` option: `0` = external sidecar
 /// file, `1` = embed the blob inline. Any other value is rejected with
-/// [`SessionError::InvalidOption`] (mirroring [`OptimizationLevel::parse`]'s
-/// fail-closed rejection rather than silently clamping).
+/// [`SessionError::InvalidOption`].
 fn parse_embed_mode(key: &str, value: &str) -> Result<u8> {
     match value.trim() {
         "0" => Ok(0),
@@ -2385,26 +2214,6 @@ fn parse_embed_mode(key: &str, value: &str) -> Result<u8> {
             expected: "0, 1".to_string(),
         }),
     }
-}
-
-struct ConversionProviders<'a> {
-    order: &'a ExecutionProviderOrder,
-    cpu_fallback: Option<&'a dyn nxrt_ep_api::ExecutionProvider>,
-    require_cuda: bool,
-    whole_device_offers_only: bool,
-    primary_cache_requested: bool,
-    model_path: Option<&'a Path>,
-}
-
-enum StrictAdmission<'a> {
-    Legacy(ConversionProviders<'a>),
-    ControlledHosts(
-        ConversionProviders<'a>,
-        &'a [&'a dyn nxrt_ep_api::ExecutionProvider],
-    ),
-    // The converted graph must receive a complete compiled Host cover.
-    // No earlier leaf probe may authorize it or veto that cover.
-    CompiledHostCover,
 }
 
 fn lower_ingress(
@@ -2434,39 +2243,10 @@ fn lower_ingress(
     Ok(())
 }
 
-fn prepare_ingress(
-    graph: &mut nxrt_ir::Graph,
-    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
-    level: OptimizationLevel,
-    allow_opset_bump: bool,
-    conversion: OpsetConversionPolicy,
-    admission: StrictAdmission<'_>,
-) -> Result<()> {
-    if conversion == OpsetConversionPolicy::Strict {
-        convert_strict(graph, weights, level, admission)?;
-    }
-    if level == OptimizationLevel::All {
-        lower_ingress(
-            graph,
-            weights,
-            allow_opset_bump && conversion != OpsetConversionPolicy::None,
-        )?;
-    }
-    Ok(())
-}
-
 impl PreparationOptions {
-    const DISABLED: Self = Self {
-        level: OptimizationLevel::None,
-        conversion: OpsetConversionPolicy::None,
-    };
-
-    fn normalize_validate_source(self, graph: &mut nxrt_ir::Graph, export: bool) -> Result<()> {
+    fn normalize_validate_source(self, graph: &mut nxrt_ir::Graph) -> Result<()> {
         graph.normalize_domains();
-        if self.level == OptimizationLevel::All
-            && self.conversion == OpsetConversionPolicy::Auto
-            && !export
-        {
+        if self != Self::Export {
             nxrt_loader::validate_native_source(graph)?;
         } else {
             nxrt_loader::validate_model_for_native_execution(graph)?;
@@ -2477,399 +2257,20 @@ impl PreparationOptions {
     fn pass_context(
         self,
         weights: &std::sync::Arc<nxrt_loader::WeightStore>,
-        export: bool,
     ) -> nxrt_ir::graph_rewrite::PassContext {
         let mut ctx = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
             std::sync::Arc::new(nxrt_executor::WeightStoreInitializerResolver(
                 weights.clone(),
             )),
         );
-        if self.level == OptimizationLevel::None {
+        if self == Self::Fixed {
             ctx = ctx.with_required_only();
-        } else if self.level == OptimizationLevel::Basic {
-            ctx = ctx.with_folding_only();
         }
-        if export {
-            ctx = ctx.with_serializable_graph();
-        }
-        if export || self.conversion != OpsetConversionPolicy::Auto {
-            ctx = ctx.with_preserved_opsets();
+        if self == Self::Export {
+            ctx = ctx.with_serializable_graph().with_preserved_opsets();
         }
         ctx
     }
-}
-
-#[cfg(test)]
-fn prepare_cpu_graph(
-    graph: &mut nxrt_ir::Graph,
-    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
-    level: OptimizationLevel,
-    allow_opset_bump: bool,
-    conversion: OpsetConversionPolicy,
-) -> Result<()> {
-    let order = ExecutionProviderOrder::new(session_build::auto_detect_cpu_ep()?);
-    prepare_ingress(
-        graph,
-        weights,
-        level,
-        allow_opset_bump,
-        conversion,
-        StrictAdmission::Legacy(ConversionProviders {
-            order: &order,
-            cpu_fallback: None,
-            require_cuda: false,
-            whole_device_offers_only: false,
-            primary_cache_requested: false,
-            model_path: None,
-        }),
-    )?;
-    let ctx = (PreparationOptions { level, conversion }).pass_context(weights, !allow_opset_bump);
-    // Measure the session's constraints on the shared optional helper rather
-    // than the provider's own required conversion.
-    nxrt_ep_ops::optimize::standard(graph, &ctx, order.primary.as_ref())?;
-    Ok(())
-}
-
-fn convert_strict(
-    graph: &mut nxrt_ir::Graph,
-    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
-    level: OptimizationLevel,
-    admission: StrictAdmission<'_>,
-) -> Result<()> {
-    if level != OptimizationLevel::All {
-        return Err(SessionError::OpsetConversion {
-            diagnostics: "strict conversion requires optimization=all; enable full optimization or select opset_conversion=none".into(),
-        });
-    }
-    let converter = onnx_std::VersionConverter::new();
-    for domain in [onnx_std::OpsetDomain::Standard, onnx_std::OpsetDomain::Ml] {
-        if !onnx_std::pipeline::has_opset_domain_nodes(graph, domain) {
-            continue;
-        }
-        let (candidate, report) = converter
-            .convert_domain_graph_candidate(graph, domain, domain.latest())
-            .map_err(|error| SessionError::OpsetConversion {
-                diagnostics: error.to_string(),
-            })?;
-        if !report.is_success() {
-            return Err(SessionError::OpsetConversion {
-                diagnostics: report.diagnostics(),
-            });
-        }
-        if let Some(candidate) = candidate {
-            let evidence = match &admission {
-                StrictAdmission::Legacy(providers) => Some((providers, None)),
-                StrictAdmission::ControlledHosts(providers, hosts) => {
-                    Some((providers, Some(*hosts)))
-                }
-                StrictAdmission::CompiledHostCover => None,
-            };
-            if let Some((providers, owner)) = evidence
-                && let Some(diagnostics) =
-                    changed_provider_decline(&candidate, graph, weights, &report, providers, owner)
-            {
-                return Err(SessionError::OpsetConversion { diagnostics });
-            }
-            *graph = candidate;
-        }
-        if !report.messages.is_empty() {
-            tracing::warn!(domain = domain.name(), diagnostics = %report.diagnostics(), "strict ONNX opset conversion succeeded with diagnostics");
-        }
-    }
-    Ok(())
-}
-
-fn changed_provider_decline(
-    graph: &nxrt_ir::Graph,
-    original: &nxrt_ir::Graph,
-    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
-    report: &onnx_std::ConvertReport,
-    providers: &ConversionProviders<'_>,
-    controlled_hosts: Option<&[&dyn nxrt_ep_api::ExecutionProvider]>,
-) -> Option<String> {
-    let order = providers.order;
-    let model_path = providers.model_path;
-    let require_cuda = providers.require_cuda;
-    let alternatives_allowed = !require_cuda && !order.primary.requires_exclusive_graph_claim();
-    let additional = if alternatives_allowed {
-        order.additional.as_slice()
-    } else {
-        &[]
-    };
-    let fallback = if alternatives_allowed {
-        providers.cpu_fallback
-    } else {
-        None
-    };
-    let whole_device_offers_only = providers.whole_device_offers_only;
-    let primary_cache_requested = providers.primary_cache_requested;
-    let providers = if let Some(hosts) = controlled_hosts {
-        std::borrow::Cow::Borrowed(hosts)
-    } else {
-        std::borrow::Cow::Owned(
-            std::iter::once(order.primary.as_ref())
-                .chain(additional.iter().map(AsRef::as_ref))
-                .chain(fallback)
-                .collect::<Vec<_>>(),
-        )
-    };
-    let structural_evidence_required = if controlled_hosts.is_some() {
-        !order.additional.is_empty()
-    } else {
-        !additional.is_empty()
-    };
-    let requires_evidence = |node: &nxrt_ir::Node| {
-        (node.is_default_domain() || onnx_std::OpsetDomain::Ml.matches(node.domain()))
-            && (structural_evidence_required || !executor::executor_owns_node(node))
-    };
-    let mut changed_host_nodes = HashMap::<_, Vec<_>>::new();
-    let mut private_host_scopes = HashMap::new();
-    if !require_cuda
-        && !whole_device_offers_only
-        && !primary_cache_requested
-        && (providers.len() == 1 || fallback.is_none())
-        && providers
-            .iter()
-            .all(|&provider| placement::compile_only_host_compiler(provider))
-    {
-        // A move diagnostic compares the original body against its own
-        // enclosing graph, not against offers for the converted root.
-        for root in std::iter::once(graph).chain((providers.len() > 1).then_some(original)) {
-            if root.subgraphs().is_empty() || !hetero::is_plain_region_tree(root) {
-                continue;
-            }
-            let mut remaining: Vec<_> = root.subgraphs().values().collect();
-            while let Some(scope) = remaining.pop() {
-                private_host_scopes.insert(std::ptr::from_ref(scope), root);
-                remaining.extend(scope.subgraphs().values());
-            }
-        }
-    }
-    if let [provider] = providers.as_ref()
-        && provider.requires_closed_source_regions()
-        && provider.host_region_compiler().is_some()
-        && provider.device_id().is_host_accessible()
-    {
-        for changed in &report.changed_nodes {
-            if let Some(scope) = changed.resolve_scope(graph)
-                && let Some(node) = scope.try_node(changed.node_id)
-                && requires_evidence(node)
-                && !nxrt_ep_api::abi::uses_runtime_leaf_compatibility(node)
-            {
-                changed_host_nodes
-                    .entry(std::ptr::from_ref(scope))
-                    .or_default()
-                    .push(node.id());
-            }
-        }
-    }
-    let initializers =
-        nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights));
-    struct SourceEvidence {
-        members: std::collections::HashSet<nxrt_ir::NodeId>,
-        whole_host: bool,
-    }
-    let mut source_claims = HashMap::new();
-    let mut source_admits = |index: usize,
-                             provider: &dyn nxrt_ep_api::ExecutionProvider,
-                             scope: &nxrt_ir::Graph,
-                             node: Option<nxrt_ir::NodeId>|
-     -> std::result::Result<bool, String> {
-        let claimed = source_claims
-            .entry((index, std::ptr::from_ref(scope)))
-            .or_insert_with(|| {
-                let query_failed = |error| format!("could not query source graph claims: {error}");
-                if (whole_device_offers_only || (index == 0 && primary_cache_requested))
-                        && let Some(plugin) = plugin_provider::resident_device_plugin(provider)
-                    {
-                        // Explicit export and a disk cache miss cannot compile
-                        // partial Device cuts.
-                        plugin
-                            .strict_device_region_offers(scope, &initializers, model_path, &[])
-                            .map(|offers| SourceEvidence {
-                                members: offers
-                                    .iter()
-                                    .flat_map(|offer| offer.claim().node_ids.iter().copied())
-                                    .collect(),
-                                whole_host: false,
-                            })
-                            .map_err(query_failed)
-                    } else {
-                        nxrt_ep_api::SourceRegionClaim::query(
-                            provider,
-                            scope,
-                            &initializers,
-                            model_path,
-                        )
-                        .map_err(query_failed)
-                        .and_then(|mut regions| {
-                            // Host extraction uses the source boundary, not
-                            // the runtime ports of a privately lowered graph.
-                            let cache =
-                                (!regions.is_empty() && provider.host_region_compiler().is_some())
-                                    .then(|| nxrt_ir::GraphViewCache::build(scope))
-                                    .transpose()
-                                    .map_err(|error| {
-                                        format!("could not validate source graph claims: {error}")
-                                    })?;
-                            let view = cache.as_ref().map(|cache| nxrt_ir::GraphView::new(scope, cache));
-                            let ports = view.as_ref().map(nxrt_ep_api::abi::OrtGraphView::new);
-                            if let Some(ports) = &ports {
-                                regions.retain(|region| {
-                                    let members = region.node_ids.as_slice();
-                                    ports.closed_source_ports(region)
-                                        && (members.len() == 1
-                                            || ports.source_regions_are_schedulable([members]))
-                                });
-                            }
-                            let members: std::collections::HashSet<_> = regions
-                                .iter()
-                                .flat_map(|region| region.node_ids.iter().copied())
-                                .collect();
-                            let whole_host = !private_host_scopes.is_empty()
-                                && (std::ptr::eq(scope, graph) || std::ptr::eq(scope, original))
-                                && ports.as_ref().is_some_and(|ports| {
-                                    regions.iter().any(|claim| {
-                                        hetero::is_exact_whole_host_offer(ports, scope.num_nodes(), claim)
-                                    })
-                                });
-                            if !whole_host
-                                && let (Some(ports), Some(required)) =
-                                (&ports, changed_host_nodes.get(&std::ptr::from_ref(scope)))
-                                && required.len() > 1
-                                && required.iter().all(|id| members.contains(id))
-                            {
-                                match hetero::check_host_conversion_evidence(ports, required, &regions)
-                                    .map_err(|error| error.to_string())?
-                                {
-                                    hetero::HostConversionEvidence::Schedulable => {}
-                                    hetero::HostConversionEvidence::Incompatible => {
-                                        return Err("no jointly schedulable Host cover of the changed source nodes; offer compatible regions for this scope".into());
-                                    }
-                                    hetero::HostConversionEvidence::SearchExhausted => {
-                                        return Err("search for a jointly schedulable Host cover of the changed source nodes reached its trial limit; offer fewer overlapping alternatives for this scope".into());
-                                    }
-                                }
-                            }
-                            Ok(SourceEvidence { members, whole_host })
-                        })
-                    }
-            });
-        match claimed {
-            Ok(evidence) => {
-                Ok(node.map_or(evidence.whole_host, |id| evidence.members.contains(&id)))
-            }
-            Err(error) => Err(error.clone()),
-        }
-    };
-    let mut admits = |index: usize,
-                      provider: &dyn nxrt_ep_api::ExecutionProvider,
-                      scope: &nxrt_ir::Graph,
-                      node: &nxrt_ir::Node,
-                      opset|
-     -> std::result::Result<(), String> {
-        let root_error = if let Some(&root) = private_host_scopes.get(&std::ptr::from_ref(scope)) {
-            match source_admits(index, provider, root, None) {
-                Ok(true) => return Ok(()),
-                Ok(false) => None,
-                Err(error) => Some(error),
-            }
-        } else {
-            None
-        };
-        let singleton =
-            nxrt_ep_api::abi::NativeLeafSingleton::new(scope, node.id()).ok_or_else(|| {
-                format!(
-                    "node #{} has no live source singleton; retain the source opset",
-                    node.id().0
-                )
-            })?;
-        let leaf_decline = match singleton.offer_at_opset(provider, opset) {
-            Ok(_) => return Ok(()),
-            Err(decline) => decline.into_reason(),
-        };
-        let decline = match source_admits(index, provider, scope, Some(node.id())) {
-            Ok(true) => return Ok(()),
-            Ok(false) => leaf_decline.into_owned(),
-            Err(error) => error,
-        };
-        if let Some(error) = root_error {
-            return Err(format!("{decline}; whole Host offer query: {error}"));
-        }
-        Err(decline)
-    };
-    for changed in &report.changed_nodes {
-        let Some((scope, node)) = changed
-            .resolve_scope(graph)
-            .and_then(|scope| scope.try_node(changed.node_id).map(|node| (scope, node)))
-        else {
-            return Some(format!(
-                "{}/node #{} ({}) could not be located for provider validation; retain the source opset",
-                changed.scope, changed.node_id.0, changed.op_type
-            ));
-        };
-        if !requires_evidence(node) {
-            continue;
-        }
-        let opset = scope
-            .effective_opset(node)
-            .unwrap_or(u64::from(report.target_opset));
-        let mut reasons = Vec::new();
-        let mut supported = false;
-        for (index, &provider) in providers.iter().enumerate() {
-            if let Err(reason) = admits(index, provider, scope, node, opset) {
-                reasons.push(format!("{}: {reason}", provider.name()));
-            } else {
-                supported = true;
-                if index > 0
-                    && let Some(source) = changed.source_version
-                {
-                    let Some((old_scope, old_node)) =
-                        changed.resolve_scope(original).and_then(|scope| {
-                            scope.try_node(changed.node_id).map(|node| (scope, node))
-                        })
-                    else {
-                        return Some(format!(
-                            "{}/node #{} ({}) could not be located in the source graph for provider validation; retain the source opset",
-                            changed.scope, changed.node_id.0, changed.op_type
-                        ));
-                    };
-                    if let Some((_, earlier)) =
-                        providers[..index].iter().enumerate().find(|&(rank, &ep)| {
-                            admits(rank, ep, old_scope, old_node, u64::from(source)).is_ok()
-                        })
-                    {
-                        let movement = format!(
-                            "{}/node #{} '{}' ({}) would move from higher-priority provider '{}' at opset {source} to '{}' at opset {opset}: {}",
-                            changed.scope,
-                            node.id().0,
-                            node.name,
-                            node.op_type,
-                            earlier.name(),
-                            provider.name(),
-                            reasons.join("; ")
-                        );
-                        tracing::warn!(diagnostics = %movement, "strict ONNX opset conversion changes provider support");
-                    }
-                }
-                break;
-            }
-        }
-        if !supported {
-            return Some(format!(
-                "{}/{} ({} opset {opset}) is unsupported after conversion: {}; retain the source opset or select a provider that implements the changed operator at the target opset",
-                changed.scope,
-                if node.name.is_empty() {
-                    format!("#{} ({})", node.id().0, node.op_type)
-                } else {
-                    node.name.clone()
-                },
-                node.op_type,
-                reasons.join("; ")
-            ));
-        }
-    }
-    None
 }
 
 /// Coarse traffic phase selected by a BlockQuantizedMoE observer.
@@ -3270,7 +2671,7 @@ impl InferenceSession {
         executor::prepare_execution(&mut graph)?;
         {
             let mut span = trace_span("session.normalize_validate", "session");
-            preparation.normalize_validate_source(&mut graph, ep_context_config.enable)?;
+            preparation.normalize_validate_source(&mut graph)?;
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
@@ -5064,12 +4465,8 @@ mod option_tests {
             .collect()
     }
 
-    fn level_of(pairs: &[(&str, &str)]) -> Result<OptimizationLevel> {
-        SessionBuilder::parse_options(&opts(pairs)).map(|(level, _, _)| level)
-    }
-
     fn ctx_of(pairs: &[(&str, &str)]) -> Result<EpContextDumpConfig> {
-        SessionBuilder::parse_options(&opts(pairs)).map(|(_, ctx, _)| ctx)
+        SessionBuilder::parse_options(&opts(pairs))
     }
 
     #[test]
@@ -5108,24 +4505,14 @@ mod option_tests {
         ));
 
         let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
-        prepare_cpu_graph(
-            &mut graph,
-            &weights,
-            OptimizationLevel::Basic,
-            true,
-            OpsetConversionPolicy::Auto,
-        )
-        .unwrap();
+        let ep = session_build::auto_detect_cpu_ep().unwrap();
+        let ctx = PreparationOptions::Provider.pass_context(&weights);
+        nxrt_ep_ops::optimize::standard(&mut graph, &ctx, ep.as_ref()).unwrap();
 
         let WeightRef::Inline(output_data) = &graph.initializers()[&output] else {
             panic!("expected an inline output for Shape(Slice(...))");
         };
         assert_eq!(&output_data.data[..], &3i64.to_le_bytes());
-    }
-
-    #[test]
-    fn optimization_defaults_to_all_when_unset() {
-        assert_eq!(level_of(&[]).unwrap(), OptimizationLevel::All);
     }
 
     #[test]
@@ -5205,121 +4592,16 @@ mod option_tests {
     }
 
     #[test]
-    fn optimization_parses_known_values() {
-        for (v, want) in [
-            ("none", OptimizationLevel::None),
-            ("off", OptimizationLevel::None),
-            ("BASIC", OptimizationLevel::Basic),
-            ("All", OptimizationLevel::All),
+    fn inference_rejects_compiler_switches_and_unknown_keys() {
+        for (key, value) in [
+            ("optimization", "all"),
+            ("opset_conversion", "auto"),
+            ("optimisation", "all"),
         ] {
-            assert_eq!(
-                level_of(&[("optimization", v)]).unwrap(),
-                want,
-                "value {v:?}"
+            assert!(
+                matches!(ctx_of(&[(key, value)]), Err(SessionError::UnknownOption { key: rejected }) if rejected == key)
             );
         }
-    }
-
-    #[test]
-    fn opset_conversion_policies_are_explicit_and_auto_is_proven_only() {
-        use nxrt_ir::{DataType, Graph, Node, NodeId, static_shape};
-        fn model(op: &str) -> Graph {
-            let mut graph = Graph::new();
-            graph.set_opset_import("", 11);
-            let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
-            let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
-            graph.add_input(x);
-            graph.add_output(y);
-            graph.insert_node(Node::new(NodeId(0), op, vec![Some(x)], vec![y]));
-            graph
-        }
-        let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
-        let mut graph = model("Relu");
-        prepare_cpu_graph(
-            &mut graph,
-            &weights,
-            OptimizationLevel::All,
-            true,
-            OpsetConversionPolicy::Auto,
-        )
-        .unwrap();
-        assert_eq!(graph.opset_import(""), Some(29));
-        let mut graph = model("Relu");
-        prepare_cpu_graph(
-            &mut graph,
-            &weights,
-            OptimizationLevel::All,
-            true,
-            OpsetConversionPolicy::None,
-        )
-        .unwrap();
-        assert_eq!(graph.opset_import(""), Some(11));
-        let mut graph = model("Relu");
-        prepare_cpu_graph(
-            &mut graph,
-            &weights,
-            OptimizationLevel::All,
-            false,
-            OpsetConversionPolicy::Auto,
-        )
-        .unwrap();
-        assert_eq!(graph.opset_import(""), Some(11));
-        let mut graph = model("Relu");
-        prepare_cpu_graph(
-            &mut graph,
-            &weights,
-            OptimizationLevel::All,
-            false,
-            OpsetConversionPolicy::Strict,
-        )
-        .unwrap();
-        assert_eq!(graph.opset_import(""), Some(29));
-        let mut graph = model("FutureOp");
-        prepare_cpu_graph(
-            &mut graph,
-            &weights,
-            OptimizationLevel::All,
-            true,
-            OpsetConversionPolicy::Auto,
-        )
-        .unwrap();
-        assert_eq!(graph.opset_import(""), Some(11));
-        let error = prepare_cpu_graph(
-            &mut graph,
-            &weights,
-            OptimizationLevel::All,
-            true,
-            OpsetConversionPolicy::Strict,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, SessionError::OpsetConversion { diagnostics } if diagnostics.contains("FutureOp"))
-        );
-        assert!(matches!(
-            prepare_cpu_graph(
-                &mut graph,
-                &weights,
-                OptimizationLevel::None,
-                true,
-                OpsetConversionPolicy::Strict,
-            ),
-            Err(SessionError::OpsetConversion { .. })
-        ));
-    }
-
-    #[test]
-    fn unknown_option_key_is_rejected() {
-        let err = level_of(&[("optimisation", "all")]).unwrap_err();
-        assert!(matches!(err, SessionError::UnknownOption { key } if key == "optimisation"));
-    }
-
-    #[test]
-    fn invalid_optimization_value_is_rejected() {
-        let err = level_of(&[("optimization", "aggressive")]).unwrap_err();
-        assert!(matches!(
-            err,
-            SessionError::InvalidOption { key, value, .. } if key == "optimization" && value == "aggressive"
-        ));
     }
 
     #[test]
@@ -5401,17 +4683,13 @@ mod option_tests {
     }
 
     #[test]
-    fn ep_context_options_combine_with_optimization() {
-        let (level, ctx, conversion) = SessionBuilder::parse_options(&opts(&[
-            ("optimization", "all"),
+    fn ep_context_options_combine() {
+        let ctx = SessionBuilder::parse_options(&opts(&[
             ("ep.context_enable", "1"),
             ("ep.context_file_path", "/tmp/out_ctx.onnx"),
             ("ep.context_embed_mode", "0"),
-            ("opset_conversion", "strict"),
         ]))
         .unwrap();
-        assert_eq!(level, OptimizationLevel::All);
-        assert_eq!(conversion, OpsetConversionPolicy::Strict);
         assert!(ctx.enable);
         assert_eq!(ctx.file_path, Some(PathBuf::from("/tmp/out_ctx.onnx")));
         assert_eq!(ctx.embed_mode, 0);

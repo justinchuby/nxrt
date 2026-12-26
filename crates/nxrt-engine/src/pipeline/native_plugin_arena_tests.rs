@@ -466,7 +466,6 @@ fn shared_plugin_provider_keeps_each_graphs_actual_compiled_artifact() -> anyhow
             .model(path)
             .execution_provider(plugin.clone())
             .cpu_fallback_provider(cpu.clone())
-            .option("optimization", "none")
             .build()
             .map_err(anyhow::Error::from)
     };
@@ -478,7 +477,6 @@ fn shared_plugin_provider_keeps_each_graphs_actual_compiled_artifact() -> anyhow
         .model_graph(first.graph().clone(), first.initializer_store().clone())
         .execution_provider(plugin)
         .cpu_fallback_provider(cpu)
-        .option("optimization", "none")
         .build()?;
     let x = Tensor::from_f32(&[2], &[1., 2.])?;
     for (session, expected) in [

@@ -453,7 +453,6 @@ fn sibling_header_error_and_unwind_release_real_candidate_payload_and_retry_with
             .unwrap();
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph(), Arc::new(WeightStore::new()))
-            .option("optimization", "none")
             .execution_provider(ep.clone())
             .sibling_executor_storage(nxrt_session::SiblingStoragePolicy::HostFunding(
                 nxrt_session::HostExecutorFunding::new(funding).unwrap(),

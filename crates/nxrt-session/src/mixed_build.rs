@@ -730,7 +730,7 @@ pub(super) fn build_child(
         ep,
         SessionBuildEnvironment {
             placement_mode: BuildPlacement {
-                preparation: crate::PreparationOptions::DISABLED,
+                preparation: crate::PreparationOptions::Fixed,
                 require_cuda: runtime_policy.require_cuda,
                 log_growing_symbols: runtime_policy.log_growing_symbols,
                 hetero_enabled,

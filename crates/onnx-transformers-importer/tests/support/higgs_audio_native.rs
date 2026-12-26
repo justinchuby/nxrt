@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_higgs_audio_v2_decoder_checkpoint,
     import_higgs_audio_v2_quantizer_checkpoint,
@@ -80,8 +80,7 @@ fn higgs_semantic_readout_averages_all_taps_and_selects_even_frames() {
     );
     let mut session = InferenceSession::builder()
         .model_graph(imported.graph, imported.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let taps = Tensor::from_f32(
@@ -164,8 +163,7 @@ fn higgs_quantizer_uses_residuals_and_original_euclidean_tie_order() {
         );
         let mut session = InferenceSession::builder()
             .model_graph(m.graph, m.weights)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let acoustic = Tensor::from_f32(&[1, 1, 3], &[1.5, 6., 6.]).unwrap();
@@ -282,8 +280,7 @@ fn higgs_decoder_sums_projected_books_and_preserves_odd_stride_length() {
         );
         let mut session = InferenceSession::builder()
             .model_graph(m.graph, m.weights)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let input = Tensor::from_i64(&[1, count, 2], codes).unwrap();

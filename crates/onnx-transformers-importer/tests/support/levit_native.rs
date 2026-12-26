@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -482,8 +482,7 @@ fn levit_features_preserve_bias_and_two_spatial_subsamples_against_scalar_oracle
         let input = Tensor::from_f32(&[1, 1, IMAGE, IMAGE], &pixels).unwrap();
         let mut session = InferenceSession::builder()
             .model_graph(imported.graph, imported.weights)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let output = session.run(&[("pixel_values", &input)]).unwrap();

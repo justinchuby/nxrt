@@ -1875,7 +1875,6 @@ mod tests {
         let session = |g| {
             InferenceSession::builder()
                 .model_graph_with_keyed_weights(g, vec![])
-                .option("optimization", "basic")
                 .build()
                 .context("build the prefix-window parity fixture")
         };

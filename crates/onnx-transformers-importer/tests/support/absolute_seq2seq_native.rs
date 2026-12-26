@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_absolute_seq2seq_checkpoint};
 use serde_json::{Value, json};
 use std::{num::NonZeroUsize, sync::Arc};
@@ -813,8 +813,7 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
     let mask = Tensor::from_i64(&[2, 5], source_mask.as_flattened()).unwrap();
     let mut encoder = InferenceSession::builder()
         .model_graph(imported.encoder, imported.encoder_weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let encoder_output = encoder
@@ -846,8 +845,7 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
     }
     let mut decoder = InferenceSession::builder()
         .model_graph(imported.decoder.into_parts().0, imported.decoder_weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let width = HIDDEN / DECODER_HEADS;

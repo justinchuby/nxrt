@@ -180,19 +180,17 @@ fn place_graph(
         artifact_transaction.scope(),
         inherits_node_state,
     )?;
-    // Fold pure weight derivations before EP partitioning so they do not
-    // allocate accelerator buffers or recompute constant weights on each run.
-    if options.allow_weight_precomputation
-        && ep.device_type() != DeviceType::Cpu
-        && ep.allows_weight_subgraph_precomputation()
-    {
-        fold_constant_weight_subgraphs(
-            graph,
-            weights,
-            fallback_ep,
-            options.default_host_provider,
-            limits,
-        );
+    if !options.pass_context.required_only() {
+        ep.prepare_weights(&options.pass_context, &mut |scope| {
+            fold_constant_weight_subgraphs(
+                graph,
+                weights,
+                fallback_ep,
+                options.default_host_provider,
+                limits,
+                scope,
+            );
+        });
     }
 
     // Validate before EP passes so optimizer postconditions cannot obscure the

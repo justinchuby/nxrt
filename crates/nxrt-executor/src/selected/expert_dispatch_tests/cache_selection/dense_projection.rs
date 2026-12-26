@@ -656,7 +656,7 @@ fn matrix_transpose_warm_and_split(hardware: bool) {
         for observed in [false, true] {
             let (source, _) = matrix_transpose_source(transposed, observed);
             // Provider preparation passes are part of Native session building,
-            // including the real-plugin helper's optimization=none path.
+            // including the real-plugin helper's required-only path.
             let (mut session, observation) = configured_impl(
                 source.graph.clone(),
                 2 * source.expert_bytes(),

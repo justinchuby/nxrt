@@ -1,6 +1,6 @@
 use super::{Admission, HIDDEN, masked_lm::Family, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, ImportedEncoderCheckpoint, import_encoder_checkpoint,
     import_question_answering_checkpoint,
@@ -73,8 +73,7 @@ pub(super) fn check_span(
     for optimization in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(graph.clone(), checkpoint.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", optimization)
+            .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap();
         assert!(

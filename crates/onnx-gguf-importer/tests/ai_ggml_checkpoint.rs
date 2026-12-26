@@ -181,7 +181,7 @@ fn compare_checkpoint(
     assert_eq!((packed_matmuls, grouped), expected_packed_ops);
     let builder = InferenceSession::builder()
         .model_graph_with_keyed_weights(model.graph, vec![KeyedWeightFile::gguf_source(source)])
-        .option("optimization", "none");
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap());
     let fusion = metal.as_ref().map(|(_, op, _)| *op);
     let builder = match metal {
         Some((provider, _, _)) => builder.execution_provider(Arc::new(provider)),

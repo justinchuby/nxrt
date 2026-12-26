@@ -209,8 +209,7 @@ fn run_original_qwen(transactional: bool) -> Result<()> {
     let build = || {
         InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .dimension_override(abi.token_input.as_deref().unwrap(), 0, 1)
             .dimension_override(abi.logits_indices_input.as_deref().unwrap(), 0, 1)
     };

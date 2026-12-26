@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_embedding_gemma2_sentence_checkpoint, import_encoder_checkpoint,
 };
@@ -117,8 +117,7 @@ fn embedding_gemma2_audio_encoder_matches_staged_execution_across_layers() {
     let session = |graph, weights| {
         InferenceSession::builder()
             .model_graph(graph, weights)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
     };
@@ -227,8 +226,7 @@ fn embedding_gemma2_audio_attention_matches_block_relative_scores() {
     );
     let mut session = InferenceSession::builder()
         .model_graph(m.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let rows = [[1., 0.], [3., 4.], [1., 2.], [-1., 1.], [2., -1.]];
@@ -358,8 +356,7 @@ fn embedding_gemma2_audio_feed_forward_preserves_residual_and_stage_final_norm()
         );
         let mut session = InferenceSession::builder()
             .model_graph(m.graph, m.weights)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let input = [2., -0.1, 0.05];
@@ -458,8 +455,7 @@ fn embedding_gemma2_causal_audio_conv_keeps_left_context_and_original_scalar_bou
     assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
     let mut session = InferenceSession::builder()
         .model_graph(m.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let input = [2., -1., 0.5];
@@ -533,8 +529,7 @@ fn embedding_gemma2_audio_readout_projects_and_packs_valid_rows_in_batch_order()
     }
     let mut session = InferenceSession::builder()
         .model_graph(m.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let rows = Tensor::from_f32(&[2, 3, 1], &[1., 99., 2., 98., 3., 97.]).unwrap();
@@ -614,8 +609,7 @@ fn embedding_gemma2_audio_stem_masks_before_striding_and_preserves_odd_length() 
     );
     let mut session = InferenceSession::builder()
         .model_graph(m.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let mel = Tensor::from_f32(&[1, 9, 4], &[1.; 36]).unwrap();
@@ -718,8 +712,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
     let mut session = InferenceSession::builder()
         .model_graph(m.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let rows = [[1., 0., 1., 0.], [0., 1., 0., 1.], [9., 8., -7., 6.]];
@@ -804,8 +797,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     let run = |graph, weights, input_name, input: &Tensor| {
         InferenceSession::builder()
             .model_graph(graph, weights)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
             .run(&[(input_name, input), ("pixel_position_ids", &ids)])
@@ -891,8 +883,7 @@ fn embedding_gemma2_patch_stem_combines_original_xy_tables_and_masks_pad_positio
     }
     let mut session = InferenceSession::builder()
         .model_graph(imported.graph, imported.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let pixels = Tensor::from_f32(&[1, 3, 3], &[1., 0., 0.5, 0.5, 1., 0., 1., 0., 0.75]).unwrap();
@@ -945,8 +936,7 @@ fn embedding_gemma2_position_pool_packs_xy_groups_without_padded_values() {
     assert!(m.validate_inputs([2, 8, 4], &bad, 32).is_err());
     let mut session = InferenceSession::builder()
         .model_graph(m.graph, Arc::new(nxrt_loader::WeightStore::new()))
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let coords: Vec<_> = xy.into_iter().flatten().collect();
@@ -1048,8 +1038,7 @@ fn embedding_gemma2_media_connector_rounds_normalized_rows_before_projection() {
         assert!(m.weights.named_initializer(roles[1 - i].0).is_none());
         let mut session = InferenceSession::builder()
             .model_graph(m.graph, m.weights)
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let tensor =
@@ -1172,8 +1161,7 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
     assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
     let mut session = InferenceSession::builder()
         .model_graph(m.model.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let ids = Tensor::from_i64(&[1, 2], &[0, 1]).unwrap();
@@ -1239,8 +1227,7 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
     assert_eq!(m.model.output_name, "sentence_embedding");
     let mut sentence = InferenceSession::builder()
         .model_graph(m.model.graph, m.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     for bits in [[1, 1], [1, 0]] {
@@ -1284,8 +1271,7 @@ fn check_media_sentence(root: &std::path::Path, sentence: &mut InferenceSession)
     );
     let mut media = InferenceSession::builder()
         .model_graph(model.model.graph, model.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let scale = 2f32.sqrt();

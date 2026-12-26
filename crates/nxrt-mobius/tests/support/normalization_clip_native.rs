@@ -298,8 +298,7 @@ fn non_affine_dense_qkv_clip_matches_original_full_arrays_and_cold_guards() {
                     }
                     let mut session = InferenceSession::builder()
                         .model_graph_with_keyed_weights(built.graph, vec![file])
-                        .device(DevicePreference::Cpu)
-                        .option("optimization", "none")
+                        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
                         .build()
                         .unwrap();
                     let mut owner = None;

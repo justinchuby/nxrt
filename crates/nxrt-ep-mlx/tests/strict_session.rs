@@ -25,7 +25,6 @@ fn session(graph: Graph) -> anyhow::Result<InferenceSession> {
     let session = InferenceSession::builder()
         .model_graph(graph, Arc::new(Default::default()))
         .execution_provider(Arc::new(provider))
-        .option("optimization", "none")
         .build()?;
     let nodes = session.graph().nodes();
     ensure!(

@@ -3,7 +3,7 @@ use super::{
     linear, norm, write_mapped_checkpoint,
 };
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_beit_masked_image_checkpoint,
     import_image_classification_checkpoint, import_image_feature_checkpoint,
@@ -401,8 +401,7 @@ fn beit_native_preserves_relative_tables_and_original_pooling() {
         for optimization in ["none", "all"] {
             let mut runtime = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             assert_eq!(runtime.outputs()[0].name, "logits");
@@ -552,8 +551,7 @@ fn data2vec_vision_classifier_binds_original_namespace_and_pooling() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.graph.clone(), model.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             let out = session.run(&[("pixel_values", &input)]).unwrap();
@@ -741,8 +739,7 @@ fn relative_bias_features_keep_final_rows_and_omit_unused_weights() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.graph.clone(), model.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             assert_eq!(session.outputs()[0].name, "hidden_states");
@@ -852,8 +849,7 @@ fn beit_masked_image_matches_all_patch_logits_for_mixed_and_empty_masks() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.graph.clone(), model.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             assert_eq!(session.outputs()[0].name, "logits");

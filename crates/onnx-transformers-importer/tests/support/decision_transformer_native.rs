@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, linear, norm, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_decision_transformer_checkpoint};
 use serde_json::json;
 use std::{num::NonZeroUsize, sync::Arc};
@@ -179,8 +179,7 @@ fn decision_transformer_preserves_causal_triplets_and_rejects_invalid_timeline()
     for opt in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(model.graph.clone(), model.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", opt)
+            .execution_provider(crate::cpu_for_test(opt))
             .build()
             .unwrap();
         let run = |session: &mut InferenceSession,

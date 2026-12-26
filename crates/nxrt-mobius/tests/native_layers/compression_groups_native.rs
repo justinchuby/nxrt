@@ -4,7 +4,7 @@ use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module},
     nn::{CompressionCountLayout, CompressionGroups, CompressionGroupsInputs},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 const G: usize = 3;
 const D: usize = 3;
 fn session(batch: usize, packed: bool) -> InferenceSession {
@@ -87,8 +87,7 @@ fn session(batch: usize, packed: bool) -> InferenceSession {
         .unwrap();
     InferenceSession::builder()
         .model_graph_with_keyed_weights(graph.finish().unwrap(), vec![])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap()
 }

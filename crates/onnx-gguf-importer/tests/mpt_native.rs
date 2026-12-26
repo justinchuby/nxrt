@@ -2,7 +2,7 @@
 use nxrt_ir::{Attribute, DataType};
 use nxrt_loader::{AdmittedGgufGroup, AdmittedWeightSource, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_gguf_importer::{self as gguf, BuildOptions};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -317,8 +317,7 @@ fn check(authored: MptSource, export: bool) {
                 vec![nxrt_loader::KeyedWeightFile::gguf_source(source.clone())],
             )
             .external_weight_mapping_admission(admission.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         for name in index.tensors.keys() {
@@ -686,8 +685,7 @@ fn mpt_original_roles_geometry_position_history_and_extensions_refuse_then_mappe
             vec![nxrt_loader::KeyedWeightFile::gguf_source(source)],
         )
         .external_weight_mapping_admission(admission)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let token = Tensor::from_i64(&[1, 1], &[1]).unwrap();

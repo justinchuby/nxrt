@@ -57,11 +57,7 @@ fn builder(index: u32, dtype: DataType, opset: u64) -> SessionBuilder {
 }
 
 fn build(index: u32, dtype: DataType, opset: u64) -> Result<InferenceSession, Box<SessionError>> {
-    builder(index, dtype, opset)
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
-        .build()
-        .map_err(Box::new)
+    builder(index, dtype, opset).build().map_err(Box::new)
 }
 
 #[test]
@@ -938,8 +934,6 @@ fn check_governed_rocm_unpinned_custom_source_cover(
     let mut session = InferenceSession::builder()
         .model_graph(graph, weights)
         .execution_providers(ExecutionProviderOrder::new(host).then(device))
-        .option("optimization", "none")
-        .option("opset_conversion", if authored { "none" } else { "auto" })
         .placement_control(PlacementControl::new())
         .build()?;
     assert!(!session.placement_plan().unwrap().selected_by_region_cost);
@@ -1267,7 +1261,6 @@ fn check_governed_rocm_arithmetic_work(opset: u64) -> Result<(), Box<dyn std::er
     let mut session = InferenceSession::builder()
         .model_graph(source, weights)
         .execution_providers(ExecutionProviderOrder::new(host).then(device))
-        .option("optimization", "none")
         .placement_control(
             PlacementControl::new()
                 .pin_region(RegionSelector::Nodes([add, abs, sqrt, mul].into()), EpId(1))
@@ -1388,7 +1381,6 @@ fn governed_rocm_selects_a_cheaper_complete_calibrated_cover()
         let mut builder = InferenceSession::builder()
             .model_graph(graph, weights.clone())
             .execution_providers(ExecutionProviderOrder::new(device.clone()).then(host.clone()))
-            .option("optimization", "none")
             .placement_control(
                 PlacementControl::new()
                     .pin_region(RegionSelector::Nodes([head].into()), EpId(0))
@@ -1567,7 +1559,6 @@ fn check_rocm_unpinned_covers(
         let mut builder = InferenceSession::builder()
             .model_graph(source.clone(), weights.clone())
             .execution_providers(order.clone())
-            .option("optimization", "none")
             .placement_control(control);
         if let Some(model) = calibration {
             builder = builder.placement_cost_model(model);
@@ -1661,7 +1652,6 @@ fn check_rocm_unpinned_covers(
             let mut builder = InferenceSession::builder()
                 .model_graph(source.clone(), weights.clone())
                 .execution_providers(order.clone())
-                .option("optimization", "none")
                 .placement_control(control);
             if calibrated {
                 builder = builder.placement_cost_model(cheap.clone());
@@ -1715,7 +1705,6 @@ fn check_rocm_unpinned_covers(
             let mut builder = InferenceSession::builder()
                 .model_graph(source.clone(), weights.clone())
                 .execution_providers(order.clone())
-                .option("optimization", "none")
                 .placement_control(control);
             if calibrated {
                 builder = builder.placement_cost_model(cheap.clone());
@@ -2029,8 +2018,6 @@ fn check_governed_rocm_pointwise(
         Ok(InferenceSession::builder()
             .model_graph(graph.clone(), Default::default())
             .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?))
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .build()?)
     };
     let sealed_constants = with_weights || legacy_region;
@@ -2164,10 +2151,8 @@ fn built_in_rocm_keeps_legacy_matmul_on_the_whole_provider()
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut session = builder(0, DataType::Float32, 13)
-        .option("opset_conversion", "strict")
-        .build()?;
-    assert_eq!(session.graph().opset_import(""), Some(29));
+    let mut session = builder(0, DataType::Float32, 13).build()?;
+    assert_eq!(session.graph().opset_import(""), Some(13));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
     let a = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
@@ -2177,10 +2162,8 @@ fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
         [19., 22., 43., 50.]
     );
     assert!(matches!(
-        builder(0, DataType::Int32, 13)
-            .option("opset_conversion", "strict")
-            .build(),
-        Err(SessionError::OpsetConversion { diagnostics }) if diagnostics.contains("unsupported after conversion")
+        builder(0, DataType::Int32, 13).build(),
+        Err(SessionError::UnsupportedOp { .. })
     ));
     Ok(())
 }
@@ -2228,9 +2211,8 @@ fn ml_opset_conversion_routes_calibrated_svm_classification_to_the_rocm_plugin()
             device_type: DeviceType::Rocm,
             index: 0,
         })
-        .option("opset_conversion", "strict")
         .build()?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(1));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
     let bytes = [1i32, -1].map(i32::to_le_bytes).concat();
@@ -2277,9 +2259,8 @@ fn ml_opset_conversion_routes_svm_regression_to_the_rocm_plugin()
             device_type: DeviceType::Rocm,
             index: 0,
         })
-        .option("opset_conversion", "strict")
         .build()?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(1));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
     let features = [-1.0f32, 0.0, 2.0];
@@ -2327,9 +2308,8 @@ fn ml_opset_conversion_routes_linear_classification_to_the_rocm_plugin()
             device_type: DeviceType::Rocm,
             index: 0,
         })
-        .option("opset_conversion", "strict")
         .build()?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(1));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
     let x = Tensor::from_f32(&[2, 1], &[1.0, -1.0])?;
@@ -2376,9 +2356,8 @@ fn ml_opset_conversion_routes_linear_regression_to_the_rocm_plugin()
             device_type: DeviceType::Rocm,
             index: 0,
         })
-        .option("opset_conversion", "strict")
         .build()?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(1));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
     let bytes = [16_777_217.0f64, 16_777_216.0]
@@ -2421,9 +2400,8 @@ fn ml_opset_conversion_routes_feature_vectorizer_to_the_rocm_plugin()
             device_type: DeviceType::Rocm,
             index: 0,
         })
-        .option("opset_conversion", "strict")
         .build()?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(1));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
     let a = Tensor::from_i64(&[2, 3], &[16_777_217, -2, 999, 4, 5, 998])?;
@@ -2463,9 +2441,8 @@ fn ml_opset_conversion_routes_feature_extraction_to_the_rocm_plugin()
             device_type: DeviceType::Rocm,
             index: 0,
         })
-        .option("opset_conversion", "strict")
         .build()?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(1));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
     let bits = [
@@ -2519,11 +2496,10 @@ fn ml_opset_conversion_routes_one_hot_to_the_rocm_plugin() -> Result<(), Box<dyn
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
-            .option("opset_conversion", "strict")
             .build()?)
     };
     let mut session = build(graph.clone())?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(1));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
     let edge = 9_223_372_036_854_775_808.0f64;
@@ -2543,7 +2519,7 @@ fn ml_opset_conversion_routes_one_hot_to_the_rocm_plugin() -> Result<(), Box<dyn
         .attributes_mut()
         .insert("zeros".into(), Attribute::Int(0));
     let mut session = build(graph)?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(1));
     assert!(session.execution_provider_fallback_report().is_none());
     let good = [-2.9, -edge, -0.5, 0.0, -edge, -2.0]
         .map(f64::to_le_bytes)
@@ -2592,9 +2568,8 @@ fn ml_opset_conversion_routes_label_lookup_to_the_rocm_plugin()
             device_type: DeviceType::Rocm,
             index: 0,
         })
-        .option("opset_conversion", "strict")
         .build()?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(2));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
     let x = Tensor::from_i64(&[4], &[i64::MIN, 7, 0, i64::MAX])?;
@@ -2666,9 +2641,8 @@ fn ml_opset_conversion_routes_tree_regression_to_the_rocm_plugin()
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
-            .option("opset_conversion", "strict")
             .build()?;
-        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(3));
         assert!(session.execution_provider_fallback_report().is_none());
         assert_whole_rocm(&session);
         let scores = session.run(&[("x", &input)])?[0].to_vec_f32();
@@ -2834,10 +2808,9 @@ fn ml_fp64_legacy_average_converts_and_runs_on_rocm() -> Result<(), Box<dyn std:
             device_type: DeviceType::Rocm,
             index: 0,
         })
-        .option("opset_conversion", "strict")
         .build()?;
-    assert_eq!(session.graph().opset_import(""), Some(29));
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(session.graph().opset_import(""), Some(13));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(3));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
     let input = Tensor::from_raw(
@@ -2952,10 +2925,9 @@ fn ml_fp64_legacy_score_transforms_convert_and_run_without_host_fallback_on_rocm
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
-            .option("opset_conversion", "strict")
             .build()?;
         assert_eq!(session.graph().opset_import(""), Some(29));
-        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(3));
         assert!(session.execution_provider_fallback_report().is_none());
         assert_whole_rocm(&session);
         let x = Tensor::from_raw(
@@ -3000,7 +2972,6 @@ fn strict_rocm_ml_session(graph: Graph) -> Result<InferenceSession, Box<dyn std:
             device_type: DeviceType::Rocm,
             index: 0,
         })
-        .option("opset_conversion", "strict")
         .build()?;
     assert_whole_rocm(&session);
     Ok(session)
@@ -3051,7 +3022,6 @@ fn argmax_fp64_keeps_tie_order_and_strided_axis_on_rocm() -> Result<(), Box<dyn 
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
-            .option("opset_conversion", "strict")
             .build()?;
         assert!(session.execution_provider_fallback_report().is_none());
         let result = session.run(&[("x", &x)])?;
@@ -3082,7 +3052,6 @@ fn softmax_fp64_reduces_the_strided_axis_and_writes_every_output_on_rocm()
             device_type: DeviceType::Rocm,
             index: 0,
         })
-        .option("opset_conversion", "strict")
         .build()?;
     assert!(session.execution_provider_fallback_report().is_none());
     let large = (1_u64 << 53) as f64;
@@ -3178,9 +3147,8 @@ fn ml_opset_upgrade_executes_preprocessing_chain_on_rocm() -> Result<(), Box<dyn
             device_type: DeviceType::Rocm,
             index: 0,
         })
-        .option("opset_conversion", "strict")
         .build()?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(1));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
     let x = Tensor::from_f32(&[2, 2], &[f32::NAN, 1.0, 1.0, f32::NAN])?;
@@ -3369,7 +3337,6 @@ fn check_fixed_rocm_q8_source_budget(
         })
         .load_limits(limits)
         .placement_control(control)
-        .option("optimization", "none")
         .build()?;
     assert_whole_rocm(&session);
     assert_eq!(
@@ -3486,7 +3453,6 @@ fn partial_rocm_pin_keeps_a_verified_q8_cover_under_the_opt_out()
         .placement_control(
             PlacementControl::new().pin_region(RegionSelector::Nodes([projection].into()), EpId(1)),
         )
-        .option("optimization", "none")
         .build()?;
     assert_whole_rocm(&session);
     let region = &session.heterogeneous_plan().unwrap().partitions[0];
@@ -3526,8 +3492,6 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .build()
             .map_err(Box::new)
     };
@@ -3670,8 +3634,6 @@ fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .build()
             .map_err(Box::new)
     };
@@ -3679,8 +3641,6 @@ fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
         InferenceSession::builder()
             .model_bytes(model)
             .device(DevicePreference::Cpu)
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .build()
             .map_err(Box::new)
     };
@@ -3836,8 +3796,6 @@ fn verified_k_quant_projection_matches_decoded_f64_reference()
         let mut cpu = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .device(DevicePreference::Cpu)
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .build()?;
         let input = Tensor::from_raw(DataType::Uint8, vec![packed.len()], packed)?;
         Ok(cpu.run(&[("packed", &input)])?[0].to_vec_f32())
@@ -3884,8 +3842,6 @@ fn verified_k_quant_projection_matches_decoded_f64_reference()
                     device_type: DeviceType::Rocm,
                     index: 0,
                 })
-                .option("optimization", "none")
-                .option("opset_conversion", "none")
                 .build()?;
             assert!(session.execution_provider_fallback_report().is_none());
             assert_whole_rocm(&session);
@@ -3964,12 +3920,7 @@ fn verified_q5_projection_matches_cpu_on_resident_packed_weights()
                 append_q5_codes(&mut packed, |lane| quant(col, block * lanes + lane));
             }
         }
-        let builder = |model| {
-            InferenceSession::builder()
-                .model_bytes(model)
-                .option("optimization", "none")
-                .option("opset_conversion", "none")
-        };
+        let builder = |model| InferenceSession::builder().model_bytes(model);
         let model = packed_projection_model(
             Format::Q5_0,
             [rows, width, DEPTH],
@@ -4052,7 +4003,6 @@ fn strict_rocm_binds_dense_constant_rhs_once() -> Result<(), Box<dyn std::error:
     );
     let mut session = builder(0, DataType::Float32, 29)
         .model_graph(graph, Default::default())
-        .option("optimization", "none")
         .build()?;
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
@@ -4124,12 +4074,7 @@ fn strict_symbolic_rocm_routes_rms_norm_with_resident_initializers()
         graph.insert_node(node);
     }
 
-    let builder = || {
-        InferenceSession::builder()
-            .model_graph(graph.clone(), Default::default())
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
-    };
+    let builder = || InferenceSession::builder().model_graph(graph.clone(), Default::default());
     let mut cpu = builder().device(DevicePreference::Cpu).build()?;
     // SAFETY: Load the locally built first-party AMD plugin; each run supplies
     // both symbolic extents and requests only the final output readback.
@@ -4237,14 +4182,12 @@ fn strict_rocm_group_norm_uses_declared_stash_before_float64_affine()
         graph.insert_node(node);
         let mut rocm = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("optimization", "none")
-            .option("opset_conversion", "strict")
             .device(DevicePreference::Explicit {
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
             .build()?;
-        assert_eq!(rocm.graph().opset_import(""), Some(29));
+        assert_eq!(rocm.graph().opset_import(""), Some(opset));
         assert!(rocm.execution_provider_fallback_report().is_none());
         assert_whole_rocm(&rocm);
         let scale = make_double(vec![scale.len()], scale)?;
@@ -4298,8 +4241,6 @@ fn strict_rocm_gather_preserves_bits_and_rejects_bad_indices()
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
-            .option("optimization", "none")
-            .option("opset_conversion", "strict")
             .build()?;
         assert!(session.execution_provider_fallback_report().is_none());
         assert_whole_rocm(&session);
@@ -4396,19 +4337,16 @@ fn strict_rocm_group_norm_preserves_float16_and_bfloat16_stashes()
         graph.insert_node(node);
         let mut cpu = InferenceSession::builder()
             .model_graph(graph.clone(), Default::default())
-            .option("opset_conversion", "off")
             .device(DevicePreference::Cpu)
             .build()?;
         let mut rocm = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("optimization", "none")
-            .option("opset_conversion", "strict")
             .device(DevicePreference::Explicit {
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
             .build()?;
-        assert_eq!(rocm.graph().opset_import(""), Some(29));
+        assert_eq!(rocm.graph().opset_import(""), Some(opset));
         assert!(rocm.execution_provider_fallback_report().is_none());
         assert_eq!(rocm.graph().nodes().len(), 1);
         assert_whole_rocm(&rocm);
@@ -4475,12 +4413,7 @@ fn strict_rocm_rms_norm_rounds_float_squares_before_reduction()
     node.attributes
         .insert("epsilon".into(), Attribute::Float(0.));
     graph.insert_node(node);
-    let builder = || {
-        InferenceSession::builder()
-            .model_graph(graph.clone(), Default::default())
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
-    };
+    let builder = || InferenceSession::builder().model_graph(graph.clone(), Default::default());
     let mut cpu = builder().device(DevicePreference::Cpu).build()?;
     let mut rocm = builder()
         .device(DevicePreference::Explicit {
@@ -4659,8 +4592,6 @@ fn verified_packed_get_rows(
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .build()
             .map_err(Box::new)
     };
@@ -4683,8 +4614,6 @@ fn verified_packed_get_rows(
         let mut reference = InferenceSession::builder()
             .model_bytes(model(dtype, 3))
             .device(DevicePreference::Cpu)
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .build()?;
         assert!(session.execution_provider_fallback_report().is_none());
         assert_whole_rocm(&session);
@@ -4752,8 +4681,6 @@ fn verified_packed_get_rows(
     let session = InferenceSession::builder()
         .model_bytes(model(DataType::Int64, -1))
         .execution_provider(provider.clone())
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
         .build()?;
     let ids = session.graph().inputs()[0];
     let [_, nxrt_ir::Dim::Symbolic(sequence)] = session.graph().value(ids).shape() else {

@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_jev_decision_head_checkpoint};
 use serde_json::json;
 use std::{fs, sync::Arc};
@@ -80,8 +80,7 @@ fn jev_reads_only_original_sidecar_and_compacts_marked_options() {
     }
     let mut session = InferenceSession::builder()
         .model_graph(model.graph, model.weights)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let hidden = Tensor::from_f32(&[1, 3, 2], &[0., 2., 4., 5., 3., 1.]).unwrap();

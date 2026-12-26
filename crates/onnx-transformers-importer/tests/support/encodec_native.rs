@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_encodec_decoder_checkpoint, import_encodec_encoder_checkpoint,
 };
@@ -483,8 +483,7 @@ fn encodec_decoder_matches_per_chunk_rvq_lstm_and_synthesis() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.graph.clone(), model.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             assert_eq!(session.outputs()[0].name, "audio_values");
@@ -769,8 +768,7 @@ fn encodec_encoder_uses_exact_strided_padding_and_source_residual_codebooks() {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.graph.clone(), model.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             assert_eq!(session.outputs()[0].name, "audio_codes");

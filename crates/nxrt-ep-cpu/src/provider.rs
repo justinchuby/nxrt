@@ -48,6 +48,7 @@ pub struct CpuExecutionProvider {
     context: std::sync::Arc<CpuExecutionContext>,
     graph_compiler: Option<std::sync::Arc<dyn nxrt_ep_api::GraphKernelCompiler>>,
     compile_host_regions: bool,
+    skip_optional_passes: bool,
     expert_target: Option<std::sync::Arc<ExpertBodyTarget>>,
 }
 
@@ -189,6 +190,21 @@ impl CpuExecutionProvider {
         Self::with_resources(CpuMemoryResources::default())
     }
 
+    /// CPU baseline for differential tests. Keep required version conversion
+    /// and kernel preparation, without optional portable rewrites.
+    pub fn without_optional_passes(mut self) -> Self {
+        self.skip_optional_passes = true;
+        self
+    }
+
+    /// Create an initialized CPU baseline with default memory resources.
+    /// Provider kernel selection still applies, including required lowering.
+    pub fn unfused() -> Result<std::sync::Arc<Self>> {
+        Ok(std::sync::Arc::new(
+            Self::initialized_with_resources(Default::default())?.without_optional_passes(),
+        ))
+    }
+
     /// Construct all CPU factories with the same immutable session resources.
     pub fn with_resources(resources: CpuMemoryResources) -> Result<Self> {
         Ok(Self::with_resources_and_backend(
@@ -240,6 +256,7 @@ impl CpuExecutionProvider {
             }),
             graph_compiler: None,
             compile_host_regions: false,
+            skip_optional_passes: false,
             expert_target: None,
         }
     }
@@ -355,6 +372,7 @@ impl CpuExecutionProvider {
             context: self.context.clone(),
             graph_compiler: self.graph_compiler.clone(),
             compile_host_regions: self.compile_host_regions,
+            skip_optional_passes: self.skip_optional_passes,
             expert_target: Some(std::sync::Arc::new(ExpertBodyTarget {
                 provider,
                 eligible_experts,
@@ -426,6 +444,7 @@ impl CpuExecutionProvider {
             context: std::sync::Arc::clone(&self.context),
             graph_compiler: None,
             compile_host_regions: false,
+            skip_optional_passes: self.skip_optional_passes,
             expert_target: self.expert_target.clone(),
         })
     }
@@ -829,6 +848,11 @@ impl ExecutionProvider for CpuExecutionProvider {
             return self.prepare_compiled_host_graph(graph, ctx, execution_resources, preparation);
         }
         nxrt_ep_ops::optimize::require_current_opset(graph, self.name())?;
+        // Expert partition preparation needs original bank views and physical
+        // transposes. Generic folding can materialize an entire expert bank.
+        if self.skip_optional_passes || self.expert_target.is_some() {
+            return Ok(());
+        }
         nxrt_ep_ops::optimize::standard(graph, ctx, self)
     }
 
@@ -889,6 +913,7 @@ impl ExecutionProvider for CpuExecutionProvider {
                     context: std::sync::Arc::clone(&self.context),
                     graph_compiler: None,
                     compile_host_regions: false,
+                    skip_optional_passes: self.skip_optional_passes,
                     expert_target: self.expert_target.clone(),
                 };
                 compiler.claim_graph(graph, &leaf)

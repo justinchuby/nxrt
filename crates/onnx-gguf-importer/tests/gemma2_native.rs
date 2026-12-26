@@ -251,8 +251,7 @@ fn execute_fixture_layout(
                 vec![KeyedWeightFile::gguf_source(source.clone())],
             )
             .external_weight_mapping_admission(policy.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
     };
@@ -629,8 +628,7 @@ fn reusable_softcap_native_floating_dtypes_follow_explicit_per_operation_roundin
         graph.output("output", &result).unwrap();
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(graph.finish().unwrap(), vec![])
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let bytes = data
@@ -717,8 +715,7 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
             vec![KeyedWeightFile::gguf_source(source.clone())],
         )
         .external_weight_mapping_admission(policy.clone())
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let ids = [1i64, 3, 2, 5, 1, 6, 4];

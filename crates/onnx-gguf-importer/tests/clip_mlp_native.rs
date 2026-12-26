@@ -1,7 +1,7 @@
 //! Actual converted GGUF versus independently executed HF CLIP + affine MLP.
 use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_gguf_importer::clip::{self, BuildOptions};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[derive(Debug)]
@@ -72,8 +72,7 @@ fn clip_mlp_native_matches_actual_hf_all_saved_blocks_and_original_mapping() {
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(source.clone())])
         .external_weight_mapping_admission(admission)
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let mappings = session
@@ -299,8 +298,7 @@ fn clip_modules_reuse_parameters_within_a_graph_and_across_graphs() {
                 vec![KeyedWeightFile::gguf_source(source.clone())],
             )
             .external_weight_mapping_admission(admission.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let bindings = session

@@ -195,14 +195,11 @@ fn resources() -> Resources {
 fn session(
     source: &AdmittedWeightSource,
     resources: &Resources,
-    optimization: &str,
     expose_full_table: bool,
 ) -> std::result::Result<InferenceSession, Box<nxrt_session::SessionError>> {
     let mut graph = graph(source);
     if expose_full_table {
-        // A public full-table output must survive provider passes. The session
-        // optimization option only controls device-independent passes, not EP
-        // fusion, so "none" by itself is not an unfused execution control.
+        // A public full-table output must survive provider passes.
         let decoded = graph
             .nodes()
             .values()
@@ -218,7 +215,6 @@ fn session(
     InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(source.clone())])
         .execution_provider(resources.provider.clone())
-        .option("optimization", optimization)
         .build()
         .map_err(Box::new)
 }
@@ -322,7 +318,7 @@ fn iq4nl_original_ngram_selected_rows_fuse_and_run_under_cap_that_refuses_full_t
     // 4MiB expansion observable and preventing legal selected-row EP fusion.
     // No dummy reservation or second per-value credit.
     let unfused_resources = resources();
-    let refusal: Box<dyn Error> = match session(&source, &unfused_resources, "none", true) {
+    let refusal: Box<dyn Error> = match session(&source, &unfused_resources, true) {
         Err(error) => error,
         Ok(mut session) => {
             for (op, expected) in [
@@ -351,7 +347,7 @@ fn iq4nl_original_ngram_selected_rows_fuse_and_run_under_cap_that_refuses_full_t
     drop(refusal);
     drop(unfused_resources);
     let resources = resources();
-    let mut optimized = session(&source, &resources, "all", false).unwrap();
+    let mut optimized = session(&source, &resources, false).unwrap();
     assert_eq!(
         optimized
             .graph()

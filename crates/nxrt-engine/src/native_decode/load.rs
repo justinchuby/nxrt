@@ -556,26 +556,11 @@ impl NativeDecodeSession {
         } else {
             source
         };
-        let optimization = source.optimization_for("basic");
         let mut builder = source
             .configure(builder, options.keyed_weight_files)
             .load_limits(*options.onnx_load_limits)
             .device(preference)
-            .decode_precision(options.decode_precision)
-            // Constant-fold before weight-placement analysis runs: quantized
-            // MoE exporters (e.g. mobius's QMoE gate/up-row interleave) emit
-            // Reshape/Transpose chains over literal weight initializers,
-            // relying on the runtime to fold them into a single initializer
-            // at load time — exactly what stock ORT's own graph optimizer
-            // does. `Basic` is structure-preserving (ConstantFolding +
-            // DeadNodeElimination only), so this never changes model outputs.
-            //
-            // Fresh file/keyed sources take this production load policy. An
-            // already loaded BoundGraph keeps its graph/store identity and
-            // selects no optimization instead. See the tracked follow-up on
-            // `MAX_WEIGHT_FOLD_ELEMS` in
-            // `nxrt-optimizer::constant_folding` for the tradeoff.
-            .option("optimization", optimization);
+            .decode_precision(options.decode_precision);
         if matches!(&device, NativeDecodeDevice::Cuda { .. }) {
             builder = with_declared_state_extents(builder, options.io);
         }
@@ -583,9 +568,6 @@ impl NativeDecodeSession {
             let io = options
                 .io
                 .context("retained AMD generation requires typed decoder I/O")?;
-            builder = builder
-                .option("optimization", "none")
-                .option("opset_conversion", "none");
             for (port, axis, extent) in super::resident::retained_amd_dimension_overrides(io)? {
                 builder = builder.dimension_override(port, axis, extent);
             }
@@ -996,7 +978,6 @@ impl NativeDecodeSession {
             let mut builder = InferenceSession::builder()
                 .model(path)
                 .execution_provider(provider.clone())
-                .option("optimization", "basic")
                 .runtime_policy(crate::native_decode_device::session_runtime_policy());
             for file in native_decoder_weight_files(path)? {
                 builder = builder.keyed_weight_file(file);
@@ -1081,12 +1062,7 @@ impl NativeDecodeSession {
             | NativeDecodeDevice::HybridExperts { .. } => DevicePreference::Cpu,
         };
         let path = path.as_ref();
-        let mut builder = InferenceSession::builder()
-            .model(path)
-            .device(preference)
-            // See the identical `.option("optimization", "basic")` rationale
-            // in `load_with_resources` above.
-            .option("optimization", "basic");
+        let mut builder = InferenceSession::builder().model(path).device(preference);
         if requested_cuda {
             builder = with_declared_state_extents(builder, io);
         }

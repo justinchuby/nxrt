@@ -325,7 +325,6 @@ impl CapacityPair {
             InferenceSession::builder()
                 .model_graph_with_keyed_weights(model.graph.clone(), self.keyed_files.clone())
                 .device(DevicePreference::Cpu)
-                .option("optimization", "none")
                 .build()
                 .map_err(|error| error.to_string())?,
         )

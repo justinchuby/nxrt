@@ -339,14 +339,49 @@ impl ExecutionProvider for QnnExecutionProvider {
         DeviceId::cpu()
     }
 
-    fn allows_weight_subgraph_precomputation(&self) -> bool {
-        // Extra constant evaluation can replace a compact CPU weight program
-        // with ordinary float tensors and select a different arithmetic path.
-        self.host_fallback.as_ref().is_none_or(|fallback| {
-            !(self.backend_kind() == QnnBackendKind::Htp
+    fn optimize_graph(
+        &self,
+        graph: &mut Graph,
+        ctx: &nxrt_ir::graph_rewrite::PassContext,
+        _: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        _: nxrt_ep_api::GraphPreparationScope,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        // Mixed candidates must keep the fallback's authored arithmetic.
+        if self.host_fallback.is_none() && !ctx.required_only() {
+            nxrt_ep_ops::optimize::upgrade(graph, ctx, self);
+        }
+        Ok(())
+    }
+
+    fn prepare_weights(
+        &self,
+        ctx: &nxrt_ir::graph_rewrite::PassContext,
+        fold: &mut nxrt_ep_api::provider::WeightFolder<'_>,
+    ) {
+        let Some(fallback) = &self.host_fallback else {
+            fold(nxrt_ep_api::provider::WeightFoldScope::EntireCandidate);
+            return;
+        };
+        // A staged accelerator may impose its own arithmetic constraints
+        // downstream. Its Host buffer address alone cannot certify them.
+        if !fallback.device_type().is_host_accessible()
+            || (self.backend_kind() == QnnBackendKind::Htp
                 && self.config().htp.precision == HtpPrecision::PreserveFloat32)
-                && fallback.allows_weight_subgraph_precomputation()
-        })
+        {
+            return;
+        }
+        // Match with the same resolver and partial-coverage rules as compilation.
+        // Query lazily so a graph without weight programs pays no partition cost.
+        fold(nxrt_ep_api::provider::WeightFoldScope::Claimed(&|graph| {
+            let Ok(shared) = self.identity.get_or_init_context() else {
+                return Default::default();
+            };
+            let Ok(parts) = partition_graph(&shared, graph, ctx.initializer_resolver(), true)
+            else {
+                return Default::default();
+            };
+            parts.into_iter().flat_map(|part| part.node_ids).collect()
+        }));
     }
 
     fn initialize(&mut self, _config: &EpConfig) -> nxrt_ep_api::Result<()> {

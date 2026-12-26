@@ -1772,7 +1772,6 @@ pub(super) mod fixed_slot_tests {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(nxrt_loader::WeightStore::default()))
             .execution_provider(plugin)
-            .option("optimization", "none")
             .build()?;
         let partition = session
             .graph()
@@ -2037,7 +2036,6 @@ pub(super) mod fixed_slot_tests {
                 Arc::default(),
             )
             .execution_provider(plugin)
-            .option("optimization", "none")
             .build()?;
         let report = session
             .heterogeneous_placement_report()
@@ -2194,7 +2192,6 @@ pub(super) mod fixed_slot_tests {
                 Arc::new(nxrt_loader::WeightStore::default()),
             )
             .execution_provider(plugin)
-            .option("optimization", "none")
             .build()?;
         let partition = fixed_kv_partition(&session, "past", "present", "positions", false, false)
             .with_context(|| {
@@ -2583,7 +2580,6 @@ pub(super) mod fixed_slot_tests {
                 Arc::new(nxrt_loader::WeightStore::default()),
             )
             .execution_provider(plugin)
-            .option("optimization", "none")
             .build()?;
         assert!(fixed_multi_slot_partition(&session, "past", "present", "positions").is_some());
         assert!(fixed_multi_slot_partition(&session, "past", "present", "ids").is_none());

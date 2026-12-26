@@ -209,7 +209,6 @@ fn build_sidecar_session(
         .model_graph_with_keyed_weights(graph, keyed_files.to_vec())
         .device(preference)
         .load_limits(*onnx_load_limits)
-        .option("optimization", "basic")
         .external_weight_mapping_admission(mapping);
     let header_funding = state_scope
         .host_resource_funding()

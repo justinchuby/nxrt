@@ -244,8 +244,12 @@ impl ExecutionProvider for CudaExecutionProvider {
         nxrt_ep_ops::optimize::fold_and_fuse(graph, ctx)
     }
 
-    fn allows_weight_subgraph_precomputation(&self) -> bool {
-        true
+    fn prepare_weights(
+        &self,
+        _ctx: &nxrt_ir::graph_rewrite::PassContext,
+        fold: &mut nxrt_ep_api::provider::WeightFolder<'_>,
+    ) {
+        fold(nxrt_ep_api::provider::WeightFoldScope::EntireCandidate);
     }
 
     fn validate_external_device_range(

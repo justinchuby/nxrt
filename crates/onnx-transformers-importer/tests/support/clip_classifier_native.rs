@@ -4,7 +4,7 @@ use super::{
     write_mapped_checkpoint_with_positions,
 };
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_clip_vision_checkpoint, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -231,8 +231,7 @@ fn clip_classifier_uses_unmodified_final_patch_mean_and_original_safetensors_ran
     for optimization in ["none", "all"] {
         let mut session = InferenceSession::builder()
             .model_graph(imported.graph.clone(), imported.weights.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", optimization)
+            .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(session.outputs()[0].name, "logits");
@@ -389,8 +388,7 @@ fn clip_vision_normalizes_only_the_class_row_and_projects_with_original_weights(
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", opt)
+                .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
             assert_eq!(

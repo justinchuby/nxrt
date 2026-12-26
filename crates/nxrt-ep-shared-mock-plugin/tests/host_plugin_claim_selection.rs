@@ -62,8 +62,6 @@ fn cost_declined_host_regions_do_not_compile() -> Result<(), Box<dyn std::error:
         Ok(InferenceSession::builder()
             .model_graph(graph.clone(), Default::default())
             .execution_provider(Arc::new(provider))
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
             .build()?)
     };
 

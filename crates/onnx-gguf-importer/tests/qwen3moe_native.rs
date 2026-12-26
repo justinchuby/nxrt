@@ -3,7 +3,7 @@
 use nxrt_ir::DataType;
 use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_gguf_importer::{self as gguf, BuildOptions};
 use std::{
     collections::BTreeMap,
@@ -403,8 +403,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
             vec![KeyedWeightFile::gguf_source(source.clone())],
         )
         .external_weight_mapping_admission(policy.clone())
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     if packed > 0 {
@@ -507,8 +506,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
                 vec![KeyedWeightFile::gguf_source(source.clone())],
             )
             .external_weight_mapping_admission(policy.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let actual = execute(

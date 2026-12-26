@@ -4,7 +4,7 @@
 //! * loaded ONNX models (`SessionBuilder::model_bytes` with default optimization)
 //! * imported IR graphs (`InferenceSession::from_graph` and `SessionBuilder::model_graph`)
 //!
-//! Every fused operator is compared against its `optimization="none"` unfused
+//! Every fused operator is compared against its unfused CPU
 //! decomposition on real `InferenceSession` execution:
 //! - `RotaryEmbedding` (opset 23): `interleaved=0` (full, partial, with `position_ids`),
 //!   `interleaved=1` (strided slice and reshape-split)
@@ -128,9 +128,9 @@ fn assert_close(label: &str, actual: &[Tensor], expected: &[Tensor], atol: f32) 
 }
 
 /// Execute `graph` three ways:
-/// 1. `optimization="none"` (unfused ONNX bytes reference)
-/// 2. default `model_bytes` (loaded ONNX model with default `OptimizationLevel::All`)
-/// 3. default `from_graph` + `model_graph` (imported IR graph with default `OptimizationLevel::All`)
+/// 1. unfused CPU provider (ONNX bytes reference)
+/// 2. default `model_bytes` (loaded ONNX model)
+/// 3. default `from_graph` + `model_graph` (imported IR graph)
 ///
 /// Asserts that `expected_std_op` fused on BOTH loaded bytes and imported graph
 /// paths and that all outputs match within `atol`.
@@ -146,12 +146,12 @@ fn assert_fusion_parity(
 
     let mut unfused = InferenceSession::builder()
         .model_bytes(bytes.clone())
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .expect("build unfused session");
     let expected = unfused.run(feeds).expect("run unfused");
 
-    // Path A: loaded ONNX bytes (default optimization = All).
+    // Path A: loaded ONNX bytes.
     let mut fused_bytes = InferenceSession::builder()
         .model_bytes(bytes)
         .build()
@@ -164,7 +164,7 @@ fn assert_fusion_parity(
     let out_bytes = fused_bytes.run(feeds).expect("run fused bytes");
     assert_close(&format!("{label} [bytes]"), &out_bytes, &expected, atol);
 
-    // Path B: imported graph via `InferenceSession::from_graph` (default optimization = All).
+    // Path B: imported graph via `InferenceSession::from_graph`.
     let mut fused_from_graph =
         InferenceSession::from_graph(graph.clone()).expect("build from_graph session");
     assert_eq!(
@@ -180,7 +180,7 @@ fn assert_fusion_parity(
         atol,
     );
 
-    // Path C: imported graph via `SessionBuilder::model_graph` (default optimization = All).
+    // Path C: imported graph via `SessionBuilder::model_graph`.
     let mut fused_model_graph = InferenceSession::builder()
         .model_graph(graph, Arc::new(WeightStore::new()))
         .build()

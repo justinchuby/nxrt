@@ -301,7 +301,6 @@ impl PreparedModel {
             .model_graph_with_keyed_weights(graph, imported.keyed_files.clone())
             .external_weight_mapping_admission(imported.mapping.clone())
             .load_limits(imported.onnx_load_limits)
-            .option("optimization", "basic")
             .execution_resources(Arc::new(nxrt_ep_api::resources::ExecutionResources::new(
                 domain.clone(),
                 vec![],

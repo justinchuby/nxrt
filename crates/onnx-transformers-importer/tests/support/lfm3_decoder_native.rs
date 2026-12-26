@@ -3,7 +3,7 @@ use super::{
 };
 use half::bf16;
 use nxrt_metadata::{LiteralValue, ScalarValue, TensorDimension};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_lfm3_checkpoint};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
@@ -344,8 +344,7 @@ fn lfm3_released_layout_preserves_zero_tail_rope_and_all_cache_kinds() {
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(m.model.graph.clone(), m.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             let initial = || {

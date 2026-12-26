@@ -6,7 +6,7 @@ use nxrt_mobius::{
     component::TensorBinding,
     nn::{NGramConfig, NGramInputs, NGramLookup},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 const EOS: i64 = 2;
 const MULT: [i64; 3] = [i64::MAX - 2, (1i64 << 45) + 17, (1i64 << 47) + 39];
 const VOCAB: [i64; 4] = [5, 7, 11, 13];
@@ -169,8 +169,7 @@ fn scalar(rows: &[Vec<i64>]) -> (Vec<i64>, Vec<f32>) {
 fn session(graph: Graph, path: &std::path::Path) -> InferenceSession {
     InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(path)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap()
 }

@@ -9,21 +9,18 @@
 //! ONNX bytes, and runs it through the production `nxrt-session`
 //! pipeline TWO ways:
 //!
-//! * `optimization="none"` — the unfused reference (`MatMul` + `Add` + `Relu`
+//! * `CpuExecutionProvider::unfused()` — the reference (`MatMul` + `Add` + `Relu`
 //!   standalone kernels);
-//! * `optimization="all"` — the full device-independent pipeline, which fuses
+//! * the default CPU pipeline, which fuses
 //!   the three ops into a single `com.microsoft::FusedGemm` node backed by the
 //!   CPU kernel.
 //!
 //! We assert the two outputs are numerically identical (both paths use the same
 //! `matmul_dense` GEMM + broadcast-add + `max(0, x)`, so this is byte-identical,
-//! bounded by a tight `1e-6` atol) AND that the `"all"` graph really fused: it
+//! bounded by a tight `1e-6` atol) AND that the default CPU graph really fused: it
 //! contains exactly one `FusedGemm` node and zero surviving standalone
 //! `MatMul`/`Add`/`Relu` for the region — mirroring
 //! `full_optimization_actually_fuses_layernorm_and_matmul_bias`.
-//!
-//! Nothing here special-cases any model: the graph is a generic fixture and
-//! `"optimization"` is a generic, model-agnostic option.
 
 use nxrt_ir::{DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape};
 use nxrt_loader::{Model, encode_model};
@@ -93,7 +90,7 @@ fn count(g: &nxrt_ir::Graph, op: &str) -> usize {
 }
 
 /// End-to-end: the fused `"all"` output equals the unfused `"none"` output, and
-/// the `"all"` graph really collapsed the trio into one `FusedGemm` node.
+/// the default CPU graph really collapsed the trio into one `FusedGemm` node.
 #[test]
 fn fused_gemm_parity_and_fusion_fires() {
     let bytes = build_model_bytes();
@@ -102,7 +99,7 @@ fn fused_gemm_parity_and_fusion_fires() {
     // (a) Unfused reference: MatMul + Add + Relu standalone kernels.
     let mut unfused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .expect("build unfused session");
     let unfused_out = unfused.run(&[("X", &x)]).expect("run unfused");
@@ -110,7 +107,6 @@ fn fused_gemm_parity_and_fusion_fires() {
     // (b) Fused: the full pipeline emits a single FusedGemm.
     let mut fused = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .option("optimization", "all")
         .build()
         .expect("build fused session");
 

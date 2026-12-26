@@ -117,7 +117,6 @@ fn strict_opset_upgrade_executes_activations_on_ane() -> Result<(), Box<dyn std:
         let mut session = InferenceSession::builder()
             .model_graph(g, Default::default())
             .execution_provider(provider.clone())
-            .option("opset_conversion", "strict")
             .build()?;
         assert_eq!(session.graph().opset_import(""), Some(29));
         assert_eq!(session.graph().num_nodes(), 1);
@@ -175,7 +174,6 @@ fn strict_group_normalization_upgrade_executes_on_ane() -> Result<(), Box<dyn st
     let mut session = InferenceSession::builder()
         .model_graph(g, Default::default())
         .execution_provider(provider)
-        .option("opset_conversion", "strict")
         .build()?;
     assert_eq!(session.graph().opset_import(""), Some(29));
     assert!(session.graph().nodes().values().all(is_plugin_fused_node));
@@ -283,7 +281,6 @@ fn strict_ml_forest_preserves_fp16_root_order_and_sparse_targets_on_ane()
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(provider.clone())
-            .option("opset_conversion", "strict")
             .build()?;
         assert!(session.execution_provider_fallback_report().is_none());
         assert!(session.graph().nodes().values().all(is_plugin_fused_node));
@@ -379,7 +376,6 @@ fn strict_ml_tree_ensemble_executes_on_ane() -> Result<(), Box<dyn std::error::E
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(provider.clone())
-            .option("opset_conversion", "strict")
             .build()?;
         assert_eq!(session.graph().num_nodes(), 1);
         assert!(session.graph().nodes().values().all(is_plugin_fused_node));

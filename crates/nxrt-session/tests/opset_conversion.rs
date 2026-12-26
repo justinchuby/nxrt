@@ -1,5 +1,5 @@
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, TensorLayout, static_shape};
-use nxrt_session::{InferenceSession, SessionError, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use std::sync::{Arc, Mutex};
 
 #[path = "support/half_tree.rs"]
@@ -7,26 +7,42 @@ mod half_tree;
 #[path = "support/legacy_ml_classifier.rs"]
 mod legacy_ml_classifier;
 
+// Conversion diagnostics belong to the converter. Native inference must also
+// reject a legacy graph when CPU has no semantics-preserving implementation.
+fn rejected_ml_upgrade(graph: Graph) -> String {
+    let domain = onnx_std::OpsetDomain::Ml;
+    let (_, report) = onnx_std::VersionConverter::for_runtime()
+        .convert_domain_graph_candidate(&graph, domain, domain.latest())
+        .unwrap();
+    assert!(!report.is_success());
+    let failure = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .build();
+    assert!(matches!(
+        failure,
+        Err(nxrt_session::SessionError::UnsupportedOp { .. })
+    ));
+    report.diagnostics()
+}
+
 #[test]
-fn strict_ml_float16_tree_preserves_native_score_rounding_on_cpu()
+fn cpu_ml_float16_tree_preserves_native_score_rounding_on_cpu()
 -> Result<(), Box<dyn std::error::Error>> {
     half_tree::check_half_tree(|graph| {
         Ok(InferenceSession::builder()
             .model_graph(graph, Default::default())
             .device(nxrt_session::DevicePreference::Cpu)
-            .option("opset_conversion", "strict")
             .build()?)
     })
 }
 
 #[test]
-fn strict_ml_float64_legacy_classifier_preserves_scores_and_labels_on_cpu()
+fn cpu_ml_float64_legacy_classifier_preserves_scores_and_labels_on_cpu()
 -> Result<(), Box<dyn std::error::Error>> {
     legacy_ml_classifier::check_converted_classifier(|graph| {
         Ok(InferenceSession::builder()
             .model_graph(graph, Default::default())
             .device(nxrt_session::DevicePreference::Cpu)
-            .option("opset_conversion", "strict")
             .build()?)
     })
 }
@@ -162,7 +178,7 @@ fn map_type(keys: DataType, values: DataType) -> nxrt_ir::onnx::TypeProto {
 }
 
 #[test]
-fn strict_ml_zip_map_returns_typed_maps_without_tensor_encoding() {
+fn cpu_ml_zip_map_returns_typed_maps_without_tensor_encoding() {
     use nxrt_ir::onnx::{TypeProto, type_proto};
     use nxrt_session::map_sequence::MapKeys;
 
@@ -199,7 +215,7 @@ fn strict_ml_zip_map_returns_typed_maps_without_tensor_encoding() {
         node.set_domain("ai.onnx.ml");
         node.attributes.insert(name.into(), keys);
         graph.insert_node(node);
-        let builder = InferenceSession::builder().option("opset_conversion", "strict");
+        let builder = InferenceSession::builder();
         let builder = if name == "classlabels_strings" {
             graph.ir_version = Some(10);
             let value = TypeProto {
@@ -277,7 +293,6 @@ fn zip_map_declines_unsupported_map_sequence_mutation_at_construction() {
     ));
     let error = InferenceSession::builder()
         .model_graph(graph, Default::default())
-        .option("opset_conversion", "off")
         .build()
         .err()
         .expect("unsupported map consumers must not receive a tensor buffer");
@@ -288,7 +303,7 @@ fn zip_map_declines_unsupported_map_sequence_mutation_at_construction() {
 }
 
 #[test]
-fn strict_ml_vectorizes_typed_map_inputs() {
+fn cpu_ml_vectorizes_typed_map_inputs() {
     use nxrt_session::map_sequence::{MapKeys, MapSequence, MapValue, MapValues, MapValuesRef};
 
     for (keys, vocabulary, vocabulary_attr) in [
@@ -332,7 +347,7 @@ fn strict_ml_vectorizes_typed_map_inputs() {
                 .insert(vocabulary_attr.into(), Attribute::Ints(vec![0, 7, 42, 0]));
             graph
         });
-        let builder = InferenceSession::builder().option("opset_conversion", "strict");
+        let builder = InferenceSession::builder();
         let builder = if vocabulary_attr == "string_vocabulary" {
             graph.ir_version = Some(10);
             builder
@@ -412,7 +427,6 @@ fn strict_ml_vectorizes_typed_map_inputs() {
         if let Some(graph) = missing_key {
             let mut session = InferenceSession::builder()
                 .model_graph(graph, Default::default())
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             let error = session
@@ -427,7 +441,7 @@ fn strict_ml_vectorizes_typed_map_inputs() {
 }
 
 #[test]
-fn strict_ml_vectorizer_preserves_the_remaining_map_value_types() {
+fn cpu_ml_vectorizer_preserves_the_remaining_map_value_types() {
     use nxrt_session::map_sequence::{MapKeys, MapValue, MapValues};
 
     let wide_nan = f64::from_bits(0x7ff8_0000_0000_0007);
@@ -482,7 +496,6 @@ fn strict_ml_vectorizer_preserves_the_remaining_map_value_types() {
         graph.insert_node(node);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -502,7 +515,7 @@ fn strict_ml_vectorizer_preserves_the_remaining_map_value_types() {
 }
 
 #[test]
-fn strict_ml_cast_map_packs_typed_maps() {
+fn cpu_ml_cast_map_packs_typed_maps() {
     use nxrt_session::map_sequence::{MapKeys, MapValue, MapValues};
 
     let make_session = |target, input_dtype, dtype, sparse| {
@@ -541,7 +554,6 @@ fn strict_ml_cast_map_packs_typed_maps() {
         let model = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
         let session = InferenceSession::builder()
             .model_bytes(model)
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -695,7 +707,7 @@ fn strict_ml_cast_map_packs_typed_maps() {
 }
 
 #[test]
-fn strict_ml_only_session_converts_legacy_labels_in_both_directions() {
+fn cpu_ml_only_session_converts_legacy_labels_in_both_directions() {
     for (from, to, default, input) in [
         (
             DataType::String,
@@ -725,10 +737,17 @@ fn strict_ml_only_session_converts_legacy_labels_in_both_directions() {
         );
         node.attributes.insert(default.0.into(), default.1);
         graph.insert_node(node);
-        for (policy, version) in [("none", 1), ("strict", 5)] {
+        for version in [1, 5] {
+            let cpu =
+                nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+                    .unwrap();
             let mut session = InferenceSession::builder()
+                .execution_provider(Arc::new(if version == 5 {
+                    cpu
+                } else {
+                    cpu.without_optional_passes()
+                }))
                 .model_graph(graph.clone(), Default::default())
-                .option("opset_conversion", policy)
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(version));
@@ -743,7 +762,7 @@ fn strict_ml_only_session_converts_legacy_labels_in_both_directions() {
 }
 
 #[test]
-fn strict_ml_float_label_upgrade_preserves_signed_zero_and_nan_payloads() {
+fn cpu_ml_float_label_upgrade_preserves_signed_zero_and_nan_payloads() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 26);
     graph.set_opset_import("ai.onnx.ml", 2);
@@ -765,14 +784,20 @@ fn strict_ml_float_label_upgrade_preserves_signed_zero_and_nan_payloads() {
     );
     graph.insert_node(label);
     let input = Tensor::from_f32(&[6], &[0.0, -0.0, a, b, f32::NAN, 1.0]).unwrap();
-    for (policy, version) in [("none", 2), ("strict", 5)] {
+    for version in [2, 5] {
+        let cpu = nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap();
         let mut session = InferenceSession::builder()
+            .execution_provider(Arc::new(if version == 5 {
+                cpu
+            } else {
+                cpu.without_optional_passes()
+            }))
             .model_graph(graph.clone(), Default::default())
-            .option("opset_conversion", policy)
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(version));
-        if policy == "strict" {
+        if version == 5 {
             assert!(
                 session
                     .graph()
@@ -789,7 +814,7 @@ fn strict_ml_float_label_upgrade_preserves_signed_zero_and_nan_payloads() {
 }
 
 #[test]
-fn strict_ml_upgrade_maps_categories_in_both_directions() {
+fn cpu_ml_upgrade_maps_categories_in_both_directions() {
     let wide = 9_007_199_254_740_992;
     for (input, output_dtype, default) in [
         (
@@ -831,10 +856,17 @@ fn strict_ml_upgrade_maps_categories_in_both_directions() {
             node.attributes.insert(name.into(), value);
         }
         graph.insert_node(node);
-        for (policy, version) in [("none", 1), ("strict", 5)] {
+        for version in [1, 5] {
+            let cpu =
+                nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+                    .unwrap();
             let mut session = InferenceSession::builder()
+                .execution_provider(Arc::new(if version == 5 {
+                    cpu
+                } else {
+                    cpu.without_optional_passes()
+                }))
                 .model_graph(graph.clone(), Default::default())
-                .option("opset_conversion", policy)
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(version));
@@ -854,7 +886,7 @@ fn strict_ml_upgrade_maps_categories_in_both_directions() {
 }
 
 #[test]
-fn strict_ml_upgrade_one_hot_preserves_duplicate_columns_and_unknown_policy() {
+fn cpu_ml_upgrade_one_hot_preserves_duplicate_columns_and_unknown_policy() {
     let f64_bytes = |values: &[f64]| {
         values
             .iter()
@@ -912,7 +944,6 @@ fn strict_ml_upgrade_one_hot_preserves_duplicate_columns_and_unknown_policy() {
             graph.insert_node(node);
             let mut session = InferenceSession::builder()
                 .model_graph(graph, Default::default())
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -945,7 +976,7 @@ fn strict_ml_upgrade_one_hot_preserves_duplicate_columns_and_unknown_policy() {
 }
 
 #[test]
-fn strict_ml_upgrade_extracts_numeric_and_string_features() {
+fn cpu_ml_upgrade_extracts_numeric_and_string_features() {
     let bytes = |values: &[f64]| {
         values
             .iter()
@@ -1000,7 +1031,6 @@ fn strict_ml_upgrade_extracts_numeric_and_string_features() {
         graph.insert_node(node);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1026,7 +1056,7 @@ fn strict_ml_upgrade_extracts_numeric_and_string_features() {
 }
 
 #[test]
-fn strict_ml_upgrade_vectorizes_features_with_per_input_truncation_and_padding() {
+fn cpu_ml_upgrade_vectorizes_features_with_per_input_truncation_and_padding() {
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 1);
     let a = graph.create_named_value("a", DataType::Int64, static_shape([2, 3]));
@@ -1047,7 +1077,6 @@ fn strict_ml_upgrade_vectorizes_features_with_per_input_truncation_and_padding()
     graph.insert_node(node);
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1061,7 +1090,7 @@ fn strict_ml_upgrade_vectorizes_features_with_per_input_truncation_and_padding()
 }
 
 #[test]
-fn strict_ml_linear_regression_keeps_double_feature_precision() {
+fn cpu_ml_linear_regression_keeps_double_feature_precision() {
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 1);
     let x = graph.create_named_value("x", DataType::Float64, static_shape([2]));
@@ -1083,7 +1112,6 @@ fn strict_ml_linear_regression_keeps_double_feature_precision() {
     graph.insert_node(node);
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1097,7 +1125,7 @@ fn strict_ml_linear_regression_keeps_double_feature_precision() {
 }
 
 #[test]
-fn strict_ml_linear_classifier_picks_string_labels_before_score_masking() {
+fn cpu_ml_linear_classifier_picks_string_labels_before_score_masking() {
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
@@ -1131,7 +1159,6 @@ fn strict_ml_linear_classifier_picks_string_labels_before_score_masking() {
     graph.insert_node(node);
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1153,7 +1180,7 @@ fn strict_ml_linear_classifier_picks_string_labels_before_score_masking() {
 }
 
 #[test]
-fn strict_ml_linear_binary_margin_preserves_label_threshold_and_score_columns() {
+fn cpu_ml_linear_binary_margin_preserves_label_threshold_and_score_columns() {
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 1);
     let x = graph.create_named_value("x", DataType::Int64, static_shape([3, 1]));
@@ -1188,7 +1215,6 @@ fn strict_ml_linear_binary_margin_preserves_label_threshold_and_score_columns() 
         graph.insert_node(node);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1207,7 +1233,6 @@ fn strict_ml_linear_binary_margin_preserves_label_threshold_and_score_columns() 
     graph.insert_node(node);
     let error = InferenceSession::builder()
         .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
         .build()
         .err()
         .expect("one-margin PROBIT must not silently return complementary scores");
@@ -1215,7 +1240,7 @@ fn strict_ml_linear_binary_margin_preserves_label_threshold_and_score_columns() 
 }
 
 #[test]
-fn strict_ml_svm_regressor_executes_all_support_kernels() {
+fn cpu_ml_svm_regressor_executes_all_support_kernels() {
     let sigmoid_margin = 0.75 * 1.75f32.tanh() - 0.25 * (-0.25f32).tanh() - 0.25;
     for (kernel, transform, expected) in [
         ("LINEAR", "NONE", 2.25),
@@ -1256,7 +1281,6 @@ fn strict_ml_svm_regressor_executes_all_support_kernels() {
         graph.insert_node(node);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1273,7 +1297,7 @@ fn strict_ml_svm_regressor_executes_all_support_kernels() {
 }
 
 #[test]
-fn strict_ml_direct_one_class_svm_uses_double_margin_without_transform() {
+fn cpu_ml_direct_one_class_svm_uses_double_margin_without_transform() {
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 1);
     let x = graph.create_named_value("x", DataType::Float64, static_shape([3, 2]));
@@ -1295,7 +1319,6 @@ fn strict_ml_direct_one_class_svm_uses_double_margin_without_transform() {
     graph.insert_node(node);
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1308,7 +1331,7 @@ fn strict_ml_direct_one_class_svm_uses_double_margin_without_transform() {
 }
 
 #[test]
-fn strict_ml_svm_classifier_runs_direct_and_binary_support_models() {
+fn cpu_ml_svm_classifier_runs_direct_and_binary_support_models() {
     let labels = [i64::MIN + 7, i64::MAX - 3];
     let build = |rows, attributes: Vec<(&str, Attribute)>| {
         let mut graph = Graph::new();
@@ -1331,7 +1354,6 @@ fn strict_ml_svm_classifier_runs_direct_and_binary_support_models() {
         graph.insert_node(node);
         let session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1387,7 +1409,7 @@ fn strict_ml_svm_classifier_runs_direct_and_binary_support_models() {
 }
 
 #[test]
-fn strict_ml_svm_classifier_preserves_pair_order_and_multiclass_probability_width() {
+fn cpu_ml_svm_classifier_preserves_pair_order_and_multiclass_probability_width() {
     let probabilities = [0.1f32, 0.4, 0.3, 0.2];
     for calibrated in [false, true] {
         let mut graph = Graph::new();
@@ -1438,7 +1460,6 @@ fn strict_ml_svm_classifier_preserves_pair_order_and_multiclass_probability_widt
         graph.insert_node(node);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1464,7 +1485,7 @@ fn strict_ml_svm_classifier_preserves_pair_order_and_multiclass_probability_widt
 }
 
 #[test]
-fn strict_ml_upgrade_executes_native_preprocessing() {
+fn cpu_ml_upgrade_executes_native_preprocessing() {
     let f64_bytes = |data: &[f64]| {
         data.iter()
             .flat_map(|x| x.to_le_bytes())
@@ -1556,7 +1577,6 @@ fn strict_ml_upgrade_executes_native_preprocessing() {
         graph.insert_node(node);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1568,7 +1588,7 @@ fn strict_ml_upgrade_executes_native_preprocessing() {
 }
 
 #[test]
-fn strict_ml_tree_regressor_upgrade_executes_sparse_targets_and_constant_tree() {
+fn cpu_ml_tree_regressor_upgrade_executes_sparse_targets_and_constant_tree() {
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 3);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
@@ -1636,7 +1656,6 @@ fn strict_ml_tree_regressor_upgrade_executes_sparse_targets_and_constant_tree() 
             graph.insert_node(node);
             let mut session = InferenceSession::builder()
                 .model_graph(graph, Default::default())
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1661,12 +1680,7 @@ fn strict_ml_tree_regressor_upgrade_executes_sparse_targets_and_constant_tree() 
         Attribute::Floats(vec![16_777_216.0, 0.0, 0.0, 0.0]),
     );
     graph.insert_node(node);
-    let error = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
-        .build()
-        .err()
-        .expect("large integer splits must preserve their precision");
+    let error = rejected_ml_upgrade(graph);
     assert!(
         error
             .to_string()
@@ -1676,7 +1690,7 @@ fn strict_ml_tree_regressor_upgrade_executes_sparse_targets_and_constant_tree() 
 }
 
 #[test]
-fn strict_ml_fp64_regressor_keeps_split_and_score_precision_until_the_output() {
+fn cpu_ml_fp64_regressor_keeps_split_and_score_precision_until_the_output() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 13);
     graph.set_opset_import("ai.onnx.ml", 3);
@@ -1758,7 +1772,6 @@ fn strict_ml_fp64_regressor_keeps_split_and_score_precision_until_the_output() {
         graph.insert_node(tree);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1769,7 +1782,7 @@ fn strict_ml_fp64_regressor_keeps_split_and_score_precision_until_the_output() {
 }
 
 #[test]
-fn strict_ml_tree_leaf_votes_keep_order_and_average_original_trees() {
+fn cpu_ml_tree_leaf_votes_keep_order_and_average_original_trees() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 13);
     graph.set_opset_import("ai.onnx.ml", 3);
@@ -1828,7 +1841,6 @@ fn strict_ml_tree_leaf_votes_keep_order_and_average_original_trees() {
         graph.insert_node(node);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1914,7 +1926,7 @@ fn legacy_regression_with_transform(
 }
 
 #[test]
-fn strict_ml_regressor_converts_probit_and_softmax_zero_for_proven_ranges() {
+fn cpu_ml_regressor_converts_probit_and_softmax_zero_for_proven_ranges() {
     let input = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
     let probit = legacy_regression_with_transform("PROBIT", 1, [&[(0, 0.25)], &[(0, 0.75)]]);
     let softmax = legacy_regression_with_transform(
@@ -1945,7 +1957,6 @@ fn strict_ml_regressor_converts_probit_and_softmax_zero_for_proven_ranges() {
     ] {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -1967,7 +1978,7 @@ fn strict_ml_regressor_converts_probit_and_softmax_zero_for_proven_ranges() {
 }
 
 #[test]
-fn strict_ml_regressor_declines_ambiguous_probit_and_softmax_zero_ranges() {
+fn cpu_ml_regressor_declines_ambiguous_probit_and_softmax_zero_ranges() {
     for (graph, expected) in [
         (
             legacy_regression_with_transform("PROBIT", 1, [&[(0, 0.0)], &[(0, 1.0)]]),
@@ -2001,12 +2012,7 @@ fn strict_ml_regressor_declines_ambiguous_probit_and_softmax_zero_ranges() {
             "provably positive unmasked score",
         ),
     ] {
-        let err = InferenceSession::builder()
-            .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
-            .build()
-            .err()
-            .expect("unproven score profiles must be rejected");
+        let err = rejected_ml_upgrade(graph);
         assert!(err.to_string().contains(expected), "{err}");
     }
 }
@@ -2065,7 +2071,7 @@ fn ml_tree_classifier_graph(classes: Attribute, class_ids: Vec<i64>, weights: Ve
 }
 
 #[test]
-fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
+fn cpu_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
     let graph = ml_tree_classifier_graph(
         Attribute::Ints(vec![100, 300, 500]),
         vec![2, 0, 1],
@@ -2073,7 +2079,6 @@ fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
     );
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -2094,7 +2099,7 @@ fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
 }
 
 #[test]
-fn strict_ml_integer_classifier_preserves_legacy_float32_threshold_rounding() {
+fn cpu_ml_integer_classifier_preserves_legacy_float32_threshold_rounding() {
     let graph = ml_tree_classifier_graph(
         Attribute::Ints(vec![10, 20]),
         vec![0, 0, 0],
@@ -2128,7 +2133,6 @@ fn strict_ml_integer_classifier_preserves_legacy_float32_threshold_rounding() {
         );
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -2139,7 +2143,7 @@ fn strict_ml_integer_classifier_preserves_legacy_float32_threshold_rounding() {
 }
 
 #[test]
-fn strict_ml_multiclass_transforms_scores_without_reselecting_the_label() {
+fn cpu_ml_multiclass_transforms_scores_without_reselecting_the_label() {
     let mut graph = ml_tree_classifier_graph(
         Attribute::Ints(vec![100, 300, 500]),
         vec![2, 0, 1],
@@ -2182,7 +2186,6 @@ fn strict_ml_multiclass_transforms_scores_without_reselecting_the_label() {
         );
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -2200,7 +2203,7 @@ fn strict_ml_multiclass_transforms_scores_without_reselecting_the_label() {
 }
 
 #[test]
-fn strict_ml_classifier_probit_converts_only_proven_interior_probabilities() {
+fn cpu_ml_classifier_probit_converts_only_proven_interior_probabilities() {
     let mut graph = ml_tree_classifier_graph(
         Attribute::Ints(vec![100, 300, 500]),
         vec![0, 2, 2],
@@ -2218,7 +2221,6 @@ fn strict_ml_classifier_probit_converts_only_proven_interior_probabilities() {
     );
     let mut session = InferenceSession::builder()
         .model_graph(graph.clone(), Default::default())
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -2246,17 +2248,12 @@ fn strict_ml_classifier_probit_converts_only_proven_interior_probabilities() {
         "base_values".into(),
         Attribute::Floats(vec![0.25, 0.5, 0.75]),
     );
-    let error = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
-        .build()
-        .err()
-        .expect("a possible legacy endpoint cannot be rewritten");
+    let error = rejected_ml_upgrade(graph);
     assert!(error.to_string().contains("not provably inside"), "{error}");
 }
 
 #[test]
-fn strict_ml_classifier_softmax_zero_masks_exact_zeros_without_reselecting_labels() {
+fn cpu_ml_classifier_softmax_zero_masks_exact_zeros_without_reselecting_labels() {
     let input = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
     let first = 1.0 / (1.0 + 5.0f32.exp());
     let second = 1.0 / (1.0 + 6.0f32.exp());
@@ -2298,7 +2295,6 @@ fn strict_ml_classifier_softmax_zero_masks_exact_zeros_without_reselecting_label
         }
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -2317,7 +2313,7 @@ fn strict_ml_classifier_softmax_zero_masks_exact_zeros_without_reselecting_label
 }
 
 #[test]
-fn strict_ml_classifier_softmax_zero_proves_ranges_after_base_values() {
+fn cpu_ml_classifier_softmax_zero_proves_ranges_after_base_values() {
     let mut graph = ml_tree_classifier_graph(
         Attribute::Ints(vec![100, 300, 500]),
         vec![0, 0, 1],
@@ -2333,17 +2329,12 @@ fn strict_ml_classifier_softmax_zero_proves_ranges_after_base_values() {
         "base_values".into(),
         Attribute::Floats(vec![1e-8, 0.0, 2.0]),
     );
-    let error = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
-        .build()
-        .err()
-        .expect("a near-zero base changes the legacy mask behavior");
+    let error = rejected_ml_upgrade(graph);
     assert!(error.to_string().contains("near-zero interval"), "{error}");
 }
 
 #[test]
-fn strict_ml_multiclass_requires_class_coverage_for_transform_without_base() {
+fn cpu_ml_multiclass_requires_class_coverage_for_transform_without_base() {
     let mut graph = ml_tree_classifier_graph(
         Attribute::Ints(vec![100, 300, 500]),
         vec![2, 0, 1],
@@ -2354,12 +2345,7 @@ fn strict_ml_multiclass_requires_class_coverage_for_transform_without_base() {
         "post_transform".into(),
         Attribute::String(b"LOGISTIC".to_vec()),
     );
-    let error = InferenceSession::builder()
-        .model_graph(graph.clone(), Default::default())
-        .option("opset_conversion", "strict")
-        .build()
-        .err()
-        .expect("cannot prove that each class participates in label selection");
+    let error = rejected_ml_upgrade(graph.clone());
     assert!(
         error
             .to_string()
@@ -2382,7 +2368,6 @@ fn strict_ml_multiclass_requires_class_coverage_for_transform_without_base() {
     );
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
@@ -2392,7 +2377,7 @@ fn strict_ml_multiclass_requires_class_coverage_for_transform_without_base() {
 }
 
 #[test]
-fn strict_ml_multiclass_declines_ambiguous_base_accumulation_order() {
+fn cpu_ml_multiclass_declines_ambiguous_base_accumulation_order() {
     let mut graph = ml_tree_classifier_graph(
         Attribute::Ints(vec![100, 300, 500]),
         vec![0, 0, 1],
@@ -2403,17 +2388,12 @@ fn strict_ml_multiclass_declines_ambiguous_base_accumulation_order() {
         .node_mut(id)
         .attributes_mut()
         .insert("base_values".into(), Attribute::Floats(vec![1.0, 0.0, 0.0]));
-    let error = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
-        .build()
-        .err()
-        .expect("ambiguous base order must not silently change the scores");
+    let error = rejected_ml_upgrade(graph);
     assert!(error.to_string().contains("legacy base order"), "{error}");
 }
 
 #[test]
-fn strict_ml_binary_probability_classifier_preserves_strings_and_both_scores() {
+fn cpu_ml_binary_probability_classifier_preserves_strings_and_both_scores() {
     let graph = ml_tree_classifier_graph(
         Attribute::Strings(vec![b"negative".to_vec(), b"positive".to_vec()]),
         vec![0, 0, 0],
@@ -2421,7 +2401,6 @@ fn strict_ml_binary_probability_classifier_preserves_strings_and_both_scores() {
     );
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -2439,7 +2418,7 @@ fn strict_ml_binary_probability_classifier_preserves_strings_and_both_scores() {
 }
 
 #[test]
-fn strict_ml_binary_tree_logistic_preserves_legacy_margins_and_ties() {
+fn cpu_ml_binary_tree_logistic_preserves_legacy_margins_and_ties() {
     let input = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
     for (weights, labels, expected) in [
         (
@@ -2471,7 +2450,6 @@ fn strict_ml_binary_tree_logistic_preserves_legacy_margins_and_ties() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .device(nxrt_session::DevicePreference::Cpu)
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -2494,7 +2472,7 @@ fn strict_ml_binary_tree_logistic_preserves_legacy_margins_and_ties() {
 }
 
 #[test]
-fn strict_ml_binary_tree_logistic_rejects_an_ambiguous_label() {
+fn cpu_ml_binary_tree_logistic_rejects_an_ambiguous_label() {
     let tiny = 2f32.powi(-25);
     for (weights, reason) in [
         ([0.0, 0.0, 0.5], "legacy 0.5 label threshold"),
@@ -2507,31 +2485,20 @@ fn strict_ml_binary_tree_logistic_rejects_an_ambiguous_label() {
             "post_transform".into(),
             Attribute::String("LOGISTIC".into()),
         );
-        let Err(error) = InferenceSession::builder()
-            .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
-            .build()
-        else {
-            panic!("accepted a binary LOGISTIC graph with ambiguous labels");
-        };
+        let error = rejected_ml_upgrade(graph);
         assert!(error.to_string().contains(reason), "{error}");
     }
 }
 
 #[test]
-fn strict_ml_binary_classifier_declines_ambiguous_score_layouts() {
+fn cpu_ml_binary_classifier_declines_ambiguous_score_layouts() {
     for (class_ids, weights) in [
         (vec![0, 0, 0], vec![0.25, 0.25, -0.75]),
         (vec![0, 0, 1], vec![0.25, 0.25, 0.75]),
         (vec![1, 1, 1], vec![0.25, 0.25, 0.75]),
     ] {
         let graph = ml_tree_classifier_graph(Attribute::Ints(vec![100, 300]), class_ids, weights);
-        let error = InferenceSession::builder()
-            .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
-            .build()
-            .err()
-            .expect("conversion must refuse an ambiguous binary score layout");
+        let error = rejected_ml_upgrade(graph);
         assert!(
             error.to_string().contains("binary probability conversion"),
             "{error}"
@@ -2540,17 +2507,16 @@ fn strict_ml_binary_classifier_declines_ambiguous_score_layouts() {
 }
 
 #[test]
-fn strict_conversion_runs_before_native_fusion_and_preserves_softmax_semantics() {
+fn cpu_conversion_runs_before_native_fusion_and_preserves_softmax_semantics() {
     let graph = softmax_graph();
     let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
     let mut baseline = InferenceSession::builder()
         .model_graph(graph.clone(), weights.clone())
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let mut converted = InferenceSession::builder()
         .model_graph(graph, weights)
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(converted.graph().opset_import(""), Some(29));
@@ -2569,7 +2535,7 @@ fn strict_conversion_runs_before_native_fusion_and_preserves_softmax_semantics()
 }
 
 #[test]
-fn strict_softmax_conversion_preserves_empty_static_and_dynamic_shapes() {
+fn cpu_softmax_conversion_preserves_empty_static_and_dynamic_shapes() {
     for symbolic in [false, true] {
         let mut graph = Graph::new();
         graph.set_opset_import("", 12);
@@ -2587,12 +2553,11 @@ fn strict_softmax_conversion_preserves_empty_static_and_dynamic_shapes() {
         let weights = Arc::new(nxrt_loader::WeightStore::new());
         let mut baseline = InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         let mut converted = InferenceSession::builder()
             .model_graph(graph, weights)
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(converted.graph().opset_import(""), Some(29));
@@ -2615,7 +2580,7 @@ fn strict_softmax_conversion_preserves_empty_static_and_dynamic_shapes() {
 }
 
 #[test]
-fn strict_unknown_node_reports_scope_and_invalid_policy_is_explicit() {
+fn unknown_node_reports_the_unsupported_operation() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 11);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
@@ -2628,19 +2593,12 @@ fn strict_unknown_node_reports_scope_and_invalid_policy_is_explicit() {
     let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
     let error = match InferenceSession::builder()
         .model_graph(graph.clone(), weights.clone())
-        .option("opset_conversion", "strict")
         .build()
     {
         Err(error) => error,
         Ok(_) => panic!("strict conversion must reject an unknown standard operator"),
     };
-    assert!(
-        matches!(error, SessionError::OpsetConversion { diagnostics } if diagnostics.contains("model/future") && diagnostics.contains("FutureOp"))
-    );
-    assert!(matches!(
-        InferenceSession::builder().model_graph(graph, weights).option("opset_conversion", "invalid").build(),
-        Err(SessionError::InvalidOption { key, .. }) if key == "opset_conversion"
-    ));
+    assert!(error.to_string().contains("FutureOp"), "{error}");
 }
 
 #[test]
@@ -2660,12 +2618,11 @@ fn hamming_window_conversion_keeps_legacy_coefficients_bit_exact() {
     let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
     let mut baseline = InferenceSession::builder()
         .model_graph(graph.clone(), weights.clone())
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let mut converted = InferenceSession::builder()
         .model_graph(graph, weights)
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(converted.graph().opset_import(""), Some(29));
@@ -2686,7 +2643,7 @@ fn hamming_window_conversion_keeps_legacy_coefficients_bit_exact() {
 }
 
 #[test]
-fn strict_group_norm_upgrade_retains_double_stash_and_affine() {
+fn cpu_group_norm_upgrade_retains_double_stash_and_affine() {
     let make_graph = |opset, affine_width| {
         let mut graph = Graph::new();
         graph.set_opset_import("", opset);
@@ -2724,12 +2681,10 @@ fn strict_group_norm_upgrade_retains_double_stash_and_affine() {
     let feeds = [("x", &x), ("scale", &scale), ("bias", &bias)];
     let mut baseline = InferenceSession::builder()
         .model_graph(make_graph(18, 1), Default::default())
-        .option("opset_conversion", "off")
         .build()
         .unwrap();
     let mut upgraded = InferenceSession::builder()
         .model_graph(make_graph(18, 1), Default::default())
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(upgraded.graph().opset_import(""), Some(29));
@@ -2755,7 +2710,6 @@ fn strict_group_norm_upgrade_retains_double_stash_and_affine() {
 
     let mut default_stash = InferenceSession::builder()
         .model_graph(make_graph(29, 2), Default::default())
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     let scale = double(vec![2], &[2.0, 3.0]);
@@ -2772,7 +2726,7 @@ fn strict_group_norm_upgrade_retains_double_stash_and_affine() {
 }
 
 #[test]
-fn strict_group_norm_upgrade_retains_low_precision_stashes() {
+fn cpu_group_norm_upgrade_retains_low_precision_stashes() {
     for (dtype, input, epsilon, expected) in [
         (DataType::Float16, [0.0, 300.0], 0.75, [0.25, 0.25]),
         (
@@ -2811,12 +2765,10 @@ fn strict_group_norm_upgrade_retains_low_precision_stashes() {
         graph.insert_node(node);
         let mut baseline = InferenceSession::builder()
             .model_graph(graph.clone(), Default::default())
-            .option("opset_conversion", "off")
             .build()
             .unwrap();
         let mut strict = InferenceSession::builder()
             .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(strict.graph().opset_import(""), Some(29));
@@ -2877,14 +2829,13 @@ fn compatible_opset_bumps_keep_layout_sensitive_primary() {
         compiled: compiled.clone(),
         max_opset: 29,
     });
-    for policy in ["auto", "strict"] {
+    {
         compiled.lock().unwrap().clear();
         let mut session = InferenceSession::builder()
             .model_graph(relu_graph(), Arc::new(nxrt_loader::WeightStore::new()))
             .execution_providers(
                 nxrt_session::ExecutionProviderOrder::new(primary.clone()).then(cpu.clone()),
             )
-            .option("opset_conversion", policy)
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import(""), Some(29));
@@ -2895,7 +2846,7 @@ fn compatible_opset_bumps_keep_layout_sensitive_primary() {
         );
         assert!(
             compiled.lock().unwrap().contains(&29),
-            "{policy}: primary did not compile Relu at opset 29"
+            "primary did not compile Relu at opset 29"
         );
     }
 }
@@ -2921,29 +2872,13 @@ fn compatible_opset_bumps_check_primary_and_additional_provider_claims() {
     assert_eq!(auto.graph().opset_import(""), Some(11));
     assert!(seen.lock().unwrap().contains(&29));
     seen.lock().unwrap().clear();
-    let strict = InferenceSession::builder()
-        .model_graph(graph.clone(), weights.clone())
-        .execution_provider(primary.clone())
-        .option("opset_conversion", "strict")
-        .build();
-    assert!(
-        matches!(strict, Err(SessionError::OpsetConversion { diagnostics }) if diagnostics.contains("relu") && diagnostics.contains("opset 29") && diagnostics.contains("through opset 28"))
-    );
     let order = nxrt_session::ExecutionProviderOrder::new(primary).then(cpu);
-    let auto = InferenceSession::builder()
-        .model_graph(graph.clone(), weights.clone())
-        .execution_providers(order.clone())
-        .build()
-        .unwrap();
-    assert_eq!(auto.graph().opset_import(""), Some(11));
-    seen.lock().unwrap().clear();
     let mut ordered = InferenceSession::builder()
         .model_graph(graph, weights)
         .execution_providers(order)
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
-    assert_eq!(ordered.graph().opset_import(""), Some(29));
+    assert_eq!(ordered.graph().opset_import(""), Some(11));
     let queries = seen.lock().unwrap().clone();
     assert!(queries.contains(&29));
     assert!(
@@ -2969,16 +2904,13 @@ fn configured_cpu_fallback_participates_in_opset_checks() {
             max_opset,
         })
     };
-    for (additional_limit, policy, want_opset) in
-        [(0, "strict", 29), (0, "auto", 29), (28, "auto", 11)]
-    {
+    for (additional_limit, want_opset) in [(0, 29), (28, 11)] {
         let order =
             nxrt_session::ExecutionProviderOrder::new(limited(0)).then(limited(additional_limit));
         let mut session = InferenceSession::builder()
             .model_graph(relu_graph(), Arc::new(nxrt_loader::WeightStore::new()))
             .execution_providers(order)
             .cpu_fallback_provider(cpu.clone())
-            .option("opset_conversion", policy)
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import(""), Some(want_opset));
@@ -2991,7 +2923,7 @@ fn configured_cpu_fallback_participates_in_opset_checks() {
 }
 
 #[test]
-fn strict_conversion_checks_if_bodies_but_does_not_require_an_if_kernel() {
+fn cpu_conversion_checks_if_bodies_but_does_not_require_an_if_kernel() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 17);
     let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
@@ -3013,7 +2945,6 @@ fn strict_conversion_checks_if_bodies_but_does_not_require_an_if_kernel() {
     let weights = Arc::new(nxrt_loader::WeightStore::new());
     let mut session = InferenceSession::builder()
         .model_graph(graph.clone(), weights.clone())
-        .option("opset_conversion", "strict")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import(""), Some(29));
@@ -3036,12 +2967,8 @@ fn strict_conversion_checks_if_bodies_but_does_not_require_an_if_kernel() {
             compiled: Default::default(),
             max_opset: 28,
         }))
-        .option("opset_conversion", "strict")
         .build();
-    assert!(matches!(
-        limited, Err(SessionError::OpsetConversion { diagnostics })
-            if diagnostics.contains("attribute then_branch") && diagnostics.contains("Relu opset 29")
-    ));
+    assert_eq!(limited.unwrap().graph().opset_import(""), Some(17));
 }
 
 #[test]
@@ -3064,10 +2991,9 @@ fn source_provider_retains_imports_attributes_optional_slots_and_dead_nodes() {
         max_opset: 29,
         optimize: false,
     });
-    for level in ["all", "basic", "none"] {
+    {
         let session = InferenceSession::builder()
             .model_graph(g.clone(), Default::default())
-            .option("optimization", level)
             .execution_providers(
                 nxrt_session::ExecutionProviderOrder::new(source.clone()).then(cpu.clone()),
             )
@@ -3080,7 +3006,9 @@ fn source_provider_retains_imports_attributes_optional_slots_and_dead_nodes() {
             .nodes()
             .values()
             .find(|n| n.op_type == "Clip")
-            .unwrap_or_else(|| panic!("{level} removed the source Clip before provider selection"));
+            .unwrap_or_else(|| {
+                panic!("provider removed the source Clip before provider selection")
+            });
         assert_eq!(clip.inputs(), &[Some(x), None]);
         assert!(clip.attributes.is_empty());
     }
@@ -3158,12 +3086,7 @@ fn raw_schema_decline_allows_later_upgrade() {
 
 #[test]
 fn mandatory_opset_conversion_is_independent_of_folding() {
-    for (level, policy, folded) in [
-        ("none", "none", false),
-        ("basic", "none", true),
-        ("basic", "auto", true),
-        ("all", "none", true),
-    ] {
+    for folded in [false, true] {
         let mut graph = Graph::new();
         graph.set_opset_import("", 17);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
@@ -3171,15 +3094,24 @@ fn mandatory_opset_conversion_is_independent_of_folding() {
         graph.add_input(x);
         graph.add_output(y);
         graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![y]));
+        let cpu = nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap();
         let mut session = InferenceSession::builder()
+            .execution_provider(Arc::new(if folded {
+                cpu
+            } else {
+                cpu.without_optional_passes()
+            }))
             .model_graph(graph, Default::default())
-            .option("optimization", level)
-            .option("opset_conversion", policy)
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import(""), Some(29));
-        assert_eq!(session.graph().is_initializer(y), folded, "{level}");
-        assert_eq!(session.graph().num_nodes(), usize::from(!folded), "{level}");
+        assert_eq!(session.graph().is_initializer(y), folded, "folded={folded}");
+        assert_eq!(
+            session.graph().num_nodes(),
+            usize::from(!folded),
+            "folded={folded}"
+        );
         let x = Tensor::from_f32(&[2, 3], &[0.; 6]).unwrap();
         let result = session.run(&[("x", &x)]).unwrap();
         assert_eq!(result[0].to_vec_i64(), [2, 3]);
@@ -3232,8 +3164,7 @@ fn required_conversion_checks_unselected_bodies_and_keeps_failure_atomic() {
     );
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     for body in session.graph().subgraphs().values() {

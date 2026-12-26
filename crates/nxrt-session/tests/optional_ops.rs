@@ -215,7 +215,6 @@ fn opset_15_tensor_get_is_admitted_only_after_conversion() {
     // The provider's required conversion makes the tensor operand legal.
     let session = InferenceSession::builder()
         .model_graph(g, Default::default())
-        .option("opset_conversion", "none")
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import(""), Some(29));

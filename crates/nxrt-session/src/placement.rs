@@ -728,13 +728,6 @@ pub(crate) struct SessionRegionPlanning<'a> {
     pub(crate) compare_unpinned_covers: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SessionRegionScope {
-    General,
-    AuthoredRestricted,
-    AuthoredDevicePins,
-}
-
 struct PricedRegionCover {
     plan: HeterogeneousPlan,
     cost: LoweredCoverCost,
@@ -1281,89 +1274,6 @@ impl PlacementPlanner {
         Self::resolve_hard_constraints(&self.control, &known_eps)
     }
 
-    pub(super) fn controlled_compile_only_host_cohort<'a>(
-        providers: &'a crate::ExecutionProviderOrder,
-        control: &PlacementControl,
-        strict_conversion: bool,
-    ) -> Result<Option<Vec<&'a dyn ExecutionProvider>>> {
-        let registered = std::iter::once(&providers.primary).chain(&providers.additional);
-        // Leave Device placement outside this Host-only extension, even
-        // when a Device registration is excluded.
-        if providers.additional.is_empty()
-            || control.require_exclusive.is_some()
-            || !Self::supports_region_cover_preferences(control)
-            || registered.clone().any(|provider| {
-                !provider.device_id().is_host_accessible()
-                    || resident_device_plugin(provider.as_ref()).is_some()
-            })
-        {
-            return Ok(None);
-        }
-        let excluded = Self::effective_exclusions(control);
-        if excluded.is_empty()
-            || (strict_conversion
-                && providers.primary.requires_exclusive_graph_claim()
-                && !excluded.contains(&EpId(0)))
-        {
-            return Ok(None);
-        }
-        let eligible: Vec<_> = registered
-            .clone()
-            .zip(0..)
-            .filter(|(_, index)| !excluded.contains(&EpId(*index)))
-            .map(|(provider, _)| provider.as_ref())
-            .collect();
-        // Authored source only needs an eligible compiler. Strict keeps its
-        // separate fixed-owner conversion proof.
-        if eligible.is_empty()
-            || (strict_conversion && eligible.len() == 1)
-            || eligible.len() == providers.additional.len() + 1
-            || !eligible
-                .iter()
-                .all(|&provider| compile_only_host_compiler(provider))
-        {
-            return Ok(None);
-        }
-        let known_eps = registered.zip(0..).map(|(_, index)| EpId(index)).collect();
-        Self::resolve_hard_constraints(control, &known_eps)?;
-        Ok(Some(eligible))
-    }
-
-    pub(super) fn fixed_compile_only_host_owner<'a>(
-        providers: &'a crate::ExecutionProviderOrder,
-        control: &PlacementControl,
-    ) -> Result<Option<&'a crate::Provider>> {
-        let registered = std::iter::once(&providers.primary).chain(&providers.additional);
-        if providers.additional.is_empty()
-            || control.shared_weight_group.is_some()
-            || (control.require_exclusive.is_none()
-                && !Self::supports_region_cover_preferences(control))
-            || !registered.clone().all(|provider| {
-                provider.device_id().is_host_accessible()
-                    && resident_device_plugin(provider.as_ref()).is_none()
-            })
-            || !registered
-                .clone()
-                .any(|provider| compile_only_host_compiler(provider.as_ref()))
-        {
-            return Ok(None);
-        }
-        let known_eps = registered
-            .clone()
-            .zip(0..)
-            .map(|(_, index)| EpId(index))
-            .collect();
-        let constraints = Self::resolve_hard_constraints(control, &known_eps)?;
-        let mut allowed = registered
-            .zip(0..)
-            .filter(|(_, index)| constraints.allows_provider(EpId(*index)))
-            .map(|(provider, _)| provider);
-        let first = allowed.next();
-        Ok(first.filter(|provider| {
-            compile_only_host_compiler(provider.as_ref()) && allowed.next().is_none()
-        }))
-    }
-
     fn effective_exclusions(control: &PlacementControl) -> BTreeSet<EpId> {
         let mut excluded = control.excluded_eps.clone();
         if let Some(phase) = control.phase_overrides.get(&control.phase.kind()) {
@@ -1507,7 +1417,6 @@ impl PlacementPlanner {
         effective_budgets: &HashMap<EpId, Option<u64>>,
         providers: &[ProviderPlacement],
         context: SessionRegionPlanning<'_>,
-        scope: SessionRegionScope,
     ) -> Result<Option<PricedRegionCover>> {
         let caller_byte_ceilings = self.has_caller_byte_ceilings();
         if !self.has_supported_region_cover_preferences() {
@@ -1521,24 +1430,15 @@ impl PlacementPlanner {
         let plain_source = crate::hetero::is_plain_region_source(&source);
         let unprepared_source =
             plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
-        let authored_host_pins = scope == SessionRegionScope::AuthoredRestricted;
-        let authored_device_pins = scope == SessionRegionScope::AuthoredDevicePins;
         // Structural selectors can match nodes introduced by expansion.
         let function_source_with_exact_pins = !unprepared_source && hard.pins_use_source_node_ids();
         let can_audit_host_function_source = function_source_with_exact_pins
-            && context.preparation.conversion != crate::OpsetConversionPolicy::Strict
             && source.subgraphs().is_empty()
             && crate::hetero::is_unprepared_region_source(&source)
             && providers.iter().all(|slot| {
                 slot.provider.device_id().is_host_accessible()
                     && resident_device_plugin(slot.provider.as_ref()).is_none()
             });
-        if !unprepared_source
-            && ((authored_device_pins && !crate::hetero::is_unprepared_region_source(&source))
-                || (authored_host_pins && !can_audit_host_function_source))
-        {
-            return Ok(None);
-        }
         let fixed_budget_geometry =
             std::cell::LazyCell::new(|| crate::hetero::has_fixed_source_budget_geometry(&source));
         // Only a competing cover can use a separate Host allocation owner.
@@ -1579,7 +1479,7 @@ impl PlacementPlanner {
         let hetero_enabled = crate::session_build::hetero_placement_env_enabled(true);
         let can_compete = hetero_enabled && !restricted_allocator;
         if let Err(error) = hard.validate_source(&source) {
-            if can_compete && !caller_byte_ceilings && scope == SessionRegionScope::General {
+            if can_compete && !caller_byte_ceilings {
                 return Err(error);
             }
             // Legacy function expansion can introduce the referenced ID.
@@ -1630,9 +1530,6 @@ impl PlacementPlanner {
                     pinned_owners.contains(&candidate.ep)
                         && compile_only_host_compiler(candidate.provider.as_ref())
                 }));
-        if authored_host_pins && !pin_requires_cover {
-            return Ok(None);
-        }
         let fully_pinned = pinned.len() == source.num_nodes();
         let fixed_device_ceiling = fully_pinned
             && (caller_byte_ceilings
@@ -1652,7 +1549,6 @@ impl PlacementPlanner {
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
         if (!caller_byte_ceilings || budgeted_device_cover)
             && (can_compete || allow_homogeneous_comparison)
-            && (!authored_device_pins || fully_pinned)
             && !source.nodes().is_empty()
         {
             // Unpinned work may choose an owner only if none of the
@@ -1689,7 +1585,7 @@ impl PlacementPlanner {
                 && closed_cohort
                 && (unprepared_source || pinned_calls.is_some() || unpinned_portable_source);
             let defer_device_certification = unpinned && !context.compare_unpinned_covers;
-            if (region_only || (fully_pinned && !authored_device_pins))
+            if (region_only || fully_pinned)
                 && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
                 && assigned.iter().all(|slot| {
                     if budgeted_device_cover && slot.ep != host.ep {
@@ -2048,9 +1944,6 @@ impl PlacementPlanner {
                     });
                 }
             }
-        }
-        if authored_device_pins {
-            return Ok(None);
         }
         let pinned_exclusive = self
             .candidates
@@ -2601,7 +2494,7 @@ impl PlacementPlanner {
         let graph = cover.legalized_graph.as_deref().unwrap_or(graph);
         let work_is_priced = cover
             .host_preparation
-            .is_none_or(|preparation| preparation.level == crate::OptimizationLevel::None);
+            .is_none_or(|preparation| preparation == crate::PreparationOptions::Fixed);
         let mut regions = Vec::with_capacity(cover.partitions.len());
         let mut selected_devices = HashMap::new();
         for partition in &cover.partitions {
@@ -2719,38 +2612,6 @@ impl PlacementPlanner {
         limits: &OnnxLoadLimits,
         region_planning: Option<SessionRegionPlanning<'_>>,
     ) -> Result<PlacementPlan> {
-        self.plan_with_region_scope(
-            graph,
-            weights,
-            limits,
-            region_planning,
-            SessionRegionScope::General,
-        )
-    }
-
-    pub(super) fn plan_for_authored_source(
-        &self,
-        graph: &Graph,
-        limits: &OnnxLoadLimits,
-        context: SessionRegionPlanning<'_>,
-    ) -> Result<PlacementPlan> {
-        self.plan_with_region_scope(
-            graph,
-            Some(context.weights),
-            limits,
-            Some(context),
-            SessionRegionScope::AuthoredRestricted,
-        )
-    }
-
-    fn plan_with_region_scope(
-        &self,
-        graph: &Graph,
-        weights: Option<&WeightStore>,
-        limits: &OnnxLoadLimits,
-        region_planning: Option<SessionRegionPlanning<'_>>,
-        scope: SessionRegionScope,
-    ) -> Result<PlacementPlan> {
         if self.candidates.is_empty() {
             return Err(SessionError::Internal(
                 "PlacementPlanner requires at least one EpCandidate; supply one or more execution providers".into(),
@@ -2794,20 +2655,6 @@ impl PlacementPlanner {
             })
             .collect();
 
-        let scope = if scope == SessionRegionScope::AuthoredRestricted
-            && (supports_closed_cover_priority(&provider_slots)
-                || (!hard.excluded.is_empty()
-                    && supports_closed_device_cohort(
-                        provider_slots
-                            .iter()
-                            .filter(|slot| hard.allows_provider(slot.ep)),
-                    ))) {
-            // Ignoring excluded owners does not change the original provider
-            // slots, resource checks, or closed-cover obligations.
-            SessionRegionScope::General
-        } else {
-            scope
-        };
         let region_planning = region_planning.filter(|_| {
             self.control.shared_weight_group.is_none()
                 && nxrt_loader::ep_context_nodes(graph).next().is_none()
@@ -2816,11 +2663,8 @@ impl PlacementPlanner {
                     .values()
                     .any(|node| node.has_runtime_artifact())
         });
-        let general_scope = scope == SessionRegionScope::General;
-        let fixed_device_candidate = |slot: &ProviderPlacement| {
-            (general_scope || slot.provider.requires_closed_source_regions())
-                && resident_device_plugin(slot.provider.as_ref()).is_some()
-        };
+        let fixed_device_candidate =
+            |slot: &ProviderPlacement| resident_device_plugin(slot.provider.as_ref()).is_some();
         let live_functions = nxrt_executor::contains_model_function_calls(graph);
         let caller_byte_ceilings = self.has_caller_byte_ceilings();
         let budgetable_fixed_source = std::cell::LazyCell::new(|| {
@@ -2830,7 +2674,6 @@ impl PlacementPlanner {
         let mut source_pin_analysis = None;
         let fixed_slot = if region_planning.is_some()
             && provider_slots.iter().any(fixed_device_candidate)
-            && (general_scope || crate::hetero::is_unprepared_region_source(graph))
             && self.has_supported_region_cover_preferences()
             && (!caller_byte_ceilings || *budgetable_fixed_source)
             && !graph.nodes().is_empty()
@@ -2889,7 +2732,7 @@ impl PlacementPlanner {
         let unbudgeted_device = |ep| !caller_byte_ceilings && effective_budgets[&ep].is_none();
         let mut fixed_device_analyses = None;
         let assigned_device = if let Some((slot, _)) = fixed_slot
-            && (general_scope || slot.provider.requires_closed_source_regions())
+
             && let Some(plugin) = resident_device_plugin(slot.provider.as_ref())
             && plugin.host_context().device_id().is_host_accessible()
             && (unbudgeted_device(slot.ep)
@@ -2973,34 +2816,6 @@ impl PlacementPlanner {
         } else {
             None
         };
-        // Resolve authored Device pins in the source planner. This scope
-        // permits only a complete pinned Device/Host assignment, not Host forks.
-        let scope = if !general_scope
-            && hard.exclusive.is_none()
-            && hard.pins_use_source_node_ids()
-            && provider_slots.iter().any(|slot| {
-                hard.pins.iter().any(|(_, ep)| *ep == slot.ep) && fixed_device_candidate(slot)
-            }) {
-            SessionRegionScope::AuthoredDevicePins
-        } else {
-            scope
-        };
-        let region_planning = region_planning.filter(|_| {
-            general_scope
-                || scope == SessionRegionScope::AuthoredDevicePins
-                || (hard.exclusive.is_none()
-                    && !graph.nodes().is_empty()
-                    && graph.subgraphs().is_empty()
-                    && provider_slots.iter().all(|slot| {
-                        slot.provider.device_id().is_host_accessible()
-                            && resident_device_plugin(slot.provider.as_ref()).is_none()
-                    })
-                    && hard.pins.iter().any(|(_, ep)| {
-                        provider_slots.iter().any(|slot| {
-                            slot.ep == *ep && compile_only_host_compiler(slot.provider.as_ref())
-                        })
-                    }))
-        });
         let mut exclusive_host_analyses = None;
         let (declared_cover, priced_analysis) = if assigned_device.is_none()
             && let Some(context) = region_planning
@@ -3028,9 +2843,7 @@ impl PlacementPlanner {
                 });
                 if let Some(slot) = eligible {
                     let mut source = graph.clone();
-                    context
-                        .preparation
-                        .normalize_validate_source(&mut source, false)?;
+                    context.preparation.normalize_validate_source(&mut source)?;
                     // A complete cover by the exclusive EP satisfies every valid pin.
                     hard.validate_source(&source)?;
                     if let Some(ceiling) = effective_budgets[&ep] {
@@ -3128,7 +2941,6 @@ impl PlacementPlanner {
                 &effective_budgets,
                 &provider_slots,
                 context,
-                scope,
             )? {
                 (
                     Some(cover.plan),
@@ -3195,11 +3007,7 @@ impl PlacementPlanner {
         // and content WeightIds (when WeightStore + SharedWeightGroup are supplied).
         let (selected_cost, analyses, mut resolved_pins, cover_selection) = match priced_analysis {
             Some((cost, analyses, selection)) => (Some(cost), analyses, None, selection),
-            None => match source_pin_analysis.filter(|_| {
-                !legalized
-                    && declared_cover.is_none()
-                    && (general_scope || assigned_device.is_some())
-            }) {
+            None => match source_pin_analysis.filter(|_| !legalized && declared_cover.is_none()) {
                 Some((analyses, pinned)) => (
                     None,
                     analyses,

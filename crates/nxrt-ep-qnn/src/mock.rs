@@ -2970,7 +2970,6 @@ mod tests {
                 let unsupported = InferenceSession::builder()
                     .model_graph(graph.clone(), Default::default())
                     .execution_provider(Arc::new(provider))
-                    .option("opset_conversion", "strict")
                     .build();
                 assert!(
                     unsupported.is_err(),
@@ -2985,7 +2984,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -3131,7 +3129,6 @@ mod tests {
             let input = Tensor::from_raw(DataType::Float64, shape, &bytes).unwrap();
             let expected = InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
-                .option("opset_conversion", "off")
                 .build()
                 .unwrap()
                 .run(&[("x", &input)])
@@ -3143,7 +3140,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -3241,7 +3237,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -3320,7 +3315,6 @@ mod tests {
                 Arc::clone(&shared),
                 None,
             )))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -3442,7 +3436,6 @@ mod tests {
                 QnnSharedContext::new(runtime).unwrap(),
                 None,
             )))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -3533,7 +3526,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -3601,7 +3593,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -3789,7 +3780,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -3862,7 +3852,6 @@ mod tests {
                 QnnSharedContext::new(runtime).unwrap(),
                 None,
             )))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -3972,7 +3961,6 @@ mod tests {
             graph.insert_node(node);
             let mut cpu = InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
-                .option("opset_conversion", "off")
                 .build()
                 .unwrap();
             let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
@@ -3982,7 +3970,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(qnn.graph().opset_import(""), Some(29));
@@ -4099,7 +4086,6 @@ mod tests {
                 QnnSharedContext::new(runtime).unwrap(),
                 None,
             )))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import(""), Some(29));
@@ -4236,7 +4222,6 @@ mod tests {
             let graph = make_graph(transform.into(), intercepts, one_margin);
             let mut cpu = InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
-                .option("opset_conversion", "off")
                 .build()
                 .unwrap();
             let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
@@ -4246,7 +4231,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -4301,7 +4285,6 @@ mod tests {
             InferenceSession::builder()
                 .model_graph(graph, Default::default())
                 .execution_provider(provider.clone())
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap()
         };
@@ -4445,7 +4428,6 @@ mod tests {
             graph.insert_node(node);
             let mut cpu = InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
-                .option("opset_conversion", "off")
                 .build()
                 .unwrap();
             let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
@@ -4455,7 +4437,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -4578,7 +4559,6 @@ mod tests {
                     QnnSharedContext::new(Arc::clone(&runtime)).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -4640,7 +4620,6 @@ mod tests {
         let input = Tensor::from_f32(&[rows.len(), 1], &rows).unwrap();
         let expected = InferenceSession::builder()
             .model_graph(graph.clone(), Default::default())
-            .option("opset_conversion", "off")
             .build()
             .unwrap()
             .run(&[("x", &input)])
@@ -4652,7 +4631,6 @@ mod tests {
                 QnnSharedContext::new(runtime).unwrap(),
                 None,
             )))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -4754,7 +4732,6 @@ mod tests {
             let input = Tensor::from_f32(&[rows.len(), 1], &rows).unwrap();
             let expected = InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
-                .option("opset_conversion", "off")
                 .build()
                 .unwrap()
                 .run(&[("x", &input)])
@@ -4765,7 +4742,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -4873,7 +4849,6 @@ mod tests {
             graph.insert_node(node);
             let expected = InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
-                .option("opset_conversion", "off")
                 .build()
                 .unwrap()
                 .run(&[("x", &input)])
@@ -4885,7 +4860,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -4959,7 +4933,6 @@ mod tests {
                         QnnSharedContext::new(runtime).unwrap(),
                         None,
                     )))
-                    .option("opset_conversion", "strict")
                     .build()
                     .unwrap();
                 assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -5047,7 +5020,6 @@ mod tests {
             let input = Tensor::from_raw(DataType::Float64, vec![rows, width], &bytes).unwrap();
             let expected = InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
-                .option("opset_conversion", "off")
                 .build()
                 .unwrap()
                 .run(&[("x", &input)])
@@ -5059,7 +5031,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -5118,7 +5089,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -5169,14 +5139,10 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .err()
                 .expect("Float32 regression cannot silently narrow to FP16");
-            assert!(
-                matches!(error, nxrt_session::SessionError::OpsetConversion { .. }),
-                "{error}"
-            );
+            assert!(error.to_string().contains("LinearRegressor"), "{error}");
         }
         let scores = run(normalized, Tensor::from_f32(&[2, 1], &[1.0, 0.0]).unwrap());
         assert!((scores[0] - 0.731_058_6).abs() <= 1e-6);
@@ -5338,7 +5304,6 @@ mod tests {
             let input = doubles(shape.to_vec(), &features);
             let expected = InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
-                .option("opset_conversion", "off")
                 .build()
                 .unwrap()
                 .run(&[("x", &input)])
@@ -5401,7 +5366,6 @@ mod tests {
             );
             let mut cpu = InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
-                .option("opset_conversion", "off")
                 .build()
                 .unwrap();
             let input = Tensor::from_f32(input_shape, values).unwrap();
@@ -5484,7 +5448,6 @@ mod tests {
                 QnnSharedContext::new(runtime).unwrap(),
                 None,
             )))
-            .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -5547,7 +5510,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -5852,7 +5814,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -5921,7 +5882,6 @@ mod tests {
             let mut session = InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
                 .execution_provider(Arc::new(provider))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -5976,7 +5936,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -6020,7 +5979,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -6115,14 +6073,13 @@ mod tests {
             let session = InferenceSession::builder()
                 .model_graph(graph, Default::default())
                 .execution_provider(Arc::new(provider))
-                .option("opset_conversion", "strict")
                 .build();
             if !accepted {
                 let error = session
                     .err()
                     .expect("tree precision downgrade must be declined");
                 assert!(
-                    error.to_string().contains("unsupported after conversion"),
+                    error.to_string().contains("TreeEnsembleRegressor"),
                     "{error}"
                 );
                 continue;
@@ -6172,12 +6129,11 @@ mod tests {
                         QnnSharedContext::new(runtime).unwrap(),
                         None,
                     )))
-                    .option("opset_conversion", "strict")
                     .build();
                 if !wide {
                     let error = session.err().expect("explicit wide precision is required");
                     assert!(
-                        error.to_string().contains("unsupported after conversion"),
+                        error.to_string().contains("TreeEnsembleRegressor"),
                         "{error}"
                     );
                     continue;
@@ -6216,7 +6172,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
@@ -6305,7 +6260,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             let partition = session.graph().nodes().values().next().unwrap();
@@ -6407,7 +6361,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             let partition = session.graph().nodes().values().next().unwrap();
@@ -6522,7 +6475,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             let partition = session.graph().nodes().values().next().unwrap();
@@ -6648,7 +6600,6 @@ mod tests {
                         QnnSharedContext::new(runtime).unwrap(),
                         None,
                     )))
-                    .option("opset_conversion", "strict")
                     .build()
                     .unwrap();
                 let nodes = session.graph().nodes();
@@ -6692,7 +6643,6 @@ mod tests {
                     QnnSharedContext::new(runtime).unwrap(),
                     None,
                 )))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert!(session.execution_provider_fallback_report().is_none());
@@ -6828,7 +6778,6 @@ mod tests {
             let mut session = InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
                 .execution_provider(Arc::new(ep))
-                .option("opset_conversion", "strict")
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import(""), Some(29));
@@ -6948,10 +6897,11 @@ mod tests {
         graph.set_outputs(vec![output]);
         let x = nxrt_session::Tensor::from_f32(&[4], &[2.0; 4]).unwrap();
 
-        for (precision, gpu_first) in [
-            (HtpPrecision::Default, false),
-            (HtpPrecision::PreserveFloat32, false),
-            (HtpPrecision::PreserveFloat32, true),
+        for (precision, gpu_first, shared) in [
+            (HtpPrecision::Default, false, false),
+            (HtpPrecision::Default, false, true),
+            (HtpPrecision::PreserveFloat32, false, false),
+            (HtpPrecision::PreserveFloat32, true, false),
         ] {
             let config = QnnConfig::htp().with_htp(|htp| htp.precision = precision);
             let (runtime, htp_telemetry) = mock_runtime(config, false, false, false);
@@ -6973,10 +6923,21 @@ mod tests {
             } else {
                 htp
             };
+            let mut candidate = graph.clone();
+            if shared {
+                // The same derived weight also feeds an unclaimed CPU reader.
+                let extra = add_val(&mut candidate, "extra", DataType::Float32, &[4]);
+                add_op(
+                    &mut candidate,
+                    "Reciprocal",
+                    vec![Some(weight)],
+                    vec![Some(extra)],
+                );
+                candidate.set_outputs(vec![output, extra]);
+            }
             let mut session = nxrt_session::SessionBuilder::new()
                 .execution_provider(Arc::new(provider))
-                .model_graph(graph.clone(), Arc::new(nxrt_loader::WeightStore::default()))
-                .option("optimization", "none")
+                .model_graph(candidate, Arc::new(nxrt_loader::WeightStore::default()))
                 .build()
                 .unwrap();
             let kept = session
@@ -6986,11 +6947,22 @@ mod tests {
                 .filter(|node| node.op_type == "Reciprocal")
                 .count();
             let preserve = precision == HtpPrecision::PreserveFloat32;
-            assert_eq!(kept, if preserve { 4 } else { 0 });
             assert_eq!(
-                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-                [6.0, 0.0, 12.0, -12.0]
+                kept,
+                if shared {
+                    5
+                } else if preserve {
+                    4
+                } else {
+                    0
+                },
+                "{precision:?}, gpu_first={gpu_first}"
             );
+            let outputs = session.run(&[("x", &x)]).unwrap();
+            if shared {
+                assert_eq!(outputs[1].to_vec_f32(), [1.0, -0.5, 0.25, -0.125]);
+            }
+            assert_eq!(outputs[0].to_vec_f32(), [6.0, 0.0, 12.0, -12.0]);
             assert_eq!(
                 htp_telemetry.lock().unwrap().graphs_executed,
                 usize::from(!preserve)

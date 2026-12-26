@@ -97,8 +97,7 @@ fn position_distance_native_signed_slopes_exact_i32_history_and_typed_window_mas
     graph.output("context", &context).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph.finish().unwrap(), Vec::<KeyedWeightFile>::new())
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let cases = [
@@ -346,8 +345,7 @@ fn position_distance_rejects_wrong_coordinate_contract_before_emission_then_nati
     assert_eq!(graph.num_nodes(), 11);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, Vec::<KeyedWeightFile>::new())
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let q = coordinate_tensor(1, 2, &[i32::MAX - 1, i32::MAX]);

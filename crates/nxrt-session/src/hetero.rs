@@ -1839,7 +1839,7 @@ impl<'a> DeviceBuild<'a> {
         Self {
             limits,
             model_path: None,
-            preparation: crate::PreparationOptions::DISABLED,
+            preparation: crate::PreparationOptions::Fixed,
             log_growing_symbols: false,
             resources: None,
             shared_weights: None,
@@ -2697,10 +2697,7 @@ impl SessionPlan {
             .host_offer_weights
             .as_ref()
             .is_some_and(|owner| owner.ptr_eq(&Arc::downgrade(weights)))
-            || !plan.host_preparation.is_some_and(|preparation| {
-                preparation.level == build.preparation.level
-                    && preparation.conversion == build.preparation.conversion
-            })
+            || plan.host_preparation != Some(build.preparation)
             || plan.host_model_path.as_deref() != build.model_path
         {
             return Err(stale());
@@ -3448,7 +3445,7 @@ impl HostRegionOffers {
             candidates,
             limits,
             control,
-            crate::PreparationOptions::DISABLED,
+            crate::PreparationOptions::Fixed,
         )
     }
 
@@ -3638,7 +3635,7 @@ impl HostRegionOffers {
                     )
                 };
                 let mut issued = HashMap::<_, (Vec<NodeId>, HashSet<_>)>::new();
-                let priced = preparation.level == crate::OptimizationLevel::None;
+                let priced = preparation == crate::PreparationOptions::Fixed;
                 for claim in &claims {
                     let (invocation, estimates) = issued
                         .entry(key(claim))
@@ -3742,7 +3739,7 @@ impl HostRegionOffers {
     }
 
     fn populate_required_work(&mut self) -> Result<()> {
-        if self.preparation.level == crate::OptimizationLevel::None {
+        if self.preparation == crate::PreparationOptions::Fixed {
             for offer in &mut self.offers {
                 if offer.closed
                     && offer.claim.lowered_work.is_none()
@@ -4065,8 +4062,7 @@ impl HostRegionOffers {
         let view = nxrt_ir::GraphView::new(&self.source, &cache);
         let ports = OrtGraphView::new(&view);
         let nodes = self.source.topological_order()?;
-        let compare_work =
-            !priority_only && self.preparation.level == crate::OptimizationLevel::None;
+        let compare_work = !priority_only && self.preparation == crate::PreparationOptions::Fixed;
         let shape_cuts = std::cell::LazyCell::new(|| HostShapeCuts::new(&self.source));
         let mut geometry = HashMap::new();
         let mut rejected_geometry = HashMap::new();
@@ -4434,83 +4430,6 @@ fn visit_disjoint_covers<'a, T>(
         }
     }
     Ok(false)
-}
-
-pub(super) enum HostConversionEvidence {
-    Schedulable,
-    Incompatible,
-    SearchExhausted,
-}
-
-/// Check joint evidence after each offer's closure and schedulability were verified.
-pub(super) fn check_host_conversion_evidence(
-    ports: &OrtGraphView<'_, '_>,
-    required: &[NodeId],
-    offers: &[SourceRegionClaim],
-) -> Result<HostConversionEvidence> {
-    let singleton_nodes: HashSet<_> = offers
-        .iter()
-        .filter_map(|offer| match offer.node_ids.as_slice() {
-            [node] => Some(*node),
-            _ => None,
-        })
-        .collect();
-    // Uncontracted nodes are already scheduling vertices. A singleton is
-    // always available if no selected larger region owns that node.
-    let required: Vec<_> = required
-        .iter()
-        .copied()
-        .filter(|node| !singleton_nodes.contains(node))
-        .collect();
-    if required.is_empty() {
-        return Ok(HostConversionEvidence::Schedulable);
-    }
-    let required_nodes: HashSet<_> = required.iter().copied().collect();
-    let mut by_node = HashMap::<_, Vec<_>>::new();
-    let mut seen = HashSet::new();
-    for offer in offers {
-        if offer.node_ids.iter().any(|id| required_nodes.contains(id)) {
-            // Geometry depends on the member set, not any of the offer's
-            // orderings. Keep the original invocation unmodified.
-            let mut membership = offer.node_ids.clone();
-            membership.sort_unstable();
-            if !seen.insert(membership) {
-                continue;
-            }
-            let mut covered = 0;
-            for &node in &offer.node_ids {
-                if required_nodes.contains(&node) {
-                    by_node.entry(node).or_default().push(offer);
-                    covered += 1;
-                }
-            }
-            // Uncovered nodes with singleton offers need no contraction.
-            // One admitted invocation that covers the rest is already proof.
-            if covered == required_nodes.len() {
-                return Ok(HostConversionEvidence::Schedulable);
-            }
-        }
-    }
-    let mut found = false;
-    let limit_reached = visit_disjoint_covers(
-        &required,
-        &by_node,
-        |offer| offer.node_ids.as_slice(),
-        |_, _| true,
-        |selected| {
-            found = ports.source_regions_are_schedulable(
-                selected.iter().map(|offer| offer.node_ids.as_slice()),
-            );
-            Ok(!found)
-        },
-    )?;
-    Ok(if found {
-        HostConversionEvidence::Schedulable
-    } else if limit_reached {
-        HostConversionEvidence::SearchExhausted
-    } else {
-        HostConversionEvidence::Incompatible
-    })
 }
 
 fn require_host_region_compiler(
@@ -7411,7 +7330,7 @@ impl NativeRegionBuild {
                 offer,
                 provider.as_ref(),
                 host_preparation.get_or_insert_with(|| {
-                    let context = self.preparation.pass_context(weights, false);
+                    let context = self.preparation.pass_context(weights);
                     if let Some(path) = self.model_path.as_deref() {
                         context.with_model_path(path)
                     } else {
@@ -7601,7 +7520,7 @@ impl SessionPlan {
             memory_owner,
             execution_resources,
             false,
-            crate::PreparationOptions::DISABLED,
+            crate::PreparationOptions::Fixed,
             limits,
             None,
             None,

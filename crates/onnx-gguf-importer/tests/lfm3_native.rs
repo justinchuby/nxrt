@@ -2,7 +2,7 @@
 use nxrt_ir::DataType;
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, gguf_index};
 use nxrt_metadata::SequenceInputKind;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_gguf_importer::{self as gguf, BuildOptions};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
@@ -449,8 +449,7 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
                 built.graph,
                 vec![KeyedWeightFile::gguf_source(original)],
             )
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
         projection_inventory::record("fixture_backbone", &session);
@@ -616,8 +615,7 @@ fn native_lfm3_logits_indices_selects_requested_rows_and_preserves_full_hidden()
     );
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(original)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let names: Vec<_> = session.outputs().iter().map(|p| p.name.clone()).collect();
@@ -791,8 +789,7 @@ fn native_lfm3_fixed_kv_tensor_scatter_matches_scalar_reference() {
             dynamic_built.graph,
             vec![KeyedWeightFile::gguf_source(source::open(&path))],
         )
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let zero_positions: [i64; 5] = [0, 1, 2, 3, 4];
@@ -837,8 +834,7 @@ fn native_lfm3_fixed_kv_tensor_scatter_matches_scalar_reference() {
 
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(original)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
 
@@ -960,8 +956,7 @@ fn vendor_lfm3(
         .collect();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(original)])
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     let mut counts = BTreeMap::new();

@@ -1133,8 +1133,7 @@ pub(super) fn cpu_session(
         .load_limits(limits)
         .device(DevicePreference::Cpu)
         .cpu_fallback_provider(cpu.clone())
-        .execution_provider(cpu.clone())
-        .option("optimization", "none");
+        .execution_provider(cpu.clone());
     if let Some(domain) = cpu.resource_domain() {
         builder =
             builder.execution_resources(Arc::new(ExecutionResources::new(domain.clone(), vec![])?));

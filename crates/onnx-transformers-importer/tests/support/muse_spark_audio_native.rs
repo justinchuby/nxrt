@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear};
 use half::bf16;
 use nxrt_ir::{DataType, Dim, state::NativeStateGraph};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_muse_spark_audio_checkpoint};
 use serde_json::json;
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
@@ -344,8 +344,7 @@ fn muse_spark_audio_preserves_waveform_features_and_chronological_chunk_history(
             let make_session = |graph, weights| {
                 InferenceSession::builder()
                     .model_graph(graph, weights)
-                    .device(DevicePreference::Cpu)
-                    .option("optimization", optimization)
+                    .execution_provider(crate::cpu_for_test(optimization))
                     .build()
                     .unwrap()
             };

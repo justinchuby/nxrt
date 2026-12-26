@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, norm, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -312,8 +312,7 @@ fn dinov3_vit_rotates_only_patches_and_keeps_original_registers_and_ranges() {
         for optimization in ["none", "all"] {
             let mut runtime = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
-                .device(DevicePreference::Cpu)
-                .option("optimization", optimization)
+                .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
             assert_eq!(runtime.outputs()[0].name, "hidden_states");

@@ -42,7 +42,6 @@ fn exercise(plugin: bool) {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
             .execution_provider(provider(plugin))
-            .option("optimization", "none")
             .build()
             .unwrap();
         if plugin {
