@@ -9,7 +9,7 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
-    models::value_memory_encoder::{ValueMemoryEncoder, ValueMemoryLayer},
+    models::value_memory_encoder::{ValueMemoryEncoder, ValueMemoryLayer, build_audio_adaptor},
     nn::{Activation, LayerNorm, Linear, Projection3},
 };
 use serde::Deserialize;
@@ -23,6 +23,32 @@ struct Config {
     audio_config: Audio,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AdaptorConfig {
+    adaptor_config: Adaptor,
+    audio_config: HiddenWidth,
+    text_config: HiddenWidth,
+    dtype: Option<String>,
+    torch_dtype: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HiddenWidth {
+    hidden_size: NonZeroUsize,
+}
+
+#[derive(Deserialize)]
+struct Adaptor {
+    hidden_size: NonZeroUsize,
+    intermediate_size: NonZeroUsize,
+    num_hidden_layers: NonZeroUsize,
+    num_attention_heads: NonZeroUsize,
+    projector_hidden_size: NonZeroUsize,
+    layer_norm_eps: Option<f32>,
+    hidden_act: Option<String>,
+    projector_hidden_act: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -106,45 +132,18 @@ pub fn import_fun_asr_nano_encoder_checkpoint(
     )?;
     let dtype = roles.dtype;
     let epsilon = a.layer_norm_eps.unwrap_or(1e-5);
-    let norm = |r: &mut Roles<'_>, p: &str, w| -> Result<_> {
-        Ok(LayerNorm::new(
-            r.take_parameter(&format!("{p}.weight"), &[w])?,
-            Some(r.take_parameter(&format!("{p}.bias"), &[w])?),
-            epsilon,
-            DataType::Float32,
-        )?)
-    };
-    let linear = |r: &mut Roles<'_>, p: &str, out, input| -> Result<_> {
-        Ok(Linear::new(
-            r.take_parameter(&format!("{p}.weight"), &[out, input])?,
-            Some(r.take_parameter(&format!("{p}.bias"), &[out])?),
-            DataType::Float32,
-        )?)
-    };
     let split = depth - a.num_timestamp_prediction_layers;
     let layers = (0..depth)
-        .map(|i| -> Result<_> {
-            let key = |p: &str| format!("layers.{i}.{p}");
+        .map(|i| {
             let input = if i == 0 { feature_width.get() } else { hidden };
-            Ok(ValueMemoryLayer {
-                input_norm: norm(&mut roles, &key("input_layernorm"), input)?,
-                projections: Projection3::separate(
-                    linear(&mut roles, &key("self_attn.q_proj"), hidden, input)?,
-                    linear(&mut roles, &key("self_attn.k_proj"), hidden, input)?,
-                    linear(&mut roles, &key("self_attn.v_proj"), hidden, input)?,
-                )?,
-                output: linear(&mut roles, &key("self_attn.o_proj"), hidden, hidden)?,
-                temporal_filter: roles.take_parameter(
-                    &key("self_attn.fsmn.conv.weight"),
-                    &[hidden, 1, a.fsmn_kernel_size.get()],
-                )?,
-                ffn_norm: norm(&mut roles, &key("post_attention_layernorm"), hidden)?,
-                expand: linear(&mut roles, &key("mlp.fc1"), intermediate, hidden)?,
-                contract: linear(&mut roles, &key("mlp.fc2"), hidden, intermediate)?,
-                output_norm: (i + 1 == split || i + 1 == depth)
-                    .then(|| norm(&mut roles, &key("final_layernorm"), hidden))
-                    .transpose()?,
-            })
+            bind_layer(
+                &mut roles,
+                i,
+                [input, hidden, intermediate],
+                epsilon,
+                Some(a.fsmn_kernel_size),
+                i + 1 == split || i + 1 == depth,
+            )
         })
         .collect::<Result<Vec<_>>>()?;
     ensure!(
@@ -175,4 +174,127 @@ pub fn import_fun_asr_nano_encoder_checkpoint(
         max_frames,
         output_dtype: dtype,
     })
+}
+
+fn linear(r: &mut Roles<'_>, p: &str, out: usize, input: usize) -> Result<Linear> {
+    Ok(Linear::new(
+        r.take_parameter(&format!("{p}.weight"), &[out, input])?,
+        Some(r.take_parameter(&format!("{p}.bias"), &[out])?),
+        DataType::Float32,
+    )?)
+}
+
+fn bind_layer(
+    roles: &mut Roles<'_>,
+    i: usize,
+    [input, hidden, inner]: [usize; 3],
+    epsilon: f32,
+    kernel: Option<NonZeroUsize>,
+    output_norm: bool,
+) -> Result<ValueMemoryLayer> {
+    let key = |p: &str| format!("layers.{i}.{p}");
+    let norm = |r: &mut Roles<'_>, p: &str, w| -> Result<_> {
+        let p = key(p);
+        Ok(LayerNorm::new(
+            r.take_parameter(&format!("{p}.weight"), &[w])?,
+            Some(r.take_parameter(&format!("{p}.bias"), &[w])?),
+            epsilon,
+            DataType::Float32,
+        )?)
+    };
+    Ok(ValueMemoryLayer {
+        input_norm: norm(roles, "input_layernorm", input)?,
+        projections: Projection3::separate(
+            linear(roles, &key("self_attn.q_proj"), hidden, input)?,
+            linear(roles, &key("self_attn.k_proj"), hidden, input)?,
+            linear(roles, &key("self_attn.v_proj"), hidden, input)?,
+        )?,
+        output: linear(roles, &key("self_attn.o_proj"), hidden, hidden)?,
+        temporal_filter: kernel
+            .map(|k| {
+                roles.take_parameter(&key("self_attn.fsmn.conv.weight"), &[hidden, 1, k.get()])
+            })
+            .transpose()?,
+        ffn_norm: norm(roles, "post_attention_layernorm", hidden)?,
+        expand: linear(roles, &key("mlp.fc1"), inner, hidden)?,
+        contract: linear(roles, &key("mlp.fc2"), hidden, inner)?,
+        output_norm: output_norm
+            .then(|| norm(roles, "final_layernorm", hidden))
+            .transpose()?,
+    })
+}
+
+/// Import the original audio adaptor, packing valid encoded rows into
+/// `audio_embeds` in batch-major, time-major order.
+pub fn import_fun_asr_nano_adaptor_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Fun-ASR-Nano adaptor uses the encoder frame bound, not a context_limit override"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    ensure!(
+        resolver::checkpoint_identity(&bytes)?.model_type == "fun_asr_nano",
+        "Fun-ASR-Nano adaptor requires the original fun_asr_nano parent config"
+    );
+    let cfg: AdaptorConfig = serde_json::from_slice(&bytes)
+        .context("read original Fun-ASR-Nano adaptor configuration")?;
+    let a = cfg.adaptor_config;
+    let h = a.hidden_size.get();
+    let inner = a.intermediate_size.get();
+    let depth = a.num_hidden_layers.get();
+    ensure!(
+        a.hidden_size == cfg.text_config.hidden_size && depth <= options.graph_limits.max_nodes,
+        "Fun-ASR-Nano adaptor requires the original text width and a layer count within the graph budget"
+    );
+    ensure!(
+        a.hidden_act.as_deref().unwrap_or("relu") == "relu"
+            && a.projector_hidden_act.as_deref().unwrap_or("relu") == "relu",
+        "Fun-ASR-Nano adaptor supports the original ReLU projection and FFN"
+    );
+    let declared = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let mut roles = Roles::in_namespace(
+        &source,
+        "model.multi_modal_projector.",
+        "linear_1.weight",
+        declared,
+    )?;
+    let middle = a.projector_hidden_size.get();
+    let up = linear(
+        &mut roles,
+        "linear_1",
+        middle,
+        cfg.audio_config.hidden_size.get(),
+    )?;
+    let down = linear(&mut roles, "linear_2", h, middle)?;
+    let epsilon = a.layer_norm_eps.unwrap_or(1e-5);
+    let layers = (0..depth)
+        .map(|i| bind_layer(&mut roles, i, [h, h, inner], epsilon, None, false))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected Fun-ASR-Nano adaptor tensor {:?}; restore the original model.multi_modal_projector namespace",
+        roles.source.keys().next()
+    );
+    let stack = ValueMemoryEncoder {
+        input_width: a.hidden_size,
+        hidden_width: a.hidden_size,
+        heads: a.num_attention_heads,
+        dtype: roles.dtype,
+        activation: Activation::Relu,
+        layers,
+    };
+    let graph = build_audio_adaptor(&stack, [&up, &down], Activation::Relu, options.graph_limits)
+        .context("build the Fun-ASR-Nano audio adaptor and valid-frame packing")?;
+    let (artifact, weights) = bind_component(
+        "fun_asr_nano_adaptor",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok((artifact.into_parts().0, weights))
 }
