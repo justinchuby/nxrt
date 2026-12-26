@@ -3,7 +3,10 @@ use nxrt_session::{
     ExecutionProviderOrder,
     state::{BundleOwner, InvocationSession},
 };
-use onnx_transformers_importer::import_sam3_tracker_video_override_pointer_gate_checkpoint;
+use onnx_transformers_importer::{
+    import_sam3_tracker_frame_writer_checkpoint,
+    import_sam3_tracker_video_override_pointer_gate_checkpoint,
+};
 
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
     let path = root.join("video_replay");
@@ -237,8 +240,9 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let reader =
         import_sam3_tracker_frame_reader_checkpoint(&path, admission.clone(), slots, options)
             .unwrap();
-    let writer =
-        import_sam3_tracker_frame_bank_checkpoint(&path, admission, slots, options).unwrap();
+    let writer = import_sam3_tracker_frame_writer_checkpoint(&path, slots, options).unwrap();
+    assert_eq!(writer.graph.inputs().len(), 5);
+    assert_eq!(writer.graph.outputs().len(), 1);
     let selector = import_sam3_tracker_frame_selector(&path, options).unwrap();
     let mut invalid = config;
     invalid["tracker_config"]["auto_map"] = json!({"AutoModel":"custom.Tracker"});
@@ -292,7 +296,6 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
 
     let points = Tensor::from_f32(&[1, 1, 1, 2], &[0., 0.]).unwrap();
     let labels = Tensor::from_i64(&[1, 1, 1], &[1]).unwrap();
-    let empty = Tensor::from_i64(&[0], &[]).unwrap();
     let conditioning = [Sam3TrackerStoredFrame { frame: 0, slot: 0 }];
     let mut tracked = Vec::new();
     let mut first_memory: Option<Tensor> = None;
@@ -434,9 +437,6 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         "write_slot",
                         &Tensor::from_i64(&[1], &[frame as i64]).unwrap(),
                     ),
-                    ("read_slots", &empty),
-                    ("relative_offsets", &empty),
-                    ("read_pointer_slots", &empty),
                     ("frame_features", &encoded[0]),
                     ("frame_positions", &encoded[1]),
                     ("frame_pointer", &selected[2]),
