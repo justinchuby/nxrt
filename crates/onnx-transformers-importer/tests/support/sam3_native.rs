@@ -1,4 +1,5 @@
 use super::*;
+use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
 use onnx_transformers_importer::{
@@ -675,6 +676,115 @@ fn sam3_query_scoring_preserves_layer_batch_axes_and_clamps_masked_scores() {
             "SAM3 query scoring across layers, masks and clamp",
         );
     }
+}
+
+#[test]
+fn sam3_decoder_carries_refined_boxes_and_keeps_presence_separate() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3","detr_decoder_config":{
+        "hidden_size":4,"num_attention_heads":1,"num_layers":2,"num_queries":2,"intermediate_size":4}});
+    let mut tensors = Vec::new();
+    let mut add = |key: String, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: format!("detr_decoder.{key}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    add(
+        "query_embed.weight".into(),
+        &[2, 4],
+        &[1., -1., 0., 0., 0., 0., 1., -1.],
+    );
+    add("reference_points.weight".into(), &[2, 4], &[0.; 8]);
+    add("presence_token.weight".into(), &[1, 4], &[0., 1., -1., 0.]);
+    let mut affine = |role: String, rows, cols, bias: &[f32]| {
+        add(
+            format!("{role}.weight"),
+            &[rows, cols],
+            &vec![0.; rows * cols],
+        );
+        add(format!("{role}.bias"), &[rows], bias);
+    };
+    for (role, a, b) in [
+        ("ref_point_head", 8, 4),
+        ("box_rpb_embed_x", 2, 1),
+        ("box_rpb_embed_y", 2, 1),
+        ("box_head", 4, 4),
+        ("presence_head", 4, 1),
+    ] {
+        affine(format!("{role}.layer1"), 4, a, &[0.; 4]);
+        if matches!(role, "box_head" | "presence_head") {
+            affine(format!("{role}.layer2"), 4, 4, &[0.; 4]);
+            let v = if b == 1 { vec![20.] } else { vec![0.5; 4] };
+            affine(format!("{role}.layer3"), b, 4, &v);
+        } else {
+            affine(format!("{role}.layer2"), b, 4, &vec![0.; b]);
+        }
+    }
+    for i in 0..2 {
+        for attn in ["self_attn", "text_cross_attn", "vision_cross_attn"] {
+            for proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                affine(format!("layers.{i}.{attn}.{proj}"), 4, 4, &[0.; 4]);
+            }
+        }
+        for fc in ["fc1", "fc2"] {
+            affine(format!("layers.{i}.mlp.{fc}"), 4, 4, &[0.; 4]);
+        }
+    }
+    for role in ["output_layer_norm", "presence_layer_norm"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain((0..2).flat_map(|i| {
+            ["self_attn", "text_cross_attn", "vision_cross_attn", "mlp"]
+                .map(move |role| format!("layers.{i}.{role}_layer_norm"))
+        }))
+    {
+        add(format!("{role}.weight"), &[4], &[1.; 4]);
+        add(format!("{role}.bias"), &[4], &[0.; 4]);
+    }
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_detr_decoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let grid = Tensor::from_f32(&[2, 2, 3, 4], &[0.; 48]).unwrap();
+    let prompt = Tensor::from_f32(&[2, 3, 4], &[0.; 24]).unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![2, 3], &[1, 0, 1, 1, 1, 0]).unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[
+            ("vision_features", &grid),
+            ("vision_positions", &grid),
+            ("prompt_features", &prompt),
+            ("prompt_mask", &mask),
+        ])
+        .unwrap();
+    assert_eq!(
+        out.iter().map(|x| x.shape.as_slice()).collect::<Vec<_>>(),
+        [&[2, 2, 2, 4][..], &[2, 2, 2, 4], &[2, 2, 1], &[2, 2, 4]]
+    );
+    let sigmoid = |x: f32| 1. / (1. + (-x).exp());
+    near(
+        &out[1].to_vec_f32(),
+        &[vec![0.5; 16], vec![sigmoid(0.5); 16]].concat(),
+        "incoming refs by layer",
+    );
+    near(&out[2].to_vec_f32(), &[10.; 4], "presence clamp");
+    near(
+        &out[3].to_vec_f32(),
+        &[sigmoid(1.); 16],
+        "last layer box refinement",
+    );
+    let first = out[0].to_vec_f32();
+    near(
+        &first[..8],
+        &[1.4142065, -1.4142065, 0., 0., 0., 0., 1.4142065, -1.4142065],
+        "presence excluded from query rows",
+    );
 }
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {

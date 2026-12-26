@@ -18,7 +18,7 @@ pub struct PromptAttention {
 }
 
 impl PromptAttention {
-    fn forward(
+    pub(super) fn forward(
         &self,
         op: &mut OpBuilder<'_>,
         [q, k, v]: [&Value; 3],

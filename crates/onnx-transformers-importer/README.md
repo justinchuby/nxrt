@@ -672,6 +672,13 @@ Supply the prepared `prompt_features` and Boolean `prompt_mask`. The
 encoder returns `last_hidden_state` in the same vision row order for
 the detector decoder, which is not part of this graph.
 
+`import_sam3_detr_decoder_checkpoint` imports single-level `Sam3Model`
+decoding. Reshape encoded vision rows and matching positions to
+`[batch, height, width, hidden]`, and feed them with the prompt rows and
+mask. It returns normalized decoder query rows, incoming reference boxes
+and presence logits for every layer, plus the last layer's refined
+`pred_boxes` in normalized center-size format.
+
 `import_sam3_query_scoring_checkpoint` imports the scoring head of
 `Sam3Model` or `Sam3LiteTextModel`. Feed Float32 `decoder_hidden_states`
 as `[layers, batch, queries, hidden]`, Float32 `prompt_features` as
