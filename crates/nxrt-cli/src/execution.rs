@@ -91,6 +91,13 @@ pub(super) enum PromptTemplateSource {
     Prepared(Option<ChatTemplate>),
 }
 
+enum SamplingPolicy {
+    /// Imported model preferences can be replaced by CLI flags.
+    Defaults(Option<GenerationDefaults>),
+    /// The workflow declares which request fields can be overridden.
+    Contract,
+}
+
 /// The loaded model, and the contracts needed to feed it.
 ///
 /// One backend, because there is one runtime. What varies between packages is
@@ -102,7 +109,7 @@ pub(super) struct Backend {
     audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits,
     tokenizer: Option<Tokenizer>,
     multimodal: Option<MultimodalSpecs>,
-    generation_defaults: Option<GenerationDefaults>,
+    sampling: SamplingPolicy,
     prompt_template_source: PromptTemplateSource,
     /// A GGUF decoder paired with a per-input image/video projector, and the
     /// media kinds that projector declares.
@@ -115,8 +122,28 @@ pub(super) struct Backend {
 impl Backend {
     /// Load `model_dir`, preferring its declared pipeline when it has one.
     pub(super) fn load(model_dir: &Path, config: EngineConfig) -> anyhow::Result<Self> {
+        let audio_decode_limits = config.audio_decode_limits;
+        if let Some(package) =
+            nxrt_engine::managed::PreparedWorkflowPackage::discover(model_dir, &config)?
+        {
+            let capacity = package.generation_capacity()?;
+            let assets = package.assets();
+            anyhow::ensure!(
+                assets.shared_tokenizer.is_some(),
+                "text generation requires package.tokenizer.artifacts, include the tokenizer in the package"
+            );
+            let template = assets.prompt_template.clone();
+            return Ok(Self {
+                engine: package.into_engine(capacity, None)?,
+                audio_decode_limits,
+                tokenizer: None,
+                multimodal: None,
+                sampling: SamplingPolicy::Contract,
+                prompt_template_source: PromptTemplateSource::Prepared(template),
+                projected_media: None,
+            });
+        }
         if model_dir.is_file() {
-            let audio_decode_limits = config.audio_decode_limits;
             let prepared = Engine::prepare_model_source(
                 model_dir,
                 &config,
@@ -133,12 +160,11 @@ impl Backend {
                 audio_decode_limits,
                 tokenizer: None,
                 multimodal: None,
-                generation_defaults: None,
+                sampling: SamplingPolicy::Defaults(None),
                 prompt_template_source: PromptTemplateSource::Prepared(template),
                 projected_media,
             });
         }
-        let audio_decode_limits = config.audio_decode_limits;
         match multimodal::load(model_dir, &config.onnx_load_limits)? {
             Some(setup) => {
                 let tokenizer = setup.tokenizer_asset.load().map_err(|error| {
@@ -155,7 +181,7 @@ impl Backend {
                     audio_decode_limits,
                     tokenizer: Some(tokenizer),
                     multimodal: Some(setup.multimodal),
-                    generation_defaults: setup.generation_defaults,
+                    sampling: SamplingPolicy::Defaults(setup.generation_defaults),
                     prompt_template_source: PromptTemplateSource::Package,
                     projected_media: None,
                 })
@@ -165,7 +191,7 @@ impl Backend {
                 audio_decode_limits,
                 tokenizer: None,
                 multimodal: None,
-                generation_defaults: None,
+                sampling: SamplingPolicy::Defaults(None),
                 prompt_template_source: PromptTemplateSource::Package,
                 projected_media: None,
             }),
@@ -316,22 +342,23 @@ impl Backend {
         self.engine.effective_max_context(options)
     }
 
-    /// The package's declared generation defaults, when it declared any.
-    ///
-    /// A package states its sampling regime in `generation.defaults`, for
-    /// example with `do_sample: true`. Discarding it
-    /// silently reinterprets every such package as greedy, which is not a
-    /// neutral default: a model tuned to sample can degenerate into repetition
-    /// under argmax. Explicit CLI flags still win — this only supplies the
-    /// values the caller left unstated.
-    pub(super) fn generation_defaults(&self) -> Option<&GenerationDefaults> {
-        self.generation_defaults.as_ref().or_else(|| {
-            self.engine
-                .metadata()
-                .generation
-                .as_ref()
-                .and_then(|generation| generation.defaults.as_ref())
-        })
+    pub(super) fn resolve_sampling(
+        &self,
+        options: &mut GenerateOptions,
+        flags: &super::SamplingArgs,
+    ) -> anyhow::Result<()> {
+        let contract = self.engine.metadata().generation.as_ref();
+        let defaults = match (&self.sampling, contract) {
+            (SamplingPolicy::Contract, Some(contract)) => {
+                return flags.resolve_contract(options, contract);
+            }
+            (SamplingPolicy::Defaults(defaults), _) => {
+                defaults.as_ref().or_else(|| contract?.defaults.as_ref())
+            }
+            (SamplingPolicy::Contract, None) => None,
+        };
+        options.resolve_sampling_defaults(defaults, &flags.sampling_overrides());
+        Ok(())
     }
 
     pub(super) fn generate(

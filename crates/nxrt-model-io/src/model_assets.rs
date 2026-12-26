@@ -562,6 +562,14 @@ impl crate::PipelineAssets {
             .ok_or_else(|| ModelIoError::InvalidArgument("missing workflow declaration".into()))
     }
 
+    /// Preserve an explicitly named archive when routing model arguments.
+    /// The suffix selects the loader. It does not validate the package.
+    pub fn is_archive_path(path: &Path) -> bool {
+        path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("nxpkg") || e.eq_ignore_ascii_case("nxrtpackage")
+        })
+    }
+
     /// Recognize explicit single-file packages and ordinary directories whose
     /// root workflow declares managed slots. Other sources keep their existing
     /// admission path. Once selected, an invalid closure is a hard load error.
@@ -570,9 +578,7 @@ impl crate::PipelineAssets {
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> Result<Option<(Self, nxrt_loader::PackageRoot)>> {
         if root.is_file() {
-            if root.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                e.eq_ignore_ascii_case("nxpkg") || e.eq_ignore_ascii_case("nxrtpackage")
-            }) {
+            if Self::is_archive_path(root) {
                 return Self::load_entrypoint(root, None, limits).map(Some);
             }
             return Ok(None);

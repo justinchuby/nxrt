@@ -178,6 +178,22 @@ impl SamplingArgs {
         options
     }
 
+    fn resolve_contract(
+        &self,
+        options: &mut GenerateOptions,
+        contract: &nxrt_metadata::GenerationContract,
+    ) -> anyhow::Result<()> {
+        // Temperature and top-k influence the fallback sampler. They do not
+        // constitute a second request to override an authored do_sample input.
+        options.resolve_generation_contract(
+            Some(contract),
+            &SamplingOverrides {
+                greedy: (self.greedy || self.no_greedy).then_some(self.greedy),
+                ..self.sampling_overrides()
+            },
+        )
+    }
+
     /// The caller's *explicit* sampling selections, for
     /// [`GenerateOptions::resolve_sampling_defaults`].
     ///
@@ -327,7 +343,7 @@ struct GenerateArgs {
     /// Maximum raw decoded PCM work and resident PCM bytes per audio attachment.
     #[arg(long, default_value_t = nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY.max_decoded_bytes)]
     max_decoded_audio_bytes: std::num::NonZeroUsize,
-    /// Model directory, or a config file inside it (e.g. inference_metadata.yaml).
+    /// Model directory, config file, GGUF source or .nxpkg/.nxrtpackage workflow.
     model: PathBuf,
 
     #[command(flatten)]
@@ -485,11 +501,14 @@ struct ListArgs {
     models_dir: PathBuf,
 }
 
-/// Preserve an explicit GGUF source; retain config-file package references.
+/// Preserve an explicit archive or GGUF source and retain config-file references.
 /// The four-byte discriminator only chooses the front door. The canonical
 /// prepared loader validates the complete admitted source and owns its identity.
 fn resolve_model_dir(path: &Path) -> anyhow::Result<PathBuf> {
     if path.is_file() {
+        if nxrt_model_io::PipelineAssets::is_archive_path(path) {
+            return Ok(path.to_path_buf());
+        }
         let mut source = std::fs::File::open(path).with_context(|| format!(
             "open CLI model source '{}' for bounded format detection; repair its read permission or select an accessible source", path.display()
         ))?;
@@ -668,6 +687,19 @@ mod tests {
         let gguf = root.path().join("arbitrary-source.data");
         std::fs::write(&gguf, b"GGUFdamaged-header").unwrap();
         assert_eq!(super::resolve_model_dir(&gguf).unwrap(), gguf);
+        for name in ["model.nxpkg", "model.NXRTpackage"] {
+            let archive = root.path().join(name);
+            std::fs::write(&archive, b"corrupt package").unwrap();
+            assert_eq!(super::resolve_model_dir(&archive).unwrap(), archive);
+            assert!(super::model_inspection::show(&archive).is_err());
+            let Err(error) = super::execution::Backend::load(&archive, Default::default()) else {
+                panic!("a damaged package must never fall back to the containing directory");
+            };
+            assert!(
+                error.to_string().contains("discover managed workflow"),
+                "{error:#}"
+            );
+        }
         let config = root.path().join("looks-like-a-model.gguf");
         std::fs::write(&config, b"{}").unwrap();
         assert_eq!(super::resolve_model_dir(&config).unwrap(), root.path());
@@ -704,6 +736,51 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn workflow_sampling_validates_only_the_flags_the_caller_supplied() {
+        let mut contract = nxrt_metadata::GenerationContract {
+            defaults: Some(nxrt_metadata::GenerationDefaults {
+                do_sample: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        contract.overrides.insert(
+            "temperature".into(),
+            nxrt_metadata::GenerationOverride {
+                input: "temp".into(),
+                constraint: None,
+            },
+        );
+        let resolve = |flags: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["nxrt", "generate", "a.nxpkg", "hello"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .unwrap();
+            let Commands::Generate(args) = cli.command else {
+                unreachable!()
+            };
+            let mut options = args.sampling.to_options();
+            args.sampling.resolve_contract(&mut options, &contract)?;
+            anyhow::Ok(options)
+        };
+        let options = resolve(&["--temperature", "0.8"]).unwrap();
+        assert_eq!(options.temperature, 0.8);
+        assert!(options.greedy);
+        for (flags, field) in [
+            (&["--no-greedy"][..], "do_sample"),
+            (&["--greedy"][..], "do_sample"),
+            (&["--top-k", "10"][..], "top_k"),
+        ] {
+            let Err(error) = resolve(flags) else {
+                panic!("unexpected override of {field}")
+            };
+            assert!(error.to_string().contains(field), "{error:#}");
+        }
+    }
     use std::fs;
 
     #[test]
