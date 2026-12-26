@@ -16,7 +16,9 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::grid_rotary_vision::{
-        AxialRmsNorm, patch_merger::AxialPatchMerger, patch_projection::VideoPatchProjection,
+        AxialRmsNorm,
+        patch_merger::{AxialPatchMerger, PatchNorm},
+        patch_projection::VideoPatchProjection,
     },
     nn::Linear,
 };
@@ -203,7 +205,7 @@ fn bind_merger(
         hidden,
         group,
         dtype,
-        norm,
+        norm: PatchNorm::Rms(norm),
         input: affine(&mut roles, "mlp.0", wide, wide)?,
         output: affine(&mut roles, "mlp.2", output, wide)?,
     };
