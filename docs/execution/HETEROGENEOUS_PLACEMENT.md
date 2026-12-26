@@ -326,6 +326,10 @@ With mixed placement disabled, one effective compile-only owner pin can
 instead require that provider to prove a complete custom-source cover.
 The `governed_rocm_selects_unpinned_custom_source_cover` hardware test checks
 this path with ROCm `Abs` feeding Native CPU `pkg.torch.aten::linalg_inv`.
+`governed_rocm_keeps_authored_unsqueeze_before_a_custom_host_tail` adds
+`Unsqueeze-11` under `opset_conversion=none`. ROCm privately lowers the
+original attribute form, and the authored graph retains its imports and
+single planned ROCm-to-Host edge.
 The `governed_cuda_completes_partially_pinned_custom_source_cover` test checks
 partial CUDA/Host pins with a private symbolic coordinate tensor on Host.
 Run it with mixed placement enabled.
