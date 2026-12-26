@@ -113,7 +113,7 @@ pub fn build_rounded_decoder(
 impl RoundedCausalAttention {
     /// Q/K/V use BSNH layout. Feedback uses the generic Float32 append KV ABI,
     /// carrying the exact checkpoint-representable key and value numbers.
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         if !self.heads.get().is_multiple_of(self.kv_heads.get())
             || self
                 .heads
@@ -342,8 +342,27 @@ impl RoundedCausalAttention {
     fn forward(
         &self,
         op: &mut OpBuilder<'_>,
+        qkv: [Value; 3],
+        past: &KvCache,
+    ) -> Result<(Value, KvCache)> {
+        self.attend(op, qkv, past, false)
+    }
+
+    pub(super) fn forward_local(
+        &self,
+        op: &mut OpBuilder<'_>,
+        qkv: [Value; 3],
+        past: &KvCache,
+    ) -> Result<(Value, KvCache)> {
+        self.attend(op, qkv, past, true)
+    }
+
+    fn attend(
+        &self,
+        op: &mut OpBuilder<'_>,
         [q, k, v]: [Value; 3],
         past: &KvCache,
+        retain_local: bool,
     ) -> Result<(Value, KvCache)> {
         let mut head_major = |x: Value| {
             let x = op.cast(&x, DataType::Float32)?;
@@ -352,16 +371,31 @@ impl RoundedCausalAttention {
         let q = head_major(q)?;
         let k = head_major(k)?;
         let v = head_major(v)?;
-        let next = op.kv_append(past, &k, &v)?;
-        let keep = SlidingWindowMask::new(self.window.unwrap_or(self.context_limit).get())?
-            .forward(
-                op,
-                WindowInputs {
-                    query: q.clone(),
-                    past_key: past.operands()[0].clone(),
-                },
-            )?;
-        let [k, v] = next.operands();
+        let window = SlidingWindowMask::new(self.window.unwrap_or(self.context_limit).get())?;
+        let keep = window.forward(
+            op,
+            WindowInputs {
+                query: q.clone(),
+                past_key: past.operands()[0].clone(),
+            },
+        )?;
+        if retain_local {
+            let pending = op.kv_append_local_pending(past, &k, &v, &window)?;
+            let context = self.score(op, q, pending.bank().operands(), keep)?;
+            Ok((context, pending.finish(op)?))
+        } else {
+            let next = op.kv_append(past, &k, &v)?;
+            Ok((self.score(op, q, next.operands().each_ref(), keep)?, next))
+        }
+    }
+
+    fn score(
+        &self,
+        op: &mut OpBuilder<'_>,
+        q: Value,
+        [k, v]: [&Value; 2],
+        keep: Value,
+    ) -> Result<Value> {
         let heads = self.heads.get() as i64;
         let (k, v) = if self.heads == self.kv_heads {
             (k.clone(), v.clone())
@@ -402,6 +436,6 @@ impl RoundedCausalAttention {
         let out = op.matmul(&prob, &v)?;
         let out = op.transpose(&out, &[0, 2, 1, 3])?;
         let out = op.reshape_to(&out, &[0, 0, heads * self.width.get() as i64])?;
-        Ok((op.cast(&out, self.dtype)?, next))
+        op.cast(&out, self.dtype)
     }
 }

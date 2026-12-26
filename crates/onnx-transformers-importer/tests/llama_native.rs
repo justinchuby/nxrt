@@ -1715,6 +1715,130 @@ fn voxtral_realtime_stem_replays_both_convolution_histories() {
 }
 
 #[test]
+fn voxtral_realtime_encoder_replays_beyond_the_sliding_window() {
+    use onnx_transformers_importer::import_voxtral_realtime_encoder_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"voxtral_realtime", "dtype":"bfloat16",
+        "audio_config":{"model_type":"voxtral_realtime_encoder","hidden_size":3,
+            "intermediate_size":4,"num_hidden_layers":1,"num_attention_heads":2,
+            "num_key_value_heads":1,"head_dim":2,"sliding_window":3,
+            "rope_parameters":{"rope_type":"default","rope_theta":1000000.0}},
+        "text_config":{"model_type":"voxtral_realtime_text","hidden_size":3},
+    });
+    let enc = |x: &[f32]| {
+        x.iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let tensors: Vec<_> = [
+        ("norm.weight", vec![3]),
+        ("layers.0.self_attn_layer_norm.weight", vec![3]),
+        ("layers.0.self_attn.q_proj.weight", vec![4, 3]),
+        ("layers.0.self_attn.q_proj.bias", vec![4]),
+        ("layers.0.self_attn.k_proj.weight", vec![2, 3]),
+        ("layers.0.self_attn.v_proj.weight", vec![2, 3]),
+        ("layers.0.self_attn.v_proj.bias", vec![2]),
+        ("layers.0.self_attn.o_proj.weight", vec![3, 4]),
+        ("layers.0.self_attn.o_proj.bias", vec![3]),
+        ("layers.0.final_layer_norm.weight", vec![3]),
+        ("layers.0.mlp.gate_proj.weight", vec![4, 3]),
+        ("layers.0.mlp.up_proj.weight", vec![4, 3]),
+        ("layers.0.mlp.down_proj.weight", vec![3, 4]),
+        ("layers.0.mlp.down_proj.bias", vec![3]),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(p, (key, shape))| {
+        let data = (0..shape.iter().product::<usize>())
+            .map(|i| ((3 * p + 5 * i + i / 3) % 17) as f32 / 16. - 0.5)
+            .collect::<Vec<_>>();
+        SourceTensor {
+            name: format!("audio_tower.{key}"),
+            shape,
+            dtype: "BF16",
+            bytes: enc(&data),
+        }
+    })
+    .collect();
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let (artifact, weights) = import_voxtral_realtime_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    for t in tensors {
+        let w = weights.named_initializer(&t.name).unwrap();
+        assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let (graph, groups) = artifact.into_parts();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].update, Some(StateUpdate::Replace));
+    let mut model = session(graph, weights, "none");
+    let samples = [
+        1., 2., 3., 4., -5., 6., -0.5, 0.75, 0.25, 1.5, -3., 2., 2., 3., 4., 1., 1., -2., 2., 4.,
+        3.,
+    ];
+    let empty = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap();
+    let mut run = |start, n: usize, samples: &[f32], key: &Tensor, value: &Tensor| {
+        let input = Tensor::from_raw(
+            DataType::BFloat16,
+            vec![1, n, 3],
+            &enc(&samples[3 * start..3 * (start + n)]),
+        )
+        .unwrap();
+        let ids = (start..start + n)
+            .flat_map(|i| (i as i64).to_le_bytes())
+            .collect::<Vec<_>>();
+        let ids = Tensor::from_raw(DataType::Int64, vec![1, n], &ids).unwrap();
+        model
+            .run(&[
+                ("inputs_embeds", &input),
+                ("position_ids", &ids),
+                ("past_state.0.key", key),
+                ("past_state.0.value", value),
+            ])
+            .unwrap()
+    };
+    let all = run(0, 7, &samples, &empty, &empty);
+    assert_eq!(all[0].shape, [1, 7, 3]);
+    assert_eq!(all[1].shape, [1, 1, 2, 2]);
+    assert_eq!(all[2].shape, [1, 1, 2, 2]);
+    // Independent eager reference with BF16 rounding at each source operation.
+    let expected = [
+        -0.16309, -0.20801, 0.16113, -0.38477, 0.17480, 0.15430, 0.43750, -0.27734, 0.02893,
+        -0.31445, 0.23730, 0.12500, -0.26953, -0.20508, 0.15332, -0.23730, -0.18555, -0.16797,
+        -0.26367, -0.26172, 0.11182,
+    ];
+    let actual = all[0]
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32());
+    for (i, (actual, expected)) in actual.zip(expected).enumerate() {
+        assert!(
+            (actual - expected).abs() < 0.004,
+            "encoder output {i}: {actual} vs {expected}"
+        );
+    }
+    let mut out = Vec::new();
+    let mut state = [empty.clone(), empty.clone()];
+    for (start, n) in [(0, 1), (1, 4), (5, 2)] {
+        let chunk = run(start, n, &samples, &state[0], &state[1]);
+        out.extend_from_slice(chunk[0].as_bytes());
+        state = [chunk[1].clone(), chunk[2].clone()];
+    }
+    assert_eq!(out, all[0].as_bytes());
+    assert_eq!(state[0].as_bytes(), all[1].as_bytes());
+    assert_eq!(state[1].as_bytes(), all[2].as_bytes());
+    let mut changed = samples;
+    changed[..3].copy_from_slice(&[-1., 0.125, 4.]);
+    let changed = run(0, 7, &changed, &empty, &empty);
+    assert_ne!(&changed[0].as_bytes()[..6], &out[..6]);
+    assert_eq!(&changed[0].as_bytes()[18..], &out[18..]);
+}
+
+#[test]
 fn voxtral_offline_adds_original_float32_positions_before_bf16_rounding() {
     use onnx_transformers_importer::import_voxtral_audio_checkpoint;
     let root = tempfile::tempdir().unwrap();

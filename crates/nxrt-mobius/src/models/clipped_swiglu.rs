@@ -23,10 +23,21 @@ impl ClippedSwiGlu {
         dtype: DataType,
         limit: Option<f32>,
     ) -> Result<Self> {
+        Self::with_down_bias(gate, up, down, None, dtype, limit)
+    }
+
+    pub fn with_down_bias(
+        gate: Parameter,
+        up: Parameter,
+        down: Parameter,
+        bias: Option<Parameter>,
+        dtype: DataType,
+        limit: Option<f32>,
+    ) -> Result<Self> {
         let f32 = DataType::Float32;
         let gate = Linear::new(gate, None, f32)?;
         let up = Linear::new(up, None, f32)?;
-        let down = Linear::new(down, None, f32)?;
+        let down = Linear::new(down, bias, f32)?;
         if !matches!(dtype, DataType::Float32 | DataType::BFloat16)
             || limit.is_some_and(|x| !x.is_finite() || x <= 0.)
             || gate.input_width() != up.input_width()
@@ -38,6 +49,7 @@ impl ClippedSwiGlu {
                 "clipped SwiGLU requires matching gate/up/down dimensions, a positive finite clip if specified, and Float32 or BFloat16 states".into(),
             ));
         }
+
         Ok(Self {
             gate,
             up,
@@ -45,6 +57,10 @@ impl ClippedSwiGlu {
             dtype,
             limit,
         })
+    }
+
+    pub(super) fn accepts(&self, hidden: usize, dtype: DataType) -> bool {
+        self.gate.input_width() == hidden && self.dtype == dtype
     }
 
     pub fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {

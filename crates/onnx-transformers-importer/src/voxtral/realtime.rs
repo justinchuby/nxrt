@@ -14,6 +14,9 @@ use nxrt_mobius::models::{
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
+mod encoder;
+pub use encoder::import_voxtral_realtime_encoder_checkpoint;
+
 #[derive(Deserialize)]
 struct Config {
     architectures: Option<Vec<String>>,
@@ -37,11 +40,15 @@ struct Geometry {
 impl Config {
     fn read(directory: &Path) -> Result<Self> {
         let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+        Self::parse(&bytes)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(
-            resolver::checkpoint_identity(&bytes)?.model_type == "voxtral_realtime",
+            resolver::checkpoint_identity(bytes)?.model_type == "voxtral_realtime",
             "Voxtral Realtime requires the original voxtral_realtime parent"
         );
-        let cfg: Self = serde_json::from_slice(&bytes)
+        let cfg: Self = serde_json::from_slice(bytes)
             .context("read Voxtral Realtime's original audio and text geometry")?;
         ensure!(
             cfg.audio_config.model_type == "voxtral_realtime_encoder"

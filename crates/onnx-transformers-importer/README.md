@@ -835,6 +835,14 @@ with typed history feedback for one stream. Feed checkpoint-dtype
 `input_features` shaped `[1, mel_bins, pairs, 2]`; the last axis holds
 adjacent mel frames. Initialize the two histories to zero and replay their
 returned successors for the next chunk.
+`import_voxtral_realtime_encoder_checkpoint` runs the causal frame Transformer
+and final RMS norm on these embeddings. Feed `inputs_embeds` shaped
+`[1, frames, hidden]` in checkpoint dtype and Int64 `position_ids` shaped
+`[1, frames]`. Chunks are unpadded; positions continue from the total previous
+frame count, not the retained KV length. Initialize the per-layer Float32
+typed KV ports with zero sequence length and replay the returned successors,
+which keep at most `sliding_window - 1` frames. Group `audio_hidden_states`
+into complete frame groups for the separate projector.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as
