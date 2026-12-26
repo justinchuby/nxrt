@@ -2,7 +2,9 @@ use super::{
     Admission, SourceTensor, Weights, linear, norm, write_mapped_checkpoint_with_positions,
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_clip_text_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, import_clip_text_checkpoint, import_sam3_prompt_checkpoint,
+};
 use serde_json::{Value, json};
 use std::{fs, sync::Arc};
 
@@ -291,6 +293,91 @@ fn clip_text_uses_causal_attention_and_source_eos_pooling_for_each_layout() {
                     assert!((a - b).abs() < 5e-5, "element {n}: Native={a} scalar={b}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn sam3_prompt_projects_all_causal_clip_rows_at_detector_width() {
+    let root = tempfile::tempdir().unwrap();
+    let weights = fixture(true);
+    let cfg = json!({
+        "model_type":"sam3","architectures":["Sam3Model"],"dtype":"float32",
+        "text_config":config("CLIPTextModelWithProjection", 2),
+        "detr_encoder_config":{"hidden_size":2}
+    });
+    let bias = [1., -0.5];
+    let matrix = [1., 0., 0.5, 0., 0., 0., 0., 1., 0., 0., 0.25, 0.];
+    write_mapped_checkpoint_with_positions(
+        root.path(),
+        &weights,
+        &cfg,
+        |name| {
+            Some(if name == OUT {
+                format!("text_encoder.{name}")
+            } else {
+                format!("text_encoder.text_model.{name}")
+            })
+        },
+        &[
+            (OUT, &[2, HIDDEN], &matrix),
+            ("text_projection.bias", &[2], &bias),
+            ("vision_encoder.unused.weight", &[1], &[1.]),
+        ],
+        None,
+    );
+    let model =
+        import_sam3_prompt_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.projection_width, 2);
+    assert!(model.weights.named_initializer(OUT).is_some());
+    assert!(
+        model
+            .weights
+            .named_initializer("text_encoder.text_projection.weight")
+            .is_none()
+    );
+    assert!(
+        model
+            .weights
+            .named_initializer("vision_encoder.unused.weight")
+            .is_none()
+    );
+    let ids = [1, 5, 11, 5, 11];
+    let keep = [1, 0, 1, 1, 0];
+    let expected = reference(&weights, &ids, &keep);
+    let expected_prompt = expected
+        .iter()
+        .flat_map(|row| {
+            matrix
+                .chunks_exact(HIDDEN)
+                .zip(bias)
+                .map(move |(w, b)| b + w.iter().zip(row).map(|(a, b)| a * b).sum::<f32>())
+        })
+        .collect::<Vec<_>>();
+    let ids = Tensor::from_i64(&[1, 5], &ids).unwrap();
+    let keep = Tensor::from_i64(&[1, 5], &keep).unwrap();
+    let mut native = InferenceSession::builder()
+        .model_graph(model.graph, model.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let out = native
+        .run(&[("input_ids", &ids), ("attention_mask", &keep)])
+        .unwrap();
+    assert_eq!(native.outputs()[1].name, "pooler_output");
+    assert_eq!(out[0].shape, [1, 5, HIDDEN]);
+    assert_eq!(out[1].shape, [1, 5, 2]);
+    for (tensor, want) in out.iter().zip([
+        expected.into_iter().flatten().collect::<Vec<_>>(),
+        expected_prompt,
+    ]) {
+        for (actual, expected) in tensor.to_vec_f32().into_iter().zip(want) {
+            assert!(
+                (actual - expected).abs() < 5e-5,
+                "Native={actual} scalar={expected}"
+            );
         }
     }
 }

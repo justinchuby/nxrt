@@ -257,6 +257,24 @@ impl AbsoluteSequence {
         Ok((hidden, pooled))
     }
 
+    /// Project every row of a causal text tower, without pooling.
+    pub fn build_causal_projected_text(
+        &self,
+        encoder: &EncoderStack,
+        projection: &LinearWeights,
+        limits: Limits,
+    ) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("causal_projected_text");
+        let (_, hidden) = self.encode_tokens(&mut graph, encoder, true)?;
+        let projected = self
+            .linear(projection)?
+            .forward(&mut graph.ops(), hidden.clone())?;
+        graph.output("last_hidden_state", &hidden)?;
+        graph.output("pooler_output", &projected)?;
+        graph.finish()
+    }
+
     /// Build bidirectional masked text features and a projected readout.
     pub fn build_bidirectional_text(
         &self,

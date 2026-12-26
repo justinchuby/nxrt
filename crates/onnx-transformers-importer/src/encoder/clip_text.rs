@@ -29,6 +29,105 @@ pub struct ImportedClipText {
     pub projected_width: Option<usize>,
 }
 
+pub struct ImportedSam3Prompt {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub max_sequence_length: usize,
+    pub vocab_size: usize,
+    pub projection_width: usize,
+}
+
+/// Import `Sam3Model.get_text_features`: causal CLIP features and the
+/// parent's biased projection of each token into detector width.
+pub fn import_sam3_prompt_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3Prompt> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    ensure!(
+        checkpoint_identity(&bytes)?.model_type == "sam3",
+        "SAM3 prompt projection requires the full Sam3Model checkpoint"
+    );
+    let config: Sam3PromptConfig = serde_json::from_slice(&bytes)
+        .context("read the SAM3 CLIP text and detector projection configuration")?;
+    ensure!(
+        config
+            .architectures
+            .as_deref()
+            .is_none_or(|a| matches!(a,[name] if name == "Sam3Model")),
+        "SAM3 prompt projection requires the built-in Sam3Model architecture"
+    );
+    let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
+    let clip_width = config.text_config.projection_dim.unwrap_or(512);
+    let profile = Profile::from_config(config.text_config, Some(clip_width), dtype, true)?;
+    let projection_width = config
+        .detr_encoder_config
+        .and_then(|c| c.hidden_size)
+        .unwrap_or(256);
+    ensure!(
+        projection_width > 0 && i64::try_from(projection_width).is_ok(),
+        "SAM3 DETR hidden_size={projection_width} must be a positive ONNX Int64 dimension"
+    );
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let (stack, mut roles) = profile.backbone.bind(&source, "text_encoder.text_model.")?;
+    roles.linear(
+        "text_encoder.text_projection",
+        clip_width,
+        profile.backbone.hidden,
+        false,
+    )?;
+    let projector = roles.linear(
+        "text_projection",
+        projection_width,
+        profile.backbone.hidden,
+        true,
+    )?;
+    if let Some(key) = roles
+        .source
+        .keys()
+        .find(|key| key.starts_with("text_encoder.") || key.starts_with("text_projection."))
+    {
+        anyhow::bail!(
+            "unexpected SAM3 text tensor {key:?}; restore the original text tower and detector projection"
+        );
+    }
+    let sequence = profile.backbone.finish(roles);
+    let graph = sequence
+        .build_causal_projected_text(&stack, &projector, options.graph_limits)
+        .context("build the SAM3 per-token prompt projection")?;
+    let (artifact, weights) = bind_component(
+        "sam3_prompt",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    let max_sequence_length = options.context_limit.map_or(profile.positions(), |limit| {
+        limit.get().min(profile.positions())
+    });
+    Ok(ImportedSam3Prompt {
+        graph: artifact.into_parts().0,
+        weights,
+        max_sequence_length,
+        vocab_size: profile.vocab(),
+        projection_width,
+    })
+}
+
+#[derive(Deserialize)]
+struct Sam3PromptConfig {
+    architectures: Option<Vec<String>>,
+    text_config: TextConfig,
+    detr_encoder_config: Option<Sam3DetrEncoderConfig>,
+    dtype: Option<String>,
+    torch_dtype: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Sam3DetrEncoderConfig {
+    hidden_size: Option<usize>,
+}
+
 /// Import standalone CLIP text features or extract the text tower from a
 /// paired `CLIPModel` checkpoint. Supply Int64 `input_ids` and a binary
 /// `attention_mask`, both `[batch, sequence]`. For no padding, supply ones.
@@ -175,6 +274,15 @@ impl Profile {
             };
             (cfg, projected_width, None)
         };
+        Self::from_config(cfg, projected_width, dtype, paired)
+    }
+
+    fn from_config(
+        cfg: TextConfig,
+        projected_width: Option<usize>,
+        dtype: Option<DataType>,
+        paired: bool,
+    ) -> Result<Self> {
         if let Some(key) = cfg
             .metadata
             .keys()

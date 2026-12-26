@@ -633,6 +633,8 @@ For the detector's text features, use `import_sam3_lite_text_prompt_checkpoint`
 on `Sam3LiteTextModel`. It returns the same `last_hidden_state`, but
 `pooler_output` follows `get_text_features` and has shape
 `[batch, tokens, detr_encoder_hidden_size]` rather than one pooled row.
+`import_sam3_prompt_checkpoint` provides the same tokenwise detector
+interface for `Sam3Model`, using its causal CLIP text tower.
 
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
