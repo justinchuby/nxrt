@@ -5,7 +5,7 @@ use super::{
 use crate::{ComponentArtifact, ImportOptions, Roles, bind_component, open_checkpoint_weights};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::{
@@ -56,6 +56,92 @@ pub fn import_moonshine_streaming_decoder_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedMoonshineStreamingDecoder> {
+    let BoundDecoder {
+        decoder,
+        source,
+        positions,
+        encoder_width,
+    } = bind_decoder(directory, admission.clone(), options)?;
+    let graph = decoder
+        .build(options.graph_limits)
+        .context("build the Moonshine Streaming decoder logits graph")?;
+    let (artifact, weights) = bind_component(
+        "moonshine_streaming_decoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedMoonshineStreamingDecoder {
+        graph: artifact.into_parts().0,
+        weights,
+        max_audio_frames: positions,
+        encoder_width,
+        max_sequence_length: options
+            .context_limit
+            .map_or(positions, |n| n.get().min(positions)),
+    })
+}
+
+pub struct ImportedMoonshineStreamingSelfAttention {
+    pub projection_graph: Graph,
+    pub projection_weights: Arc<WeightStore>,
+    pub attention_graph: Graph,
+    pub attention_weights: Arc<WeightStore>,
+}
+
+/// Import one decoder layer's self-attention as two graphs.
+/// Projection takes Float32 `hidden_states` `[batch, chunk, hidden]` and Int64
+/// `position_ids` `[batch, chunk]`. Feed the resulting `query`, `key`, and
+/// `value` into the attention graph, with an opaque `past` state and Boolean
+/// `attention_mask` `[batch, 1, chunk, total]` with at least one visible key
+/// per query. It returns `attention_update` (before the residual) and `present`.
+pub fn import_moonshine_streaming_self_attention_checkpoint(
+    directory: &Path,
+    layer: usize,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedMoonshineStreamingSelfAttention> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Moonshine Streaming layer attention takes its history capacity from the state owner; omit context_limit"
+    );
+    let bound = bind_decoder(directory, admission.clone(), options)?;
+    let [project, attention] = bound
+        .decoder
+        .build_self_attention_parts(layer, options.graph_limits)
+        .with_context(|| format!("build Moonshine Streaming self-attention for layer {layer}"))?;
+    let (project, projection_weights) = bind_component(
+        "moonshine_streaming_self_attention_projection",
+        ComponentArtifact::from_graph(project),
+        &bound.source,
+        admission.clone(),
+    )?;
+    let (attention, attention_weights) = bind_component(
+        "moonshine_streaming_self_attention_history",
+        ComponentArtifact::from_graph(attention),
+        &bound.source,
+        admission,
+    )?;
+    Ok(ImportedMoonshineStreamingSelfAttention {
+        projection_graph: project.into_parts().0,
+        projection_weights,
+        attention_graph: attention.into_parts().0,
+        attention_weights,
+    })
+}
+
+struct BoundDecoder {
+    decoder: RotaryCrossDecoder,
+    source: AdmittedSafeTensors,
+    positions: usize,
+    encoder_width: usize,
+}
+
+fn bind_decoder(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<BoundDecoder> {
     let (config, bytes) = read_config_and_bytes(directory)?;
     let [positions, encoder_width, hidden] = memory_geometry(&config)?;
     let cfg: DecoderConfig =
@@ -212,7 +298,7 @@ pub fn import_moonshine_streaming_decoder_checkpoint(
         );
         words.clone()
     };
-    let graph = RotaryCrossDecoder {
+    let decoder = RotaryCrossDecoder {
         words,
         memory,
         query_heads,
@@ -221,23 +307,12 @@ pub fn import_moonshine_streaming_decoder_checkpoint(
         layers,
         final_norm,
         logits: Linear::new(output, None, DataType::Float32)?,
-    }
-    .build(options.graph_limits)
-    .context("build the Moonshine Streaming decoder logits graph")?;
-    let (artifact, weights) = bind_component(
-        "moonshine_streaming_decoder",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedMoonshineStreamingDecoder {
-        graph: artifact.into_parts().0,
-        weights,
-        max_audio_frames: positions,
+    };
+    Ok(BoundDecoder {
+        decoder,
+        source,
+        positions,
         encoder_width,
-        max_sequence_length: options
-            .context_limit
-            .map_or(positions, |n| n.get().min(positions)),
     })
 }
 
