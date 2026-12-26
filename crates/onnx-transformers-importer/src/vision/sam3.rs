@@ -22,6 +22,8 @@ pub(crate) const VISION: FamilyRegistration = FamilyRegistration::new("sam3_visi
     .with_explicit_component("import_sam3_vision_checkpoint");
 pub(crate) const IMAGE: FamilyRegistration =
     FamilyRegistration::new("sam3").with_explicit_component("import_sam3_vision_checkpoint");
+pub(crate) const TRACKER: FamilyRegistration = FamilyRegistration::new("sam3_tracker")
+    .with_explicit_component("import_sam3_vision_checkpoint");
 
 #[derive(Deserialize)]
 struct Config {

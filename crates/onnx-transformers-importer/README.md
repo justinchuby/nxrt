@@ -611,9 +611,13 @@ after the local-window and global axial rotary attention blocks. The
 feature pyramid and mask heads are not included.
 
 `import_sam3_vision_checkpoint` composes that tower with the feature pyramid
-from `Sam3VisionModel` or the `vision_encoder` of `Sam3Model`. It returns
+from `Sam3VisionModel`, `Sam3Model`, or `Sam3TrackerModel`. For tracker
+checkpoints, it reads the matching backbone and tracker neck from either
+the canonical layout or the original wrapped layout, without renaming the
+stored tensors. It returns
 `last_hidden_state`, `fpn_hidden_states.{i}`, and `fpn_position_encoding.{i}`
-in the configured scale order. It does not run prompt or mask heads.
+in the configured scale order. It does not run prompt or mask heads or
+advance tracking memory.
 
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
