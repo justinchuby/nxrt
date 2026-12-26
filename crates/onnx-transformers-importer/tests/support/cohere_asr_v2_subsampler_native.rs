@@ -302,14 +302,18 @@ fn cohere_asr_v2_cross_attention_reads_projected_memory_and_int32_mask() {
 #[test]
 fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
     use onnx_transformers_importer::{
-        import_cohere_asr_v2_encoder_checkpoint, import_cohere_asr_v2_projected_encoder_checkpoint,
+        import_cohere_asr_v2_alignment_encoder_checkpoint,
+        import_cohere_asr_v2_boundary_checkpoint, import_cohere_asr_v2_encoder_checkpoint,
+        import_cohere_asr_v2_projected_encoder_checkpoint,
         import_cohere_asr_v2_timestamp_encoder_checkpoint,
     };
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({
         "model_type": "cohere_asr_v2", "dtype": "bfloat16",
         "decoder_config": {"model_type": "cohere_asr_v2_decoder", "hidden_size": 3, "encoder_hidden_size": 2},
-        "alignment_head_config": {"model_type": "cohere_asr_v2_alignment_head", "word_timestamp_layer": 0, "vocab_size": 3},
+        "alignment_head_config": {"model_type": "cohere_asr_v2_alignment_head",
+            "word_timestamp_layer": 0, "vocab_size": 3, "word_boundary_layer": 1,
+            "hidden_size": 1, "kernel_size": 3, "word_boundary_dilations": [1]},
         "encoder_config": {
             "model_type": "cohere_asr_v2_encoder", "hidden_size": 2, "num_mel_bins": 2,
             "subsampling_factor": 2, "subsampling_conv_channels": 1,
@@ -397,6 +401,28 @@ fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
         });
     }
     let bridge = "transf_decoder._decoder.encoder_bridge.weight";
+    for (role, shape, data) in [
+        ("enc_proj.weight", vec![1, 2], vec![1., -0.5]),
+        ("enc_proj.bias", vec![1], vec![0.125]),
+        ("sub", vec![2, 1], vec![-0.5, 0.5]),
+        ("mel_proj.weight", vec![1, 2, 5], vec![0.; 10]),
+        ("mel_proj.bias", vec![1], vec![0.]),
+        ("blocks.0.norm.weight", vec![1], vec![1.]),
+        ("blocks.0.norm.bias", vec![1], vec![0.]),
+        ("blocks.0.conv.weight", vec![1, 1, 3], vec![0.5, 1., 0.5]),
+        ("blocks.0.conv.bias", vec![1], vec![0.]),
+        ("blocks.0.pw.weight", vec![1, 1, 1], vec![1.]),
+        ("blocks.0.pw.bias", vec![1], vec![0.]),
+        ("out.weight", vec![2, 1, 1], vec![1., -2.]),
+        ("out.bias", vec![2], vec![0.125, 0.25]),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("aux_ctc.boundary_head.{role}"),
+            shape,
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&data),
+        });
+    }
     let bridge_bytes = voxtral_bf16_bytes(&[1., 0., 0., -2., 0.5, 0.25]);
     tensors.push(SourceTensor {
         name: bridge.into(),
@@ -496,6 +522,38 @@ fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
     let [a, b] = tap;
     let row = [a - b + 0.125, 2. * b + 0.25, 0.5 * a + 0.25 * b - 0.5];
     assert_eq!(logits[2].to_vec_f32(), row.repeat(2));
+
+    let options = ImportOptions::default();
+    let admission = Arc::new(Admission::default());
+    let boundary =
+        import_cohere_asr_v2_boundary_checkpoint(root.path(), admission.clone(), options).unwrap();
+    let tapped = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![1, 2, 2],
+        &voxtral_bf16_bytes(&x.repeat(2)),
+    )
+    .unwrap();
+    let expected = session(boundary.graph, boundary.weights, "none")
+        .run(&[
+            ("hidden_states", &tapped),
+            ("input_features", &mel),
+            ("attention_mask", &keep),
+        ])
+        .unwrap();
+    let (graph, weights) =
+        import_cohere_asr_v2_alignment_encoder_checkpoint(root.path(), admission, options)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(weights.named_initializer(bridge).is_none());
+    let composed = session(graph, weights, "none")
+        .run(&[("input_features", &mel), ("attention_mask", &keep)])
+        .unwrap();
+    assert_eq!(composed.len(), 4);
+    for (actual, expected) in composed.iter().zip(logits.iter().chain(&expected)) {
+        assert_eq!(actual.shape, expected.shape);
+        assert_eq!(actual.dtype, expected.dtype);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
+    assert_eq!(&composed[3].to_vec_f32()[4..], &[0.; 4]);
 }
 
 #[test]

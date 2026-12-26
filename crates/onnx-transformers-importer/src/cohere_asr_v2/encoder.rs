@@ -1,5 +1,6 @@
 use super::{
     attention::{AttentionConfig, bind_attention},
+    boundary::bind_boundary,
     *,
 };
 use nxrt_mobius::{
@@ -53,6 +54,17 @@ enum EncoderTask {
     Raw,
     DecoderMemory,
     WordTimestamps,
+    Alignment,
+}
+
+/// Emit original word timestamp and boundary logits from their respective
+/// intermediate encoder layers in a single mel-to-logits graph.
+pub fn import_cohere_asr_v2_alignment_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    import_encoder(directory, admission, options, EncoderTask::Alignment)
 }
 
 /// Import the original mel-to-encoder-state graph. Feed checkpoint-dtype
@@ -131,8 +143,11 @@ fn import_encoder(
             "Cohere ASR v2 encoder bridge is biasless; supply the original projection matrix");
         Ok(Linear::new(role.take_parameter("weight", &[dec.hidden_size.get(), h])?, None, DataType::Float32)?)
     }).transpose()?;
-    let timestamp = matches!(task, EncoderTask::WordTimestamps)
+    let timestamp = matches!(task, EncoderTask::WordTimestamps | EncoderTask::Alignment)
         .then(|| bind_timestamp(&bytes, &source, depth, h, stem.dtype))
+        .transpose()?;
+    let boundary = matches!(task, EncoderTask::Alignment)
+        .then(|| bind_boundary(&bytes, &cfg, &source, options.graph_limits.max_nodes))
         .transpose()?;
     let inner = ffn.intermediate_size.get();
     let mut layers = Vec::with_capacity(depth);
@@ -202,6 +217,7 @@ fn import_encoder(
             (_, Some((index, projection))) => ConformerReadout::LayerLogits {
                 index: *index,
                 projection,
+                boundary: boundary.as_ref().map(|(index, head)| (*index, head)),
             },
             _ => ConformerReadout::None,
         },
@@ -213,6 +229,7 @@ fn import_encoder(
             EncoderTask::Raw => "cohere_asr_v2_encoder",
             EncoderTask::DecoderMemory => "cohere_asr_v2_projected_encoder",
             EncoderTask::WordTimestamps => "cohere_asr_v2_timestamp_encoder",
+            EncoderTask::Alignment => "cohere_asr_v2_alignment_encoder",
         },
         ComponentArtifact::from_graph(graph),
         &source,

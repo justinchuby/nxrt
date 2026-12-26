@@ -737,6 +737,13 @@ mel-frame `attention_mask` with at least one valid frame per row. The
 Float32 `word_boundary_logits` contain start and end scores per mel frame;
 masked output rows are zero. Timestamp alignment is caller-owned.
 
+`import_cohere_asr_v2_alignment_encoder_checkpoint` emits both
+`word_timestamp_logits` and `word_boundary_logits` alongside the original
+encoder outputs from a single mel-to-logits graph. The heads read their own
+configured encoder layers; boundary masking uses the original mel-frame mask,
+not the downsampled encoder mask. Transcription and alignment postprocessing
+remain separate.
+
 `import_cohere_asr_v2_decoder_checkpoint` imports the tied decoder. Feed
 unpadded Int64 `input_ids` and chronological `position_ids` `[batch, tokens]`,
 projected `encoder_memory`, and its Int32 `output_attention_mask`. Initialize
