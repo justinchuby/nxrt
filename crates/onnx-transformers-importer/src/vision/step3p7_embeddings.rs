@@ -14,8 +14,11 @@ use nxrt_mobius::models::{
     head_gated_readout::HeadGatedReadout,
     normalized_qkv::{NormalizedQkv, SplitRotary},
     ordered_experts::OrderedExperts,
-    rms_lm_readout::build_rms_lm_readout,
-    rounded_causal_attention::{OffsetRmsBlock, OffsetRmsFfn, RoundedCausalAttention},
+    rms_lm_readout::{RmsLmReadout, build_rms_lm_readout},
+    rounded_causal_attention::{
+        OffsetRmsBlock, OffsetRmsFfn, RoundedCausalAttention, RoundedDecoderLayer, RoutedFfn,
+        build_rounded_decoder,
+    },
 };
 use nxrt_mobius::nn::{CorrectedSigmoidRouter, Linear, build_corrected_sigmoid_router};
 use serde::Deserialize;
@@ -405,92 +408,27 @@ fn import_attention_or_block(
 ) -> Result<(crate::ComponentArtifact, Arc<WeightStore>)> {
     let cfg = Config::read(directory)?;
     let text = &cfg.text_config;
-    let hidden = text.geometry()?.1;
-    let (heads, width, local) = text.head_geometry(layer)?;
-    let kv = text.kv_heads(local)?;
-    ensure!(
-        text.use_head_wise_attn_gate == Some(true),
-        "Step3.7 attention requires use_head_wise_attn_gate=true"
-    );
-    let prefix = format!("model.layers.{layer}.self_attn.");
-    let mut names: Vec<_> = QKV_KEYS
-        .into_iter()
-        .chain(READOUT_KEYS)
-        .map(|key| format!("{prefix}{key}"))
-        .collect();
     let ffn = routed_block.map(|_| text.ffn_geometry(layer)).transpose()?;
-    let parent = format!("model.layers.{layer}.");
-    let attn_norm = format!("{parent}input_layernorm.weight");
-    let ffn_norm = format!("{parent}post_attention_layernorm.weight");
-    let moe = format!("{parent}moe.");
     if let Some((_, _, routed)) = ffn {
         ensure!(
             Some(routed) == routed_block,
             "Step3.7 layer {layer} routed={routed}; select the corresponding dense or routed block importer"
         );
-        let branch = if routed { "share_expert" } else { "mlp" };
-        names.extend(FFN_KEYS.map(|key| format!("{parent}{branch}.{key}")));
-        names.extend([attn_norm, ffn_norm]);
-        if routed {
-            names.extend(
-                FFN_KEYS
-                    .into_iter()
-                    .chain(ROUTER_KEYS)
-                    .map(|key| format!("{moe}{key}")),
-            );
-        }
     }
+    let names = attention_keys(layer, ffn.map(|(_, _, routed)| routed));
     let source = open_text_shards(
         directory,
         &names.iter().map(String::as_str).collect::<Vec<_>>(),
         admission.clone(),
     )?;
-    let mut roles = Roles::in_namespace(&source, &prefix, QKV_KEYS[0], cfg.dtype()?)?;
-    let dtype = roles.dtype;
-    let qkv = bind_qkv(
-        &mut roles,
-        hidden,
-        heads,
-        kv,
-        width,
-        text.rms_norm_eps.unwrap_or(1e-5),
-    )?;
-    let readout = bind_attention_readout(&mut roles, hidden, heads, width)?;
-    let rotary = text.rotary(layer, width, local.is_some())?;
-    let attention = text.attention_context([heads, kv, width], local.is_some(), dtype, options)?;
-    let (artifact, name) = if let Some((inner, clip, routed)) = ffn {
-        let branch = if routed { "share_expert" } else { "mlp" };
-        let mlp_prefix = format!("{parent}{branch}.");
-        let mut mlp_roles = Roles::in_namespace(&source, &mlp_prefix, FFN_KEYS[0], Some(dtype))?;
-        let ffn = bind_ffn(&mut mlp_roles, hidden, inner, clip)?;
-        let mut scales =
-            Roles::in_namespace(&source, &parent, "input_layernorm.weight", Some(dtype))?;
-        let routed = routed
-            .then(|| -> Result<_> {
-                let (router, _) = bind_router(text, &source, &moe, hidden, Some(dtype))?;
-                let (experts, _) = bind_experts(text, layer, &source, &moe, hidden, Some(dtype))?;
-                Ok((router, experts))
-            })
-            .transpose()?;
-        let block = OffsetRmsBlock {
-            attention_norm: scales.take_parameter("input_layernorm.weight", &[hidden])?,
-            ffn_norm: scales.take_parameter("post_attention_layernorm.weight", &[hidden])?,
-            epsilon: text.rms_norm_eps.unwrap_or(1e-5),
-            scale_offset: 1.,
-            ffn: match &routed {
-                Some((router, experts)) => OffsetRmsFfn::Routed {
-                    shared: &ffn,
-                    router,
-                    experts,
-                },
-                None => OffsetRmsFfn::Dense(&ffn),
-            },
-        };
+    let (attention, qkv, rotary, readout) = bind_attention(&cfg, layer, options, &source)?;
+    let (artifact, name) = if let Some(geometry) = ffn {
+        let block = bind_block(text, layer, &source, attention.dtype, geometry)?;
         (
             attention
-                .build_block(&qkv, &rotary, &readout, block, layer, options.graph_limits)
+                .build_block(&qkv, &rotary, &readout, &block, layer, options.graph_limits)
                 .context("build Step3.7 decoder block with append KV feedback")?,
-            if routed.is_some() {
+            if geometry.2 {
                 "step3p7_routed_block"
             } else {
                 "step3p7_dense_block"
@@ -505,6 +443,173 @@ fn import_attention_or_block(
         )
     };
     bind_component(name, artifact, &source, admission)
+}
+
+fn attention_keys(layer: usize, block: Option<bool>) -> Vec<String> {
+    let prefix = format!("model.layers.{layer}.self_attn.");
+    let mut names: Vec<_> = QKV_KEYS
+        .into_iter()
+        .chain(READOUT_KEYS)
+        .map(|key| format!("{prefix}{key}"))
+        .collect();
+    let parent = format!("model.layers.{layer}.");
+    let attn_norm = format!("{parent}input_layernorm.weight");
+    let ffn_norm = format!("{parent}post_attention_layernorm.weight");
+    let moe = format!("{parent}moe.");
+    if let Some(routed) = block {
+        let branch = if routed { "share_expert" } else { "mlp" };
+        names.extend(FFN_KEYS.map(|key| format!("{parent}{branch}.{key}")));
+        names.extend([attn_norm, ffn_norm]);
+        if routed {
+            names.extend(
+                FFN_KEYS
+                    .into_iter()
+                    .chain(ROUTER_KEYS)
+                    .map(|key| format!("{moe}{key}")),
+            );
+        }
+    }
+    names
+}
+
+fn bind_attention(
+    cfg: &Config,
+    layer: usize,
+    options: ImportOptions,
+    source: &AdmittedSafeTensors,
+) -> Result<(
+    RoundedCausalAttention,
+    NormalizedQkv,
+    SplitRotary,
+    HeadGatedReadout,
+)> {
+    let text = &cfg.text_config;
+    let hidden = text.geometry()?.1;
+    let (heads, width, local) = text.head_geometry(layer)?;
+    let kv = text.kv_heads(local)?;
+    ensure!(
+        text.use_head_wise_attn_gate == Some(true),
+        "Step3.7 attention requires use_head_wise_attn_gate=true"
+    );
+    let prefix = format!("model.layers.{layer}.self_attn.");
+    let mut roles = Roles::in_namespace(source, &prefix, QKV_KEYS[0], cfg.dtype()?)?;
+    let dtype = roles.dtype;
+    let qkv = bind_qkv(
+        &mut roles,
+        hidden,
+        heads,
+        kv,
+        width,
+        text.rms_norm_eps.unwrap_or(1e-5),
+    )?;
+    let readout = bind_attention_readout(&mut roles, hidden, heads, width)?;
+    let rotary = text.rotary(layer, width, local.is_some())?;
+    let attention = text.attention_context([heads, kv, width], local.is_some(), dtype, options)?;
+    Ok((attention, qkv, rotary, readout))
+}
+
+fn bind_block(
+    text: &Text,
+    layer: usize,
+    source: &AdmittedSafeTensors,
+    dtype: DataType,
+    (inner, clip, routed): (usize, Option<f32>, bool),
+) -> Result<OffsetRmsBlock> {
+    let hidden = text.geometry()?.1;
+    let parent = format!("model.layers.{layer}.");
+    let branch = if routed { "share_expert" } else { "mlp" };
+    let mlp_prefix = format!("{parent}{branch}.");
+    let mut mlp_roles = Roles::in_namespace(source, &mlp_prefix, FFN_KEYS[0], Some(dtype))?;
+    let ffn = bind_ffn(&mut mlp_roles, hidden, inner, clip)?;
+    let mut scales = Roles::in_namespace(source, &parent, "input_layernorm.weight", Some(dtype))?;
+    let ffn = if routed {
+        let moe = format!("{parent}moe.");
+        let (router, _) = bind_router(text, source, &moe, hidden, Some(dtype))?;
+        let (experts, _) = bind_experts(text, layer, source, &moe, hidden, Some(dtype))?;
+        OffsetRmsFfn::Routed(Box::new(RoutedFfn {
+            shared: ffn,
+            router,
+            experts,
+        }))
+    } else {
+        OffsetRmsFfn::Dense(ffn)
+    };
+    Ok(OffsetRmsBlock {
+        attention_norm: scales.take_parameter("input_layernorm.weight", &[hidden])?,
+        ffn_norm: scales.take_parameter("post_attention_layernorm.weight", &[hidden])?,
+        epsilon: text.rms_norm_eps.unwrap_or(1e-5),
+        scale_offset: 1.,
+        ffn,
+    })
+}
+
+/// Import all main Step 3.7 Flash decoder layers, starting at Float32
+/// `inputs_embeds` and returning logits and each layer's append KV feedback.
+/// The separate image-placeholder graph supplies the embeddings. Optional
+/// next-token proposal layers are excluded. Give large expert stacks a
+/// sufficient `options.graph_limits.max_nodes` construction budget.
+pub fn import_step3p7_decoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<(crate::ComponentArtifact, Arc<WeightStore>)> {
+    let cfg = Config::read(directory)?;
+    let text = &cfg.text_config;
+    let (vocab, hidden) = text.geometry()?;
+    let depth = text
+        .num_hidden_layers
+        .context("Step3.7 decoder requires num_hidden_layers")?
+        .get();
+    ensure!(
+        depth <= 512,
+        "Step3.7 decoder num_hidden_layers={depth} exceeds the 512-layer import bound"
+    );
+    let plans = (0..depth)
+        .map(|i| text.ffn_geometry(i))
+        .collect::<Result<Vec<_>>>()?;
+    const NORM: &str = "model.norm.weight";
+    let names: Vec<_> = plans
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &(_, _, routed))| attention_keys(i, Some(routed)))
+        .chain([NORM.into(), HEAD.into()])
+        .collect();
+    let source = open_text_shards(
+        directory,
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        admission.clone(),
+    )?;
+    let mut roles = Roles::new(&source, NORM, cfg.dtype()?)?;
+    let dtype = roles.dtype;
+    ensure!(
+        !roles.source.contains_key("lm_head.bias"),
+        "Step3.7 decoder requires the original biasless vocabulary head"
+    );
+    let output = RmsLmReadout::new(
+        roles.take_parameter(NORM, &[hidden])?,
+        1.,
+        text.rms_norm_eps.unwrap_or(1e-5),
+        roles.take_parameter(HEAD, &[vocab, hidden])?,
+        dtype,
+    )?;
+    let layers = plans
+        .into_iter()
+        .enumerate()
+        .map(|(layer, plan)| {
+            let (attention, qkv, rotary, readout) = bind_attention(&cfg, layer, options, &source)?;
+            let block = bind_block(text, layer, &source, dtype, plan)?;
+            Ok(RoundedDecoderLayer {
+                attention,
+                qkv,
+                rotary,
+                readout,
+                block,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let graph = build_rounded_decoder(&layers, &output, options.graph_limits)
+        .context("build the Step3.7 main decoder; for large expert stacks set an adequate graph_limits.max_nodes budget")?;
+    bind_component("step3p7_decoder", graph, &source, admission)
 }
 
 impl Text {

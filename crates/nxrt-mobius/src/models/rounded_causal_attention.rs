@@ -4,6 +4,7 @@ use super::{
     head_gated_readout::HeadGatedReadout,
     normalized_qkv::{NormalizedQkv, SplitRotary},
     ordered_experts::OrderedExperts,
+    rms_lm_readout::RmsLmReadout,
 };
 use crate::{
     MobiusError, Result,
@@ -25,21 +26,88 @@ pub struct RoundedCausalAttention {
     pub window: Option<NonZeroUsize>,
 }
 
-pub struct OffsetRmsBlock<'a> {
+pub struct OffsetRmsBlock {
     pub attention_norm: Parameter,
     pub ffn_norm: Parameter,
     pub epsilon: f32,
     pub scale_offset: f32,
-    pub ffn: OffsetRmsFfn<'a>,
+    pub ffn: OffsetRmsFfn,
 }
 
-pub enum OffsetRmsFfn<'a> {
-    Dense(&'a ClippedSwiGlu),
-    Routed {
-        shared: &'a ClippedSwiGlu,
-        router: &'a CorrectedSigmoidRouter,
-        experts: &'a OrderedExperts,
-    },
+pub enum OffsetRmsFfn {
+    Dense(ClippedSwiGlu),
+    Routed(Box<RoutedFfn>),
+}
+
+pub struct RoutedFfn {
+    pub shared: ClippedSwiGlu,
+    pub router: CorrectedSigmoidRouter,
+    pub experts: OrderedExperts,
+}
+
+pub struct RoundedDecoderLayer {
+    pub attention: RoundedCausalAttention,
+    pub qkv: NormalizedQkv,
+    pub rotary: SplitRotary,
+    pub readout: HeadGatedReadout,
+    pub block: OffsetRmsBlock,
+}
+
+/// Run a sequence of original decoder layers over caller-assembled embeddings.
+pub fn build_rounded_decoder(
+    layers: &[RoundedDecoderLayer],
+    output: &RmsLmReadout,
+    limits: Limits,
+) -> Result<ComponentArtifact> {
+    if layers.is_empty()
+        || layers
+            .iter()
+            .any(|l| l.qkv.input_width() != output.hidden() || l.attention.dtype != output.dtype())
+    {
+        return Err(MobiusError::InvalidArgument(
+            "rounded decoder needs nonempty layers with common readout width and precision".into(),
+        ));
+    }
+    let mut g = GraphBuilder::new(limits);
+    let batch = g.symbol("batch")?;
+    let tokens = g.symbol("tokens")?;
+    let past = g.symbol("past_tokens")?;
+    let input = g.input(
+        "inputs_embeds",
+        DataType::Float32,
+        vec![batch, tokens, output.hidden().into()],
+    )?;
+    let positions = g.input("position_ids", DataType::Int64, vec![batch, tokens])?;
+    let caches = layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            l.attention
+                .declare(&mut g, &format!("attention_kv.{i}"), i, batch, past)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut x = g.ops().cast(&input, output.dtype())?;
+    let mut next = Vec::with_capacity(layers.len());
+    for (i, (l, cache)) in layers.iter().zip(&caches).enumerate() {
+        let (y, new) = g.ops().with_scope(format!("layers/{i}"), |op| {
+            l.attention.projected_forward(
+                op,
+                (&l.qkv, &l.rotary, &l.readout),
+                Some(&l.block),
+                x,
+                &positions,
+                cache,
+            )
+        })?;
+        x = y;
+        next.push(new);
+    }
+    let logits = output.forward(&mut g.ops(), x)?;
+    g.output("logits", &logits)?;
+    for (cache, next) in caches.iter().zip(&next) {
+        g.kv_output(cache, next)?;
+    }
+    g.finish_component()
 }
 
 impl RoundedCausalAttention {
@@ -120,7 +188,7 @@ impl RoundedCausalAttention {
         qkv: &NormalizedQkv,
         rotary: &SplitRotary,
         readout: &HeadGatedReadout,
-        block: OffsetRmsBlock<'_>,
+        block: &OffsetRmsBlock,
         layer: usize,
         limits: Limits,
     ) -> Result<ComponentArtifact> {
@@ -132,10 +200,70 @@ impl RoundedCausalAttention {
         qkv: &NormalizedQkv,
         rotary: &SplitRotary,
         readout: &HeadGatedReadout,
-        block: Option<OffsetRmsBlock<'_>>,
+        block: Option<&OffsetRmsBlock>,
         layer: usize,
         limits: Limits,
     ) -> Result<ComponentArtifact> {
+        let mut g = GraphBuilder::new(limits);
+        let batch = g.symbol("batch")?;
+        let tokens = g.symbol("tokens")?;
+        let past = g.symbol("past_tokens")?;
+        let hidden = g.input(
+            "hidden_states",
+            self.dtype,
+            vec![batch, tokens, qkv.input_width().into()],
+        )?;
+        let positions = g.input("position_ids", DataType::Int64, vec![batch, tokens])?;
+        let state = self.declare(&mut g, "attention_kv", layer, batch, past)?;
+        let name = if block.is_some() {
+            "layer_output"
+        } else {
+            "attention_output"
+        };
+        let (out, next) = self.projected_forward(
+            &mut g.ops(),
+            (qkv, rotary, readout),
+            block,
+            hidden,
+            &positions,
+            &state,
+        )?;
+        g.output(name, &out)?;
+        g.kv_output(&state, &next)?;
+        g.finish_component()
+    }
+
+    fn declare(
+        &self,
+        g: &mut GraphBuilder,
+        name: &str,
+        layer: usize,
+        batch: nxrt_ir::Dim,
+        past: nxrt_ir::Dim,
+    ) -> Result<KvCache> {
+        g.kv_input(
+            name,
+            layer,
+            KvSpec {
+                batch,
+                heads: self.kv_heads,
+                key_width: self.width,
+                value_width: self.width,
+                capacity: self.context_limit,
+            },
+            past,
+        )
+    }
+
+    fn projected_forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        (qkv, rotary, readout): (&NormalizedQkv, &SplitRotary, &HeadGatedReadout),
+        block: Option<&OffsetRmsBlock>,
+        hidden: Value,
+        positions: &Value,
+        state: &KvCache,
+    ) -> Result<(Value, KvCache)> {
         self.validate()?;
         if !qkv.check_attention_geometry(
             self.heads.get(),
@@ -154,29 +282,6 @@ impl RoundedCausalAttention {
                     .into(),
             ));
         }
-        let mut g = GraphBuilder::new(limits);
-        let batch = g.symbol("batch")?;
-        let tokens = g.symbol("tokens")?;
-        let past = g.symbol("past_tokens")?;
-        let hidden = g.input(
-            "hidden_states",
-            self.dtype,
-            vec![batch, tokens, qkv.input_width().into()],
-        )?;
-        let positions = g.input("position_ids", DataType::Int64, vec![batch, tokens])?;
-        let state = g.kv_input(
-            "attention_kv",
-            layer,
-            KvSpec {
-                batch,
-                heads: self.kv_heads,
-                key_width: self.width,
-                value_width: self.width,
-                capacity: self.context_limit,
-            },
-            past,
-        )?;
-        let op = &mut g.ops();
         let norms = block
             .as_ref()
             .map(|b| {
@@ -203,36 +308,35 @@ impl RoundedCausalAttention {
             hidden.clone()
         };
         let p = op.with_scope("qkv", |op| qkv.forward(op, attention_input.clone()))?;
-        let p = op.with_scope("rotary", |op| rotary.forward(op, p, &positions, self.dtype))?;
+        let p = op.with_scope("rotary", |op| rotary.forward(op, p, positions, self.dtype))?;
         let (context, next) = op.with_scope("attention", |op| {
-            self.forward(op, [p.query, p.key, p.value], &state)
+            self.forward(op, [p.query, p.key, p.value], state)
         })?;
         let out = op.with_scope("readout", |op| {
             readout.forward(op, attention_input, context)
         })?;
-        if let Some((block, (_, norm))) = block.zip(norms) {
+        let out = if let Some((block, (_, norm))) = block.zip(norms) {
             let residual = op.add(&hidden, &out)?;
             let x = normalize(op, &norm, &residual)?;
-            let out = op.with_scope("ffn", |op| match block.ffn {
+            let out = op.with_scope("ffn", |op| match &block.ffn {
                 OffsetRmsFfn::Dense(ffn) => ffn.forward(op, x),
-                OffsetRmsFfn::Routed {
-                    shared,
-                    router,
-                    experts,
-                } => {
+                OffsetRmsFfn::Routed(routed) => {
+                    let RoutedFfn {
+                        shared,
+                        router,
+                        experts,
+                    } = routed.as_ref();
                     let [ids, weights] = router.forward(op, x.clone())?;
                     let routed = experts.forward(op, x.clone(), ids, weights)?;
                     let shared = shared.forward(op, x)?;
                     op.add(&routed, &shared)
                 }
             })?;
-            let out = op.add(&residual, &out)?;
-            g.output("layer_output", &out)?;
+            op.add(&residual, &out)?
         } else {
-            g.output("attention_output", &out)?;
-        }
-        g.kv_output(&state, &next)?;
-        g.finish_component()
+            out
+        };
+        Ok((out, next))
     }
 
     fn forward(
