@@ -44,6 +44,7 @@ struct BackboneConfig {
     num_attention_heads: Option<usize>,
     mlp_ratio: Option<usize>,
     num_experts: Option<usize>,
+    part_features: Option<usize>,
     hidden_act: Option<String>,
     layer_norm_eps: Option<f32>,
     qkv_bias: Option<bool>,

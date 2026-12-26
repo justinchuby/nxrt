@@ -11,7 +11,7 @@ use nxrt_mobius::{
     models::{
         clip::{AttentionWeights, NormKind, NormWeights},
         patch_token_encoder::{Attention, Block},
-        tapped_patch_encoder::TappedPatchEncoder,
+        tapped_patch_encoder::{TappedPatchBlock, TappedPatchEncoder},
     },
     nn::Activation,
 };
@@ -24,9 +24,11 @@ pub struct ImportedVitPoseBackbone {
     pub patch_grid: [usize; 2],
     /// Stage zero is the patch stem, stage one the first transformer block.
     pub stages: Vec<usize>,
+    /// If present, feed one Int64 `dataset_index` per image.
+    pub dataset_experts: Option<usize>,
 }
 
-/// Import normalized feature taps from a standalone or nested dense ViTPose backbone.
+/// Import normalized feature taps from a standalone or nested ViTPose backbone.
 /// Feed prepared Float32 NCHW `pixel_values` at `image_shape`.
 pub fn import_vitpose_backbone_checkpoint(
     directory: &Path,
@@ -37,10 +39,10 @@ pub fn import_vitpose_backbone_checkpoint(
     let image = config.image_geometry()?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let roles = Roles::in_namespace(&source, namespace, WEIGHT, Some(DataType::Float32))?;
-    let encoder = config.bind_dense_encoder(&image, roles)?;
+    let encoder = config.bind_encoder(&image, roles)?;
     let graph = encoder
         .build(options.graph_limits)
-        .context("build the ViTPose dense backbone feature taps")?;
+        .context("build the ViTPose backbone feature taps")?;
     let (artifact, weights) = bind_component(
         "vitpose_backbone",
         ComponentArtifact::from_graph(graph),
@@ -52,12 +54,13 @@ pub fn import_vitpose_backbone_checkpoint(
         weights,
         image_shape: image.shape,
         patch_grid: image.grid.grid_shape(),
+        dataset_experts: encoder.dataset_experts(),
         stages: encoder.taps,
     })
 }
 
 impl BackboneConfig {
-    pub(super) fn bind_dense_encoder(
+    pub(super) fn bind_encoder(
         &self,
         image: &ImageGeometry,
         mut roles: Roles<'_>,
@@ -69,8 +72,8 @@ impl BackboneConfig {
         );
         let experts = self.num_experts.unwrap_or(1);
         ensure!(
-            experts == 1,
-            "ViTPose num_experts={experts} is unsupported by the dense backbone; supply a single-expert checkpoint"
+            (1..=128).contains(&experts),
+            "ViTPose num_experts={experts} must be in the supported range 1..=128"
         );
         let names = numbered_backbone_stages(depth + 1);
         ensure!(
@@ -86,6 +89,15 @@ impl BackboneConfig {
             self.out_indices.as_deref(),
         )?;
         let width = image.hidden;
+        let tail = if experts > 1 {
+            self.part_features.unwrap_or(256)
+        } else {
+            0
+        };
+        ensure!(
+            experts == 1 || (tail > 0 && tail < width),
+            "ViTPose+ part_features={tail} must be positive and smaller than hidden_size={width}"
+        );
         let heads = self.num_attention_heads.unwrap_or(12);
         ensure!(
             heads > 0 && width.is_multiple_of(heads),
@@ -94,6 +106,10 @@ impl BackboneConfig {
         let ratio = self.mlp_ratio.unwrap_or(4);
         let inner = width.checked_mul(ratio).filter(|&n| n > 0 && i64::try_from(n).is_ok())
             .with_context(|| format!("ViTPose hidden_size={width} times mlp_ratio={ratio} must be a positive ONNX Int64 dimension"))?;
+        ensure!(
+            tail <= inner,
+            "ViTPose+ part_features={tail} exceeds MLP expansion width {inner}"
+        );
         let epsilon = self.layer_norm_eps.unwrap_or(1e-12);
         ensure!(
             epsilon.is_finite() && epsilon > 0.,
@@ -125,16 +141,23 @@ impl BackboneConfig {
             let qkv = AttentionWeights::Separate {
                 query: project("query")?, key: project("key")?, value: project("value")?,
             };
-            Ok(Block {
+            let tails = if experts > 1 {
+                (0..experts).map(|expert| {
+                    roles.linear(&format!("{stem}.mlp.experts.{expert}"),tail,inner,true)
+                }).collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            };
+            Ok(TappedPatchBlock { tails, block: Block {
                 attention_norm: bind_norm(&mut roles,&format!("{stem}.layernorm_before"),width)?,
                 attention: Attention { qkv,
                     output: roles.linear(&format!("{stem}.attention.output.dense"),width,width,true)?,
                 },
                 mlp_norm: bind_norm(&mut roles,&format!("{stem}.layernorm_after"),width)?,
                 up: roles.linear(&format!("{stem}.mlp.fc1"),inner,width,true)?,
-                down: roles.linear(&format!("{stem}.mlp.fc2"),width,inner,true)?,
+                down: roles.linear(&format!("{stem}.mlp.fc2"),width - tail,inner,true)?,
                 activation,
-            })
+            }})
         }).collect::<Result<_>>()?;
         Ok(TappedPatchEncoder {
             stem,

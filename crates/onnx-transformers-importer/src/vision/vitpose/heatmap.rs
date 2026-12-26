@@ -27,9 +27,11 @@ pub struct ImportedVitPoseHeatmaps {
     pub weights: Arc<WeightStore>,
     pub image_shape: [usize; 3],
     pub feature_stage: usize,
+    /// If present, feed one Int64 `dataset_index` per image.
+    pub dataset_experts: Option<usize>,
 }
 
-/// Import a dense Float32 ViTPose pose-estimation checkpoint with its original decoder.
+/// Import a Float32 ViTPose pose-estimation checkpoint with its original decoder.
 /// Feed prepared NCHW `pixel_values`. Output `heatmaps` is NCHW with one channel
 /// per keypoint, before flip ensembling and coordinate postprocessing.
 pub fn import_vitpose_heatmaps_checkpoint(
@@ -54,7 +56,7 @@ pub fn import_vitpose_heatmaps_checkpoint(
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let dtype = Some(DataType::Float32);
     let roles = Roles::in_namespace(&source, namespace, WEIGHT, dtype)?;
-    let mut encoder = backbone.bind_dense_encoder(&image, roles)?;
+    let mut encoder = backbone.bind_encoder(&image, roles)?;
     let feature_stage = *encoder
         .taps
         .last()
@@ -97,6 +99,7 @@ pub fn import_vitpose_heatmaps_checkpoint(
         weights,
         image_shape: image.shape,
         feature_stage,
+        dataset_experts: encoder.dataset_experts(),
     })
 }
 

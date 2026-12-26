@@ -133,14 +133,27 @@ impl Weights<'_> {
         width: i64,
         mask: Option<&Value>,
     ) -> Result<Value> {
+        let (x, hidden) = self.block_features(op, block, x, heads, width, mask)?;
+        let update = self.linear(op, &block.down, hidden)?;
+        op.add(&x, &update)
+    }
+
+    pub(crate) fn block_features(
+        &self,
+        op: &mut OpBuilder<'_>,
+        block: &Block,
+        x: Value,
+        heads: i64,
+        width: i64,
+        mask: Option<&Value>,
+    ) -> Result<(Value, Value)> {
         let norm = self.norm(op, &block.attention_norm, x.clone())?;
         let update = self.attention(op, &block.attention, norm, heads, width, mask)?;
         let x = op.add(&x, &update)?;
         let norm = self.norm(op, &block.mlp_norm, x.clone())?;
         let hidden = self.linear(op, &block.up, norm)?;
         let hidden = block.activation.forward(op, hidden)?;
-        let update = self.linear(op, &block.down, hidden)?;
-        op.add(&x, &update)
+        Ok((x, hidden))
     }
 
     pub(crate) fn conv2d(
