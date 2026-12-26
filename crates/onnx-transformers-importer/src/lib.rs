@@ -307,8 +307,9 @@ pub use vision::qwen4_vision::{
 pub use vision::sam3::import_sam3_tracker_frame_readout_checkpoint;
 pub use vision::sam3::{
     ImportedSam3BoxEmbedding, ImportedSam3Vision, ImportedSam3Vit, ImportedSam3VitPatchStem,
-    import_sam3_box_embedding_checkpoint, import_sam3_vision_checkpoint,
-    import_sam3_vit_checkpoint, import_sam3_vit_patch_stem_checkpoint,
+    import_sam3_box_embedding_checkpoint, import_sam3_tracker_video_vision_checkpoint,
+    import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
+    import_sam3_vit_patch_stem_checkpoint,
 };
 pub use vision::sam3::{ImportedSam3DetrDecoder, import_sam3_detr_decoder_checkpoint};
 pub use vision::sam3::{ImportedSam3DetrEncoder, import_sam3_detr_encoder_checkpoint};

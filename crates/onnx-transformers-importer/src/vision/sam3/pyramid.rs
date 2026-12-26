@@ -59,6 +59,49 @@ pub fn import_sam3_vision_checkpoint(
     })
 }
 
+/// Import normalized NCHW `pixel_values` into raw skip maps, coarse NCHW
+/// `image_embeddings`, and raster-major `vision_features` and `vision_positions`.
+/// Skip projections and the initial no-memory addition are applied by
+/// the downstream mask decoder, not this graph.
+pub fn import_sam3_tracker_video_vision_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3Vision> {
+    let bytes = vision_config(directory, options)?;
+    let config = PyramidConfig::read(&bytes)?;
+    ensure!(
+        matches!(config.route, VisionRoute::TrackerVideo),
+        "video tracking features require a built-in Sam3TrackerVideoModel checkpoint"
+    );
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let pyramid = config.bind(&source)?;
+    let levels = match pyramid.levels.as_slice() {
+        levels @ [_, _, _, _] => &levels[..3],
+        _ => anyhow::bail!(
+            "SAM3 Tracker Video requires four pyramid scales before dropping the final level"
+        ),
+    };
+    let graph = spatial_feature_pyramid::build_tracking_features(
+        &pyramid.tower,
+        levels,
+        pyramid.width,
+        options.graph_limits,
+    )
+    .context("build SAM3 Tracker Video pixel features")?;
+    let (artifact, weights) = bind_component(
+        "sam3_tracker_video_vision",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3Vision {
+        graph: artifact.into_parts().0,
+        weights,
+        image_shape: pyramid.tower.stem.image,
+    })
+}
+
 pub(super) struct VisionPyramid {
     pub tower: TiledPatchTransformer,
     pub levels: Vec<PyramidLevel>,
@@ -76,6 +119,10 @@ impl PyramidConfig {
     pub(super) fn read(bytes: &[u8]) -> Result<Self> {
         let root: Value =
             serde_json::from_slice(bytes).context("read SAM3 vision checkpoint config")?;
+        let video_side = root
+            .get("image_size")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(1008));
         let (config, route) = match root["model_type"].as_str() {
             Some("sam3_vision_model") => (root, VisionRoute::Standalone),
             Some("sam3") => {
@@ -90,18 +137,25 @@ impl PyramidConfig {
                 check_config(&root, "sam3_tracker", "Sam3TrackerModel")?;
                 (nested(&root, "vision_config"), VisionRoute::Tracker)
             }
+            Some("sam3_tracker_video") => {
+                check_config(&root, "sam3_tracker_video", "Sam3TrackerVideoModel")?;
+                (nested(&root, "vision_config"), VisionRoute::TrackerVideo)
+            }
             other => anyhow::bail!(
-                "model_type={other:?} does not provide a supported SAM3 vision pyramid; use a built-in Sam3VisionModel, Sam3Model, or Sam3TrackerModel checkpoint"
+                "model_type={other:?} does not provide a supported SAM3 vision pyramid; use a built-in SAM3 vision, image, or tracker checkpoint"
             ),
         };
         check_config(&config, "sam3_vision_model", "Sam3VisionModel")?;
         let mut profile: Profile =
             serde_json::from_value(config).context("read SAM3 vision pyramid geometry")?;
-        let backbone = profile
+        let mut backbone = profile
             .backbone_config
             .take()
             .unwrap_or_else(|| serde_json::json!({}));
         check_config(&backbone, "sam3_vit_model", "Sam3ViTModel")?;
+        if matches!(route, VisionRoute::TrackerVideo) {
+            backbone["image_size"] = video_side;
+        }
         let stem: Config =
             serde_json::from_value(backbone.clone()).context("read SAM3 ViT patch geometry")?;
         let tower: TowerConfig =
@@ -180,10 +234,12 @@ impl PyramidConfig {
     }
 }
 
+#[derive(Clone, Copy)]
 enum VisionRoute {
     Standalone,
     Image,
     Tracker,
+    TrackerVideo,
 }
 
 impl VisionRoute {
@@ -196,19 +252,24 @@ impl VisionRoute {
         match self {
             Self::Standalone => Ok(["backbone.", "neck."]),
             Self::Image => Ok(IMAGE),
-            Self::Tracker => {
+            Self::Tracker | Self::TrackerVideo => {
+                let wrapped = if matches!(self, Self::TrackerVideo) {
+                    [
+                        "tracker_model.vision_encoder.backbone.",
+                        "tracker_model.vision_encoder.neck.",
+                    ]
+                } else {
+                    LEGACY_TRACKER
+                };
                 let mut present = [false; 4];
                 for (key, _) in source.tensors() {
-                    for (seen, prefix) in present
-                        .iter_mut()
-                        .zip(IMAGE.into_iter().chain(LEGACY_TRACKER))
-                    {
+                    for (seen, prefix) in present.iter_mut().zip(IMAGE.into_iter().chain(wrapped)) {
                         *seen |= key.starts_with(prefix);
                     }
                 }
                 match present {
                     [true, true, false, false] => Ok(IMAGE),
-                    [false, false, true, true] => Ok(LEGACY_TRACKER),
+                    [false, false, true, true] => Ok(wrapped),
                     _ => anyhow::bail!(
                         "SAM3 tracker vision requires one complete weight layout (canonical backbone/neck and legacy backbone/neck presence: {present:?}); restore a matching pair of original tower and neck namespaces without mixing layouts"
                     ),

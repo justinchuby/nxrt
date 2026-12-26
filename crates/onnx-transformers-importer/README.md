@@ -777,6 +777,10 @@ features, and commit it. For later frames, select and read committed
 history, pack the pointers, condition the current frame, then decode and
 encode its new entry before publishing a successor version. Keep the
 memory-conditioned map for decoding, not for encoding the new entry.
+`import_sam3_tracker_video_vision_checkpoint` prepares those features from
+normalized NCHW `pixel_values`. It keeps the first three pyramid levels
+and returns raw skip maps, the coarse NCHW map, and its raster-major
+feature and position rows. It does not decode video files or process prompts.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

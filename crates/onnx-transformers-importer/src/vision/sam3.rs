@@ -47,7 +47,9 @@ pub use tracker_frame_selection::{
 };
 mod tracker_prompts;
 
-pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
+pub use pyramid::{
+    ImportedSam3Vision, import_sam3_tracker_video_vision_checkpoint, import_sam3_vision_checkpoint,
+};
 pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};
 pub use tracker_decoder::{
     ImportedSam3TrackerImageMasks, ImportedSam3TrackerMaskDecoder, ImportedSam3TrackerTwoWay,
@@ -109,6 +111,8 @@ pub(crate) const IMAGE: FamilyRegistration = FamilyRegistration::new("sam3")
     .with_explicit_component("import_sam3_text_prompted_image_checkpoint");
 pub(crate) const TRACKER: FamilyRegistration = FamilyRegistration::new("sam3_tracker")
     .with_explicit_component("import_sam3_vision_checkpoint");
+pub(crate) const TRACKER_VIDEO: FamilyRegistration = FamilyRegistration::new("sam3_tracker_video")
+    .with_explicit_component("import_sam3_tracker_video_vision_checkpoint");
 
 #[derive(Deserialize)]
 struct Config {

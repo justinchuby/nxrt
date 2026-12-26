@@ -46,8 +46,8 @@ use onnx_transformers_importer::{
     import_sam3_tracker_pointer_projection_checkpoint,
 };
 use onnx_transformers_importer::{
-    import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
-    import_sam3_vit_patch_stem_checkpoint,
+    import_sam3_tracker_video_vision_checkpoint, import_sam3_vision_checkpoint,
+    import_sam3_vit_checkpoint, import_sam3_vit_patch_stem_checkpoint,
 };
 
 #[test]
@@ -3372,6 +3372,66 @@ fn sam3_tracker_vision_reads_canonical_and_wrapped_backbone_neck_pairs() {
         ),
     ] {
         check_sam3_pyramid("sam3_tracker", "Sam3TrackerModel", backbone, neck);
+    }
+}
+
+#[test]
+fn sam3_tracker_video_pixel_features_keep_raw_skips_and_coarse_raster_order() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut cfg, tensors) = pyramid_fixture(
+        "sam3_tracker_video",
+        "Sam3TrackerVideoModel",
+        "vision_encoder.backbone.",
+        "vision_encoder.neck.",
+    );
+    cfg["image_size"] = json!(3);
+    cfg["vision_config"]["backbone_config"]["image_size"] = json!(4);
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let options = ImportOptions::default();
+    let model =
+        import_sam3_tracker_video_vision_checkpoint(root.path(), admission.clone(), options)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.image_shape, [1, 3, 3]);
+    assert!(
+        model
+            .weights
+            .named_initializer("vision_encoder.neck.fpn_layers.3.proj1.weight")
+            .is_none()
+    );
+    let pixels = Tensor::from_f32(
+        &[2, 1, 3, 3],
+        &(0..18).map(|i| (i as f32 - 9.) / 5.).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let features = session(model.graph, model.weights, "none")
+        .run(&[("pixel_values", &pixels)])
+        .unwrap();
+    cfg["model_type"] = json!("sam3_tracker");
+    cfg["architectures"] = json!(["Sam3TrackerModel"]);
+    cfg["vision_config"]["backbone_config"]["image_size"] = json!(3);
+    fs::write(root.path().join("config.json"), cfg.to_string()).unwrap();
+    let reference = import_sam3_vision_checkpoint(root.path(), admission, options).unwrap();
+    let reference = session(reference.graph, reference.weights, "none")
+        .run(&[("pixel_values", &pixels)])
+        .unwrap();
+    assert_eq!(features.len(), 5);
+    for (level, actual) in features[..3].iter().enumerate() {
+        assert_eq!(actual.shape, reference[1 + level * 2].shape);
+        near(
+            &actual.to_vec_f32(),
+            &reference[1 + level * 2].to_vec_f32(),
+            "tracker raw video pyramid",
+        );
+    }
+    for (actual, reference) in features[3..].iter().zip(&reference[5..7]) {
+        assert_eq!(actual.shape, [9, 2, 4]);
+        let reference = reference.to_vec_f32();
+        let rows = (0..9)
+            .flat_map(|pixel| (0..8).map(move |lane| lane * 9 + pixel))
+            .map(|index| reference[index])
+            .collect::<Vec<_>>();
+        near(&actual.to_vec_f32(), &rows, "tracker video raster order");
     }
 }
 
