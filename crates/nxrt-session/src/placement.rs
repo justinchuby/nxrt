@@ -1743,8 +1743,8 @@ impl PlacementPlanner {
                 let source_analyses = &*analyses
                     .get_or_insert_with(|| analyze_graph(&source, self.control.phase).nodes);
                 let assignment = pinned.iter().map(|(&node, &(ep, _))| (node, ep)).collect();
-                // Infer only missing owners for custom source. An explicitly
-                // complete custom assignment keeps the existing exact trial.
+                // Infer only missing owners for custom source. For a complete
+                // custom assignment, keep clean decline on the compatibility path.
                 let infer_owners = region_only && (!fully_pinned || plain_source);
                 let mut assignment = if infer_owners {
                     match crate::hetero::propagate_fixed_cut_pins(&source, assignment) {
@@ -1953,6 +1953,8 @@ impl PlacementPlanner {
                     // standalone alternative can repair a failed cut proof.
                     let attempt = if required {
                         crate::hetero::PinnedDeviceHostAssignment::Required(&assignment)
+                    } else if fully_pinned && region_only && unprepared_source {
+                        crate::hetero::PinnedDeviceHostAssignment::FixedTrial(&assignment)
                     } else {
                         crate::hetero::PinnedDeviceHostAssignment::Trial {
                             owners: &assignment,

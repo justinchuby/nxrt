@@ -27859,13 +27859,13 @@ fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
         log_growing_symbols: false,
         resources: None,
     };
-    let discover = |remaining: &mut usize| {
+    let discover = |assignment, remaining: &mut usize| {
         let mut selected = None;
         SessionPlan::visit_pinned_device_host_covers(
             &graph,
             &weights,
             [&slots[0], &slots[1]],
-            PinnedDeviceHostAssignment::Required(&owners),
+            assignment,
             &build,
             remaining,
             |_, _| true,
@@ -27874,18 +27874,31 @@ fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
                 Ok(false)
             },
         )?;
-        Ok::<_, SessionError>(selected.expect("all pinned members must be covered"))
+        Ok::<_, SessionError>(selected)
     };
 
-    let error = discover(&mut 2).unwrap_err();
+    let required = PinnedDeviceHostAssignment::Required(&owners);
+    let error = discover(required, &mut 2).unwrap_err();
     assert!(
         matches!(error, SessionError::Ep(EpError::KernelFailed(reason))
         if reason.contains("declined proposed Device region #1"))
     );
     assert_eq!(stats()[3], 0);
+    let mut trial_budget = 2;
+    assert!(
+        discover(
+            PinnedDeviceHostAssignment::FixedTrial(&owners),
+            &mut trial_budget
+        )
+        .unwrap()
+        .is_none(),
+        "a fixed trial must not admit its accepted prefix without a complete cover"
+    );
+    assert_eq!(trial_budget, 1, "one finer offer query");
+    assert_eq!(stats()[3], 0);
 
     let mut remaining = 3;
-    let plan = discover(&mut remaining).unwrap();
+    let plan = discover(required, &mut remaining).unwrap().unwrap();
     assert_eq!(remaining, 0, "one proposal and two exact confirmations");
     assert_eq!(plan.node_placement, owners);
     assert_eq!(
@@ -27919,7 +27932,41 @@ fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
     );
     drop(selected);
 
-    let plan = discover(&mut 3).unwrap();
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let mut authored = graph.as_ref().clone();
+        authored.set_opset_import("fixture", 1);
+        authored.node_mut(middle).set_domain("fixture");
+        authored.node_mut(last).set_domain("fixture");
+        let pins = crate::PlacementControl::new()
+            .pin_region(
+                crate::RegionSelector::Nodes([first, middle, last].into()),
+                slots[1].ep,
+            )
+            .pin_region(crate::RegionSelector::Nodes([bridge].into()), slots[0].ep);
+        let before = stats()[3];
+        let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(authored, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(slots[0].provider.clone())
+                    .then(slots[1].provider.clone())
+                    .then(accel_slot(2, vec!["Neg", "Relu"]).provider),
+            )
+            .option("opset_conversion", "none")
+            .placement_control(pins)
+            .build()
+            .expect("authored pins constrain owners without requiring a fused Device region");
+        let cover = session.heterogeneous_plan().unwrap();
+        assert_eq!(cover.node_placement, owners);
+        assert_eq!(cover.partitions.len(), 4);
+        assert_eq!(cover.transfers.len(), 2);
+        assert_eq!(session.graph().node(middle).domain(), "fixture");
+        assert_eq!(stats()[3] - before, 3);
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
+        assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [3.]);
+    }
+
+    let plan = discover(required, &mut 3).unwrap().unwrap();
     let before = counts();
     // SAFETY: this updates stream negotiation for future factories on the same live image.
     unsafe {
