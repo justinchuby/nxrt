@@ -696,6 +696,13 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_fun_asr_nano_encoder_checkpoint` imports the audio tower from the
+original Fun-ASR-Nano parent. Feed Float32 stacked mel `input_features` shaped
+`[batch, frames, feature_width]` and a binary Int64 `input_features_mask`.
+Each row needs at least one valid frame; enforce the returned `max_frames`
+before running the graph. `last_hidden_state` uses checkpoint precision.
+Waveform processing, the adaptor, and the text decoder are separate.
+
 `import_cohere_asr_v2_subsampler_checkpoint` imports the mel subsampler from
 the original Cohere Transcribe 2.0 parent. Pass checkpoint-dtype
 `input_features` shaped `[batch, frames, mel_bins]` and a Boolean

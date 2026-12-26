@@ -26,6 +26,8 @@ use std::{
 
 #[path = "support/cohere_asr_v2_subsampler_native.rs"]
 mod cohere_asr_v2_subsampler;
+#[path = "support/fun_asr_nano_native.rs"]
+mod fun_asr_nano;
 #[path = "support/learned_decoder_native.rs"]
 mod learned_decoder;
 #[path = "support/mistral_large4_indexer_native.rs"]
