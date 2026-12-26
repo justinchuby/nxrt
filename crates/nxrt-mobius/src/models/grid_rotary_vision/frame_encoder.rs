@@ -1,0 +1,70 @@
+//! Packed axial frame blocks followed by affine normalization.
+
+use super::{
+    F32,
+    affine_frame_block::AffineFrameBlock,
+    invalid,
+    segmented::{axial_factors, same_segment},
+    unsqueeze,
+};
+use crate::{
+    Result,
+    builder::{GraphBuilder, Limits, Module},
+    nn::LayerNorm,
+};
+use nxrt_ir::{DataType, Graph};
+
+pub struct AffineFrameEncoder {
+    pub blocks: Vec<AffineFrameBlock>,
+    pub post_norm: LayerNorm,
+    pub theta: f64,
+}
+
+impl AffineFrameEncoder {
+    pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let first = self
+            .blocks
+            .first()
+            .ok_or_else(|| invalid("packed frame encoder needs at least one attention block"))?;
+        let width = first.qkv.input_width();
+        let dtype = first.dtype;
+        let half_head = first.half_head()?;
+        for block in &self.blocks {
+            if block.half_head()? != half_head
+                || block.qkv.input_width() != width
+                || block.dtype != dtype
+            {
+                return Err(invalid(
+                    "packed frame blocks must agree on width, heads and dtype",
+                ));
+            }
+        }
+        if !self.theta.is_finite() || self.theta <= 0. {
+            return Err(invalid(
+                "packed frame encoder requires finite positive rotary theta",
+            ));
+        }
+        let mut graph = GraphBuilder::new(limits);
+        let rows = graph.symbol("packed_patches")?;
+        let hidden = graph.input("hidden_states", dtype, vec![rows, width.into()])?;
+        let positions = graph.input("position_yx", DataType::Int64, vec![rows, 2.into()])?;
+        let frames = graph.input("frame_ids", DataType::Int64, vec![rows])?;
+        let op = &mut graph.ops();
+        let (cos, sin) = axial_factors(op, &positions, 2 * half_head, self.theta)?;
+        let cos = unsqueeze(op, &cos, &[0])?;
+        let sin = unsqueeze(op, &sin, &[0])?;
+        let keep = same_segment(op, &frames)?;
+        let mut hidden = op.cast(&hidden, F32)?;
+        for (i, block) in self.blocks.iter().enumerate() {
+            hidden = op.with_scope(format!("blocks/{i}"), |op| {
+                block.forward(op, hidden, &cos, &sin, &keep)
+            })?;
+        }
+        let normalized = self.post_norm.forward(op, hidden.clone())?;
+        let normalized = op.cast(&normalized, dtype)?;
+        let hidden = op.cast(&hidden, dtype)?;
+        graph.output("last_hidden_state", &normalized)?;
+        graph.output("pre_norm_hidden_states", &hidden)?;
+        graph.finish()
+    }
+}

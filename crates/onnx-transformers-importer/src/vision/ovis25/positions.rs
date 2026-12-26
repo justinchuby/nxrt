@@ -49,15 +49,7 @@ impl ImportedOvis25Positions {
         );
         let mut position_order = Vec::with_capacity(rows);
         for _ in 0..t {
-            for y in (0..h).step_by(merge) {
-                for x in (0..w).step_by(merge) {
-                    for dy in 0..merge {
-                        for dx in 0..merge {
-                            position_order.push(((y + dy) * w + x + dx) as i64);
-                        }
-                    }
-                }
-            }
+            position_order.extend(merge_coordinates(h, w, merge).map(|[y, x]| (y * w + x) as i64));
         }
         Ok(Ovis25PositionInputs {
             grid_hw: [h as i64, w as i64],

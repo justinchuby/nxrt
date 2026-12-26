@@ -40,15 +40,38 @@ pub fn import_ovis25_vision_block_checkpoint(
         "Ovis2.5 vision blocks do not use a text context_limit; omit it"
     );
     let cfg = Parent::read(directory)?;
-    let v = &cfg.vit_config;
-    let layers = v
-        .num_hidden_layers
-        .context("missing Ovis2.5 vit_config.num_hidden_layers; restore the original architecture")?
-        .get();
+    let layers = depth(&cfg.vit_config)?;
     ensure!(
         layer < layers,
         "Ovis2.5 block index {layer} is outside configured depth {layers}; choose an index below {layers}"
     );
+    let namespace = format!("{PREFIX}{layer}.");
+    let names = block_keys(layer);
+    let keys = names.each_ref().map(String::as_str);
+    let source = open_component_weights(directory, &namespace, &keys, admission.clone())?;
+    let block = bind_block(&cfg, &source, layer)?;
+    let graph = block
+        .build(options.graph_limits)
+        .with_context(|| format!("build the Ovis2.5 packed vision block {layer}"))?;
+    super::bind_graph("ovis25_vision_block", graph, &source, admission)
+}
+
+pub(super) fn block_keys(layer: usize) -> [String; ROLES.len()] {
+    ROLES.map(|role| format!("{PREFIX}{layer}.{role}"))
+}
+
+pub(super) fn depth(v: &Vision) -> Result<usize> {
+    Ok(v.num_hidden_layers
+        .context("missing Ovis2.5 vit_config.num_hidden_layers; restore the original architecture")?
+        .get())
+}
+
+pub(super) fn bind_block(
+    cfg: &Parent,
+    source: &nxrt_loader::AdmittedSafeTensors,
+    layer: usize,
+) -> Result<AffineFrameBlock> {
+    let v = &cfg.vit_config;
     ensure!(
         v.use_rope == Some(true) && v.hidden_act.as_deref() == Some("gelu_pytorch_tanh"),
         "Ovis2.5 vision block requires axial rotary and gelu_pytorch_tanh; restore the original vit_config.use_rope and hidden_act"
@@ -70,11 +93,8 @@ pub fn import_ovis25_vision_block_checkpoint(
         "missing Ovis2.5 vit_config.layer_norm_eps; restore original normalization geometry",
     )?;
     let namespace = format!("{PREFIX}{layer}.");
-    let names = ROLES.map(|role| format!("{namespace}{role}"));
-    let keys = names.each_ref().map(String::as_str);
-    let source = open_component_weights(directory, &namespace, &keys, admission.clone())?;
     let mut roles =
-        Roles::in_namespace(&source, &namespace, "self_attn.q_proj.weight", cfg.dtype()?)?;
+        Roles::in_namespace(source, &namespace, "self_attn.q_proj.weight", cfg.dtype()?)?;
     let dtype = roles.dtype;
     let norm = |roles: &mut Roles<'_>, name| -> Result<_> {
         Ok(LayerNorm::new(
@@ -112,14 +132,5 @@ pub fn import_ovis25_vision_block_checkpoint(
         "unexpected Ovis2.5 block tensor {:?} under {namespace}; restore original checkpoint tensors",
         roles.source.keys().next()
     );
-    let graph = block
-        .build(options.graph_limits)
-        .with_context(|| format!("build the Ovis2.5 packed vision block {layer}"))?;
-    let (artifact, weights) = bind_component(
-        "ovis25_vision_block",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok((artifact.into_parts().0, weights))
+    Ok(block)
 }

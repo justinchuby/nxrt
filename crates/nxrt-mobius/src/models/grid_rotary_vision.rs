@@ -2,6 +2,7 @@
 pub mod affine_frame_block;
 pub mod class_frame_tower;
 pub mod downsample;
+pub mod frame_encoder;
 pub mod frame_prelude;
 pub mod hybrid;
 pub mod patch_merger;

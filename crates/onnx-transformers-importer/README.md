@@ -712,6 +712,12 @@ bicubic resize, then repeats and groups the positions in processor order.
 vision block, preserving separate Q, K and V tensors. Pass positioned
 `hidden_states`, Float32 half-head `rotary_cos` and `rotary_sin`, and
 Int64 `frame_ids` identifying attention segments for that layer.
+`import_ovis25_vision_encoder_checkpoint` composes all original blocks
+for the released full-attention profile. Supply positioned patch rows
+and coordinates and frame IDs from `prepare_inputs`. The graph returns
+post-normalized `last_hidden_state` and the pre-normalization
+`pre_norm_hidden_states` used by the visual tokenizer. It does not run
+the tokenizer head or support windowed encoder profiles.
 
 `import_llava_onevision15_vision_checkpoint` composes the full Rice-ViT
 vision tower from its Transformers parent. Feed Float32 flattened

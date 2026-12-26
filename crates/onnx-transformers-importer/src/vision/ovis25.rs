@@ -20,8 +20,12 @@ const KEYS: [&str; 2] = [
 ];
 
 mod block;
+mod encoder;
 mod positions;
 pub use block::import_ovis25_vision_block_checkpoint;
+pub use encoder::{
+    ImportedOvis25VisionEncoder, Ovis25VisionEncoderInputs, import_ovis25_vision_encoder_checkpoint,
+};
 pub use positions::{
     ImportedOvis25Positions, Ovis25PositionInputs, import_ovis25_positions_checkpoint,
 };
@@ -65,6 +69,7 @@ struct Vision {
     layer_norm_eps: Option<f32>,
     hidden_act: Option<String>,
     use_rope: Option<bool>,
+    fullatt_block_indexes: Option<String>,
 }
 
 pub struct ImportedOvis25PatchStem {
@@ -105,17 +110,35 @@ pub fn import_ovis25_patch_stem_checkpoint(
     let graph = stem
         .build(options.graph_limits)
         .context("build the Ovis2.5 patch projection")?;
-    let (artifact, weights) = bind_component(
-        "ovis25_patch_stem",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
+    let (graph, weights) = bind_graph("ovis25_patch_stem", graph, &source, admission)?;
     Ok(ImportedOvis25PatchStem {
-        graph: artifact.into_parts().0,
+        graph,
         weights,
         dtype: stem.dtype(),
         patch_shape: [channels, patch, patch],
+    })
+}
+
+fn bind_graph(
+    name: &str,
+    graph: Graph,
+    source: &nxrt_loader::AdmittedSafeTensors,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    let (artifact, weights) = bind_component(
+        name,
+        ComponentArtifact::from_graph(graph),
+        source,
+        admission,
+    )?;
+    Ok((artifact.into_parts().0, weights))
+}
+
+fn merge_coordinates(h: usize, w: usize, merge: usize) -> impl Iterator<Item = [usize; 2]> {
+    (0..h).step_by(merge).flat_map(move |y| {
+        (0..w).step_by(merge).flat_map(move |x| {
+            (0..merge).flat_map(move |dy| (0..merge).map(move |dx| [y + dy, x + dx]))
+        })
     })
 }
 
