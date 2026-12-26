@@ -805,6 +805,11 @@ initialization and unprompted propagation together. The returned set does
 not choose execution providers, allocate published state, or run a frame.
 When frame selection returns no pointer slots, skip pointer packing and
 use `attention_without_pointers` with the selected spatial memories.
+For new tracks initialized from detector masks, opt in to
+`import_sam3_tracker_video_external_mask_components`. Use the prepared
+external mask as the prediction and its `pointer_mask_input` as the
+mask-only multimask decoder prompt. Reuse the frame readout to project the
+selected token, then gate the pointer with the **external** object score.
 The tracker prompt, decoder, memory, pointer, and frame-bank imports also
 accept the nested `tracker_config` and original `tracker_model.*` weights
 from a built-in `Sam3VideoModel` checkpoint.
