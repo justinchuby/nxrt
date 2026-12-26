@@ -298,6 +298,46 @@ GPU Philox replay, direct ANE and CUDA execution, asynchronous publication
 across providers and large-checkpoint throughput remain unverified. The
 assembly and decoder fixtures are deliberately small.
 
+## Paged decode at a 32K boundary
+
+The [Native CPU test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs)
+loads one opaque graph and runs three consecutive decode steps against a
+page pool and its tensor reference. Both execute the projections, two
+attention readers, residual, logits and score selection. Each invocation
+compares the exposed context, logits and score within 0.00003 and checks
+both exported state fields byte for byte. The next call uses the previous
+successor.
+
+With two query heads sharing one FP32 KV head, widths two and 16 rows
+per page, each head borrows all P+1 pairs and one selected pair. One
+pair occupies 16 bytes. Only a partial tail incurs a page copy.
+
+|Prior rows P|Logical bytes borrowed|Page checkouts|COW pages|
+|---:|---:|---:|---:|
+|32,767|1,048,608|1|1|
+|32,768|1,048,640|1|0|
+|32,769|1,048,672|1|1|
+
+The test verifies shared page counts, unchanged peak page-store bytes,
+zero migration or rollback snapshots and zero internal imports or exports.
+The calling thread's largest Rust allocation request must stay below one
+old K field (8P bytes). After first use, the sum of requests must also
+stay below that field. Cold initialization can exceed the cumulative
+threshold. Reallocations count their entire new size. Explicit export
+outside the interval must trigger at least two requests of the exact
+successor field size, proving that the observer sees real dense payloads.
+
+These checks allow score scratch and page indices. Borrow counts do not
+measure bus traffic. The allocator observes neither other threads nor
+foreign allocations or copies into existing scratch. The pool counter
+measures page stores only. Repeat with ORT unavailable.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=projected_decode_borrows_rows --test_arg=--nocapture --test_output=all
+```
+
 ## Paged replica on Metal
 
 The [replica test](../../../crates/nxrt-engine/tests/state_kv_pages/replica.rs)

@@ -355,6 +355,8 @@ fn grouped_projections_alternate_rows_and_chunks_without_history_replay() -> any
 
 #[path = "projected/consumers.rs"]
 mod consumers;
+#[path = "projected/traffic.rs"]
+mod traffic;
 
 #[test]
 fn check_private_tensor_stage_ports_before_the_first_row() -> anyhow::Result<()> {

@@ -126,7 +126,7 @@ fn append_block(
 }
 
 struct BlockWriter<'a> {
-    layer: BorrowedLayer<&'a mut PagedKvCache>,
+    layer: BorrowedLayer<'a, &'a mut PagedKvCache>,
     block: KvHistory,
 }
 impl KvRowWriter for BlockWriter<'_> {
@@ -142,17 +142,19 @@ impl KvRowWriter for BlockWriter<'_> {
 }
 
 /// Only an immutable view of the admitted layer is visible to the EP.
-struct BorrowedLayer<C> {
+struct BorrowedLayer<'a, C> {
     cache: C,
     sequence: SequenceId,
+    bytes_read: &'a std::cell::Cell<usize>,
 }
-impl<C: std::ops::Deref<Target = PagedKvCache>> KvRowReader for BorrowedLayer<C> {
+impl<C: std::ops::Deref<Target = PagedKvCache>> KvRowReader for BorrowedLayer<'_, C> {
     fn key(&self, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
         checked_row(
             self.cache
                 .head_token_row(self.sequence, 0, KvKind::Key, head, position),
             head,
             position,
+            self.bytes_read,
         )
     }
     fn value(&self, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
@@ -161,6 +163,7 @@ impl<C: std::ops::Deref<Target = PagedKvCache>> KvRowReader for BorrowedLayer<C>
                 .head_token_row(self.sequence, 0, KvKind::Value, head, position),
             head,
             position,
+            self.bytes_read,
         )
     }
 }
@@ -176,6 +179,7 @@ impl StoredKv for PagedHistory {
         request.dispatch(&BorrowedLayer {
             cache,
             sequence: self.sequence,
+            bytes_read: &loan.invocation_bytes,
         })
     }
 
@@ -211,7 +215,7 @@ impl StoredKv for PagedHistory {
 
     fn append(&self, request: RowAppend<'_>) -> Result<Box<dyn StoredKv>> {
         let mut loan = self.store.write().map_err(failure)?;
-        let cache = loan.cache();
+        let (cache, bytes_read) = loan.for_invocation();
         let h = request.history();
         check(cache, h).map_err(failure)?;
         cache
@@ -224,7 +228,7 @@ impl StoredKv for PagedHistory {
             let mut token = child.cache.begin_token(seq).map_err(failure)?;
             request.dispatch(&mut LayerWriter {
                 token: &mut token,
-                bytes_read: &child.bytes_read,
+                bytes_read,
             })?;
             token.finish().map_err(failure)?;
         } else {
@@ -232,6 +236,7 @@ impl StoredKv for PagedHistory {
                 layer: BorrowedLayer {
                     cache: &mut *child.cache,
                     sequence: seq,
+                    bytes_read,
                 },
                 block: KvHistory { length: count, ..h },
             })?;
