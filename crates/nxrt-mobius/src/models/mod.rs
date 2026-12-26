@@ -55,6 +55,7 @@ pub mod patch_token_encoder;
 pub mod poolformer;
 pub mod position_pool;
 pub mod relative_bias_vision;
+pub mod relative_frame_attention;
 pub mod resnet;
 pub mod rms_lm_readout;
 pub mod rms_projection;

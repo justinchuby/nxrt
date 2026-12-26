@@ -40,7 +40,9 @@ pub use omniasr_audio::{
     ImportedOmniAsrAudio, ImportedOmniAsrCtc, import_omniasr_audio_checkpoint,
     import_omniasr_ctc_checkpoint,
 };
-pub use parakeet_encoder::import_parakeet_subsampler_checkpoint;
+pub use parakeet_encoder::{
+    import_parakeet_attention_checkpoint, import_parakeet_subsampler_checkpoint,
+};
 mod mistral_large4_projector;
 pub use fun_asr_nano_encoder::{
     ImportedFunAsrNanoEncoder, ImportedFunAsrNanoText, import_fun_asr_nano_adaptor_checkpoint,
