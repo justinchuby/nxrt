@@ -22,18 +22,20 @@ half = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+# Declare each dependency under one target table. Bazel's crate_universe
+# emits one select per cfg, so overlapping cfgs duplicate the label.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
 ] }
 
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
 memmap2 = { workspace = true }
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 nxrt-ep-cpu = { workspace = true }
