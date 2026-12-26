@@ -5,7 +5,7 @@ use nxrt_ir::{DataType, state::KvHistory};
 use nxrt_kv::{LayerKv, PagedKvCache};
 use nxrt_session::{
     SessionError, Tensor,
-    state::{KvRowStore, RowAppend, StoredKv},
+    state::{ExactKvPrefixes, KvRowStore, RowAppend, StoredKv},
 };
 
 type Result<T> = std::result::Result<T, SessionError>;
@@ -90,7 +90,18 @@ impl KvRowStore for PagedKvStore {
     }
 }
 
+impl ExactKvPrefixes for PagedHistory {
+    fn fork_prefix(&self, rows: usize) -> Result<Box<dyn StoredKv>> {
+        Ok(Box::new(self.prefix(rows).map_err(failure)?))
+    }
+}
+
 impl StoredKv for PagedHistory {
+    fn exact_prefixes(&self) -> Option<&dyn ExactKvPrefixes> {
+        // Raw dispatch admits full-history FP32 layers only.
+        Some(self)
+    }
+
     fn export(&self) -> Result<[Tensor; 2]> {
         let snapshot = PagedHistory::export(self).map_err(failure)?;
         let [layer] = snapshot.layers.as_slice() else {
@@ -137,5 +148,125 @@ impl StoredKv for PagedHistory {
             sequence: child.commit(),
             length: h.length + 1,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ep_cpu::CpuExecutionProvider;
+    use nxrt_kv::{KvDType, LayerTensorConfig};
+    use nxrt_mobius::builder::{GraphBuilder, Limits};
+    use nxrt_session::{
+        ExecutionProviderOrder,
+        state::{
+            BoundInvocation, InvocationSession, KvOwner, SlotBinding, SlotRecovery, StateSlots,
+        },
+    };
+    use std::sync::Arc;
+
+    fn writer(slot: &str) -> anyhow::Result<(PagedKvStore, BoundInvocation)> {
+        let mut g = GraphBuilder::new(Limits {
+            max_nodes: 2,
+            max_inline_bytes: 0,
+        });
+        let a = g.kv_state_input("history")?;
+        let shape = vec![1.into(), 1.into(), 1.into(), 2.into()];
+        let k = g.input("k", DataType::Float32, shape.clone())?;
+        let v = g.input("v", DataType::Float32, shape.clone())?;
+        let q = g.input("q", DataType::Float32, shape)?;
+        let next = a.append(&mut g.ops(), &k, &v)?;
+        let y = next.attention(&mut g.ops(), &q, None)?;
+        g.output("y", &y)?;
+        g.kv_state_output("after", &next)?;
+        let store = PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(
+            2,
+            KvDType::F32,
+            vec![LayerTensorConfig::with_widths(1, 2, 2)],
+            8,
+        ))?;
+        let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
+        let program = InvocationSession::new(
+            g.finish()?,
+            Arc::new(nxrt_loader::WeightStore::new()),
+            ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new()?)),
+            &[("history", owner)],
+        )?;
+        assert!(program.row_provider().is_some());
+        Ok((
+            store,
+            program.bind_slots(&[SlotBinding {
+                slot,
+                input: "history",
+                successor: Some("after"),
+            }])?,
+        ))
+    }
+
+    #[test]
+    fn evicted_prefix_aborts_the_entire_recovery_after_the_first_fork() -> anyhow::Result<()> {
+        let (left, mut a) = writer("a")?;
+        let (right, mut b) = writer("b")?;
+        let head = StateSlots::start(&[
+            ("a", a.session().empty("history")?),
+            ("b", b.session().empty("history")?),
+        ])?;
+        let base = head.pin()?;
+        let x = Tensor::from_f32(&[1, 1, 1, 2], &[2., 3.])?;
+        let feeds = [("k", &x), ("v", &x), ("q", &x)];
+        let mut attempt = a
+            .stage(head.reserve(base.version())?, &feeds)?
+            .retain(6.try_into()?)
+            .limit_snapshots(0)?;
+        for _ in 0..2 {
+            attempt = attempt.advance(&mut b, &feeds)?.advance(&mut a, &feeds)?;
+        }
+        attempt = attempt.advance(&mut b, &feeds)?;
+        let cut = 4.try_into()?;
+        for slot in ["a", "b"] {
+            assert_eq!(
+                attempt.recovery(cut, slot)?,
+                SlotRecovery::ExactPrefix { rows: 2 }
+            );
+        }
+
+        // Inject a lost page after planning. Only the unpublished sequence
+        // is damaged. Its cursor still covers the requested cut.
+        {
+            let mut loan = right.borrow()?;
+            let cache = loan.cache();
+            let seq = cache
+                .page_table
+                .sequences
+                .keys()
+                .copied()
+                .find(|&s| cache.page_table.sequence_len(s) == Some(3))
+                .unwrap();
+            cache.apply_sliding_window(seq, 1)?;
+            assert_eq!(cache.retained_range(seq)?, 2..3);
+        }
+        let error = attempt
+            .publish(cut)
+            .err()
+            .expect("missing rows must fail closed");
+        assert!(
+            matches!(&error, SessionError::SlotRecoveryFailed { slot, step: 4, rows: 2, .. } if slot == "b"),
+            "{error}"
+        );
+        let error = anyhow::Error::new(error);
+        assert!(
+            error.chain().any(|e| matches!(
+                e.downcast_ref::<nxrt_kv::KvError>(),
+                Some(nxrt_kv::KvError::PositionEvicted { .. })
+            )),
+            "{error:#}"
+        );
+        assert_eq!(&head.version()?, base.version());
+        assert_eq!(left.live_page_counts()?, (0, 0));
+        assert_eq!(right.live_page_counts()?, (0, 0));
+        let fresh = a.run(head.reserve(base.version())?, &feeds)?;
+        assert_eq!(fresh.state.get().get("a")?.history().length, 1);
+        assert_eq!(fresh.state.get().get("b")?.history().length, 0);
+        Ok(())
     }
 }

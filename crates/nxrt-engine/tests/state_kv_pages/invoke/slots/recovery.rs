@@ -1,6 +1,7 @@
 //! Compare complete retained invocation boundaries to serial execution.
 use super::*;
 use nxrt_engine::managed::{ManagedState, ManagedTrajectory};
+use nxrt_session::state::SlotRecovery;
 
 fn setup(owner: &KvOwner, rows: bool) -> anyhow::Result<(ManagedComponents, ManagedState)> {
     let mut spec = program()?;
@@ -84,6 +85,27 @@ fn every_retained_boundary_matches_serial_on_rows_and_tensor_lowering() -> anyho
             assert_eq!(read(&mut components, &state)?, before);
             assert_eq!(state.version()?, *source.version());
             let attempt = attempt.unwrap();
+            // Step 3 appended one row only to first. Step 4 reimported
+            // both through a tensor projection. Its outputs cannot prove
+            // prefix identity, even with the same paged backing.
+            assert_eq!(attempt.retained_snapshots(), if rows { 4 } else { 5 });
+            assert_eq!(
+                attempt.recovery(2.try_into()?, "first")?,
+                if rows {
+                    SlotRecovery::ExactPrefix { rows: 3 }
+                } else {
+                    SlotRecovery::Retained
+                }
+            );
+            assert_eq!(
+                attempt.recovery(2.try_into()?, "second")?,
+                SlotRecovery::Retained
+            );
+            assert_eq!(
+                attempt.recovery(3.try_into()?, "first")?,
+                SlotRecovery::Retained
+            );
+            assert!(attempt.recovery(1.try_into()?, "missing").is_err());
             if let Some((name, y)) = expected {
                 let (published, outputs) = attempt.publish(accepted.try_into()?)?;
                 assert_eq!(outputs[name].to_vec_f32(), y);
@@ -189,3 +211,38 @@ fn later_capacity_failure_releases_all_private_versions() -> anyhow::Result<()> 
     components.run("populate", &state, &feeds)?;
     Ok(())
 }
+
+#[test]
+fn recovery_budget_refuses_unproven_prefixes_without_publishing() -> anyhow::Result<()> {
+    let store = pool(32)?;
+    let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
+    let (mut components, state) = setup(&owner, true)?;
+    let original = state.version()?;
+    let live = store.live_page_counts()?;
+    let x = row(3.)?;
+    let args = [("x", &x)];
+    let pending = components
+        .stage("populate", &state, &original, 2.try_into()?, &args)?
+        .limit_snapshots(1)?;
+    let error = components
+        .advance("populate", pending, &args)
+        .err()
+        .unwrap();
+    let reason = format!("{error:#}");
+    assert!(
+        reason.contains("snapshot limit 1") && reason.contains("exact snapshot"),
+        "{reason}"
+    );
+    assert_eq!(state.version()?, original);
+    assert_eq!(store.live_page_counts()?, live);
+    let pending = components.stage("populate", &state, &original, 2.try_into()?, &args)?;
+    let pending = components.advance("populate", pending, &args)?;
+    assert_eq!(pending.retained_snapshots(), 2);
+    assert!(pending.limit_snapshots(1).is_err());
+    assert_eq!(state.version()?, original);
+    assert_eq!(store.live_page_counts()?, live);
+    Ok(())
+}
+
+#[path = "recovery/prefix.rs"]
+mod prefix;

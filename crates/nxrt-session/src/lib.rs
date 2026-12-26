@@ -203,6 +203,16 @@ mod error {
             #[source]
             source: nxrt_ep_api::EpError,
         },
+        #[error(
+            "cannot recover slot {slot:?} at invocation {step} with {rows} rows: {source}. The attempt was discarded. Retry with retained history"
+        )]
+        SlotRecoveryFailed {
+            slot: String,
+            step: usize,
+            rows: usize,
+            #[source]
+            source: Box<SessionError>,
+        },
         #[error("Host cover alternative #{index}: {source}")]
         HostCoverAlternative {
             index: usize,

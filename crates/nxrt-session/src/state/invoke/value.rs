@@ -17,6 +17,20 @@ pub trait StoredKv: Send + Sync {
     /// Fork privately. Run the supplied dispatch exactly once and retain
     /// the child only after the writer and its synchronous reads succeed.
     fn append(&self, request: RowAppend<'_>) -> Result<Box<dyn StoredKv>>;
+
+    /// Opt in only when the pinned result of a direct append preserves
+    /// every previous row exactly. A rolling, lossy or evictable store
+    /// must decline unless it can guarantee that for this version.
+    fn exact_prefixes(&self) -> Option<&dyn ExactKvPrefixes> {
+        None
+    }
+}
+
+/// Fork a complete immutable prefix, including all information required
+/// for the next read. Revalidate availability at use. Never substitute a
+/// nearby cut, modify the source or expose a partially restored value.
+pub trait ExactKvPrefixes {
+    fn fork_prefix(&self, rows: usize) -> Result<Box<dyn StoredKv>>;
 }
 
 /// The store supplies the private writer. Only the selected provider
@@ -86,7 +100,10 @@ impl KvOwner {
     pub(super) fn create(&self, history: KvHistory, tensors: [Tensor; 2]) -> Result<StateValue> {
         check_pair(history, &tensors)?;
         let backing = match &self.0.store {
-            Some(store) => Backing::Stored(store.import(history, &tensors)?),
+            Some(store) => Backing::Stored {
+                value: store.import(history, &tensors)?,
+                appended: false,
+            },
             None => {
                 let [k, v] = tensors;
                 Backing::Dense(Box::new([
@@ -105,7 +122,12 @@ impl KvOwner {
 
 enum Backing {
     Dense(Box<[Tensor; 2]>),
-    Stored(Box<dyn StoredKv>),
+    Stored {
+        value: Box<dyn StoredKv>,
+        // Only the direct row dispatch preserves the source by construction.
+        // A projected tensor import is a new anchor even in the same pool.
+        appended: bool,
+    },
 }
 struct Snapshot {
     owner: KvOwner,
@@ -152,7 +174,7 @@ impl StateValue {
                     v.host_tensor_allocator()?.copy_tensor(v)?,
                 ]
             }
-            Backing::Stored(s) => s.export()?,
+            Backing::Stored { value, .. } => value.export()?,
         };
         check_pair(self.history(), &pair)?;
         Ok(pair)
@@ -161,16 +183,47 @@ impl StateValue {
     pub(super) fn dense(&self) -> Option<&[Tensor; 2]> {
         match &self.0.backing {
             Backing::Dense(t) => Some(t),
-            Backing::Stored(_) => None,
+            Backing::Stored { .. } => None,
         }
     }
+    pub(super) fn exact_append(&self) -> Option<&dyn ExactKvPrefixes> {
+        match &self.0.backing {
+            Backing::Stored {
+                value,
+                appended: true,
+            } => value.exact_prefixes(),
+            _ => None,
+        }
+    }
+
+    /// Called only with a boundary recorded along this exact append chain.
+    pub(super) fn fork_prefix(&self, rows: usize) -> Result<Self> {
+        let history = self.history();
+        let prefixes = self.exact_append().filter(|_| rows < history.length)
+            .ok_or_else(|| rejected(format!(
+                "cannot recover exact prefix of {rows} rows from {history:?}, retain the original version"
+            )))?;
+        let value = prefixes.fork_prefix(rows)?;
+        Ok(Self(Arc::new(Snapshot {
+            owner: self.0.owner.clone(),
+            history: KvHistory {
+                length: rows,
+                ..history
+            },
+            backing: Backing::Stored {
+                value,
+                appended: false,
+            },
+        })))
+    }
+
     pub(super) fn advance(
         &self,
         program: &StateProgram<KvRowRegion>,
         rows: &BoundKvRows<'_>,
         history: KvHistory,
     ) -> Result<(Self, Vec<Vec<f32>>)> {
-        let Backing::Stored(source) = &self.0.backing else {
+        let Backing::Stored { value: source, .. } = &self.0.backing else {
             return Err(rejected(
                 "KV row execution requires a bound row store".into(),
             ));
@@ -187,7 +240,10 @@ impl StateValue {
         let value = Snapshot {
             owner: self.0.owner.clone(),
             history,
-            backing: Backing::Stored(next),
+            backing: Backing::Stored {
+                value: next,
+                appended: true,
+            },
         };
         Ok((Self(Arc::new(value)), contexts))
     }
