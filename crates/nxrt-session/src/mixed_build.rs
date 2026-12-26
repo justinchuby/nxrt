@@ -1447,7 +1447,6 @@ fn automatic_host_fallback(
         && !Arc::ptr_eq(ep, fallback)
         && graph.subgraphs().is_empty()
         && crate::hetero::is_unprepared_region_source(graph)
-        && (!has_live_functions || crate::hetero::is_flat_host_region_source(graph))
         && crate::hetero::validate_host_split_boundary(graph).is_ok())
     .then(|| AutomaticHostFallback::Explicit {
         cpu: fallback.clone(),

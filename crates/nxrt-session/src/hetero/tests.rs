@@ -18700,6 +18700,104 @@ fn explicit_cpu_completes_closed_host_offers_without_a_declared_fallback() {
 }
 
 #[test]
+fn explicit_cpu_completes_live_calls_beside_a_custom_host_offer() {
+    const WHOLE_DECLINE: &str = "fixture declined the whole Host graph";
+    let mut graph = kept_fused_add_relu_graph(true);
+    let call = graph.nodes().keys().next().unwrap();
+    let activated = graph.outputs()[0];
+    let domain = "fixture.neg";
+    graph.set_opset_import(domain, 1);
+    let output = graph.create_named_value("negative", DataType::Float32, static_shape([4]));
+    let mut neg = Node::new(NodeId(0), "Neg", vec![Some(activated)], vec![output]);
+    neg.set_domain(domain);
+    let neg = graph.insert_node(neg);
+    graph.set_outputs(vec![output]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let fallback: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let build = |provider: Arc<dyn ExecutionProvider>, mixed, limits: &OnnxLoadLimits| {
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(provider),
+            false,
+            mixed,
+            Some(fallback.clone()),
+            None,
+            limits,
+        )
+    };
+    let primary = |offers| {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.compiled_regions_only = true;
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(offers);
+        provider.compiled_host_source_domain = Some(domain);
+        provider.return_host_artifact = true;
+        provider.legacy_optimizer_decline = Some(WHOLE_DECLINE);
+        Arc::new(provider)
+    };
+    let provider = primary(vec![SourceRegionClaim {
+        node_ids: vec![neg],
+        input_values: vec![activated],
+        output_values: vec![output],
+        lowered_work: None,
+    }]);
+    let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(8).unwrap(),
+        ..limits
+    };
+    let assert_whole_decline = |result| {
+        assert!(matches!(
+            result,
+            Err(SessionError::Optimize(
+                nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. }
+            )) if reason.contains(WHOLE_DECLINE)
+        ));
+    };
+    assert_whole_decline(build(provider.clone(), true, &limited));
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
+    assert_whole_decline(build(provider.clone(), false, &limits));
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
+    assert!(
+        provider
+            .host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    let mut session = build(provider.clone(), true, &limits)
+        .expect("the configured CPU compiler can offer the call beside the custom Host region");
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    let plan = &session.routing().unwrap().program.plan;
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(call, EpId(1)), (neg, EpId(0))])
+    );
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, activated);
+    let source = plan.legalized_graph.as_deref().unwrap();
+    assert_eq!(source.node(call).op_type, "OuterFusedAddRelu");
+    assert_eq!(source.opset_import(domain), Some(1));
+    let input = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-0., -1., -5., -80.]
+    );
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 2);
+    assert_eq!(provider.compiled_host_claims.lock().unwrap().len(), 1);
+
+    let unavailable = primary(Vec::new());
+    assert_whole_decline(build(unavailable.clone(), true, &limits));
+    assert!(unavailable.compiled_host_claims.lock().unwrap().is_empty());
+}
+
+#[test]
 fn standalone_cpu_fallback_keeps_a_legacy_split_when_the_primary_has_a_compiler() {
     let graph = build_chain(&["Neg", "Relu"]);
     let ids = graph.topological_order().unwrap();
