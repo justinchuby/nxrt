@@ -43,6 +43,7 @@ pub mod hybrid;
 pub mod indexed_patch_projector;
 pub mod mobilenet;
 pub mod normalized_cross_attention;
+pub mod normalized_cross_decoder;
 pub mod normalized_qkv;
 pub mod ordered_experts;
 pub mod patch_audio_encoder;
