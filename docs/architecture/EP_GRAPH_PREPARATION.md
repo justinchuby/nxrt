@@ -99,6 +99,11 @@ the union of its original nodes. A general `pass` accepts an IR optimization
 pass and context, including constant folding. Such a pass can arbitrarily
 recycle arena IDs. Treat its scope as indivisible and use `claim_whole` on
 the selected partition, even if it folded entirely to initializers.
+Use `nxrt_ep_api::source_region::SourceRegionView` for boundary validation
+and convex partitioning. It uses only the Rust graph and is available with
+the ORT bridge disabled. The plugin bridge exposes the same view as
+`OrtGraphView` with additional plugin discovery methods.
+
 A source claim is a set of source nodes and SSA input/output IDs. Providers
 must still validate executable support and order ports according to the
 source ABI. Inline subgraphs must be indexed before partition projection.

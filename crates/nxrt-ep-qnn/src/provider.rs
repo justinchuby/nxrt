@@ -637,7 +637,7 @@ impl ExecutionProvider for QnnExecutionProvider {
         } else {
             let cache = nxrt_ir::GraphViewCache::build(graph)?;
             let view = nxrt_ir::GraphView::new(graph, &cache);
-            let boundary = nxrt_ep_api::abi::OrtGraphView::new(&view);
+            let boundary = nxrt_ep_api::source_region::SourceRegionView::new(&view);
             let rank = |ports: &[nxrt_ir::ValueId]| {
                 ports
                     .iter()
