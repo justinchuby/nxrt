@@ -175,7 +175,8 @@ fn rejected_edges_do_not_spend_the_build_budget() -> Result<()> {
         .unwrap_err();
     assert!(err.to_string().contains("typed state edges"), "{err}");
     assert!(foreign.append(&mut g.ops(), &k, &v).is_err());
-    assert!(history.attention(&mut g.ops(), &k, Some(&v)).is_err());
+    let mask = g.input("mask", DataType::Int64, vec![1.into(); 4])?;
+    assert!(history.attention(&mut g.ops(), &k, Some(&mask)).is_err());
     assert!(g.kv_state_output("passthrough", &history).is_err());
     let next = history.append(&mut g.ops(), &k, &v)?;
     assert!(next.attention(&mut g.ops(), &k, None).is_err());
@@ -257,8 +258,16 @@ fn kv_visibility_rejects_unknown_and_malformed_rules() -> Result<()> {
         right: None,
     };
     assert!(
-        past.attention_with_visibility(&mut g.ops(), &q, invalid, None)
-            .is_err()
+        past.attention_with_options(
+            &mut g.ops(),
+            &q,
+            nxrt_ir::state::KvAttentionOptions {
+                visibility: invalid,
+                ..Default::default()
+            },
+            None
+        )
+        .is_err()
     );
     let read = past.attention(&mut g.ops(), &q, None)?;
     g.output("out", &read)?;
@@ -268,6 +277,10 @@ fn kv_visibility_rejects_unknown_and_malformed_rules() -> Result<()> {
         ("is_causal", Attribute::Int(2)),
         ("left_window_size", Attribute::Int(-2)),
         ("right_window_size", Attribute::Float(0.)),
+        ("scale", Attribute::Float(f32::NAN)),
+        ("scale", Attribute::Float(0.)),
+        ("softcap", Attribute::Float(-1.)),
+        ("softcap", Attribute::Float(f32::INFINITY)),
         ("unrecognized", Attribute::Int(1)),
     ] {
         let mut bad = graph.clone();

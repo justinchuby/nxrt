@@ -195,7 +195,7 @@ fn project_kv(
                 state: KvSource::Native(state),
                 query,
                 mask,
-                visibility,
+                options,
                 output,
             } => {
                 let node = graph
@@ -204,14 +204,14 @@ fn project_kv(
                     .ok_or_else(|| error(format!("missing KVAttention for {output:?}")))?;
                 let [key, value] = ports[&state];
                 let mut inputs = vec![Some(query), Some(key), Some(value), mask];
-                if visibility != KvVisibility::default() {
+                if options.visibility != KvVisibility::default() {
                     let valid = *lengths
                         .entry(state)
                         .or_insert_with(|| external_lengths(graph, key));
                     inputs.extend([None, None, Some(valid)]);
                 }
                 let mut read = Node::new(NodeId(0), "Attention", inputs, vec![output]);
-                read.attributes = visibility.attributes()?;
+                read.attributes = options.attributes()?;
                 graph.replace_node(node, read);
             }
             _ => {

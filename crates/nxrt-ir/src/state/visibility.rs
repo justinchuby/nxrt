@@ -11,35 +11,80 @@ pub struct KvVisibility {
     pub right: Option<i64>,
 }
 
-impl KvVisibility {
+/// Per-read numerical semantics never change which K/V version is retained.
+/// Positive scales and caps are explicit. None selects the standard defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KvAttentionOptions {
+    pub visibility: KvVisibility,
+    pub scale: Option<f32>,
+    pub softcap: Option<f32>,
+}
+
+fn positive(name: &str, n: f32) -> Result<f32, String> {
+    if n.is_finite() && n > 0. {
+        Ok(n)
+    } else {
+        Err(error(format!(
+            "KVAttention {name}={n} must be finite and positive, omit it for the default"
+        )))
+    }
+}
+
+impl KvAttentionOptions {
     pub(super) fn parse(node: &Node) -> Result<Self, String> {
-        let mut rule = Self::default();
+        let mut opts = Self::default();
+        let rule = &mut opts.visibility;
         for (name, value) in &node.attributes {
             let invalid = || {
                 error(format!(
-                    "KVAttention {name}={value:?} is invalid. Use is_causal (0 or 1) and left_window_size or right_window_size (-1 or a nonnegative distance)"
+                    "KVAttention {name}={value:?} is invalid. Use is_causal (0 or 1), left_window_size or right_window_size (-1 or a nonnegative distance), positive FLOAT scale or nonnegative FLOAT softcap"
                 ))
             };
-            let n = value.as_int().ok_or_else(invalid)?;
             match name.as_str() {
-                "is_causal" if matches!(n, 0 | 1) => rule.causal = n == 1,
-                "left_window_size" if n >= -1 => rule.left = (n >= 0).then_some(n),
-                "right_window_size" if n >= -1 => rule.right = (n >= 0).then_some(n),
+                "scale" => {
+                    opts.scale = Some(positive(name, value.as_float().ok_or_else(invalid)?)?)
+                }
+                "softcap" => {
+                    let cap = value.as_float().ok_or_else(invalid)?;
+                    if cap != 0. {
+                        opts.softcap = Some(positive(name, cap)?);
+                    }
+                }
+                "is_causal" => {
+                    rule.causal = match value.as_int() {
+                        Some(n @ (0 | 1)) => n == 1,
+                        _ => return Err(invalid()),
+                    }
+                }
+                "left_window_size" | "right_window_size" => {
+                    let n = value.as_int().filter(|&n| n >= -1).ok_or_else(invalid)?;
+                    let bound = if name == "left_window_size" {
+                        &mut rule.left
+                    } else {
+                        &mut rule.right
+                    };
+                    *bound = (n >= 0).then_some(n);
+                }
                 _ => return Err(invalid()),
             }
         }
-        Ok(rule)
+        Ok(opts)
     }
 
-    /// Emit the same rule on a fresh native read or its ONNX projection.
+    /// Emit the same options on a fresh native read or its ONNX projection.
     pub fn attributes(self) -> Result<HashMap<String, Attribute>, String> {
         let mut attributes = HashMap::new();
-        if self.causal {
+        for (name, n) in [("scale", self.scale), ("softcap", self.softcap)] {
+            if let Some(n) = n {
+                attributes.insert(name.into(), Attribute::Float(positive(name, n)?));
+            }
+        }
+        if self.visibility.causal {
             attributes.insert("is_causal".into(), Attribute::Int(1));
         }
         for (name, bound) in [
-            ("left_window_size", self.left),
-            ("right_window_size", self.right),
+            ("left_window_size", self.visibility.left),
+            ("right_window_size", self.visibility.right),
         ] {
             if let Some(n) = bound {
                 if n < 0 {

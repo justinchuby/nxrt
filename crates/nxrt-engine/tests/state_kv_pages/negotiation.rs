@@ -146,7 +146,10 @@ impl ExecutionProvider for Mock {
 
 impl StateCompiler<KvRowRegion> for Mock {
     fn probe(&self, region: &KvRowRegion) -> StateSupport {
-        if region.mask_inputs() != 0 || region.visibilities().any(|rule| rule != Default::default())
+        if region.mask_inputs() != 0
+            || region
+                .attention_options()
+                .any(|rule| rule != Default::default())
         {
             StateSupport::Decline("only unrestricted reads supported")
         } else if matches!(self.fault, Fault::Decline) {

@@ -290,7 +290,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
         }
         let malformed = || {
             error(format!(
-                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use KVAppend(state,K,V) or KVAttention(Q,state,mask?) with one output. Only KVAttention accepts visibility attributes",
+                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use KVAppend(state,K,V) or KVAttention(Q,state,mask?) with one output. Only KVAttention accepts visibility and score attributes",
                 n.op_type
             ))
         };
@@ -333,7 +333,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
                     state: read(*state)?,
                     query: *q,
                     mask: tail.first().copied().flatten(),
-                    visibility: KvVisibility::parse(n)
+                    options: KvAttentionOptions::parse(n)
                         .map_err(|reason| format!("{id:?} {reason}"))?,
                     output,
                 }

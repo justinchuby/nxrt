@@ -630,12 +630,7 @@ impl Mask<'_> {
             return Some(if data[0] == 0 { (0, 0) } else { (lo, hi) });
         }
         let base = Self::offset(shape, b, 0, i, 0);
-        let row = &data[base + lo..base + hi];
-        let Some(end) = nonzero_end(row) else {
-            return Some((0, 0));
-        };
-        let start = row[..end].iter().position(|&x| x != 0)?;
-        (!row[start..end].contains(&0)).then_some((lo + start, lo + end))
+        boolean_span(&data[base + lo..base + hi]).map(|(start, end)| (lo + start, lo + end))
     }
 
     /// Row-major offset into a mask broadcastable to `[b, h, i, j]`. The mask
@@ -653,6 +648,16 @@ impl Mask<'_> {
         }
         off
     }
+}
+
+/// Prove a single contiguous run, including an empty one. A hole
+/// inside the run needs an explicit mask.
+pub(crate) fn boolean_span(row: &[u8]) -> Option<(usize, usize)> {
+    let Some(end) = nonzero_end(row) else {
+        return Some((0, 0));
+    };
+    let start = row[..end].iter().position(|&x| x != 0)?;
+    (!row[start..end].contains(&0)).then_some((start, end))
 }
 
 /// Skip fixed-capacity padding in cache-line chunks.

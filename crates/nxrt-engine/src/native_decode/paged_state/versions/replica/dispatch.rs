@@ -90,6 +90,12 @@ impl PagedKvStore {
             "paged replica steps require an append, use InvocationSession for read-only attention"
         );
         ensure!(
+            region
+                .attention_options()
+                .all(|reader| reader.scale.is_none() && reader.softcap.is_none()),
+            "the replica reader uses default scale and no softcap. Use InvocationSession for per-reader score options"
+        );
+        ensure!(
             layout.queries == layout.batch,
             "paged row dispatch needs one table row per query, set batch and queries to the total token count"
         );
@@ -351,7 +357,7 @@ impl RowReader {
                 // This tensor reader has an explicit one-row mask ABI.
                 // Intersect the rule with the supplied mask before padding.
                 let (lo, hi) = nxrt_ep_api::attention_window::AttentionWindow::kv_range(
-                    query.visibility,
+                    query.options.visibility,
                     live.len(),
                     1,
                 );
