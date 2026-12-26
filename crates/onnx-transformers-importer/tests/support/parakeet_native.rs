@@ -79,14 +79,18 @@ fn parakeet_tdt_relative_attention_uses_signed_query_key_offsets() {
 
 #[test]
 fn parakeet_tdt_subsampler_masks_after_not_before_first_convolution() {
+    use onnx_transformers_importer::import_parakeet_encoder_checkpoint;
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({
         "model_type": "parakeet_tdt", "architectures": ["ParakeetForTDT"], "dtype": "float32",
         "encoder_config": {"model_type": "parakeet_encoder", "hidden_size": 2,
             "num_mel_bins": 2, "subsampling_factor": 2, "subsampling_conv_channels": 1,
-            "subsampling_conv_kernel_size": 3, "subsampling_conv_stride": 2}
+            "subsampling_conv_kernel_size": 3, "subsampling_conv_stride": 2,
+            "num_attention_heads": 1, "num_hidden_layers": 1, "attention_bias": false,
+            "intermediate_size": 2, "conv_kernel_size": 3, "convolution_bias": false,
+            "scale_input": true}
     });
-    let tensors: Vec<_> = [
+    let mut tensors: Vec<_> = [
         (
             "layers.0.weight",
             vec![1, 1, 3, 3],
@@ -104,6 +108,73 @@ fn parakeet_tdt_subsampler_masks_after_not_before_first_convolution() {
         bytes: data.into_iter().flat_map(f32::to_le_bytes).collect(),
     })
     .collect();
+    let stem_roles = tensors.len();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: format!("encoder.layers.0.{key}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        });
+    };
+    for norm in [
+        "norm_feed_forward1",
+        "norm_self_att",
+        "norm_conv",
+        "norm_feed_forward2",
+        "norm_out",
+    ] {
+        add(&format!("{norm}.weight"), &[2], &[0.75, 1.5]);
+        add(&format!("{norm}.bias"), &[2], &[0.125, -0.5]);
+    }
+    for proj in ["q_proj", "k_proj", "v_proj", "o_proj", "relative_k_proj"] {
+        add(&format!("self_attn.{proj}.weight"), &[2, 2], &[0.; 4]);
+    }
+    for name in ["bias_u", "bias_v"] {
+        add(&format!("self_attn.{name}"), &[1, 2], &[0.; 2]);
+    }
+    for i in [1, 2] {
+        add(
+            &format!("feed_forward{i}.linear1.weight"),
+            &[2, 2],
+            &[1., 0., 0., 1.],
+        );
+        add(
+            &format!("feed_forward{i}.linear2.weight"),
+            &[2, 2],
+            &[0., 2., 1., 0.],
+        );
+    }
+    add(
+        "conv.pointwise_conv1.weight",
+        &[4, 2, 1],
+        &[1., 0., 0., 1., 0., 0., 0., 0.],
+    );
+    add(
+        "conv.depthwise_conv.weight",
+        &[2, 1, 3],
+        &[0., 1., 2., 0., 1., 2.],
+    );
+    add("conv.pointwise_conv2.weight", &[2, 2, 1], &[1., 0., 0., 1.]);
+    for role in ["weight", "bias", "running_mean", "running_var"] {
+        add(
+            &format!("conv.norm.{role}"),
+            &[2],
+            &[if matches!(role, "weight" | "running_var") {
+                1.
+            } else {
+                0.
+            }; 2],
+        );
+    }
+    let counter = "encoder.layers.0.conv.norm.num_batches_tracked";
+    tensors.push(SourceTensor {
+        name: counter.into(),
+        shape: vec![],
+        dtype: "I64",
+        bytes: 7i64.to_le_bytes().to_vec(),
+    });
     write_checkpoint(root.path(), &cfg, &tensors, true);
     let (graph, weights) = import_parakeet_subsampler_checkpoint(
         root.path(),
@@ -111,7 +182,7 @@ fn parakeet_tdt_subsampler_masks_after_not_before_first_convolution() {
         ImportOptions::default(),
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
-    for t in tensors {
+    for t in &tensors[..stem_roles] {
         let w = weights.named_initializer(&t.name).unwrap();
         assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
     }
@@ -124,4 +195,41 @@ fn parakeet_tdt_subsampler_masks_after_not_before_first_convolution() {
     assert_eq!(y[0].shape, [1, 2, 2]);
     assert_eq!(y[0].to_vec_f32(), [10.25, -20.5, 0.25, -0.5]);
     assert_eq!(y[1].as_bytes(), [1, 0]);
+
+    let (graph, weights) = import_parakeet_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(weights.named_initializer(counter).is_none());
+    for t in &tensors[..tensors.len() - 1] {
+        let w = weights.named_initializer(&t.name).unwrap();
+        assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let out = session(graph, weights, "none")
+        .run(&[("input_features", &mel), ("attention_mask", &mask)])
+        .unwrap();
+    let norm = |[a, b]: [f32; 2]| {
+        let mean = (a + b) * 0.5;
+        let [a, b] = [a - mean, b - mean];
+        let inv = ((a * a + b * b) * 0.5 + 1e-5).sqrt().recip();
+        [a * inv * 0.75 + 0.125, b * inv * 1.5 - 0.5]
+    };
+    let silu = |x: f32| x / (1. + (-x).exp());
+    let ffn = |x: [f32; 2]| {
+        let [a, b] = norm(x);
+        [x[0] + silu(b), x[1] + 0.5 * silu(a)]
+    };
+    let x = ffn([10.25 * 2f32.sqrt(), -20.5 * 2f32.sqrt()]);
+    let [a, b] = norm(x).map(|v| silu(v * 0.5 / (1f32 + 1e-5).sqrt()));
+    let expected = norm(ffn([x[0] + a, x[1] + b]));
+    assert_eq!(out[0].shape, [1, 2, 2]);
+    near(
+        &out[0].to_vec_f32()[..2],
+        &expected,
+        "Parakeet encoded valid frame",
+    );
+    assert_eq!(out[1].dtype, DataType::Int32);
+    assert_eq!(out[1].as_bytes(), [1, 0, 0, 0, 0, 0, 0, 0]);
 }

@@ -705,6 +705,10 @@ subsampled states and a Boolean mask, before encoder input scaling.
 relative-attention branch. Pass already normalized `hidden_states`
 `[batch, frames, hidden]` and its Boolean valid-key mask. It returns
 `attention_output` before residual addition.
+`import_parakeet_encoder_checkpoint` composes the Float32 TDT subsampler,
+relative attention, and Macaron Conformer blocks. It accepts the same mel
+inputs as the subsampler and returns `last_hidden_state` plus the reduced
+Int32 `output_attention_mask`. The TDT predictor and joint network are separate.
 
 `import_omniasr_audio_checkpoint` imports the Float32 waveform tower from the
 original OmniASR CTC parent. Pass normalized mono `input_values` shaped
