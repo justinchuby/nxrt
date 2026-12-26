@@ -46,7 +46,7 @@ pub fn import_sam3_prompt_checkpoint(
 ) -> Result<ImportedSam3Prompt> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let text = bind_sam3_prompt(&bytes, &source)?;
+    let text = bind_sam3_prompt(&bytes, &source, "")?;
     let graph = text
         .sequence
         .build_causal_projected_text(&text.stack, &text.projector, options.graph_limits)
@@ -78,7 +78,11 @@ pub(crate) struct Sam3Text {
     pub projection_width: usize,
 }
 
-pub(crate) fn bind_sam3_prompt(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<Sam3Text> {
+pub(crate) fn bind_sam3_prompt(
+    bytes: &[u8],
+    source: &AdmittedSafeTensors,
+    prefix: &str,
+) -> Result<Sam3Text> {
     ensure!(
         checkpoint_identity(bytes)?.model_type == "sam3",
         "SAM3 prompt projection requires the full Sam3Model checkpoint"
@@ -103,24 +107,29 @@ pub(crate) fn bind_sam3_prompt(bytes: &[u8], source: &AdmittedSafeTensors) -> Re
         projection_width > 0 && i64::try_from(projection_width).is_ok(),
         "SAM3 DETR hidden_size={projection_width} must be a positive ONNX Int64 dimension"
     );
-    let (stack, mut roles) = profile.backbone.bind(source, "text_encoder.text_model.")?;
+    let text_encoder = format!("{prefix}text_encoder.");
+    let text_projection = format!("{prefix}text_projection");
+    let (stack, mut roles) = profile
+        .backbone
+        .bind(source, &format!("{text_encoder}text_model."))?;
     roles.linear(
-        "text_encoder.text_projection",
+        &format!("{text_encoder}text_projection"),
         clip_width,
         profile.backbone.hidden,
         false,
     )?;
     let projector = roles.linear(
-        "text_projection",
+        &text_projection,
         projection_width,
         profile.backbone.hidden,
         true,
     )?;
-    if let Some(key) = roles
-        .source
-        .keys()
-        .find(|key| key.starts_with("text_encoder.") || key.starts_with("text_projection."))
-    {
+    if let Some(key) = roles.source.keys().find(|key| {
+        key.starts_with(&text_encoder)
+            || key
+                .strip_prefix(&text_projection)
+                .is_some_and(|suffix| suffix.starts_with('.'))
+    }) {
         anyhow::bail!(
             "unexpected SAM3 text tensor {key:?}; restore the original text tower and detector projection"
         );

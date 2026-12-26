@@ -804,6 +804,10 @@ It does not run detection, decode video files, or process prompts. For
 parent detection over prepared prompts and detector feature maps, use
 `import_sam3_image_head_checkpoint` on the same checkpoint. That route
 binds the original `detector_model.*` head weights, not tracker weights.
+For detection from normalized pixels and text token IDs, use
+`import_sam3_text_prompted_image_checkpoint` on the parent checkpoint.
+`import_sam3_text_and_box_prompted_image_checkpoint` also accepts box
+prompts. Both use the detector's own neck and leave tracking separate.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
