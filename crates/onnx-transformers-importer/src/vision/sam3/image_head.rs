@@ -1,11 +1,11 @@
-use super::{detr_decoder, detr_encoder, mask, scoring};
+use super::{detr_decoder, detr_encoder, mask, pyramid, scoring};
 use crate::{
-    ComponentArtifact, ImportOptions, bind_component, open_checkpoint_weights,
-    resolver::checkpoint_identity, vision::vision_config,
+    ComponentArtifact, ImportOptions, bind_component, encoder::clip_text::bind_sam3_prompt,
+    open_checkpoint_weights, resolver::checkpoint_identity, vision::vision_config,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::Graph;
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::prompted_image_head::PromptedImageHead;
 use std::{path::Path, sync::Arc};
@@ -33,12 +33,7 @@ pub fn import_sam3_image_head_checkpoint(
         "SAM3 image head requires a full built-in Sam3Model checkpoint"
     );
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let component = PromptedImageHead {
-        encoder: detr_encoder::bind(&bytes, &source)?,
-        decoder: detr_decoder::bind(&bytes, &source)?,
-        scoring: scoring::bind(&bytes, &source)?,
-        masks: mask::bind(&bytes, &source)?,
-    };
+    let component = bind_head(&bytes, &source)?;
     let graph = component
         .build(options.graph_limits)
         .context("compose the SAM3 detector and mask head")?;
@@ -54,5 +49,69 @@ pub fn import_sam3_image_head_checkpoint(
         width: component.encoder.width.get(),
         num_queries: component.decoder.queries.get(),
         skip_levels: component.masks.stages.len(),
+    })
+}
+
+pub struct ImportedSam3TextPromptedImage {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub image_shape: [usize; 3],
+    pub max_sequence_length: usize,
+    pub vocab_size: usize,
+    pub num_queries: usize,
+}
+
+/// Import SAM3 image segmentation with text prompts. Supply normalized
+/// NCHW `pixel_values`, Int64 `input_ids`, and binary Int64 `attention_mask`.
+/// All inputs share the same batch size. Box prompts are not part of this graph.
+pub fn import_sam3_text_prompted_image_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3TextPromptedImage> {
+    let bytes = vision_config(directory, options)?;
+    ensure!(
+        checkpoint_identity(&bytes)?.model_type == "sam3",
+        "SAM3 text-prompted images require a full built-in Sam3Model checkpoint"
+    );
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let component = bind_head(&bytes, &source)?;
+    let pyramid = pyramid::PyramidConfig::read(&bytes)?.bind(&source)?;
+    let text = bind_sam3_prompt(&bytes, &source)?;
+    ensure!(
+        text.projection_width == component.encoder.width.get(),
+        "SAM3 projected prompt width {} differs from DETR hidden width {}; restore matching text and detector weights",
+        text.projection_width,
+        component.encoder.width
+    );
+    let graph = component
+        .build_text_prompted(
+            (&pyramid.tower, &pyramid.levels, pyramid.width),
+            (&text.sequence, &text.stack, &text.projector),
+            options.graph_limits,
+        )
+        .context("compose SAM3 vision, text prompts and detections")?;
+    let (artifact, weights) = bind_component(
+        "sam3_text_prompted_image",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3TextPromptedImage {
+        graph: artifact.into_parts().0,
+        weights,
+        image_shape: pyramid.tower.stem.image,
+        max_sequence_length: text.positions,
+        vocab_size: text.vocab,
+        num_queries: component.decoder.queries.get(),
+    })
+}
+
+fn bind_head(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<PromptedImageHead> {
+    Ok(PromptedImageHead {
+        encoder: detr_encoder::bind(bytes, source)?,
+        decoder: detr_decoder::bind(bytes, source)?,
+        scoring: scoring::bind(bytes, source)?,
+        masks: mask::bind(bytes, source)?,
     })
 }

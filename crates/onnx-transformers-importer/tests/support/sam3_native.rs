@@ -1,11 +1,13 @@
 use super::*;
 use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
-use onnx_transformers_importer::import_sam3_image_head_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
 use onnx_transformers_importer::{
     import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
+};
+use onnx_transformers_importer::{
+    import_sam3_image_head_checkpoint, import_sam3_text_prompted_image_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_lite_text_encoder_checkpoint, import_sam3_lite_text_prompt_checkpoint,
@@ -1071,6 +1073,108 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
     near(&out[2].to_vec_f32(), &[8f32.sqrt(); 2], "composed logits");
     near(&out[3].to_vec_f32(), &[2.], "composed presence");
     near(&out[4].to_vec_f32(), &[-0.25; 6], "composed semantic");
+    check_sam3_text_image(root.path(), cfg, tensors);
+}
+
+fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: Vec<SourceTensor>) {
+    let path = root.join("text-image");
+    fs::create_dir(&path).unwrap();
+    let (backbone, tower) = windowed_tower();
+    cfg["vision_config"] =
+        json!({"backbone_config":backbone,"fpn_hidden_size":8,"scale_factors":[1.,0.5]});
+    cfg["text_config"] = json!({"dtype":"float32","hidden_size":8,"projection_dim":4,"vocab_size":3,
+        "eos_token_id":2,"intermediate_size":8,"num_hidden_layers":1,"num_attention_heads":2,
+        "max_position_embeddings":3});
+    tensors.extend(tower.into_iter().map(|mut role| {
+        role.name = format!("vision_encoder.backbone.{}", role.name);
+        role
+    }));
+    let mut put = |name: String, shape: &[usize], fill: f32| {
+        tensors.push(SourceTensor {
+            name,
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: fill.to_le_bytes().repeat(shape.iter().product()),
+        })
+    };
+    let mut affine = |name: &str, shape: &[usize]| {
+        put(format!("{name}.weight"), shape, 0.);
+        put(format!("{name}.bias"), &[shape[0]], 0.);
+    };
+    for i in 0..2 {
+        let stem = format!("vision_encoder.neck.fpn_layers.{i}");
+        affine(&format!("{stem}.proj1"), &[8, 4, 1, 1]);
+        affine(&format!("{stem}.proj2"), &[8, 8, 3, 3]);
+    }
+    affine("text_projection", &[8, 8]);
+    let layer = "text_encoder.text_model.encoder.layers.0";
+    for role in [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.out_proj",
+        "mlp.fc1",
+        "mlp.fc2",
+    ] {
+        affine(&format!("{layer}.{role}"), &[8, 8]);
+    }
+    for name in [
+        format!("{layer}.layer_norm1"),
+        format!("{layer}.layer_norm2"),
+        "text_encoder.text_model.final_layer_norm".into(),
+    ] {
+        put(format!("{name}.weight"), &[8], 1.);
+        put(format!("{name}.bias"), &[8], 0.);
+    }
+    put(
+        "text_encoder.text_model.embeddings.token_embedding.weight".into(),
+        &[3, 8],
+        0.,
+    );
+    put(
+        "text_encoder.text_model.embeddings.position_embedding.weight".into(),
+        &[3, 8],
+        0.,
+    );
+    put("text_encoder.text_projection.weight".into(), &[4, 8], 0.);
+    write_checkpoint(&path, &cfg, &tensors, true);
+    let model = import_sam3_text_prompted_image_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.image_shape, [1, 3, 3]);
+    assert_eq!(model.max_sequence_length, 3);
+    assert!(
+        model
+            .weights
+            .named_initializer("vision_encoder.neck.fpn_layers.0.proj1.weight")
+            .is_some()
+    );
+    assert!(
+        model
+            .weights
+            .named_initializer("vision_encoder.neck.fpn_layers.1.proj1.weight")
+            .is_none()
+    );
+    let img = Tensor::from_f32(&[1, 1, 3, 3], &[0.; 9]).unwrap();
+    let ids = Tensor::from_i64(&[1, 2], &[1, 2]).unwrap();
+    let mask = Tensor::from_i64(&[1, 2], &[1, 0]).unwrap();
+    let out = session(model.graph, model.weights, "none")
+        .run(&[
+            ("pixel_values", &img),
+            ("input_ids", &ids),
+            ("attention_mask", &mask),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 2, 3, 3]);
+    near(&out[0].to_vec_f32(), &[4.; 18], "text-image composed masks");
+    near(
+        &out[2].to_vec_f32(),
+        &[8f32.sqrt(); 2],
+        "text-image composed logits",
+    );
 }
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {

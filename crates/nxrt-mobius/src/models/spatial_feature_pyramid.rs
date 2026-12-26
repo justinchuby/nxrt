@@ -105,6 +105,24 @@ pub fn build(
     width: usize,
     limits: Limits,
 ) -> Result<Graph> {
+    let mut graph = GraphBuilder::new(limits);
+    let pixels = tower.input(&mut graph)?;
+    let (hidden, pyramid) = forward(&mut graph.ops(), tower, levels, width, &pixels)?;
+    graph.output("last_hidden_state", &hidden)?;
+    for (i, (feature, position)) in pyramid.into_iter().enumerate() {
+        graph.output(&format!("fpn_hidden_states.{i}"), &feature)?;
+        graph.output(&format!("fpn_position_encoding.{i}"), &position)?;
+    }
+    graph.finish()
+}
+
+pub(super) fn forward(
+    op: &mut OpBuilder<'_>,
+    tower: &TiledPatchTransformer,
+    levels: &[PyramidLevel],
+    width: usize,
+    pixels: &Value,
+) -> Result<(Value, Vec<(Value, Value)>)> {
     let [_, h, w] = tower.stem.image;
     let p = tower.stem.patch.get();
     if h != w || width == 0 || !width.is_multiple_of(4) || levels.is_empty() {
@@ -114,23 +132,21 @@ pub fn build(
     }
     let side = h / p;
     let side_i64 = dim(side)?;
-    let mut graph = GraphBuilder::new(limits);
-    let pixels = tower.input(&mut graph)?;
-    let mut op = graph.ops();
-    let hidden = tower.forward(&mut op, &pixels)?;
+    let hidden = tower.forward(op, pixels)?;
     let spatial = op.transpose(&hidden, &[0, 2, 1])?;
     let spatial = op.reshape_to(&spatial, &[0, 0, side_i64, side_i64])?;
-    graph.output("last_hidden_state", &hidden)?;
-    for (i, level) in levels.iter().enumerate() {
-        let (feature, position) = graph.ops().with_scope(format!("pyramid/{i}"), |op| {
-            let (feature, side) = level.forward(op, &spatial, side)?;
-            let position = positions(op, &feature, side, width)?;
-            Ok((feature, position))
-        })?;
-        graph.output(&format!("fpn_hidden_states.{i}"), &feature)?;
-        graph.output(&format!("fpn_position_encoding.{i}"), &position)?;
-    }
-    graph.finish()
+    let pyramid = levels
+        .iter()
+        .enumerate()
+        .map(|(i, level)| {
+            op.with_scope(format!("pyramid/{i}"), |op| {
+                let (feature, side) = level.forward(op, &spatial, side)?;
+                let position = positions(op, &feature, side, width)?;
+                Ok((feature, position))
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok((hidden, pyramid))
 }
 
 fn positions(op: &mut OpBuilder<'_>, feature: &Value, side: usize, width: usize) -> Result<Value> {
