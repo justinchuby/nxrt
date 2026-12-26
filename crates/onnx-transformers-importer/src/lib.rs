@@ -305,6 +305,7 @@ pub use vision::qwen4_vision::{
     import_qwen4_vision_checkpoint,
 };
 pub use vision::sam3::import_sam3_tracker_frame_readout_checkpoint;
+pub use vision::sam3::import_sam3_tracker_frame_writer_checkpoint;
 pub use vision::sam3::prepare_sam3_video_memory_masks;
 pub use vision::sam3::{
     ImportedSam3BoxEmbedding, ImportedSam3Vision, ImportedSam3Vit, ImportedSam3VitPatchStem,

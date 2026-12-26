@@ -756,7 +756,8 @@ positions. The caller owns slot allocation and publication.
 Use `import_sam3_tracker_frame_reader_checkpoint` with the same bundle
 owner and capacity to read a committed version before decoding the next
 frame. The reader takes only the selection inputs and produces no state
-successor; pass the newly encoded entry to the writer after inference.
+successor. After inference, use `import_sam3_tracker_frame_writer_checkpoint`
+to replace one slot and return a successor without read inputs or weights.
 `import_sam3_tracker_video_masks_checkpoint` decodes prepared
 memory-conditioned image features using the video checkpoint's own mask
 decoder and raw skip maps. Pass `None` for propagation without new prompts.

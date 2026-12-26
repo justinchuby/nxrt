@@ -55,7 +55,7 @@ pub use video_occlusion::{
 mod video_update;
 pub use tracker_frame_bank::{
     ImportedSam3TrackerFrameBank, import_sam3_tracker_frame_bank_checkpoint,
-    import_sam3_tracker_frame_reader_checkpoint,
+    import_sam3_tracker_frame_reader_checkpoint, import_sam3_tracker_frame_writer_checkpoint,
 };
 pub use tracker_frame_selection::{
     Sam3TrackerFrameSelection, Sam3TrackerFrameSelector, Sam3TrackerStoredFrame,
