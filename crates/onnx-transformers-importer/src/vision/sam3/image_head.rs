@@ -1,13 +1,15 @@
-use super::{detr_decoder, detr_encoder, geometry, mask, pyramid, scoring};
+use super::{ImageFamily, detr_decoder, detr_encoder, geometry, mask, pyramid, scoring};
 use crate::{
     ComponentArtifact, ImportOptions, bind_component, encoder::clip_text::bind_sam3_prompt,
-    open_checkpoint_weights, resolver::checkpoint_identity, vision::vision_config,
+    encoder::sam3_lite_text::bind_lite_text_prompt, open_checkpoint_weights, vision::vision_config,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::Graph;
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::prompted_image_head::{GeometricPrompts, PromptedImageHead};
+use nxrt_mobius::models::prompted_image_head::{
+    GeometricPrompts, ImageTextAttention, PromptedImageHead,
+};
 use std::{path::Path, sync::Arc};
 
 pub struct ImportedSam3ImageHead {
@@ -28,10 +30,7 @@ pub fn import_sam3_image_head_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedSam3ImageHead> {
     let bytes = vision_config(directory, options)?;
-    ensure!(
-        checkpoint_identity(&bytes)?.model_type == "sam3",
-        "SAM3 image head requires a full built-in Sam3Model checkpoint"
-    );
+    ImageFamily::read(&bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let component = bind_head(&bytes, &source)?;
     let graph = component
@@ -56,7 +55,10 @@ pub struct ImportedSam3TextPromptedImage {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
     pub image_shape: [usize; 3],
-    pub max_sequence_length: usize,
+    /// Learned position table length; only fixed-position CLIP uses it as a limit.
+    pub position_rows: usize,
+    /// Maximum text length for fixed-position towers; `None` for interpolation.
+    pub max_sequence_length: Option<usize>,
     pub vocab_size: usize,
     pub num_queries: usize,
 }
@@ -91,41 +93,75 @@ fn import_image(
     boxes: bool,
 ) -> Result<ImportedSam3TextPromptedImage> {
     let bytes = vision_config(directory, options)?;
-    ensure!(
-        checkpoint_identity(&bytes)?.model_type == "sam3",
-        "SAM3 text-prompted images require a full built-in Sam3Model checkpoint"
-    );
+    let family = ImageFamily::read(&bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let component = bind_head(&bytes, &source)?;
     let pyramid = pyramid::PyramidConfig::read(&bytes)?.bind(&source)?;
-    let text = bind_sam3_prompt(&bytes, &source)?;
+    let clip;
+    let lite;
+    let (prompt, attention, projection_width, vocab_size, position_rows, max_sequence_length) =
+        match family {
+            ImageFamily::Standard => {
+                clip = bind_sam3_prompt(&bytes, &source)?;
+                (
+                    (&clip.sequence, &clip.stack, &clip.projector),
+                    ImageTextAttention::Causal,
+                    clip.projection_width,
+                    clip.vocab,
+                    clip.positions,
+                    Some(clip.positions),
+                )
+            }
+            ImageFamily::LiteText => {
+                lite = bind_lite_text_prompt(&bytes, &source)?;
+                let projector = lite
+                    .prompt_projection
+                    .as_ref()
+                    .context("SAM3 LiteText image requires the parent text projection")?;
+                (
+                    (&lite.sequence, &lite.stack, projector),
+                    ImageTextAttention::Bidirectional(lite.mixers.as_ref()),
+                    lite.projection_width,
+                    lite.vocab,
+                    lite.rows,
+                    None,
+                )
+            }
+        };
     ensure!(
-        text.projection_width == component.encoder.width.get(),
+        projection_width == component.encoder.width.get(),
         "SAM3 projected prompt width {} differs from DETR hidden width {}; restore matching text and detector weights",
-        text.projection_width,
+        projection_width,
         component.encoder.width
     );
     let vision = (&pyramid.tower, pyramid.levels.as_slice(), pyramid.width);
-    let prompt = (&text.sequence, &text.stack, &text.projector);
-    let (graph, name) = if boxes {
+    let geometry = if boxes {
         let config = geometry::read_geometry(&bytes)?;
-        let geometry = GeometricPrompts {
+        Some(GeometricPrompts {
             embedding: config.bind_embedding(&source)?,
             encoder: config.bind_encoder(&source)?,
-        };
-        (
-            component
-                .build_text_and_box_prompted(vision, prompt, &geometry, options.graph_limits)
-                .context("compose SAM3 image segmentation with text and box prompts")?,
-            "sam3_text_and_box_prompted_image",
-        )
+        })
     } else {
-        (
-            component
-                .build_text_prompted(vision, prompt, options.graph_limits)
-                .context("compose SAM3 image segmentation with text prompts")?,
-            "sam3_text_prompted_image",
+        None
+    };
+    let graph = component
+        .build_image(
+            vision,
+            prompt,
+            attention,
+            geometry.as_ref(),
+            options.graph_limits,
         )
+        .with_context(|| {
+            format!(
+                "compose {} image segmentation (box prompts: {boxes})",
+                family.architecture()
+            )
+        })?;
+    let name = if boxes {
+        "sam3_text_and_box_prompted_image"
+    } else {
+        "sam3_text_prompted_image"
     };
     let (artifact, weights) = bind_component(
         name,
@@ -137,8 +173,9 @@ fn import_image(
         graph: artifact.into_parts().0,
         weights,
         image_shape: pyramid.tower.stem.image,
-        max_sequence_length: text.positions,
-        vocab_size: text.vocab,
+        position_rows,
+        max_sequence_length,
+        vocab_size,
         num_queries: component.decoder.queries.get(),
     })
 }

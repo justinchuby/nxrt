@@ -701,10 +701,13 @@ Outputs are raw final-layer `pred_masks`, normalized corner-form
 Image, text, and box prompt preparation remain separate.
 
 For text-only prompts, `import_sam3_text_prompted_image_checkpoint` runs the
-complete `Sam3Model` image graph from prepared NCHW `pixel_values`, Int64
+`Sam3Model` or `Sam3LiteTextModel` image graph from prepared NCHW `pixel_values`, Int64
 `input_ids`, and binary Int64 `attention_mask`. It returns the same five
 raw image-head outputs. Image preprocessing, tokenization, box prompts,
 and mask postprocessing are not part of this graph.
+The result reports `position_rows` for both families. `max_sequence_length`
+is set only for CLIP; LiteText interpolates positions to the input length
+and runs its configured RepMixer blocks.
 
 For combined prompts, `import_sam3_text_and_box_prompted_image_checkpoint`
 also takes Float32 `input_boxes` of shape `[batch, boxes, 4]` in normalized

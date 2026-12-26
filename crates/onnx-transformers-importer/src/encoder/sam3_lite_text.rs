@@ -6,8 +6,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+use nxrt_mobius::component::LinearWeights;
 use nxrt_mobius::models::{
     absolute_seq2seq::TextReadout,
     text_repmixer::{TextMixerBatchNorm, TextMixerEdges, TextRepMixer},
@@ -26,8 +27,8 @@ const ENTRY: &str = "import_sam3_lite_text_encoder_checkpoint";
 const TEXT_TYPE: &str = "sam3_lite_text_text_model";
 pub(crate) const TEXT: FamilyRegistration =
     FamilyRegistration::new(TEXT_TYPE).with_explicit_component(ENTRY);
-pub(crate) const IMAGE: FamilyRegistration =
-    FamilyRegistration::new("sam3_lite_text").with_explicit_component(ENTRY);
+pub(crate) const IMAGE: FamilyRegistration = FamilyRegistration::new("sam3_lite_text")
+    .with_explicit_component("import_sam3_text_prompted_image_checkpoint");
 
 #[derive(Deserialize)]
 struct Header {
@@ -151,155 +152,18 @@ fn import_text(
         "SAM3 LiteText interpolates positions to the input length; omit context_limit for this stateless encoder"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let root: CheckpointConfig =
-        serde_json::from_slice(&bytes).context("read SAM3 LiteText checkpoint config")?;
-    let prompt_width = if prompt {
-        ensure!(
-            root.header.model_type.as_deref() == Some("sam3_lite_text"),
-            "SAM3 LiteText prompt projection requires the full Sam3LiteTextModel checkpoint, not the standalone text encoder"
-        );
-        Some(
-            root.detr_encoder_config
-                .and_then(|config| config.hidden_size)
-                .unwrap_or(256),
-        )
-    } else {
-        None
-    };
-    let (config, prefix): (TextConfig, _) = match root.header.model_type.as_deref() {
-        Some(TEXT_TYPE) => {
-            root.header.check(TEXT_TYPE, "Sam3LiteTextTextModel")?;
-            ensure!(
-                root.text_config.is_none(),
-                "standalone SAM3 LiteText must declare text fields at the root, without nested text_config"
-            );
-            (
-                serde_json::from_slice(&bytes)
-                    .context("read standalone SAM3 LiteText dimensions")?,
-                "",
-            )
-        }
-        Some("sam3_lite_text") => {
-            root.header.check("sam3_lite_text", "Sam3LiteTextModel")?;
-            (root.text_config.unwrap_or_default(), "text_encoder.")
-        }
-        other => anyhow::bail!("model_type={other:?} is not a built-in SAM3 LiteText checkpoint"),
-    };
-    if let Some(header) = &config.header {
-        header.check(TEXT_TYPE, "Sam3LiteTextTextModel")?;
-    }
-    let kernel = config.repmixer_kernel_size;
-    ensure!(
-        !config.use_repmixer_blocks || (kernel % 2 == 1 && i64::try_from(kernel).is_ok()),
-        "SAM3 LiteText repmixer_kernel_size={kernel} must be an odd ONNX Int64 value to preserve token length"
-    );
-    let hidden = config.hidden_size;
-    let heads = config.num_attention_heads;
-    let rows = config.max_position_embeddings;
-    let projection_width = prompt_width.unwrap_or(config.projection_dim);
-    let vocab = config.vocab_size;
-    ensure!(
-        heads > 0
-            && hidden > 0
-            && hidden.is_multiple_of(heads)
-            && (1..=512).contains(&config.num_hidden_layers)
-            && [
-                hidden,
-                rows,
-                projection_width,
-                config.projection_dim,
-                vocab,
-                config.intermediate_size
-            ]
-            .into_iter()
-            .all(|size| size > 0 && i64::try_from(size).is_ok())
-            && config.layer_norm_eps.is_finite()
-            && config.layer_norm_eps > 0.,
-        "invalid SAM3 LiteText dimensions or norm epsilon; use positive original tensor widths and positions, 1..=512 layers, and hidden_size divisible by num_attention_heads"
-    );
-    let activation = match config.hidden_act.as_str() {
-        "gelu" => Activation::GeluErf,
-        "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
-        "quick_gelu" => Activation::QuickGelu,
-        "relu" => Activation::Relu,
-        "silu" => Activation::Silu,
-        other => anyhow::bail!(
-            "unsupported SAM3 LiteText hidden_act={other:?}; use the original supported activation"
-        ),
-    };
+    let profile = TextProfile::read(&bytes, prompt)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let name = |role: &str| format!("{prefix}{role}");
-    let mut roles = Roles::new(&source, &name(TOKENS), Some(DataType::Float32))?;
-    let input = TokenInput {
-        embedding: roles.take(&name(TOKENS), &[vocab, hidden])?,
-        positions: AbsolutePositions::Interpolated {
-            weight: roles.take(
-                &name("embeddings.position_embedding.position_embedding"),
-                &[1, 1, rows, hidden],
-            )?,
-        },
-        embedding_norm: None,
-        heads,
-        stack_norm: StackNormalization::PreResidual {
-            output: norm(&mut roles, &name("final_layer_norm"), hidden)?,
-        },
-    };
-    let layer_count = config.num_hidden_layers;
-    let (layers, mixers) = if config.use_repmixer_blocks {
-        let last = layer_count - 1;
-        let first = bind_mixer(&mut roles, &name("layers.0"), &config, activation)?;
-        let last_mixer = (last != 0)
-            .then(|| {
-                bind_mixer(
-                    &mut roles,
-                    &name(&format!("layers.{last}")),
-                    &config,
-                    activation,
-                )
-            })
-            .transpose()?;
-        (
-            1..last.max(1),
-            Some(TextMixerEdges {
-                first,
-                last: last_mixer,
-            }),
-        )
-    } else {
-        (0..layer_count, None)
-    };
-    let layers = bind_pre_norm_layers_at(
-        &mut roles,
-        &name("layers"),
-        layers,
-        hidden,
-        config.intermediate_size,
-    )?;
-    let pooled_projection =
-        roles.linear(&name("projection"), config.projection_dim, hidden, false)?;
-    let prompt_projection = prompt_width
-        .map(|width| roles.linear("text_projection", width, hidden, true))
-        .transpose()?;
-    if let Some(key) = roles.source.keys().find(|key| key.starts_with(prefix)) {
-        anyhow::bail!(
-            "unexpected SAM3 LiteText text tensor {key:?}; restore the weights matching the original text config"
-        );
-    }
-    let sequence = AbsoluteSequence {
-        hidden,
-        embedding_scale: 1.,
-        norm_epsilon: config.layer_norm_eps,
-        activation,
-        tensors: roles.bindings,
-    };
-    let readout = prompt_projection.as_ref().map_or(
-        TextReadout::Pooled(TokenPool::GreatestTokenId, &pooled_projection),
+    let text = profile.bind(&source)?;
+    let readout = text.prompt_projection.as_ref().map_or(
+        TextReadout::Pooled(TokenPool::GreatestTokenId, &text.pooled_projection),
         TextReadout::PerToken,
     );
-    let graph = sequence
+    let graph = text
+        .sequence
         .build_bidirectional_text(
-            &EncoderStack { input, layers },
-            mixers.as_ref(),
+            &text.stack,
+            text.mixers.as_ref(),
             readout,
             options.graph_limits,
         )
@@ -317,10 +181,211 @@ fn import_text(
     Ok(ImportedSam3LiteTextEncoder {
         graph: artifact.into_parts().0,
         weights,
-        vocab_size: vocab,
-        position_rows: rows,
-        projection_width,
+        vocab_size: text.vocab,
+        position_rows: text.rows,
+        projection_width: text.projection_width,
     })
+}
+
+pub(crate) struct LiteText {
+    pub sequence: AbsoluteSequence,
+    pub stack: EncoderStack,
+    pub mixers: Option<TextMixerEdges>,
+    pub prompt_projection: Option<LinearWeights>,
+    pooled_projection: LinearWeights,
+    pub vocab: usize,
+    pub rows: usize,
+    pub projection_width: usize,
+}
+
+pub(crate) fn bind_lite_text_prompt(
+    bytes: &[u8],
+    source: &AdmittedSafeTensors,
+) -> Result<LiteText> {
+    TextProfile::read(bytes, true)?.bind(source)
+}
+
+struct TextProfile {
+    config: TextConfig,
+    prefix: &'static str,
+    prompt_width: Option<usize>,
+    activation: Activation,
+}
+
+impl TextProfile {
+    fn read(bytes: &[u8], prompt: bool) -> Result<Self> {
+        let root: CheckpointConfig =
+            serde_json::from_slice(bytes).context("read SAM3 LiteText checkpoint config")?;
+        let prompt_width = if prompt {
+            ensure!(
+                root.header.model_type.as_deref() == Some("sam3_lite_text"),
+                "SAM3 LiteText prompt projection requires the full Sam3LiteTextModel checkpoint, not the standalone text encoder"
+            );
+            Some(
+                root.detr_encoder_config
+                    .and_then(|config| config.hidden_size)
+                    .unwrap_or(256),
+            )
+        } else {
+            None
+        };
+        let (config, prefix): (TextConfig, _) = match root.header.model_type.as_deref() {
+            Some(TEXT_TYPE) => {
+                root.header.check(TEXT_TYPE, "Sam3LiteTextTextModel")?;
+                ensure!(
+                    root.text_config.is_none(),
+                    "standalone SAM3 LiteText must declare text fields at the root, without nested text_config"
+                );
+                (
+                    serde_json::from_slice(bytes)
+                        .context("read standalone SAM3 LiteText dimensions")?,
+                    "",
+                )
+            }
+            Some("sam3_lite_text") => {
+                root.header.check("sam3_lite_text", "Sam3LiteTextModel")?;
+                (root.text_config.unwrap_or_default(), "text_encoder.")
+            }
+            other => {
+                anyhow::bail!("model_type={other:?} is not a built-in SAM3 LiteText checkpoint")
+            }
+        };
+        if let Some(header) = &config.header {
+            header.check(TEXT_TYPE, "Sam3LiteTextTextModel")?;
+        }
+        let kernel = config.repmixer_kernel_size;
+        ensure!(
+            !config.use_repmixer_blocks || (kernel % 2 == 1 && i64::try_from(kernel).is_ok()),
+            "SAM3 LiteText repmixer_kernel_size={kernel} must be an odd ONNX Int64 value to preserve token length"
+        );
+        let hidden = config.hidden_size;
+        let heads = config.num_attention_heads;
+        let rows = config.max_position_embeddings;
+        let projection_width = prompt_width.unwrap_or(config.projection_dim);
+        let vocab = config.vocab_size;
+        ensure!(
+            heads > 0
+                && hidden > 0
+                && hidden.is_multiple_of(heads)
+                && (1..=512).contains(&config.num_hidden_layers)
+                && [
+                    hidden,
+                    rows,
+                    projection_width,
+                    config.projection_dim,
+                    vocab,
+                    config.intermediate_size
+                ]
+                .into_iter()
+                .all(|size| size > 0 && i64::try_from(size).is_ok())
+                && config.layer_norm_eps.is_finite()
+                && config.layer_norm_eps > 0.,
+            "invalid SAM3 LiteText dimensions or norm epsilon; use positive original tensor widths and positions, 1..=512 layers, and hidden_size divisible by num_attention_heads"
+        );
+        let activation = match config.hidden_act.as_str() {
+            "gelu" => Activation::GeluErf,
+            "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
+            "quick_gelu" => Activation::QuickGelu,
+            "relu" => Activation::Relu,
+            "silu" => Activation::Silu,
+            other => anyhow::bail!(
+                "unsupported SAM3 LiteText hidden_act={other:?}; use the original supported activation"
+            ),
+        };
+        Ok(Self {
+            config,
+            prefix,
+            prompt_width,
+            activation,
+        })
+    }
+
+    fn bind(self, source: &AdmittedSafeTensors) -> Result<LiteText> {
+        let Self {
+            config,
+            prefix,
+            prompt_width,
+            activation,
+        } = self;
+        let hidden = config.hidden_size;
+        let heads = config.num_attention_heads;
+        let rows = config.max_position_embeddings;
+        let vocab = config.vocab_size;
+        let name = |role: &str| format!("{prefix}{role}");
+        let mut roles = Roles::new(source, &name(TOKENS), Some(DataType::Float32))?;
+        let input = TokenInput {
+            embedding: roles.take(&name(TOKENS), &[vocab, hidden])?,
+            positions: AbsolutePositions::Interpolated {
+                weight: roles.take(
+                    &name("embeddings.position_embedding.position_embedding"),
+                    &[1, 1, rows, hidden],
+                )?,
+            },
+            embedding_norm: None,
+            heads,
+            stack_norm: StackNormalization::PreResidual {
+                output: norm(&mut roles, &name("final_layer_norm"), hidden)?,
+            },
+        };
+        let layer_count = config.num_hidden_layers;
+        let (layers, mixers) = if config.use_repmixer_blocks {
+            let last = layer_count - 1;
+            let first = bind_mixer(&mut roles, &name("layers.0"), &config, activation)?;
+            let last_mixer = (last != 0)
+                .then(|| {
+                    bind_mixer(
+                        &mut roles,
+                        &name(&format!("layers.{last}")),
+                        &config,
+                        activation,
+                    )
+                })
+                .transpose()?;
+            (
+                1..last.max(1),
+                Some(TextMixerEdges {
+                    first,
+                    last: last_mixer,
+                }),
+            )
+        } else {
+            (0..layer_count, None)
+        };
+        let layers = bind_pre_norm_layers_at(
+            &mut roles,
+            &name("layers"),
+            layers,
+            hidden,
+            config.intermediate_size,
+        )?;
+        let pooled_projection =
+            roles.linear(&name("projection"), config.projection_dim, hidden, false)?;
+        let prompt_projection = prompt_width
+            .map(|width| roles.linear("text_projection", width, hidden, true))
+            .transpose()?;
+        if let Some(key) = roles.source.keys().find(|key| key.starts_with(prefix)) {
+            anyhow::bail!(
+                "unexpected SAM3 LiteText text tensor {key:?}; restore the weights matching the original text config"
+            );
+        }
+        let sequence = AbsoluteSequence {
+            hidden,
+            embedding_scale: 1.,
+            norm_epsilon: config.layer_norm_eps,
+            activation,
+            tensors: roles.bindings,
+        };
+        Ok(LiteText {
+            sequence,
+            stack: EncoderStack { input, layers },
+            mixers,
+            prompt_projection,
+            pooled_projection,
+            vocab,
+            rows,
+            projection_width: prompt_width.unwrap_or(config.projection_dim),
+        })
+    }
 }
 
 fn bind_mixer(

@@ -1,13 +1,14 @@
 //! Compose the detector and mask readouts over prepared vision and prompts.
 
 use super::{
-    absolute_seq2seq::{AbsoluteSequence, EncoderStack, unsqueeze},
+    absolute_seq2seq::{AbsoluteSequence, EncoderStack, TextReadout, unsqueeze},
     box_prompt_embedding::BoxPromptEmbedding,
     prompt_pixel_decoder::PromptPixelDecoder,
     prompt_query_scoring::PromptQueryScoring,
     spatial_feature_pyramid::{self, PyramidLevel},
     spatial_prompt_encoder::{PromptConditionedVisionEncoder, SpatialPromptEncoder},
     spatial_query_decoder::SpatialQueryDecoder,
+    text_repmixer::TextMixerEdges,
     tiled_patch_transformer::TiledPatchTransformer,
 };
 use crate::{
@@ -27,6 +28,11 @@ pub struct PromptedImageHead {
 pub struct GeometricPrompts {
     pub embedding: BoxPromptEmbedding,
     pub encoder: SpatialPromptEncoder,
+}
+
+pub enum ImageTextAttention<'a> {
+    Causal,
+    Bidirectional(Option<&'a TextMixerEdges>),
 }
 
 impl PromptedImageHead {
@@ -63,7 +69,7 @@ impl PromptedImageHead {
         text: (&AbsoluteSequence, &EncoderStack, &LinearWeights),
         limits: Limits,
     ) -> Result<Graph> {
-        self.build_image(vision, text, None, limits)
+        self.build_image(vision, text, ImageTextAttention::Causal, None, limits)
     }
 
     /// Compose pixels, causal text, and a nonempty right-padded box input.
@@ -74,13 +80,20 @@ impl PromptedImageHead {
         geometry: &GeometricPrompts,
         limits: Limits,
     ) -> Result<Graph> {
-        self.build_image(vision, text, Some(geometry), limits)
+        self.build_image(
+            vision,
+            text,
+            ImageTextAttention::Causal,
+            Some(geometry),
+            limits,
+        )
     }
 
-    fn build_image(
+    pub fn build_image(
         &self,
         vision: (&TiledPatchTransformer, &[PyramidLevel], usize),
         text: (&AbsoluteSequence, &EncoderStack, &LinearWeights),
+        attention: ImageTextAttention<'_>,
         geometry: Option<&GeometricPrompts>,
         limits: Limits,
     ) -> Result<Graph> {
@@ -95,7 +108,17 @@ impl PromptedImageHead {
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("text_prompted_image");
         let pixels = tower.input(&mut graph)?;
-        let [_, prompt, mask] = text.0.causal_projected_text(&mut graph, text.1, text.2)?;
+        let [_, prompt, mask] = match attention {
+            ImageTextAttention::Causal => {
+                text.0.causal_projected_text(&mut graph, text.1, text.2)?
+            }
+            ImageTextAttention::Bidirectional(mixers) => text.0.bidirectional_text(
+                &mut graph,
+                text.1,
+                mixers,
+                TextReadout::PerToken(text.2),
+            )?,
+        };
         let box_inputs = if let Some(geometry) = geometry {
             if geometry.embedding.width != width || geometry.encoder.width.get() != width {
                 return Err(MobiusError::InvalidArgument(

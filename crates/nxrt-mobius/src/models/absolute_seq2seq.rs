@@ -295,7 +295,20 @@ impl AbsoluteSequence {
     ) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("bidirectional_text");
-        let (ids, mut hidden, bias, _) = self.token_features(&mut graph, &encoder.input, false)?;
+        let [hidden, output, _] = self.bidirectional_text(&mut graph, encoder, mixers, readout)?;
+        graph.output("last_hidden_state", &hidden)?;
+        graph.output("pooler_output", &output)?;
+        graph.finish()
+    }
+
+    pub(super) fn bidirectional_text(
+        &self,
+        graph: &mut GraphBuilder,
+        encoder: &EncoderStack,
+        mixers: Option<&TextMixerEdges>,
+        readout: TextReadout<'_>,
+    ) -> Result<[Value; 3]> {
+        let (ids, mut hidden, bias, mask) = self.token_features(graph, &encoder.input, false)?;
         let mut op = graph.ops();
         if let Some(mixers) = mixers {
             hidden = op.with_scope("first_mixer", |op| mixers.first.forward(op, hidden))?;
@@ -324,9 +337,7 @@ impl AbsoluteSequence {
                 self.linear(projection)?.forward(&mut op, hidden.clone())?
             }
         };
-        graph.output("last_hidden_state", &hidden)?;
-        graph.output("pooler_output", &output)?;
-        graph.finish()
+        Ok([hidden, output, mask])
     }
 
     fn pool_text(

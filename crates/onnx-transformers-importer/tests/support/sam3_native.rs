@@ -1147,7 +1147,8 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(model.image_shape, [1, 3, 3]);
-    assert_eq!(model.max_sequence_length, 3);
+    assert_eq!(model.max_sequence_length, Some(3));
+    assert_eq!(model.position_rows, 3);
     assert!(
         model
             .weights
@@ -1245,6 +1246,64 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
             &combined.to_vec_f32(),
             &text_only.to_vec_f32(),
             "zero geometry preserves image head outputs",
+        );
+    }
+    cfg["model_type"] = json!("sam3_lite_text");
+    cfg["architectures"] = json!(["Sam3LiteTextModel"]);
+    for (section, model_type) in [
+        ("detr_encoder_config", "sam3_lite_text_detr_encoder"),
+        ("detr_decoder_config", "sam3_lite_text_detr_decoder"),
+        ("geometry_encoder_config", "sam3_lite_text_geometry_encoder"),
+        ("mask_decoder_config", "sam3_lite_text_mask_decoder"),
+    ] {
+        cfg[section]["model_type"] = json!(model_type);
+    }
+    cfg["text_config"]["model_type"] = json!("sam3_lite_text_text_model");
+    cfg["text_config"]["use_repmixer_blocks"] = json!(false);
+    for tensor in &mut tensors {
+        if let Some(role) = tensor.name.strip_prefix("text_encoder.text_model.") {
+            tensor.name = match role {
+                "embeddings.position_embedding.weight" => {
+                    tensor.shape = vec![1, 1, 3, 8];
+                    "text_encoder.embeddings.position_embedding.position_embedding".into()
+                }
+                _ => format!(
+                    "text_encoder.{}",
+                    role.strip_prefix("encoder.").unwrap_or(role)
+                ),
+            };
+        } else if tensor.name == "text_encoder.text_projection.weight" {
+            tensor.name = "text_encoder.projection.weight".into();
+        }
+    }
+    let path = root.join("lite-image");
+    fs::create_dir(&path).unwrap();
+    write_checkpoint(&path, &cfg, &tensors, true);
+    let model = import_sam3_text_and_box_prompted_image_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.max_sequence_length, None);
+    assert_eq!(model.position_rows, 3);
+    let ids = Tensor::from_i64(&[1, 4], &[0, 1, 2, 0]).unwrap();
+    let mask = Tensor::from_i64(&[1, 4], &[1, 1, 1, 0]).unwrap();
+    let lite = session(model.graph, model.weights, "none")
+        .run(&[
+            ("pixel_values", &img),
+            ("input_ids", &ids),
+            ("attention_mask", &mask),
+            ("input_boxes", &boxes),
+            ("input_boxes_labels", &labels),
+        ])
+        .unwrap();
+    for (standard, lite) in out.iter().zip(lite) {
+        assert_eq!(lite.shape, standard.shape);
+        near(
+            &lite.to_vec_f32(),
+            &standard.to_vec_f32(),
+            "LiteText mixed image readout",
         );
     }
 }
