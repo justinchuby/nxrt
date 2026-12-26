@@ -15,7 +15,7 @@ use nxrt_mobius::models::{
     normalized_qkv::{NormalizedQkv, SplitRotary},
     ordered_experts::OrderedExperts,
     rms_lm_readout::build_rms_lm_readout,
-    rounded_causal_attention::RoundedCausalAttention,
+    rounded_causal_attention::{OffsetRmsDenseBlock, RoundedCausalAttention},
 };
 use nxrt_mobius::nn::{Linear, build_corrected_sigmoid_router};
 use serde::Deserialize;
@@ -372,6 +372,27 @@ pub fn import_step3p7_attention_checkpoint(
     options: ImportOptions,
     layer: usize,
 ) -> Result<(crate::ComponentArtifact, Arc<WeightStore>)> {
+    import_attention_or_dense_block(directory, admission, options, layer, false)
+}
+
+/// Import one non-routed decoder layer, including norms, residuals and KV feedback.
+/// Feed pre-layer `hidden_states` in checkpoint dtype, `position_ids`, and prior KV.
+pub fn import_step3p7_dense_block_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+) -> Result<(crate::ComponentArtifact, Arc<WeightStore>)> {
+    import_attention_or_dense_block(directory, admission, options, layer, true)
+}
+
+fn import_attention_or_dense_block(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+    dense: bool,
+) -> Result<(crate::ComponentArtifact, Arc<WeightStore>)> {
     let cfg = Config::read(directory)?;
     let text = &cfg.text_config;
     let hidden = text.geometry()?.1;
@@ -382,11 +403,23 @@ pub fn import_step3p7_attention_checkpoint(
         "Step3.7 attention requires use_head_wise_attn_gate=true"
     );
     let prefix = format!("model.layers.{layer}.self_attn.");
-    let names: Vec<_> = QKV_KEYS
+    let mut names: Vec<_> = QKV_KEYS
         .into_iter()
         .chain(READOUT_KEYS)
         .map(|key| format!("{prefix}{key}"))
         .collect();
+    let ffn = dense.then(|| text.ffn_geometry(layer)).transpose()?;
+    let parent = format!("model.layers.{layer}.");
+    let attn_norm = format!("{parent}input_layernorm.weight");
+    let ffn_norm = format!("{parent}post_attention_layernorm.weight");
+    if let Some((_, _, routed)) = ffn {
+        ensure!(
+            !routed,
+            "Step3.7 layer {layer} uses routed experts; dense block import requires a non-MoE layer"
+        );
+        names.extend(FFN_KEYS.map(|key| format!("{parent}mlp.{key}")));
+        names.extend([attn_norm.clone(), ffn_norm.clone()]);
+    }
     let source = open_text_shards(
         directory,
         &names.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -404,11 +437,35 @@ pub fn import_step3p7_attention_checkpoint(
     )?;
     let readout = bind_attention_readout(&mut roles, hidden, heads, width)?;
     let rotary = text.rotary(layer, width, local.is_some())?;
-    let artifact = text
-        .attention_context([heads, kv, width], local.is_some(), dtype, options)?
-        .build_projected(&qkv, &rotary, &readout, layer, options.graph_limits)
-        .context("build Step3.7 composed gated attention with append KV feedback")?;
-    bind_component("step3p7_attention", artifact, &source, admission)
+    let attention = text.attention_context([heads, kv, width], local.is_some(), dtype, options)?;
+    let (artifact, name) = if let Some((inner, clip, _)) = ffn {
+        let mlp_prefix = format!("{parent}mlp.");
+        let mut mlp_roles = Roles::in_namespace(&source, &mlp_prefix, FFN_KEYS[0], Some(dtype))?;
+        let ffn = bind_ffn(&mut mlp_roles, hidden, inner, clip)?;
+        let mut scales =
+            Roles::in_namespace(&source, &parent, "input_layernorm.weight", Some(dtype))?;
+        let block = OffsetRmsDenseBlock {
+            attention_norm: scales.take_parameter("input_layernorm.weight", &[hidden])?,
+            ffn_norm: scales.take_parameter("post_attention_layernorm.weight", &[hidden])?,
+            epsilon: text.rms_norm_eps.unwrap_or(1e-5),
+            scale_offset: 1.,
+            ffn: &ffn,
+        };
+        (
+            attention
+                .build_dense_block(&qkv, &rotary, &readout, block, layer, options.graph_limits)
+                .context("build Step3.7 dense decoder block with append KV feedback")?,
+            "step3p7_dense_block",
+        )
+    } else {
+        (
+            attention
+                .build_projected(&qkv, &rotary, &readout, layer, options.graph_limits)
+                .context("build Step3.7 composed gated attention with append KV feedback")?,
+            "step3p7_attention",
+        )
+    };
+    bind_component(name, artifact, &source, admission)
 }
 
 impl Text {
@@ -572,49 +629,18 @@ pub fn import_step3p7_feed_forward_checkpoint(
     let cfg = Config::read(directory)?;
     let text = &cfg.text_config;
     let hidden = text.geometry()?.1;
-    let (depth, shared_expert) = text.routed_layer(layer)?;
-    let inner = if shared_expert {
-        text.share_expert_dim
-    } else {
-        text.intermediate_size
-    }
-    .filter(|n| i64::try_from(n.get()).is_ok())
-    .context("Step3.7 feed-forward needs the original Int64 share_expert_dim or intermediate_size")?
-    .get();
-    let limit = match text.swiglu_limits_shared.as_deref() {
-        None | Some([]) => None,
-        Some(limits) => {
-            ensure!(
-                limits.len() == depth && limits.iter().flatten().all(|x| x.is_finite() && *x >= 0.),
-                "Step3.7 swiglu_limits_shared must have {depth} finite nonnegative or null layer entries"
-            );
-            limits[layer].filter(|x| *x != 0.)
-        }
-    };
+    let (inner, limit, shared_expert) = text.ffn_geometry(layer)?;
     let branch = if shared_expert { "share_expert" } else { "mlp" };
     let prefix = format!("model.layers.{layer}.{branch}.");
-    let keys = ["gate_proj.weight", "up_proj.weight", "down_proj.weight"];
-    let names = keys.map(|key| format!("{prefix}{key}"));
+    let names = FFN_KEYS.map(|key| format!("{prefix}{key}"));
     let source = open_text_shards(
         directory,
         &names.each_ref().map(String::as_str),
         admission.clone(),
     )?;
-    let mut roles = Roles::in_namespace(&source, &prefix, keys[0], cfg.dtype()?)?;
+    let mut roles = Roles::in_namespace(&source, &prefix, FFN_KEYS[0], cfg.dtype()?)?;
     let dtype = roles.dtype;
-    let module = ClippedSwiGlu::new(
-        roles.take_parameter(keys[0], &[inner, hidden])?,
-        roles.take_parameter(keys[1], &[inner, hidden])?,
-        roles.take_parameter(keys[2], &[hidden, inner])?,
-        dtype,
-        limit,
-    )?;
-    ensure!(
-        roles.source.is_empty(),
-        "unexpected Step3.7 feed-forward weight {:?}; restore the original biasless projections",
-        roles.source.keys().next()
-    );
-    let graph = module
+    let graph = bind_ffn(&mut roles, hidden, inner, limit)?
         .build(options.graph_limits)
         .context("build Step3.7 SwiGLU feed-forward")?;
     let (artifact, weights) = bind_component(
@@ -629,6 +655,58 @@ pub fn import_step3p7_feed_forward_checkpoint(
         dtype,
         shared_expert,
     })
+}
+
+const FFN_KEYS: [&str; 3] = ["gate_proj.weight", "up_proj.weight", "down_proj.weight"];
+
+impl Text {
+    fn ffn_geometry(&self, layer: usize) -> Result<(usize, Option<f32>, bool)> {
+        let (depth, shared_expert) = self.routed_layer(layer)?;
+        let inner = if shared_expert {
+            self.share_expert_dim
+        } else {
+            self.intermediate_size
+        }
+        .filter(|n| i64::try_from(n.get()).is_ok())
+        .context(
+            "Step3.7 feed-forward needs the original Int64 share_expert_dim or intermediate_size",
+        )?
+        .get();
+        let limit = match self.swiglu_limits_shared.as_deref() {
+            None | Some([]) => None,
+            Some(limits) => {
+                ensure!(
+                    limits.len() == depth
+                        && limits.iter().flatten().all(|x| x.is_finite() && *x >= 0.),
+                    "Step3.7 swiglu_limits_shared must have {depth} finite nonnegative or null layer entries"
+                );
+                limits[layer].filter(|x| *x != 0.)
+            }
+        };
+        Ok((inner, limit, shared_expert))
+    }
+}
+
+fn bind_ffn(
+    roles: &mut Roles<'_>,
+    hidden: usize,
+    inner: usize,
+    limit: Option<f32>,
+) -> Result<ClippedSwiGlu> {
+    let dtype = roles.dtype;
+    let module = ClippedSwiGlu::new(
+        roles.take_parameter(FFN_KEYS[0], &[inner, hidden])?,
+        roles.take_parameter(FFN_KEYS[1], &[inner, hidden])?,
+        roles.take_parameter(FFN_KEYS[2], &[hidden, inner])?,
+        dtype,
+        limit,
+    )?;
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected Step3.7 feed-forward weight {:?}; restore the original biasless projections",
+        roles.source.keys().next()
+    );
+    Ok(module)
 }
 
 impl Text {
