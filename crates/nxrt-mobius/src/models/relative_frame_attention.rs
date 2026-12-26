@@ -63,6 +63,16 @@ impl RelativeFrameAttention {
     }
 
     pub fn forward(&self, op: &mut OpBuilder<'_>, x: Value, mask: &Value) -> Result<Value> {
+        let keep = unsqueeze(op, mask, &[1, 2])?;
+        self.forward_visible(op, x, &keep)
+    }
+
+    pub(super) fn forward_visible(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        keep: &Value,
+    ) -> Result<Value> {
         let (hidden, heads, width) = self.geometry()?;
         let shape = op.shape(&x)?;
         let time = op.onnx("Gather", &[(&shape).into(), 1i64.into()], &[])?;
@@ -136,10 +146,9 @@ impl RelativeFrameAttention {
         let scale = (width as f64).sqrt().recip() as f32;
         let content = op.onnx("Mul", &[(&content).into(), scale.into()], &[])?;
         let position = op.onnx("Mul", &[(&position).into(), scale.into()], &[])?;
-        let keep = unsqueeze(op, mask, &[1, 2])?;
         let position = op.onnx(
             "Where",
-            &[(&keep).into(), (&position).into(), Input::F32(f32::MIN)],
+            &[keep.into(), (&position).into(), Input::F32(f32::MIN)],
             &[],
         )?;
         let scores = op.add(&content, &position)?;
