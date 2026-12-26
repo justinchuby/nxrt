@@ -297,6 +297,7 @@ fn paged(
             proof()?,
             InferenceSession::builder().execution_provider(plugin),
         )?;
+        assert_eq!(reader.runs_per_batch(), 1);
         samples.nodes = reader.graph().num_nodes();
         assert!(samples.nodes > 0 && reader.graph().nodes().values().all(is_plugin_fused_node));
         Some(reader)

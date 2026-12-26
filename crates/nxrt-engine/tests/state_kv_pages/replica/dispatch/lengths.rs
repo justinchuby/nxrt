@@ -143,6 +143,7 @@ fn check(
             .host_replica(LAYOUT, &HostTensorAllocator::standalone())?
             .compile_rows(region, placement)?
     };
+    assert_eq!(reader.runs_per_batch(), 1);
     if plugin.is_some() {
         assert!(
             reader.graph().num_nodes() > 0
@@ -204,6 +205,7 @@ fn check(
             assert_eq!(stats["context1"].host_download_bytes, 32);
         } else {
             assert!(!stats.contains_key("context1"));
+            assert_eq!(stats["context"].host_download_bytes, 32);
         }
     }
     Ok(())

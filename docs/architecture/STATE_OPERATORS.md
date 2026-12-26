@@ -3450,14 +3450,43 @@ coordinates before FP32 conversion. Write directly into the reusable
 binding. These dynamic rows still cost space proportional to `B × H × C`.
 The direct CPU row kernel can evaluate them while reading keys.
 
-Identical compiled policies reuse one set of bindings serially. Stage Q
-once per batch if all serial readers share the input. A staged mask can
-also survive the next execution if all readers share its score edge and
-left bound. A new batch always refreshes these dynamic inputs. Different
-policies run in one graph with shared page views, one Q per distinct graph
-input and one context per reader. Drift can remove a shared view when
-every consumer reads it through the indexed kernel. Other consumers keep
-the ordinary tensor projection.
+#### How many times does the replica run?
+
+The [schedule](../../crates/nxrt-engine/src/native_decode/paged_state/versions/replica/dispatch/schedule.rs)
+is fixed before compiling a session or allocating persistent bindings.
+Inspect `runs_per_batch()` for synchronous session runs. An EP can still
+split a session run into several device submissions.
+
+* Identical Q, score edge and read options need one context computation.
+  Return an independent result for each original output.
+* With different Q inputs and otherwise identical reads, pack queries
+  within each KV group. Any score input must broadcast over the head axis.
+  This leaves the page table, K/V, logical positions and mask unchanged.
+  Unpack each result using the value width, which may differ from the key width.
+* If the larger Q and output exceed the binding limit, reuse one set of
+  bindings serially. The same applies to compatible programs that need
+  different staged masks. Refresh a dynamic input for every batch and
+  again within the batch when its source or staged window changes.
+* Different compiled policies run in one graph with shared page views
+  and one context per reader. Drift can remove a view when every consumer
+  reads it through the indexed kernel. Other consumers keep the ordinary
+  tensor projection.
+
+For two readers A and B, four query heads each and two KV heads,
+concatenating all of A before B would send A's last two heads to KV 0.
+
+```text
+                KV 0             KV 1
+reader A        A0 A1            A2 A3
+reader B        B0 B1            B2 B3
+packed Q        A0 A1 B0 B1      A2 A3 B2 B3
+                    └──── one Attention ────┘
+contexts        A0 A1 A2 A3      B0 B1 B2 B3
+```
+
+The choice affects the private read graph only. Every path still stages one
+append per new token and returns publication rights only after all contexts
+succeed. A failed execution never triggers a second plan.
 
 For example, append two tokens after 31 rows with 16 rows per page.
 Each line refers to the same private history at a different query.

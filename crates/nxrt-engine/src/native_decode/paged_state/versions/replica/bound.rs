@@ -32,7 +32,6 @@ impl BoundPools {
         session: &InferenceSession,
         layout: ReplicaLayout,
         plan: &ReaderPorts,
-        limit: usize,
         capture: bool,
     ) -> Result<Self> {
         let shapes = &plan.shapes;
@@ -43,7 +42,6 @@ impl BoundPools {
                 && outputs.len() == shapes.len() - inputs.len(),
             "placement changed the paged reader ports, use the ordinary tensor reader"
         );
-        let mut total = 0usize;
         for (port, (name, dtype, shape)) in inputs.iter().chain(outputs).zip(shapes) {
             ensure!(
                 port.name == *name
@@ -51,19 +49,7 @@ impl BoundPools {
                     && nxrt_ir::as_static_shape(&port.shape).as_ref() == Some(shape),
                 "paged binding '{name}' requires {dtype:?} {shape:?}, check reader placement"
             );
-            let bytes = nxrt_ir::checked_expected_bytes(*dtype, shape)
-                .filter(|n| *n <= isize::MAX as usize)
-                .with_context(|| {
-                    format!("paged binding '{name}' size overflow, reduce the layout")
-                })?;
-            total = total
-                .checked_add(bytes)
-                .context("paged binding total overflow, reduce the layout")?;
         }
-        ensure!(
-            total <= limit,
-            "paged reader requires {total} binding bytes, increase the limit from {limit} or reduce the layout"
-        );
         let mut ports = Vec::with_capacity(shapes.len());
         for (i, (name, dtype, shape)) in shapes.iter().enumerate() {
             let binding = if i >= inputs.len() {
