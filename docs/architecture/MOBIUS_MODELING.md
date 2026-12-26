@@ -605,8 +605,10 @@ g.bundle_append_output("next", &history, 0, &all)?;
 let graph = g.finish()?;
 ```
 
-Initialize the field explicitly, for example with shape [0,2]. Use a
-shared owner and compatible signatures for cross-session handoff.
+Here `initializer: empty` constructs [0,2] because the feature width is
+fixed. Use `initializer: required` to supply an existing prefix or a
+dynamic width. Use a shared owner and compatible signatures for
+cross-session handoff.
 See [the transition contract](STATE_OPERATORS.md#appending-a-tensor-field).
 
 ## KV and fixed fields in one graph

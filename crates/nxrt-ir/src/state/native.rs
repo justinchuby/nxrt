@@ -107,6 +107,30 @@ impl NativeSchema {
     pub fn bundle_append(&self, id: ValueId) -> Option<BundleAppend> {
         self.appends.get(&id).copied()
     }
+
+    /// Geometry for an explicitly requested empty history. A symbolic
+    /// extent alone does not make a field a history. An actual append
+    /// must establish its axis, with no other dimensions left to guess.
+    pub fn empty_bundle_shape(&self, input: ValueId) -> Option<Vec<usize>> {
+        let [field] = self.bundle_spec(input)?.fields.as_slice() else {
+            return None;
+        };
+        let axis = self.appends.iter().find_map(|(&output, append)| {
+            (self.version(output)?.root == input).then_some(append.axis)
+        })?;
+        // Every proved append needs a symbolic axis. With just one
+        // symbol occurrence all sibling appends necessarily agree.
+        field
+            .shape
+            .iter()
+            .enumerate()
+            .map(|(i, dim)| match dim {
+                Dim::Static(n) => Some(*n),
+                Dim::Symbolic(_) if i == axis => Some(0),
+                Dim::Symbolic(_) => None,
+            })
+            .collect()
+    }
 }
 
 /// Check an authored graph and return the version relationships for binding

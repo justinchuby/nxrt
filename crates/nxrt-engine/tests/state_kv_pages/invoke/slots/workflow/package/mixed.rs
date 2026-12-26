@@ -761,6 +761,13 @@ fn one_feed_reaches_both_the_tensor_producer_and_paged_kernel() -> anyhow::Resul
 
 #[test]
 fn moved_package_keeps_growing_positions_with_their_pages() -> anyhow::Result<()> {
+    for mode in ["empty", "required"] {
+        run_position_package(mode)?;
+    }
+    Ok(())
+}
+
+fn run_position_package(mode: &str) -> anyhow::Result<()> {
     use super::super::super::coordinates;
     let source = tempfile::tempdir()?;
     let dest = tempfile::tempdir()?;
@@ -769,6 +776,7 @@ fn moved_package_keeps_growing_positions_with_their_pages() -> anyhow::Result<()
     let slots = &mut workflow["slot_groups"]["coupled"]["binding"]["slots"];
     slots["history"]["bindings"]["step"] = json!({"input":"kv","successor":"next"});
     slots["carry"]["bindings"]["step"] = json!({"input":"coordinates","successor":"extended"});
+    slots["carry"]["initializer"] = json!(mode);
     workflow["inputs"]["ids"] = json!({"contract":{"dtype":"int32","shape":[1,1]},"role":{"kind":"opaque"},"source":{"kind":"application","name":"ids"}});
     workflow["inputs"]["values"] = workflow["inputs"]["x"].clone();
     workflow["inputs"]["values"]["source"]["name"] = json!("values");
@@ -795,7 +803,13 @@ fn moved_package_keeps_growing_positions_with_their_pages() -> anyhow::Result<()
         "carry",
         vec![("rows", Tensor::zeros(DataType::Int32, vec![1, 0])?)],
     )?;
-    let mut head = program.start(&[("carry", seed)])?;
+    let mut head = if mode == "empty" {
+        assert!(program.start(&[("carry", seed)]).is_err());
+        program.start(&[])?
+    } else {
+        assert!(program.start(&[]).is_err());
+        program.start(&[("carry", seed)])?
+    };
     let request = |position: i32, v: f32| -> anyhow::Result<_> {
         let mut args = feeds([0., 0.])?;
         args.insert(

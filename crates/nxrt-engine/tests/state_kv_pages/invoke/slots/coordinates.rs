@@ -232,15 +232,22 @@ fn append_proof_rejects_unrelated_replacements() -> anyhow::Result<()> {
     Ok(())
 }
 
-// No KV, reader recognition or model metadata is required for this transition.
-#[test]
-fn time_major_features_append_across_varying_steps() -> anyhow::Result<()> {
+fn features_session(
+    owner: &BundleOwner,
+    dynamic: bool,
+    append: bool,
+) -> anyhow::Result<InvocationSession> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
         max_inline_bytes: 64,
     });
     let p = g.symbol("previous")?;
     let n = g.symbol("count")?;
+    let width = if dynamic {
+        g.symbol("width")?
+    } else {
+        2.into()
+    };
     let state = g.bundle_input(
         "prior",
         BundleSpec {
@@ -248,11 +255,11 @@ fn time_major_features_append_across_varying_steps() -> anyhow::Result<()> {
             fields: vec![BundleField {
                 name: "frames".into(),
                 dtype: DataType::Float32,
-                shape: vec![p, 2.into()],
+                shape: vec![p, width],
             }],
         },
     )?;
-    let step = g.input("features", DataType::Float32, vec![n, 2.into()])?;
+    let step = g.input("features", DataType::Float32, vec![n, width])?;
     let mut op = g.ops();
     let old = state.read(&mut op)?.remove(0);
     let all = op.onnx(
@@ -260,19 +267,62 @@ fn time_major_features_append_across_varying_steps() -> anyhow::Result<()> {
         &[(&old).into(), (&step).into()],
         &[("axis", Attribute::Int(0))],
     )?;
-    assert!(g.bundle_append_output("bad", &state, 1, &all).is_err());
-    g.bundle_append_output("next", &state, 0, &all)?;
+    if append {
+        if !dynamic {
+            assert!(g.bundle_append_output("bad", &state, 1, &all).is_err());
+        }
+        g.bundle_append_output("next", &state, 0, &all)?;
+    } else {
+        let unchanged = state.replace(&mut op, &[("frames", &old)])?;
+        g.bundle_output("next", &unchanged)?;
+    }
     g.output("also_visible", &all)?;
-    let mut session = InvocationSession::new(
+    Ok(InvocationSession::new(
         g.finish()?,
         Arc::new(nxrt_loader::WeightStore::new()),
         cpu()?,
-        &[("prior", BundleOwner::new())],
-    )?;
-    let mut prior = session.initial_fields(
-        "prior",
-        vec![("frames", Tensor::zeros(DataType::Float32, vec![0, 2])?)],
-    )?;
+        &[("prior", owner.clone())],
+    )?)
+}
+
+#[test]
+fn empty_needs_an_append_and_fixed_remaining_axes_in_every_consumer() -> anyhow::Result<()> {
+    let owner = BundleOwner::new();
+    let input = |dynamic, append| -> anyhow::Result<_> {
+        Ok(features_session(&owner, dynamic, append)?.shared_state_input("prior")?)
+    };
+    let growing = input(false, true)?;
+    let fixed = input(false, false)?;
+    let variable_width = input(true, true)?;
+    let empty = growing.clone().intersect(input(false, true)?)?.empty()?;
+    assert_eq!(empty.export_fields()?[0].1.shape, [0, 2]);
+    for needs_seed in [
+        growing.clone().intersect(fixed.clone())?,
+        fixed.intersect(growing)?,
+        variable_width,
+    ] {
+        assert!(needs_seed.requires_bundle_seed());
+        assert!(
+            needs_seed
+                .empty()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("initial_fields")
+        );
+        needs_seed.initial_fields(vec![(
+            "frames",
+            Tensor::zeros(DataType::Float32, vec![0, 2])?,
+        )])?;
+    }
+    Ok(())
+}
+
+// No KV, reader recognition or model metadata is required for this transition.
+#[test]
+fn time_major_features_append_across_varying_steps() -> anyhow::Result<()> {
+    let mut session = features_session(&BundleOwner::new(), false, true)?;
+    let mut prior = session.empty("prior")?;
     let mut want = Vec::new();
     for features in [&[1., 2., 3., 4.][..], &[5., 6.], &[7., 8., 9., 10.]] {
         let step = Tensor::from_f32(&[features.len() / 2, 2], features)?;
