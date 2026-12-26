@@ -189,6 +189,13 @@ for cancellation, capacity errors, explicit handoff and archive replay.
 
 ## Named invocation without a manifest
 
+An explicit checkpoint must cover every advancing cursor. The prepared
+tensor projection, guarded KV session and tensor feedback binding check
+the provider's logical state inventory before the first call. A seeded
+`RandomUniformLike` can still advance independently of an explicit Philox
+stream. Expose that progression as graph data for replay, or use ordinary
+execution if the caller does not need rollback.
+
 For KV, a caller that owns the loop supplies one `KvOwner` per history input.
 Use the same authority for the same logical resource in compatible
 sessions. Giving two owners the same dimensions or the same allocator

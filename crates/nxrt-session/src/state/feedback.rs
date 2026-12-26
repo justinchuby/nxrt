@@ -239,15 +239,7 @@ impl TensorStateSpec {
                     .into(),
             ));
         }
-        // A hidden advancing generator would escape cancellation. Require
-        // complete node-state inventory and explicit tensor feedback.
-        session.visit_initial_node_execution_states(|path, codec| {
-            Err(format!(
-                "implicit node state at {path} ({}) cannot be rolled back by tensor feedback. Supply explicit state ports through every enclosing subgraph or use ordinary execution without transactional replay",
-                codec.portable_schema()
-            )
-            .into())
-        })?;
+        super::require_explicit_state(session)?;
         let mut pairs: Vec<_> = self.0.slots.iter().map(|_| None).collect();
         let mut sources = HashSet::new();
         let mut outputs = vec![None; session.outputs().len()];

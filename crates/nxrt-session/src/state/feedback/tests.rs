@@ -301,7 +301,7 @@ fn hidden_generator_cannot_escape_rollback() {
     assert!(e.to_string().contains("implicit node state"), "{e}");
 }
 
-fn attention(group: &SharedWeightGroup) -> StateSession {
+fn attention_graph() -> (Graph, nxrt_ir::state::KvBinding) {
     use nxrt_ir::{Dim, state::KvBinding};
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -330,17 +330,40 @@ fn attention(group: &SharedWeightGroup) -> StateSession {
     for out in [y, nv, nk] {
         g.add_output(out);
     }
+    (
+        g,
+        KvBinding {
+            past: [pk, pv],
+            present: Some([nk, nv]),
+            capacity: 2.try_into().unwrap(),
+        },
+    )
+}
+
+fn attention(group: &SharedWeightGroup) -> StateSession {
+    let (g, binding) = attention_graph();
     builder(group)
-        .build_kv_graph(
-            g,
-            Arc::new(WeightStore::new()),
-            &[KvBinding {
-                past: [pk, pv],
-                present: Some([nk, nv]),
-                capacity: 2.try_into().unwrap(),
-            }],
-        )
+        .build_kv_graph(g, Arc::new(WeightStore::new()), &[binding])
         .unwrap()
+}
+
+#[test]
+fn guarded_attention_cannot_retain_an_implicit_generator() {
+    let (mut graph, binding) = attention_graph();
+    let q = graph.inputs()[0];
+    let noise = graph.create_named_value("noise", DataType::Float32, static_shape([1, 1, 1, 2]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "RandomUniformLike",
+        vec![Some(q)],
+        vec![noise],
+    ));
+    graph.add_output(noise);
+    let error = builder(&SharedWeightGroup::new("guarded"))
+        .build_kv_graph(graph, Arc::new(WeightStore::new()), &[binding])
+        .err()
+        .expect("explicit KV cannot roll back an implicit draw");
+    assert!(error.to_string().contains("implicit node state"), "{error}");
 }
 
 #[test]
