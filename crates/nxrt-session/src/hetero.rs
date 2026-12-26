@@ -4582,9 +4582,11 @@ fn select_host_offers<'a>(
     // Disjoint offers normally all fit. Only pay for individual trials
     // when the combined batch would close a cycle.
     let mut occupied = HashSet::new();
+    let mut skipped = false;
     let mut chosen: Vec<_> = eligible()
         .filter(|offer| {
             if offer.node_ids.iter().any(|id| occupied.contains(id)) {
+                skipped = true;
                 return false;
             }
             occupied.extend(offer.node_ids.iter().copied());
@@ -4592,6 +4594,7 @@ fn select_host_offers<'a>(
         })
         .collect();
     if !chosen.is_empty() && !schedulable(&chosen) {
+        skipped = true;
         chosen.clear();
         occupied.clear();
         for offer in eligible() {
@@ -4625,6 +4628,10 @@ fn select_host_offers<'a>(
                 }
                 Err(error) => return Err(error),
             }
+        } else if !skipped {
+            // All eligible offers were selected; there is no alternate
+            // combination that can cover the missing nodes.
+            return Ok(chosen);
         }
         let mut by_node = HashMap::<_, Vec<_>>::new();
         let mut seen = HashSet::new();
@@ -5127,6 +5134,7 @@ fn select_priority_regions<'a>(
             .is_some_and(|discovery| !matches!(discovery.mode, HostOfferMode::All)))
     .then(Vec::new);
     let mut retained_requested_fork = false;
+    let mut retained_exclusive_host = false;
     for (index, slot) in providers.iter().enumerate() {
         if covered.len() == graph.num_nodes() {
             break;
@@ -5259,18 +5267,23 @@ fn select_priority_regions<'a>(
             let validate_completion = |candidate: &[&SourceRegionClaim]| {
                 validate_host_completion(graph, slot, &regions, candidate)
             };
+            let exclusive = slot.provider.requires_exclusive_graph_claim();
             let selected = select_host_offers(
                 &offer_view,
                 &regions,
                 &covered,
                 offers.iter(),
-                (last || first_fork_completion || end_of_requested)
+                (last
+                    || first_fork_completion
+                    || end_of_requested
+                    || (is_requested_fork && !unseeded && !exclusive && !retained_exclusive_host))
                     .then_some((graph, HostCompletion::ValidateGreedy(&validate_completion))),
             )?;
             if index == 0 && first_fork && selected.is_empty() {
                 return Ok(PriorityRegionSelection::NoRetainedRegion);
             }
             retained_requested_fork |= is_requested_fork && !selected.is_empty();
+            retained_exclusive_host |= exclusive && !selected.is_empty();
             for offer in selected {
                 for id in &offer.node_ids {
                     covered.insert(*id);
