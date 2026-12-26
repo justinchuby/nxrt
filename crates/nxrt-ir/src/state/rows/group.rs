@@ -7,6 +7,8 @@ pub(super) struct RowGroup {
     pub contexts: Vec<ValueId>,
     pub inputs: Vec<ValueId>,
     ops: Vec<KvOp<KvSource>>,
+    biases: Vec<ValueId>,
+    views: Vec<ValueId>,
 }
 
 impl RowGroup {
@@ -33,18 +35,18 @@ impl RowGroup {
                         history: past,
                         successor: Some(next),
                         contexts: Vec::new(),
+                        biases: Vec::new(),
+                        views: Vec::new(),
                         inputs: step.to_vec(),
                         ops: vec![*roots.get(&past)?, op],
                     });
                 }
                 KvOp::Attention {
                     state,
-                    query,
-                    mask,
                     scores: None,
-                    output,
                     ..
-                } => {
+                }
+                | KvOp::Read { state, .. } => {
                     let index = if let Some(&index) = by_version.get(&state) {
                         index
                     } else {
@@ -53,6 +55,8 @@ impl RowGroup {
                             history: state,
                             successor: None,
                             contexts: Vec::new(),
+                            biases: Vec::new(),
+                            views: Vec::new(),
                             inputs: Vec::new(),
                             ops: vec![*roots.get(&state)?],
                         });
@@ -60,9 +64,26 @@ impl RowGroup {
                         index
                     };
                     let group = &mut groups[index];
-                    group.inputs.push(query);
-                    group.inputs.extend(mask);
-                    group.contexts.push(output);
+                    match op {
+                        KvOp::Read { outputs, .. } => group.views.extend(outputs),
+                        KvOp::Attention {
+                            query,
+                            mask,
+                            output,
+                            ..
+                        } => {
+                            group.inputs.push(query);
+                            if let Some(id) = mask {
+                                if plan.key_scale(id).is_some() {
+                                    group.biases.push(id);
+                                } else {
+                                    group.inputs.push(id);
+                                }
+                            }
+                            group.contexts.push(output);
+                        }
+                        _ => unreachable!(),
+                    }
                     group.ops.push(op);
                 }
                 _ => return None,
@@ -107,6 +128,13 @@ impl RowGroup {
         // Fused Attention produces the context and both successor lanes.
         // Count its producer once, but never share a node across groups.
         let mut nodes = super::reader_extents(g, &self.contexts);
+        // Only a proven per-key recipe can own a KVRead. The graph-wide
+        // coverage check rejects unused reads. A second stage or public
+        // output needing any intermediate would claim the same nodes twice.
+        let observed = self.successor.unwrap_or(self.history);
+        let bias_nodes = g.nodes_until(&self.biases, |id| observed.ports().contains(&id));
+        let bias_count = bias_nodes.len();
+        nodes.extend(bias_nodes);
         if nodes.iter().any(|&id| !claimed.insert(id)) {
             return None;
         }
@@ -126,19 +154,25 @@ impl RowGroup {
         let local = plan.row_slice(
             self.history.anchor(),
             self.ops,
-            self.inputs.iter().chain(&self.contexts).copied().chain(
-                std::iter::once(&self.history)
-                    .chain(&self.successor)
-                    .filter_map(lanes)
-                    .flatten(),
-            ),
+            self.inputs
+                .iter()
+                .chain(&self.contexts)
+                .chain(&self.biases)
+                .chain(&self.views)
+                .copied()
+                .chain(
+                    std::iter::once(&self.history)
+                        .chain(&self.successor)
+                        .filter_map(lanes)
+                        .flatten(),
+                ),
         )?;
         let mut inputs = self.inputs;
         let mut outputs = self.contexts;
         let contexts = outputs.len();
         inputs.extend_from_slice(self.history.ports());
         outputs.extend_from_slice(exports);
-        let region = KvRowRegion::prove(g, local, &inputs, &outputs, nodes, fields)?;
+        let region = KvRowRegion::prove(g, local, &inputs, &outputs, nodes, fields, bias_count)?;
         outputs.truncate(contexts);
         Some((
             region,

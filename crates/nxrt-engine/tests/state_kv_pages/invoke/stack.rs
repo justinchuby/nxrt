@@ -12,6 +12,7 @@ mod embedded;
 
 enum Edges {
     Sequential,
+    MixedBias,
     ReadBack,
     Join,
     Embedded(DataType),
@@ -97,7 +98,21 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
             (q, k) = rope.rotate_pair(&mut op, positions, (&q, 2), (&k, 1))?;
         }
         let next = history.append(&mut op, &k, &v)?;
-        let context = next.attention(&mut op, &q, Some(&mask))?;
+        let context = if matches!(edges, Edges::MixedBias) && layers.len() != 1 {
+            use nxrt_ir::state::{KvAttentionOptions, KvVisibility};
+            let bias = nxrt_mobius::nn::LinearDistanceBias::new(vec![-0.25, 0.5])?
+                .for_history(&mut op, &next)?;
+            let options = KvAttentionOptions {
+                visibility: KvVisibility {
+                    causal: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            next.attention_with_options(&mut op, &q, options, Some(&bias))?
+        } else {
+            next.attention(&mut op, &q, Some(&mask))?
+        };
         let merged = op.transpose(&context, &[0, 2, 1, 3])?;
         let merged = op.reshape_to(&merged, &[0, 0, 4])?;
         let y = linear(&mut op, &merged, &wq, None, WeightOrientation::InputOutput)?;
@@ -227,6 +242,63 @@ fn grouping_readers_can_introduce_a_cycle_in_an_acyclic_graph() -> anyhow::Resul
         result.tensor("tap")?.to_vec_f32(),
         result.tensor("extra")?.to_vec_f32()
     );
+    Ok(())
+}
+
+#[test]
+fn two_biased_layers_around_a_masked_layer_keep_history_in_pages() -> anyhow::Result<()> {
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(16)?));
+    let (graph, weights) = stack(Edges::MixedBias, 0)?;
+    let session = |owner: KvOwner| -> anyhow::Result<_> {
+        Ok(InvocationSession::new(
+            graph.clone(),
+            weights.clone(),
+            cpu()?,
+            &[("b", owner.clone()), ("a", owner.clone()), ("c", owner)],
+        )?)
+    };
+    let mut direct = session(owner)?;
+    let mut control = session(KvOwner::dense(8.try_into()?))?;
+    assert!(direct.row_provider().is_some());
+    let initial = |s: &InvocationSession| -> anyhow::Result<_> {
+        Ok([s.empty("a")?, s.empty("b")?, s.empty("c")?])
+    };
+    let mut past = initial(&direct)?;
+    let mut oracle = initial(&control)?;
+    for (t, length) in [(2, 2), (1, 3)] {
+        let x = Tensor::from_f32(&[1, t, 3], &[0., 2., 3., -1., 1., 4.][..t * 3])?;
+        let mask = Tensor::from_raw(
+            DataType::Bool,
+            vec![1, 1, t, length],
+            &[1, 0, 1, 1][..t * length],
+        )?;
+        let run =
+            |s: &mut InvocationSession, [a, b, c]: &mut [StateValue; 3]| -> anyhow::Result<_> {
+                let y = s.invoke(
+                    &[("visible", &mask), ("hidden", &x)],
+                    &[("c", c), ("a", a), ("b", b)],
+                )?;
+                *a = y.state("a_out")?.clone();
+                *b = y.state("b_out")?.clone();
+                *c = y.state("c_out")?.clone();
+                Ok(y)
+            };
+        let actual = run(&mut direct, &mut past)?;
+        let expected = run(&mut control, &mut oracle)?;
+        for name in ["tap", "logits"] {
+            let y = actual.tensor(name)?;
+            let want = expected.tensor(name)?;
+            assert_eq!(y.shape, want.shape);
+            for (x, y) in y.to_vec_f32().into_iter().zip(want.to_vec_f32()) {
+                assert!((x - y).abs() < 2e-5 * (1. + y.abs()), "{name}: {x} vs {y}");
+            }
+        }
+        for state in &past {
+            assert_eq!(state.history()?.length, length);
+        }
+    }
+    assert_eq!(counts.calls(), (3, 0, 6));
     Ok(())
 }
 

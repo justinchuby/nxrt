@@ -175,10 +175,10 @@ fn per_head_bias_uses_the_live_version_after_reload_and_projection() -> anyhow::
     let cap = 8.try_into()?;
     let owner = KvOwner::with_store(cap, counts.observe(pool(8)?));
     let query = Tensor::zeros(DataType::Float32, vec![1, 2, 3, 2])?;
-    for mut s in [
-        session(graph.clone(), cpu()?, &owner)?,
-        session(graph.clone(), cpu()?, &KvOwner::dense(cap))?,
-        projected(graph, owner)?,
+    for (paged, mut s) in [
+        (true, session(graph.clone(), cpu()?, &owner)?),
+        (false, session(graph.clone(), cpu()?, &KvOwner::dense(cap))?),
+        (true, projected(graph, owner)?),
     ] {
         for len in [4, 6] {
             let shape = [1, 1, len, 2];
@@ -191,7 +191,7 @@ fn per_head_bias_uses_the_live_version_after_reload_and_projection() -> anyhow::
                 ],
             )?;
             let out = s.invoke(&[("q", &query)], &[("kv_tensor_0", &history)])?;
-            assert!(s.has_tensor_projection());
+            assert_eq!(s.has_tensor_projection(), !paged);
             let y = out.tensor("y")?;
             assert_eq!(y.shape, [1, 2, 3, 2]);
             for (i, pair) in y.to_vec_f32().chunks_exact(2).enumerate() {
@@ -207,8 +207,95 @@ fn per_head_bias_uses_the_live_version_after_reload_and_projection() -> anyhow::
             }
         }
     }
-    // Two paged runs of both lengths. One export of K and V per call.
-    assert_eq!(counts.exported_bytes(), 2 * (4 + 6) * (2 + 2) * 4);
+    // Both the opaque graph and its recognized tensor export use the pages.
+    assert_eq!(counts.exported_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn shared_bias_on_a_private_append_keeps_each_readers_window_and_softcap() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 16,
+        max_inline_bytes: 256,
+    });
+    let past = g.kv_state_input("kv_tensor_0")?;
+    let t = g.symbol("tokens")?;
+    let mut row =
+        |name, heads| g.input(name, DataType::Float32, vec![1.into(), heads, t, 2.into()]);
+    let k = row("k", 1.into())?;
+    let v = row("v", 1.into())?;
+    let q = row("q", 2.into())?;
+    let next = past.append(&mut g.ops(), &k, &v)?;
+    let bias =
+        nxrt_mobius::nn::LinearDistanceBias::new(vec![0.75])?.for_history(&mut g.ops(), &next)?;
+    for (name, left) in [("local", Some(1)), ("all", None)] {
+        let options = KvAttentionOptions {
+            visibility: KvVisibility {
+                causal: true,
+                left,
+                right: None,
+            },
+            scale: Some(0.25),
+            softcap: Some(0.7),
+        };
+        let y = next.attention_with_options(&mut g.ops(), &q, options, Some(&bias))?;
+        g.output(name, &y)?;
+    }
+    g.kv_state_output("next", &next)?;
+    let g = g.finish()?;
+    let cap = 16.try_into()?;
+    let counts = StoreCounts::chunks();
+    let store = pool(16)?;
+    let owner = KvOwner::with_store(cap, counts.observe(store.clone()));
+    let mut paged = session(g.clone(), cpu()?, &owner)?;
+    let mut dense = session(g.clone(), cpu()?, &KvOwner::dense(cap))?;
+    let mut a = paged.empty("kv_tensor_0")?;
+    let mut b = dense.empty("kv_tensor_0")?;
+    for (index, n) in [3, 2, 1].into_iter().enumerate() {
+        let keys = (0..n)
+            .flat_map(|i| [i as f32 * 5. - index as f32, 1.])
+            .collect::<Vec<_>>();
+        let k = Tensor::from_f32(&[1, 1, n, 2], &keys)?;
+        let v = Tensor::from_f32(
+            &[1, 1, n, 2],
+            &keys.iter().rev().copied().collect::<Vec<_>>(),
+        )?;
+        let q = Tensor::from_f32(
+            &[1, 2, n, 2],
+            &[[1., 2.].repeat(n), [-2., 0.].repeat(n)].concat(),
+        )?;
+        let feeds = [("q", &q), ("k", &k), ("v", &v)];
+        let actual = paged.invoke(&feeds, &[("kv_tensor_0", &a)])?;
+        let expected = dense.invoke(&feeds, &[("kv_tensor_0", &b)])?;
+        for name in ["local", "all"] {
+            let got = actual.tensor(name)?;
+            let want = expected.tensor(name)?;
+            assert_eq!(got.shape, want.shape);
+            for (x, y) in got.to_vec_f32().iter().zip(want.to_vec_f32()) {
+                assert!((x - y).abs() < 2e-5, "{name} step {index}: {x} vs {y}");
+            }
+        }
+        a = actual.state("next")?.clone();
+        b = expected.state("next")?.clone();
+    }
+    assert_eq!(a.history()?.length, 6);
+    assert!(!paged.has_tensor_projection());
+    assert_eq!(counts.calls(), (1, 0, 3));
+    assert_eq!(counts.exported_bytes(), 0);
+    // No reader may swallow an observable intermediate.
+    for producer in ["KVRead", "Mul"] {
+        let mut exposed = g.clone();
+        let id = exposed
+            .nodes()
+            .values()
+            .find(|n| n.op_type == producer)
+            .unwrap()
+            .outputs()[0]
+            .unwrap();
+        exposed.add_output(id);
+        let session = session(exposed, cpu()?, &owner)?;
+        assert!(session.row_provider().is_none(), "{producer}");
+    }
     Ok(())
 }
 

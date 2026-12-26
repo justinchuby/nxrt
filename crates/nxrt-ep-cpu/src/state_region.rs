@@ -34,7 +34,7 @@ impl StateKernel<ConvRegion> for ChunkConvolution {
 impl StateCompiler<KvRowRegion> for CpuExecutionProvider {
     fn probe(&self, _: &KvRowRegion) -> StateSupport {
         // Every admitted rule is implemented by clipping the logical key
-        // interval before applying the optional Boolean input.
+        // interval and applying optional Boolean visibility or linear bias.
         StateSupport::Whole
     }
 
@@ -88,7 +88,8 @@ impl StateKernel<KvRowRegion> for RowAttention {
             {
                 // The flattened row order is [query head, token]. All heads
                 // use the same mask for a token, including noncausal reads.
-                let kv_head = index / rows.row_count() / group;
+                let head = index / rows.row_count();
+                let kv_head = head / group;
                 let token = index % rows.row_count();
                 let (lo, hi) = AttentionWindow::kv_range(
                     reader.options.visibility,
@@ -107,6 +108,9 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     out,
                     scale,
                     softcap: reader.options.softcap,
+                    key_slope: reader
+                        .key_slopes
+                        .map(|s| s[if s.len() == 1 { 0 } else { head }]),
                 };
                 match visibility {
                     Some(mask) => read.attend((lo..hi).filter(|&i| mask[i] == 1), &mut scores)?,
@@ -126,6 +130,7 @@ struct RowRead<'a> {
     out: &'a mut [f32],
     scale: f32,
     softcap: Option<f32>,
+    key_slope: Option<f32>,
 }
 
 impl RowRead<'_> {
@@ -141,6 +146,7 @@ impl RowRead<'_> {
             out,
             scale,
             softcap,
+            key_slope,
         } = self;
         let checked = |row: &[f32], width: usize| {
             if row.len() != width {
@@ -170,6 +176,7 @@ impl RowRead<'_> {
             positions,
             scale,
             softcap,
+            key_slope,
             SoftmaxExp::F64Intermediate,
             None,
             out,
