@@ -218,8 +218,9 @@ pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint
 pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
 pub use vision::cohere_compass::{
     CohereCompassMerger, CohereCompassPositionInputs, ImportedCohereCompassPatchStem,
-    ImportedCohereCompassPositions, import_cohere_compass_merger_checkpoint,
-    import_cohere_compass_patch_stem_checkpoint, import_cohere_compass_positions_checkpoint,
+    ImportedCohereCompassPositions, import_cohere_compass_frame_block_checkpoint,
+    import_cohere_compass_merger_checkpoint, import_cohere_compass_patch_stem_checkpoint,
+    import_cohere_compass_positions_checkpoint,
 };
 pub use vision::dinov3_convnext::{
     ImportedDinov3ConvNextBackbone, import_dinov3_convnext_backbone_checkpoint,

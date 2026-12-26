@@ -14,8 +14,10 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 const ENTRY: &str = "import_cohere_compass_patch_stem_checkpoint";
+mod block;
 mod merger;
 mod positions;
+pub use block::import_cohere_compass_frame_block_checkpoint;
 pub use merger::{CohereCompassMerger, import_cohere_compass_merger_checkpoint};
 pub use positions::{
     CohereCompassPositionInputs, ImportedCohereCompassPositions,
@@ -46,6 +48,12 @@ struct Vision {
     out_hidden_size: Option<NonZeroUsize>,
     deepstack_visual_indexes: Option<Vec<usize>>,
     num_position_embeddings: Option<NonZeroUsize>,
+    #[serde(alias = "num_hidden_layers")]
+    depth: Option<NonZeroUsize>,
+    #[serde(alias = "num_attention_heads")]
+    num_heads: Option<NonZeroUsize>,
+    intermediate_size: Option<NonZeroUsize>,
+    hidden_act: Option<String>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }

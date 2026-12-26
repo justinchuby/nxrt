@@ -707,6 +707,10 @@ positions to projected `patch_hidden_states` in checkpoint precision. Use
 `prepare_inputs` to derive aligned-corner `interp_indices` and
 `interp_weights` for the packed processor grids and bound the interpolation
 intermediate. The result is `patch_embeddings`.
+`import_cohere_compass_frame_block_checkpoint` imports a selected zero-based
+vision layer using eager attention arithmetic. Feed positioned
+`hidden_states`, Float32 half-head `rotary_cos` and `rotary_sin`, and
+Int64 `frame_ids` identifying attention segments.
 `import_cohere_compass_merger_checkpoint` takes grouped `patch_hidden_states`
 in checkpoint precision. Select `Final` to normalize each patch before
 flattening, or `DeepStack(slot)` to normalize the flattened group from a
