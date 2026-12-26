@@ -820,6 +820,11 @@ for reconditioning. It does not allocate tracks or publish state.
 `import_sam3_video_update_planner` uses those candidates to plan new
 object IDs under the configured capacity and select a mask source for
 periodic reconditioning. The caller owns track lifecycle and state commits.
+`import_sam3_video_lifecycle` applies keep-alive counters and hotstart
+removal or suppression to caller-owned snapshots. Start with a default
+`Sam3VideoLifecycleState` and publish the returned successor only after
+the frame succeeds. Streaming tracks the counters without removing or
+suppressing tracks through the hotstart policy.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

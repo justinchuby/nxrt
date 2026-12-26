@@ -40,6 +40,7 @@ mod tracker_memory_attention;
 mod tracker_pointers;
 mod video_association;
 mod video_detections;
+mod video_lifecycle;
 mod video_update;
 pub use tracker_frame_bank::{
     ImportedSam3TrackerFrameBank, import_sam3_tracker_frame_bank_checkpoint,
@@ -58,6 +59,10 @@ pub use video_association::{
 };
 pub use video_detections::{
     Sam3VideoDetection, Sam3VideoDetectionFilter, import_sam3_video_detection_filter,
+};
+pub use video_lifecycle::{
+    Sam3VideoLifecycle, Sam3VideoLifecycleState, Sam3VideoLifecycleUpdate,
+    import_sam3_video_lifecycle,
 };
 pub use video_update::{
     Sam3VideoNewObject, Sam3VideoReconditioningMask, Sam3VideoUpdatePlan, Sam3VideoUpdatePlanner,
