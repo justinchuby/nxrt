@@ -2222,9 +2222,9 @@ fn authored_function_pin_can_use_an_ordinary_host_peer() {
     let mut unused = AcceleratorEp::new(vec![]);
     unused.device = DeviceId::cpu();
     let unused = Arc::new(unused);
-    let build = |cpu: Arc<dyn ExecutionProvider>, limits| {
+    let build = |source: &Graph, cpu: Arc<dyn ExecutionProvider>, limits| {
         crate::InferenceSession::builder()
-            .model_graph(graph.clone(), weights.clone())
+            .model_graph(source.clone(), weights.clone())
             .execution_providers(
                 crate::ExecutionProviderOrder::new(cpu)
                     .then(head.clone())
@@ -2245,7 +2245,7 @@ fn authored_function_pin_can_use_an_ordinary_host_peer() {
         ..limits
     };
     assert!(matches!(
-        build(cpu.clone(), limited),
+        build(&graph, cpu.clone(), limited),
         Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
             limit: "expanded_nodes",
             maximum: 8,
@@ -2255,9 +2255,22 @@ fn authored_function_pin_can_use_an_ordinary_host_peer() {
     assert_eq!(forks.load(Ordering::SeqCst), 0);
     assert_eq!(compiles.load(Ordering::SeqCst), 0);
     let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    let result = build(cpu.clone(), limits);
+    let result = build(&graph, cpu.clone(), limits);
+    let mut two_call_graph = graph.clone();
+    let bias = graph.node(call).inputs()[1];
+    two_call_graph.node_mut(neg).set_op_type("Second");
+    two_call_graph.node_mut(neg).set_domain("custom.domain");
+    two_call_graph.set_node_inputs(neg, vec![Some(tail_input), bias]);
+    two_call_graph.model_functions.insert(
+        ModelFunctionKey::new("custom.domain", "Second", ""),
+        add_relu_body("Second", None),
+    );
     if !crate::session_build::hetero_placement_env_enabled(true) {
         assert!(result.is_err());
+        assert!(
+            build(&two_call_graph, cpu, limits).is_err(),
+            "the pinned provider cannot cover both calls alone"
+        );
         assert_eq!(forks.load(Ordering::SeqCst), 0);
         assert_eq!(compiles.load(Ordering::SeqCst), 0);
         return;
@@ -2272,7 +2285,7 @@ fn authored_function_pin_can_use_an_ordinary_host_peer() {
     );
     assert_eq!(plan.transfers.len(), 1);
     assert_eq!(plan.transfers[0].value, tail_input);
-    let allocation_owner: Arc<dyn ExecutionProvider> = cpu;
+    let allocation_owner: Arc<dyn ExecutionProvider> = cpu.clone();
     assert!(Arc::ptr_eq(
         session.exec.allocation_provider(),
         &allocation_owner
@@ -2292,7 +2305,7 @@ fn authored_function_pin_can_use_an_ordinary_host_peer() {
     unavailable.device = DeviceId::cpu();
     unavailable.host_compiler_forks = Some(forks.clone());
     unavailable.host_compiler_fork_failure = Some("fixture optional Host compiler unavailable");
-    let error = build(Arc::new(unavailable), limits)
+    let error = build(&graph, Arc::new(unavailable), limits)
         .err()
         .expect("the declined fork must leave the normal legalization diagnostics");
     assert!(
@@ -2304,6 +2317,64 @@ fn authored_function_pin_can_use_an_ordinary_host_peer() {
     );
     assert_eq!(forks.load(Ordering::SeqCst), 2);
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
+
+    // The registered source and a private audit retaining Second fit. The
+    // ordinary audit must still charge expansion of the unpinned call.
+    let limited = OnnxLoadLimits {
+        expanded_nodes: (1..30)
+            .filter_map(std::num::NonZeroUsize::new)
+            .find(|&bound| {
+                nxrt_executor::validate_portable_function_expansion_with_retained(
+                    &two_call_graph,
+                    &OnnxLoadLimits {
+                        expanded_nodes: bound,
+                        ..limits
+                    },
+                    &HashSet::from([neg]),
+                )
+                .is_ok()
+            })
+            .expect("the pinned call can expand with the unpinned call retained"),
+        ..limits
+    };
+    assert!(
+        nxrt_executor::validate_portable_function_expansion(&two_call_graph, &limited).is_err()
+    );
+    let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+    assert!(matches!(
+        build(&two_call_graph, cpu.clone(), limited),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            ..
+        }))
+    ));
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
+    assert_eq!(forks.load(Ordering::SeqCst), 2);
+    assert_eq!(compiles.load(Ordering::SeqCst), 1);
+    let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+    let mut two = build(&two_call_graph, cpu, limits)
+        .expect("the CPU compiler can offer the unpinned call beside the pinned call");
+    let plan = two.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(call, EpId(1)), (neg, EpId(0))])
+    );
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, tail_input);
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
+    assert_eq!(forks.load(Ordering::SeqCst), 3);
+    assert_eq!(compiles.load(Ordering::SeqCst), 2);
+    assert_eq!(two.graph().node(call).op_type, "OuterFusedAddRelu");
+    assert_eq!(two.graph().node(neg).op_type, "Second");
+    assert_eq!(two.graph().opset_import(""), Some(17));
+    assert_eq!(two.graph().opset_import("custom.domain"), Some(1));
+    assert_eq!(
+        two.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 15., 60.]
+    );
 }
 
 #[test]
