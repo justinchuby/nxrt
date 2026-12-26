@@ -1632,6 +1632,82 @@ fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
 }
 
 #[test]
+fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
+    use onnx_transformers_importer::import_step3p7_qkv_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"step3p7", "image_token_id":3, "text_config":{
+            "model_type":"step3p5", "hidden_size":2, "vocab_size":4, "dtype":"bfloat16",
+            "num_hidden_layers":1, "head_dim":2, "layer_types":["sliding_attention"],
+            "attention_other_setting":{"num_attention_heads":2,"num_attention_groups":1},
+        },
+    });
+    let enc = |x: &[f32]| {
+        x.iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let round = |x| half::bf16::from_f32(x).to_f32();
+    let source = [
+        (
+            "q_proj",
+            vec![4, 2],
+            vec![1., 0., 0.75, 1.125, -1., 0.5, 0.25, -0.75],
+        ),
+        ("k_proj", vec![2, 2], vec![0.5, 0.25, 0.75, -0.5]),
+        ("v_proj", vec![2, 2], vec![0., 1., 1., 0.]),
+        ("q_norm", vec![2], vec![0.75, -0.375]),
+        ("k_norm", vec![2], vec![-0.5, 0.25]),
+    ];
+    let tensors: Vec<_> = source
+        .iter()
+        .map(|(key, shape, values)| SourceTensor {
+            name: format!("model.layers.0.self_attn.{key}.weight"),
+            shape: shape.clone(),
+            dtype: "BF16",
+            bytes: enc(values),
+        })
+        .collect();
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_step3p7_qkv_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        0,
+    )
+    .unwrap();
+    for t in tensors {
+        let w = m.weights.named_initializer(&t.name).unwrap();
+        assert!(m.weights.external_mmap_provenance(w.weight()).is_some());
+        assert_eq!(m.weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let x = [1.125f32, -2.25];
+    let input = Tensor::from_raw(DataType::BFloat16, vec![1, 1, 2], &enc(&x)).unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[("hidden_states", &input)])
+        .unwrap();
+    for (i, o) in out.iter().enumerate() {
+        let heads = if i == 0 { 2 } else { 1 };
+        assert_eq!(o.shape, [1, 1, heads, 2]);
+        assert_eq!(o.dtype, DataType::BFloat16);
+        let mut expected: Vec<_> = source[i]
+            .2
+            .chunks_exact(2)
+            .map(|w| round(w[0] * x[0] + w[1] * x[1]))
+            .collect();
+        if i < 2 {
+            for head in expected.chunks_exact_mut(2) {
+                let rms = ((head[0] * head[0] + head[1] * head[1]) * 0.5 + 1e-5).sqrt();
+                for (v, scale) in head.iter_mut().zip(&source[i + 3].2) {
+                    *v = round(*v / rms * (1. + scale));
+                }
+            }
+        }
+        assert_eq!(o.as_bytes(), enc(&expected));
+    }
+}
+
+#[test]
 fn step3p7_attention_readout_gates_each_head_before_projection() {
     use onnx_transformers_importer::import_step3p7_attention_readout_checkpoint;
     let root = tempfile::tempdir().unwrap();

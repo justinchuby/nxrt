@@ -9,8 +9,8 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     clipped_swiglu::ClippedSwiGlu, embedding::build_placeholder_embeddings,
-    head_gated_readout::HeadGatedReadout, ordered_experts::OrderedExperts,
-    rms_lm_readout::build_rms_lm_readout,
+    head_gated_readout::HeadGatedReadout, normalized_qkv::NormalizedQkv,
+    ordered_experts::OrderedExperts, rms_lm_readout::build_rms_lm_readout,
 };
 use nxrt_mobius::nn::{Linear, build_corrected_sigmoid_router};
 use serde::Deserialize;
@@ -49,6 +49,7 @@ struct Text {
     moe_intermediate_size: Option<NonZeroUsize>,
     swiglu_limits: Option<Vec<Option<f32>>>,
     num_attention_heads: Option<NonZeroUsize>,
+    num_attention_groups: Option<NonZeroUsize>,
     head_dim: Option<NonZeroUsize>,
     layer_types: Option<Vec<String>>,
     attention_other_setting: Option<SlidingAttention>,
@@ -59,6 +60,103 @@ struct Text {
 struct SlidingAttention {
     attention_type: Option<String>,
     num_attention_heads: NonZeroUsize,
+    num_attention_groups: Option<NonZeroUsize>,
+}
+
+pub struct ImportedStep3p7Qkv {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub dtype: DataType,
+}
+
+/// Import one layer's Q/K/V projections and offset RMS on Q and K.
+/// Feed already normalized `hidden_states`; outputs are in batch/token/head/lane order.
+pub fn import_step3p7_qkv_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+) -> Result<ImportedStep3p7Qkv> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Step3.7 QKV projection does not take context_limit"
+    );
+    let cfg = Config::read(directory)?;
+    let text = &cfg.text_config;
+    let hidden = text.geometry()?.1;
+    let (heads, width, local) = text.head_geometry(layer)?;
+    let kv = if let Some(local) = local {
+        local.num_attention_groups
+    } else {
+        text.num_attention_groups
+    }
+    .context("Step3.7 QKV requires num_attention_groups for the selected layer")?;
+    ensure!(
+        heads.get().is_multiple_of(kv.get()),
+        "Step3.7 query heads {heads} must be divisible by KV heads {kv}"
+    );
+    let q = heads
+        .get()
+        .checked_mul(width.get())
+        .filter(|&w| i64::try_from(w).is_ok())
+        .context("Step3.7 query width must fit Int64")?;
+    let kv = kv.get() * width.get();
+    let prefix = format!("model.layers.{layer}.self_attn.");
+    let keys = [
+        "q_proj.weight",
+        "k_proj.weight",
+        "v_proj.weight",
+        "q_norm.weight",
+        "k_norm.weight",
+    ];
+    let names = keys.map(|key| format!("{prefix}{key}"));
+    let source = open_text_shards(
+        directory,
+        &names.each_ref().map(String::as_str),
+        admission.clone(),
+    )?;
+    let mut roles = Roles::in_namespace(&source, &prefix, keys[0], cfg.dtype()?)?;
+    ensure!(
+        ![
+            "q_proj.bias",
+            "k_proj.bias",
+            "v_proj.bias",
+            "q_norm.bias",
+            "k_norm.bias"
+        ]
+        .iter()
+        .any(|key| roles.source.contains_key(key)),
+        "Step3.7 QKV requires original biasless projections and RMS scales"
+    );
+    let dtype = roles.dtype;
+    let graph = NormalizedQkv::new(
+        [
+            roles.take_parameter(keys[0], &[q, hidden])?,
+            roles.take_parameter(keys[1], &[kv, hidden])?,
+            roles.take_parameter(keys[2], &[kv, hidden])?,
+        ],
+        [
+            roles.take_parameter(keys[3], &[width.get()])?,
+            roles.take_parameter(keys[4], &[width.get()])?,
+        ],
+        width,
+        text.rms_norm_eps.unwrap_or(1e-5),
+        1.,
+        dtype,
+    )?
+    .build(options.graph_limits)
+    .context("build Step3.7 QKV projection and head normalization")?;
+    let (artifact, weights) = bind_component(
+        "step3p7_qkv",
+        crate::ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedStep3p7Qkv {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype,
+    })
 }
 
 pub struct ImportedStep3p7AttentionReadout {
@@ -85,7 +183,7 @@ pub fn import_step3p7_attention_readout_checkpoint(
     let cfg = Config::read(directory)?;
     let text = &cfg.text_config;
     let hidden = text.geometry()?.1;
-    let (heads, head_width) = text.head_geometry(layer)?;
+    let (heads, head_width, _) = text.head_geometry(layer)?;
     ensure!(
         text.use_head_wise_attn_gate == Some(true),
         "Step3.7 attention readout requires use_head_wise_attn_gate=true"
@@ -133,7 +231,10 @@ pub fn import_step3p7_attention_readout_checkpoint(
 }
 
 impl Text {
-    fn head_geometry(&self, layer: usize) -> Result<(NonZeroUsize, NonZeroUsize)> {
+    fn head_geometry(
+        &self,
+        layer: usize,
+    ) -> Result<(NonZeroUsize, NonZeroUsize, Option<&SlidingAttention>)> {
         let depth = self
             .num_hidden_layers
             .context("Step3.7 attention requires num_hidden_layers")?
@@ -153,7 +254,7 @@ impl Text {
                     .all(|kind| matches!(kind.as_str(), "full_attention" | "sliding_attention")),
             "Step3.7 layer_types must have {depth} full_attention or sliding_attention entries"
         );
-        let heads = if schedule[layer] == "sliding_attention" {
+        let (heads, local) = if schedule[layer] == "sliding_attention" {
             let local = self
                 .attention_other_setting
                 .as_ref()
@@ -165,15 +266,19 @@ impl Text {
                     .is_none_or(|kind| kind == "sliding_attention"),
                 "Step3.7 attention_other_setting must describe sliding_attention"
             );
-            local.num_attention_heads
+            (local.num_attention_heads, Some(local))
         } else {
-            self.num_attention_heads
-                .context("Step3.7 full attention requires num_attention_heads")?
+            (
+                self.num_attention_heads
+                    .context("Step3.7 full attention requires num_attention_heads")?,
+                None,
+            )
         };
         Ok((
             heads,
             self.head_dim
                 .context("Step3.7 attention requires explicit head_dim")?,
+            local,
         ))
     }
 }
