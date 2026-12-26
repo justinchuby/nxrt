@@ -1,4 +1,5 @@
 pub(crate) mod clip_vision;
+pub(crate) mod cohere_compass;
 pub(crate) mod convnext;
 pub(crate) mod dinov2;
 pub(crate) mod dinov3_convnext;

@@ -216,6 +216,9 @@ pub use rwkv::import_rwkv4_step_checkpoint;
 pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
 pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
+pub use vision::cohere_compass::{
+    ImportedCohereCompassPatchStem, import_cohere_compass_patch_stem_checkpoint,
+};
 pub use vision::dinov3_convnext::{
     ImportedDinov3ConvNextBackbone, import_dinov3_convnext_backbone_checkpoint,
 };
