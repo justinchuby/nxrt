@@ -19011,6 +19011,88 @@ fn ordered_host_cover_uses_the_requested_cpu_compiler_after_whole_decline() {
 }
 
 #[test]
+fn ordered_host_cover_keeps_a_complete_installed_prefix_without_rediscovery() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let [neg, relu] = graph.topological_order().unwrap().try_into().unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    for split in [false, true] {
+        let log = |members: &[NodeId]| {
+            let mut provider = AcceleratorEp::new(vec![]);
+            provider.device = DeviceId::cpu();
+            provider.compiled_regions_only = true;
+            provider.legacy_optimizer_decline = Some("fixture declines whole preparation");
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.host_search_events = Some(Mutex::new(Vec::new()));
+            let cache = source_view_cache(&graph).unwrap();
+            let view = nxrt_ir::GraphView::new(&graph, &cache);
+            let indices = members
+                .iter()
+                .map(|&node| view.node_index(node).unwrap())
+                .collect::<Vec<_>>();
+            provider.host_offers = Some(vec![SourceRegionClaim::from_membership(
+                &view,
+                &indices,
+                |node| indices.contains(&node),
+            )]);
+            provider.return_host_artifact = true;
+            provider.inner = provider.inner.with_host_region_compiler(Arc::new(
+                nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+            ));
+            Arc::new(provider)
+        };
+        let members = [neg, relu];
+        let head = log(if split { &members[..1] } else { &members });
+        let tail = log(&[relu]);
+        let mut order = crate::ExecutionProviderOrder::new(head.clone());
+        if split {
+            order = order.then(tail.clone());
+        }
+        let forks = Arc::new(AtomicUsize::new(0));
+        let mut unused = AcceleratorEp::new(vec![]);
+        unused.device = DeviceId::cpu();
+        unused.legacy_optimizer_decline = Some("fixture declines whole preparation");
+        unused.host_compiler_forks = Some(forks.clone());
+        unused.host_compiler_fork_failure =
+            Some("the installed compilers already cover this graph");
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order.then(Arc::new(unused)),
+            false,
+            true,
+            None,
+            None,
+            &limits,
+        )
+        .expect("the installed prefix covers the graph");
+        let plan = &session.routing().unwrap().program.plan;
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(plan.node_placement[&neg], EpId(0));
+        assert_eq!(plan.node_placement[&relu], EpId(u32::from(split)));
+        let queries = |provider: &AcceleratorEp| {
+            provider
+                .host_search_events
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&event| event == "offers")
+                .count()
+        };
+        assert_eq!(queries(&head), 1);
+        assert_eq!(queries(&tail), usize::from(split));
+        assert_eq!(forks.load(Ordering::SeqCst), 0);
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
+}
+
+#[test]
 fn ordered_host_cover_can_start_with_a_native_cpu_compiler_fork() {
     let mut graph = build_chain(&["Neg", "Relu"]);
     let [neg, relu] = graph.topological_order().unwrap().try_into().unwrap();
