@@ -565,3 +565,6 @@ mod multiple;
 
 #[path = "invoke/stack.rs"]
 mod stack;
+
+#[path = "invoke/rotary.rs"]
+mod rotary;

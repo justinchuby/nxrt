@@ -49,8 +49,27 @@ fn indices(dtype: DataType, words: &[i32]) -> anyhow::Result<Tensor> {
 
 #[test]
 fn token_rows_use_paged_storage_after_tensor_prefill() -> anyhow::Result<()> {
-    for dtype in [DataType::Int32, DataType::Int64] {
-        let (g, weights) = stack(Edges::Embedded(dtype), 0)?;
+    for edges in [
+        Edges::Embedded(DataType::Int32),
+        Edges::Embedded(DataType::Int64),
+        Edges::PackedRotary,
+        Edges::HeadMajorRotary,
+    ] {
+        let dtype = if let Edges::Embedded(dtype) = edges {
+            dtype
+        } else {
+            DataType::Int64
+        };
+        let rotary = matches!(edges, Edges::PackedRotary | Edges::HeadMajorRotary);
+        let (g, weights) = stack(edges, 0)?;
+        if rotary {
+            // Each layer reads the same two phase tensors.
+            let count = |op| g.nodes().values().filter(|n| n.op_type == op).count();
+            assert_eq!(
+                (count("RotaryEmbedding"), count("Cos"), count("Sin")),
+                (6, 1, 1)
+            );
+        }
         let open = |owner: KvOwner| -> anyhow::Result<_> {
             Ok(InvocationSession::new(
                 g.clone(),
@@ -83,12 +102,14 @@ fn token_rows_use_paged_storage_after_tensor_prefill() -> anyhow::Result<()> {
                     .map(|i| u8::from(i % length <= p + i / length))
                     .collect::<Vec<_>>(),
             )?;
+            let pos = Tensor::from_i64(&[1, t], &[2, 7, 1, 0, 3][p..length])?;
+            let mut feeds = vec![("indices", &x), ("visible", &mask)];
+            if rotary {
+                feeds.push(("positions", &pos));
+            }
             let run =
                 |s: &mut InvocationSession, [a, b, c]: &[StateValue; 3]| -> anyhow::Result<_> {
-                    Ok(s.invoke(
-                        &[("indices", &x), ("visible", &mask)],
-                        &[("a", a), ("b", b), ("c", c)],
-                    )?)
+                    Ok(s.invoke(&feeds, &[("a", a), ("b", b), ("c", c)])?)
                 };
             let (i, e, a) = counts.calls();
             let actual = run(&mut direct, &past)?;
@@ -126,8 +147,20 @@ fn close(a: &Tensor, b: &Tensor) {
 
 #[test]
 fn tensor_feedback_and_opaque_inputs_prove_the_same_transitions() -> anyhow::Result<()> {
+    for edges in [
+        Edges::Embedded(DataType::Int64),
+        Edges::PackedRotary,
+        Edges::HeadMajorRotary,
+    ] {
+        transitions(edges)?;
+    }
+    Ok(())
+}
+
+fn transitions(edges: Edges) -> anyhow::Result<()> {
     use nxrt_ir::state::{KvBinding, recognize_kv};
-    let (g, _) = stack(Edges::Embedded(DataType::Int64), 0)?;
+    let rotary = matches!(edges, Edges::PackedRotary | Edges::HeadMajorRotary);
+    let (g, _) = stack(edges, 0)?;
     let roots = g.inputs()[..3]
         .iter()
         .map(|&input| NativeKvInput {
@@ -165,13 +198,42 @@ fn tensor_feedback_and_opaque_inputs_prove_the_same_transitions() -> anyhow::Res
     assert_eq!(tensor.direct_appends().count(), 0);
     assert_eq!(expected.direct_appends().count(), 0);
 
-    // Keep all shape annotations intact. A different Gather axis or a
-    // normalization over time invalidates the shared row proof.
-    for (op, axis) in [
-        ("Gather", 1),
-        ("LayerNormalization", 1),
-        ("RMSNormalization", 0),
-    ] {
+    // Keep the declared shapes intact while invalidating the producer proof.
+    let mut changes = vec![
+        ("Gather", "axis", 1),
+        ("LayerNormalization", "axis", 1),
+        ("RMSNormalization", "axis", 0),
+    ];
+    if rotary {
+        let plan = native.partition_kv_rows().unwrap();
+        for phase in src
+            .nodes()
+            .values()
+            .filter(|n| matches!(n.op_type.as_str(), "Cos" | "Sin"))
+        {
+            let id = phase.outputs()[0].unwrap();
+            assert!(
+                plan.waves[0]
+                    .projections
+                    .as_ref()
+                    .unwrap()
+                    .outputs()
+                    .contains(&id)
+            );
+            for wave in &plan.waves[1..] {
+                assert!(wave.projections.as_ref().unwrap().input_ids().contains(&id));
+            }
+            assert!(!plan.waves[1].release.contains(&id));
+            assert!(plan.waves[2].release.contains(&id));
+        }
+        changes.extend([
+            ("RotaryEmbedding", "num_heads", 3),
+            ("RotaryEmbedding", "rotary_embedding_dim", 1),
+            ("RotaryEmbedding", "rotary_embedding_dim", 4),
+            ("RotaryEmbedding", "interleaved", 2),
+        ]);
+    }
+    for (op, attribute, value) in changes {
         let mutate = |graph: &mut Graph| {
             let id = graph
                 .nodes()
@@ -182,14 +244,20 @@ fn tensor_feedback_and_opaque_inputs_prove_the_same_transitions() -> anyhow::Res
             graph
                 .node_mut(id)
                 .attributes_mut()
-                .insert("axis".into(), Attribute::Int(axis));
+                .insert(attribute.into(), Attribute::Int(value));
         };
         let mut bad = src.clone();
         mutate(&mut bad);
-        assert!(NativeStateGraph::new(bad, &roots).is_err(), "{op}");
+        assert!(
+            NativeStateGraph::new(bad, &roots).is_err(),
+            "{op} {attribute}={value}"
+        );
         let mut bad = flat.graph.clone();
         mutate(&mut bad);
-        assert!(recognize_kv(&bad, &feedback).is_none(), "{op}");
+        assert!(
+            recognize_kv(&bad, &feedback).is_none(),
+            "{op} {attribute}={value}"
+        );
     }
     Ok(())
 }
