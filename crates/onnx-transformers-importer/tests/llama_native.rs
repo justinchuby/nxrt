@@ -1632,6 +1632,73 @@ fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
 }
 
 #[test]
+fn voxtral_projector_packs_every_frame_group_in_clip_order() {
+    use onnx_transformers_importer::import_voxtral_projector_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = json!({
+        "model_type":"voxtral", "architectures":["VoxtralForConditionalGeneration"],"torch_dtype":"bfloat16",
+        "audio_config":{"model_type":"voxtral_encoder","hidden_size":1,"intermediate_size":2,"max_source_positions":4},
+        "text_config":{"hidden_size":2}, "projector_hidden_act":"relu",
+    });
+    let enc = |x: &[f32]| {
+        x.iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let tensors = [
+        SourceTensor {
+            name: "multi_modal_projector.linear_1.weight".into(),
+            shape: vec![2, 2],
+            dtype: "BF16",
+            bytes: enc(&[1., 0., 0., -1.]),
+        },
+        SourceTensor {
+            name: "language_model.model.embed_tokens.weight".into(),
+            shape: vec![1, 2],
+            dtype: "BF16",
+            bytes: enc(&[1., 2.]),
+        },
+        SourceTensor {
+            name: "multi_modal_projector.linear_2.weight".into(),
+            shape: vec![2, 2],
+            dtype: "BF16",
+            bytes: enc(&[0., 1., 1., 0.]),
+        },
+    ];
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let import = || {
+        import_voxtral_projector_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+        )
+    };
+    let m = import().unwrap();
+    assert_eq!(m.audio_tokens_per_clip, 2);
+    assert_eq!(m.dtype, DataType::BFloat16);
+    for t in [&tensors[0], &tensors[2]] {
+        let w = m.weights.named_initializer(&t.name).unwrap();
+        assert!(m.weights.external_mmap_provenance(w.weight()).is_some());
+        assert_eq!(m.weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let states = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![2, 4, 1],
+        &enc(&[1., -2., 3., 4., -5., -6., 7., -8.]),
+    )
+    .unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[("audio_hidden_states", &states)])
+        .unwrap();
+    assert_eq!(out[0].shape, [4, 2]);
+    assert_eq!(out[0].as_bytes(), enc(&[2., 1., 0., 3., 6., 0., 8., 7.]));
+    cfg["audio_config"]["max_source_positions"] = json!(3);
+    write_config(root.path(), &cfg);
+    assert!(format!("{:#}", import().err().unwrap()).contains("complete frame groups"));
+}
+
+#[test]
 fn step3p7_attention_context_replays_typed_kv_with_local_causality() {
     use onnx_transformers_importer::import_step3p7_attention_context_checkpoint;
     let root = tempfile::tempdir().unwrap();
