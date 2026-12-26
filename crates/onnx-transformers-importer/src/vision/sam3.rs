@@ -33,6 +33,7 @@ pub use scoring::{ImportedSam3QueryScoring, import_sam3_query_scoring_checkpoint
 mod tower;
 mod tracker_decoder;
 mod tracker_memory;
+mod tracker_memory_attention;
 mod tracker_prompts;
 
 pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
@@ -49,6 +50,9 @@ pub use tracker_memory::{
     ImportedSam3TrackerMemoryEncoder, ImportedSam3TrackerMemoryMask,
     import_sam3_tracker_memory_encoder_checkpoint, import_sam3_tracker_memory_entry_checkpoint,
     import_sam3_tracker_memory_mask_checkpoint,
+};
+pub use tracker_memory_attention::{
+    ImportedSam3TrackerMemoryAttention, import_sam3_tracker_memory_attention_checkpoint,
 };
 pub use tracker_prompts::{
     ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,

@@ -15,14 +15,18 @@ use nxrt_mobius::{
     },
     nn::{Activation, LayerNorm},
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 #[derive(Deserialize)]
-struct Config {
+struct Header {
     architectures: Option<Vec<String>>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Config {
     mask_downsampler_embed_dim: Option<NonZeroUsize>,
     mask_downsampler_kernel_size: Option<NonZeroUsize>,
     mask_downsampler_stride: Option<NonZeroUsize>,
@@ -70,7 +74,7 @@ pub fn import_sam3_tracker_memory_mask_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMemoryMask> {
-    let config = read_config(directory, options)?;
+    let config: Config = read_video_config(directory, options)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let (component, width) = config.bind_mask(&source)?;
     let graph = component
@@ -128,7 +132,7 @@ fn import_memory_encoder(
     options: ImportOptions,
     entry: Option<bool>,
 ) -> Result<ImportedSam3TrackerMemoryEncoder> {
-    let config = read_config(directory, options)?;
+    let config: Config = read_video_config(directory, options)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let component = config.bind_encoder(&source, entry.is_some())?;
     let (graph, name) = if let Some(mask_from_points) = entry {
@@ -162,14 +166,17 @@ fn import_memory_encoder(
     })
 }
 
-fn read_config(directory: &Path, options: ImportOptions) -> Result<Config> {
+pub(super) fn read_video_config<T: DeserializeOwned>(
+    directory: &Path,
+    options: ImportOptions,
+) -> Result<T> {
     let bytes = vision_config(directory, options)?;
     ensure!(
         checkpoint_identity(&bytes)?.model_type == "sam3_tracker_video",
         "SAM3 tracker memory encoding requires a built-in Sam3TrackerVideoModel checkpoint"
     );
-    let config: Config =
-        serde_json::from_slice(&bytes).context("read tracker video memory encoder config")?;
+    let config: Header =
+        serde_json::from_slice(&bytes).context("read tracker video checkpoint header")?;
     ensure!(
         config
             .architectures
@@ -182,7 +189,24 @@ fn read_config(directory: &Path, options: ImportOptions) -> Result<Config> {
         dtype.is_none_or(|dtype| dtype == DataType::Float32),
         "tracker video memory encoding supports original Float32 weights, not {dtype:?}"
     );
-    Ok(config)
+    serde_json::from_slice(&bytes).context("read tracker video component config")
+}
+
+pub(super) fn memory_namespace(source: &AdmittedSafeTensors, component: &str) -> Result<String> {
+    let canonical = format!("{component}.");
+    let wrapped = format!("tracker_model.{component}.");
+    let mut present = [false; 2];
+    for (key, _) in source.tensors() {
+        present[0] |= key.starts_with(&canonical);
+        present[1] |= key.starts_with(&wrapped);
+    }
+    match present {
+        [true, false] => Ok(canonical),
+        [false, true] => Ok(wrapped),
+        _ => bail!(
+            "tracker video {component} requires one complete canonical or tracker_model namespace; found canonical/wrapped presence {present:?}"
+        ),
+    }
 }
 
 impl Config {
@@ -225,10 +249,10 @@ impl Config {
             self.mask_downsampler_hidden_act.as_deref(),
             "mask_downsampler_hidden_act",
         )?;
-        let namespace = mask_namespace(source)?;
+        let namespace = memory_namespace(source, "memory_encoder.mask_downsampler")?;
         let mut roles = Roles::in_namespace(
             source,
-            namespace,
+            &namespace,
             "final_conv.weight",
             Some(DataType::Float32),
         )?;
@@ -322,7 +346,8 @@ impl Config {
                 self.mask_extent(&mask, grid[1])?,
             ]
         };
-        let namespace = mask_namespace(source)?
+        let mask_namespace = memory_namespace(source, "memory_encoder.mask_downsampler")?;
+        let namespace = mask_namespace
             .strip_suffix("mask_downsampler.")
             .context("resolve tracker memory encoder namespace")?;
         let mut roles = Roles::in_namespace(
@@ -458,7 +483,8 @@ impl Config {
         mask_from_points: bool,
     ) -> Result<SpatialMemoryEntry> {
         let occlusion = if self.enable_occlusion_spatial_embedding.unwrap_or(true) {
-            let prefix = mask_namespace(source)?
+            let namespace = memory_namespace(source, "memory_encoder.mask_downsampler")?;
+            let prefix = namespace
                 .strip_suffix("memory_encoder.mask_downsampler.")
                 .context("resolve tracker occlusion tensor namespace")?;
             let name = format!("{prefix}occlusion_spatial_embedding_parameter");
@@ -478,7 +504,7 @@ impl Config {
     }
 }
 
-fn activation(name: Option<&str>, field: &str) -> Result<Activation> {
+pub(super) fn activation(name: Option<&str>, field: &str) -> Result<Activation> {
     Ok(match name.unwrap_or("gelu") {
         "gelu" => Activation::GeluErf,
         "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
@@ -488,23 +514,6 @@ fn activation(name: Option<&str>, field: &str) -> Result<Activation> {
             "unsupported tracker video {field}={name:?}; use a supported checkpoint activation"
         ),
     })
-}
-
-fn mask_namespace(source: &AdmittedSafeTensors) -> Result<&'static str> {
-    let canonical = "memory_encoder.mask_downsampler.";
-    let wrapped = "tracker_model.memory_encoder.mask_downsampler.";
-    let mut present = [false; 2];
-    for (key, _) in source.tensors() {
-        present[0] |= key.starts_with(canonical);
-        present[1] |= key.starts_with(wrapped);
-    }
-    match present {
-        [true, false] => Ok(canonical),
-        [false, true] => Ok(wrapped),
-        _ => bail!(
-            "tracker video mask downsampler requires one complete canonical or tracker_model namespace; found canonical/wrapped presence {present:?}"
-        ),
-    }
 }
 
 fn conv(roles: &mut Roles<'_>, name: &str, shape: [usize; 4]) -> Result<[Parameter; 2]> {

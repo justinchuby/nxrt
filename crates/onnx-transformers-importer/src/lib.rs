@@ -328,9 +328,10 @@ pub use vision::sam3::{
     import_sam3_tracker_two_way_checkpoint,
 };
 pub use vision::sam3::{
-    ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerMemoryEncoder, ImportedSam3TrackerMemoryMask,
-    ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,
-    import_sam3_tracker_mask_prompt_checkpoint, import_sam3_tracker_memory_encoder_checkpoint,
+    ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerMemoryAttention,
+    ImportedSam3TrackerMemoryEncoder, ImportedSam3TrackerMemoryMask, ImportedSam3TrackerPrompts,
+    Sam3TrackerSparsePrompts, import_sam3_tracker_mask_prompt_checkpoint,
+    import_sam3_tracker_memory_attention_checkpoint, import_sam3_tracker_memory_encoder_checkpoint,
     import_sam3_tracker_memory_entry_checkpoint, import_sam3_tracker_memory_mask_checkpoint,
     import_sam3_tracker_prompts_checkpoint,
 };
