@@ -157,6 +157,75 @@ fn visible(t: usize, past: usize) -> anyhow::Result<Tensor> {
 }
 
 #[test]
+fn projected_prefix_matches_a_shorter_run_and_resumes_in_a_second_session() -> anyhow::Result<()> {
+    use nxrt_session::state::{SlotBinding, StateSlots};
+    let (g, weights) = reload(Readout::Contexts)?;
+    let store = pool(16)?;
+    for owner in [
+        KvOwner::dense(8.try_into()?),
+        KvOwner::with_store(8.try_into()?, Arc::new(store.clone())),
+    ] {
+        let open = || -> anyhow::Result<_> {
+            Ok(InvocationSession::new(
+                g.clone(),
+                weights.clone(),
+                cpu()?,
+                &[("history", owner.clone())],
+            )?
+            .bind_slots(&[SlotBinding {
+                slot: "kv",
+                input: "history",
+                successor: Some("extended"),
+            }])?)
+        };
+        let mut producer = open()?;
+        let mut consumer = open()?;
+        let root = StateSlots::start(&[("kv", producer.session().empty("history")?)])?.pin()?;
+        let data = [1., 2., 3., 0., -1., 1., 3., 4., 0., -4., 2., -1.];
+        let input = |n| Tensor::from_f32(&[1, n, 3], &data[..3 * n]);
+        for accepted in 1..=4usize {
+            let branch = root.fork();
+            let oracle = root.fork();
+            let chunk = producer.stage_kv_chunk(
+                branch.reserve(&branch.version()?)?,
+                &[("hidden", &input(4)?), ("visible", &visible(4, 0)?)],
+            )?;
+            // The public feed is [B,T,I]. Its feature width is not the row count.
+            assert_eq!(chunk.rows().get(), 4);
+            let cut = chunk.publish(accepted.try_into()?)?;
+            let short = producer.run(
+                oracle.reserve(&oracle.version()?)?,
+                &[
+                    ("hidden", &input(accepted)?),
+                    ("visible", &visible(accepted, 0)?),
+                ],
+            )?;
+            for (a, b) in cut
+                .get()
+                .get("kv")?
+                .export()?
+                .iter()
+                .zip(short.state.get().get("kv")?.export()?)
+            {
+                assert_eq!(a.shape, b.shape);
+                assert_eq!(a.as_bytes(), b.as_bytes());
+            }
+            let x = input(1)?;
+            let mask = visible(1, accepted)?;
+            let feeds = [("hidden", &x), ("visible", &mask)];
+            let actual = consumer.run(branch.reserve(cut.version())?, &feeds)?;
+            let expected = producer.run(oracle.reserve(short.state.version())?, &feeds)?;
+            assert_eq!(
+                actual.outputs["global"].as_bytes(),
+                expected.outputs["global"].as_bytes()
+            );
+        }
+    }
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn grouped_projections_alternate_rows_and_chunks_without_history_replay() -> anyhow::Result<()> {
     let (g, weights) = reload(Readout::Contexts)?;
     let counts = Arc::new(StoreCounts::default());

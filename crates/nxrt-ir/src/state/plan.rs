@@ -59,6 +59,13 @@ enum Role {
     Output,
 }
 
+/// A public feed and the axis corresponding to appended KV rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvRowFeed<'a> {
+    pub name: &'a str,
+    pub axis: usize,
+}
+
 /// A borrowed tensor binding. Masks and write indices require contiguous Host bytes.
 pub struct Binding<'a> {
     pub dtype: DataType,
@@ -100,7 +107,30 @@ impl KvPlan {
     /// the new rows depends only on the corresponding input rows. This says
     /// nothing about a reader's outputs, which may see the entire append.
     pub fn direct_appends(&self) -> impl Iterator<Item = (KvSource, KvSource, [&str; 2])> {
-        self.source_operations().filter_map(|op| {
+        self.appends_with(|source| match source {
+            Source::Feed(name, _) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
+    /// A cut after row N cannot depend on later feed rows. This proof
+    /// applies only to the appended state, never to reader outputs.
+    pub fn prefix_appends(&self) -> impl Iterator<Item = (KvSource, KvSource, [KvRowFeed<'_>; 2])> {
+        self.appends_with(|source| match source {
+            Source::Feed(name, _) => Some(KvRowFeed { name, axis: 2 }),
+            Source::Projected { proof, .. } => {
+                let (name, axis) = proof.prefix_feed()?;
+                Some(KvRowFeed { name, axis })
+            }
+            _ => None,
+        })
+    }
+
+    fn appends_with<'a, T: 'a>(
+        &'a self,
+        operand: impl Fn(&'a Source) -> Option<T> + 'a,
+    ) -> impl Iterator<Item = (KvSource, KvSource, [T; 2])> + 'a {
+        self.source_operations().filter_map(move |op| {
             let KvOp::Update {
                 write: KvWrite::Append,
                 past,
@@ -110,10 +140,7 @@ impl KvPlan {
             else {
                 return None;
             };
-            let feed = |id| match &self.ports[&id].source {
-                Source::Feed(name, _) => Some(name.as_str()),
-                _ => None,
-            };
+            let feed = |id| operand(&self.ports[&id].source);
             Some((past, next, [feed(k)?, feed(v)?]))
         })
     }
