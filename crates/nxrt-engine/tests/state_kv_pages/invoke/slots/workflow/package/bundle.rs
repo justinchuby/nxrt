@@ -355,3 +355,27 @@ fn dynamic_philox_replays_across_sessions_and_shape_changes() -> anyhow::Result<
     }
     Ok(())
 }
+
+#[test]
+fn explicit_stream_cannot_hide_a_second_advancing_generator() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 512,
+        max_inline_bytes: 4096,
+    });
+    let stream = g.rng_input("prior")?;
+    let (sample, next) = g.ops().rng_draw(&stream, &[4], RngDistribution::Uniform)?;
+    let hidden = g.ops().onnx(
+        "RandomUniformLike",
+        &[(&sample).into()],
+        &[("seed", nxrt_ir::Attribute::Float(7.))],
+    )?;
+    g.output("hidden", &hidden)?;
+    g.rng_output("next", &next)?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    let err = open(&bytes, &BundleOwner::new())
+        .err()
+        .expect("a seed cannot rewind an implicit cursor on cancellation");
+    assert!(err.to_string().contains("implicit node state"), "{err:#}");
+    assert!(err.to_string().contains("explicit state ports"), "{err:#}");
+    Ok(())
+}

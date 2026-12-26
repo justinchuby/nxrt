@@ -92,6 +92,7 @@ impl Projection {
             .execution_providers(providers)
             .model_graph(graph, weights)
             .build()?;
+        crate::state::require_explicit_state(&session)?;
         if !session
             .outputs()
             .iter()
