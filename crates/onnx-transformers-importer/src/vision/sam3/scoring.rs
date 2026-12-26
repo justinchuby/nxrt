@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::prompt_query_scoring::PromptQueryScoring,
@@ -44,15 +44,34 @@ pub fn import_sam3_query_scoring_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedSam3QueryScoring> {
     let bytes = vision_config(directory, options)?;
-    let (architecture, decoder_type) = match checkpoint_identity(&bytes)?.model_type.as_str() {
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let component = bind(&bytes, &source)?;
+    let width = component.width.get();
+    let graph = component
+        .build(options.graph_limits)
+        .context("build the SAM3 detector query scoring graph")?;
+    let (artifact, weights) = bind_component(
+        "sam3_query_scoring",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3QueryScoring {
+        graph: artifact.into_parts().0,
+        weights,
+        width,
+    })
+}
+
+pub(super) fn bind(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<PromptQueryScoring> {
+    let (architecture, decoder_type) = match checkpoint_identity(bytes)?.model_type.as_str() {
         "sam3" => ("Sam3Model", "sam3_detr_decoder"),
         "sam3_lite_text" => ("Sam3LiteTextModel", "sam3_lite_text_detr_decoder"),
         name => anyhow::bail!(
             "SAM3 query scoring does not support model_type={name:?}; use a full Sam3Model or Sam3LiteTextModel checkpoint"
         ),
     };
-    let config: Config =
-        serde_json::from_slice(&bytes).context("read SAM3 query scoring config")?;
+    let config: Config = serde_json::from_slice(bytes).context("read SAM3 query scoring config")?;
     let decoder = config.detr_decoder_config.unwrap_or_default();
     ensure!(
         config
@@ -80,9 +99,8 @@ pub fn import_sam3_query_scoring_checkpoint(
         [hidden, inner].iter().all(|&n| i64::try_from(n).is_ok()),
         "SAM3 query scoring hidden_size={hidden} and intermediate_size={inner} must fit ONNX Int64"
     );
-    let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut roles = Roles::in_namespace(
-        &source,
+        source,
         "dot_product_scoring.",
         "query_proj.weight",
         Some(DataType::Float32),
@@ -103,18 +121,5 @@ pub fn import_sam3_query_scoring_checkpoint(
             "unexpected SAM3 query scoring tensor {key:?}; restore the original scoring weights"
         );
     }
-    let graph = component
-        .build(options.graph_limits)
-        .context("build the SAM3 detector query scoring graph")?;
-    let (artifact, weights) = bind_component(
-        "sam3_query_scoring",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedSam3QueryScoring {
-        graph: artifact.into_parts().0,
-        weights,
-        width: hidden,
-    })
+    Ok(component)
 }

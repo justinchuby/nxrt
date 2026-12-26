@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::spatial_prompt_encoder::PromptConditionedVisionEncoder;
 use serde::Deserialize;
@@ -49,11 +49,34 @@ pub fn import_sam3_detr_encoder_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedSam3DetrEncoder> {
     let bytes = vision_config(directory, options)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let encoder = bind(&bytes, &source)?;
+    let width = encoder.width.get();
+    let graph = encoder
+        .build(options.graph_limits)
+        .context("build the SAM3 prompt-conditioned DETR encoder")?;
+    let (artifact, weights) = bind_component(
+        "sam3_detr_encoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3DetrEncoder {
+        graph: artifact.into_parts().0,
+        weights,
+        width,
+    })
+}
+
+pub(super) fn bind(
+    bytes: &[u8],
+    source: &AdmittedSafeTensors,
+) -> Result<PromptConditionedVisionEncoder> {
     ensure!(
-        checkpoint_identity(&bytes)?.model_type == "sam3",
+        checkpoint_identity(bytes)?.model_type == "sam3",
         "SAM3 DETR encoder requires a full built-in Sam3Model checkpoint"
     );
-    let config: Config = serde_json::from_slice(&bytes).context("read SAM3 DETR encoder config")?;
+    let config: Config = serde_json::from_slice(bytes).context("read SAM3 DETR encoder config")?;
     let encoder = config.detr_encoder_config.unwrap_or_default();
     ensure!(
         config
@@ -84,9 +107,8 @@ pub fn import_sam3_detr_encoder_checkpoint(
     let depth = encoder.num_layers.unwrap_or(6);
     let width_type = validate_layers(width, inner, heads, depth)?;
     let activation = activation(encoder.hidden_act.as_deref())?;
-    let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut roles = Roles::in_namespace(
-        &source,
+        source,
         "detr_encoder.",
         "layers.0.layer_norm1.weight",
         Some(DataType::Float32),
@@ -97,22 +119,9 @@ pub fn import_sam3_detr_encoder_checkpoint(
             "unexpected SAM3 DETR encoder tensor {key:?}; restore the original encoder weights"
         );
     }
-    let graph = PromptConditionedVisionEncoder {
+    Ok(PromptConditionedVisionEncoder {
         width: width_type,
         heads,
         layers,
-    }
-    .build(options.graph_limits)
-    .context("build the SAM3 prompt-conditioned DETR encoder")?;
-    let (artifact, weights) = bind_component(
-        "sam3_detr_encoder",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedSam3DetrEncoder {
-        graph: artifact.into_parts().0,
-        weights,
-        width,
     })
 }

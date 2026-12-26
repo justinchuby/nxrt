@@ -3,7 +3,7 @@
 use super::absolute_seq2seq::unsqueeze;
 use crate::{
     Result,
-    builder::{GraphBuilder, Input, Limits, Module},
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Value},
     nn::{LayerNorm, Linear, Mlp},
 };
 use nxrt_ir::{DataType, Graph};
@@ -36,13 +36,25 @@ impl PromptQueryScoring {
             vec![batch, tokens, width.into()],
         )?;
         let mask = graph.input("prompt_mask", DataType::Bool, vec![batch, tokens])?;
-        let mut op = graph.ops();
-        let update = self.prompt_mlp.forward(&mut op, prompt.clone())?;
-        let features = op.add(&prompt, &update)?;
-        let features = self.prompt_norm.forward(&mut op, features)?;
-        let keep = op.cast(&mask, DataType::Float32)?;
-        let keep = unsqueeze(&mut op, &keep, &[2])?;
-        let reduce = |op: &mut crate::builder::OpBuilder<'_>, x: &crate::builder::Value| {
+        let scores = self.forward(&mut graph.ops(), queries, &prompt, &mask)?;
+        graph.output("pred_logits", &scores)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        queries: Value,
+        prompt: &Value,
+        mask: &Value,
+    ) -> Result<Value> {
+        let width = self.width.get();
+        let update = self.prompt_mlp.forward(op, prompt.clone())?;
+        let features = op.add(prompt, &update)?;
+        let features = self.prompt_norm.forward(op, features)?;
+        let keep = op.cast(mask, DataType::Float32)?;
+        let keep = unsqueeze(op, &keep, &[2])?;
+        let reduce = |op: &mut OpBuilder<'_>, x: &Value| {
             op.onnx(
                 "ReduceSum",
                 &[x.into(), Input::Ints(&[1])],
@@ -50,13 +62,13 @@ impl PromptQueryScoring {
             )
         };
         let sum = op.mul(&features, &keep)?;
-        let sum = reduce(&mut op, &sum)?;
-        let count = reduce(&mut op, &keep)?;
+        let sum = reduce(op, &sum)?;
+        let count = reduce(op, &keep)?;
         let count = op.onnx("Max", &[(&count).into(), Input::F32(1.)], &[])?;
         let pooled = op.onnx("Div", &[(&sum).into(), (&count).into()], &[])?;
-        let text = self.prompt_projection.forward(&mut op, pooled)?;
-        let text = unsqueeze(&mut op, &text, &[0, 3])?;
-        let queries = self.query_projection.forward(&mut op, queries)?;
+        let text = self.prompt_projection.forward(op, pooled)?;
+        let text = unsqueeze(op, &text, &[0, 3])?;
+        let queries = self.query_projection.forward(op, queries)?;
         let scores = op.matmul(&queries, &text)?;
         let scores = op.onnx(
             "Mul",
@@ -66,12 +78,10 @@ impl PromptQueryScoring {
             ],
             &[],
         )?;
-        let scores = op.onnx(
+        op.onnx(
             "Clip",
             &[(&scores).into(), Input::F32(-12.), Input::F32(12.)],
             &[],
-        )?;
-        graph.output("pred_logits", &scores)?;
-        graph.finish()
+        )
     }
 }

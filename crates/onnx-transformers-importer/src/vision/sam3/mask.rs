@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     builder::Parameter,
@@ -57,14 +57,36 @@ pub fn import_sam3_mask_decoder_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedSam3MaskDecoder> {
     let bytes = vision_config(directory, options)?;
-    let (architecture, decoder_type) = match checkpoint_identity(&bytes)?.model_type.as_str() {
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let component = bind(&bytes, &source)?;
+    let width = component.width.get();
+    let skip_levels = component.stages.len();
+    let graph = component
+        .build(options.graph_limits)
+        .context("build the SAM3 prompt-conditioned mask decoder")?;
+    let (artifact, weights) = bind_component(
+        "sam3_mask_decoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3MaskDecoder {
+        graph: artifact.into_parts().0,
+        weights,
+        width,
+        skip_levels,
+    })
+}
+
+pub(super) fn bind(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<PromptPixelDecoder> {
+    let (architecture, decoder_type) = match checkpoint_identity(bytes)?.model_type.as_str() {
         "sam3" => ("Sam3Model", "sam3_mask_decoder"),
         "sam3_lite_text" => ("Sam3LiteTextModel", "sam3_lite_text_mask_decoder"),
         name => anyhow::bail!(
             "SAM3 mask decoding does not support model_type={name:?}; use a full Sam3Model or Sam3LiteTextModel checkpoint"
         ),
     };
-    let config: Config = serde_json::from_slice(&bytes).context("read SAM3 mask decoder config")?;
+    let config: Config = serde_json::from_slice(bytes).context("read SAM3 mask decoder config")?;
     let decoder = config.mask_decoder_config.unwrap_or_default();
     ensure!(
         config
@@ -119,9 +141,8 @@ pub fn import_sam3_mask_decoder_checkpoint(
         skip_levels <= available && available <= 64,
         "SAM3 mask decoder needs {skip_levels} upsampling stages but config declares {available}; restore the matching pyramid and decoder settings (at most 64 stages)"
     );
-    let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut roles = Roles::in_namespace(
-        &source,
+        source,
         "mask_decoder.",
         "instance_projection.weight",
         Some(DataType::Float32),
@@ -164,21 +185,7 @@ pub fn import_sam3_mask_decoder_checkpoint(
             "unexpected SAM3 mask decoder tensor {key:?}; restore original mask decoder weights"
         );
     }
-    let graph = component
-        .build(options.graph_limits)
-        .context("build the SAM3 prompt-conditioned mask decoder")?;
-    let (artifact, weights) = bind_component(
-        "sam3_mask_decoder",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedSam3MaskDecoder {
-        graph: artifact.into_parts().0,
-        weights,
-        width: hidden,
-        skip_levels,
-    })
+    Ok(component)
 }
 
 fn conv(

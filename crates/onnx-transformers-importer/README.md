@@ -693,6 +693,15 @@ Supply any `skip_features.{i}` in NCHW, from the next finer detector level
 to the finest. The import reports the required `skip_levels`. Outputs
 `pred_masks` and `semantic_seg` are raw logits at the decoded resolution.
 
+`import_sam3_image_head_checkpoint` composes the standard SAM3 DETR
+encoder, decoder, scoring, and masks. Feed prepared prompts with their
+Boolean mask and NCHW pyramid maps. Drop the last pyramid level; use the
+coarsest remaining level for `vision_features` and `vision_positions`,
+then pass finer feature maps from coarse to fine as `skip_features.{i}`.
+Outputs are raw final-layer `pred_masks`, normalized corner-form
+`pred_boxes`, `pred_logits`, `presence_logits`, and `semantic_seg`.
+Image, text, and box prompt preparation remain separate.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,

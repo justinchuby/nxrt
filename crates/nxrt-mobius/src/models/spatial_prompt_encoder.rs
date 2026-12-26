@@ -117,7 +117,7 @@ impl PromptConditionedVisionEncoder {
         let vision_rows = graph.symbol("vision_rows")?;
         let prompts = graph.symbol("prompt_rows")?;
         let image_shape = vec![batch, vision_rows, width.into()];
-        let mut image = graph.input("vision_features", DataType::Float32, image_shape.clone())?;
+        let image = graph.input("vision_features", DataType::Float32, image_shape.clone())?;
         let positions = graph.input("vision_positions", DataType::Float32, image_shape)?;
         let prompt = graph.input(
             "prompt_features",
@@ -125,14 +125,27 @@ impl PromptConditionedVisionEncoder {
             vec![batch, prompts, width.into()],
         )?;
         let mask = graph.input("prompt_mask", DataType::Bool, vec![batch, prompts])?;
-        let mut op = graph.ops();
-        let keep = key_visibility(&mut op, &mask)?;
-        let bias = additive_mask(&mut op, &keep)?;
+        let image = self.forward(&mut graph.ops(), image, &positions, &prompt, &mask)?;
+        graph.output("last_hidden_state", &image)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        mut image: Value,
+        positions: &Value,
+        prompt: &Value,
+        mask: &Value,
+    ) -> Result<Value> {
+        let heads = self.heads.get();
+        let keep = key_visibility(op, mask)?;
+        let bias = additive_mask(op, &keep)?;
         let attention = AttentionInputs {
-            self_position: Some(&positions),
+            self_position: Some(positions),
             self_mask: None,
-            cross_key: &prompt,
-            cross_value: &prompt,
+            cross_key: prompt,
+            cross_value: prompt,
             cross_mask: Some(&bias),
             heads: heads as i64,
         };
@@ -141,8 +154,7 @@ impl PromptConditionedVisionEncoder {
                 layer.forward(op, image, &attention)
             })?;
         }
-        graph.output("last_hidden_state", &image)?;
-        graph.finish()
+        Ok(image)
     }
 }
 

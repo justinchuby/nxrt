@@ -66,6 +66,7 @@ pub mod position_pool;
 pub mod positioned_memory;
 pub mod prompt_pixel_decoder;
 pub mod prompt_query_scoring;
+pub mod prompted_image_head;
 pub mod region_embeddings;
 pub mod relative_bias_vision;
 pub mod relative_conformer;

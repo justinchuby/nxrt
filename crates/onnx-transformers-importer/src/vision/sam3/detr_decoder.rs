@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::spatial_query_decoder::{SpatialQueryDecoder, SpatialQueryLayer},
@@ -53,11 +53,33 @@ pub fn import_sam3_detr_decoder_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedSam3DetrDecoder> {
     let bytes = vision_config(directory, options)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let component = bind(&bytes, &source)?;
+    let width = component.width.get();
+    let num_queries = component.queries.get();
+    let graph = component
+        .build(options.graph_limits)
+        .context("build the SAM3 single-level DETR decoder")?;
+    let (artifact, weights) = bind_component(
+        "sam3_detr_decoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3DetrDecoder {
+        graph: artifact.into_parts().0,
+        weights,
+        width,
+        num_queries,
+    })
+}
+
+pub(super) fn bind(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<SpatialQueryDecoder> {
     ensure!(
-        checkpoint_identity(&bytes)?.model_type == "sam3",
+        checkpoint_identity(bytes)?.model_type == "sam3",
         "SAM3 DETR decoder requires a full built-in Sam3Model checkpoint"
     );
-    let config: Config = serde_json::from_slice(&bytes).context("read SAM3 DETR decoder config")?;
+    let config: Config = serde_json::from_slice(bytes).context("read SAM3 DETR decoder config")?;
     let decoder = config.detr_decoder_config.unwrap_or_default();
     ensure!(
         config
@@ -99,9 +121,8 @@ pub fn import_sam3_detr_decoder_checkpoint(
         "SAM3 DETR needs hidden_size divisible by four and an Int64 query count with room for presence"
     );
     let activation = activation(decoder.hidden_act.as_deref())?;
-    let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut roles = Roles::in_namespace(
-        &source,
+        source,
         "detr_decoder.",
         "query_embed.weight",
         Some(DataType::Float32),
@@ -150,21 +171,7 @@ pub fn import_sam3_detr_decoder_checkpoint(
             "unexpected SAM3 DETR decoder tensor {key:?}; restore original decoder weights"
         );
     }
-    let graph = component
-        .build(options.graph_limits)
-        .context("build the SAM3 single-level DETR decoder")?;
-    let (artifact, weights) = bind_component(
-        "sam3_detr_decoder",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedSam3DetrDecoder {
-        graph: artifact.into_parts().0,
-        weights,
-        width,
-        num_queries: queries.get(),
-    })
+    Ok(component)
 }
 
 fn two_layer(

@@ -41,19 +41,16 @@ fn invalid(detail: &str) -> MobiusError {
     MobiusError::InvalidArgument(format!("spatial query decoder: {detail}"))
 }
 
+pub(super) struct QueryOutputs {
+    pub hidden: Value,
+    pub references: Value,
+    pub presence: Value,
+    pub boxes: Value,
+}
+
 impl SpatialQueryDecoder {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let width = self.width.get();
-        let heads = self.heads.get();
-        if !width.is_multiple_of(4) || !width.is_multiple_of(heads) || self.layers.is_empty() {
-            return Err(invalid(
-                "use at least one layer and a width divisible by four and the head count",
-            ));
-        }
-        let c = i64::try_from(width).map_err(|_| invalid("use an Int64 feature width"))?;
-        let h = i64::try_from(heads).map_err(|_| invalid("use an Int64 head count"))?;
-        let q =
-            i64::try_from(self.queries.get()).map_err(|_| invalid("use an Int64 query count"))?;
         let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
         let height = graph.symbol("height")?;
@@ -68,25 +65,51 @@ impl SpatialQueryDecoder {
             vec![batch, tokens, width.into()],
         )?;
         let mask = graph.input("prompt_mask", DataType::Bool, vec![batch, tokens])?;
-        let mut op = graph.ops();
-        let batch = dimension(&mut op, &image, 0)?;
-        let batch = unsqueeze(&mut op, &batch, &[0])?;
-        let y_coords = grid_coords(&mut op, &image, 1)?;
-        let x_coords = grid_coords(&mut op, &image, 2)?;
-        let vision_key = op.add(&image, &pos)?;
+        let out = self.forward(&mut graph.ops(), &image, &pos, &prompt, &mask)?;
+        graph.output("intermediate_hidden_states", &out.hidden)?;
+        graph.output("reference_boxes", &out.references)?;
+        graph.output("presence_logits", &out.presence)?;
+        graph.output("pred_boxes", &out.boxes)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        image: &Value,
+        pos: &Value,
+        prompt: &Value,
+        mask: &Value,
+    ) -> Result<QueryOutputs> {
+        let width = self.width.get();
+        let heads = self.heads.get();
+        if !width.is_multiple_of(4) || !width.is_multiple_of(heads) || self.layers.is_empty() {
+            return Err(invalid(
+                "use at least one layer and a width divisible by four and the head count",
+            ));
+        }
+        let c = i64::try_from(width).map_err(|_| invalid("use an Int64 feature width"))?;
+        let h = i64::try_from(heads).map_err(|_| invalid("use an Int64 head count"))?;
+        let q =
+            i64::try_from(self.queries.get()).map_err(|_| invalid("use an Int64 query count"))?;
+        let batch = dimension(op, image, 0)?;
+        let batch = unsqueeze(op, &batch, &[0])?;
+        let y_coords = grid_coords(op, image, 1)?;
+        let x_coords = grid_coords(op, image, 2)?;
+        let vision_key = op.add(image, pos)?;
         let vision_key = op.reshape_to(&vision_key, &[0, -1, c])?;
-        let vision = op.reshape_to(&image, &[0, -1, c])?;
-        let keep = key_visibility(&mut op, &mask)?;
-        let prompt_bias = additive_mask(&mut op, &keep)?;
+        let vision = op.reshape_to(image, &[0, -1, c])?;
+        let keep = key_visibility(op, mask)?;
+        let prompt_bias = additive_mask(op, &keep)?;
         let expand = |op: &mut OpBuilder<'_>, p: &Parameter, dim: [i64; 2]| {
             let shape = concat(op, &[(&batch).into(), Input::Ints(&dim)], 0)?;
             let tensor = read_parameter(op, p, DataType::Float32)?;
             op.onnx("Expand", &[(&tensor).into(), (&shape).into()], &[])
         };
-        let presence = expand(&mut op, &self.presence, [1, c])?;
-        let queries = expand(&mut op, &self.query_embed, [q, c])?;
-        let mut state = concat(&mut op, &[(&presence).into(), (&queries).into()], 1)?;
-        let references = expand(&mut op, &self.references, [q, 4])?;
+        let presence = expand(op, &self.presence, [1, c])?;
+        let queries = expand(op, &self.query_embed, [q, c])?;
+        let mut state = concat(op, &[(&presence).into(), (&queries).into()], 1)?;
+        let references = expand(op, &self.references, [q, 4])?;
         let mut boxes = op.unary("Sigmoid", &references)?;
         let mut hidden = Vec::new();
         let mut previous = Vec::new();
@@ -120,7 +143,7 @@ impl SpatialQueryDecoder {
                 let query = op.add(&state, &query_pos)?;
                 let branch = layer.prompt_attention.forward(
                     op,
-                    [&query, &prompt, &prompt],
+                    [&query, prompt, prompt],
                     h,
                     Some(&prompt_bias),
                 )?;
@@ -153,22 +176,20 @@ impl SpatialQueryDecoder {
                 Ok((state, output, refined, logit))
             })?;
             state = next;
-            hidden.push(unsqueeze(&mut op, &output, &[0])?);
-            previous.push(unsqueeze(&mut op, &boxes, &[0])?);
-            presence.push(unsqueeze(&mut op, &logit, &[0])?);
+            hidden.push(unsqueeze(op, &output, &[0])?);
+            previous.push(unsqueeze(op, &boxes, &[0])?);
+            presence.push(unsqueeze(op, &logit, &[0])?);
             boxes = refined;
         }
         let stacked = |op: &mut OpBuilder<'_>, rows: &[Value]| {
             concat(op, &rows.iter().map(Input::from).collect::<Vec<_>>(), 0)
         };
-        let hidden = stacked(&mut op, &hidden)?;
-        let previous = stacked(&mut op, &previous)?;
-        let presence = stacked(&mut op, &presence)?;
-        graph.output("intermediate_hidden_states", &hidden)?;
-        graph.output("reference_boxes", &previous)?;
-        graph.output("presence_logits", &presence)?;
-        graph.output("pred_boxes", &boxes)?;
-        graph.finish()
+        Ok(QueryOutputs {
+            hidden: stacked(op, &hidden)?,
+            references: stacked(op, &previous)?,
+            presence: stacked(op, &presence)?,
+            boxes,
+        })
     }
 }
 
