@@ -1,5 +1,9 @@
+mod realtime;
 mod text;
 
+pub use realtime::{
+    ImportedVoxtralRealtimeProjector, import_voxtral_realtime_projector_checkpoint,
+};
 pub use text::{ImportedVoxtralText, import_voxtral_text_checkpoint};
 
 use crate::{
@@ -22,6 +26,11 @@ use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 pub(crate) const REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("voxtral").with_explicit_component("import_voxtral_audio_checkpoint");
+pub(crate) const REALTIME_REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("voxtral_realtime")
+        .with_explicit_component("import_voxtral_realtime_projector_checkpoint");
+
+const PROJECTION_KEYS: [&str; 2] = ["linear_1.weight", "linear_2.weight"];
 
 #[derive(Deserialize)]
 struct Config {
@@ -154,19 +163,11 @@ fn import_audio(
                 .all(|n| i64::try_from(n).is_ok()),
         "Voxtral projector needs complete frame groups; got hidden width {width}, packed width {inner}, {frames} frames and output width {output}"
     );
-    let activation = match cfg.projector_hidden_act.as_deref().unwrap_or("gelu") {
-        "gelu" => Activation::GeluErf,
-        "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
-        "silu" | "swish" => Activation::Silu,
-        "relu" => Activation::Relu,
-        act => bail!(
-            "unsupported Voxtral projector_hidden_act={act:?}; restore the original GELU, SiLU or ReLU config"
-        ),
-    };
+    let activation = projector_activation(cfg.projector_hidden_act.as_deref())?;
     let dtype = declared_dtype(audio.dtype.as_deref(), audio.torch_dtype.as_deref())?.or(
         declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?,
     );
-    let keys = ["linear_1.weight", "linear_2.weight"];
+    let keys = PROJECTION_KEYS;
     let (source, prefix, audio_namespace) = if directory
         .join(INDEX)
         .try_exists()
@@ -208,23 +209,7 @@ fn import_audio(
             .transpose()?;
         (source, prefix, audio)
     };
-    let mut roles = Roles::in_namespace(&source, prefix, keys[0], dtype)?;
-    let dtype = roles.dtype;
-    let up = Linear::new(
-        roles.take_parameter(keys[0], &[output, inner])?,
-        None,
-        dtype,
-    )?;
-    let down = Linear::new(
-        roles.take_parameter(keys[1], &[output, output])?,
-        None,
-        dtype,
-    )?;
-    ensure!(
-        roles.source.is_empty(),
-        "unexpected Voxtral projector tensor {:?}; restore the original biasless MLP",
-        roles.source.keys().next()
-    );
+    let (up, down, dtype) = bind_projector(&source, prefix, dtype, inner, output)?;
     let projector = PackedFrameProjector {
         frames: audio.max_source_positions,
         frame_width: audio.hidden_size,
@@ -264,6 +249,45 @@ fn import_audio(
         dtype,
         audio_tokens_per_clip: frames / group,
     })
+}
+
+fn projector_activation(name: Option<&str>) -> Result<Activation> {
+    Ok(match name.unwrap_or("gelu") {
+        "gelu" => Activation::GeluErf,
+        "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
+        "silu" | "swish" => Activation::Silu,
+        "relu" => Activation::Relu,
+        act => bail!(
+            "unsupported Voxtral projector_hidden_act={act:?}; restore the original GELU, SiLU or ReLU config"
+        ),
+    })
+}
+
+fn bind_projector(
+    source: &AdmittedSafeTensors,
+    prefix: &str,
+    dtype: Option<DataType>,
+    inner: usize,
+    output: usize,
+) -> Result<(Linear, Linear, DataType)> {
+    let mut roles = Roles::in_namespace(source, prefix, PROJECTION_KEYS[0], dtype)?;
+    let dtype = roles.dtype;
+    let up = Linear::new(
+        roles.take_parameter(PROJECTION_KEYS[0], &[output, inner])?,
+        None,
+        dtype,
+    )?;
+    let down = Linear::new(
+        roles.take_parameter(PROJECTION_KEYS[1], &[output, output])?,
+        None,
+        dtype,
+    )?;
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected Voxtral projector tensor {:?}; restore the original biasless MLP",
+        roles.source.keys().next()
+    );
+    Ok((up, down, dtype))
 }
 
 fn bind_encoder(
