@@ -46,6 +46,8 @@ pub use video_frame_plan::{
     import_sam3_video_frame_planner,
 };
 mod video_lifecycle;
+mod video_memory_masks;
+pub use video_memory_masks::prepare_sam3_video_memory_masks;
 mod video_occlusion;
 pub use video_occlusion::{
     Sam3VideoOcclusionPolicy, Sam3VideoOcclusionUpdate, import_sam3_video_occlusion_policy,
