@@ -63,31 +63,41 @@ impl PyramidConvolution {
 }
 
 impl PyramidLevel {
-    fn forward(&self, op: &mut OpBuilder<'_>, x: &Value, side: usize) -> Result<(Value, usize)> {
-        let (x, side) = match &self.scale {
+    pub fn output_side(&self, side: usize) -> Result<usize> {
+        match self.scale {
             PyramidScale::Half => {
                 dim(side / 2)?;
-                let x = op.onnx(
-                    "MaxPool",
-                    &[x.into()],
-                    &[
-                        ("kernel_shape", Attribute::Ints(vec![2; 2])),
-                        ("strides", Attribute::Ints(vec![2; 2])),
-                    ],
-                )?;
-                (x, side / 2)
+                Ok(side / 2)
             }
-            PyramidScale::Identity => (x.clone(), side),
-            PyramidScale::Double(layer) => (layer.forward(op, x, true, 0)?, scaled_side(side, 2)?),
+            PyramidScale::Identity => {
+                dim(side)?;
+                Ok(side)
+            }
+            PyramidScale::Double(_) => scaled_side(side, 2),
+            PyramidScale::Quadruple(_) => scaled_side(side, 4),
+        }
+    }
+
+    fn forward(&self, op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
+        let x = match &self.scale {
+            PyramidScale::Half => op.onnx(
+                "MaxPool",
+                &[x.into()],
+                &[
+                    ("kernel_shape", Attribute::Ints(vec![2; 2])),
+                    ("strides", Attribute::Ints(vec![2; 2])),
+                ],
+            )?,
+            PyramidScale::Identity => x.clone(),
+            PyramidScale::Double(layer) => layer.forward(op, x, true, 0)?,
             PyramidScale::Quadruple(layers) => {
-                let side = scaled_side(side, 4)?;
                 let x = layers[0].forward(op, x, true, 0)?;
                 let x = Activation::GeluErf.forward(op, x)?;
-                (layers[1].forward(op, &x, true, 0)?, side)
+                layers[1].forward(op, &x, true, 0)?
             }
         };
         let x = self.projection[0].forward(op, &x, false, 0)?;
-        Ok((self.projection[1].forward(op, &x, false, 1)?, side))
+        self.projection[1].forward(op, &x, false, 1)
     }
 }
 
@@ -123,6 +133,27 @@ pub(super) fn forward(
     width: usize,
     pixels: &Value,
 ) -> Result<(Value, Vec<(Value, Value)>)> {
+    let (hidden, features) = forward_features(op, tower, levels, width, pixels)?;
+    let pyramid = features
+        .into_iter()
+        .enumerate()
+        .map(|(i, (feature, side))| {
+            let position = op.with_scope(format!("pyramid/{i}/positions"), |op| {
+                positions(op, &feature, side, width)
+            })?;
+            Ok((feature, position))
+        })
+        .collect::<Result<_>>()?;
+    Ok((hidden, pyramid))
+}
+
+pub(super) fn forward_features(
+    op: &mut OpBuilder<'_>,
+    tower: &TiledPatchTransformer,
+    levels: &[PyramidLevel],
+    width: usize,
+    pixels: &Value,
+) -> Result<(Value, Vec<(Value, usize)>)> {
     let [_, h, w] = tower.stem.image;
     let p = tower.stem.patch.get();
     if h != w || width == 0 || !width.is_multiple_of(4) || levels.is_empty() {
@@ -140,9 +171,8 @@ pub(super) fn forward(
         .enumerate()
         .map(|(i, level)| {
             op.with_scope(format!("pyramid/{i}"), |op| {
-                let (feature, side) = level.forward(op, &spatial, side)?;
-                let position = positions(op, &feature, side, width)?;
-                Ok((feature, position))
+                let side = level.output_side(side)?;
+                Ok((level.forward(op, &spatial)?, side))
             })
         })
         .collect::<Result<_>>()?;

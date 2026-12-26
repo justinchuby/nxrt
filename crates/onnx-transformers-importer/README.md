@@ -681,6 +681,14 @@ maps. For first-frame features, include the no-memory addition in the
 coarsest `image_embeddings` map. Pixel encoding and temporal updates are
 not part of this graph.
 
+`import_sam3_tracker_image_masks_checkpoint` instead takes normalized NCHW
+`pixel_values` and sparse points and/or boxes, and runs the tracker vision
+tower, adds its learned first-frame no-memory embedding, and returns the
+same selected mask outputs. The checkpoint must have three matching 4x,
+2x, and 1x feature maps relative to the prompt grid. Use the returned
+`prompt_image_side` for prompt coordinates; it can differ from the
+pixel input side. Mask feedback and temporal state are not included.
+
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
 When configured, RepMixer blocks replace the first and last attention

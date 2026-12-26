@@ -18,8 +18,9 @@ use onnx_transformers_importer::{
     import_sam3_lite_text_encoder_checkpoint, import_sam3_lite_text_prompt_checkpoint,
 };
 use onnx_transformers_importer::{
-    import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_selected_masks_checkpoint,
-    import_sam3_tracker_sparse_mask_checkpoint, import_sam3_tracker_two_way_checkpoint,
+    import_sam3_tracker_image_masks_checkpoint, import_sam3_tracker_mask_decoder_checkpoint,
+    import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
+    import_sam3_tracker_two_way_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
@@ -1880,7 +1881,7 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
         ])
         .unwrap();
     assert_eq!(actual.len(), 4);
-    for (a, b) in actual.iter().zip(expected) {
+    for (a, b) in actual.iter().zip(&expected) {
         assert_eq!(a.shape, b.shape);
         near(
             &a.to_vec_f32(),
@@ -1888,6 +1889,86 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
             "composed tracker with point prompts",
         );
     }
+    let (mut backbone, tower) = windowed_tower();
+    backbone["image_size"] = json!(4);
+    cfg["vision_config"] = json!({"backbone_config":backbone,"fpn_hidden_size":8,
+        "scale_factors":[2.,1.,0.5],"backbone_feature_sizes":[[8,8],[4,4],[2,2]]});
+    tensors.extend(tower.into_iter().map(|mut role| {
+        role.name = format!("vision_encoder.backbone.{}", role.name);
+        role
+    }));
+    let mut put = |name: String, shape: &[usize], fill: f32| {
+        tensors.push(SourceTensor {
+            name,
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: fill.to_le_bytes().repeat(shape.iter().product()),
+        })
+    };
+    for (i, inner) in [2, 4, 4].into_iter().enumerate() {
+        let stem = format!("vision_encoder.neck.fpn_layers.{i}");
+        for (name, shape, bias) in [
+            ("proj1", vec![8, inner, 1, 1], 0.),
+            ("proj2", vec![8, 8, 3, 3], if i == 0 { 0.025 } else { 0. }),
+        ] {
+            put(format!("{stem}.{name}.weight"), &shape, 0.);
+            put(format!("{stem}.{name}.bias"), &[8], bias);
+        }
+        if i == 0 {
+            put(format!("{stem}.scale_layers.0.weight"), &[4, 2, 2, 2], 0.);
+            put(format!("{stem}.scale_layers.0.bias"), &[2], 0.);
+        }
+    }
+    put("no_memory_embedding".into(), &[1, 1, 8], 0.);
+    let path = root.path().join("pixels");
+    fs::create_dir(&path).unwrap();
+    write_checkpoint(&path, &cfg, &tensors, true);
+    let model = import_sam3_tracker_image_masks_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        Sam3TrackerSparsePrompts::Points,
+        false,
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.image_shape, [1, 4, 4]);
+    assert!(
+        model
+            .weights
+            .named_initializer("no_memory_embedding")
+            .is_some()
+    );
+    let pixels = Tensor::from_f32(&[2, 1, 4, 4], &[0.; 32]).unwrap();
+    let output = session(model.graph, model.weights, "none")
+        .run(&[
+            ("pixel_values", &pixels),
+            ("input_points", &points),
+            ("input_labels", &labels),
+        ])
+        .unwrap();
+    for (a, b) in output.iter().zip(expected) {
+        assert_eq!(a.shape, b.shape);
+        near(
+            &a.to_vec_f32(),
+            &b.to_vec_f32(),
+            "tracker first-frame pixel composition",
+        );
+    }
+    cfg["vision_config"]["backbone_feature_sizes"][2] = json!([3, 3]);
+    fs::write(path.join("config.json"), cfg.to_string()).unwrap();
+    let error = import_sam3_tracker_image_masks_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        Sam3TrackerSparsePrompts::Points,
+        false,
+        ImportOptions::default(),
+    )
+    .err()
+    .expect("inconsistent grids must be rejected");
+    assert!(
+        error.to_string().contains("tracker declares feature sizes"),
+        "{error:#}"
+    );
 }
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {

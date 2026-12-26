@@ -3,11 +3,14 @@
 use super::{
     dense_mask_prompts::image_positions,
     fourier_sparse_prompts::{FourierSparsePrompts, SparsePrompts},
+    spatial_feature_pyramid::{PyramidLevel, forward_features},
+    tiled_patch_transformer::TiledPatchTransformer,
     two_way_mask_decoder::{MaskSelection, TwoWayMaskDecoder},
 };
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Limits, Parameter},
+    nn::read_parameter,
 };
 use nxrt_ir::{DataType, Graph};
 
@@ -19,11 +22,7 @@ pub fn build(
     selection: MaskSelection,
     limits: Limits,
 ) -> Result<Graph> {
-    if prompts.width != decoder.transformer.width.get() || prompts.grid_side == 0 {
-        return Err(MobiusError::InvalidArgument(
-            "sparse prompt mask pipeline requires matching encoder and decoder widths and a nonempty image grid".into(),
-        ));
-    }
+    validate(prompts, decoder)?;
     let mut graph = GraphBuilder::new(limits);
     graph.set_name("sparse_prompt_mask_pipeline");
     let batch = graph.symbol("batch")?;
@@ -41,4 +40,62 @@ pub fn build(
         selection,
         [image, dense, positions, sparse, fine, middle],
     )
+}
+
+pub fn build_from_pixels(
+    vision: (&TiledPatchTransformer, &[PyramidLevel; 3]),
+    no_memory: &Parameter,
+    prompts: (&FourierSparsePrompts, SparsePrompts, &Parameter),
+    decoder: &TwoWayMaskDecoder,
+    selection: MaskSelection,
+    limits: Limits,
+) -> Result<Graph> {
+    let (tower, levels) = vision;
+    let (prompts, mode, image_fourier) = prompts;
+    validate(prompts, decoder)?;
+    let mut graph = GraphBuilder::new(limits);
+    graph.set_name("first_frame_sparse_mask_pipeline");
+    let pixels = tower.input(&mut graph)?;
+    let [sparse, dense] = prompts.embed_inputs(&mut graph, mode)?;
+    let mut op = graph.ops();
+    let (_, features) = op.with_scope("vision", |op| {
+        forward_features(op, tower, levels, prompts.width, &pixels)
+    })?;
+    let Ok([(fine, fine_side), (middle, middle_side), (image, side)]) =
+        <[_; 3]>::try_from(features)
+    else {
+        return Err(MobiusError::InvalidArgument(
+            "tracker vision must produce three feature maps".into(),
+        ));
+    };
+    if side != prompts.grid_side
+        || side.checked_mul(2) != Some(middle_side)
+        || side.checked_mul(4) != Some(fine_side)
+    {
+        return Err(MobiusError::InvalidArgument(format!(
+            "tracker vision sides {fine_side}, {middle_side}, {side} must match 4x, 2x, and 1x the prompt grid side {}",
+            prompts.grid_side
+        )));
+    }
+    let c = i64::try_from(prompts.width).map_err(|_| {
+        MobiusError::InvalidArgument("tracker hidden width exceeds ONNX Int64".into())
+    })?;
+    let bias = read_parameter(&mut op, no_memory, DataType::Float32)?;
+    let bias = op.reshape_to(&bias, &[1, c, 1, 1])?;
+    let image = op.add(&image, &bias)?;
+    let positions = image_positions(&mut op, side, image_fourier)?;
+    decoder.finish(
+        graph,
+        selection,
+        [image, dense, positions, sparse, fine, middle],
+    )
+}
+
+fn validate(prompts: &FourierSparsePrompts, decoder: &TwoWayMaskDecoder) -> Result<()> {
+    if prompts.width != decoder.transformer.width.get() || prompts.grid_side == 0 {
+        return Err(MobiusError::InvalidArgument(
+            "sparse prompt mask pipeline requires matching encoder and decoder widths and a nonempty image grid".into(),
+        ));
+    }
+    Ok(())
 }
