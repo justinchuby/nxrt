@@ -1,4 +1,4 @@
-//! Per-patch normalization followed by a grouped GELU projection.
+//! Normalize patch rows or groups before a grouped GELU projection.
 use super::{AxialRmsNorm, F32, dim, invalid, linear_source, round_source};
 use crate::{
     Result,
@@ -22,7 +22,14 @@ pub enum PatchNorm {
         scale: Parameter,
         bias: Parameter,
         epsilon: f32,
+        placement: LayerNormPlacement,
     },
+}
+
+#[derive(Clone, Copy)]
+pub enum LayerNormPlacement {
+    PerPatch,
+    PerGroup,
 }
 
 impl AxialPatchMerger {
@@ -50,12 +57,19 @@ impl AxialPatchMerger {
                 "patch merger grouped width must be positive and fit Int64",
             ));
         };
-        let scale = match &self.norm {
-            PatchNorm::Rms(norm) => &norm.weight,
-            PatchNorm::Layer { scale, .. } => scale,
+        let (scale, after_group) = match &self.norm {
+            PatchNorm::Rms(norm) => (&norm.weight, false),
+            PatchNorm::Layer {
+                scale, placement, ..
+            } => (scale, matches!(placement, LayerNormPlacement::PerGroup)),
+        };
+        let norm_width = if after_group {
+            wide as usize
+        } else {
+            self.hidden
         };
         if !matches!(self.dtype, F32 | DataType::BFloat16)
-            || scale.binding().logical_shape != [self.hidden]
+            || scale.binding().logical_shape != [norm_width]
             || self.input.input_width() != wide as usize
             || self.output.input_width() != self.input.output_width()
         {
@@ -64,19 +78,29 @@ impl AxialPatchMerger {
             ));
         }
         let x = op.cast(&x, F32)?;
+        let x = if after_group {
+            op.reshape_to(&x, &[0, wide])?
+        } else {
+            x
+        };
         let x = match &self.norm {
             PatchNorm::Rms(norm) => norm.forward_source(op, x, self.dtype)?,
             PatchNorm::Layer {
                 scale,
                 bias,
                 epsilon,
+                ..
             } => {
                 let x = LayerNorm::new(scale.clone(), Some(bias.clone()), *epsilon, F32)?
                     .forward(op, x)?;
                 round_source(op, x, self.dtype)?
             }
         };
-        let x = op.reshape_to(&x, &[0, wide])?;
+        let x = if after_group {
+            x
+        } else {
+            op.reshape_to(&x, &[0, wide])?
+        };
         let x = linear_source(op, &self.input, x, self.dtype)?;
         let x = Activation::GeluErf.forward(op, x)?;
         let x = round_source(op, x, self.dtype)?;

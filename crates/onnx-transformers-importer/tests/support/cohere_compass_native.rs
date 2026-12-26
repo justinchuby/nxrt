@@ -1,5 +1,115 @@
 use super::*;
-use onnx_transformers_importer::import_cohere_compass_patch_stem_checkpoint;
+use onnx_transformers_importer::{
+    CohereCompassMerger, import_cohere_compass_merger_checkpoint,
+    import_cohere_compass_patch_stem_checkpoint,
+};
+
+#[test]
+fn compass_mergers_normalize_the_final_patches_and_deepstack_groups_differently() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "cohere_compass", "architectures": ["CohereCompassForConditionalGeneration"],
+        "vision_config": {"model_type": "cohere_compass_vision", "hidden_size": 1,
+            "in_channels": 3, "patch_size": 2, "temporal_patch_size": 2, "dtype": "bfloat16",
+            "spatial_merge_size": 2, "out_hidden_size": 1, "deepstack_visual_indexes": [2]}
+    });
+    let identity = (0..16)
+        .map(|i| if i % 5 == 0 { 1. } else { 0. })
+        .collect::<Vec<_>>();
+    let mut tensors = Vec::new();
+    for (prefix, n) in [("merger.", 1), ("deepstack_merger_list.0.", 4)] {
+        for (role, shape, data) in [
+            ("norm.weight", vec![n], vec![1.; n]),
+            ("norm.bias", vec![n], vec![0.; n]),
+            ("linear_fc1.weight", vec![4, 4], identity.clone()),
+            ("linear_fc1.bias", vec![4], vec![0.; 4]),
+            ("linear_fc2.weight", vec![1, 4], vec![0., 0., 0., 1.]),
+            ("linear_fc2.bias", vec![1], vec![0.125]),
+        ] {
+            tensors.push(SourceTensor {
+                name: format!("model.visual.{prefix}{role}"),
+                shape,
+                dtype: "BF16",
+                bytes: voxtral_bf16_bytes(&data),
+            });
+            tensors.push(SourceTensor {
+                name: format!("unrelated.{prefix}{role}"),
+                shape: vec![1],
+                dtype: "BF16",
+                bytes: vec![0; 2],
+            });
+        }
+    }
+    let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let rows = [[-3., -1., 1., 3.], [3., 1., -1., -3.]];
+    let input = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![2, 4, 1],
+        &voxtral_bf16_bytes(rows.as_flattened()),
+    )
+    .unwrap();
+    let admission = Arc::new(Admission::default());
+    let Err(err) = import_cohere_compass_merger_checkpoint(
+        root.path(),
+        CohereCompassMerger::DeepStack(1),
+        admission.clone(),
+        ImportOptions::default(),
+    ) else {
+        panic!("unconfigured DeepStack slot must be rejected");
+    };
+    assert!(err.to_string().contains("slot 1 has no configured tap"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 0);
+    let bf = |x| half::bf16::from_f32(x).to_f32();
+    for (selection, start) in [
+        (CohereCompassMerger::Final, 0),
+        (CohereCompassMerger::DeepStack(0), 12),
+    ] {
+        let (graph, weights) = import_cohere_compass_merger_checkpoint(
+            root.path(),
+            selection,
+            admission.clone(),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        for tensor in tensors[start..start + 12].iter().step_by(2) {
+            let initializer = weights.named_initializer(&tensor.name).unwrap();
+            let w = initializer.weight();
+            let WeightRef::External {
+                path, offset, dims, ..
+            } = w
+            else {
+                panic!("expected external original merger tensor");
+            };
+            assert_eq!(
+                (path, *offset),
+                (&windows[&tensor.name].0, windows[&tensor.name].1)
+            );
+            assert_eq!(dims, &tensor.shape);
+            assert_eq!(weights.bytes(w).unwrap(), tensor.bytes);
+        }
+        let out = session(graph, weights, "none")
+            .run(&[("patch_hidden_states", &input)])
+            .unwrap();
+        assert_eq!(out[0].shape, [2, 1]);
+        let expected = if start == 0 {
+            [0.125; 2]
+        } else {
+            rows.map(|r| {
+                let x = f64::from(bf(r[3] / (5.000_001_f32).sqrt()));
+                let u = x / std::f64::consts::SQRT_2;
+                let (mut term, mut area) = (u, u);
+                for i in 1..16 {
+                    term *= -u * u / f64::from(i);
+                    area += term / f64::from(2 * i + 1);
+                }
+                bf((x * (0.5 + area / std::f64::consts::PI.sqrt())) as f32) + 0.125
+            })
+        };
+        assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&expected));
+    }
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 2);
+}
 
 #[test]
 fn compass_stem_preserves_original_temporal_kernel_and_affine_output() {
