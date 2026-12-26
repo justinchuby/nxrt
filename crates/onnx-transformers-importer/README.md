@@ -730,6 +730,12 @@ residual addition. The graph projects memory each call and has no mutable state.
 `word_timestamp_logits` from the configured intermediate encoder layer, using
 the original CTC head. It preserves raw states and the Int32 mask; word
 boundary prediction and timestamp alignment are not part of this graph.
+`import_cohere_asr_v2_boundary_checkpoint` imports the separate word-boundary
+head. Feed checkpoint-dtype `hidden_states` from its reported zero-based
+encoder layer before final RMS, the original `input_features`, and a Boolean
+mel-frame `attention_mask` with at least one valid frame per row. The
+Float32 `word_boundary_logits` contain start and end scores per mel frame;
+masked output rows are zero. Timestamp alignment is caller-owned.
 
 `import_cohere_asr_v2_decoder_checkpoint` imports the tied decoder. Feed
 unpadded Int64 `input_ids` and chronological `position_ids` `[batch, tokens]`,

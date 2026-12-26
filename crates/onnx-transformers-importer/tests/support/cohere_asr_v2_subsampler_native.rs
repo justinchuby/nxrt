@@ -2,6 +2,94 @@ use super::*;
 use onnx_transformers_importer::import_cohere_asr_v2_subsampler_checkpoint;
 
 #[test]
+fn cohere_asr_v2_boundary_uses_subframe_order_and_masked_statistics() {
+    use onnx_transformers_importer::import_cohere_asr_v2_boundary_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "cohere_asr_v2", "dtype": "bfloat16",
+        "encoder_config": {"model_type": "cohere_asr_v2_encoder", "hidden_size": 1,
+            "num_hidden_layers": 2, "num_mel_bins": 1, "subsampling_factor": 2,
+            "subsampling_conv_channels": 1, "subsampling_conv_kernel_size": 3, "subsampling_conv_stride": 2},
+        "alignment_head_config": {"model_type": "cohere_asr_v2_alignment_head",
+            "word_boundary_layer": 1, "hidden_size": 1, "kernel_size": 3, "word_boundary_dilations": [2]}
+    });
+    let tensors: Vec<_> = [
+        ("enc_proj.weight", vec![1, 1], vec![1.]),
+        ("enc_proj.bias", vec![1], vec![0.]),
+        ("sub", vec![2, 1], vec![-1., 1.]),
+        ("mel_proj.weight", vec![1, 1, 5], vec![0., 0., 0.5, 0., 0.]),
+        ("mel_proj.bias", vec![1], vec![0.]),
+        ("blocks.0.norm.weight", vec![1], vec![1.]),
+        ("blocks.0.norm.bias", vec![1], vec![0.25]),
+        ("blocks.0.conv.weight", vec![1, 1, 3], vec![0.5, 1., 2.]),
+        ("blocks.0.conv.bias", vec![1], vec![0.]),
+        ("blocks.0.pw.weight", vec![1, 1, 1], vec![1.]),
+        ("blocks.0.pw.bias", vec![1], vec![0.]),
+        ("out.weight", vec![2, 1, 1], vec![1., -2.]),
+        ("out.bias", vec![2], vec![0.125, 0.25]),
+    ]
+    .into_iter()
+    .map(|(key, shape, data)| SourceTensor {
+        name: format!("aux_ctc.boundary_head.{key}"),
+        shape,
+        dtype: "BF16",
+        bytes: voxtral_bf16_bytes(&data),
+    })
+    .collect();
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let imported = import_cohere_asr_v2_boundary_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(imported.encoder_layer, 1);
+    for t in tensors {
+        let w = imported.weights.named_initializer(&t.name).unwrap();
+        assert_eq!(imported.weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let mut native = session(imported.graph, imported.weights, "none");
+    let state = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![1, 1, 1],
+        &voxtral_bf16_bytes(&[2.]),
+    )
+    .unwrap();
+    let mut run = |mel: &[f32], valid| {
+        let n = mel.len();
+        let mel =
+            Tensor::from_raw(DataType::BFloat16, vec![1, n, 1], &voxtral_bf16_bytes(mel)).unwrap();
+        let keep = (0..n).map(|i| u8::from(i < valid)).collect::<Vec<_>>();
+        let keep = Tensor::from_raw(DataType::Bool, vec![1, n], &keep).unwrap();
+        native
+            .run(&[
+                ("hidden_states", &state),
+                ("input_features", &mel),
+                ("attention_mask", &keep),
+            ])
+            .unwrap()
+    };
+    let output = run(&[2., 4., -63.], 2);
+    assert_eq!(output[0].shape, [1, 3, 2]);
+    let short = run(&[2., 4.], 2);
+    let x: [f32; 2] = [2., 5.];
+    // Scalar GELU reference after normalization over the two valid frames.
+    let expected = x
+        .into_iter()
+        .zip([-0.169_970_51, 1.117_935_3])
+        .flat_map(|(x, gelu)| [x + gelu + 0.125, -2. * (x + gelu) + 0.25])
+        .collect::<Vec<_>>();
+    let actual = output[0].to_vec_f32();
+    for (a, e) in actual.iter().zip(expected) {
+        assert!((a - e).abs() < 1e-4, "{a} vs {e}");
+    }
+    assert_eq!(&actual[4..], &[0., 0.]);
+    assert_eq!(short[0].as_bytes(), &output[0].as_bytes()[..16]);
+    assert_eq!(output[0].as_bytes(), run(&[2., 4., 31.], 2)[0].as_bytes());
+    assert_eq!(run(&[2.], 1)[0].shape, [1, 1, 2]);
+}
+
+#[test]
 fn cohere_asr_v2_decoder_replays_grouped_self_kv_with_fixed_encoder_memory() {
     use onnx_transformers_importer::import_cohere_asr_v2_decoder_checkpoint;
     let root = tempfile::tempdir().unwrap();
