@@ -696,6 +696,14 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_ovis25_patch_stem_checkpoint` imports the original Ovis2.5
+SigLIP2 NaViT Conv2d weight and bias. Pass Float32 flattened complete
+patches in channel/height/width order. `patch_embeddings` retains
+processor order and checkpoint precision. This component does not add
+learned positions or run the visual encoder or tokenizer.
+The explicit importer recognizes the released `auto_map` entries only
+as data; it never loads Python code.
+
 `import_llava_onevision15_vision_checkpoint` composes the full Rice-ViT
 vision tower from its Transformers parent. Feed Float32 flattened
 `pixel_values` in processor merge order with `position_yx`, `frame_pack`,

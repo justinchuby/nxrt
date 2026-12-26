@@ -1,8 +1,8 @@
 //! Source binding for Rice-ViT vision components.
+use super::open_component_weights as open_component;
 use crate::{
-    CONFIG, ComponentArtifact, INDEX, ImportOptions, Roles, ShardIndex, bind_component,
-    config::declared_dtype, family_registry::FamilyRegistration, open_checkpoint_weights,
-    read_checkpoint_metadata, resolver,
+    CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
+    family_registry::FamilyRegistration, read_checkpoint_metadata, resolver,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
@@ -113,7 +113,7 @@ fn bind_stem(
         "unexpected LLaVA OneVision 1.5 patch tensor {:?}; restore the original biasless projection",
         roles.source.keys().next()
     );
-    Ok((VideoPatchProjection::spatial(weight)?, patch_shape))
+    Ok((VideoPatchProjection::spatial(weight, None)?, patch_shape))
 }
 
 impl Parent {
@@ -148,37 +148,6 @@ impl Parent {
                 self.torch_dtype.as_deref(),
             )?),
         )
-    }
-}
-
-fn open_component(
-    directory: &Path,
-    namespace: &str,
-    keys: &[&str],
-    admission: Arc<dyn ExternalMappingAdmission>,
-) -> Result<AdmittedSafeTensors> {
-    if directory
-        .join(INDEX)
-        .try_exists()
-        .context("inspect LLaVA OneVision 1.5 weight index")?
-    {
-        let index: ShardIndex = serde_json::from_slice(&read_checkpoint_metadata(
-            directory,
-            INDEX,
-            64 * 1024 * 1024,
-        )?)
-        .context("read LLaVA OneVision 1.5 SafeTensors index")?;
-        ensure!(
-            index
-                .weight_map
-                .keys()
-                .filter(|k| k.starts_with(namespace))
-                .all(|k| keys.contains(&k.as_str())),
-            "unexpected LLaVA OneVision 1.5 tensor under {namespace}; restore the original checkpoint tensors"
-        );
-        index.open_selected(directory, keys.iter().copied(), admission)
-    } else {
-        open_checkpoint_weights(directory, admission)
     }
 }
 

@@ -36,6 +36,8 @@ mod llava_onevision15;
 mod mistral_large4_indexer;
 #[path = "support/omniasr_audio_native.rs"]
 mod omniasr_audio;
+#[path = "support/ovis25_native.rs"]
+mod ovis25;
 #[path = "support/parakeet_native.rs"]
 mod parakeet;
 #[path = "support/qwen3_5_native.rs"]

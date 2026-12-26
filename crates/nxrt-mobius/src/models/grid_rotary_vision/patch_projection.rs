@@ -16,15 +16,15 @@ pub struct VideoPatchProjection {
 impl VideoPatchProjection {
     /// Interpret a biasless Conv3d kernel as one projection per complete patch.
     pub fn new(weight: Parameter) -> Result<Self> {
-        Self::from_kernel(weight, 5)
+        Self::from_kernel(weight, None, 5)
     }
 
-    /// Interpret a biasless Conv2d kernel as one projection per complete patch.
-    pub fn spatial(weight: Parameter) -> Result<Self> {
-        Self::from_kernel(weight, 4)
+    /// Interpret a Conv2d kernel as one affine projection per complete patch.
+    pub fn spatial(weight: Parameter, bias: Option<Parameter>) -> Result<Self> {
+        Self::from_kernel(weight, bias, 4)
     }
 
-    fn from_kernel(weight: Parameter, rank: usize) -> Result<Self> {
+    fn from_kernel(weight: Parameter, bias: Option<Parameter>, rank: usize) -> Result<Self> {
         let mut binding = weight.binding().clone();
         let [output, patch @ ..] = binding.storage_shape.as_slice() else {
             return Err(invalid(
@@ -55,7 +55,15 @@ impl VideoPatchProjection {
             ));
         }
         binding.logical_shape = vec![output, patch_width];
-        let projection = Linear::new(Parameter::new(binding), None, F32)?;
+        if let Some(bias) = &bias
+            && (bias.binding().storage_dtype != dtype || bias.binding().storage_shape != [output])
+        {
+            return Err(invalid(format!(
+                "patch projection bias {:?} must have the kernel precision {dtype:?} and original shape [{output}]",
+                bias.binding().name
+            )));
+        }
+        let projection = Linear::new(Parameter::new(binding), bias, F32)?;
         Ok(Self { projection, dtype })
     }
 
