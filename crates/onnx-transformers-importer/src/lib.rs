@@ -41,7 +41,9 @@ mod voxtral;
 mod waveform;
 mod whisper;
 
-pub use voxtral::{ImportedVoxtralProjector, import_voxtral_projector_checkpoint};
+pub use voxtral::{
+    ImportedVoxtralProjector, import_voxtral_audio_checkpoint, import_voxtral_projector_checkpoint,
+};
 
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
