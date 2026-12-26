@@ -197,7 +197,9 @@ pub use higgs_audio::{
 pub use idefics3::{ImportedIdefics3Connector, import_idefics3_connector_checkpoint};
 pub use jev_head::{ImportedJevDecisionHead, import_jev_decision_head_checkpoint};
 pub use lfm3::import_lfm3_checkpoint;
-pub use lilt::{ImportedLiltEmbeddings, import_lilt_embeddings_checkpoint};
+pub use lilt::{
+    ImportedLilt, ImportedLiltEmbeddings, import_lilt_checkpoint, import_lilt_embeddings_checkpoint,
+};
 pub use minimax_m3_projector::{
     ImportedMiniMaxM3Projector, import_minimax_m3_projector_checkpoint,
 };
