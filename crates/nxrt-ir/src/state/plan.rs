@@ -48,6 +48,7 @@ enum Source {
 pub(super) enum Boundary {
     Static,
     Graph,
+    Invocation,
     Rows,
 }
 
@@ -72,6 +73,18 @@ impl KvPlan {
             .binary_search_by_key(&input.0, |(id, _)| id.0)
             .ok()
             .map(|i| self.requirements[i].1)
+    }
+
+    /// Recognition and native admission each use one source convention
+    /// for the entire plan. Every valid plan starts with a history import.
+    pub fn has_tensor_history(&self) -> bool {
+        matches!(
+            self.source_operations().next(),
+            Some(KvOp::Import {
+                state: KvSource::Tensors(_),
+                ..
+            })
+        )
     }
 
     pub fn operations(&self) -> &[KvOp<StateValueId>] {
@@ -396,7 +409,9 @@ impl KvPlan {
     }
 
     /// Check concrete operands and return the expected geometry of each
-    /// native successor, including intermediate and sibling writes.
+    /// logical successor, including intermediate and sibling writes.
+    /// For tensor plans, provide histories by the K port of each input pair.
+    /// Successors use the same convention. The raw tensor API is [Self::bind].
     /// Symbols already bound by other inputs belong to this same source graph.
     pub fn bind_successors<'a>(
         &self,
@@ -410,7 +425,7 @@ impl KvPlan {
             inputs,
             histories,
             fields,
-            Boundary::Graph,
+            Boundary::Invocation,
             symbols,
             |id, history| {
                 outputs.insert(id, history);
@@ -436,7 +451,32 @@ impl KvPlan {
         type Shape = [Option<usize>; 4];
         let mut facts = HashMap::new();
         let mut masks = HashMap::new();
+        // An invocation supplies retained histories instead of tensor feeds.
+        // Bind both original declarations before resolving dependent symbols.
+        let paired = matches!(boundary, Boundary::Invocation) && self.has_tensor_history();
+        if paired {
+            for op in self.source_operations() {
+                let KvOp::Import {
+                    state: KvSource::Tensors([k, v]),
+                    ..
+                } = op
+                else {
+                    continue;
+                };
+                let h = histories(k).ok_or_else(|| {
+                    error(format!("missing history for tensor pair {k:?}, {v:?}"))
+                })?;
+                for (id, width) in [(k, h.key_width), (v, h.value_width)] {
+                    let shape = [h.batch, h.heads, h.length, width].map(Some);
+                    verify(id, &self.ports[&id], shape, &mut symbols)?;
+                    facts.insert(id, shape);
+                }
+            }
+        }
         for (&id, p) in &self.ports {
+            if paired && facts.contains_key(&id) {
+                continue;
+            }
             let mut shape = p.shape.map(Dim::as_static);
             if bound {
                 let (name, dtype, declared): (&str, _, &[Dim]) = match &p.source {
@@ -612,7 +652,8 @@ impl KvPlan {
                         k[axis] = k[axis].or(nk[axis]);
                         v[axis] = v[axis].or(nv[axis]);
                     }
-                    if bound && let KvSource::Native(id) = self.source(next) {
+                    if matches!(boundary, Boundary::Invocation) {
+                        let id = self.source(next).anchor();
                         let (
                             [Some(batch), Some(heads), Some(length), Some(key_width)],
                             Some(value_width),

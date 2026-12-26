@@ -12,7 +12,11 @@ pub struct KvRowWave<'g> {
     pub release: Vec<ValueId>,
 }
 
-pub(super) fn batches(g: &Graph, groups: Vec<RowGroup>) -> Option<Vec<Vec<RowGroup>>> {
+pub(super) fn batches(
+    g: &Graph,
+    groups: Vec<RowGroup>,
+    region_outputs: &HashSet<ValueId>,
+) -> Option<Vec<Vec<RowGroup>>> {
     // Contract only the row programs. Keep ordinary tensor nodes in the
     // dependency graph so a residual chain is traversed once, even if
     // every later group uses the previous hidden input as a skip.
@@ -20,7 +24,9 @@ pub(super) fn batches(g: &Graph, groups: Vec<RowGroup>) -> Option<Vec<Vec<RowGro
     let tensors = g
         .nodes()
         .values()
-        .filter(|n| n.is_default_domain())
+        .filter(|n| {
+            n.is_default_domain() && !n.output_values().any(|id| region_outputs.contains(&id))
+        })
         .collect::<Vec<_>>();
     let mut writers = HashMap::new();
     for (index, group) in groups.iter().enumerate() {

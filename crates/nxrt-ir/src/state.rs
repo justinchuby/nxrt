@@ -17,9 +17,11 @@ pub use native::{
     NativeStateVersion, inspect_kv, inspect_native, native_schema, uses_state_domain,
     validate_native_schema,
 };
+mod paired;
 mod plan;
 mod projection;
 mod recognize;
+pub use paired::RecognizedKvGraph;
 mod rows;
 pub use conv::{ConvChainPlan, ConvChainRegion, ConvRegion, ConvSource};
 use effects::KvEffects;
@@ -45,6 +47,12 @@ pub enum KvSource {
 }
 
 impl KvSource {
+    /// A graph-local lookup key for a disjoint set of state ports. Both
+    /// projections still identify the tensor version in the effect plan.
+    pub fn anchor(self) -> ValueId {
+        self.ports()[0]
+    }
+
     fn ports(&self) -> &[ValueId] {
         match self {
             Self::Tensors(pair) => pair,

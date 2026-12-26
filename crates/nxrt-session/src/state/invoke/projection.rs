@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) enum Wider {
     Source(
-        Box<state::NativeStateGraph>,
+        Box<InvocationGraph>,
         Arc<WeightStore>,
         ExecutionProviderOrder,
     ),
@@ -13,7 +13,7 @@ pub(super) enum Wider {
 
 impl Wider {
     pub(super) fn new(
-        graph: state::NativeStateGraph,
+        graph: InvocationGraph,
         weights: Arc<WeightStore>,
         providers: ExecutionProviderOrder,
     ) -> Self {
@@ -55,7 +55,7 @@ fn projection_names(graph: &Graph, ids: &[ValueId]) -> Vec<String> {
 
 impl Projection {
     pub(super) fn new(
-        admitted: state::NativeStateGraph,
+        admitted: InvocationGraph,
         weights: Arc<WeightStore>,
         providers: ExecutionProviderOrder,
     ) -> Result<Self> {
