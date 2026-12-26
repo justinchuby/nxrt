@@ -175,6 +175,27 @@ impl OpBuilder<'_> {
         distribution: RngDistribution,
     ) -> Result<(Value, RngState)> {
         self.builder.check_write(&state.0)?;
+        let (samples, next) = self.philox_draw(&state.0.values[0], shape, distribution)?;
+        Ok((samples, RngState(state.0.successor([next]))))
+    }
+
+    /// Use the same portable Philox computation inside an opaque bundle.
+    /// Supply one UINT32[6] stream and bind its complete successor.
+    pub fn philox_draw(
+        &mut self,
+        input: &Value,
+        shape: &[usize],
+        distribution: RngDistribution,
+    ) -> Result<(Value, Value)> {
+        if !self.type_info(input)?.is_some_and(|ty| {
+            ty.dtype == DataType::Uint32
+                && ty.rank() == 1
+                && ty.shape[0].as_const() == Some(WORDS as i64)
+        }) {
+            return Err(invalid(
+                "Philox needs a UINT32[6] stream with counter, label and key",
+            ));
+        }
         let dims = shape
             .iter()
             .map(|&d| {
@@ -198,12 +219,12 @@ impl OpBuilder<'_> {
                 _ => DataType::Float32,
             };
             let empty = self.constant(&TensorData::from_raw(dtype, shape.to_vec(), Vec::new()))?;
-            let next = self.unary("Identity", &state.0.values[0])?;
-            return Ok((empty, RngState(state.0.successor([next]))));
+            let next = self.unary("Identity", input)?;
+            return Ok((empty, next));
         }
         let blocks = (n + 3) / 4;
         let (mut samples, next) = self.philox(
-            state,
+            input,
             (blocks > 1).then_some(Input::I64(blocks)),
             distribution,
         )?;
@@ -237,7 +258,8 @@ impl OpBuilder<'_> {
         let lanes = self.onnx("Mod", &inputs, &[])?;
         let tail = self.onnx("Min", &[(&lanes).into(), Input::I64(1)], &[])?;
         let blocks = self.add(&full, &tail)?;
-        let (samples, next) = self.philox(state, Some((&blocks).into()), distribution)?;
+        let (samples, next) =
+            self.philox(&state.0.values[0], Some((&blocks).into()), distribution)?;
         let end = self.onnx("Unsqueeze", &[(&size).into(), Input::Ints(&[0])], &[])?;
         let live = self.onnx(
             "Slice",
@@ -249,18 +271,17 @@ impl OpBuilder<'_> {
             &[(&live).into(), (&shape).into()],
             &[("allowzero", Attribute::Int(1))],
         )?;
-        Ok((output, next))
+        Ok((output, RngState(state.0.successor([next]))))
     }
 
     // A single known block needs no Range or vector reshaping. Otherwise
     // evaluate all counters in parallel with one copy of the ten rounds.
     fn philox(
         &mut self,
-        state: &RngState,
+        input: &Value,
         blocks: Option<Input<'_>>,
         distribution: RngDistribution,
-    ) -> Result<(Value, RngState)> {
-        let [input] = &state.0.values;
+    ) -> Result<(Value, Value)> {
         let mut read = |i| {
             let word = self.onnx("Gather", &[input.into(), Input::I64(i)], &[])?;
             self.cast(&word, DataType::Uint64)
@@ -324,7 +345,7 @@ impl OpBuilder<'_> {
             RngDistribution::Uniform => self.uniform(&raw)?,
             RngDistribution::Normal => self.normal(&raw)?,
         };
-        Ok((samples, RngState(state.0.successor([next]))))
+        Ok((samples, next))
     }
 
     fn uniform(&mut self, raw: &Value) -> Result<Value> {

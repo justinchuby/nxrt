@@ -480,6 +480,39 @@ updates and specialized model paths that require explicit K,V operands
 continue to use tensor graphs. The example derives its ordinary ONNX
 reference with `lower_kv` and retains only one authored forward.
 
+## Authoring a fixed bundle
+
+Declare the fields that must be returned together. Here a stream advances
+with a running sum. A second call with the original state replays the same
+draw. The caller supplies both the sum and the six Philox words.
+
+```rust
+use nxrt_ir::{DataType, state::NativeBundleGraph};
+use nxrt_mobius::state::{BundleField, BundleSpec, RngDistribution};
+
+let prior = g.bundle_input("prior", BundleSpec {
+    schema: "example.random_sum.v1".into(),
+    fields: vec![
+        BundleField { name: "sum".into(), dtype: DataType::Float32, shape: vec![4] },
+        BundleField { name: "stream".into(), dtype: DataType::Uint32, shape: vec![6] },
+    ],
+})?;
+let mut op = g.ops();
+let fields = prior.read(&mut op)?;
+let (draw, stream) = op.philox_draw(&fields[1], &[4], RngDistribution::Uniform)?;
+let sum = op.add(&fields[0], &draw)?;
+let next = prior.replace(&mut op, &[("sum", &sum), ("stream", &stream)])?;
+g.output("draw", &draw)?;
+g.bundle_output("next", &next)?;
+let source = NativeBundleGraph::new(g.finish()?)?;
+let portable = source.lower()?; // Only for a tensor consumer.
+```
+
+Use ordinary tensor math between reads and replacements. The
+[round-trip test](../../crates/nxrt-mobius/src/state/tests/bundle.rs)
+uses standard ONNX LSTM with the same stream primitive. See the
+[wire and execution limits](STATE_OPERATORS.md#fixed-tensor-bundles).
+
 ## Sharing a package across execution profiles
 
 Use `finish_component()` for current portable builders. For a native

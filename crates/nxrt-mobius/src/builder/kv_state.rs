@@ -16,26 +16,13 @@ impl GraphBuilder {
     /// Declare a native graph input. The caller supplies history at invocation.
     /// No sequence axis, capacity, storage type or group is required here.
     pub fn kv_state_input(&mut self, name: &str) -> Result<KvState> {
-        self.vacant(name)?;
         if self.graph.symbol_constraints.len() >= INFERENCE_FLOOR as usize {
             return Err(invalid("too many declared symbols for KV value width"));
         }
-        self.graph.ir_version = Some(self.graph.ir_version.unwrap_or_default().max(14));
-        self.graph.set_opset_import(DOMAIN, VERSION);
-        let id = self
-            .graph
-            .create_named_value(name, DataType::Undefined, vec![]);
-        self.graph
-            .value_mut(id)
-            .set_declared_type(Some(kv_cache_type()));
-        self.names.insert(name.into());
-        self.graph.add_input(id);
+        let edge = self.opaque_input(name, kv_cache_type())?;
         // A read of the original version may have no local V producer.
         let value_width = Dim::Symbolic(self.graph.create_symbol(None)).into();
-        Ok(KvState {
-            edge: self.handle(id),
-            value_width,
-        })
+        Ok(KvState { edge, value_width })
     }
 
     /// Expose a successor directly. No implicit binding back to its parent.

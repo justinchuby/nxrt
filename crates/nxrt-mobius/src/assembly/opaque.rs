@@ -1,15 +1,14 @@
 //! Workflow bindings select a successor for each writer. The graph owns
 //! qualified types and lineage, including any unselected descendants.
 use super::*;
-use nxrt_ir::state::NativeStateVersion;
+use nxrt_ir::state::NativeSchema;
 use nxrt_metadata::QualifiedOpaqueType;
-use std::collections::HashMap;
 
 pub(super) struct Boundary<'a> {
     graph: &'a Graph,
     inputs: BTreeMap<&'a str, ValueId>,
     outputs: BTreeMap<&'a str, ValueId>,
-    versions: HashMap<ValueId, NativeStateVersion>,
+    schema: NativeSchema,
 }
 
 impl<'a> Boundary<'a> {
@@ -19,13 +18,13 @@ impl<'a> Boundary<'a> {
         inputs: BTreeMap<&'a str, ValueId>,
         outputs: BTreeMap<&'a str, ValueId>,
     ) -> Result<Self> {
-        let versions = nxrt_ir::state::kv_schema_lineage(graph)
+        let schema = nxrt_ir::state::native_schema(graph)
             .map_err(|e| invalid(format_args!("component {name:?} opaque graph: {e}")))?;
         Ok(Self {
             graph,
             inputs,
             outputs,
-            versions,
+            schema,
         })
     }
 
@@ -68,6 +67,7 @@ pub(super) fn check(
     let mut bound = BTreeSet::new();
     for (group, declaration) in &workflow.slot_groups {
         for (slot, spec) in &declaration.binding.slots {
+            let mut bundle = None;
             for (component, binding) in &spec.bindings {
                 let path = format!(
                     "{program}.slot_groups.{group}.binding.slots.{slot}.bindings.{component}"
@@ -78,11 +78,24 @@ pub(super) fn check(
                     ))
                 })?;
                 let input = graph.port(&graph.inputs, &binding.input, &spec.value_type, &path)?;
+                if let Some(actual) = graph.schema.bundle_spec(input) {
+                    if spec.initializer != nxrt_metadata::SlotInitializer::Required {
+                        return Err(invalid(format_args!(
+                            "{path} needs a complete TensorBundle, use initializer required"
+                        )));
+                    }
+                    let expected = bundle.get_or_insert(actual);
+                    if let Err(reason) = expected.check_compatible(actual) {
+                        return Err(invalid(format_args!(
+                            "{path} cannot share the bundle, {reason}"
+                        )));
+                    }
+                }
                 bound.insert((component.as_str(), input));
                 if let Some(name) = &binding.successor {
                     let output = graph.port(&graph.outputs, name, &spec.value_type, &path)?;
                     if output == input
-                        || graph.versions.get(&output).is_none_or(|v| v.root != input)
+                        || graph.schema.version(output).is_none_or(|v| v.root != input)
                     {
                         return Err(invalid(format_args!(
                             "{path} cannot publish {name:?}, choose a state output descended from input {:?}",
@@ -90,8 +103,8 @@ pub(super) fn check(
                         )));
                     }
                 } else if graph
-                    .versions
-                    .get(&input)
+                    .schema
+                    .version(input)
                     .ok_or_else(|| {
                         invalid(format_args!(
                             "{path} cannot resolve the state lineage of {:?}",
@@ -120,4 +133,81 @@ pub(super) fn check(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        builder::{GraphBuilder, Limits},
+        state::{BundleField, BundleSpec},
+    };
+
+    fn reader(names: [&str; 2]) -> Result<Graph> {
+        let mut g = GraphBuilder::new(Limits {
+            max_nodes: 3,
+            max_inline_bytes: 0,
+        });
+        let state = g.bundle_input(
+            "prior",
+            BundleSpec {
+                schema: "example.pair.v1".into(),
+                fields: names
+                    .map(|name| BundleField {
+                        name: name.into(),
+                        dtype: DataType::Float32,
+                        shape: vec![1],
+                    })
+                    .into(),
+            },
+        )?;
+        let fields = state.read(&mut g.ops())?;
+        g.output("first", &fields[0])?;
+        g.finish()
+    }
+
+    fn boundary(g: &Graph) -> Result<Boundary<'_>> {
+        Boundary::new(
+            "reader",
+            g,
+            BTreeMap::from([("prior", g.inputs()[0])]),
+            BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn shared_slots_need_matching_field_order_and_a_seed() -> Result<()> {
+        let mut workflow: WorkflowSpec = serde_json::from_value(serde_json::json!({
+            "components": {},
+            "slot_groups": {"group": {"binding": {"slots": {"memory": {
+                "value_type": {"domain":"pkg.nxrt.state", "name":"TensorBundle"},
+                "initializer":"required",
+                "bindings":{"a":{"input":"prior"}, "b":{"input":"prior"}}
+            }}}}}
+        }))
+        .unwrap();
+        let a = reader(["h", "c"])?;
+        let b = reader(["c", "h"])?;
+        let mut bindings =
+            BTreeMap::from([("a".into(), boundary(&a)?), ("b".into(), boundary(&b)?)]);
+        assert!(
+            check("main", &workflow, &bindings)
+                .unwrap_err()
+                .to_string()
+                .contains("field 0")
+        );
+        bindings.insert("b".into(), boundary(&a)?);
+        check("main", &workflow, &bindings)?;
+        workflow
+            .slot_groups
+            .get_mut("group")
+            .unwrap()
+            .binding
+            .slots
+            .get_mut("memory")
+            .unwrap()
+            .initializer = nxrt_metadata::SlotInitializer::Empty;
+        assert!(check("main", &workflow, &bindings).is_err());
+        Ok(())
+    }
 }

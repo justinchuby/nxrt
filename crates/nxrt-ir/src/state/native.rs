@@ -93,14 +93,41 @@ impl KvPlan {
 
 /// Check an author's graph before a request or capacity policy exists.
 /// Only the ONNX dimension range applies here. No executable plan escapes.
-pub fn validate_kv_schema(graph: &Graph) -> Result<(), String> {
-    inspect_kv_schema(graph).map(drop)
+pub fn validate_native_schema(graph: &Graph) -> Result<(), String> {
+    if bundle::has_bundle_inputs(graph) {
+        inspect_bundles(graph).map(drop)
+    } else {
+        inspect_kv_schema(graph).map(drop)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct NativeSchema {
+    pub(super) lineage: HashMap<ValueId, NativeStateVersion>,
+    pub(super) specs: HashMap<ValueId, BundleSpec>,
+}
+
+impl NativeSchema {
+    pub fn version(&self, id: ValueId) -> Option<NativeStateVersion> {
+        self.lineage.get(&id).copied()
+    }
+
+    pub fn bundle_spec(&self, id: ValueId) -> Option<&BundleSpec> {
+        self.specs.get(&self.version(id)?.root)
+    }
 }
 
 /// Check an authored graph and return the version relationships for binding
 /// validation without choosing a runtime capacity or lowering the graph.
-pub fn kv_schema_lineage(graph: &Graph) -> Result<HashMap<ValueId, NativeStateVersion>, String> {
-    Ok(inspect_kv_schema(graph)?.native_lineage())
+pub fn native_schema(graph: &Graph) -> Result<NativeSchema, String> {
+    if bundle::has_bundle_inputs(graph) {
+        Ok(inspect_bundles(graph)?.schema)
+    } else {
+        Ok(NativeSchema {
+            lineage: inspect_kv_schema(graph)?.native_lineage(),
+            specs: HashMap::new(),
+        })
+    }
 }
 
 fn inspect_kv_schema(graph: &Graph) -> Result<KvPlan, String> {
