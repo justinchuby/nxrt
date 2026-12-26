@@ -1512,7 +1512,12 @@ impl PlacementPlanner {
         let unprepared_source =
             plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
         let authored_host_pins = scope == SessionRegionScope::AuthoredHostPins;
-        if authored_host_pins && !unprepared_source {
+        let authored_function_source = authored_host_pins
+            && !unprepared_source
+            && hard.pins_use_source_node_ids()
+            && crate::hetero::is_unprepared_region_source(&source)
+            && crate::hetero::is_flat_host_region_source(&source);
+        if authored_host_pins && !unprepared_source && !authored_function_source {
             return Ok(None);
         }
         let fixed_budget_geometry =
@@ -1575,12 +1580,25 @@ impl PlacementPlanner {
                 && implicit_host_compiler(candidate.provider.as_ref())
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
-        let pin_requires_cover = unprepared_source
-            && !whole_only
-            && self.candidates.iter().any(|candidate| {
-                pinned_owners.contains(&candidate.ep)
-                    && compile_only_host_compiler(candidate.provider.as_ref())
+        // Only exact pins on all live calls justify bypassing the standalone
+        // basis on authored function source. A declined cover can still
+        // enter ordinary legalization and its existing diagnostics.
+        let authored_function_pin = authored_function_source
+            && pinned_live_functions(&source, &pinned).is_some_and(|calls| {
+                calls.iter().all(|&(_, ep)| {
+                    self.candidates.iter().any(|candidate| {
+                        candidate.ep == ep
+                            && compile_only_host_compiler(candidate.provider.as_ref())
+                    })
+                })
             });
+        let pin_requires_cover = authored_function_pin
+            || (unprepared_source
+                && !whole_only
+                && self.candidates.iter().any(|candidate| {
+                    pinned_owners.contains(&candidate.ep)
+                        && compile_only_host_compiler(candidate.provider.as_ref())
+                }));
         if authored_host_pins && !pin_requires_cover {
             return Ok(None);
         }
@@ -1990,9 +2008,10 @@ impl PlacementPlanner {
         }
         // Explicit node identities are already resolved in source coordinates.
         // Structural selectors can also match nodes introduced by expansion.
-        let host_function_source = !unprepared_source
-            && hard.pins_use_source_node_ids()
-            && crate::hetero::is_flat_host_region_source(&source);
+        let host_function_source = authored_function_source
+            || (!unprepared_source
+                && hard.pins_use_source_node_ids()
+                && crate::hetero::is_flat_host_region_source(&source));
         let pinned_exclusive = self
             .candidates
             .iter()
@@ -2083,7 +2102,7 @@ impl PlacementPlanner {
                         && supports_fixed_host_budget(candidates[&ep].provider.as_ref()))
             });
         // A compile-only cohort or a hard pin to a compile-only provider
-        // has no standalone assignment to preserve.
+        // has no standalone assignment on the original source to preserve.
         let region_only_comparison =
             fixed_owner.is_none() && (region_only_cohort || pin_requires_cover);
         // Opting out forbids cross-provider covers, not a choice between
@@ -2197,7 +2216,7 @@ impl PlacementPlanner {
         }
         nxrt_loader::validate_native_source(&source)?;
         if host_function_source
-            && region_only_cohort
+            && (region_only_cohort || authored_function_pin)
             && !crate::hetero::host_source_fits_function_expansion_budget(&source, limits)
         {
             return Ok(None);
@@ -2280,14 +2299,22 @@ impl PlacementPlanner {
                 offer_candidates.push(candidate);
                 continue;
             }
-            let fork = if optional_priced_fork && has_standalone_baseline(candidate.ep) {
+            let optional_fork = (optional_priced_fork || authored_function_pin)
+                && has_standalone_baseline(candidate.ep);
+            let fork = if optional_fork {
                 crate::session_build::optional_host_compiler
             } else {
                 crate::session_build::compiled_host_fallback
             };
             let compiler = fork(&candidate.provider, context.weights, limits)?;
             let Some(compiler) = compiler else {
-                if optional_priced_fork && has_standalone_baseline(candidate.ep) {
+                if optional_fork
+                    && (!authored_function_pin
+                        || constraints
+                            .pinned_nodes
+                            .values()
+                            .any(|(ep, _)| *ep == candidate.ep))
+                {
                     tracing::trace!(
                         provider = candidate.provider.name(),
                         ep = candidate.ep.0,
@@ -2412,8 +2439,8 @@ impl PlacementPlanner {
         let allow_split = can_compete && fixed_owner.is_none() && !compare_whole_programs;
         // Audited function calls can also be reserved as source nodes. A
         // failed search still leaves their legacy legalization available.
-        let retry_partial_pins =
-            region_only_admission || (host_function_source && region_only_cohort);
+        let retry_partial_pins = region_only_admission
+            || (host_function_source && (region_only_cohort || authored_function_pin));
         let mut budget_decline = None;
         let selected = offers.search_with_recovery(
             self,

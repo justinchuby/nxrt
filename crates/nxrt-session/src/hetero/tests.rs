@@ -2192,6 +2192,121 @@ fn explicit_source_pins_keep_live_functions_in_a_closed_host_cover() {
 }
 
 #[test]
+fn authored_function_pin_can_use_an_ordinary_host_peer() {
+    let mut graph = kept_fused_add_relu_graph(true);
+    let call = graph.nodes().keys().next().unwrap();
+    let tail_input = graph.outputs()[0];
+    let y = graph.create_named_value("negative", DataType::Float32, static_shape([4]));
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(tail_input)], vec![y]));
+    graph.set_outputs(vec![y]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut cpu = AcceleratorEp::new(vec!["Neg"]);
+    cpu.device = DeviceId::cpu();
+    cpu.host_compiler_forks = Some(forks.clone());
+    let cpu = Arc::new(cpu);
+    let compiles = Arc::new(AtomicUsize::new(0));
+    let head = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                op: "OuterFusedAddRelu",
+                requires_retained: false,
+                compiled: compiles.clone(),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let mut unused = AcceleratorEp::new(vec![]);
+    unused.device = DeviceId::cpu();
+    let unused = Arc::new(unused);
+    let build = |cpu: Arc<dyn ExecutionProvider>, limits| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(cpu)
+                    .then(head.clone())
+                    .then(unused.clone()),
+            )
+            .option("opset_conversion", "none")
+            .option("optimization", "none")
+            .load_limits(limits)
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([call].into()), EpId(1)),
+            )
+            .build()
+    };
+    let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(8).unwrap(),
+        ..limits
+    };
+    assert!(matches!(
+        build(cpu.clone(), limited),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            maximum: 8,
+            ..
+        }))
+    ));
+    assert_eq!(forks.load(Ordering::SeqCst), 0);
+    assert_eq!(compiles.load(Ordering::SeqCst), 0);
+    let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let result = build(cpu.clone(), limits);
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(result.is_err());
+        assert_eq!(forks.load(Ordering::SeqCst), 0);
+        assert_eq!(compiles.load(Ordering::SeqCst), 0);
+        return;
+    }
+    let mut session = result.expect("Native CPU can compile the tail of the pinned function");
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 2);
+    let plan = session.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(call, EpId(1)), (neg, EpId(0))])
+    );
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, tail_input);
+    let allocation_owner: Arc<dyn ExecutionProvider> = cpu;
+    assert!(Arc::ptr_eq(
+        session.exec.allocation_provider(),
+        &allocation_owner
+    ));
+    assert_eq!(session.graph().node(call).op_type, "OuterFusedAddRelu");
+    assert_eq!(session.graph().opset_import(""), Some(17));
+    assert_eq!(session.graph().opset_import("custom.domain"), Some(1));
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
+    assert_eq!(forks.load(Ordering::SeqCst), 1);
+    assert_eq!(compiles.load(Ordering::SeqCst), 1);
+    let x = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [-0., -1., -5., -80.]
+    );
+    let mut unavailable = AcceleratorEp::new(vec!["Neg"]);
+    unavailable.device = DeviceId::cpu();
+    unavailable.host_compiler_forks = Some(forks.clone());
+    unavailable.host_compiler_fork_failure = Some("fixture optional Host compiler unavailable");
+    let error = build(Arc::new(unavailable), limits)
+        .err()
+        .expect("the declined fork must leave the normal legalization diagnostics");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot satisfy PlacementControl::pin_region")
+            && error.to_string().contains("Add"),
+        "{error}"
+    );
+    assert_eq!(forks.load(Ordering::SeqCst), 2);
+    assert_eq!(compiles.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn live_function_host_placement_checks_the_cumulative_session_expansion_budget() {
     let graph = kept_fused_add_relu_graph(false);
     let weights = weights();
@@ -21269,6 +21384,7 @@ fn compile_only_host_covers_opt_out_child() {
     compile_only_host_search_reserves_a_later_whole_offer();
     controlled_host_cover_ignores_an_excluded_standalone_registration();
     authored_compile_only_host_pin_can_use_an_ordinary_native_cpu();
+    authored_function_pin_can_use_an_ordinary_host_peer();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         controlled_device_host_cover_accepts_custom_source_offers();
