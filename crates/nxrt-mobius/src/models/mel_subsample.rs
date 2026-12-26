@@ -1,7 +1,7 @@
 //! Mask-aware 2D convolutional subsampling of log-mel features.
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, Parameter},
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     functional::{ConvGeometry, conv},
     nn::{LayerNorm, Linear, read_parameter},
 };
@@ -26,6 +26,32 @@ pub struct DepthwiseMelSubsample {
 
 impl DepthwiseMelSubsample {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let (x, mask) = self.inputs(&mut graph)?;
+        let (x, mask) = self.forward(&mut graph.ops(), x, mask)?;
+        graph.output("hidden_states", &x)?;
+        graph.output("output_attention_mask", &mask)?;
+        graph.finish()
+    }
+
+    pub(super) fn inputs(&self, graph: &mut GraphBuilder) -> Result<(Value, Value)> {
+        let batch = graph.symbol("batch")?;
+        let frames = graph.symbol("mel_frames")?;
+        let input = graph.input(
+            "input_features",
+            self.dtype,
+            vec![batch, frames, self.mel_bins.get().into()],
+        )?;
+        let mask = graph.input("attention_mask", DataType::Bool, vec![batch, frames])?;
+        Ok((input, mask))
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: Value,
+        mut mask: Value,
+    ) -> Result<(Value, Value)> {
         let invalid = || {
             MobiusError::InvalidArgument(
             "depthwise mel subsampling needs a dense odd square stem kernel, matching depthwise and pointwise stages, and a projection matching the resulting channel/frequency width".into()
@@ -68,16 +94,6 @@ impl DepthwiseMelSubsample {
             .and_then(|w| i64::try_from(w).ok())
             .ok_or_else(invalid)?;
         let channels = i64::try_from(channels).map_err(|_| invalid())?;
-        let mut graph = GraphBuilder::new(limits);
-        let batch = graph.symbol("batch")?;
-        let frames = graph.symbol("mel_frames")?;
-        let input = graph.input(
-            "input_features",
-            self.dtype,
-            vec![batch, frames, self.mel_bins.get().into()],
-        )?;
-        let mut mask = graph.input("attention_mask", DataType::Bool, vec![batch, frames])?;
-        let op = &mut graph.ops();
         let mask_rows =
             |op: &mut crate::builder::OpBuilder<'_>, x, mask: &crate::builder::Value| {
                 let keep = op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[1, 3])], &[])?;
@@ -146,9 +162,7 @@ impl DepthwiseMelSubsample {
         let x = op.reshape_to(&x, &[0, 0, width])?;
         let x = self.projection.forward(op, x)?;
         let x = op.cast(&x, self.dtype)?;
-        graph.output("hidden_states", &x)?;
-        graph.output("output_attention_mask", &mask)?;
-        graph.finish()
+        Ok((x, mask))
     }
 }
 

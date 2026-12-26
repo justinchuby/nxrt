@@ -6,6 +6,7 @@ use crate::{
     nn::{Linear, Projection3, ProjectionValues, read_parameter, unit_rms_norm},
 };
 use nxrt_ir::{DataType, Graph};
+use nxrt_shape_inference::TypeInfo;
 use std::num::NonZeroUsize;
 
 pub struct ConformerAttention {
@@ -32,6 +33,30 @@ pub(super) fn narrow_rms(
     let x = op.cast(&x, dtype)?;
     let scale = read_parameter(op, scale, dtype)?;
     op.mul(&x, &scale)
+}
+
+pub(super) fn check_frame_mask(
+    x: Option<&TypeInfo>,
+    mask: Option<&TypeInfo>,
+    dtype: DataType,
+    width: usize,
+) -> Result<()> {
+    if x.zip(mask).is_some_and(|(x, mask)| {
+        x.rank() == 3
+            && x.dtype == dtype
+            && x.shape[2].as_const().is_none_or(|n| usize::try_from(n).ok() == Some(width))
+            && mask.dtype == DataType::Bool
+            && mask.rank() == 2
+            // Equivalent extents from the convolution and mask slice need not share a symbol.
+            && x.shape.iter().zip(&mask.shape).all(|(a, b)| {
+                a.as_const().zip(b.as_const()).is_none_or(|(a, b)| a == b)
+            })
+    }) {
+        return Ok(());
+    }
+    Err(MobiusError::InvalidArgument(format!(
+        "Conformer requires {dtype:?} hidden rows [batch, frames, {width}] and a matching Boolean mask [batch, frames]; got {x:?} and {mask:?}"
+    )))
 }
 
 impl ConformerAttention {
@@ -82,21 +107,12 @@ impl ConformerAttention {
 
     pub fn forward(&self, op: &mut OpBuilder<'_>, input: Value, mask: &Value) -> Result<Value> {
         let hidden = self.geometry()?;
-        if !op
-            .type_info(&input)?
-            .zip(op.type_info(mask)?)
-            .is_some_and(|(x, m)| {
-                x.rank() == 3
-                    && x.dtype == self.dtype
-                    && x.shape[2].as_const() == i64::try_from(hidden).ok()
-                    && m.dtype == DataType::Bool
-                    && m.shape == x.shape[..2]
-            })
-        {
-            return Err(MobiusError::InvalidArgument(
-                "Conformer attention requires checkpoint-dtype hidden rows and a matching Boolean valid-frame mask".into(),
-            ));
-        }
+        check_frame_mask(
+            op.type_info(&input)?,
+            op.type_info(mask)?,
+            self.dtype,
+            hidden,
+        )?;
         let width = self.width.get() as i64;
         let shape = op.shape(&input)?;
         let len = op.onnx("Gather", &[(&shape).into(), 1i64.into()], &[])?;

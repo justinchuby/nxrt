@@ -2,6 +2,135 @@ use super::*;
 use onnx_transformers_importer::import_cohere_asr_v2_subsampler_checkpoint;
 
 #[test]
+fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
+    use onnx_transformers_importer::import_cohere_asr_v2_encoder_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "cohere_asr_v2", "dtype": "bfloat16",
+        "encoder_config": {
+            "model_type": "cohere_asr_v2_encoder", "hidden_size": 2, "num_mel_bins": 2,
+            "subsampling_factor": 2, "subsampling_conv_channels": 1,
+            "subsampling_conv_kernel_size": 3, "subsampling_conv_stride": 2,
+            "num_hidden_layers": 2, "num_attention_heads": 1, "conv_kernel_size": 3,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+            "intermediate_size": 1, "mlp_bias": true, "convolution_bias": true
+        }
+    });
+    let mut tensors = Vec::new();
+    let mut add = |key: String, shape: &[usize], data: &[f32]| {
+        assert_eq!(data.len(), shape.iter().product::<usize>());
+        tensors.push(SourceTensor {
+            name: format!("encoder.{key}"),
+            shape: shape.to_vec(),
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(data),
+        });
+    };
+    for (key, shape, data) in [
+        ("pre_encode.conv.0.weight", vec![1, 1, 3, 3], vec![0.; 9]),
+        ("pre_encode.conv.0.bias", vec![1], vec![0.]),
+        ("pre_encode.out.weight", vec![2, 1], vec![0.; 2]),
+        ("pre_encode.out.bias", vec![2], vec![1., -0.5]),
+        ("final_norm.weight", vec![2], vec![1.5, 0.75]),
+    ] {
+        add(key.into(), &shape, &data);
+    }
+    for i in 0..2 {
+        let mut role =
+            |key, shape: &[usize], data: &[f32]| add(format!("layers.{i}.{key}"), shape, data);
+        for (key, shape, data) in [
+            ("conv.pointwise_conv1.weight", vec![4, 2, 1], vec![0.; 8]),
+            ("conv.pointwise_conv1.bias", vec![4], vec![0.; 4]),
+            ("conv.depthwise_conv.weight", vec![2, 1, 3], vec![0.; 6]),
+            ("conv.depthwise_conv.bias", vec![2], vec![0.; 2]),
+            ("conv.pointwise_conv2.weight", vec![2, 2, 1], vec![0.; 4]),
+            ("conv.pointwise_conv2.bias", vec![2], vec![0.25, -0.25]),
+            ("conv.batch_norm.weight", vec![2], vec![1.; 2]),
+            ("conv.batch_norm.bias", vec![2], vec![0.; 2]),
+            ("conv.batch_norm.running_mean", vec![2], vec![0.; 2]),
+            ("conv.batch_norm.running_var", vec![2], vec![1.; 2]),
+            ("self_attn.linear_q.weight", vec![2, 2], vec![0.; 4]),
+            ("self_attn.linear_k.weight", vec![2, 2], vec![0.; 4]),
+            ("self_attn.linear_v.weight", vec![2, 2], vec![0.; 4]),
+            ("self_attn.linear_out.weight", vec![2, 2], vec![0.; 4]),
+            ("self_attn.linear_out.bias", vec![2], vec![0.125, 0.5]),
+            ("self_attn.q_norm.weight", vec![2], vec![1.; 2]),
+            ("self_attn.k_norm.weight", vec![2], vec![1.; 2]),
+            ("norm_feed_forward1.weight", vec![2], vec![1.; 2]),
+            ("norm_feed_forward2.weight", vec![2], vec![1.; 2]),
+            ("norm_self_att.weight", vec![2], vec![1.; 2]),
+            ("norm_conv.weight", vec![2], vec![1.; 2]),
+        ] {
+            role(key, &shape, &data);
+        }
+        for n in [1, 2] {
+            for (suffix, shape, data) in [
+                ("gate_proj.weight", vec![1, 2], vec![0.5, -0.25]),
+                ("gate_proj.bias", vec![1], vec![0.25]),
+                ("up_proj.weight", vec![1, 2], vec![0.25, 0.5]),
+                ("up_proj.bias", vec![1], vec![0.5]),
+                ("down_proj.weight", vec![2, 1], vec![1., -0.5]),
+                ("down_proj.bias", vec![2], vec![-0.125, 0.25]),
+            ] {
+                add(
+                    format!("layers.{i}.feed_forward{n}.{suffix}"),
+                    &shape,
+                    &data,
+                );
+            }
+        }
+    }
+    write_checkpoint(root.path(), &cfg, &tensors, false);
+    let (graph, weights) = import_cohere_asr_v2_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for t in tensors {
+        let w = weights.named_initializer(&t.name).unwrap();
+        assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let mut native = session(graph, weights, "none");
+    let mel = Tensor::zeros(DataType::BFloat16, vec![1, 4, 2]).unwrap();
+    let keep = Tensor::from_raw(DataType::Bool, vec![1, 4], &[1, 1, 0, 0]).unwrap();
+    let y = native
+        .run(&[("input_features", &mel), ("attention_mask", &keep)])
+        .unwrap();
+    let bf = |x| half::bf16::from_f32(x).to_f32();
+    let norm = |[a, b]: [f32; 2]| {
+        let inv = ((a * a + b * b) * 0.5 + 2.441_406_2e-10).sqrt().recip();
+        [bf(a * inv), bf(b * inv)]
+    };
+    let ffn = |x: [f32; 2]| {
+        let [a, b] = norm(x);
+        let gate = bf(0.5 * a - 0.25 * b + 0.25);
+        let up = bf(0.25 * a + 0.5 * b + 0.5);
+        let act = bf(gate / (1. + (-gate).exp()));
+        let p = bf(act * up);
+        [
+            bf(x[0] + bf(0.5 * bf(p - 0.125))),
+            bf(x[1] + bf(0.5 * bf(-0.5 * p + 0.25))),
+        ]
+    };
+    let mut x = [1., -0.5];
+    for _ in 0..2 {
+        x = ffn(x);
+        x = [bf(x[0] + 0.125), bf(x[1] + 0.5)];
+        x = [bf(x[0] + 0.25), bf(x[1] - 0.25)];
+        x = ffn(x);
+    }
+    let [a, b] = norm(x);
+    assert_eq!(y[0].shape, [1, 2, 2]);
+    assert_eq!(
+        y[0].as_bytes(),
+        voxtral_bf16_bytes(&[a * 1.5, b * 0.75, a * 1.5, b * 0.75])
+    );
+    assert_eq!(y[1].dtype, DataType::Int32);
+    assert_eq!(y[1].as_bytes(), [1, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
 fn cohere_asr_v2_attention_matches_bidirectional_bf16_reference() {
     use onnx_transformers_importer::import_cohere_asr_v2_attention_checkpoint;
     let root = tempfile::tempdir().unwrap();

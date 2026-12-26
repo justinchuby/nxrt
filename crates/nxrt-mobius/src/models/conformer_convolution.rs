@@ -1,4 +1,5 @@
 //! Mask-aware GLU, depthwise convolution and BatchNorm for Conformer blocks.
+use super::conformer_attention::check_frame_mask;
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -91,20 +92,12 @@ impl Module for ConformerConvolution {
 
     fn forward(&self, op: &mut OpBuilder<'_>, input: Self::Inputs) -> Result<Value> {
         let (width, kernel) = self.geometry()?;
-        let x = op.type_info(&input.hidden)?;
-        let m = op.type_info(&input.mask)?;
-        if !x.zip(m).is_some_and(|(x, m)| {
-            x.rank() == 3
-                && x.dtype == self.dtype
-                && x.shape[2].as_const() == Some(width as i64)
-                && m.dtype == DataType::Bool
-                && m.shape == x.shape[..2]
-        }) {
-            return Err(MobiusError::InvalidArgument(format!(
-                "Conformer convolution needs {:?} hidden rows [batch, frames, {width}] and a matching Boolean mask [batch, frames]",
-                self.dtype
-            )));
-        }
+        check_frame_mask(
+            op.type_info(&input.hidden)?,
+            op.type_info(&input.mask)?,
+            self.dtype,
+            width,
+        )?;
         let round = |op: &mut OpBuilder<'_>, x| round_source(op, x, self.dtype);
         let apply = |op: &mut OpBuilder<'_>, x: &Value, layer: &AffineConv1d, pad, groups| {
             let w = read_parameter(op, &layer.weight, DataType::Float32)?;

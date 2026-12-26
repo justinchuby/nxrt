@@ -18,6 +18,7 @@ pub mod clipped_swiglu;
 mod codebook;
 pub mod conformer_attention;
 pub mod conformer_convolution;
+pub mod conformer_encoder;
 pub mod conv_norm;
 pub mod convnext;
 pub mod dac;
