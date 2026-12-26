@@ -1,8 +1,105 @@
 use super::*;
+use onnx_transformers_importer::import_ovis25_visual_tokenizer_checkpoint;
 use onnx_transformers_importer::{
     import_ovis25_patch_stem_checkpoint, import_ovis25_positions_checkpoint,
     import_ovis25_vision_block_checkpoint, import_ovis25_vision_encoder_checkpoint,
 };
+
+#[test]
+fn ovis25_tokenizer_groups_rows_and_excludes_reserved_lanes_from_softmax() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = json!({
+        "model_type": "ovis2_5", "torch_dtype": "bfloat16", "visual_vocab_size": 7,
+        "vit_config": {"model_type": "siglip2_navit", "hidden_size": 1, "num_channels": 3,
+            "patch_size": 2, "num_patches": -1, "hidden_stride": 2}
+    });
+    let admission = Arc::new(Admission::default());
+    cfg["visual_vocab_size"] = json!(4);
+    write_config(root.path(), &cfg);
+    let Err(error) = import_ovis25_visual_tokenizer_checkpoint(
+        root.path(),
+        admission.clone(),
+        ImportOptions::default(),
+    ) else {
+        panic!("visual vocabulary needs at least one non-indicator lane");
+    };
+    assert!(error.to_string().contains("four reserved indicator lanes"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 0);
+    cfg["visual_vocab_size"] = json!(7);
+    let weight = [[1., 0., 0., 0.5], [0., 2., 0., 0.], [0., 0., -1., 0.]];
+    let scale = [0.5, 1., 2.];
+    let bias = [0.25, -0.5, 1.];
+    let mut tensors = Vec::new();
+    for (role, shape, data) in [
+        ("0.weight", vec![3, 4], weight.as_flattened()),
+        ("1.weight", vec![3], scale.as_slice()),
+        ("1.bias", vec![3], bias.as_slice()),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("visual_tokenizer.head.{role}"),
+            shape,
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(data),
+        });
+        tensors.push(SourceTensor {
+            name: format!("unrelated.{role}"),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: vec![0; 2],
+        });
+    }
+    let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let (graph, weights) = import_ovis25_visual_tokenizer_checkpoint(
+        root.path(),
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
+    for tensor in tensors.iter().step_by(2) {
+        let initializer = weights.named_initializer(&tensor.name).unwrap();
+        let binding = initializer.weight();
+        let WeightRef::External {
+            path, offset, dims, ..
+        } = binding
+        else {
+            panic!("expected external tokenizer parameter {}", tensor.name);
+        };
+        assert_eq!(
+            (path, *offset),
+            (&windows[&tensor.name].0, windows[&tensor.name].1)
+        );
+        assert_eq!(dims, &tensor.shape);
+        assert_eq!(weights.bytes(binding).unwrap(), tensor.bytes);
+    }
+    let states = [[1., 0.25, -2., 4.], [0., -2., 0.5, 1.]];
+    let input = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![8, 1],
+        &voxtral_bf16_bytes(states.as_flattened()),
+    )
+    .unwrap();
+    let out = session(graph, weights, "none")
+        .run(&[("pre_norm_hidden_states", &input)])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 7]);
+    let bf = |x| half::bf16::from_f32(x).to_f32();
+    let expected = states.map(|row| {
+        let raw = weight.map(|w| bf(w.into_iter().zip(row).map(|(a, b)| a * b).sum::<f32>()));
+        let mean = raw.iter().sum::<f32>() / 3.;
+        let std = (raw.iter().map(|a| (a - mean).powi(2)).sum::<f32>() / 3. + 1e-5).sqrt();
+        let logits: [f32; 3] =
+            std::array::from_fn(|i| bf((raw[i] - mean) / std * scale[i] + bias[i]));
+        let exps = logits.map(f32::exp);
+        let sum = exps.iter().sum::<f32>();
+        [exps[0] / sum, exps[1] / sum, exps[2] / sum, 0., 0., 0., 0.]
+    });
+    assert_eq!(
+        out[0].as_bytes(),
+        voxtral_bf16_bytes(expected.as_flattened())
+    );
+}
 
 #[test]
 fn ovis25_patch_stem_preserves_original_affine_kernel_and_bias_rounding() {

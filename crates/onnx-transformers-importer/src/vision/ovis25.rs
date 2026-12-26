@@ -22,6 +22,7 @@ const KEYS: [&str; 2] = [
 mod block;
 mod encoder;
 mod positions;
+mod tokenizer;
 pub use block::import_ovis25_vision_block_checkpoint;
 pub use encoder::{
     ImportedOvis25VisionEncoder, Ovis25VisionEncoderInputs, import_ovis25_vision_encoder_checkpoint,
@@ -29,6 +30,7 @@ pub use encoder::{
 pub use positions::{
     ImportedOvis25Positions, Ovis25PositionInputs, import_ovis25_positions_checkpoint,
 };
+pub use tokenizer::import_ovis25_visual_tokenizer_checkpoint;
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("ovis2_5")
     .with_explicit_component("import_ovis25_patch_stem_checkpoint");
@@ -39,6 +41,7 @@ struct Parent {
     architectures: Option<Vec<String>>,
     auto_map: Option<PublishedMap>,
     vit_config: Vision,
+    visual_vocab_size: Option<NonZeroUsize>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }
