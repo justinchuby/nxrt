@@ -40,7 +40,8 @@ leaves the graph as received after ingress. External plugins need no ABI change.
   can use a compiler fork from an ordinary Host peer. Required private
   lowering does not change the source imports.
   Governed Device providers and their registered compile-only Host compiler
-  can likewise offer a complete cover of the authored graph. A fixed
+  can likewise offer a complete cover of the authored graph, ignoring
+  excluded registrations without renumbering provider slots. A fixed
   compile-only Device owner can offer a complete cover even when other
   registered providers have standalone kernels.
 - `opset_conversion=strict` requires `optimization=all`. The session checks
