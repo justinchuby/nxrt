@@ -707,6 +707,10 @@ Float32 `patch_rotary_cos` and `patch_rotary_sin` with half-head width, and
 an Int64 `frame_pack` map. For each frame, list zero for its class token
 followed by one-based indices into the input patch rows. It returns packed
 `hidden_states`, `rotary_cos`, and `rotary_sin` for the attention blocks.
+`import_llava_onevision15_frame_block_checkpoint` selects a zero-based
+Rice-ViT block and takes these packed rows plus Int64 `frame_ids`. Give
+each frame a distinct ID shared only by its class and patch rows. The
+block returns `last_hidden_state` in checkpoint precision.
 `import_llava_onevision15_merger_checkpoint` takes post-encoder
 `patch_hidden_states` of shape `[groups, spatial_merge_size², hidden_size]`
 in checkpoint precision and processor merge order, without CLS rows. It

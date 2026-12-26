@@ -1,5 +1,6 @@
 use super::*;
 use onnx_transformers_importer::{
+    import_llava_onevision15_frame_block_checkpoint,
     import_llava_onevision15_frame_prelude_checkpoint, import_llava_onevision15_merger_checkpoint,
     import_llava_onevision15_patch_stem_checkpoint,
 };
@@ -283,5 +284,154 @@ fn llava_onevision15_merger_normalizes_before_grouping_and_retains_original_weig
     assert_eq!(
         out[0].as_bytes(),
         voxtral_bf16_bytes(&[-0.185_546_88, -0.375, -0.055_664_063, -2.234_375])
+    );
+}
+
+#[test]
+fn llava_onevision15_frame_block_matches_rotated_segment_attention_and_gelu() {
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type": "llava_onevision1_5", "torch_dtype": "bfloat16",
+        "vision_config": {"model_type": "rice_vit", "hidden_size": 4, "num_heads": 1, "depth": 2,
+            "intermediate_size": 1, "in_channels": 3, "patch_size": 2, "layer_norm_eps": 0.25}
+    });
+    let diag = |scale| {
+        (0..16)
+            .map(|j| if j % 5 == 0 { scale } else { 0. })
+            .collect::<Vec<_>>()
+    };
+    let mut tensors = Vec::new();
+    for (role, shape, data) in [
+        ("norm1.weight", vec![4], vec![1.; 4]),
+        ("norm1.bias", vec![4], vec![0.; 4]),
+        (
+            "attn.qkv.weight",
+            vec![12, 4],
+            [diag(1.), diag(-0.5), diag(2.)].concat(),
+        ),
+        ("attn.qkv.bias", vec![12], vec![0.; 12]),
+        ("attn.proj.weight", vec![4, 4], diag(1.)),
+        ("attn.proj.bias", vec![4], vec![0.; 4]),
+        ("norm2.weight", vec![4], vec![1.; 4]),
+        ("norm2.bias", vec![4], vec![0.; 4]),
+        ("mlp.fc1.weight", vec![1, 4], vec![0.5, 0., 0., 0.]),
+        ("mlp.fc1.bias", vec![1], vec![0.25]),
+        ("mlp.fc2.weight", vec![4, 1], vec![0.5, -1., 0., 0.25]),
+        ("mlp.fc2.bias", vec![4], vec![0., 0.125, 0., 0.]),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("visual.blocks.1.{role}"),
+            shape,
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&data),
+        });
+        tensors.push(SourceTensor {
+            name: format!("visual.blocks.0.{role}"),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: vec![0; 2],
+        });
+    }
+    let windows = write_checkpoint(root.path(), &config, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let admission = Arc::new(Admission::default());
+    let (graph, weights) = import_llava_onevision15_frame_block_checkpoint(
+        root.path(),
+        1,
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
+    let packed = "visual.blocks.1.attn.qkv.weight";
+    let initializer = weights.named_initializer(packed).unwrap();
+    let weight = initializer.weight();
+    let WeightRef::External {
+        path, offset, dims, ..
+    } = weight
+    else {
+        panic!("expected original fused QKV parameter");
+    };
+    assert_eq!((path, *offset), (&windows[packed].0, windows[packed].1));
+    assert_eq!(dims, &[12, 4]);
+    assert_eq!(weights.bytes(weight).unwrap(), tensors[4].bytes);
+
+    let rows = [[3., 1., 0., -1.], [0., 2., 3., 1.], [-2., 1., 0., 4.]];
+    let cos_rows = [[1., 0.], [0., 1.], [1., 1.]];
+    let sin_rows = [[0., 1.], [1., 0.], [0., 0.]];
+    let frames = [10i64, 10, 22];
+    let hidden = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![3, 4],
+        &voxtral_bf16_bytes(rows.as_flattened()),
+    )
+    .unwrap();
+    let cos = Tensor::from_f32(&[3, 2], cos_rows.as_flattened()).unwrap();
+    let sin = Tensor::from_f32(&[3, 2], sin_rows.as_flattened()).unwrap();
+    let id_bytes = frames.map(i64::to_le_bytes);
+    let ids = Tensor::from_raw(DataType::Int64, vec![3], id_bytes.as_flattened()).unwrap();
+    let out = session(graph, weights, "none")
+        .run(&[
+            ("hidden_states", &hidden),
+            ("rotary_cos", &cos),
+            ("rotary_sin", &sin),
+            ("frame_ids", &ids),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [3, 4]);
+    let bf = |x| half::bf16::from_f32(x).to_f32();
+    let norm = |x: [f32; 4]| {
+        let mean = x.iter().sum::<f32>() / 4.;
+        let centered = x.map(|a| a - mean);
+        let var = centered.iter().map(|a| a * a).sum::<f32>() / 4.;
+        centered.map(|a| bf(a / (var + 0.25).sqrt()))
+    };
+    let z = rows.map(norm);
+    let rotate = |i: usize, gain| {
+        let [a, b, c, d] = z[i].map(|x| bf(x * gain));
+        let [u, v] = cos_rows[i];
+        let [s, t] = sin_rows[i];
+        [a * u - c * s, b * v - d * t, c * u + a * s, d * v + b * t].map(bf)
+    };
+    let expected: [[f32; 4]; 3] = std::array::from_fn(|i| {
+        let q = rotate(i, 1.);
+        let scores = (0..3)
+            .filter(|&j| frames[j] == frames[i])
+            .map(|j| {
+                let dot = q
+                    .into_iter()
+                    .zip(rotate(j, -0.5))
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>();
+                (j, bf(bf(dot) * 0.5))
+            })
+            .collect::<Vec<_>>();
+        let max = scores
+            .iter()
+            .map(|&(_, s)| s)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let sum = scores.iter().map(|&(_, s)| (s - max).exp()).sum::<f32>();
+        let y = std::array::from_fn(|lane| {
+            let a = scores
+                .iter()
+                .map(|&(j, s)| bf((s - max).exp() / sum) * bf(2. * z[j][lane]))
+                .sum::<f32>();
+            bf(rows[i][lane] + bf(a))
+        });
+        let a = f64::from(bf(norm(y)[0] * 0.5 + 0.25));
+        let u = a / std::f64::consts::SQRT_2;
+        let mut term = u;
+        let mut integral = term;
+        for n in 1..16 {
+            term *= -u * u / f64::from(n);
+            integral += term / f64::from(2 * n + 1);
+        }
+        let gelu = bf((a * (0.5 + integral / std::f64::consts::PI.sqrt())) as f32);
+        let residual = [gelu * 0.5, 0.125 - gelu, 0., gelu * 0.25];
+        std::array::from_fn(|lane| bf(y[lane] + bf(residual[lane])))
+    });
+    assert_eq!(
+        out[0].as_bytes(),
+        voxtral_bf16_bytes(expected.as_flattened())
     );
 }
