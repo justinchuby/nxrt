@@ -1268,6 +1268,32 @@ impl PlacementPlanner {
         Self::resolve_hard_constraints(&self.control, &known_eps)
     }
 
+    pub(super) fn authored_compile_only_host_cohort(
+        candidates: &[EpCandidate],
+        control: &PlacementControl,
+    ) -> Result<bool> {
+        // Leave Device placement and strict conversion outside the authored
+        // Host extension, including when a Device registration is excluded.
+        if candidates.iter().any(|candidate| {
+            !candidate.provider.device_id().is_host_accessible()
+                || resident_device_plugin(candidate.provider.as_ref()).is_some()
+        }) {
+            return Ok(false);
+        }
+        let known_eps = candidates.iter().map(|candidate| candidate.ep).collect();
+        let constraints = Self::resolve_hard_constraints(control, &known_eps)?;
+        let mut eligible = candidates
+            .iter()
+            .filter(|candidate| constraints.allows_provider(candidate.ep))
+            .peekable();
+        // One eligible owner already uses the fixed-owner admission policy.
+        Ok(eligible
+            .next()
+            .is_some_and(|candidate| compile_only_host_compiler(candidate.provider.as_ref()))
+            && eligible.peek().is_some()
+            && eligible.all(|candidate| compile_only_host_compiler(candidate.provider.as_ref())))
+    }
+
     pub(super) fn fixed_compile_only_host_owner<'a>(
         providers: &'a crate::ExecutionProviderOrder,
         control: &PlacementControl,
