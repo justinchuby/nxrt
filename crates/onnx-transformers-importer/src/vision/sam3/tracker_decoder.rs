@@ -9,8 +9,10 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     spatial_prompt_encoder::PromptAttention,
+    two_way_mask_decoder::TwoWayMaskDecoder,
     two_way_spatial_attention::{SpatialFeedForward, TwoWaySpatialAttention, TwoWaySpatialLayer},
 };
+use nxrt_mobius::{builder::Parameter, nn::LayerNorm};
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
@@ -31,6 +33,9 @@ struct Decoder {
     num_hidden_layers: Option<NonZeroUsize>,
     num_attention_heads: Option<NonZeroUsize>,
     attention_downsample_rate: Option<NonZeroUsize>,
+    num_multimask_outputs: Option<NonZeroUsize>,
+    iou_head_hidden_dim: Option<NonZeroUsize>,
+    iou_head_depth: Option<NonZeroUsize>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }
@@ -39,6 +44,141 @@ pub struct ImportedSam3TrackerTwoWay {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
     pub width: usize,
+}
+
+pub struct ImportedSam3TrackerMaskDecoder {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub width: usize,
+    pub mask_candidates: usize,
+}
+
+/// Decode all tracker mask candidates from prepared image and prompt embeddings.
+/// Pass the finer 4x and 2x feature maps as `high_res_features.0` and `.1`.
+/// This graph returns raw mask logits, IoU scores, mask tokens, and object
+/// score logits. It does not select a mask or advance temporal memory.
+pub fn import_sam3_tracker_mask_decoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
+    let bytes = vision_config(directory, options)?;
+    let config = read_config(&bytes)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let namespace = decoder_namespace(&source)?;
+    let transformer = config.bind(&source)?;
+    let width = transformer.width.get();
+    let count = config.num_multimask_outputs.map_or(3, NonZeroUsize::get);
+    let iou_width = config.iou_head_hidden_dim.map_or(256, NonZeroUsize::get);
+    let iou_depth = config.iou_head_depth.map_or(3, NonZeroUsize::get);
+    ensure!(
+        width.is_multiple_of(8)
+            && count < 64
+            && iou_depth <= 64
+            && i64::try_from(iou_width).is_ok(),
+        "SAM3 tracker mask decoder needs width divisible by eight, fewer than 64 multimasks, and an Int64 IoU width with at most 64 layers"
+    );
+    let count = count + 1;
+    let mut roles = Roles::in_namespace(
+        &source,
+        namespace,
+        "mask_tokens.weight",
+        Some(DataType::Float32),
+    )?;
+    let output_tokens = [
+        roles.take_parameter("obj_score_token.weight", &[1, width])?,
+        roles.take_parameter("iou_token.weight", &[1, width])?,
+        roles.take_parameter("mask_tokens.weight", &[count, width])?,
+    ];
+    let upscale = [
+        convolution(
+            &mut roles,
+            "upscale_conv1",
+            [width, width / 4, 2, 2],
+            width / 4,
+        )?,
+        convolution(
+            &mut roles,
+            "upscale_conv2",
+            [width / 4, width / 8, 2, 2],
+            width / 8,
+        )?,
+    ];
+    let skips = [
+        convolution(&mut roles, "conv_s0", [width / 8, width, 1, 1], width / 8)?,
+        convolution(&mut roles, "conv_s1", [width / 4, width, 1, 1], width / 4)?,
+    ];
+    let upscale_norm = LayerNorm::new(
+        roles.take_parameter("upscale_layer_norm.weight", &[width / 4])?,
+        Some(roles.take_parameter("upscale_layer_norm.bias", &[width / 4])?),
+        1e-6,
+        DataType::Float32,
+    )?;
+    let hypernetworks = (0..count)
+        .map(|i| {
+            feed_forward(
+                &mut roles,
+                &format!("output_hypernetworks_mlps.{i}"),
+                width,
+                width,
+                width / 8,
+                3,
+            )
+        })
+        .collect::<Result<_>>()?;
+    let component = TwoWayMaskDecoder {
+        transformer,
+        output_tokens,
+        upscale,
+        upscale_norm,
+        skips,
+        hypernetworks,
+        iou: feed_forward(
+            &mut roles,
+            "iou_prediction_head",
+            width,
+            iou_width,
+            count,
+            iou_depth,
+        )?,
+        object_score: feed_forward(&mut roles, "pred_obj_score_head", width, width, 1, 3)?,
+    };
+    if let Some(key) = roles
+        .source
+        .keys()
+        .find(|name| !name.starts_with("transformer."))
+    {
+        anyhow::bail!(
+            "unexpected SAM3 tracker mask decoder tensor {namespace}{key}; restore the weights matching the decoder config"
+        );
+    }
+    let graph = component
+        .build(options.graph_limits)
+        .context("build the SAM3 tracker mask candidate decoder")?;
+    let (artifact, weights) = bind_component(
+        "sam3_tracker_mask_decoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3TrackerMaskDecoder {
+        graph: artifact.into_parts().0,
+        weights,
+        width,
+        mask_candidates: count,
+    })
+}
+
+fn convolution(
+    roles: &mut Roles<'_>,
+    name: &str,
+    shape: [usize; 4],
+    out: usize,
+) -> Result<[Parameter; 2]> {
+    Ok([
+        roles.take_parameter(&format!("{name}.weight"), &shape)?,
+        roles.take_parameter(&format!("{name}.bias"), &[out])?,
+    ])
 }
 
 /// Import the unconditioned two-way transformer of the SAM3 tracker mask
@@ -104,7 +244,7 @@ fn read_config(bytes: &[u8]) -> Result<Decoder> {
 }
 
 impl Decoder {
-    fn bind(self, source: &AdmittedSafeTensors) -> Result<TwoWaySpatialAttention> {
+    fn bind(&self, source: &AdmittedSafeTensors) -> Result<TwoWaySpatialAttention> {
         let width = self.hidden_size.unwrap_or(NonZeroUsize::new(256).unwrap());
         let c = width.get();
         let heads = self
