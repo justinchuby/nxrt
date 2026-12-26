@@ -150,14 +150,21 @@ pub trait KernelFactory: Send + Sync {
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>>;
 }
 
+struct Registration {
+    key: OpKey,
+    end_version: u64,
+    native_only: bool,
+    planning: WorkspacePlanning,
+    factory: Box<dyn KernelFactory>,
+}
+
 /// Maps `(op_type, domain, opset)` → kernel factory.
 #[derive(Default)]
 pub struct OpRegistry {
-    entries: HashMap<OpKey, (WorkspacePlanning, Box<dyn KernelFactory>)>,
-    end_versions: HashMap<OpKey, u64>,
-    native_only: std::collections::HashSet<OpKey>,
-    /// Normalized domain → op type → sorted registered `since_version`s.
-    by_op: HashMap<String, HashMap<String, Vec<u64>>>,
+    entries: Vec<Registration>,
+    /// Normalized domain → op type → entry indices sorted by since_version.
+    /// Probing a node borrows both names without constructing an owned key.
+    by_op: HashMap<String, HashMap<String, Vec<usize>>>,
 }
 
 impl OpRegistry {
@@ -179,46 +186,66 @@ impl OpRegistry {
     /// through the shipped ORT kernel-registry ABI.
     pub fn register_native_only(
         &mut self,
-        mut key: OpKey,
+        key: OpKey,
         planning: WorkspacePlanning,
         factory: Box<dyn KernelFactory>,
     ) {
-        key.domain = norm_domain(&key.domain).to_owned();
-        self.native_only.insert(key.clone());
-        self.register_through(key, u64::MAX, planning, factory);
+        self.insert(Registration {
+            key,
+            end_version: u64::MAX,
+            native_only: true,
+            planning,
+            factory,
+        });
     }
 
     /// Register a schema revision with an explicit inclusive upper opset bound.
     pub fn register_through(
         &mut self,
-        mut key: OpKey,
+        key: OpKey,
         end_version: u64,
         planning: WorkspacePlanning,
         factory: Box<dyn KernelFactory>,
     ) {
+        self.insert(Registration {
+            key,
+            end_version,
+            native_only: false,
+            planning,
+            factory,
+        });
+    }
+
+    fn insert(&mut self, mut entry: Registration) {
+        let key = &mut entry.key;
         key.domain = norm_domain(&key.domain).to_owned();
-        if end_version == u64::MAX {
-            self.end_versions.remove(&key);
-        } else {
-            self.end_versions.insert(key.clone(), end_version);
-        }
-        let versions = self
+        let revisions = self
             .by_op
             .entry(key.domain.clone())
             .or_default()
             .entry(key.op_type.clone())
             .or_default();
-        if let Err(index) = versions.binary_search(&key.since_version) {
-            versions.insert(index, key.since_version);
+        match revisions.binary_search_by_key(&key.since_version, |&idx| {
+            self.entries[idx].key.since_version
+        }) {
+            Ok(pos) => {
+                let previous = &mut self.entries[revisions[pos]];
+                // A factory replacement cannot opt an excluded schema into the plugin ABI.
+                entry.native_only |= previous.native_only;
+                *previous = entry;
+            }
+            Err(pos) => {
+                revisions.insert(pos, self.entries.len());
+                self.entries.push(entry);
+            }
         }
-        self.entries.insert(key, (planning, factory));
     }
 
     /// Look up the best matching factory: the highest `since_version` that is
     /// `<= opset` for the given `(op_type, domain)`.
     pub fn lookup(&self, op_type: &str, domain: &str, opset: u64) -> Option<&dyn KernelFactory> {
         self.lookup_entry(op_type, domain, opset)
-            .map(|(_, factory)| factory.as_ref())
+            .map(|entry| entry.factory.as_ref())
     }
 
     /// Capability of the exact versioned registration selected for compilation.
@@ -229,24 +256,14 @@ impl OpRegistry {
         opset: u64,
     ) -> Option<WorkspacePlanning> {
         self.lookup_entry(op_type, domain, opset)
-            .map(|(planning, _)| *planning)
+            .map(|entry| entry.planning)
     }
 
-    fn lookup_entry(
-        &self,
-        op_type: &str,
-        domain: &str,
-        opset: u64,
-    ) -> Option<&(WorkspacePlanning, Box<dyn KernelFactory>)> {
-        let domain = norm_domain(domain);
-        let versions = self.by_op.get(domain)?.get(op_type)?;
-        let index = versions.partition_point(|&version| version <= opset);
-        let since_version = *versions.get(index.checked_sub(1)?)?;
-        let key = OpKey::new(op_type, domain, since_version);
-        if opset > self.explicit_end_version(&key) {
-            return None;
-        }
-        self.entries.get(&key)
+    fn lookup_entry(&self, op_type: &str, domain: &str, opset: u64) -> Option<&Registration> {
+        let revisions = self.by_op.get(norm_domain(domain))?.get(op_type)?;
+        let end = revisions.partition_point(|&idx| self.entries[idx].key.since_version <= opset);
+        let entry = &self.entries[revisions[end.checked_sub(1)?]];
+        (opset <= entry.end_version).then_some(entry)
     }
 
     /// Whether a factory covers this opset.
@@ -256,14 +273,26 @@ impl OpRegistry {
 
     /// Inclusive explicit upper bound for a normalized registration key.
     pub fn explicit_end_version(&self, key: &OpKey) -> u64 {
-        self.end_versions.get(key).copied().unwrap_or(u64::MAX)
+        self.by_op
+            .get(&key.domain)
+            .and_then(|ops| ops.get(&key.op_type))
+            .and_then(|revisions| {
+                let pos = revisions
+                    .binary_search_by_key(&key.since_version, |&idx| {
+                        self.entries[idx].key.since_version
+                    })
+                    .ok()?;
+                Some(self.entries[revisions[pos]].end_version)
+            })
+            .unwrap_or(u64::MAX)
     }
 
     /// Earliest registered opset for `(op_type, domain)`, if the EP knows the
     /// operator at any version. Used only to make decline diagnostics actionable.
     pub fn earliest_since_version(&self, op_type: &str, domain: &str) -> Option<u64> {
         let domain = norm_domain(domain);
-        self.by_op.get(domain)?.get(op_type)?.first().copied()
+        let &first = self.by_op.get(domain)?.get(op_type)?.first()?;
+        Some(self.entries[first].key.since_version)
     }
 
     /// Iterate over every registered key `(op_type, domain, since_version)`.
@@ -273,14 +302,15 @@ impl OpRegistry {
     /// EP should advertise to ORT. Used to derive kernel-registry entries from
     /// the real registry rather than a hand-maintained parallel list.
     pub fn keys(&self) -> impl Iterator<Item = &OpKey> {
-        self.entries.keys()
+        self.entries.iter().map(|entry| &entry.key)
     }
 
     /// Registrations eligible for the shipped ORT plugin ABI.
     pub fn plugin_keys(&self) -> impl Iterator<Item = &OpKey> {
         self.entries
-            .keys()
-            .filter(|key| !self.native_only.contains(*key))
+            .iter()
+            .filter(|entry| !entry.native_only)
+            .map(|entry| &entry.key)
     }
 
     /// Number of registered entries.
@@ -352,24 +382,24 @@ mod tests {
             let linear_lookup = registry
                 .entries
                 .iter()
-                .filter(|(key, _)| {
+                .filter(|entry| {
+                    let key = &entry.key;
                     key.op_type == op_type && key.domain == domain && key.since_version <= opset
                 })
-                .max_by_key(|(key, _)| key.since_version)
-                .map(|(_, (_, factory))| factory.as_ref());
+                .max_by_key(|entry| entry.key.since_version)
+                .map(|entry| entry.factory.as_ref());
             match (registry.lookup(op_type, domain, opset), linear_lookup) {
                 (Some(indexed), Some(linear)) => assert!(std::ptr::eq(indexed, linear)),
                 (None, None) => {}
                 _ => panic!("indexed lookup differed from linear reference"),
             }
 
-            let linear_supports = registry.entries.keys().any(|key| {
+            let linear_supports = registry.keys().any(|key| {
                 key.op_type == op_type && key.domain == domain && key.since_version <= opset
             });
             assert_eq!(registry.supports(op_type, domain, opset), linear_supports);
 
             let linear_earliest = registry
-                .entries
                 .keys()
                 .filter(|key| key.op_type == op_type && key.domain == domain)
                 .map(|key| key.since_version)
@@ -428,6 +458,47 @@ mod tests {
             registry.workspace_planning("DsaIndexSelect", "pkg.nxrt._private", 3),
             Some(WorkspacePlanning::Metadata)
         );
+    }
+
+    #[test]
+    fn replacing_a_revision_preserves_visibility_and_respects_gaps() {
+        let mut registry = OpRegistry::new();
+        let key = OpKey::new("Add", "", 7);
+        registry.register_native_only(
+            key.clone(),
+            WorkspacePlanning::None,
+            Box::new(DummyFactory(1)),
+        );
+        for v in [12, 1] {
+            registry.register(
+                OpKey::new("Add", "", v),
+                WorkspacePlanning::None,
+                Box::new(DummyFactory(v)),
+            );
+        }
+        registry.register_through(
+            OpKey::new("Add", "ai.onnx", 7),
+            9,
+            WorkspacePlanning::Metadata,
+            Box::new(DummyFactory(2)),
+        );
+        assert_eq!(registry.len(), 3);
+        assert_eq!(registry.explicit_end_version(&key), 9);
+        assert_eq!(
+            registry.workspace_planning("Add", "ai.onnx", 9),
+            Some(WorkspacePlanning::Metadata)
+        );
+        assert!(!registry.supports("Add", "", 10));
+        assert!(registry.supports("Add", "", 12));
+        registry.register(
+            key.clone(),
+            WorkspacePlanning::None,
+            Box::new(DummyFactory(3)),
+        );
+        assert_eq!(registry.explicit_end_version(&key), u64::MAX);
+        assert!(registry.supports("Add", "ai.onnx", 10));
+        assert_eq!(registry.plugin_keys().count(), 2);
+        assert!(!registry.plugin_keys().any(|k| k == &key));
     }
 
     #[test]

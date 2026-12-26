@@ -1151,7 +1151,7 @@ fn native_kernel_preparation_does_not_block_rollback_or_compile_after_it() {
         }
     }
     rollback.join().unwrap();
-    let error = match prepared.compile(&NodeRunStateRegistry::default(), None, None, None) {
+    let error = match prepared.compile(None, None, None, None) {
         Ok(_) => panic!("a preparation cannot compile after its scope has retired"),
         Err(error) => error,
     };

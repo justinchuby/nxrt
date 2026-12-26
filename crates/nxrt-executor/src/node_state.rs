@@ -15,67 +15,69 @@ use crate::{
 pub type StateVisitor<'a> =
     dyn FnMut(&NodeExecutionStatePath, &dyn NodeRunState) -> NodeStateVisitResult + 'a;
 
-#[derive(Default)]
+/// A scoped plan can retain state across shape changes. A certified flat
+/// stateless plan has no registry and rejects every mutable kernel binding.
 pub struct NodeRunStateRegistry {
-    // None is only the standalone KernelCache test/construction seam. Real
-    // executors always install declarations from their logical source scope.
-    declarations: Option<BTreeMap<NodeId, Option<&'static str>>>,
-    source_nodes: Option<BTreeSet<NodeId>>,
+    declarations: Declarations,
     states: Mutex<BTreeMap<NodeId, Arc<dyn NodeRunState>>>,
 }
+
+enum Declarations {
+    // Capture the source schema separately from the mutable live codec.
+    Complete(BTreeMap<NodeId, &'static str>),
+    // Ordinary execution can discover a codec on a source node only.
+    Unknown(BTreeSet<NodeId>),
+}
+
 impl NodeRunStateRegistry {
-    pub fn bind(
-        &self,
+    pub(crate) fn bind(
+        registry: Option<&Self>,
         node: NodeId,
         initial: Arc<dyn NodeRunState>,
     ) -> nxrt_ep_api::Result<Arc<dyn NodeRunState>> {
-        if self
-            .source_nodes
-            .as_ref()
-            .is_some_and(|nodes| !nodes.contains(&node))
-        {
-            return Err(EpError::KernelFailed(format!(
-                "mutable compiled node #{} has no logical source identity; preserve semantic-node provenance in provider rewrites",
+        let undeclared = || {
+            EpError::KernelFailed(format!(
+                "node #{} was declared stateless but its kernel bound mutable state; implement the provider's semantic inventory before executing this plan",
                 node.0
-            )));
-        }
-        if let Some(declarations) = &self.declarations {
-            match declarations.get(&node) {
-                Some(Some(schema)) if *schema == initial.portable_schema() => {}
-                Some(Some(schema)) => {
+            ))
+        };
+        let registry = registry.ok_or_else(undeclared)?;
+        match &registry.declarations {
+            Declarations::Complete(schemas) => {
+                let schema = schemas.get(&node).ok_or_else(undeclared)?;
+                if *schema != initial.portable_schema() {
                     return Err(EpError::KernelFailed(format!(
                         "node #{} kernel state schema '{}' differs from logical schema '{schema}'; preserve semantic state identity in provider rewrites",
                         node.0,
                         initial.portable_schema()
                     )));
                 }
-                Some(None) => {
-                    return Err(EpError::KernelFailed(format!(
-                        "node #{} was declared stateless but its kernel bound mutable state; implement the provider's semantic inventory before executing this plan",
-                        node.0
-                    )));
-                }
-                None => {
-                    return Err(EpError::KernelFailed(format!(
-                        "compiled mutable node #{} has no logical source-state declaration; preserve source node identity when rewriting shape plans",
-                        node.0
-                    )));
-                }
             }
+            Declarations::Unknown(ids) if !ids.contains(&node) => {
+                return Err(EpError::KernelFailed(format!(
+                    "mutable compiled node #{} has no logical source identity; preserve semantic-node provenance in provider rewrites",
+                    node.0
+                )));
+            }
+            Declarations::Unknown(_) => {}
         }
-        let mut states = self.states.lock().map_err(|_| EpError::KernelFailed(
+        let mut states = registry.states.lock().map_err(|_| EpError::KernelFailed(
             "logical semantic-state registry is poisoned; reload this session before executing or restoring it".into()))?;
-        if let Some(existing) = states.get(&node)
-            && existing.portable_schema() != initial.portable_schema()
-        {
-            return Err(EpError::KernelFailed(format!(
-                "node #{} compiled state schema '{}' differs from its retained schema '{}'; preserve logical semantic-state codec identity across shape plans",
-                node.0,
-                initial.portable_schema(),
-                existing.portable_schema()
-            )));
+        // A complete inventory constructed every state at admission. Only
+        // unknown inventories may discover a codec when a kernel binds.
+        if let Some(existing) = states.get(&node) {
+            if existing.portable_schema() != initial.portable_schema() {
+                return Err(EpError::KernelFailed(format!(
+                    "node #{} compiled state schema '{}' differs from its retained schema '{}'; preserve logical semantic-state codec identity across shape plans",
+                    node.0,
+                    initial.portable_schema(),
+                    existing.portable_schema()
+                )));
+            }
+            return Ok(Arc::clone(existing));
         }
-        Ok(Arc::clone(states.entry(node).or_insert(initial)))
+        states.insert(node, Arc::clone(&initial));
+        Ok(initial)
     }
 }
 
@@ -96,25 +98,30 @@ pub struct NodeStateScope {
     failure: Option<InventoryFailure>,
     mixed_placement: Mutex<bool>,
 }
-impl NodeStateScope {
-    pub fn root(graph: &Graph, provider: Arc<dyn ExecutionProvider>) -> Arc<Self> {
-        Self::build(graph, graph.opset_imports(), provider, Arc::from([]))
-    }
-    fn build(
+
+/// Collect only actual codecs. Do not allocate a path, ID set, import
+/// table or scope until a codec, unknown inventory or nested graph needs it.
+struct Inventory {
+    states: BTreeMap<NodeId, Arc<dyn NodeRunState>>,
+    failure: Option<(NodeId, EpError)>,
+}
+
+impl Inventory {
+    fn query(
         graph: &Graph,
         inherited: &HashMap<String, u64>,
-        provider: Arc<dyn ExecutionProvider>,
-        path: Arc<[NodeExecutionStateGraphStep]>,
-    ) -> Arc<Self> {
+        provider: &dyn ExecutionProvider,
+    ) -> Self {
         let mut states = BTreeMap::new();
-        let mut declarations = BTreeMap::new();
         let mut failure = None;
-        let claims = nxrt_ep_api::GraphKernelClaims::query(provider.as_ref(), graph);
+        let mut claims = None;
         for (id, node) in graph.nodes().iter() {
             let native_control = is_control_flow_op(&node.op_type, node.domain())
-                && claims.as_ref().is_ok_and(|claims| !claims.contains(id));
+                && claims
+                    .get_or_insert_with(|| nxrt_ep_api::GraphKernelClaims::query(provider, graph))
+                    .as_ref()
+                    .is_ok_and(|claims| !claims.contains(id));
             if native_control {
-                declarations.insert(id, None);
                 continue;
             }
             // GraphProto bodies inherit their model imports. Per-node local
@@ -127,36 +134,78 @@ impl NodeStateScope {
                 .and_then(|opset| provider.create_node_run_state(node, opset));
             match outcome {
                 Ok(Some(state)) => {
-                    declarations.insert(id, Some(state.portable_schema()));
                     states.insert(id, Arc::from(state));
                 }
-                Ok(None) => {
-                    declarations.insert(id, None);
-                }
+                Ok(None) => {}
                 Err(source) => {
                     if failure.is_none() {
-                        failure = Some(InventoryFailure {
-                            node: NodeExecutionStatePath {
-                                graphs: Arc::clone(&path),
-                                node: id,
-                            },
-                            source: Arc::new(source),
-                        });
+                        failure = Some((id, source));
                     }
                 }
             }
         }
-        // Unknown inventory must remain usable for ordinary execution, but it
-        // can never certify a portable boundary. Its bound state still survives
-        // shape eviction through this shared registry.
-        let registry = Arc::new(NodeRunStateRegistry {
-            declarations: if failure.is_none() {
-                Some(declarations)
-            } else {
-                None
+        Self { states, failure }
+    }
+}
+
+impl NodeStateScope {
+    /// A top-level flat executor never shares a template across provider
+    /// selections. Nested templates still need a scope even when empty.
+    pub(crate) fn for_executor(
+        graph: &Graph,
+        provider: &Arc<dyn ExecutionProvider>,
+    ) -> Option<Arc<Self>> {
+        let imports = graph.opset_imports();
+        let inventory = Inventory::query(graph, imports, provider.as_ref());
+        if graph.subgraphs().is_empty()
+            && inventory.failure.is_none()
+            && inventory.states.is_empty()
+        {
+            return None;
+        }
+        Some(Self::build(
+            graph,
+            imports,
+            Arc::clone(provider),
+            Arc::from([]),
+            inventory,
+        ))
+    }
+
+    pub fn root(graph: &Graph, provider: Arc<dyn ExecutionProvider>) -> Arc<Self> {
+        let imports = graph.opset_imports();
+        let inventory = Inventory::query(graph, imports, provider.as_ref());
+        Self::build(graph, imports, provider, Arc::from([]), inventory)
+    }
+    fn build(
+        graph: &Graph,
+        inherited: &HashMap<String, u64>,
+        provider: Arc<dyn ExecutionProvider>,
+        path: Arc<[NodeExecutionStateGraphStep]>,
+        inventory: Inventory,
+    ) -> Arc<Self> {
+        let failure = inventory.failure.map(|(node, source)| InventoryFailure {
+            node: NodeExecutionStatePath {
+                graphs: Arc::clone(&path),
+                node,
             },
-            source_nodes: Some(graph.nodes().iter().map(|(id, _)| id).collect()),
-            states: Mutex::new(states),
+            source: Arc::new(source),
+        });
+        // Unknown inventory remains usable for ordinary execution but can
+        // never certify a portable boundary.
+        let registry = Arc::new(NodeRunStateRegistry {
+            declarations: if failure.is_some() {
+                Declarations::Unknown(graph.nodes().keys().collect())
+            } else {
+                Declarations::Complete(
+                    inventory
+                        .states
+                        .iter()
+                        .map(|(&id, state)| (id, state.portable_schema()))
+                        .collect(),
+                )
+            },
+            states: Mutex::new(inventory.states),
         });
         let imports = inherited.clone();
         let children = graph
@@ -170,7 +219,13 @@ impl NodeStateScope {
                 });
                 (
                     key.clone(),
-                    Self::build(body, &imports, Arc::clone(&provider), next.into()),
+                    Self::build(
+                        body,
+                        &imports,
+                        Arc::clone(&provider),
+                        next.into(),
+                        Inventory::query(body, &imports, provider.as_ref()),
+                    ),
                 )
             })
             .collect();
@@ -425,7 +480,9 @@ impl<'a> RegionNodeStates<'a> {
         source: impl Fn(NodeId, &Graph) -> Result<NodeId>,
         initial: bool,
     ) -> Result<()> {
-        let scope = executor.node_state_scope();
+        let Some(scope) = executor.node_state_scope() else {
+            return Ok(());
+        };
         scope.ensure_inventory(false)?;
         // Routed extraction only maps root nodes. Never flatten a private
         // graph attribute into its owner's address.

@@ -7878,6 +7878,8 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
     );
 }
 
+mod stateless;
+
 include!("qmoe_and_lazy_weights.rs");
 include!("decode_memo_and_capture.rs");
 include!("workspace_and_storage.rs");

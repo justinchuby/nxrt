@@ -220,6 +220,16 @@ the provider's logical state inventory before the first call. A seeded
 stream. Expose that progression as graph data for replay, or use ordinary
 execution if the caller does not need rollback.
 
+For an ordinary tensor graph, the selected executor asks the EP which
+nodes carry implicit state. A flat graph with a complete empty inventory
+needs no state scope or registry. A kernel that later requests mutable
+state fails compilation. An unknown inventory cannot certify replay,
+and a nested graph retains its lexical scopes even for untaken branches.
+The [classifier test](../../crates/nxrt-executor/src/selected/tests/stateless.rs)
+checks zero heap allocations during Native CPU state admission and
+inventory visits. Tensor buffers and kernel compilation are outside that
+measurement.
+
 For KV, a caller that owns the loop supplies one `KvOwner` per history input.
 Use the same authority for the same logical resource in compatible
 sessions. Giving two owners the same dimensions or the same allocator
