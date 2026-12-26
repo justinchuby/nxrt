@@ -412,30 +412,38 @@ impl RoundedCausalAttention {
             };
             (gather(k)?, gather(v)?)
         };
-        let k = op.transpose(&k, &[0, 1, 3, 2])?;
-        let scores = op.matmul(&q, &k)?;
-        let scores = round_source(op, scores, self.dtype)?;
-        let scale = (self.width.get() as f64).sqrt().recip() as f32;
-        let scores = op.onnx("Mul", &[(&scores).into(), scale.into()], &[])?;
-        let scores = round_source(op, scores, self.dtype)?;
-        let scores = op.onnx(
-            "Where",
-            &[
-                (&keep).into(),
-                (&scores).into(),
-                Input::F32(f32::NEG_INFINITY),
-            ],
-            &[],
-        )?;
-        let prob = op.onnx(
-            "Softmax",
-            &[(&scores).into()],
-            &[("axis", Attribute::Int(-1))],
-        )?;
-        let prob = round_source(op, prob, self.dtype)?;
-        let out = op.matmul(&prob, &v)?;
-        let out = op.transpose(&out, &[0, 2, 1, 3])?;
-        let out = op.reshape_to(&out, &[0, 0, heads * self.width.get() as i64])?;
-        op.cast(&out, self.dtype)
+        rounded_attention_context(op, [&q, &k, &v], &keep, self.heads, self.width, self.dtype)
     }
+}
+
+/// Unscaled, wide head-major Q/K/V with already matched query and KV heads.
+pub(super) fn rounded_attention_context(
+    op: &mut OpBuilder<'_>,
+    [q, k, v]: [&Value; 3],
+    keep: &Value,
+    heads: NonZeroUsize,
+    width: NonZeroUsize,
+    dtype: DataType,
+) -> Result<Value> {
+    let k = op.transpose(k, &[0, 1, 3, 2])?;
+    let scores = op.matmul(q, &k)?;
+    let scores = round_source(op, scores, dtype)?;
+    let scale = (width.get() as f64).sqrt().recip() as f32;
+    let scores = op.onnx("Mul", &[(&scores).into(), scale.into()], &[])?;
+    let scores = round_source(op, scores, dtype)?;
+    let scores = op.onnx(
+        "Where",
+        &[keep.into(), (&scores).into(), Input::F32(f32::NEG_INFINITY)],
+        &[],
+    )?;
+    let prob = op.onnx(
+        "Softmax",
+        &[(&scores).into()],
+        &[("axis", Attribute::Int(-1))],
+    )?;
+    let prob = round_source(op, prob, dtype)?;
+    let out = op.matmul(&prob, v)?;
+    let out = op.transpose(&out, &[0, 2, 1, 3])?;
+    let out = op.reshape_to(&out, &[0, 0, (heads.get() * width.get()) as i64])?;
+    op.cast(&out, dtype)
 }

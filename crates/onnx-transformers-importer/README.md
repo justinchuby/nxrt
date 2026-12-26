@@ -706,6 +706,10 @@ waveform preprocessing, and text decoder are separate.
 layer's convolution branch. Pass already normalized checkpoint-dtype
 `hidden_states` `[batch, frames, hidden]` and a Boolean valid-row mask
 `[batch, frames]`. The result is `convolution_output` before residual addition.
+`import_cohere_asr_v2_attention_checkpoint` imports a selected encoder
+layer's bidirectional QK-normalized rotary attention. Feed the same normalized
+hidden layout and a Boolean key mask with at least one valid frame per row.
+The result is `attention_output` before residual addition.
 
 `import_image_feature_checkpoint` accepts standalone Float32
 `InternVLVisionModel` checkpoints at their configured square image resolution.
