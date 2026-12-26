@@ -704,6 +704,14 @@ returned dtype and use `layout.patch_indices` to prepare `patch_indices`
 from the original image sizes. Incomplete border windows are discarded.
 The result is `projected_features`; the vision and text towers are separate.
 
+`import_mistral_large4_indexer_checkpoint` imports a full indexer layer from
+the original dynamic-FP8 consolidated checkpoint. Feed nonempty unpadded
+`hidden_states` `[batch, tokens, hidden]`, Int64 `position_ids`, and Boolean
+physical-key `visibility` `[batch, tokens, tokens]`. For a rotary layer, pass
+the source's per-pair `rotary_cos` and `rotary_sin` in checkpoint dtype. The
+Int32 `topk_indices` output pads missing selections with `-1`. This component
+does not perform KV feedback, packed-token compaction, or MLA.
+
 `import_minimax_m3_projector_checkpoint` imports the two-stage MiniMax M3
 vision projector (including M3.1 Flash) from original parent SafeTensors.
 Supply `image_features` in merge-block order and the returned dtype. Every

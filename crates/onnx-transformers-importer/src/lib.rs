@@ -22,7 +22,11 @@ mod idefics3;
 mod jev_head;
 mod lfm3;
 mod minimax_m3_projector;
+mod mistral_large4_indexer;
 mod mistral_large4_projector;
+pub use mistral_large4_indexer::{
+    ImportedMistralLarge4Indexer, import_mistral_large4_indexer_checkpoint,
+};
 mod mpt;
 mod muse_spark_audio;
 mod muse_vision;
