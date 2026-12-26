@@ -109,6 +109,7 @@ impl FamilyRegistration {
 }
 
 pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
+    crate::voxtral::REGISTRATION,
     FamilyRegistration::new("albert").with_encoder(albert::prepare, true),
     crate::ast::REGISTRATION,
     absolute_seq2seq::BART,

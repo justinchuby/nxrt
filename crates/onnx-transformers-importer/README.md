@@ -812,6 +812,12 @@ unrolled expert dispatch. The optional proposal layers are not imported.
 Use unpadded, contiguous token chunks: causal and sliding visibility follow
 KV append order, and the decoder does not accept a padding mask.
 
+`import_voxtral_projector_checkpoint` imports the offline Voxtral frame packer
+and multimodal MLP. Feed checkpoint-dtype `audio_hidden_states` in
+`[clips, frames, hidden]` order. `audio_embeds` contains all groups in
+clip/frame order; the released 1,500-frame encoder output packs four frames
+per row. This import does not run the encoder or language model.
+
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as
 flattened channel/time/height/width rows from the processor; `patch_embeddings`
