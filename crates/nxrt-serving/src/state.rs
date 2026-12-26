@@ -1104,6 +1104,7 @@ fn build_selected_handle(
         .is_none_or(|p| p.source_primary.is_none())
         && let Some(package) = nxrt_engine::managed::PreparedWorkflowPackage::discover(
             model_dir,
+            None,
             &config.engine_config,
         )?
     {

@@ -96,7 +96,7 @@ fn prepared_generation_capacity_respects_both_limits() -> anyhow::Result<()> {
             ..Default::default()
         };
         let package =
-            nxrt_engine::managed::PreparedWorkflowPackage::discover(root.path(), &config)?
+            nxrt_engine::managed::PreparedWorkflowPackage::discover(root.path(), None, &config)?
                 .expect("the root workflow declares slots");
         Ok(package.generation_capacity()?.get())
     };
@@ -112,6 +112,45 @@ fn prepared_generation_capacity_respects_both_limits() -> anyhow::Result<()> {
             .to_string()
             .contains("max_sequence_length")
     );
+    Ok(())
+}
+
+#[test]
+fn named_generation_admits_only_the_selected_closure() -> anyhow::Result<()> {
+    use nxrt_engine::managed::PreparedWorkflowPackage;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    let mut doc = fixture(&root)?;
+    let mut named = doc["pipeline"]["workflow"].clone();
+    named.as_object_mut().unwrap().remove("components");
+    doc["pipeline"]["additional_workflows"] = json!({"root": named});
+    // Only the default requires this missing input. The string "root" is an
+    // ordinary exact key, distinct from the implicit default.
+    let query = &mut doc["pipeline"]["workflow"]["inputs"]["query"];
+    query.as_object_mut().unwrap().remove("default");
+    query["required"] = json!(true);
+    query["source"] = json!({"kind":"artifact", "path":"missing.f32"});
+    save(&root, &doc)?;
+    let archive = temp.path().join("package.nxrtpackage");
+    pack(&root, &archive)?;
+    let config = EngineConfig::default();
+    for source in [&root, &archive] {
+        for (name, expected) in [
+            (None, "missing.f32"),
+            (Some("Root"), "absent"),
+            (Some(" root"), "exact"),
+        ] {
+            let Err(error) = PreparedWorkflowPackage::discover(source, name, &config) else {
+                panic!("unexpected admission or fallback for {name:?}");
+            };
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        let package = PreparedWorkflowPackage::discover(source, Some("root"), &config)?.unwrap();
+        let capacity = package.generation_capacity()?;
+        let mut engine = package.into_engine(capacity, None)?;
+        let result = engine.generate_with_pipeline_callbacks(input("named"), None, None)?;
+        assert_eq!(result.token_ids.as_slice(), [4, 5]);
+    }
     Ok(())
 }
 

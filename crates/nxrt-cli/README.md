@@ -16,8 +16,26 @@ nxrt list ./models                 # list models
 nxrt version                       # version + execution providers
 ```
 
-`generate` and `show` accept either a model directory or a config file
-inside it (a file resolves to its parent directory).
+`generate` and `show` accept a model directory, a config file inside it or
+a standalone `.nxpkg` or `.nxrtpackage` archive. For example, a package can
+declare two generation programs sharing one component registry.
+
+```sh
+nxrt show ./model.nxrtpackage
+nxrt show ./model.nxrtpackage --workflow quick.reply
+nxrt generate ./model.nxrtpackage --workflow quick.reply "Hello"
+```
+
+Omit `--workflow` to use `pipeline.workflow`. Supply an exact, case-sensitive
+key from `pipeline.additional_workflows` to select a named program. Even
+`--workflow root` looks for a key named `root`. An unknown name fails before
+execution. This selection is independent of model-package variants.
+
+`show` lists declared keys and describes the selected program's files, typed
+inputs, outputs, opaque slots and component contracts without opening sessions.
+The list includes helper programs. Only a managed workflow that meets the
+text generation contract can run through `generate`. Selecting a program
+locally does not expose an HTTP endpoint.
 
 For `generate`, `MODEL PROMPT` is the canonical invocation. `--prompt PROMPT`
 is also supported; supply exactly one prompt, not both forms.

@@ -102,10 +102,20 @@ pub struct PreparedWorkflowPackage {
 }
 
 impl PreparedWorkflowPackage {
-    pub fn discover(root: &Path, config: &crate::EngineConfig) -> Result<Option<Self>> {
+    /// Resolve an exact additional workflow key or discover the default.
+    /// Only implicit discovery can return None for a different source kind.
+    pub fn discover(
+        root: &Path,
+        entrypoint: Option<&str>,
+        config: &crate::EngineConfig,
+    ) -> Result<Option<Self>> {
         Ok(
-            PipelineAssets::discover_managed(root, &config.onnx_load_limits)
-                .with_context(|| format!("discover managed workflow at '{}'", root.display()))?
+            PipelineAssets::discover_managed(root, entrypoint, &config.onnx_load_limits)
+                .with_context(|| {
+                    let name = entrypoint
+                        .map_or_else(|| "default root".to_owned(), |key| format!("{key:?}"));
+                    format!("discover managed workflow {name} at '{}'", root.display())
+                })?
                 .map(|(assets, source)| Self {
                     assets,
                     source,
