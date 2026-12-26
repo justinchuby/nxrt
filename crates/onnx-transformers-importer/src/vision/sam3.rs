@@ -34,6 +34,31 @@ mod tower;
 pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
 pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};
 
+#[derive(Clone, Copy)]
+enum ImageFamily {
+    Standard,
+    LiteText,
+}
+
+impl ImageFamily {
+    fn read(bytes: &[u8]) -> Result<Self> {
+        match resolver::checkpoint_identity(bytes)?.model_type.as_str() {
+            "sam3" => Ok(Self::Standard),
+            "sam3_lite_text" => Ok(Self::LiteText),
+            name => anyhow::bail!(
+                "model_type={name:?} is not a built-in Sam3Model or Sam3LiteTextModel checkpoint"
+            ),
+        }
+    }
+
+    fn architecture(self) -> &'static str {
+        match self {
+            Self::Standard => "Sam3Model",
+            Self::LiteText => "Sam3LiteTextModel",
+        }
+    }
+}
+
 pub(crate) const VIT: FamilyRegistration =
     FamilyRegistration::new("sam3_vit_model").with_explicit_component("import_sam3_vit_checkpoint");
 pub(crate) const VISION: FamilyRegistration = FamilyRegistration::new("sam3_vision_model")
