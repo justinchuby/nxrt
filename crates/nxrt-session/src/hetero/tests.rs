@@ -16798,6 +16798,33 @@ fn host_completion_recovers_when_the_greedy_cover_exposes_a_symbolic_edge() {
 }
 
 #[test]
+fn host_completion_does_not_rescan_disjoint_incomplete_offers() {
+    let graph = build_chain(&["Neg", "Relu", "Abs"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let offers = view
+        .nodes()
+        .take(2)
+        .map(|node| SourceRegionClaim::from_membership(&view, &[node], |member| member == node))
+        .collect::<Vec<_>>();
+    let visits = std::cell::Cell::new(0);
+    let selected = select_host_offers(
+        &ports,
+        &[],
+        &HashSet::new(),
+        offers.iter().inspect(|_| visits.set(visits.get() + 1)),
+        Some((
+            &graph,
+            HostCompletion::ValidateGreedy(&|_| panic!("the offers cannot complete the cover")),
+        )),
+    )
+    .unwrap();
+    assert_eq!(selected, offers.iter().collect::<Vec<_>>());
+    assert_eq!(visits.get(), offers.len());
+}
+
+#[test]
 fn host_completion_does_not_spend_trials_on_repeated_prefixes() {
     let graph = build_chain(&["Neg", "Relu", "Abs"]);
     let cache = source_view_cache(&graph).unwrap();
@@ -19318,6 +19345,86 @@ fn ordered_host_cover_can_complete_across_requested_and_fallback_compiler_forks(
         );
     }
     assert_eq!(abs_compiler.compiled_host_claims.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn ordered_host_cover_recovers_later_fork_before_querying_another_provider() {
+    let graph = build_chain(&["Neg", "Abs", "Relu", "Neg", "Relu"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes = view.nodes().collect::<Vec<_>>();
+    let offer = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |node| members.contains(&node))
+    };
+    let slot = |ep, offers, retained, exclusive| {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(offers);
+        provider.host_retained_offers = retained;
+        provider.exclusive_host = exclusive;
+        ProviderPlacement {
+            ep: EpId(ep),
+            provider: Arc::new(provider),
+        }
+    };
+    for exclusive in [false, true] {
+        let first_fork = slot(
+            1,
+            vec![offer(&nodes[1..3])],
+            Some(vec![offer(&nodes[1..2])]),
+            false,
+        );
+        let second_fork = slot(
+            2,
+            vec![offer(&nodes[2..4]), offer(&nodes[2..3]), offer(&nodes[3..])],
+            None,
+            exclusive,
+        );
+        let providers = [
+            slot(0, vec![offer(&nodes[..1]), offer(&nodes[..2])], None, false),
+            cpu_slot(1),
+            cpu_slot(2),
+            slot(3, vec![offer(&nodes[3..])], Some(vec![]), false),
+        ];
+        let trailing = std::cell::Cell::new(0);
+        let regions = discover_ordered_host_cover_with_compilers(
+            &graph,
+            &providers,
+            &weights(),
+            &OnnxLoadLimits::default(),
+            None,
+            1,
+            None,
+            &|index| {
+                Ok(Some(match index {
+                    1 => &first_fork,
+                    2 => &second_fork,
+                    3 => {
+                        trailing.set(trailing.get() + 1);
+                        &providers[3]
+                    }
+                    _ => &providers[index],
+                }))
+            },
+        )
+        .unwrap()
+        .expect("the requested forks can finish without mixing an exclusive provider");
+        let mut assignments = regions
+            .iter()
+            .map(|region| (region.ep, region.nodes.len()))
+            .collect::<Vec<_>>();
+        assignments.sort_unstable();
+        if exclusive {
+            assert_eq!(assignments, [(EpId(0), 1), (EpId(1), 2), (EpId(3), 2)]);
+        } else {
+            assert_eq!(
+                assignments,
+                [(EpId(0), 1), (EpId(1), 1), (EpId(2), 1), (EpId(2), 2)]
+            );
+        }
+        assert_eq!(trailing.get(), usize::from(exclusive));
+    }
 }
 
 #[test]
