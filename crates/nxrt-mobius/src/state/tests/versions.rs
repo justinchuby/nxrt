@@ -450,7 +450,19 @@ fn attention_past_present_is_one_append_and_one_read_only_when_equivalent() -> R
         .node_mut(id)
         .attributes_mut()
         .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
-    assert!(recognize_kv(&graph, &[binding]).is_none());
+    // End alignment is exact when Q and the step tensors have equal row counts.
+    let proof = recognize_kv(&graph, &[binding]).expect("causal step");
+    assert!(
+        matches!(proof.operations().last(),Some(KvOp::Attention{options,..}) if options.visibility.causal)
+    );
+    let mut shifted = graph.clone();
+    let q = shifted.node(id).inputs()[0].unwrap();
+    let mut shape = shifted.value(q).tensor_shape().unwrap().clone();
+    shape[2] = 1.into();
+    shifted.value_mut(q).set_shape(shape.clone());
+    let y = shifted.node(id).outputs()[0].unwrap();
+    shifted.value_mut(y).set_shape(shape);
+    assert!(recognize_kv(&shifted, &[binding]).is_none());
     graph.node_mut(id).attributes_mut().remove("is_causal");
     let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
     let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();

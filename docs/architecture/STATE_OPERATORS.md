@@ -420,7 +420,16 @@ declared pair  -> tensor recognition ┘                          └-> full ten
 ```
 
 Both paths validate concrete lengths, masks, symbols and capacity before a
-write. An EP may consume a single row from a closed append and its readers
+write. Recognition carries scale, softcap, Boolean masks, additive bias and
+optional score outputs. Causal and windowed reads require a proven alignment.
+For past/present Attention, the query count must equal the step key count.
+For standalone Attention, the query and key counts must agree unless the
+seventh input supplies the full length of that exact key via
+`Expand(Shape(K, 2:3), Shape(K, 0:1))`. The row proof can absorb those
+three extent nodes, even when multiple readers share them. A caller-supplied
+valid length can hide padding and cannot be assumed to equal the full length.
+
+An EP may consume a row or a chunk from a closed append and its readers
 without exporting the history. An extra tensor user of K or V requires
 full tensor execution. That path retains the original ONNX operators, including
 fused Attention, and gathers the two resulting lanes by their declared roles.

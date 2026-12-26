@@ -106,7 +106,10 @@ impl RowGroup {
         }
         // Fused Attention produces the context and both successor lanes.
         // Count its producer once, but never share a node across groups.
-        let mut nodes = Vec::new();
+        let mut nodes = super::reader_extents(g, &self.contexts);
+        if nodes.iter().any(|&id| !claimed.insert(id)) {
+            return None;
+        }
         let exports = self.successor.as_ref().map_or(&[][..], KvSource::ports);
         for &id in exports.iter().chain(&self.contexts) {
             let node = g.value(id).producer()?;
