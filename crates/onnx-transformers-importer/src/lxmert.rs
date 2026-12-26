@@ -17,7 +17,9 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 mod encoder;
+mod question_answering;
 pub use encoder::{ImportedLxmertEncoder, import_lxmert_encoder_checkpoint};
+pub use question_answering::{ImportedLxmertQuestionAnswering, import_lxmert_qa_checkpoint};
 
 pub(crate) const REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("lxmert").with_explicit_component("import_lxmert_encoder_checkpoint");

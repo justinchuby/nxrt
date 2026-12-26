@@ -1,6 +1,7 @@
 use super::*;
 use onnx_transformers_importer::{
-    import_lxmert_encoder_checkpoint, import_lxmert_region_embeddings_checkpoint,
+    import_lxmert_encoder_checkpoint, import_lxmert_qa_checkpoint,
+    import_lxmert_region_embeddings_checkpoint,
 };
 
 #[test]
@@ -146,6 +147,72 @@ fn lxmert_encoder_crosses_both_original_streams_with_distinct_key_masks() {
         assert_eq!(actual.shape, shape);
         near(&actual.to_vec_f32(), expected, "LXMERT coupled output");
     }
+
+    assert!(
+        import_lxmert_qa_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default()
+        )
+        .is_err()
+    );
+    let qa = tempfile::tempdir().unwrap();
+    let mut cfg = cfg;
+    cfg["architectures"] = json!(["LxmertForQuestionAnswering"]);
+    cfg["num_qa_labels"] = json!(2);
+    for (role, shape, vals) in [
+        ("logit_fc.0.weight", vec![6, 3], &[0f32; 18][..]),
+        ("logit_fc.0.bias", vec![6], &[0., 1., -1., 0., 0., 0.]),
+        ("logit_fc.2.weight", vec![6], &[1.; 6]),
+        ("logit_fc.2.bias", vec![6], &[0.; 6]),
+        (
+            "logit_fc.3.weight",
+            vec![2, 6],
+            &[0., 2., 0., 0., 0., 0., 0., 0., -1., 0., 0., 0.],
+        ),
+        ("logit_fc.3.bias", vec![2], &[0.25, -0.5]),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("answer_head.{role}"),
+            shape,
+            dtype: "F32",
+            bytes: vals.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    }
+    let windows = write_checkpoint(qa.path(), &cfg, &tensors, true);
+    let model = import_lxmert_qa_checkpoint(
+        qa.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let key = "answer_head.logit_fc.3.weight";
+    let weight = model.weights.named_initializer(key).unwrap();
+    let WeightRef::External { path, offset, .. } = weight.weight() else {
+        panic!("expected original QA head weight")
+    };
+    assert_eq!((path, *offset), (&windows[key].0, windows[key].1));
+    let out = session(model.graph, model.weights, "none")
+        .run(&[
+            ("input_ids", &ids),
+            ("token_type_ids", &tt),
+            ("attention_mask", &tm),
+            ("visual_feats", &feats),
+            ("visual_pos", &feats),
+            ("visual_attention_mask", &vm),
+        ])
+        .unwrap();
+    let a = [0f32, 0.8413448, -0.15865526, 0., 0., 0.];
+    let mean = a.iter().sum::<f32>() / 6.;
+    let sd = (a.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / 6. + 1e-12).sqrt();
+    let row = [2. * (a[1] - mean) / sd + 0.25, -(a[2] - mean) / sd - 0.5];
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].shape, [2, 2]);
+    near(
+        &out[0].to_vec_f32(),
+        &row.repeat(2),
+        "LXMERT QA GELU and learned answer offsets",
+    );
 }
 
 #[test]
