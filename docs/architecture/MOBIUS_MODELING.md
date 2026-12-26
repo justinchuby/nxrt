@@ -251,9 +251,10 @@ runs it after the source directory has been deleted.
    `cache_specs(batch)` to get actual participating layers in forward order.
    The context, layer, heads and separate key and value widths must match.
 2. Choose append KV with a shared symbolic past length or indexed KV with
-   contiguous absolute positions and the declared capacity. Indexed KV
-   requires unpadded full attention, equal K/V widths and default scale.
-   A single forward uses one addressing policy. Use
+   contiguous absolute positions and the declared capacity. Linear indexed
+   readers use append-order causality and can apply their own window, scale
+   and softcap. Use append KV for learned sinks. A single forward uses one
+   addressing policy. Use
    `position_history_input` for a mask that needs prior coordinates.
 3. Pass `Vec<KvCache>` into `DenseInputs`. Bind returned versions to the
    original declarations with `kv_output` and `PositionHistory::bind`.
@@ -263,6 +264,19 @@ runs it after the source directory has been deleted.
 4. Finish the component and use `bind_weights` to give the graph to a
    keyed loader while preserving the authored interface. Supply the retained
    owner to `ModelAssembly`. Binding, assembly and export require no session.
+
+For key visibility, call `lowered.forward_with_padding(op, inputs, &keep)?`.
+Pass Boolean or INT32/INT64 rows where zero hides a key. An append bank
+uses [batch, past + query]. A linear indexed bank uses [batch, capacity].
+Its writers still advance over hidden slots. Each layer intersects the
+shared [batch, 1, 1, capacity] view with its own causal window and the
+written prefix. For example, after writing slots 4 and 5, hiding slot 4
+leaves slot 5 at position 5. The next write starts at 6.
+
+Use this composition API to bind slots explicitly. The generated decoder
+step's optional mask only covers past + query rows. For one sequence,
+the [fixed read optimization](STATE_OPERATORS.md#linear-and-circular-kv-snapshots)
+can shorten all readers without changing feedback ports.
 
 ### Who owns a state fact?
 

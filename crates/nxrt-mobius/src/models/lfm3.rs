@@ -121,7 +121,7 @@ impl Attention {
             scale: None,
             softcap: None,
         }
-        .forward_state(op, p, fixed, cache)?;
+        .forward_state(op, p, fixed, cache, None)?;
         Ok((self.finish(op, x, ctx)?, cache))
     }
 
