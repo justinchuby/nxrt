@@ -2115,7 +2115,7 @@ mod prompt_rendering_tests {
             response_template: None,
             tool_protocol: None,
             image_placeholder: None,
-            generation_defaults: None,
+            generation_policy: None,
             default_reasoning_effort,
         }
     }
@@ -2151,7 +2151,7 @@ mod prompt_rendering_tests {
                 response_template: None,
                 tool_protocol: Some(&protocol),
                 image_placeholder: None,
-                generation_defaults: None,
+                generation_policy: None,
                 default_reasoning_effort: None,
             },
             DEFAULT_MAX_OUTPUT_TOKENS,
@@ -2266,7 +2266,7 @@ mod prompt_rendering_tests {
             response_template: None,
             tool_protocol: None,
             image_placeholder: None,
-            generation_defaults: None,
+            generation_policy: None,
             default_reasoning_effort: None,
         };
         assert_eq!(

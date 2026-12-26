@@ -20,7 +20,7 @@ use nxrt_engine::FimConfig;
 use crate::{
     driver::EngineDriver,
     models_config::ModelSpec,
-    registry::{EvictionPolicy, ModelHandle, ModelHandleParts, ModelRegistry},
+    registry::{EvictionPolicy, GenerationPolicy, ModelHandle, ModelHandleParts, ModelRegistry},
     session::SessionRegistry,
 };
 
@@ -900,7 +900,12 @@ fn build_handle_with_authorities_and_control_inner(
             );
         }
         if preset.defaults.is_some() {
-            handle.generation_defaults = preset.defaults.clone();
+            anyhow::ensure!(
+                !matches!(handle.generation_policy, Some(GenerationPolicy::Package(_))),
+                "model '{}' declares an authoritative generation contract, remove the conflicting preset sampling defaults",
+                spec.id
+            );
+            handle.generation_policy = preset.defaults.clone().map(GenerationPolicy::Preset);
         }
         if let Some(template) = template {
             handle.chat_template = Some(Arc::new(match &handle.chat_template {
@@ -1003,6 +1008,81 @@ fn validate_preset_context(
     Ok(())
 }
 
+// The same request preparation and owner loop serve managed and tensor
+// workflows. Only the source of the immutable contract and engine changes.
+// Never probe neighboring assets once the package has been selected.
+fn build_managed_handle(
+    spec: &ModelSpec,
+    config: &RuntimeConfig,
+    package: nxrt_engine::managed::PreparedWorkflowPackage,
+    authorities: Arc<ServerMemoryAuthorities>,
+    control: nxrt_engine::ModelLoadControl,
+) -> anyhow::Result<ModelHandle> {
+    if let Some(plan) = &config.placement_plan {
+        plan.check_identity(&spec.id, None)?;
+    }
+    anyhow::ensure!(
+        matches!(config.parallel, ParallelWorkerCount::Auto) || config.parallel.get() == 1,
+        "managed workflows require a single owner, select --parallel 1 or auto"
+    );
+    let assets = package.assets();
+    let metadata = assets
+        .directory
+        .metadata
+        .as_ref()
+        .context("missing workflow metadata, publish a complete package")?;
+    let declared = metadata
+        .model
+        .as_ref()
+        .and_then(|model| model.max_sequence_length);
+    validate_preset_context(spec, declared, config.engine_config.context_limit)?;
+    let capacity = effective_model_context(declared, config.engine_config.context_limit)
+        .and_then(std::num::NonZeroUsize::new)
+        .context("serving managed slots requires a positive model.max_sequence_length or a configured context limit")?;
+    let tokenizer = assets.shared_tokenizer.clone().context("serving text requires package.tokenizer.artifacts, include the tokenizer in the selected package")?;
+    let (tool_protocol, tool_protocol_metadata_path) =
+        resolve_tool_protocol(Some(metadata), assets.directory.metadata_path.as_deref())?;
+    let contracts = bind_channel_prompt_contract(
+        LoadedPromptContracts {
+            chat_template: assets.prompt_template.clone(),
+            response_template: None,
+        },
+        tool_protocol.as_ref().map(|p| p.parsed()),
+    )?;
+    let generation_policy = metadata.generation.clone().map(GenerationPolicy::Package);
+    let requested = config.max_batch;
+    let (engine, ()) = EngineDriver::start(
+        move || {
+            control.check(nxrt_engine::ModelLoadPhase::LoadSession)?;
+            let engine = package.into_engine(capacity, Some(authorities))?;
+            enforce_requested_max_batch(&engine, requested)?;
+            control.check(nxrt_engine::ModelLoadPhase::PublishModel)?;
+            Ok((engine, ()))
+        },
+        1,
+        config.max_queue_depth,
+        Arc::clone(&config.execution_metrics),
+    )?;
+    Ok(ModelHandle::new(ModelHandleParts {
+        id: spec.id.clone(),
+        estimated_source_bytes: spec.estimated_source_bytes(),
+        model_path: Arc::clone(&spec.path),
+        engine,
+        tokenizer: Arc::new(tokenizer),
+        chat_template: contracts.chat_template.map(Arc::new),
+        response_template: contracts.response_template,
+        tool_protocol,
+        tool_protocol_metadata_path,
+        model_max_context: Some(capacity.get()),
+        generation_policy,
+        fim_config: None,
+        multimodal: None,
+        speech: None,
+        image_pipeline: None,
+        world_model: None,
+    }))
+}
+
 fn build_selected_handle(
     spec: &ModelSpec,
     config: &RuntimeConfig,
@@ -1020,6 +1100,17 @@ fn build_selected_handle(
     };
     let model_dir = spec.path.as_ref();
     let model_id = spec.id.clone();
+    if spec
+        .preset
+        .as_ref()
+        .is_none_or(|p| p.source_primary.is_none())
+        && let Some(package) = nxrt_engine::managed::PreparedWorkflowPackage::discover(
+            model_dir,
+            &config.engine_config,
+        )?
+    {
+        return build_managed_handle(spec, config, package, authorities, control);
+    }
     let prepared = if let Some(source) = spec
         .preset
         .as_ref()
@@ -1189,7 +1280,7 @@ fn build_selected_handle(
             .load()
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?,
     };
-    let generation_defaults = None;
+    let generation_policy = None;
     let requested_max_batch = config.max_batch.unwrap_or(DEFAULT_MAX_BATCH);
     let engine_model_dir = model_dir.to_path_buf();
     let engine_config = config.engine_config.clone();
@@ -1284,7 +1375,7 @@ fn build_selected_handle(
         tool_protocol,
         tool_protocol_metadata_path,
         model_max_context,
-        generation_defaults,
+        generation_policy,
         fim_config,
         multimodal,
         speech: None,
@@ -1376,10 +1467,8 @@ fn build_pipeline_handle(
             })
         }
     };
-    // The declared `generation` block was retired along with the rest of the
-    // superseded generation metadata surfaces, so the pipeline path resolves
-    // sampling from request options only — same as the non-pipeline path above.
-    let generation_defaults = None;
+    // This path uses the ordinary tensor pipeline request mapping.
+    let generation_policy = None;
     let requested_max_batch = config.max_batch.unwrap_or(DEFAULT_MAX_BATCH);
     let engine_model_dir = model_dir.to_path_buf();
     let engine_config = config.engine_config.clone();
@@ -1433,7 +1522,7 @@ fn build_pipeline_handle(
         tool_protocol,
         tool_protocol_metadata_path,
         model_max_context,
-        generation_defaults,
+        generation_policy,
         fim_config: None,
         multimodal: Some(multimodal),
         speech,

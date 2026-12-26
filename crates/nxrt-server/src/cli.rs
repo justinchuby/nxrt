@@ -2164,10 +2164,7 @@ mod tests {
         let (_, state) = prepare_serve(invocation).await.unwrap();
         let handle = state.registry.lookup_loaded("local").unwrap().unwrap();
         assert_eq!(handle.model_max_context, Some(8));
-        assert_eq!(
-            handle.generation_defaults.as_ref().unwrap().temperature,
-            Some(0.)
-        );
+        assert_eq!(handle.generation_defaults().unwrap().temperature, Some(0.));
         use tower::ServiceExt;
         let response = crate::app(state)
             .oneshot(

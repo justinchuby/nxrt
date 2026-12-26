@@ -1,3 +1,4 @@
+mod managed_package;
 mod context_limit_errors {
     include!("../tests_context_limit_errors.rs");
 }

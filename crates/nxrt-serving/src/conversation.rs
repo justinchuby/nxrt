@@ -394,7 +394,7 @@ use crate::{
     completion_control::Registration,
     driver::{DriverGeneration, GenerationDelivery},
     prompt::{self, ChannelGate, ChatProjection, PreparedChatInput},
-    types::ChatCompletionRequest,
+    types::{ChatCompletionRequest, ChatMessageContent, ChatMessageContentPart},
     worker::SessionPlacement,
 };
 
@@ -482,12 +482,27 @@ pub async fn submit_chat(
             .projected_media_capabilities()
             .map(|capabilities| (model, capabilities))
     });
-    if !request.video_urls().is_empty()
-        && !media_model.is_some_and(|(_, capabilities)| capabilities.video)
+    if !media_model.is_some_and(|(_, capabilities)| capabilities.video)
+        && let Some((message, index)) =
+            request
+                .messages
+                .iter()
+                .enumerate()
+                .find_map(|(message, item)| {
+                    let ChatMessageContent::Parts(parts) = item.content.as_ref()? else {
+                        return None;
+                    };
+                    parts
+                        .iter()
+                        .position(|part| matches!(part, ChatMessageContentPart::VideoUrl { .. }))
+                        .map(|part| (message, part))
+                })
     {
-        return Err(InputError::invalid_request(
-            "video input requires a model whose mmproj declares video projection; remove the input_video/video_url parts or load a decoder with a video-capable --mmproj"
-        ).into());
+        return Err(InputError::invalid_request(format!(
+            "What: message {message} content part {index} (input_video/video_url) was rejected. \
+             Why: the loaded model has no video projection. \
+             How: remove the video, use text or image_url with an image-capable model, or load a video-capable --mmproj."
+        )).into());
     }
     let media_model = media_model.map(|(model, _)| model);
     if media_model.is_some()

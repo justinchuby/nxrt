@@ -213,10 +213,11 @@ impl NativePlan {
                 .get("cache_prompt")
                 .and_then(Value::as_bool)
                 == Some(false);
-            prefill_options.resolve_sampling_defaults(
-                handle.generation_defaults.as_ref(),
-                &prompt::chat_sampling_overrides(request.sampling),
-            );
+            prompt::resolve_sampling(
+                &mut prefill_options,
+                handle.generation_policy.as_ref(),
+                request.sampling,
+            )?;
             prefill_options.cold_start = cold_start;
             return Ok(Self {
                 handle,
@@ -256,10 +257,11 @@ impl NativePlan {
             };
         }
         options.max_constraint_bytes = config.output_buffer_bytes;
-        options.resolve_sampling_defaults(
-            handle.generation_defaults.as_ref(),
-            &prompt::chat_sampling_overrides(request.sampling),
-        );
+        prompt::resolve_sampling(
+            &mut options,
+            handle.generation_policy.as_ref(),
+            request.sampling,
+        )?;
         options.max_context = handle.model_max_context;
         crate::reasoning_request::ReasoningRequest::extract(request.sampling)
             .map(|controls| {

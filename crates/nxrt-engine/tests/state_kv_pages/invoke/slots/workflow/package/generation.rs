@@ -2,172 +2,7 @@
 use super::*;
 use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, GenerateOptions};
 
-const ROWS: [f32; 6] = [0., -4., 8., 0., -8., 0.];
-
-fn adapter(width: Option<i64>) -> anyhow::Result<Graph> {
-    let mut g = GraphBuilder::new(Limits {
-        max_nodes: 8,
-        max_inline_bytes: 256,
-    });
-    if let Some(n) = width {
-        let ids = g.input(
-            "id",
-            DataType::Int64,
-            vec![1.into(), usize::try_from(n)?.into()],
-        )?;
-        let table = g.ops().constant(&nxrt_ir::TensorData::from_raw(
-            DataType::Float32,
-            vec![6, 2],
-            ROWS.into_iter()
-                .flat_map(|x| [x, 0.])
-                .flat_map(f32::to_le_bytes)
-                .collect(),
-        ))?;
-        let row = g
-            .ops()
-            .onnx("Gather", &[(&table).into(), (&ids).into()], &[])?;
-        let row = g.ops().reshape_to(&row, &[1, 1, n, 2])?;
-        g.output("row", &row)?;
-    } else {
-        let x = g.input(
-            "features",
-            DataType::Float32,
-            vec![1.into(), 1.into(), 1.into(), 2.into()],
-        )?;
-        let weights = g.ops().constant(&nxrt_ir::TensorData::from_raw(
-            DataType::Float32,
-            vec![2, 6],
-            [0f32, 0., 0., 0., 1., -1., 0., 0., 0., 0., 0., 0.]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect(),
-        ))?;
-        let row = g.ops().reshape_to(&x, &[1, 2])?;
-        let scores = g.ops().gemm(&row, &weights)?;
-        g.output("out", &scores)?;
-    }
-    Ok(g.finish()?)
-}
-
-// The zero query returns the mean over every stored row. The first
-// three embeddings have positive sum, the selected reply makes it negative.
-fn append(width: i64) -> anyhow::Result<Graph> {
-    let mut g = GraphBuilder::new(Limits {
-        max_nodes: 5,
-        max_inline_bytes: 64,
-    });
-    let a = g.kv_state_input("a")?;
-    let x = g.input(
-        "x",
-        DataType::Float32,
-        vec![1.into(), 1.into(), usize::try_from(width)?.into(), 2.into()],
-    )?;
-    let q = g.input(
-        "q",
-        DataType::Float32,
-        vec![1.into(), 1.into(), 1.into(), 2.into()],
-    )?;
-    let next = a.append(&mut g.ops(), &x, &x)?;
-    let y = next.attention(&mut g.ops(), &q, None)?;
-    g.kv_state_output("a_out", &next)?;
-    g.output("z", &y)?;
-    Ok(g.finish()?)
-}
-
-fn fixture(root: &Path) -> anyhow::Result<serde_json::Value> {
-    fs::create_dir_all(root)?;
-    for (name, graph) in [
-        ("prompt", adapter(Some(3))?),
-        ("embed", adapter(Some(1))?),
-        ("prefill", append(3)?),
-        ("decode", append(1)?),
-        ("head", adapter(None)?),
-    ] {
-        fs::write(
-            root.join(format!("{name}.onnx")),
-            nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?,
-        )?;
-    }
-    fs::write(root.join("tokenizer.json"), json!({
-        "version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},
-        "model":{"type":"WordLevel","vocab":{"[UNK]":0,"user":1,"hello":2,"assistant":3,"reply":4,"[EOS]":5},"unk_token":"[UNK]"}
-    }).to_string())?;
-    fs::write(
-        root.join("chat.jinja"),
-        "{% for message in messages %}{{ message.role }} {{ message.content }} {% endfor %}{% if add_generation_prompt %}assistant{% endif %}",
-    )?;
-    let workflow: serde_json::Value = serde_yaml::from_str(
-        r#"
-inputs:
-  prompt:
-    contract: {dtype: int64, shape: [1,3]}
-    role: {kind: runtime, version: '1.0', role: prompt_tokens}
-    source: {kind: request}
-  limit:
-    contract: {dtype: int64, shape: [1]}
-    role: {kind: runtime, version: '1.0', role: max_iterations}
-    source: {kind: request}
-  query:
-    contract: {dtype: float32, shape: [1,1,1,2]}
-    role: {kind: opaque}
-    source: {kind: literal}
-    required: false
-    default: [0.0, 0.0]
-  initial:
-    contract: {dtype: bool, shape: [1]}
-    role: {kind: opaque}
-    source: {kind: literal}
-    required: false
-    default: true
-outputs:
-  tokens: {contract: {dtype: int64, shape: [1,tokens]}, role: tokens, stage: pre_adapter, family: {kind: materialized}}
-components:
-  encode: {implementation: {kind: onnx, artifact: prompt.onnx}}
-  prefill: {implementation: {kind: onnx, artifact: prefill.onnx}}
-  embed: {implementation: {kind: onnx, artifact: embed.onnx}}
-  decode: {implementation: {kind: onnx, artifact: decode.onnx}}
-  project: {implementation: {kind: onnx, artifact: head.onnx}}
-  select:
-    implementation: {kind: binding}
-    contract: {id: onnx-genai.token-policy, version: '1.0'}
-    ports:
-      inputs: {logits: {dtype: float32, shape: [1,6]}}
-      outputs: {token: {dtype: int64, shape: [1,1]}, active: {dtype: bool, shape: [1]}}
-state:
-  active: {contract: {dtype: bool, shape: [1]}, class: semantic, scope: invocation, initializer: initial, recurrence: {kind: invariant}, management: workflow}
-  features: {contract: {dtype: float32, shape: [1,1,1,2]}, class: semantic, scope: invocation, initializer: first, recurrence: {kind: invariant}, management: workflow}
-slot_groups:
-  history:
-    recovery: {branch_access: allowed}
-    binding:
-      slots:
-        left:
-          value_type: {domain: pkg.nxrt.state, name: KVCache}
-          initializer: empty
-          bindings:
-            prefill: {input: a, successor: a_out}
-            decode: {input: a, successor: a_out}
-steps:
-  - {kind: invoke, component: encode, inputs: {id: prompt}, outputs: {row: rows}}
-  - {kind: invoke, component: prefill, inputs: {q: query, x: rows}, outputs: {z: first}}
-  - kind: loop
-    setup: []
-    steps:
-      - {kind: invoke, component: project, inputs: {features: features}, outputs: {out: logits}}
-      - {kind: invoke, component: select, inputs: {logits: logits}, outputs: {token: selected, active: next.active}}
-      - {kind: invoke, component: embed, inputs: {id: selected}, outputs: {row: xrow}}
-      - {kind: invoke, component: decode, inputs: {q: query, x: xrow}, outputs: {z: next.features}}
-      - {kind: emit, value: selected, output: tokens, mode: append}
-    continue_when: active
-    max_iterations: limit
-    termination: predicate
-    carried: [{cell: active, next: next.active}, {cell: features, next: next.features}]
-"#,
-    )?;
-    let doc = json!({"schema_version":"v1","package":{"prompt_template":"chat.jinja","tokenizer":{"vocab_size":6,"artifacts":[{"location":"tokenizer.json"}],"special_tokens":{"eos_token_id":[5]}}},"pipeline":{"workflow":workflow}});
-    save(root, &doc)?;
-    Ok(doc)
-}
+use super::workflow_package::fixture;
 
 fn open(root: &Path) -> anyhow::Result<Engine> {
     let config = EngineConfig {
@@ -189,6 +24,68 @@ fn input(id: &str) -> PipelineGenerateRequest {
     .with_session_id(id)
 }
 
+// Independent caller: open only the five ONNX files and wire named ports.
+// No metadata, workflow runner, token policy host or package loader.
+fn explicit(root: &Path) -> anyhow::Result<(Vec<u32>, [Tensor; 2])> {
+    let load = |name: &str| {
+        let bytes = fs::read(root.join(format!("{name}.onnx")))?;
+        Ok::<_, anyhow::Error>(nxrt_loader::load_model_ir_bytes_with_weights(
+            &bytes,
+            root,
+            &Default::default(),
+        )?)
+    };
+    let tensor = |name| {
+        let (graph, weights) = load(name)?;
+        Ok::<_, anyhow::Error>(nxrt_session::InferenceSession::from_graph_with_providers(
+            graph,
+            weights,
+            root,
+            cpu()?,
+            None,
+        )?)
+    };
+    let owner = KvOwner::dense(32.try_into()?);
+    let with_history = |name| {
+        let (graph, weights) = load(name)?;
+        Ok::<_, anyhow::Error>(InvocationSession::new(
+            graph,
+            weights,
+            cpu()?,
+            &[("a", owner.clone())],
+        )?)
+    };
+    let mut prefill = with_history("prefill")?;
+    let mut decode = with_history("decode")?;
+    let mut head = tensor("head")?;
+    let mut embed = tensor("embed")?;
+    let prompt = Tensor::from_i64(&[1, 3], &[1, 2, 3])?;
+    let rows = tensor("prompt")?.run(&[("id", &prompt)])?;
+    let query = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?;
+    let empty = prefill.empty("a")?;
+    let mut out = prefill.invoke(&[("x", &rows[0]), ("q", &query)], &[("a", &empty)])?;
+    let mut tokens = Vec::new();
+    for _ in 0..3 {
+        let logits = head.run(&[("features", out.tensor("z")?)])?[0].to_vec_f32();
+        let (selected, _) = logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap();
+        let id = Tensor::from_i64(&[1, 1], &[selected.try_into()?])?;
+        let row = embed.run(&[("id", &id)])?;
+        out = decode.invoke(
+            &[("x", &row[0]), ("q", &query)],
+            &[("a", out.state("a_out")?)],
+        )?;
+        tokens.push(selected.try_into()?);
+        if selected == 5 {
+            break;
+        }
+    }
+    Ok((tokens, out.state("a_out")?.export()?))
+}
+
 #[test]
 fn ordinary_generation_with_opaque_history() -> anyhow::Result<()> {
     for zip in [false, true] {
@@ -196,6 +93,7 @@ fn ordinary_generation_with_opaque_history() -> anyhow::Result<()> {
         let clean = tempfile::tempdir()?;
         let original = source.path().join("original");
         fixture(&original)?;
+        let (reference, kv) = explicit(&original)?;
         let root = clean.path().join("program.nxpkg");
         if zip {
             pack(&original, &root)?;
@@ -221,7 +119,12 @@ fn ordinary_generation_with_opaque_history() -> anyhow::Result<()> {
                 Ok(())
             }),
         )?;
-        assert_eq!(result.token_ids.as_slice(), [4, 5]);
+        assert_eq!(reference, [4, 5]);
+        assert_eq!(result.token_ids.as_slice(), reference);
+        for (observed, expected) in engine.export_workflow_kv("a", "left")?.iter().zip(kv) {
+            assert_eq!(observed.shape, expected.shape);
+            assert_eq!(observed.to_vec_f32(), expected.to_vec_f32());
+        }
         assert_eq!(stream, result.text.as_str());
         assert_eq!(result.finish_reason, nxrt_engine::FinishReason::EosToken);
         let history = engine.export_workflow_kv("a", "left")?[0].to_vec_f32();
@@ -371,5 +274,67 @@ fn invalid_final_output_cannot_publish_slots() -> anyhow::Result<()> {
         .unwrap_err();
     assert!(format!("{error:#}").contains("expected int64"), "{error:#}");
     assert!(engine.export_workflow_kv("a", "left").is_err());
+    Ok(())
+}
+
+#[test]
+fn storage_capacity_does_not_require_a_delegated_sampler() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut doc = fixture(root)?;
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 64,
+    });
+    let logits = graph.input("logits", DataType::Float32, vec![1.into(), 6.into()])?;
+    let token = graph.ops().onnx(
+        "ArgMax",
+        &[(&logits).into()],
+        &[
+            ("axis", nxrt_ir::Attribute::Int(1)),
+            ("keepdims", nxrt_ir::Attribute::Int(1)),
+        ],
+    )?;
+    // Use the authored stopping test, independently of the host tokenizer.
+    let keep = graph.ops().onnx(
+        "Less",
+        &[(&token).into(), nxrt_mobius::builder::Input::I64(5)],
+        &[],
+    )?;
+    let active = graph.ops().reshape_to(&keep, &[1])?;
+    graph.output("token", &token)?;
+    graph.output("active", &active)?;
+    fs::write(
+        root.join("select.onnx"),
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph.finish()?))?,
+    )?;
+    let sampler = &mut doc["pipeline"]["workflow"]["components"]["select"];
+    sampler.as_object_mut().unwrap().remove("contract");
+    sampler["implementation"] = json!({"kind":"onnx","artifact":"select.onnx"});
+    save(root, &doc)?;
+    let mut engine = open(root)?;
+    let mut request = input("graph");
+    request.request.options = GenerateOptions {
+        max_new_tokens: 3,
+        ..Default::default()
+    };
+    let result = engine.generate_with_pipeline_request(request)?;
+    assert_eq!(result.token_ids.as_slice(), [4, 5]);
+    let history = engine.export_workflow_kv("graph", "left")?[0].to_vec_f32();
+    assert_eq!(history, [-4., 0., 8., 0., 0., 0., -8., 0., 0., 0.]);
+    let mut unsupported = input("graph");
+    unsupported
+        .request
+        .options
+        .logit_bias
+        .insert(4, nxrt_engine::logits::LogitBias::Ban);
+    let error = engine
+        .generate_with_pipeline_request(unsupported)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("logit_bias"), "{error:#}");
+    assert_eq!(
+        engine.export_workflow_kv("graph", "left")?[0].to_vec_f32(),
+        history
+    );
     Ok(())
 }
