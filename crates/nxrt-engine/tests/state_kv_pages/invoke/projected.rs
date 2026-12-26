@@ -6,7 +6,14 @@ use nxrt_ir::{
 };
 use nxrt_mobius::functional::{WeightOrientation, linear};
 
-fn graph() -> anyhow::Result<Graph> {
+#[derive(Clone, Copy)]
+enum Readout {
+    Contexts,
+    Logits,
+    ImplicitRandom,
+}
+
+fn graph(readout: Readout) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 32,
         max_inline_bytes: 1024,
@@ -16,6 +23,9 @@ fn graph() -> anyhow::Result<Graph> {
     let l = g.symbol("length")?;
     let x = g.input("hidden", DataType::Float32, vec![1.into(), t, 3.into()])?;
     let mask = g.input("visible", DataType::Bool, vec![1.into(), 1.into(), t, l])?;
+    let index = matches!(readout, Readout::Logits)
+        .then(|| g.input("index", DataType::Int64, vec![]))
+        .transpose()?;
     let mut op = g.ops();
     let mut weight = |dims: &[usize], data: &[f32]| {
         op.constant(&TensorData::from_raw(
@@ -41,14 +51,48 @@ fn graph() -> anyhow::Result<Graph> {
     let visible = next.attention(&mut op, &q, Some(&mask))?;
     // Neither public ordering nor the presence of a second reader can
     // change which producer or history feeds a query.
-    g.output("masked", &visible)?;
+    match readout {
+        Readout::Contexts => g.output("masked", &visible)?,
+        Readout::Logits => {
+            // Combine two readers, a projected row and the residual input.
+            // Tie the query, output and logits projections to one weight.
+            let joined = op.add(&global, &visible)?;
+            let attended = op.add(&joined, &q)?;
+            let transposed = op.transpose(&attended, &[0, 2, 1, 3])?;
+            let merged = op.reshape_to(&transposed, &[0, 0, 4])?;
+            let y = linear(&mut op, &merged, &wq, None, WeightOrientation::InputOutput)?;
+            let residual = op.add(&x, &y)?;
+            let logits = linear(
+                &mut op,
+                &residual,
+                &wq,
+                None,
+                WeightOrientation::OutputInput,
+            )?;
+            let score = op.onnx(
+                "Gather",
+                &[(&logits).into(), index.as_ref().unwrap().into()],
+                &[("axis", nxrt_ir::Attribute::Int(2))],
+            )?;
+            g.output("score", &score)?;
+            g.output("logits", &logits)?;
+        }
+        Readout::ImplicitRandom => {
+            let random = op.onnx(
+                "RandomUniformLike",
+                &[(&visible).into()],
+                &[("seed", nxrt_ir::Attribute::Float(7.))],
+            )?;
+            g.output("generated", &random)?;
+        }
+    }
     g.kv_state_output("extended", &next)?;
     g.output("global", &global)?;
     Ok(g.finish()?)
 }
 
-fn reload() -> anyhow::Result<(Graph, Arc<nxrt_loader::WeightStore>)> {
-    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph()?))?;
+fn reload(readout: Readout) -> anyhow::Result<(Graph, Arc<nxrt_loader::WeightStore>)> {
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph(readout)?))?;
     Ok(nxrt_loader::load_model_ir_bytes_with_weights(
         &bytes,
         ".",
@@ -58,7 +102,7 @@ fn reload() -> anyhow::Result<(Graph, Arc<nxrt_loader::WeightStore>)> {
 
 #[test]
 fn only_the_complete_producer_region_can_feed_the_row_kernel() -> anyhow::Result<()> {
-    let (g, _) = reload()?;
+    let (g, _) = reload(Readout::Contexts)?;
     let input = NativeKvInput {
         input: g.inputs()[0],
         capacity: 8.try_into()?,
@@ -76,7 +120,7 @@ fn only_the_complete_producer_region_can_feed_the_row_kernel() -> anyhow::Result
     assert!(region.dynamic_rows());
     assert!(std::ptr::eq(region.plan(), admitted.plan().kv().unwrap()));
     assert_eq!(region.plan().direct_appends().count(), 0);
-    let prefix = part.projections.unwrap();
+    let prefix = part.projections.unwrap().graph;
     assert!(!uses_state_domain(&prefix));
     assert_eq!(prefix.inputs(), &g.inputs()[1..2]);
     assert_eq!(prefix.outputs().len(), 3);
@@ -112,7 +156,7 @@ fn visible(t: usize, past: usize) -> anyhow::Result<Tensor> {
 
 #[test]
 fn grouped_projections_alternate_rows_and_chunks_without_history_replay() -> anyhow::Result<()> {
-    let (g, weights) = reload()?;
+    let (g, weights) = reload(Readout::Contexts)?;
     let counts = Arc::new(StoreCounts::default());
     let store = pool(16)?;
     let open = |owner| -> anyhow::Result<_> {
@@ -215,3 +259,6 @@ fn grouped_projections_alternate_rows_and_chunks_without_history_replay() -> any
     assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }
+
+#[path = "projected/consumers.rs"]
+mod consumers;

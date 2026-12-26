@@ -201,10 +201,10 @@ history and stages one private append. Retained tuple fields need their
 own storage. Any failure discards all candidates.
 
 For a dynamic graph, even one with only opaque inputs, the first wider
-call builds a cached tensor projection. Additional computation such as
-negating a context before replacement also requires tensor execution.
-This path exports and imports paged KV. An eligible later single row can
-use the direct path again.
+call builds a cached tensor projection. This path exports and imports
+paged KV. An eligible later single row can use the direct path again.
+A tensor operation such as negating a context before replacement can run
+after the private append without materializing the history.
 
 A row cut cannot reconstruct a replaced tuple. Even when all K and V
 rows come from public feeds, use whole-call recovery for a coupled
@@ -1505,7 +1505,11 @@ accounts for each source node and each visible output before placement.
                                                   │
                                      private append + contexts
                                                   │
-                                  optional tuple updates and commit
+  residual, Q, weights ──► ordinary tensor session ◄─┘
+                                   │
+                        logits and replacement fields
+                                   │
+                       caller chooses what to publish
 ```
 
 Only the original tensor producers enter the first session. It shares
@@ -1523,6 +1527,30 @@ input plus an immutable broadcast bias can also supply a row directly.
 Extra public projection outputs or other uncovered operations keep the
 whole graph on the tensor path. Tensor production and complete KV
 lowering are distinct costs. Only the latter sets `has_tensor_projection()`.
+
+#### Tensor consumers after paged attention
+
+A context can be a public output and an input to another calculation.
+The [partition](../../crates/nxrt-ir/src/state/rows/stage.rs) walks back
+from public results and replacement fields, stopping at known graph
+inputs, incoming tuple fields, projected rows and contexts. Each source
+node must belong to exactly one stage. A result used twice stays live
+until both consumers finish. Both tensor sessions use the same weight
+store. Neither has access to the KV store.
+
+The invocation checks shared dimension symbols before splitting the
+inputs. For example, a single mask and an index vector can declare the
+same length even if separate programs consume them. Only row operands
+determine whether a wider invocation is needed. A scalar score index
+does not change that decision.
+
+The [logits example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/consumers.rs)
+uses two readers, a shared query projection, head merge, output projection,
+residual addition and a tied logits weight. A failed Gather discards the
+private page and leaves the original slot version retryable. A seeded
+generator with implicit state is rejected during preparation. This
+partition covers flat tensor consumers. A consumer that supplies another
+KV append needs a separate proof of the next row geometry.
 
 ## Linear and circular KV snapshots
 
