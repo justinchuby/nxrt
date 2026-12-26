@@ -90,6 +90,38 @@ fn used_names(graph: &Graph) -> HashSet<String> {
         .collect()
 }
 
+/// The projected K contains the whole history, not just the new block.
+/// Attention-29 needs its external-cache lengths to position query i at
+/// L - Q + i. Shape slices and Expand produce only a [B] vector.
+fn external_lengths(graph: &mut Graph, key: ValueId) -> ValueId {
+    let mut extent = |axis: i64| {
+        let result = graph.create_value(DataType::Int64, vec![Dim::Static(1)]);
+        let mut shape = Node::new(NodeId(0), "Shape", vec![Some(key)], vec![result]);
+        shape
+            .attributes
+            .insert("start".into(), Attribute::Int(axis));
+        shape
+            .attributes
+            .insert("end".into(), Attribute::Int(axis + 1));
+        graph.insert_node(shape);
+        result
+    };
+    let length = extent(2);
+    let batch = extent(0);
+    let batch_dim = graph
+        .value(key)
+        .tensor_shape()
+        .expect("projected rank-four K")[0];
+    let lengths = graph.create_value(DataType::Int64, vec![batch_dim]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Expand",
+        vec![Some(length), Some(batch)],
+        vec![lengths],
+    ));
+    lengths
+}
+
 fn project_kv(
     graph: &mut Graph,
     plan: &KvPlan,
@@ -115,6 +147,7 @@ fn project_kv(
         })
     };
     let mut shapes = HashMap::new();
+    let mut lengths = HashMap::new();
     for op in plan.source_operations() {
         match op {
             KvOp::Import {
@@ -162,6 +195,7 @@ fn project_kv(
                 state: KvSource::Native(state),
                 query,
                 mask,
+                visibility,
                 output,
             } => {
                 let node = graph
@@ -169,14 +203,15 @@ fn project_kv(
                     .producer()
                     .ok_or_else(|| error(format!("missing KVAttention for {output:?}")))?;
                 let [key, value] = ports[&state];
-                let mut read = Node::new(
-                    NodeId(0),
-                    "Attention",
-                    vec![Some(query), Some(key), Some(value), mask],
-                    vec![output],
-                );
-                read.attributes
-                    .insert("is_causal".into(), Attribute::Int(0));
+                let mut inputs = vec![Some(query), Some(key), Some(value), mask];
+                if visibility != KvVisibility::default() {
+                    let valid = *lengths
+                        .entry(state)
+                        .or_insert_with(|| external_lengths(graph, key));
+                    inputs.extend([None, None, Some(valid)]);
+                }
+                let mut read = Node::new(NodeId(0), "Attention", inputs, vec![output]);
+                read.attributes = visibility.attributes()?;
                 graph.replace_node(node, read);
             }
             _ => {

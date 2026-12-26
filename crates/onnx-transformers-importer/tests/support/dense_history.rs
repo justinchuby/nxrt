@@ -10,19 +10,33 @@ use std::num::NonZeroUsize;
 #[test]
 fn grouped_rotary_history_branches_match_independent_causal_replays() -> anyhow::Result<()> {
     for (dtype, name) in [("F32", "float32"), ("F16", "float16"), ("BF16", "bfloat16")] {
-        replay(dtype, name)?;
+        replay(fixture(), config(), dtype, name)?;
     }
     Ok(())
 }
 
-fn replay(dtype: &'static str, name: &str) -> anyhow::Result<()> {
-    let mut fixture = fixture();
+#[test]
+fn global_and_windowed_layers_share_unmasked_inputs_across_branches() -> anyhow::Result<()> {
+    let mut cfg = qwen_config(false, false);
+    cfg["use_sliding_window"] = json!(true);
+    cfg["sliding_window"] = json!(2);
+    cfg["layer_types"] = json!(["full_attention", "sliding_attention"]);
+    let mut model = oracle::qwen(false, false);
+    model.layer_windows = Some(vec![None, Some(2)]);
+    replay(model, cfg, "F32", "float32")
+}
+
+fn replay(
+    mut fixture: oracle::Fixture,
+    mut cfg: Value,
+    dtype: &'static str,
+    name: &str,
+) -> anyhow::Result<()> {
     if dtype != "F32" {
         round_weights(&mut fixture, dtype);
     }
     let dir = tempfile::tempdir()?;
-    let tensors = hf_tensors(&fixture, true, dtype);
-    let mut cfg = config();
+    let tensors = hf_tensors(&fixture, !fixture.rotary_split_half, dtype);
     cfg["torch_dtype"] = json!(name);
     let windows = write_checkpoint(dir.path(), &cfg, &tensors, true);
     let admission = Arc::new(Admission::default());
@@ -49,6 +63,13 @@ fn replay(dtype: &'static str, name: &str) -> anyhow::Result<()> {
             LAYERS
         );
     }
+    assert!(
+        imported
+            .graph
+            .inputs()
+            .iter()
+            .all(|&id| imported.graph.value(id).name.as_deref() != Some("attention_mask"))
+    );
     let mut session = InvocationSession::new(
         imported.graph,
         imported.weights,
@@ -76,16 +97,8 @@ fn replay(dtype: &'static str, name: &str) -> anyhow::Result<()> {
         let positions = [0, 2, 5, 8, 11];
         let input = Tensor::from_i64(&[1, n], &ids[start..])?;
         let pos = Tensor::from_i64(&[1, n], &positions[start..end])?;
-        let visible = (start..end)
-            .flat_map(|i| (0..end).map(move |j| u8::from(j <= i)))
-            .collect::<Vec<_>>();
-        let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, n, end], &visible)?;
         let out = session.invoke(
-            &[
-                ("input_ids", &input),
-                ("position_ids", &pos),
-                ("attention_mask", &mask),
-            ],
+            &[("input_ids", &input), ("position_ids", &pos)],
             &[("past.0", &past[0]), ("past.1", &past[1])],
         )?;
         let expected = fixture.reference_positions(
@@ -112,7 +125,9 @@ fn replay(dtype: &'static str, name: &str) -> anyhow::Result<()> {
             assert_eq!(state.history()?.length, end);
             let [k, v] = state.export()?;
             let mut keys = k.to_vec_f32();
-            adjacent_keys(&mut keys);
+            if !fixture.rotary_split_half {
+                adjacent_keys(&mut keys);
+            }
             near(&keys, &expected[&format!("present.{i}.key")], "key");
             near(
                 &v.to_vec_f32(),

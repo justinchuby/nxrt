@@ -6,6 +6,7 @@ use crate::{
 };
 use nxrt_ep_api::{
     EpError, Result,
+    attention_window::AttentionWindow,
     state_region::{
         ConvDispatch, KvRowDispatch, KvRowReader, StateCompiler, StateKernel, StateSupport,
     },
@@ -32,8 +33,8 @@ impl StateKernel<ConvRegion> for ChunkConvolution {
 
 impl StateCompiler<KvRowRegion> for CpuExecutionProvider {
     fn probe(&self, _: &KvRowRegion) -> StateSupport {
-        // The profile itself proves Boolean visibility, batch one,
-        // compatible Q/K dimensions, graph coverage and the exact tensor export order.
+        // Every admitted rule is implemented by clipping the logical key
+        // interval before applying the optional Boolean input.
         StateSupport::Whole
     }
 
@@ -79,8 +80,11 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 // The flattened row order is [query head, token]. All heads
                 // use the same mask for a token, including noncausal reads.
                 let kv_head = index / rows.row_count() / group;
-                let visibility = reader.visibility.map(|mask| {
-                    let start = (index % rows.row_count()) * end;
+                let token = index % rows.row_count();
+                let (lo, hi) =
+                    AttentionWindow::kv_range(reader.visibility, end, rows.row_count() - token);
+                let visibility = reader.mask.map(|mask| {
+                    let start = token * end;
                     &mask[start..start + end]
                 });
                 match visibility {
@@ -90,10 +94,10 @@ impl StateKernel<KvRowRegion> for RowAttention {
                         q,
                         out,
                         scale,
-                        (0..end).filter(|&i| mask[i] == 1),
+                        (lo..hi).filter(|&i| mask[i] == 1),
                         &mut scores,
                     )?,
-                    None => attend(history, kv_head, q, out, scale, 0..end, &mut scores)?,
+                    None => attend(history, kv_head, q, out, scale, lo..hi, &mut scores)?,
                 }
             }
             outputs.push(output);

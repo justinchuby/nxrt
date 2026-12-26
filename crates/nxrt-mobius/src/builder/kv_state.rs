@@ -2,7 +2,7 @@
 //! version can never be passed to an ordinary tensor builder by accident.
 use super::*;
 use crate::state::rank4;
-use nxrt_ir::state::{DOMAIN, VERSION, kv_cache_type};
+use nxrt_ir::state::{DOMAIN, KvVisibility, VERSION, kv_cache_type};
 
 /// A graph-local immutable KVCache version. Cloning the handle names the
 /// same SSA edge. Only an append defines a successor.
@@ -38,7 +38,7 @@ impl KvState {
     pub fn append(&self, op: &mut OpBuilder<'_>, key: &Value, value: &Value) -> Result<Self> {
         rank4(op, key, "KVAppend key")?;
         let v = rank4(op, value, "KVAppend value")?;
-        let edge = op.emit_kv("KVAppend", &[&self.edge, key, value], None)?;
+        let edge = op.emit_kv("KVAppend", &[&self.edge, key, value], None, None)?;
         Ok(Self {
             edge,
             value_width: v.shape[3].clone(),
@@ -50,6 +50,18 @@ impl KvState {
         &self,
         op: &mut OpBuilder<'_>,
         query: &Value,
+        mask: Option<&Value>,
+    ) -> Result<Value> {
+        self.attention_with_visibility(op, query, KvVisibility::default(), mask)
+    }
+
+    /// Compare logical positions relative to the end of this version.
+    /// An optional Boolean mask further restricts the visible interval.
+    pub fn attention_with_visibility(
+        &self,
+        op: &mut OpBuilder<'_>,
+        query: &Value,
+        visibility: KvVisibility,
         mask: Option<&Value>,
     ) -> Result<Value> {
         let mut output = rank4(op, query, "KVAttention query")?;
@@ -68,7 +80,7 @@ impl KvState {
             }
             inputs.push(mask);
         }
-        op.emit_kv("KVAttention", &inputs, Some(output))
+        op.emit_kv("KVAttention", &inputs, Some(output), Some(visibility))
     }
 }
 
@@ -78,6 +90,7 @@ impl OpBuilder<'_> {
         name: &str,
         inputs: &[&Value],
         tensor: Option<TypeInfo>,
+        visibility: Option<KvVisibility>,
     ) -> Result<Value> {
         let inputs = inputs
             .iter()
@@ -88,7 +101,13 @@ impl OpBuilder<'_> {
                 "{DOMAIN}::{name} exceeds node construction limit, reduce graph expansion"
             )));
         }
+        let attrs = visibility
+            .map(KvVisibility::attributes)
+            .transpose()
+            .map_err(invalid)?;
         let id = self.builder.auto_value();
+        let mut node = Node::new(NodeId(0), name, inputs, vec![id]).with_domain(DOMAIN);
+        node.attributes = attrs.unwrap_or_default();
         if let Some(ty) = tensor {
             self.builder.facts.insert(id, NodeIo::typed(ty));
         } else {
@@ -97,7 +116,6 @@ impl OpBuilder<'_> {
                 .value_mut(id)
                 .set_declared_type(Some(kv_cache_type()));
         }
-        let mut node = Node::new(NodeId(0), name, inputs, vec![id]).with_domain(DOMAIN);
         node.version = Some(VERSION as i64);
         node.name = self.next_node_name(name);
         self.builder.graph.insert_node(node);

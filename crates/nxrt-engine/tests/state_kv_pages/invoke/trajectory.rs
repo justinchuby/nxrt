@@ -153,7 +153,7 @@ fn advance(
     let mask = Tensor::from_raw(DataType::Bool, mask_shape.clone(), &visible)?;
 
     let mut invalid = visible.clone();
-    invalid[(width - 1) * length..].fill(0);
+    invalid[(width - 1) * length..].fill(2);
     let hidden = Tensor::from_raw(DataType::Bool, mask_shape, &invalid)?;
     let mut expected = history.clone();
     expected.extend(tokens);
@@ -178,7 +178,7 @@ fn advance(
         let reason = if overflow {
             "exceeds capacity"
         } else {
-            "visible key"
+            "0 or 1"
         };
         assert!(error.to_string().contains(reason), "{error}");
         assert_eq!(counts.calls(), before);

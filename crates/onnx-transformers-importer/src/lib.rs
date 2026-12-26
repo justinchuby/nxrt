@@ -501,10 +501,9 @@ pub struct ImportedDenseHistory {
     pub max_sequence_length: usize,
 }
 
-/// Import a full-history decoder with opaque past.i and present.i ports.
-/// Supply the full causal Bool attention_mask as documented by
-/// [dense::CausalLMTask::build_with_history]. Other attention policies
-/// require the explicit tensor contract in [import_checkpoint].
+/// Import an unpadded append-order decoder with opaque past.i and present.i.
+/// The graph carries per-layer causal and window bounds. For other attention
+/// policies use the explicit tensor contract in [import_checkpoint].
 pub fn import_dense_with_history_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,

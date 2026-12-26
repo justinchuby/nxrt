@@ -36,13 +36,11 @@ Bind one opaque owner per `past.i` in an `InvocationSession`. Pass the returned
 The [two-layer example](tests/support/dense_history.rs) checks both branches
 against full-prefix evaluation.
 
-This entry point needs full append-order attention with the standard scale.
-For a chunk of T tokens following P rows, supply a Boolean `attention_mask`
-of shape `[batch, 1, T, P+T]`. On query row i, allow keys through P+i and
-exclude padding. The caller controls visibility independently of position
-IDs. A two-dimensional padding mask alone does not enforce causality here.
-Use `import_checkpoint` for windowed or score-modified attention and for
-component-specific decoders.
+Supply contiguous, unpadded chunks. The graph derives causal visibility
+from the history length independently of rotary position IDs. Each local
+layer additionally bounds the keys it reads. Both kinds of layer preserve
+the full history. There is no `attention_mask` feed. Use `import_checkpoint`
+for score-modified attention or component-specific decoders.
 
 OpenAI GPT (`OpenAIGPTLMHeadModel`) uses learned absolute positions,
 input-major Conv1D projections, and a LayerNorm after each residual branch,

@@ -180,15 +180,15 @@ fn grouped_projections_alternate_rows_and_chunks_without_history_replay() -> any
     let mut past = paged.empty("history")?;
     let mut oracle = dense.empty("history")?;
     let hidden = Tensor::from_f32(&[1, 1, 3], &[1., 2., 3.])?;
-    let invisible = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 1], &[0])?;
+    let malformed = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 1], &[2])?;
     let bad = paged
         .invoke(
-            &[("hidden", &hidden), ("visible", &invisible)],
+            &[("hidden", &hidden), ("visible", &malformed)],
             &[("history", &past)],
         )
         .err()
         .unwrap();
-    assert!(bad.to_string().contains("visible key"), "{bad}");
+    assert!(bad.to_string().contains("0 or 1"), "{bad}");
     let wrong = Tensor::zeros(DataType::Float32, vec![1, 1, 4])?;
     assert!(
         paged

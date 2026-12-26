@@ -31,14 +31,16 @@ enum History {
 struct Reader {
     query: String,
     mask: Option<String>,
+    visibility: KvVisibility,
 }
 
 /// A reader's visibility applies to every query head. Readers may share
-/// a declared mask input. An absent mask means all positions are visible.
+/// a declared mask input. Intersect it with the rule on this version.
 #[derive(Clone, Copy)]
 pub struct KvQueryRow<'a> {
     pub values: &'a [f32],
-    pub visibility: Option<&'a [u8]>,
+    pub visibility: KvVisibility,
+    pub mask: Option<&'a [u8]>,
 }
 
 /// A proven whole region. Inputs are FP32 rows and optional Bool masks, with the
@@ -171,13 +173,14 @@ impl KvRowRegion {
         let mut query_ports = HashSet::new();
         let mut mask_ports = HashSet::new();
         for &output in &outputs[..reads.len()] {
-            let (query, mask) = reads.iter().find_map(|op| match op {
+            let (query, mask, visibility) = reads.iter().find_map(|op| match op {
                 KvOp::Attention {
                     state,
                     query,
                     mask,
+                    visibility,
                     output: y,
-                } if state == observed && *y == output => Some((*query, *mask)),
+                } if state == observed && *y == output => Some((*query, *mask, *visibility)),
                 _ => None,
             })?;
             if !inputs.contains(&query)
@@ -202,6 +205,7 @@ impl KvRowRegion {
             }
             queries.push(Reader {
                 query: name(query)?,
+                visibility,
                 mask,
             });
         }
@@ -283,8 +287,11 @@ impl KvRowRegion {
         self.queries.len()
     }
 
-    /// A provider that only implements unrestricted attention must decline
-    /// before compilation whenever this count is nonzero.
+    /// Providers must support each reader's rule in addition to explicit masks.
+    pub fn visibilities(&self) -> impl Iterator<Item = KvVisibility> + '_ {
+        self.queries.iter().map(|q| q.visibility)
+    }
+
     pub fn mask_inputs(&self) -> usize {
         self.mask_inputs
     }
@@ -336,7 +343,7 @@ impl KvRowRegion {
     }
 
     /// Bind one batch lane. The whole append precedes every read, including
-    /// the first query. Visibility comes only from the graph's mask rows.
+    /// the first query. Visibility follows each graph reader's rules and optional mask.
     pub fn bind_chunk<'a>(
         &'a self,
         history: KvHistory,
@@ -473,7 +480,8 @@ impl KvRowRegion {
                         .transpose()?;
                     Ok(KvQueryRow {
                         values: row(&reader.query)?,
-                        visibility: mask,
+                        visibility: reader.visibility,
+                        mask,
                     })
                 })
                 .collect::<Result<_, String>>()?,
