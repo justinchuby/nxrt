@@ -4,10 +4,10 @@ use super::{
     ImportedSam3TrackerPointerStage, ImportedSam3Vision, Sam3TrackerFrameSelector,
     Sam3TrackerSparsePrompts, import_sam3_tracker_frame_reader_checkpoint,
     import_sam3_tracker_frame_readout_checkpoint, import_sam3_tracker_frame_selector,
-    import_sam3_tracker_frame_writer_checkpoint, import_sam3_tracker_memory_attention_checkpoint,
-    import_sam3_tracker_memory_entry_checkpoint, import_sam3_tracker_pointer_packing_checkpoint,
+    import_sam3_tracker_frame_writer_checkpoint, import_sam3_tracker_memory_entry_checkpoint,
+    import_sam3_tracker_pointer_packing_checkpoint,
     import_sam3_tracker_video_initial_masks_checkpoint, import_sam3_tracker_video_masks_checkpoint,
-    import_sam3_tracker_video_vision_checkpoint,
+    import_sam3_tracker_video_vision_checkpoint, tracker_memory_attention::import_attention_pair,
 };
 use crate::ImportOptions;
 use anyhow::{Result, ensure};
@@ -24,7 +24,10 @@ pub struct ImportedSam3TrackerVideoComponents {
     pub readout: ImportedSam3TrackerPointerStage,
     pub point_memory: ImportedSam3TrackerMemoryEncoder,
     pub predicted_memory: ImportedSam3TrackerMemoryEncoder,
+    /// Propagation with one or more selected pointer rows.
     pub attention: ImportedSam3TrackerMemoryAttention,
+    /// Propagation when frame selection returns no pointer rows.
+    pub attention_without_pointers: ImportedSam3TrackerMemoryAttention,
     pub pointer_packing: ImportedSam3TrackerPointerStage,
     pub reader: ImportedSam3TrackerFrameBank,
     pub writer: ImportedSam3TrackerFrameBank,
@@ -32,7 +35,7 @@ pub struct ImportedSam3TrackerVideoComponents {
 }
 
 /// Import compatible tracker stages from one local video checkpoint.
-/// The propagation attention graph expects packed pointer rows.
+/// Select the attention graph according to whether frame selection returns pointers.
 pub fn import_sam3_tracker_video_components(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -64,12 +67,8 @@ pub fn import_sam3_tracker_video_components(
         import_sam3_tracker_memory_entry_checkpoint(directory, admission.clone(), true, options)?;
     let predicted_memory =
         import_sam3_tracker_memory_entry_checkpoint(directory, admission.clone(), false, options)?;
-    let attention = import_sam3_tracker_memory_attention_checkpoint(
-        directory,
-        admission.clone(),
-        true,
-        options,
-    )?;
+    let [attention, attention_without_pointers] =
+        import_attention_pair(directory, admission.clone(), options)?;
     let pointer_packing =
         import_sam3_tracker_pointer_packing_checkpoint(directory, admission.clone(), options)?;
     ensure!(
@@ -91,6 +90,7 @@ pub fn import_sam3_tracker_video_components(
         point_memory,
         predicted_memory,
         attention,
+        attention_without_pointers,
         pointer_packing,
         reader,
         writer,
