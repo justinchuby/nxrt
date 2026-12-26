@@ -92,7 +92,15 @@ impl Origins {
                         pending.push(x);
                         continue;
                     }
-                    ("Add" | "Mul", [Some(x), Some(y)]) if op.attributes.is_empty() => {
+                    ("Attention", _) => {
+                        pending.push(packed_attention_query(g, op, [b, t], width)?);
+                        continue;
+                    }
+                    ("Slice", _) => {
+                        pending.push(feature_slice(g, op, [b, t], width)?);
+                        continue;
+                    }
+                    (_, [Some(x), Some(y)]) if pointwise_join(op) => {
                         for &src in [x, y] {
                             if let Some(w) = immutable(g, src) {
                                 if w.dtype() != DataType::Float32 || w.dims() != [width] {
@@ -128,6 +136,104 @@ impl Origins {
         self.hidden.extend(visited.into_iter().map(|id| (id, root)));
         Some(root)
     }
+}
+
+fn pointwise_join(op: &Node) -> bool {
+    match op.op_type.as_str() {
+        "Add" | "Mul" => op.attributes.is_empty(),
+        "SwiGLU" => op
+            .attributes
+            .iter()
+            .all(|(k, v)| k == "alpha" && v.as_float().is_some_and(f32::is_finite)),
+        "GeGLU" => op
+            .attributes
+            .iter()
+            .all(|(k, v)| k == "approximate" && matches!(v.as_str(), Some("none" | "tanh"))),
+        _ => false,
+    }
+}
+
+/// Packed Attention determines the output's batch and row count from Q,
+/// not from the memory sequence or visibility tensor.
+fn packed_attention_query(g: &Graph, op: &Node, axes: [Dim; 2], width: usize) -> Option<ValueId> {
+    let [Some(q), Some(k), Some(v), tail @ ..] = op.inputs() else {
+        return None;
+    };
+    if tail.len() > 1 {
+        return None;
+    }
+    let packed = |id| {
+        let value = g.value(id);
+        let [batch, seq, features] = value.tensor_shape()?[..] else {
+            return None;
+        };
+        let features = features.as_static()?;
+        (value.tensor_dtype() == Some(DataType::Float32) && features > 0)
+            .then_some((batch, seq, features))
+    };
+    let (bq, tq, wq) = packed(*q)?;
+    let (bk, tk, wk) = packed(*k)?;
+    let (bv, tv, wv) = packed(*v)?;
+    let heads = |name| {
+        usize::try_from(op.attr(name)?.as_int()?)
+            .ok()
+            .filter(|&n| n > 0)
+    };
+    let (hq, hkv) = (heads("q_num_heads")?, heads("kv_num_heads")?);
+    if [bq, tq] != axes
+        || bk != bq
+        || bv != bq
+        || tk != tv
+        || !hq.is_multiple_of(hkv)
+        || !wq.is_multiple_of(hq)
+        || !wk.is_multiple_of(hkv)
+        || !wv.is_multiple_of(hkv)
+        || wq / hq != wk / hkv
+        || hq.checked_mul(wv / hkv)? != width
+        || !op.attributes.iter().all(|(k, v)| match k.as_str() {
+            "q_num_heads" | "kv_num_heads" => true,
+            "scale" => v.as_float().is_some_and(|x| x.is_finite() && x > 0.),
+            "is_causal" => matches!(v.as_int(), Some(0 | 1)),
+            _ => false,
+        })
+    {
+        return None;
+    }
+    Some(*q)
+}
+
+/// A literal unit-step slice of the feature axis keeps the batch and row axes.
+fn feature_slice(g: &Graph, op: &Node, axes: [Dim; 2], width: usize) -> Option<ValueId> {
+    let [Some(x), Some(start), Some(end), Some(axis)] = op.inputs() else {
+        return None;
+    };
+    if !op.attributes.is_empty() {
+        return None;
+    }
+    let one = |id| {
+        let WeightRef::Inline(v) = immutable(g, id)? else {
+            return None;
+        };
+        if v.dtype != DataType::Int64 || v.dims != [1] {
+            return None;
+        }
+        Some(i64::from_le_bytes(v.data.as_ref().try_into().ok()?))
+    };
+    let (start, end) = (
+        usize::try_from(one(*start)?).ok()?,
+        usize::try_from(one(*end)?).ok()?,
+    );
+    let value = g.value(*x);
+    let [b, t, features] = value.tensor_shape()?[..] else {
+        return None;
+    };
+    (matches!(one(*axis)?, -1 | 2)
+        && [b, t] == axes
+        && value.tensor_dtype() == Some(DataType::Float32)
+        && start < end
+        && end <= features.as_static()?
+        && end - start == width)
+        .then_some(*x)
 }
 
 /// Axis-zero Gather preserves both index axes and adds only the
@@ -182,6 +288,46 @@ fn preserves_hidden(g: &Graph, op: &Node, rest: &[Option<ValueId>], width: usize
                 })
             })
         }
+
         _ => false,
     }
+}
+
+#[test]
+fn packed_attention_inherits_only_query_rows() {
+    let mut graph = Graph::new();
+    let batch = Dim::Static(2);
+    let text = Dim::Static(3);
+    let audio = Dim::Static(5);
+    let mut value = |name, b, t, width| {
+        graph.create_named_value(name, DataType::Float32, vec![b, t, Dim::Static(width)])
+    };
+    let q = value("q", batch, text, 8);
+    let k = value("k", batch, audio, 4);
+    let v = value("v", batch, audio, 6);
+    let wrong_batch = value("wrong_batch", Dim::Static(1), audio, 6);
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v)],
+        vec![],
+    );
+    node.attributes
+        .insert("q_num_heads".into(), Attribute::Int(4));
+    node.attributes
+        .insert("kv_num_heads".into(), Attribute::Int(2));
+    assert_eq!(
+        packed_attention_query(&graph, &node, [batch, text], 12),
+        Some(q)
+    );
+    assert!(packed_attention_query(&graph, &node, [batch, audio], 12).is_none());
+    assert!(packed_attention_query(&graph, &node, [batch, text], 8).is_none());
+    let mut invalid = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(wrong_batch)],
+        vec![],
+    );
+    invalid.attributes = node.attributes;
+    assert!(packed_attention_query(&graph, &invalid, [batch, text], 12).is_none());
 }

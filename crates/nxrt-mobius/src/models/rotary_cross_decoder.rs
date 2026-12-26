@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Input, KvState, Limits, Module, OpBuilder, Parameter, Value},
     functional::{SdpaLayout, SdpaOptions, sdpa},
     nn::{Activation, LayerNorm, Linear, ProjectionPair, read_parameter_rows},
 };
@@ -102,6 +102,43 @@ impl RotaryCrossDecoder {
                 self.layers.len()
             ))
         })?;
+        let dtype = DataType::Float32;
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let chunk = graph.symbol("chunk")?;
+        let x = graph.input(
+            "hidden_states",
+            dtype,
+            vec![
+                batch,
+                chunk,
+                block.self_attention.query.input_width().into(),
+            ],
+        )?;
+        let position = graph.input("position_ids", DataType::Int64, vec![batch, chunk])?;
+        let total = graph.symbol("history_after_append")?;
+        let mask = graph.input(
+            "attention_mask",
+            DataType::Bool,
+            vec![batch, 1.into(), chunk, total],
+        )?;
+        let past = graph.kv_state_input("past")?;
+        let (y, present) =
+            self.feedback_attention(&mut graph.ops(), block, x, &position, &mask, &past)?;
+        graph.output("attention_update", &y)?;
+        graph.kv_state_output("present", &present)?;
+        graph.finish()
+    }
+
+    fn feedback_attention(
+        &self,
+        op: &mut OpBuilder<'_>,
+        block: &RotaryCrossBlock,
+        x: Value,
+        position: &Value,
+        mask: &Value,
+        past: &KvState,
+    ) -> Result<(Value, KvState)> {
         let attn = &block.self_attention;
         let invalid =
             || MobiusError::InvalidArgument("invalid self-attention head geometry".into());
@@ -121,47 +158,33 @@ impl RotaryCrossDecoder {
         let [qh_i, kh_i, d, w] =
             [qh, kh, head, q_width].map(|n| i64::try_from(n).map_err(|_| invalid()));
         let (qh_i, kh_i, d, w) = (qh_i?, kh_i?, d?, w?);
-        let dtype = DataType::Float32;
-        let mut graph = GraphBuilder::new(limits);
-        let batch = graph.symbol("batch")?;
-        let chunk = graph.symbol("chunk")?;
-        let x = graph.input(
-            "hidden_states",
-            dtype,
-            vec![batch, chunk, attn.query.input_width().into()],
-        )?;
-        let position = graph.input("position_ids", DataType::Int64, vec![batch, chunk])?;
-        let total = graph.symbol("history_after_append")?;
-        let mask = graph.input(
-            "attention_mask",
-            DataType::Bool,
-            vec![batch, 1.into(), chunk, total],
-        )?;
-        let past = graph.kv_state_input("past")?;
-        let mut op = graph.ops();
-        let x = block.self_norm.forward(&mut op, x)?;
-        let q = attn.query.forward(&mut op, x.clone())?;
-        let k = attn.key.forward(&mut op, x.clone())?;
-        let v = attn.value.forward(&mut op, x)?;
-        let (q, k) = self
-            .rotary
-            .rotate_pair(&mut op, &position, (&q, qh), (&k, kh))?;
+        let x = block.self_norm.forward(op, x)?;
+        let q = attn.query.forward(op, x.clone())?;
+        let k = attn.key.forward(op, x.clone())?;
+        let v = attn.value.forward(op, x)?;
+        let (q, k) = self.rotary.rotate_pair(op, position, (&q, qh), (&k, kh))?;
         let mut split = |x, heads| {
             let x = op.reshape_to(x, &[0, 0, heads, d])?;
             op.transpose(&x, &[0, 2, 1, 3])
         };
         let [q, k, v] = [split(&q, qh_i)?, split(&k, kh_i)?, split(&v, kh_i)?];
-        let present = past.append(&mut op, &k, &v)?;
-        let y = present.attention(&mut op, &q, Some(&mask))?;
+        let present = past.append(op, &k, &v)?;
+        let y = present.attention(op, &q, Some(mask))?;
         let y = op.transpose(&y, &[0, 2, 1, 3])?;
         let y = op.reshape_to(&y, &[0, 0, w])?;
-        let y = attn.output.forward(&mut op, y)?;
-        graph.output("attention_update", &y)?;
-        graph.kv_state_output("present", &present)?;
-        graph.finish()
+        Ok((attn.output.forward(op, y)?, present))
     }
 
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        self.build_decoder(limits, false)
+    }
+
+    /// Append one opaque self-attention history per layer and emit its successor.
+    pub fn build_with_history(&self, limits: Limits) -> Result<Graph> {
+        self.build_decoder(limits, true)
+    }
+
+    fn build_decoder(&self, limits: Limits, history: bool) -> Result<Graph> {
         let [_, memory_width] = self.memory.positions.binding().logical_shape.as_slice() else {
             return Err(MobiusError::InvalidArgument(
                 "cross-attention needs a [position, encoder_width] table".into(),
@@ -170,7 +193,7 @@ impl RotaryCrossDecoder {
         let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
         let audio = graph.symbol("audio_frames")?;
-        let text = text_inputs(&mut graph, batch)?;
+        let text = text_inputs(&mut graph, batch, history)?;
         let memory = graph.input(
             "encoder_hidden_states",
             DataType::Float32,
@@ -198,14 +221,14 @@ impl RotaryCrossDecoder {
         let mut graph = GraphBuilder::new(limits);
         let (memory, mask) = encoder.forward(&mut graph, "audio_sample_mask")?;
         let batch = graph.symbol("batch")?;
-        let text = text_inputs(&mut graph, batch)?;
+        let text = text_inputs(&mut graph, batch, false)?;
         self.finish_logits(graph, text, memory, mask)
     }
 
     fn finish_logits(
         &self,
         mut graph: GraphBuilder,
-        (ids, text_mask): (Value, Value),
+        text: TextInputs,
         memory: Value,
         audio_mask: Value,
     ) -> Result<Graph> {
@@ -219,35 +242,64 @@ impl RotaryCrossDecoder {
         if q_heads % kv_heads != 0 {
             return Err(bad_heads());
         }
+        let TextInputs {
+            ids,
+            mask,
+            position,
+        } = text;
+        let past = if position.is_some() {
+            (0..self.layers.len())
+                .map(|i| graph.kv_state_input(&format!("past.{i}")))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let mut op = graph.ops();
-        let n = dimension(&mut op, &ids, 1)?;
-        let axis = op.onnx("Range", &[Input::I64(0), (&n).into(), Input::I64(1)], &[])?;
-        let causal = causal_visibility(&mut op, &axis, &axis)?;
-        let valid = key_visibility(&mut op, &text_mask)?;
-        let keep = op.onnx("And", &[(&causal).into(), (&valid).into()], &[])?;
-        let text_mask = additive_mask(&mut op, &keep)?;
+        let prefix = if position.is_none() {
+            let n = dimension(&mut op, &ids, 1)?;
+            let axis = op.onnx("Range", &[Input::I64(0), (&n).into(), Input::I64(1)], &[])?;
+            let causal = causal_visibility(&mut op, &axis, &axis)?;
+            let valid = key_visibility(&mut op, &mask)?;
+            let keep = op.onnx("And", &[(&causal).into(), (&valid).into()], &[])?;
+            let ids_shape = op.shape(&ids)?;
+            let positions = op.onnx("Expand", &[(&axis).into(), (&ids_shape).into()], &[])?;
+            let (cos, sin) = self.rotary.phases(&mut op, &positions)?;
+            Some((additive_mask(&mut op, &keep)?, cos, sin))
+        } else {
+            None
+        };
         let keep = key_visibility(&mut op, &audio_mask)?;
         let audio_mask = additive_mask(&mut op, &keep)?;
-        let ids_shape = op.shape(&ids)?;
-        let positions = op.onnx("Expand", &[(&axis).into(), (&ids_shape).into()], &[])?;
-        let (cos, sin) = self.rotary.phases(&mut op, &positions)?;
         let memory = self.memory.forward(&mut op, memory)?;
         let mut x = read_parameter_rows(&mut op, &self.words, &ids, DataType::Float32)?;
-        let self_context = AttentionContext {
+        let cross_context = AttentionContext {
             query_heads: q_heads,
             kv_heads,
-            mask: &text_mask,
-            phases: Some((&self.rotary, &cos, &sin)),
-        };
-        let cross_context = AttentionContext {
             mask: &audio_mask,
             phases: None,
-            ..self_context
         };
+        let mut next = Vec::with_capacity(past.len());
         for (i, layer) in self.layers.iter().enumerate() {
             x = op.with_scope(format!("layers/{i}"), |op| {
-                let z = layer.self_norm.forward(op, x.clone())?;
-                let y = layer.self_attention.forward(op, z, None, self_context)?;
+                let y = if let Some((bias, cos, sin)) = &prefix {
+                    let context = AttentionContext {
+                        mask: bias,
+                        phases: Some((&self.rotary, cos, sin)),
+                        ..cross_context
+                    };
+                    let z = layer.self_norm.forward(op, x.clone())?;
+                    layer.self_attention.forward(op, z, None, context)?
+                } else {
+                    let position = position.as_ref().ok_or_else(|| {
+                        MobiusError::InvalidArgument(
+                            "decoder history requires explicit positions".into(),
+                        )
+                    })?;
+                    let (update, successor) =
+                        self.feedback_attention(op, layer, x.clone(), position, &mask, &past[i])?;
+                    next.push(successor);
+                    update
+                };
                 let x = op.add(&x, &y)?;
                 let z = layer.cross_norm.forward(op, x.clone())?;
                 let y = layer
@@ -265,13 +317,40 @@ impl RotaryCrossDecoder {
         let x = self.final_norm.forward(&mut op, x)?;
         let logits = self.logits.forward(&mut op, x)?;
         graph.output("logits", &logits)?;
+        for (i, state) in next.iter().enumerate() {
+            graph.kv_state_output(&format!("present.{i}"), state)?;
+        }
         graph.finish()
     }
 }
 
-fn text_inputs(graph: &mut GraphBuilder, batch: Dim) -> Result<(Value, Value)> {
+struct TextInputs {
+    ids: Value,
+    mask: Value,
+    position: Option<Value>,
+}
+
+fn text_inputs(graph: &mut GraphBuilder, batch: Dim, history: bool) -> Result<TextInputs> {
     let seq = graph.symbol("sequence")?;
     let ids = graph.input("input_ids", DataType::Int64, vec![batch, seq])?;
-    let mask = graph.input("attention_mask", DataType::Int64, vec![batch, seq])?;
-    Ok((ids, mask))
+    let (mask, position) = if history {
+        let total = graph.symbol("history_after_append")?;
+        let mask = graph.input(
+            "attention_mask",
+            DataType::Bool,
+            vec![batch, 1.into(), seq, total],
+        )?;
+        let position = graph.input("position_ids", DataType::Int64, vec![batch, seq])?;
+        (mask, Some(position))
+    } else {
+        (
+            graph.input("attention_mask", DataType::Int64, vec![batch, seq])?,
+            None,
+        )
+    };
+    Ok(TextInputs {
+        ids,
+        mask,
+        position,
+    })
 }

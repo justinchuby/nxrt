@@ -58,6 +58,29 @@ pub fn import_moonshine_streaming_decoder_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedMoonshineStreamingDecoder> {
+    import_decoder(directory, admission, options, false)
+}
+
+/// Import chunked Moonshine Streaming decoding with one opaque self-attention
+/// history per layer. Feed Int64 `input_ids` and absolute `position_ids`,
+/// and Boolean `attention_mask` of shape `[batch, 1, chunk, history_after_append]`.
+/// The mask must be causal and expose at least one key per query. Initialize
+/// `past.{layer}` with empty history, then feed back `present.{layer}`.
+/// The Float32 acoustic states and Boolean acoustic mask are unchanged.
+pub fn import_moonshine_streaming_decoder_with_history_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedMoonshineStreamingDecoder> {
+    import_decoder(directory, admission, options, true)
+}
+
+fn import_decoder(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    history: bool,
+) -> Result<ImportedMoonshineStreamingDecoder> {
     let BoundDecoder {
         decoder,
         source,
@@ -65,9 +88,12 @@ pub fn import_moonshine_streaming_decoder_checkpoint(
         encoder_width,
         ..
     } = bind_decoder(directory, admission.clone(), options)?;
-    let graph = decoder
-        .build(options.graph_limits)
-        .context("build the Moonshine Streaming decoder logits graph")?;
+    let graph = if history {
+        decoder.build_with_history(options.graph_limits)
+    } else {
+        decoder.build(options.graph_limits)
+    }
+    .context("build the Moonshine Streaming decoder logits graph")?;
     let (artifact, weights) = bind_component(
         "moonshine_streaming_decoder",
         ComponentArtifact::from_graph(graph),

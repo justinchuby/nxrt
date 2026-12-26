@@ -1593,6 +1593,13 @@ all histories for both integer types. Lowering to tensor feedback and
 recognizing it again yields the same logical operations. Changing the
 Gather or normalization axis invalidates this proof on both paths.
 
+For packed encoder-decoder `Attention`, the query determines the
+batch and token axes; memory can carry a separate sequence length.
+Projection proofs also follow literal, unit-step feature-axis slices and
+shape-preserving gated joins. These proofs only establish output geometry.
+The tensor program still evaluates the full operation, including its
+memory, mask, and both gate inputs.
+
 #### Rotary projections
 
 Position and history length can differ. Keep position IDs, phase generation
