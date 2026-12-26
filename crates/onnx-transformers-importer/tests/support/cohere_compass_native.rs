@@ -1,9 +1,172 @@
 use super::*;
-use onnx_transformers_importer::import_cohere_compass_frame_block_checkpoint;
 use onnx_transformers_importer::{
     CohereCompassMerger, import_cohere_compass_merger_checkpoint,
     import_cohere_compass_patch_stem_checkpoint, import_cohere_compass_positions_checkpoint,
 };
+use onnx_transformers_importer::{
+    import_cohere_compass_frame_block_checkpoint, import_cohere_compass_vision_checkpoint,
+};
+
+#[test]
+fn compass_tower_returns_final_and_intermediate_mergers_in_layer_order() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = json!({
+        "model_type": "cohere_compass", "architectures": ["CohereCompassForConditionalGeneration"],
+        "vision_config": {"model_type": "cohere_compass_vision", "hidden_size": 4, "num_heads": 1,
+            "depth": 2, "intermediate_size": 1, "in_channels": 1, "patch_size": 1,
+            "temporal_patch_size": 1, "dtype": "bfloat16", "spatial_merge_size": 2,
+            "num_position_embeddings": 1, "out_hidden_size": 1, "deepstack_visual_indexes": [0,1]}
+    });
+    let admission = Arc::new(Admission::default());
+    let options = ImportOptions::default();
+    config["vision_config"]["deepstack_visual_indexes"] = json!([1, 0]);
+    write_config(root.path(), &config);
+    let Err(error) =
+        import_cohere_compass_vision_checkpoint(root.path(), admission.clone(), options)
+    else {
+        panic!("unordered DeepStack taps must be rejected");
+    };
+    assert!(error.to_string().contains("strictly increasing"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 0);
+    config["vision_config"]["deepstack_visual_indexes"] = json!([0, 1]);
+    let mut ts = Vec::new();
+    let mut add = |role: &str, shape: &[usize], data: &[f32]| {
+        let i = ts.len();
+        ts.push(SourceTensor {
+            name: format!("model.visual.{role}"),
+            shape: shape.to_vec(),
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(data),
+        });
+        ts.push(SourceTensor {
+            name: format!("text.unrelated.{i}"),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: vec![0; 2],
+        });
+    };
+    add(
+        "patch_embed.proj.weight",
+        &[4, 1, 1, 1, 1],
+        &[1., 0., 0., 0.],
+    );
+    add("patch_embed.proj.bias", &[4], &[0.; 4]);
+    add("pos_embed.weight", &[1, 4], &[0., 1., 0., 0.]);
+    for i in 0..2 {
+        for (role, shape, values) in [
+            ("norm1.weight", &[4][..], vec![1.; 4]),
+            ("norm1.bias", &[4], vec![0.; 4]),
+            ("norm2.weight", &[4], vec![1.; 4]),
+            ("norm2.bias", &[4], vec![0.; 4]),
+            ("attn.qkv.weight", &[12, 4], vec![0.; 48]),
+            ("attn.qkv.bias", &[12], vec![0.; 12]),
+            ("attn.proj.weight", &[4, 4], vec![0.; 16]),
+            ("attn.proj.bias", &[4], vec![0.; 4]),
+            ("mlp.linear_fc1.weight", &[1, 4], vec![0.; 4]),
+            ("mlp.linear_fc1.bias", &[1], vec![0.]),
+            ("mlp.linear_fc2.weight", &[4, 1], vec![0.; 4]),
+            ("mlp.linear_fc2.bias", &[4], vec![0., 0., 1., i as f32]),
+        ] {
+            add(&format!("blocks.{i}.{role}"), shape, &values);
+        }
+    }
+    let eye = (0..256)
+        .map(|i| if i % 17 == 0 { 1. } else { 0. })
+        .collect::<Vec<_>>();
+    let mut pick = [0.; 16];
+    pick[2] = 1.;
+    for (ns, size) in [
+        ("merger", 4),
+        ("deepstack_merger_list.0", 16),
+        ("deepstack_merger_list.1", 16),
+    ] {
+        for (role, shape, data) in [
+            ("norm.weight", vec![size], vec![1.; size]),
+            ("norm.bias", vec![size], vec![0.; size]),
+            ("linear_fc1.weight", vec![16, 16], eye.clone()),
+            ("linear_fc1.bias", vec![16], vec![0.; 16]),
+            ("linear_fc2.weight", vec![1, 16], pick.to_vec()),
+            ("linear_fc2.bias", vec![1], vec![0.]),
+        ] {
+            add(&format!("{ns}.{role}"), &shape, &data);
+        }
+    }
+    write_checkpoint(root.path(), &config, &ts, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let model = import_cohere_compass_vision_checkpoint(root.path(), admission.clone(), options)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(model.deepstack_layers, [0, 1]);
+    let grids = [[1, 2, 2], [1, 2, 4]];
+    assert!(model.prepare_inputs([12, 1], &grids, 192, 143).is_err());
+    assert!(model.prepare_inputs([12, 1], &grids, 191, 144).is_err());
+    let meta = model.prepare_inputs([12, 1], &grids, 192, 144).unwrap();
+    assert_eq!(meta.frame_ids, [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(meta.position_yx[8..], [[0, 2], [0, 3], [1, 2], [1, 3]]);
+    let pixels = (1..=12).map(|i| i as f32 / 4.).collect::<Vec<_>>();
+    let x = Tensor::from_f32(&[12, 1], &pixels).unwrap();
+    let indices = Tensor::from_i64(&[12, 4], meta.positions.interp_indices.as_flattened()).unwrap();
+    let weights = Tensor::from_f32(&[12, 4], meta.positions.interp_weights.as_flattened()).unwrap();
+    let coords = Tensor::from_i64(&[12, 2], meta.position_yx.as_flattened()).unwrap();
+    let frames = Tensor::from_i64(&[12], &meta.frame_ids).unwrap();
+    let mut native = session(model.graph, model.weights, "none");
+    let actual = native
+        .run(&[
+            ("pixel_values", &x),
+            ("interp_indices", &indices),
+            ("interp_weights", &weights),
+            ("position_yx", &coords),
+            ("frame_ids", &frames),
+        ])
+        .unwrap();
+    assert_eq!(
+        native
+            .outputs()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "last_hidden_state",
+            "pooler_output",
+            "deepstack_features.0",
+            "deepstack_features.1"
+        ]
+    );
+    let before = pixels
+        .iter()
+        .flat_map(|&x| [x, 1., 1., 0.])
+        .collect::<Vec<_>>();
+    let after = pixels
+        .iter()
+        .flat_map(|&x| [x, 1., 2., 1.])
+        .collect::<Vec<_>>();
+    assert_eq!(actual[0].shape, [12, 4]);
+    assert_eq!(actual[0].as_bytes(), voxtral_bf16_bytes(&after));
+    for (i, (selection, rows)) in [
+        (CohereCompassMerger::Final, &after),
+        (CohereCompassMerger::DeepStack(0), &before),
+        (CohereCompassMerger::DeepStack(1), &after),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x =
+            Tensor::from_raw(DataType::BFloat16, vec![3, 4, 4], &voxtral_bf16_bytes(rows)).unwrap();
+        let (g, w) = import_cohere_compass_merger_checkpoint(
+            root.path(),
+            selection,
+            admission.clone(),
+            options,
+        )
+        .unwrap();
+        let want = session(g, w, "none")
+            .run(&[("patch_hidden_states", &x)])
+            .unwrap();
+        assert_eq!(actual[i + 1].shape, [3, 1]);
+        assert_eq!(actual[i + 1].as_bytes(), want[0].as_bytes());
+    }
+    assert_ne!(actual[2].as_bytes(), actual[3].as_bytes());
+}
 
 #[test]
 fn compass_frame_block_keeps_packed_qkv_and_matches_eager_bf16() {

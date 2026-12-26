@@ -12,11 +12,15 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::grid_rotary_vision::patch_projection::VideoPatchProjection;
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
+pub use tower::{
+    CohereCompassVisionInputs, ImportedCohereCompassVision, import_cohere_compass_vision_checkpoint,
+};
 
-const ENTRY: &str = "import_cohere_compass_patch_stem_checkpoint";
+const ENTRY: &str = "import_cohere_compass_vision_checkpoint";
 mod block;
 mod merger;
 mod positions;
+mod tower;
 pub use block::import_cohere_compass_frame_block_checkpoint;
 pub use merger::{CohereCompassMerger, import_cohere_compass_merger_checkpoint};
 pub use positions::{
@@ -54,6 +58,8 @@ struct Vision {
     num_heads: Option<NonZeroUsize>,
     intermediate_size: Option<NonZeroUsize>,
     hidden_act: Option<String>,
+    rope_parameters: Option<tower::Rope>,
+    rope_theta: Option<f64>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }
@@ -86,7 +92,26 @@ pub fn import_cohere_compass_patch_stem_checkpoint(
         &keys.each_ref().map(String::as_str),
         admission.clone(),
     )?;
-    let mut roles = Roles::in_namespace(&source, &namespace, "weight", dtype)?;
+    let (stem, patch_shape) = bind_stem(&v, &source, &namespace, dtype)?;
+    let graph = stem
+        .build(options.graph_limits)
+        .context("build the Compass vision patch projection")?;
+    let (graph, weights) = bind_graph("cohere_compass_patch_stem", graph, &source, admission)?;
+    Ok(ImportedCohereCompassPatchStem {
+        graph,
+        weights,
+        dtype: stem.dtype(),
+        patch_shape,
+    })
+}
+
+fn bind_stem(
+    v: &Vision,
+    source: &nxrt_loader::AdmittedSafeTensors,
+    namespace: &str,
+    dtype: Option<DataType>,
+) -> Result<(VideoPatchProjection, [usize; 4])> {
+    let mut roles = Roles::in_namespace(source, namespace, "weight", dtype)?;
     let p = v.patch_size.get();
     let patch_shape = [v.in_channels.get(), v.temporal_patch_size.get(), p, p];
     let width = v.hidden_size.get();
@@ -98,17 +123,7 @@ pub fn import_cohere_compass_patch_stem_checkpoint(
         "unexpected Compass patch tensor {:?}; restore the original Conv3d kernel and bias",
         roles.source.keys().next()
     );
-    let stem = VideoPatchProjection::temporal(weight, bias)?;
-    let graph = stem
-        .build(options.graph_limits)
-        .context("build the Compass vision patch projection")?;
-    let (graph, weights) = bind_graph("cohere_compass_patch_stem", graph, &source, admission)?;
-    Ok(ImportedCohereCompassPatchStem {
-        graph,
-        weights,
-        dtype: stem.dtype(),
-        patch_shape,
-    })
+    Ok((VideoPatchProjection::temporal(weight, bias)?, patch_shape))
 }
 
 fn read_vision(directory: &Path) -> Result<(Vision, Option<DataType>, &'static str)> {

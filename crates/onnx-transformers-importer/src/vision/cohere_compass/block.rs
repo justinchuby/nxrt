@@ -27,7 +27,7 @@ pub fn import_cohere_compass_frame_block_checkpoint(
     );
     let spec = spec(&v)?;
     let namespace = format!("{prefix}blocks.{layer}.");
-    let keys = FusedFrameBlockSpec::roles(MLP, &namespace);
+    let keys = keys(&namespace);
     let source = open_component_weights(
         directory,
         &namespace,
@@ -41,7 +41,11 @@ pub fn import_cohere_compass_frame_block_checkpoint(
     bind_graph("cohere_compass_frame_block", graph, &source, admission)
 }
 
-fn spec(v: &Vision) -> Result<FusedFrameBlockSpec> {
+pub(super) fn keys(namespace: &str) -> [String; 12] {
+    FusedFrameBlockSpec::roles(MLP, namespace)
+}
+
+pub(super) fn spec(v: &Vision) -> Result<FusedFrameBlockSpec> {
     let width = v.hidden_size.get();
     let heads = v
         .num_heads
