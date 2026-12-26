@@ -82,16 +82,26 @@ impl Group {
             .chain(projections)
         {
             if region.is_mask(name) {
-                let shape = t.shape.as_slice().try_into().map_err(|_| {
-                    rejected(format!(
-                        "score mask {name:?} requires rank four, got {:?}",
-                        t.shape
-                    ))
-                })?;
-                let mask = if t.dtype == DataType::Bool {
-                    KvRowMask::Boolean(shape, t.try_as_host_bytes()?)
-                } else {
-                    KvRowMask::Additive(shape, fp32(name, t)?)
+                let mask = match (t.dtype, t.shape.as_slice()) {
+                    (DataType::Int32, &[b, l]) => {
+                        let (data, extra) = t.try_as_host_bytes()?.as_chunks::<4>();
+                        if !extra.is_empty() {
+                            return Err(rejected(format!("incomplete INT32 coordinates {name:?}")));
+                        }
+                        KvRowMask::Coordinates([b, 1, 1, l], data)
+                    }
+                    (DataType::Bool, &[b, h, u, l]) => {
+                        KvRowMask::Boolean([b, h, u, l], t.try_as_host_bytes()?)
+                    }
+                    (DataType::Float32, &[b, h, u, l]) => {
+                        KvRowMask::Additive([b, h, u, l], fp32(name, t)?)
+                    }
+                    _ => {
+                        return Err(rejected(format!(
+                            "score {name:?} requires rank four Boolean or FP32, or INT32 [B,L] coordinates, got {:?} {:?}",
+                            t.dtype, t.shape
+                        )));
+                    }
                 };
                 masks.push((name, mask));
             } else {
