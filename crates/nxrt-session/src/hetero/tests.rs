@@ -19512,6 +19512,8 @@ fn sole_compile_only_host_recovers_flat_source_after_whole_decline() {
 fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     use std::sync::atomic::AtomicBool;
 
+    const PRIVATE_NEG: &str = "fixture.neg";
+
     struct OverlappingOffers {
         native: nxrt_executor::NativeGraphCompiler,
         discovered: Arc<AtomicUsize>,
@@ -19576,6 +19578,22 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
                     "fixture failed compiling its accepted Host offer".into(),
                 ));
             }
+            if let Some(&neg) = request.nodes.iter().find(|&&id| {
+                request.graph.node(id).domain() == PRIVATE_NEG
+                    && request.graph.node(id).op_type == "Neg"
+            }) {
+                assert_eq!(request.graph.opset_import(PRIVATE_NEG), Some(1));
+                let mut graph = request.graph.clone();
+                graph.node_mut(neg).set_domain("");
+                return self.native.compile_host_region(
+                    nxrt_ep_api::TensorBodyRequest {
+                        graph: &graph,
+                        ..request
+                    },
+                    leaf,
+                    context,
+                );
+            }
             self.native.compile_host_region(request, leaf, context)
         }
 
@@ -19608,6 +19626,10 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
         vec![magnitude],
     ));
     graph.set_outputs(vec![magnitude]);
+    let mut custom = graph.clone();
+    custom.set_opset_import(PRIVATE_NEG, 1);
+    custom.node_mut(neg).set_domain(PRIVATE_NEG);
+    custom.set_outputs(vec![magnitude, negative]);
     let limits = OnnxLoadLimits::default();
     let weights = weights();
     let discovered = Arc::new(AtomicUsize::new(0));
@@ -19632,14 +19654,14 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     let declined_compile = Arc::new(AtomicUsize::new(0));
     let first = make_provider(true, declined_discovery.clone(), declined_compile.clone());
     let cpu = make_provider(false, discovered.clone(), compiled.clone());
-    let build = |ordered, hetero, limits| {
+    let build = |source: &Graph, ordered, hetero, limits| {
         let order = if ordered {
             crate::ExecutionProviderOrder::new(first.clone()).then(cpu.clone())
         } else {
             crate::ExecutionProviderOrder::new(cpu.clone())
         };
         crate::session_build::build_ordered_with_mode(
-            graph.clone(),
+            source.clone(),
             weights.clone(),
             order.clone(),
             false,
@@ -19654,12 +19676,19 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
         ..limits
     };
     let x = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
-    for (ordered, hetero) in [(false, true), (false, false), (true, false)] {
+    for (source, ordered, hetero) in [
+        (&graph, false, true),
+        (&graph, false, false),
+        (&graph, true, false),
+        (&custom, false, true),
+        (&custom, false, false),
+        (&custom, true, false),
+    ] {
         let before_audits = PORTABLE_HOST_SOURCE_AUDITS.get();
         let before_declined_discovery = declined_discovery.load(Ordering::SeqCst);
         let before_discovery = discovered.load(Ordering::SeqCst);
         let before = compiled.load(Ordering::SeqCst);
-        let mut session = build(ordered, hetero, &limits)
+        let mut session = build(source, ordered, hetero, &limits)
             .expect("homogeneous placement may select multiple closed regions");
         let plan = &session.routing().unwrap().program.plan;
         let [prefix, tail] = plan.partitions.as_slice() else {
@@ -19669,6 +19698,12 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
         assert_eq!((prefix.ep, prefix.nodes.as_slice()), (owner, &[call][..]));
         assert_eq!((tail.ep, tail.nodes.as_slice()), (owner, &[neg, abs][..]));
         assert!(plan.transfers.is_empty());
+        let offered = plan.legalized_graph.as_deref().unwrap();
+        assert_eq!(offered.node(neg).domain(), source.node(neg).domain());
+        assert_eq!(
+            offered.opset_import(PRIVATE_NEG),
+            source.opset_import(PRIVATE_NEG)
+        );
         assert!(Arc::ptr_eq(session.allocation_provider(), &cpu));
         assert_eq!(discovered.load(Ordering::SeqCst), before_discovery + 1);
         assert_eq!(
@@ -19677,11 +19712,12 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
         );
         assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), before_audits + 1);
         assert_eq!(compiled.load(Ordering::SeqCst), before + 2);
-        assert_eq!(
-            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-            [0., 1., 5., 80.]
-        );
-        let decline = build(ordered, hetero, &limited);
+        let output = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(output[0].to_vec_f32(), [0., 1., 5., 80.]);
+        if source.opset_import(PRIVATE_NEG).is_some() {
+            assert_eq!(output[1].to_vec_f32(), [-0., -1., -5., -80.]);
+        }
+        let decline = build(source, ordered, hetero, &limited);
         if ordered {
             assert!(matches!(
                 decline,
@@ -19703,6 +19739,24 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
         assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), before_audits + 2);
         assert_eq!(compiled.load(Ordering::SeqCst), before + 2);
     }
+    let before = declined_discovery.load(Ordering::SeqCst);
+    let incomplete = crate::session_build::build_ordered_with_mode(
+        custom,
+        weights.clone(),
+        crate::ExecutionProviderOrder::new(first.clone()),
+        false,
+        true,
+        None,
+        None,
+        &limits,
+    );
+    assert!(matches!(
+        incomplete,
+        Err(SessionError::Optimize(
+            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. }
+        )) if reason.contains("(Abs) is not covered")
+    ));
+    assert_eq!(declined_discovery.load(Ordering::SeqCst), before + 1);
     assert_eq!(declined_compile.load(Ordering::SeqCst), 0);
 
     let mut legacy = AcceleratorEp::new(vec![]);
@@ -19731,7 +19785,7 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     whole_prepares.store(true, Ordering::SeqCst);
     let before_discovery = discovered.load(Ordering::SeqCst);
     let before = compiled.load(Ordering::SeqCst);
-    let mut session = build(false, true, &limits).unwrap();
+    let mut session = build(&graph, false, true, &limits).unwrap();
     assert!(
         session.single().is_some(),
         "keep the ordinary successful program"
@@ -19744,7 +19798,7 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     assert_eq!(compiled.load(Ordering::SeqCst), before + 2);
 
     fail_compile.store(true, Ordering::SeqCst);
-    let Err(error) = build(false, true, &limits) else {
+    let Err(error) = build(&graph, false, true, &limits) else {
         panic!("an accepted Compile failure must not trigger cover recovery");
     };
     assert!(
