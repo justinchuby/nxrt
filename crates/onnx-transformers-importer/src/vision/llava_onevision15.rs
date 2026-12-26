@@ -16,7 +16,9 @@ const NAMESPACE: &str = "visual.patch_embed.proj.";
 const WEIGHT: &str = "visual.patch_embed.proj.weight";
 
 mod merger;
+mod prelude;
 pub use merger::import_llava_onevision15_merger_checkpoint;
+pub use prelude::import_llava_onevision15_frame_prelude_checkpoint;
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("llava_onevision1_5")
     .with_explicit_component("import_llava_onevision15_patch_stem_checkpoint");
@@ -39,6 +41,7 @@ struct Vision {
     spatial_merge_size: Option<NonZeroUsize>,
     out_hidden_size: Option<NonZeroUsize>,
     layer_norm_eps: Option<f32>,
+    num_heads: Option<NonZeroUsize>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }

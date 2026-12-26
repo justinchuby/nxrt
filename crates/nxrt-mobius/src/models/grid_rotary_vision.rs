@@ -1,5 +1,6 @@
 //! Packed patch transformer with axial rotary embeddings and frame-local attention.
 pub mod downsample;
+pub mod frame_prelude;
 pub mod hybrid;
 pub mod patch_merger;
 pub mod patch_projection;
