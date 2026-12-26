@@ -642,6 +642,12 @@ height order, Int64 `box_labels` (0 or 1), and the last detector pyramid
 level as `vision_features`. It returns `box_embeddings` before CLS
 insertion, prompt masking, and the geometry transformer.
 
+`import_sam3_geometry_encoder_checkpoint` consumes these `box_embeddings`,
+a right-padded Boolean `box_mask`, and the paired detector `vision_features`
+and `vision_positions` maps. It inserts CLS immediately after valid boxes,
+runs the geometry transformer, and returns `last_hidden_state` and a Boolean
+`attention_mask` of length `boxes + 1`.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,

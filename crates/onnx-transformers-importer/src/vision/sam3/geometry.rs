@@ -7,11 +7,14 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
-    models::box_prompt_embedding::BoxPromptEmbedding,
-    nn::{LayerNorm, Linear},
+    models::{
+        box_prompt_embedding::BoxPromptEmbedding,
+        spatial_prompt_encoder::{PromptAttention, SpatialPromptEncoder, SpatialPromptLayer},
+    },
+    nn::{Activation, LayerNorm, Linear, Mlp},
 };
 use serde::Deserialize;
-use std::{path::Path, sync::Arc};
+use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 #[derive(Deserialize)]
 struct Config {
@@ -27,6 +30,10 @@ struct Geometry {
     auto_map: Option<serde_json::Value>,
     hidden_size: Option<usize>,
     roi_size: Option<usize>,
+    num_layers: Option<usize>,
+    num_attention_heads: Option<NonZeroUsize>,
+    intermediate_size: Option<usize>,
+    hidden_act: Option<String>,
 }
 
 pub struct ImportedSam3BoxEmbedding {
@@ -46,30 +53,7 @@ pub fn import_sam3_box_embedding_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3BoxEmbedding> {
-    let bytes = vision_config(directory, options)?;
-    ensure!(
-        checkpoint_identity(&bytes)?.model_type == "sam3",
-        "SAM3 box embedding requires a full built-in Sam3Model checkpoint"
-    );
-    let config: Config = serde_json::from_slice(&bytes).context("read SAM3 geometry config")?;
-    let geometry = config.geometry_encoder_config.unwrap_or_default();
-    ensure!(
-        config
-            .architectures
-            .as_deref()
-            .is_none_or(|a| matches!(a,[n] if n == "Sam3Model"))
-            && geometry
-                .model_type
-                .as_deref()
-                .is_none_or(|m| m == "sam3_geometry_encoder")
-            && geometry.auto_map.is_none(),
-        "SAM3 box embedding requires built-in Sam3Model and geometry configs without custom code"
-    );
-    let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
-    ensure!(
-        dtype.is_none_or(|d| d == DataType::Float32),
-        "SAM3 box embedding does not support {dtype:?}; provide original Float32 checkpoint weights"
-    );
+    let geometry = read_geometry(directory, options)?;
     let width = geometry.hidden_size.unwrap_or(256);
     let roi_size = geometry.roi_size.unwrap_or(7);
     ensure!(
@@ -89,26 +73,12 @@ pub fn import_sam3_box_embedding_checkpoint(
         "label_embed.weight",
         Some(DataType::Float32),
     )?;
-    let mut linear = |name, input| -> Result<Linear> {
-        Ok(Linear::new(
-            roles.take_parameter(&format!("{name}.weight"), &[width, input])?,
-            Some(roles.take_parameter(&format!("{name}.bias"), &[width])?),
-            DataType::Float32,
-        )?)
-    };
-    let direct = linear("boxes_direct_project", 4)?;
-    let positional = linear("boxes_pos_enc_project", width + 2)?;
     let component = BoxPromptEmbedding {
         width,
         roi_size,
-        direct,
-        positional,
-        vision_norm: LayerNorm::new(
-            roles.take_parameter("vision_layer_norm.weight", &[width])?,
-            Some(roles.take_parameter("vision_layer_norm.bias", &[width])?),
-            1e-5,
-            DataType::Float32,
-        )?,
+        direct: linear(&mut roles, "boxes_direct_project", width, 4)?,
+        positional: linear(&mut roles, "boxes_pos_enc_project", width, width + 2)?,
+        vision_norm: norm(&mut roles, "vision_layer_norm", width)?,
         pooled: [
             roles.take_parameter(
                 "boxes_pool_project.weight",
@@ -132,5 +102,153 @@ pub fn import_sam3_box_embedding_checkpoint(
         weights,
         width,
         roi_size,
+    })
+}
+
+fn read_geometry(directory: &Path, options: ImportOptions) -> Result<Geometry> {
+    let bytes = vision_config(directory, options)?;
+    ensure!(
+        checkpoint_identity(&bytes)?.model_type == "sam3",
+        "SAM3 geometry requires a full built-in Sam3Model checkpoint"
+    );
+    let config: Config = serde_json::from_slice(&bytes).context("read SAM3 geometry config")?;
+    let geometry = config.geometry_encoder_config.unwrap_or_default();
+    ensure!(
+        config
+            .architectures
+            .as_deref()
+            .is_none_or(|a| matches!(a,[n] if n == "Sam3Model"))
+            && geometry
+                .model_type
+                .as_deref()
+                .is_none_or(|m| m == "sam3_geometry_encoder")
+            && geometry.auto_map.is_none(),
+        "SAM3 box embedding requires built-in Sam3Model and geometry configs without custom code"
+    );
+    let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
+    ensure!(
+        dtype.is_none_or(|d| d == DataType::Float32),
+        "SAM3 box embedding does not support {dtype:?}; provide original Float32 checkpoint weights"
+    );
+    Ok(geometry)
+}
+
+pub struct ImportedSam3GeometryEncoder {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub width: usize,
+}
+
+/// Refine prepared box embeddings and a right-padded Boolean `box_mask`
+/// with the detector feature map and its corresponding spatial positions.
+/// Returns CLS-augmented `last_hidden_state` and Boolean `attention_mask`.
+pub fn import_sam3_geometry_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3GeometryEncoder> {
+    let config = read_geometry(directory, options)?;
+    let width = config.hidden_size.unwrap_or(256);
+    let heads = config
+        .num_attention_heads
+        .unwrap_or(NonZeroUsize::new(8).unwrap());
+    let inner = config.intermediate_size.unwrap_or(2048);
+    let depth = config.num_layers.unwrap_or(3);
+    ensure!(
+        width > 0
+            && width.is_multiple_of(heads.get())
+            && i64::try_from(width).is_ok()
+            && inner > 0
+            && i64::try_from(inner).is_ok()
+            && (1..=512).contains(&depth),
+        "SAM3 geometry needs 1..=512 layers, positive Int64 widths and hidden_size divisible by num_attention_heads"
+    );
+    let activation = match config.hidden_act.as_deref().unwrap_or("relu") {
+        "relu" => Activation::Relu,
+        "gelu" => Activation::GeluErf,
+        "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
+        "silu" => Activation::Silu,
+        other => anyhow::bail!(
+            "SAM3 geometry hidden_act={other:?} is unsupported; use a built-in activation"
+        ),
+    };
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let mut roles = Roles::in_namespace(
+        &source,
+        "geometry_encoder.",
+        "cls_embed.weight",
+        Some(DataType::Float32),
+    )?;
+    let layers = (0..depth)
+        .map(|i| {
+            let name = |role: &str| format!("layers.{i}.{role}");
+            Ok(SpatialPromptLayer {
+                self_attention: attention(&mut roles, &name("self_attn"), width)?,
+                cross_attention: attention(&mut roles, &name("cross_attn"), width)?,
+                norms: [
+                    norm(&mut roles, &name("layer_norm1"), width)?,
+                    norm(&mut roles, &name("layer_norm2"), width)?,
+                    norm(&mut roles, &name("layer_norm3"), width)?,
+                ],
+                mlp: Mlp::new(
+                    linear(&mut roles, &name("mlp.fc1"), inner, width)?,
+                    linear(&mut roles, &name("mlp.fc2"), width, inner)?,
+                    activation,
+                )?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    ensure!(
+        !roles.source.keys().any(|key| key.starts_with("layers.")),
+        "SAM3 geometry weights contain unexpected layers; restore the matching geometry config"
+    );
+    let component = SpatialPromptEncoder {
+        width: NonZeroUsize::new(width).context("SAM3 geometry requires nonzero hidden_size")?,
+        heads,
+        cls: roles.take_parameter("cls_embed.weight", &[1, width])?,
+        projection: linear(&mut roles, "final_proj", width, width)?,
+        prompt_norm: norm(&mut roles, "prompt_layer_norm", width)?,
+        layers,
+        output_norm: norm(&mut roles, "output_layer_norm", width)?,
+    };
+    let graph = component
+        .build(options.graph_limits)
+        .context("build SAM3 geometry refinement")?;
+    let (artifact, weights) = bind_component(
+        "sam3_geometry_encoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3GeometryEncoder {
+        graph: artifact.into_parts().0,
+        weights,
+        width,
+    })
+}
+
+fn linear(roles: &mut Roles<'_>, name: &str, out: usize, input: usize) -> Result<Linear> {
+    Ok(Linear::new(
+        roles.take_parameter(&format!("{name}.weight"), &[out, input])?,
+        Some(roles.take_parameter(&format!("{name}.bias"), &[out])?),
+        DataType::Float32,
+    )?)
+}
+
+fn norm(roles: &mut Roles<'_>, name: &str, width: usize) -> Result<LayerNorm> {
+    Ok(LayerNorm::new(
+        roles.take_parameter(&format!("{name}.weight"), &[width])?,
+        Some(roles.take_parameter(&format!("{name}.bias"), &[width])?),
+        1e-5,
+        DataType::Float32,
+    )?)
+}
+
+fn attention(roles: &mut Roles<'_>, name: &str, width: usize) -> Result<PromptAttention> {
+    Ok(PromptAttention {
+        query: linear(roles, &format!("{name}.q_proj"), width, width)?,
+        key: linear(roles, &format!("{name}.k_proj"), width, width)?,
+        value: linear(roles, &format!("{name}.v_proj"), width, width)?,
+        output: linear(roles, &format!("{name}.o_proj"), width, width)?,
     })
 }
