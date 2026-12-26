@@ -15,7 +15,9 @@ use nxrt_mobius::models::{
     sparse_prompt_mask_pipeline::{self, MaskPrompts},
     spatial_prompt_encoder::PromptAttention,
     two_way_mask_decoder::{MaskSelection, TwoWayMaskDecoder},
-    two_way_spatial_attention::{SpatialFeedForward, TwoWaySpatialAttention, TwoWaySpatialLayer},
+    two_way_spatial_attention::{
+        SpatialFeedForward, TwoWayGuidance, TwoWaySpatialAttention, TwoWaySpatialLayer,
+    },
 };
 use nxrt_mobius::{builder::Parameter, nn::LayerNorm};
 use serde::Deserialize;
@@ -463,12 +465,28 @@ pub fn import_sam3_tracker_two_way_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerTwoWay> {
+    import_sam3_tracker_guided_two_way_checkpoint(
+        directory,
+        admission,
+        TwoWayGuidance::default(),
+        options,
+    )
+}
+
+/// Import the two-way transformer with the selected Float32 target guidance
+/// inputs. Similarity is an additive attention bias, not a visibility mask.
+pub fn import_sam3_tracker_guided_two_way_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    guidance: TwoWayGuidance,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerTwoWay> {
     let bytes = vision_config(directory, options)?;
     let config = read_config(&bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let component = config.bind(&source)?;
     let graph = component
-        .build(options.graph_limits)
+        .build_with_guidance(guidance, options.graph_limits)
         .context("build the SAM3 tracker two-way transformer")?;
     let (artifact, weights) = bind_component(
         "sam3_tracker_two_way",

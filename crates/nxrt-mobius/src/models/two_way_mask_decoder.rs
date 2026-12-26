@@ -2,7 +2,7 @@
 
 use super::{
     absolute_seq2seq::{dimension, unsqueeze},
-    two_way_spatial_attention::{SpatialFeedForward, TwoWaySpatialAttention},
+    two_way_spatial_attention::{GuidanceInputs, SpatialFeedForward, TwoWaySpatialAttention},
 };
 use crate::{
     MobiusError, Result,
@@ -162,7 +162,8 @@ impl TwoWayMaskDecoder {
         let image = rows(&mut op, &image)?;
         let pos = rows(&mut op, &pos)?;
         let [tokens, image] = op.with_scope("transformer", |op| {
-            self.transformer.forward(op, &tokens, &image, &pos)
+            self.transformer
+                .forward(op, &tokens, &image, &pos, &GuidanceInputs::default())
         })?;
         let image = op.transpose(&image, &[0, 2, 1])?;
         let image_shape = concat(&mut op, &[Input::Ints(&[-1, c]), (&spatial).into()], 0)?;
