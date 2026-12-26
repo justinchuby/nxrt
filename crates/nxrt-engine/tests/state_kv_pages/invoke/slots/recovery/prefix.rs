@@ -78,7 +78,7 @@ fn every_prefix_survives_a_new_append_with_zero_intermediate_pins() -> anyhow::R
             assert_eq!(t.to_vec_f32(), extended);
         }
         assert_eq!(saved.export()?[0].to_vec_f32(), expected);
-        assert_eq!(base.get().get("history")?.history().length, 0);
+        assert_eq!(base.get().get("history")?.history()?.length, 0);
     }
     assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())

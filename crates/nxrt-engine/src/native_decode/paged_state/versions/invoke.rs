@@ -299,8 +299,8 @@ mod tests {
         assert_eq!(left.live_page_counts()?, (0, 0));
         assert_eq!(right.live_page_counts()?, (0, 0));
         let fresh = a.run(head.reserve(base.version())?, &feeds)?;
-        assert_eq!(fresh.state.get().get("a")?.history().length, 1);
-        assert_eq!(fresh.state.get().get("b")?.history().length, 0);
+        assert_eq!(fresh.state.get().get("a")?.history()?.length, 1);
+        assert_eq!(fresh.state.get().get("b")?.history()?.length, 0);
         Ok(())
     }
 }

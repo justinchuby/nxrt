@@ -133,7 +133,7 @@ fn retained_versions_cross_sessions_and_branch_without_a_manifest() -> anyhow::R
     assert!(decode.row_provider().is_some());
     assert!(matches!(
         &decode.inputs()[0].kind,
-        InvocationType::State { domain, name, requirements, .. }
+        InvocationType::State { domain, name, requirements: nxrt_session::state::StateRequirements::Kv { constraints: requirements, .. } }
             if domain == "pkg.nxrt.state" && name == "KVCache" && requirements.heads == Some(1)
     ));
     assert_eq!(decode.outputs()[2].name, "next");
@@ -151,7 +151,7 @@ fn retained_versions_cross_sessions_and_branch_without_a_manifest() -> anyhow::R
     assert_eq!(a.tensor("context")?.to_vec_f32(), [2., 4., 2., 4.]);
     assert_eq!(b.tensor("context")?.to_vec_f32(), [4., 8., 4., 8.]);
     let child = step(&mut decode, b.state("next")?, 4.)?;
-    assert_eq!(child.state("next")?.history().length, 3);
+    assert_eq!(child.state("next")?.history()?.length, 3);
     assert_eq!(store.live_page_counts()?, (4, 1));
     let error = step(&mut decode, child.state("next")?, 9.).err().unwrap();
     assert!(error.to_string().contains("capacity"), "{error}");
@@ -205,7 +205,7 @@ fn read_only_requires_an_explicit_nonempty_compatible_input() -> anyhow::Result<
     let mut s = session(graph.clone(), cpu()?, &owner)?;
     let input = s.shared_state_input("kv_tensor_0")?;
     assert_eq!(
-        input.requirements().empty_history(),
+        input.kv_requirements()?.empty_history(),
         Err(KvEmptyError::NeedsRows)
     );
     let err = s.empty("kv_tensor_0").err().unwrap();
@@ -232,7 +232,7 @@ fn read_only_requires_an_explicit_nonempty_compatible_input() -> anyhow::Result<
         s.invoke(&[("q", &q), ("q", &q)], &[("kv_tensor_0", &value)])
             .is_err()
     );
-    assert_eq!(value.history().length, 2);
+    assert_eq!(value.history()?.length, 2);
 
     // An ONNX graph may return the original input as well as the read.
     let mut graph = graph;
@@ -280,15 +280,15 @@ fn readers_constrain_initialization_across_sessions() -> anyhow::Result<()> {
         Ok([k.clone(), k])
     };
     let shared = reader(6)?.intersect(reader(4)?)?;
-    assert_eq!(shared.requirements().query_heads_gcd.unwrap().get(), 2);
-    assert_eq!(shared.requirements().heads, None);
+    assert_eq!(shared.kv_requirements()?.query_heads_gcd.unwrap().get(), 2);
+    assert_eq!(shared.kv_requirements()?.heads, None);
     shared.initial("bank", pair(1)?)?;
     shared.initial("bank", pair(2)?)?;
     assert!(shared.initial("bank", pair(3)?).is_err());
     let single = shared.intersect(reader(5)?)?;
-    assert_eq!(single.requirements().heads, Some(1));
+    assert_eq!(single.kv_requirements()?.heads, Some(1));
     assert_eq!(
-        single.requirements().empty_history(),
+        single.kv_requirements()?.empty_history(),
         Err(KvEmptyError::NeedsRows)
     );
 
@@ -302,7 +302,7 @@ fn readers_constrain_initialization_across_sessions() -> anyhow::Result<()> {
         .unwrap();
     assert!(err.to_string().contains("KV heads 2"), "{err}");
     let valid = reader(4)?.intersect(producer.shared_state_input("kv_tensor_0")?)?;
-    assert_eq!(valid.empty()?.history().heads, 2);
+    assert_eq!(valid.empty()?.history()?.heads, 2);
     Ok(())
 }
 
@@ -381,7 +381,7 @@ fn one_graph_alternates_chunks_and_rows_and_keeps_each_version() -> anyhow::Resu
             assert!((actual - expected).abs() < 2e-5);
         }
         let next = result.state("next")?;
-        assert_eq!(past.history().length + t, next.history().length);
+        assert_eq!(past.history()?.length + t, next.history()?.length);
         past = next.clone();
         oracle = control.state("next")?.clone();
         for (a, b) in past.export()?.iter().zip(oracle.export()?) {
@@ -466,11 +466,11 @@ fn unknown_batch_requires_initial_facts_and_real_operand_shapes() -> anyhow::Res
     };
     let shared = s.shared_state_input("kv_tensor_0")?;
     assert_eq!(
-        shared.requirements().empty_history(),
+        shared.kv_requirements()?.empty_history(),
         Err(KvEmptyError::NeedsDimensions)
     );
     assert!(s.empty("kv_tensor_0").is_err());
-    assert_eq!(shared.empty_with(init)?.history(), init);
+    assert_eq!(shared.empty_with(init)?.history()?, init);
     assert!(
         shared
             .empty_with(nxrt_ir::state::KvHistory { length: 1, ..init })
@@ -493,7 +493,7 @@ fn unknown_batch_requires_initial_facts_and_real_operand_shapes() -> anyhow::Res
     );
     let out = s.invoke(&[("k", &k), ("v", &v)], &[("kv_tensor_0", &x)])?;
     assert_eq!(
-        out.state("next")?.history(),
+        out.state("next")?.history()?,
         nxrt_ir::state::KvHistory { length: 1, ..init }
     );
     Ok(())

@@ -141,7 +141,7 @@ slot_groups:
 - Workflow lowering orders each access on `state:<slot>`. A read advances the
   ordering token while the published state version stays unchanged.
   The tensor-only runner rejects opaque slots. Direct `ManagedComponents`
-  invocation supports native KV graphs and excludes workflow tensor state,
+  invocation supports native KV and fixed-bundle graphs. It excludes workflow tensor state,
   external effects, component caching, required retention, checkpoint and
   extension services.
 
@@ -192,6 +192,22 @@ declare each invoked component as `{kind: onnx, artifact: graphs/step.onnx}`.
 Use portable relative paths. Put a nonzero tensor seed in the workflow as
 a literal or require caller input. A KV slot with `initializer: required`
 accepts a history explicitly imported through `initial_kv`.
+
+For a [fixed tuple](../architecture/STATE_OPERATORS.md#fixed-tensor-bundles)
+that advances together, declare `value_type: {domain: pkg.nxrt.state, name: TensorBundle}`
+and `initializer: required`. The graph defines the ordered fields. Supply
+them once in that order and select one successor per writer.
+
+```rust
+let seed = program.initial_fields("carry", vec![("h", h), ("c", c)])?;
+let mut state = program.start(&[("carry", seed)])?;
+let output = program.run_tensors(&mut state, inputs)?;
+let copies = state.export_fields("carry")?;
+```
+
+A slot can span components with different port names. Each must agree on
+the schema, including field order. Use separate graph components for
+opaque KV and fixed tuples. Both can commit in the same workflow turn.
 
 See the [executable multi-session example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
 for two groups, a required prefix and a reader with a nonempty precondition.

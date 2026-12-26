@@ -89,13 +89,44 @@ and cross-component slot compatibility. A shared bundle requires an
 explicit seed. `NativeBundleGraph::new` retains the source and validated
 plan. Calling `lower()` explicitly expands each opaque port in place into
 ordered tensor ports and returns their IDs keyed by source version.
-Use that graph for tensor execution and export. This path currently
-requires a separate graph from opaque KV operations. Named invocation
-and managed execution below currently handle native KV only.
+For named calls, pass the original graph to `InvocationSession`. It checks
+the original ports and prepares the tensor projection for the configured
+providers. This implementation keeps fixed state in Host memory. Opaque
+KV and bundle operations still require separate graphs.
+
+```rust
+let owner = BundleOwner::new();
+let mut a = InvocationSession::new(graph, weights, providers, &[("prior", owner.clone())])?;
+let initial = a.initial_fields("prior", vec![("h", h), ("c", c), ("rng", stream)])?;
+let first = a.invoke(&[("x", &x)], &[("prior", &initial)])?;
+let next = first.state("next")?.clone();
+drop(a);
+// b bound "carry" with the same owner and the same ordered schema.
+let second = b.invoke(&[("x", &y)], &[("carry", &next)])?;
+let independent_copies = second.state("updated")?.export_fields()?;
+```
+
+Use `shared_state_input(name)?.bundle_spec()` to inspect the field names,
+dtypes and shapes. A new owner with the same schema cannot consume an old
+snapshot. Sharing the owner alone cannot override a schema mismatch.
+A clone pins one immutable version. Explicit export returns new writable
+Host tensors, including a copy of the stream. The caller chooses which
+version to consume next.
+
+A managed workflow declares a `TensorBundle` slot with `initializer: required`.
+Use `ManagedWorkflow::initial_fields` followed by `start`. A package creates a
+fresh owner per slot by default. Set `ManagedLoadOptions::owners` to the
+same owner used by a raw session for an explicit handoff. The engine entry
+point that requires empty initialization cannot start such a program.
+A single slot trajectory can include calls to KV and fixed-state graphs.
+For an earlier cut, retain each overwritten fixed value. A row prefix
+cannot restore it. A snapshot limit failure aborts the entire attempt.
+The [Native tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
+cover mixed rollback, a moved archive, branch isolation and owner rejection.
 
 ## Named invocation without a manifest
 
-A caller that owns the loop supplies one `KvOwner` per native input.
+For KV, a caller that owns the loop supplies one `KvOwner` per history input.
 Use the same authority for the same logical resource in compatible
 sessions. Giving two owners the same dimensions or the same allocator
 does not authorize handoff. Cloning an owner grants compatibility but
@@ -123,7 +154,7 @@ let [k, v] = b.state("next")?.export()?;
 
 Use `inputs()` and `outputs()` to inspect original names and types. For
 KVCache, inspect the qualified opaque type, caller limit and inferred
-logical dimensions. Inspect `requirements.empty_history()` before allocating.
+logical dimensions. Inspect `constraints.empty_history()` on `StateRequirements::Kv` before allocating.
 
 | Result | Action |
 |---|---|
@@ -132,7 +163,7 @@ logical dimensions. Inspect `requirements.empty_history()` before allocating.
 | `Err(KvEmptyError::NeedsRows)` | An operation reads the original input. Supply a nonempty history, even when some dimensions are unknown. |
 
 For shared inputs, call `shared_state_input` on each session and combine
-them with `intersect`. Inspect the resulting `requirements()` before importing
+them with `intersect`. Inspect the resulting `kv_requirements()?` before importing
 one value. KV heads must divide every known query head count. Readers
 with six and four heads permit one or two KV heads. Adding a reader with
 five heads forces one. Dynamic query counts are checked on each call.
@@ -438,7 +469,7 @@ let output = program.run_tensors(&mut state, inputs)?;
 let [keys, values] = state.export_kv("left")?; // independent Host copies
 ```
 
-For a required slot use `program.initial_kv("left", [k, v])?` and pass
+For a required KV slot use `program.initial_kv("left", [k, v])?` and pass
 `&[("left", initial)]` to `start`. All consumers constrain the import.
 Changing owners requires a new import. No provider handle appears on disk.
 
@@ -1185,6 +1216,7 @@ use the typed graph input and functional operations below.
 
 |Mobius operation|What crosses the call boundary|What a reader can recover|
 |---|---|---|
+|`StateBundle::read`, `StateBundle::replace`|One fixed tuple, including mixed dtypes|Keep a complete version per retained invocation.|
 |`KvState::append`, `KvState::attention`|One opaque version and optional mask|Keep the input or any successor. A reader returns only its context.|
 |`kv_append`, `kv_attention`|K and V, plus caller-provided visibility when needed|An append preserves the old prefix. Indexed writes require their own positions and valid lengths.|
 |`linear_attention`|One matrix [B,Hv,Dk,Dv]|With trajectory enabled, cut k>0 uses entry k−1. Cut zero uses the input. Otherwise replay from a retained checkpoint.|

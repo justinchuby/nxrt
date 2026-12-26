@@ -3,7 +3,7 @@ use super::*;
 use nxrt_loader::{OnnxLoadLimits, PackageGraphs};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_model_io::PipelineAssets;
-use nxrt_session::{ExecutionProviderOrder, state::KvOwner};
+use nxrt_session::{ExecutionProviderOrder, state::StateOwner};
 use std::path::Path;
 
 /// Runtime choices for an immutable package. No provider, cache layout or
@@ -17,7 +17,7 @@ pub struct ManagedLoadOptions {
     /// Default maximum logical history for independently owned dense slots.
     pub capacity: NonZeroUsize,
     /// Explicit owner overrides, keyed by logical slot across all components.
-    pub owners: BTreeMap<String, KvOwner>,
+    pub owners: BTreeMap<String, StateOwner>,
 }
 
 impl ManagedLoadOptions {
@@ -305,11 +305,16 @@ impl ManagedWorkflow {
         let slots = compiled.state_plan().opaque_slots();
         let mut owners = BTreeMap::new();
         for group in slots.groups().values() {
-            for id in group.binding.slots.keys() {
-                let owner = options
-                    .owners
-                    .remove(id)
-                    .unwrap_or_else(|| KvOwner::dense(options.capacity));
+            for (id, slot) in &group.binding.slots {
+                let owner = match options.owners.remove(id) {
+                    Some(owner) => owner,
+                    None => StateOwner::host(
+                        &slot.value_type.domain,
+                        &slot.value_type.name,
+                        options.capacity,
+                    )
+                    .with_context(|| format!("resolve state owner for slot {id:?}"))?,
+                };
                 owners.insert(id.as_str(), owner);
             }
         }

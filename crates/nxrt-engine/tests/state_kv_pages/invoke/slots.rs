@@ -126,7 +126,7 @@ fn partial_import_and_cancel_cannot_publish_any_slot() -> anyhow::Result<()> {
         assert_eq!(store.live_page_counts()?, (0, 0));
         assert_eq!(head.version()?, *base.version());
         for name in ["first", "second"] {
-            assert_eq!(head.pin()?.get().get(name)?.history().length, 0);
+            assert_eq!(head.pin()?.get().get(name)?.history()?.length, 0);
         }
         if !limited {
             let pending = p.stage(head.reserve(base.version())?, &[("x", &x)])?;
@@ -140,7 +140,7 @@ fn partial_import_and_cancel_cannot_publish_any_slot() -> anyhow::Result<()> {
                 Err(StateConflict::Stale { .. })
             ));
             for name in ["first", "second"] {
-                assert_eq!(output.state.get().get(name)?.history().length, 1);
+                assert_eq!(output.state.get().get(name)?.history()?.length, 1);
             }
             let new = head.reserve(output.state.version())?.restore(&base)?;
             assert_eq!(new.epoch(), 2);
@@ -187,8 +187,8 @@ fn renamed_ports_handoff_read_and_fork_at_one_committed_cut() -> anyhow::Result<
     let committed = pending.publish()?;
     assert_eq!(committed.outputs["context"].to_vec_f32(), [2., 3., 2., 3.]);
     let current = &committed.state;
-    assert_eq!(current.get().get("first")?.history().length, 2);
-    assert_eq!(current.get().get("second")?.history().length, 1);
+    assert_eq!(current.get().get("first")?.history()?.length, 2);
+    assert_eq!(current.get().get("second")?.history()?.length, 1);
     let read = reader.read(current, &[("query", &q)])?;
     assert_eq!(read.outputs["result"].to_vec_f32(), [2., 3., 2., 3.]);
     assert!(
@@ -206,7 +206,7 @@ fn renamed_ports_handoff_read_and_fork_at_one_committed_cut() -> anyhow::Result<
         &[("q", &q), ("q2", &q), ("k", &x), ("v", &x)],
     )?;
     assert_eq!(other.outputs["context"].to_vec_f32(), [1., 2., 1., 2.]);
-    assert_eq!(old.get().get("first")?.history().length, 1);
+    assert_eq!(old.get().get("first")?.history()?.length, 1);
     assert_eq!(
         current.get().get("first")?.export()?[1].to_vec_f32(),
         [1., 2., 3., 4.]
