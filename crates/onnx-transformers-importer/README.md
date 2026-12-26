@@ -703,6 +703,11 @@ spatial axes. The graph reads channel 0, returns `score_map` after
 dustbin softmax and pixel shuffle, and returns the coarse
 `descriptor_map` normalized along channels. NMS and sparse descriptor
 sampling are not part of this route.
+`import_superpoint_checkpoint` applies the source NMS, score and border
+filters, and keypoint cap, then samples and renormalizes the descriptors.
+It accepts one prepared image per call. `keypoints` are relative `(x, y)`
+coordinates; `scores`, `descriptors`, and Int32 `mask` use the same dynamic
+point axis. An image with no retained keypoints returns zero-length axes.
 
 `import_uvdoc_checkpoint` imports the UVDoc document rectification grid
 from original Float32 checkpoint tensors. Feed prepared Float32 NCHW

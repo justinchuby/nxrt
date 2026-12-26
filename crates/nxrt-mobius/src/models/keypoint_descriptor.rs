@@ -9,6 +9,8 @@ use crate::{
 use nxrt_ir::{Attribute, DataType, Graph};
 use std::collections::BTreeMap;
 
+mod sparse;
+pub use sparse::SparseImageDescriptors;
 pub struct DenseImageDescriptors {
     pub stages: Vec<[SpatialProjection; 2]>,
     pub scores: [SpatialProjection; 2],
@@ -46,16 +48,7 @@ impl DenseImageDescriptors {
     }
 
     pub(super) fn forward(&self, op: &mut OpBuilder<'_>, pixels: &Value) -> Result<(Value, Value)> {
-        let cell = self
-            .stages
-            .len()
-            .checked_sub(1)
-            .and_then(|downs| u32::try_from(downs).ok())
-            .and_then(|downs| 1usize.checked_shl(downs))
-            .filter(|&cell| cell > 1)
-            .ok_or_else(|| {
-                invalid("need at least one downsampling stage and representable cell geometry")
-            })?;
+        let cell = self.cell()?;
         let gray = op.onnx(
             "Gather",
             &[pixels.into(), Input::Ints(&[0])],
@@ -108,10 +101,26 @@ impl DenseImageDescriptors {
             ],
         )?;
         let (descriptor, _) = self.pair(op, &x, channels, &self.descriptors)?;
-        let length = op.onnx("ReduceL2", &[(&descriptor).into(), Input::Ints(&[1])], &[])?;
-        let length = op.onnx("Max", &[(&length).into(), Input::F32(1e-12)], &[])?;
-        Ok((score, op.div(&descriptor, &length)?))
+        Ok((score, normalize(op, &descriptor)?))
     }
+
+    fn cell(&self) -> Result<usize> {
+        self.stages
+            .len()
+            .checked_sub(1)
+            .and_then(|downs| u32::try_from(downs).ok())
+            .and_then(|downs| 1usize.checked_shl(downs))
+            .filter(|&cell| cell > 1)
+            .ok_or_else(|| {
+                invalid("need at least one downsampling stage and representable cell geometry")
+            })
+    }
+}
+
+fn normalize(op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
+    let length = op.onnx("ReduceL2", &[x.into(), Input::Ints(&[1])], &[])?;
+    let length = op.onnx("Max", &[(&length).into(), Input::F32(1e-12)], &[])?;
+    op.div(x, &length)
 }
 
 fn invalid(message: &str) -> MobiusError {
