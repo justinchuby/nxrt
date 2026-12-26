@@ -41,6 +41,23 @@ impl ValueMemoryEncoder {
     /// Accept stacked Float32 mel frames and a binary Int64 valid-frame mask.
     /// Every row requires at least one valid frame.
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        self.build_audio(None, limits)
+    }
+
+    /// Encode and adapt mel rows in one graph without materializing an
+    /// intermediate host tensor. The raw encoder output remains available.
+    pub fn build_with_adaptor(&self, adaptor: &AudioAdaptor<'_>, limits: Limits) -> Result<Graph> {
+        if adaptor.stack.dtype != self.dtype
+            || adaptor.projection[0].input_width() != self.hidden_width.get()
+        {
+            return Err(MobiusError::InvalidArgument(
+                "audio adaptor input width and dtype must match the encoder output".into(),
+            ));
+        }
+        self.build_audio(Some(adaptor), limits)
+    }
+
+    fn build_audio(&self, adaptor: Option<&AudioAdaptor<'_>>, limits: Limits) -> Result<Graph> {
         let input = self.input_width.get();
         let hidden = self.hidden_width.get();
         let Ok(input_i) = i64::try_from(input) else {
@@ -99,7 +116,13 @@ impl ValueMemoryEncoder {
         let x = round(op, x)?;
         let x = self.forward_layers(op, x, &mask)?;
         let x = op.cast(&x, self.dtype)?;
+        let embeds = adaptor
+            .map(|a| op.with_scope("adaptor", |op| a.forward(op, &x, &mask)))
+            .transpose()?;
         graph.output("last_hidden_state", &x)?;
+        if let Some(embeds) = embeds {
+            graph.output("audio_embeds", &embeds)?;
+        }
         graph.finish()
     }
 
@@ -227,53 +250,59 @@ impl ValueMemoryEncoder {
     }
 }
 
-/// Project and refine already encoded audio rows, then pack valid frames in
-/// batch-major/time-major order. This path adds neither positions nor FSMN.
-pub fn build_audio_adaptor(
-    stack: &ValueMemoryEncoder,
-    projection: [&Linear; 2],
-    activation: Activation,
-    limits: Limits,
-) -> Result<Graph> {
-    let [up, down] = projection;
-    let dtype = stack.dtype;
-    if up.output_width() != down.input_width()
-        || down.output_width() != stack.input_width.get()
-        || stack.input_width != stack.hidden_width
-        || stack.layers.is_empty()
-        || stack
-            .layers
-            .iter()
-            .any(|layer| layer.temporal_filter.is_some())
-        || !matches!(dtype, F32 | DataType::BFloat16)
-    {
-        return Err(MobiusError::InvalidArgument(
+pub struct AudioAdaptor<'a> {
+    pub stack: &'a ValueMemoryEncoder,
+    pub projection: [&'a Linear; 2],
+    pub activation: Activation,
+}
+
+impl AudioAdaptor<'_> {
+    /// Project and refine encoded rows, then pack valid frames in batch/time order.
+    pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let frames = graph.symbol("frames")?;
+        let x = graph.input(
+            "audio_hidden_states",
+            self.stack.dtype,
+            vec![batch, frames, self.projection[0].input_width().into()],
+        )?;
+        let mask = graph.input("input_features_mask", DataType::Int64, vec![batch, frames])?;
+        let x = self.forward(&mut graph.ops(), &x, &mask)?;
+        graph.output("audio_embeds", &x)?;
+        graph.finish()
+    }
+
+    fn forward(&self, op: &mut OpBuilder<'_>, input: &Value, mask: &Value) -> Result<Value> {
+        let [up, down] = self.projection;
+        let stack = self.stack;
+        let dtype = stack.dtype;
+        if up.output_width() != down.input_width()
+            || down.output_width() != stack.input_width.get()
+            || stack.input_width != stack.hidden_width
+            || stack.layers.is_empty()
+            || stack
+                .layers
+                .iter()
+                .any(|layer| layer.temporal_filter.is_some())
+            || !matches!(dtype, F32 | DataType::BFloat16)
+        {
+            return Err(MobiusError::InvalidArgument(
             "audio adaptor requires matching affine widths and a nonempty attention-only frame stack".into(),
         ));
+        }
+        let x = op.cast(input, F32)?;
+        let x = up.forward(op, x)?;
+        let x = round_source(op, x, dtype)?;
+        let x = self.activation.forward(op, x)?;
+        let x = round_source(op, x, dtype)?;
+        let x = down.forward(op, x)?;
+        let x = round_source(op, x, dtype)?;
+        let x = stack.forward_layers(op, x, mask)?;
+        let x = op.cast(&x, dtype)?;
+        let keep = op.onnx("Equal", &[mask.into(), 1i64.into()], &[])?;
+        let indices = op.unary("NonZero", &keep)?;
+        let indices = op.transpose(&indices, &[1, 0])?;
+        op.onnx("GatherND", &[(&x).into(), (&indices).into()], &[])
     }
-    let mut graph = GraphBuilder::new(limits);
-    let batch = graph.symbol("batch")?;
-    let frames = graph.symbol("frames")?;
-    let x = graph.input(
-        "audio_hidden_states",
-        dtype,
-        vec![batch, frames, up.input_width().into()],
-    )?;
-    let mask = graph.input("input_features_mask", DataType::Int64, vec![batch, frames])?;
-    let op = &mut graph.ops();
-    let x = op.cast(&x, F32)?;
-    let x = up.forward(op, x)?;
-    let x = round_source(op, x, dtype)?;
-    let x = activation.forward(op, x)?;
-    let x = round_source(op, x, dtype)?;
-    let x = down.forward(op, x)?;
-    let x = round_source(op, x, dtype)?;
-    let x = stack.forward_layers(op, x, &mask)?;
-    let x = op.cast(&x, dtype)?;
-    let keep = op.onnx("Equal", &[(&mask).into(), 1i64.into()], &[])?;
-    let indices = op.unary("NonZero", &keep)?;
-    let indices = op.transpose(&indices, &[1, 0])?;
-    let x = op.onnx("GatherND", &[(&x).into(), (&indices).into()], &[])?;
-    graph.output("audio_embeds", &x)?;
-    graph.finish()
 }
