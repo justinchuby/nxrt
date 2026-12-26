@@ -1,0 +1,175 @@
+use super::{Config, tower::TowerConfig};
+use crate::{
+    ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
+    open_checkpoint_weights, vision::vision_config,
+};
+use anyhow::{Context, Result, ensure};
+use nxrt_ir::{DataType, Graph};
+use nxrt_loader::WeightStore;
+use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+use nxrt_mobius::models::spatial_feature_pyramid::{
+    self, PyramidConvolution, PyramidLevel, PyramidScale,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{path::Path, sync::Arc};
+
+#[derive(Deserialize)]
+struct Profile {
+    backbone_config: Option<Value>,
+    fpn_hidden_size: Option<usize>,
+    scale_factors: Option<Vec<f32>>,
+}
+
+pub struct ImportedSam3Vision {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub image_shape: [usize; 3],
+}
+
+/// Import the Float32 SAM3 ViT and feature pyramid from a standalone vision
+/// or full image checkpoint. Detection and segmentation heads are not loaded.
+pub fn import_sam3_vision_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3Vision> {
+    let bytes = vision_config(directory, options)?;
+    let root: Value =
+        serde_json::from_slice(&bytes).context("read SAM3 vision checkpoint config")?;
+    let (config, namespace) = match root["model_type"].as_str() {
+        Some("sam3_vision_model") => (root, ""),
+        Some("sam3") => {
+            check_config(&root, "sam3", "Sam3Model")?;
+            (nested(&root, "vision_config"), "vision_encoder.")
+        }
+        other => anyhow::bail!(
+            "model_type={other:?} does not provide a supported SAM3 vision pyramid; use a built-in Sam3VisionModel or Sam3Model checkpoint"
+        ),
+    };
+    check_config(&config, "sam3_vision_model", "Sam3VisionModel")?;
+    let profile: Profile =
+        serde_json::from_value(config).context("read SAM3 vision pyramid geometry")?;
+    let backbone = profile
+        .backbone_config
+        .unwrap_or_else(|| serde_json::json!({}));
+    check_config(&backbone, "sam3_vit_model", "Sam3ViTModel")?;
+    let config: Config =
+        serde_json::from_value(backbone.clone()).context("read SAM3 ViT patch geometry")?;
+    let c: TowerConfig =
+        serde_json::from_value(backbone).context("read SAM3 ViT attention geometry")?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let tower = c.bind(&config, &source, &format!("{namespace}backbone."))?;
+    let width = profile.fpn_hidden_size.unwrap_or(256);
+    ensure!(
+        width > 0 && width.is_multiple_of(4),
+        "SAM3 vision fpn_hidden_size={width} must be positive and divisible by four"
+    );
+    let hidden = config.hidden_size.map_or(1024, std::num::NonZeroUsize::get);
+    let scales = profile
+        .scale_factors
+        .unwrap_or_else(|| vec![4., 2., 1., 0.5]);
+    ensure!(
+        !scales.is_empty(),
+        "SAM3 vision scale_factors must include at least one pyramid scale"
+    );
+    let neck = format!("{namespace}neck.");
+    let mut roles = Roles::in_namespace(
+        &source,
+        &neck,
+        "fpn_layers.0.proj1.weight",
+        Some(DataType::Float32),
+    )?;
+    let levels = scales.into_iter().enumerate().map(|(i, scale)| {
+        let stem = format!("fpn_layers.{i}");
+        let (scale, intermediate) = match scale {
+            0.5 => (PyramidScale::Half, hidden),
+            1. => (PyramidScale::Identity, hidden),
+            2. | 4. => {
+                ensure!(hidden >= scale as usize, "SAM3 vision scale {scale} requires hidden_size at least {scale}; got {hidden}");
+                let first = convolution(&mut roles, &format!("{stem}.scale_layers.0"), [hidden, hidden / 2, 2, 2], hidden / 2)?;
+                if scale == 2. {
+                    (PyramidScale::Double(first), hidden / 2)
+                } else {
+                    let second = convolution(&mut roles, &format!("{stem}.scale_layers.2"), [hidden / 2, hidden / 4, 2, 2], hidden / 4)?;
+                    (PyramidScale::Quadruple(Box::new([first, second])), hidden / 4)
+                }
+            }
+            other => anyhow::bail!("SAM3 vision scale_factors[{i}]={other} is unsupported; use 0.5, 1, 2, or 4"),
+        };
+        Ok(PyramidLevel {
+            scale,
+            projection: [
+                convolution(&mut roles, &format!("{stem}.proj1"), [width, intermediate, 1, 1], width)?,
+                convolution(&mut roles, &format!("{stem}.proj2"), [width, width, 3, 3], width)?,
+            ],
+        })
+    }).collect::<Result<Vec<_>>>()?;
+    if let Some(role) = roles.source.keys().next() {
+        anyhow::bail!(
+            "unexpected SAM3 vision tensor {neck}{role}; restore the weights matching the pyramid configuration"
+        );
+    }
+    let graph = spatial_feature_pyramid::build(&tower, &levels, width, options.graph_limits)
+        .context("build the SAM3 vision feature pyramid")?;
+    let (artifact, weights) = bind_component(
+        "sam3_vision",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSam3Vision {
+        graph: artifact.into_parts().0,
+        weights,
+        image_shape: tower.stem.image,
+    })
+}
+
+fn nested(config: &Value, name: &str) -> Value {
+    config
+        .get(name)
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn check_config(config: &Value, model_type: &str, architecture: &str) -> Result<()> {
+    ensure!(
+        config.is_object()
+            && config["auto_map"].is_null()
+            && (config["model_type"].is_null()
+                || config["model_type"].as_str() == Some(model_type))
+            && (config["architectures"].is_null()
+                || config["architectures"].as_array().is_some_and(
+                    |a| matches!(a.as_slice(), [name] if name.as_str() == Some(architecture))
+                )),
+        "SAM3 vision requires a built-in {architecture} configuration (model_type={model_type}) without custom code"
+    );
+    let read_dtype = |key| -> Result<Option<&str>> {
+        let value = &config[key];
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(value.as_str().with_context(|| {
+            format!("SAM3 {architecture} {key} must be a dtype string")
+        })?))
+    };
+    let dtype = declared_dtype(read_dtype("dtype")?, read_dtype("torch_dtype")?)?;
+    ensure!(
+        dtype.is_none_or(|d| d == DataType::Float32),
+        "SAM3 vision does not support {dtype:?}; supply original Float32 weights"
+    );
+    Ok(())
+}
+
+fn convolution(
+    roles: &mut Roles<'_>,
+    name: &str,
+    shape: [usize; 4],
+    out: usize,
+) -> Result<PyramidConvolution> {
+    Ok(PyramidConvolution {
+        weight: roles.take_parameter(&format!("{name}.weight"), &shape)?,
+        bias: roles.take_parameter(&format!("{name}.bias"), &[out])?,
+    })
+}

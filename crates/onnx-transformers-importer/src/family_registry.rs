@@ -110,6 +110,8 @@ impl FamilyRegistration {
 
 pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     crate::vision::sam3::VIT,
+    crate::vision::sam3::VISION,
+    crate::vision::sam3::IMAGE,
     crate::moonshine_streaming::MODEL,
     crate::moonshine_streaming::ENCODER,
     crate::lxmert::REGISTRATION,

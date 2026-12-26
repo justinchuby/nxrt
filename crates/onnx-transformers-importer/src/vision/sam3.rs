@@ -11,11 +11,17 @@ use nxrt_mobius::models::tiled_patch_stem::TiledPatchStem;
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
+mod pyramid;
 mod tower;
+pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
 pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};
 
 pub(crate) const VIT: FamilyRegistration =
     FamilyRegistration::new("sam3_vit_model").with_explicit_component("import_sam3_vit_checkpoint");
+pub(crate) const VISION: FamilyRegistration = FamilyRegistration::new("sam3_vision_model")
+    .with_explicit_component("import_sam3_vision_checkpoint");
+pub(crate) const IMAGE: FamilyRegistration =
+    FamilyRegistration::new("sam3").with_explicit_component("import_sam3_vision_checkpoint");
 
 #[derive(Deserialize)]
 struct Config {
@@ -46,7 +52,7 @@ pub fn import_sam3_vit_patch_stem_checkpoint(
 ) -> Result<ImportedSam3VitPatchStem> {
     let (config, _) = read_config(directory, options)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let builder = config.bind_stem(&source)?;
+    let builder = config.bind_stem(&source, "")?;
     let image_shape = builder.image;
     let [_, h, w] = image_shape;
     let p = builder.patch.get();
@@ -91,7 +97,7 @@ fn read_config(directory: &Path, options: ImportOptions) -> Result<(Config, Vec<
 }
 
 impl Config {
-    fn bind_stem(&self, source: &AdmittedSafeTensors) -> Result<TiledPatchStem> {
+    fn bind_stem(&self, source: &AdmittedSafeTensors, namespace: &str) -> Result<TiledPatchStem> {
         let [h, w] = match self.image_size.as_ref() {
             None => [1008; 2],
             Some(Size::Scalar(n)) => [*n; 2],
@@ -117,9 +123,10 @@ impl Config {
                     .all(|n| i64::try_from(n).is_ok()),
             "SAM3 ViT image {h}x{w}, patch {p}, and channel widths must yield a positive Int64 patch grid"
         );
+        let embeddings = format!("{namespace}embeddings.");
         let mut roles = Roles::in_namespace(
             source,
-            "embeddings.",
+            &embeddings,
             "patch_embeddings.projection.weight",
             Some(DataType::Float32),
         )?;

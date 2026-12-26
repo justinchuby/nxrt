@@ -1,11 +1,10 @@
 use super::*;
 use onnx_transformers_importer::{
-    import_sam3_vit_checkpoint, import_sam3_vit_patch_stem_checkpoint,
+    import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
+    import_sam3_vit_patch_stem_checkpoint,
 };
 
-#[test]
-fn sam3_tower_pads_normalized_windows_and_restores_raster_order() {
-    let root = tempfile::tempdir().unwrap();
+fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {
     let cfg = json!({"model_type":"sam3_vit_model","image_size":3,"patch_size":1,
         "pretrain_image_size":3,"num_channels":1,"hidden_size":4,
         "num_hidden_layers":1,"num_attention_heads":1,"intermediate_size":4,
@@ -44,6 +43,39 @@ fn sam3_tower_pads_normalized_windows_and_restores_raster_order() {
         add(&format!("layers.0.{role}.weight"), &[4, 4], &values);
         add(&format!("layers.0.{role}.bias"), &[4], &[0.; 4]);
     }
+    (cfg, tensors)
+}
+
+#[test]
+fn sam3_vision_rejects_custom_nested_backbone_before_reading_weights() {
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type": "sam3_vision_model",
+        "backbone_config": {
+            "model_type": "sam3_vit_model",
+            "auto_map": {"AutoModel": "custom.CustomBackbone"}
+        }
+    });
+    fs::write(root.path().join("config.json"), config.to_string()).unwrap();
+    let error = import_sam3_vision_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .err()
+    .expect("custom nested SAM3 backbone must not be imported");
+    assert!(
+        error
+            .to_string()
+            .contains("built-in Sam3ViTModel configuration"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn sam3_tower_pads_normalized_windows_and_restores_raster_order() {
+    let root = tempfile::tempdir().unwrap();
+    let (cfg, tensors) = windowed_tower();
     write_checkpoint(root.path(), &cfg, &tensors, true);
     let model = import_sam3_vit_checkpoint(
         root.path(),
@@ -87,6 +119,130 @@ fn sam3_tower_pads_normalized_windows_and_restores_raster_order() {
         &expected,
         "SAM3 local padding and residual",
     );
+}
+
+#[test]
+fn sam3_parent_vision_projects_all_four_scales_and_positions() {
+    let root = tempfile::tempdir().unwrap();
+    let (backbone, mut tensors) = windowed_tower();
+    for weight in &mut tensors {
+        weight.name = format!("vision_encoder.backbone.{}", weight.name);
+    }
+    let mut add = |key: String, shape: &[usize], data: &[f32]| {
+        tensors.push(SourceTensor {
+            name: format!("vision_encoder.neck.{key}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    for (i, intermediate) in [1, 2, 4, 4].into_iter().enumerate() {
+        let stem = format!("fpn_layers.{i}");
+        if i < 2 {
+            let mut w = [0.; 32];
+            w[..4].fill(1.);
+            add(format!("{stem}.scale_layers.0.weight"), &[4, 2, 2, 2], &w);
+            add(format!("{stem}.scale_layers.0.bias"), &[2], &[0.; 2]);
+            if i == 0 {
+                add(
+                    format!("{stem}.scale_layers.2.weight"),
+                    &[2, 1, 2, 2],
+                    &[1., 1., 1., 1., 0., 0., 0., 0.],
+                );
+                add(format!("{stem}.scale_layers.2.bias"), &[1], &[0.]);
+            }
+        }
+        let mut w = vec![0.; 4 * intermediate];
+        w[0] = 1.;
+        add(format!("{stem}.proj1.weight"), &[4, intermediate, 1, 1], &w);
+        add(format!("{stem}.proj1.bias"), &[4], &[0.; 4]);
+        let mut w = [0.; 144];
+        w[4] = 1.;
+        add(format!("{stem}.proj2.weight"), &[4, 4, 3, 3], &w);
+        add(format!("{stem}.proj2.bias"), &[4], &[0.; 4]);
+    }
+    let cfg = json!({"model_type":"sam3","architectures":["Sam3Model"],"vision_config":{
+        "model_type":"sam3_vision_model","backbone_config":backbone,"fpn_hidden_size":4,
+        "scale_factors":[4., 2., 1., 0.5]}});
+    let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_vision_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let key = "vision_encoder.neck.fpn_layers.0.scale_layers.2.weight";
+    let weight = m.weights.named_initializer(key).unwrap();
+    let WeightRef::External { path, offset, .. } = weight.weight() else {
+        panic!("expected original neck range")
+    };
+    assert_eq!((path, *offset), (&windows[key].0, windows[key].1));
+    let input = Tensor::from_f32(
+        &[2, 1, 3, 3],
+        &[
+            1., 2., 3., 4., 5., 6., 7., 8., 9., -1., -2., -3., -4., -5., -6., -7., -8., -9.,
+        ],
+    )
+    .unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[("pixel_values", &input)])
+        .unwrap();
+    assert_eq!(out.len(), 9);
+    let hidden = out[0].to_vec_f32();
+    for (i, side) in [12, 6, 3, 1].into_iter().enumerate() {
+        let feature = &out[1 + 2 * i];
+        let positions = &out[2 + 2 * i];
+        assert_eq!(feature.shape, [2, 4, side, side]);
+        assert_eq!(positions.shape, feature.shape);
+        let values = feature.to_vec_f32();
+        let pos = positions.to_vec_f32();
+        for b in 0..2 {
+            let raster = |r, c| hidden[36 * b + 4 * (3 * r + c)];
+            for r in 0..side {
+                for c in 0..side {
+                    let expected = match i {
+                        // A high-accuracy GELU approximation at the fixture's limited logits.
+                        0 => {
+                            let x: f32 = raster(r / 4, c / 4);
+                            let a = x.abs() / std::f32::consts::SQRT_2;
+                            let t = (1. + 0.3275911 * a).recip();
+                            let erf = 1.
+                                - ((((1.0614054 * t - 1.453152) * t + 1.4214138) * t - 0.28449672)
+                                    * t
+                                    + 0.2548296)
+                                    * t
+                                    * (-a * a).exp();
+                            x * 0.5 * (1. + erf.copysign(x))
+                        }
+                        1 => raster(r / 2, c / 2),
+                        2 => raster(r, c),
+                        _ => [raster(0, 0), raster(0, 1), raster(1, 0), raster(1, 1)]
+                            .into_iter()
+                            .fold(f32::NEG_INFINITY, f32::max),
+                    };
+                    let index = 4 * b * side * side + r * side + c;
+                    near(&[values[index]], &[expected], "SAM3 scale feature");
+                    let phase =
+                        |p: usize| (p + 1) as f32 / (side as f32 + 1e-6) * std::f32::consts::TAU;
+                    for (ch, v) in [
+                        phase(r).sin(),
+                        phase(r).cos(),
+                        phase(c).sin(),
+                        phase(c).cos(),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        near(
+                            &[pos[index + ch * side * side]],
+                            &[v],
+                            "SAM3 normalized y/x positions",
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

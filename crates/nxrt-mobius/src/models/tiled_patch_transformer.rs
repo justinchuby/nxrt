@@ -97,8 +97,26 @@ impl Grid {
 
 impl TiledPatchTransformer {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
-        let heads = self.heads.get();
+        let mut graph = GraphBuilder::new(limits);
+        let pixels = self.input(&mut graph)?;
+        let x = self.forward(&mut graph.ops(), &pixels)?;
+        graph.output("last_hidden_state", &x)?;
+        graph.finish()
+    }
+
+    pub(super) fn input(&self, graph: &mut GraphBuilder) -> Result<Value> {
         let [channels, h, w] = self.stem.image;
+        let batch = graph.symbol("batch")?;
+        graph.input(
+            "pixel_values",
+            DataType::Float32,
+            vec![batch, channels.into(), h.into(), w.into()],
+        )
+    }
+
+    pub(super) fn forward(&self, op: &mut OpBuilder<'_>, pixels: &Value) -> Result<Value> {
+        let heads = self.heads.get();
+        let [_, h, w] = self.stem.image;
         let [hidden, _, _, _] = *self.stem.weight.binding().logical_shape.as_slice() else {
             return Err(invalid("expected a rank-four patch kernel"));
         };
@@ -133,16 +151,8 @@ impl TiledPatchTransformer {
             window: side as i64,
             groups: groups.map(|n| n as i64),
         };
-        let mut graph = GraphBuilder::new(limits);
-        let batch = graph.symbol("batch")?;
-        let pixels = graph.input(
-            "pixel_values",
-            DataType::Float32,
-            vec![batch, channels.into(), h.into(), w.into()],
-        )?;
-        let mut op = graph.ops();
-        let patches = self.stem.forward(&mut op, &pixels)?;
-        let mut x = self.input_norm.forward(&mut op, patches)?;
+        let patches = self.stem.forward(op, pixels)?;
+        let mut x = self.input_norm.forward(op, patches)?;
         let mut global = None;
         let mut local = None;
         for (i, block) in self.blocks.iter().enumerate() {
@@ -152,14 +162,7 @@ impl TiledPatchTransformer {
                 (&mut global, gh, gw, side as f32 / gw as f32)
             };
             if slot.is_none() {
-                *slot = Some(axial_tables(
-                    &mut op,
-                    [height, width],
-                    d,
-                    self.theta,
-                    scale,
-                    limits.max_inline_bytes,
-                )?);
+                *slot = Some(axial_tables(op, [height, width], d, self.theta, scale)?);
             }
             let [cos, sin] = slot.as_ref().expect("phase tables initialized");
             x = op.with_scope(format!("layers/{i}"), |op| {
@@ -217,8 +220,7 @@ impl TiledPatchTransformer {
                 op.add(&x, &z)
             })?;
         }
-        graph.output("last_hidden_state", &x)?;
-        graph.finish()
+        Ok(x)
     }
 }
 
@@ -228,24 +230,21 @@ fn axial_tables(
     d: usize,
     theta: f32,
     scale: f32,
-    budget: usize,
 ) -> Result<[Value; 2]> {
     let rows = h * w;
     let bins = d / 4;
-    if rows
+    let bytes = rows
         .checked_mul(d)
         .and_then(|n| n.checked_mul(4))
-        .is_none_or(|n| n > budget)
-    {
-        return Err(invalid(
-            "rotary phase tables exceed the inline constant limit",
-        ));
-    }
+        .ok_or_else(|| {
+            invalid("rotary phase table size overflows; reduce the grid or head width")
+        })?;
+    op.check_inline_budget(bytes)?;
     let frequencies = (0..bins)
         .map(|i| theta.powf(-(i as f32) / (bins as f32)))
         .collect::<Vec<_>>();
-    let mut cos = Vec::with_capacity(rows * d * 2);
-    let mut sin = Vec::with_capacity(rows * d * 2);
+    let mut cos = Vec::with_capacity(bytes / 2);
+    let mut sin = Vec::with_capacity(bytes / 2);
     for y in 0..h {
         for x in 0..w {
             for index in [x, y] {
