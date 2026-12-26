@@ -3268,18 +3268,22 @@ separate from the synchronous Rust EP row callback.
 
 The contract covers one FP32 layer, a fixed total query count and
 independent output readers. Use `stage` for one position per lineage or
-`stage_chunks` for different counts. All readers share the compiled scale
-and softcap. Use `InvocationSession` if those attributes differ.
+`stage_chunks` for different counts. Each reader owns its window, scale
+and softcap. Each flattened query sees the prefix ending at that token,
+so a right bound cannot exclude any additional keys.
 
-Each flattened query sees the prefix ending at that token. When no reader
-takes a mask and all agree on the left extent, the adapter supplies ONNX
-`nonpad_kv_seqlen` as one INT64 per query. Right bounds cannot exclude any
-additional keys. Persistent bindings upload this vector once per batch.
-For head-shared Boolean masks or different windows, each reader gets a Boolean row
-intersected with its own bounds and live prefix. Drift can index the
-replica pages directly with either representation. The replica compiler
-declines head-specific visibility and score biases before reserving
-storage. Use `InvocationSession` for those readers.
+All readers without explicit masks share ONNX `nonpad_kv_seqlen`, one
+INT64 per query uploaded once per bound batch. A different left window
+changes an Attention attribute without creating a mask. Only a reader
+with explicit holes needs a Boolean row intersected with its window and
+live prefix. Both paths can use Drift indexed reads. Use `InvocationSession`
+for head-specific visibility, score biases or a log normalizer.
+
+Identical compiled policies reuse one set of bindings serially. Different
+policies run in one graph with shared page views, one Q per distinct graph
+input and one context per reader. Drift can remove a shared view when
+every consumer reads it through the indexed kernel. Other consumers keep
+the ordinary tensor projection.
 
 For example, a three-token chunk appended after 15 rows binds
 `[16,17,18]`, even though all three queries reference the same final
@@ -3350,7 +3354,8 @@ without replay. Drop the candidate to accept zero. See the
 When the executor accepts persistent I/O and synchronous ranged writes,
 the same reader can keep its page pool at stable addresses. Use
 `store.compile_bound_rows(layout, region, builder, binding_byte_limit, try_capture)`.
-The limit covers the six binding payloads. Host scratch and executor
+The limit covers all input and output binding payloads, including the
+additional contexts for different policies. Host scratch and executor
 workspace have separate allocators. Select ordinary `compile_rows` for an
 executor that cannot provide these bindings.
 
@@ -3359,7 +3364,7 @@ private forks → one placement for the batch
                   ├─ changed K/V slots via one page-component scratch buffer
                   └─ changed spans of the local INT32 table
                                    ↓
-            Q + lengths or mask → same read graph → completed Host context
+          Q + lengths and/or masks → read graph → all Host contexts
                                    ↓
                          return pending steps
 ```

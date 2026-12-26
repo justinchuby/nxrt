@@ -2,7 +2,11 @@
 use super::*;
 use nxrt_ir::state::{KvAttentionOptions, KvVisibility, NativeKvInput};
 
-fn region_with(left: [Option<i64>; 2], scale: [f32; 2]) -> anyhow::Result<KvRowRegion> {
+fn region_with(
+    left: [Option<i64>; 2],
+    scale: [f32; 2],
+    caps: [Option<f32>; 2],
+) -> anyhow::Result<KvRowRegion> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 3,
         max_inline_bytes: 0,
@@ -27,7 +31,7 @@ fn region_with(left: [Option<i64>; 2], scale: [f32; 2]) -> anyhow::Result<KvRowR
                 right: None,
             },
             scale: Some(scale[i]),
-            softcap: Some(1.),
+            softcap: caps[i],
         };
         let y = next.attention_with_options(&mut g.ops(), &q, rule, None)?;
         g.output(&format!("y{i}"), &y)?;
@@ -45,24 +49,24 @@ fn region_with(left: [Option<i64>; 2], scale: [f32; 2]) -> anyhow::Result<KvRowR
 
 fn check(
     plugin: Option<Arc<PluginExecutionProvider>>,
-    mixed: bool,
+    left: [Option<i64>; 2],
+    scales: [f32; 2],
+    caps: [Option<f32>; 2],
     bound: bool,
 ) -> anyhow::Result<()> {
     let (store, cpu) = setup()?;
     let head = store.start()?;
     let original = append(&cpu, &head, 1.)?;
-    let rule = if mixed {
-        [Some(1), Some(0)]
-    } else {
-        [Some(1); 2]
-    };
-    let region = region_with(rule, [0.25; 2])?;
+    let region = region_with(left, scales, caps)?;
     let placement = match &plugin {
         Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
         None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
     };
+    let distinct = left[0] != left[1] || scales[0] != scales[1] || caps[0] != caps[1];
     let mut reader = if bound {
-        store.compile_bound_rows(LAYOUT, region, placement, 1024, false)?
+        // Two pools, block table, shared lengths, one Q and one or two outputs.
+        let limit = 768 + 16 + 16 + 32 + if distinct { 64 } else { 32 };
+        store.compile_bound_rows(LAYOUT, region, placement, limit, false)?
     } else {
         store
             .host_replica(LAYOUT, &HostTensorAllocator::standalone())?
@@ -92,16 +96,19 @@ fn check(
     assert_eq!(chunks[0].contexts().len(), 2);
     for (i, contexts) in chunks[0].contexts().iter().enumerate() {
         assert_eq!(contexts.len(), 2);
-        let [a, b] = [[1f32, 3.], [3., 9.]][i];
-        let weight = |x: f32| (x * 0.25).tanh().exp();
+        let history = &[1f32, 3., 9.][..i + 2];
         for (index, context) in contexts.iter().enumerate() {
-            let mean = (a + b) * 0.5;
-            let scaled = (a * weight(a) + b * weight(b)) / (weight(a) + weight(b));
-            let [x, y] = if mixed && index == 1 {
-                [b, b]
-            } else {
-                [mean, scaled]
+            let start = left[index].map_or(0, |n| (i + 1).saturating_sub(n as usize));
+            let visible = &history[start..];
+            let weight = |v: f32| {
+                let score = v * scales[index];
+                caps[index]
+                    .map_or(score, |cap| cap * (score / cap).tanh())
+                    .exp()
             };
+            let x = visible.iter().sum::<f32>() / visible.len() as f32;
+            let y = visible.iter().map(|&v| v * weight(v)).sum::<f32>()
+                / visible.iter().map(|&v| weight(v)).sum::<f32>();
             assert_eq!(context.len(), 4);
             for (actual, expected) in context.iter().zip([x, -x, y, -y]) {
                 assert!(
@@ -111,28 +118,44 @@ fn check(
             }
         }
     }
-    // Two readers share one INT64 per position. Different intervals
-    // need separate Boolean rows in the same compiled program.
+    // Two readers share one INT64 per position even across different windows.
     let stats = reader
         .binding_transfers()
         .collect::<std::collections::HashMap<_, _>>();
     if !bound {
         assert!(stats.is_empty());
-    } else if mixed {
-        assert_eq!(stats["mask"].host_upload_bytes, 4 * 32);
-        assert!(!stats.contains_key("lengths"));
     } else {
         assert_eq!(stats["lengths"].host_upload_bytes, 2 * 8);
         assert!(!stats.contains_key("mask"));
+        if distinct {
+            assert_eq!(stats["q"].host_upload_bytes, 32);
+            assert!(!stats.contains_key("q1"));
+            assert_eq!(stats["context1"].host_download_bytes, 32);
+        } else {
+            assert_eq!(stats["q"].host_upload_bytes, 64);
+            assert!(!stats.contains_key("context1"));
+        }
     }
     Ok(())
 }
 
 #[test]
 fn compact_prefixes_and_distinct_windows_preserve_scores() -> anyhow::Result<()> {
-    check(None, false, false)?;
-    check(None, false, true)?;
-    check(None, true, true)
+    exercise_policies(None)
+}
+
+fn exercise_policies(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
+    for bound in [false, true] {
+        for (left, scales, caps) in [
+            ([Some(1); 2], [0.25; 2], [Some(1.); 2]),
+            ([Some(1), Some(0)], [0.25; 2], [Some(1.); 2]),
+            ([None; 2], [0.25, 0.5], [Some(1.), None]),
+            ([None, Some(1)], [0.25, 0.5], [None, Some(2.)]),
+        ] {
+            check(plugin.clone(), left, scales, caps, bound)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -163,25 +186,7 @@ fn replica_declines_head_visibility_and_additive_scores_before_dispatch() -> any
 }
 
 #[test]
-fn incompatible_score_rules_decline_before_dispatch() -> anyhow::Result<()> {
-    let (store, _) = setup()?;
-    let region = region_with([None; 2], [0.25, 0.5])?;
-    let error = store
-        .compile_bound_rows(LAYOUT, region, InferenceSession::builder(), 1024, false)
-        .err()
-        .unwrap();
-    assert!(
-        error.to_string().contains("agree on scale and softcap"),
-        "{error:#}"
-    );
-    Ok(())
-}
-
-#[test]
 #[ignore = "requires exclusive Drift Metal placement"]
 fn metal_compact_prefixes_preserve_window_and_scores() -> anyhow::Result<()> {
-    let ep = metal()?;
-    check(Some(ep.clone()), false, false)?;
-    check(Some(ep.clone()), false, true)?;
-    check(Some(ep), true, true)
+    exercise_policies(Some(metal()?))
 }
