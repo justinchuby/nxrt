@@ -20,6 +20,24 @@ pub struct OrderedExperts {
 impl OrderedExperts {
     /// Each token supplies distinct, in-range expert IDs and corresponding weights.
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let [_, _, hidden] = self.geometry()?;
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let tokens = graph.symbol("tokens")?;
+        let x = graph.input(
+            "hidden_states",
+            self.dtype,
+            vec![batch, tokens, hidden.into()],
+        )?;
+        let shape = vec![batch, tokens, self.selected.get().into()];
+        let ids = graph.input("selected_experts", DataType::Int64, shape.clone())?;
+        let weights = graph.input("routing_weights", DataType::Float32, shape)?;
+        let y = self.forward(&mut graph.ops(), x, ids, weights)?;
+        graph.output("routed_output", &y)?;
+        graph.finish()
+    }
+
+    fn geometry(&self) -> Result<[usize; 3]> {
         let error = || {
             MobiusError::InvalidArgument(
             "ordered experts require original matching floating banks, valid top-k and a finite positive clip".into()
@@ -49,18 +67,17 @@ impl OrderedExperts {
         {
             return Err(error());
         }
-        let mut graph = GraphBuilder::new(limits);
-        let batch = graph.symbol("batch")?;
-        let tokens = graph.symbol("tokens")?;
-        let x = graph.input(
-            "hidden_states",
-            self.dtype,
-            vec![batch, tokens, hidden.into()],
-        )?;
-        let shape = vec![batch, tokens, self.selected.get().into()];
-        let ids = graph.input("selected_experts", DataType::Int64, shape.clone())?;
-        let weights = graph.input("routing_weights", DataType::Float32, shape)?;
-        let op = &mut graph.ops();
+        Ok([experts, inner, hidden])
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        ids: Value,
+        weights: Value,
+    ) -> Result<Value> {
+        let [experts, _, hidden] = self.geometry()?;
         let shape = op.shape(&x)?;
         let x = op.cast(&x, DataType::Float32)?;
         let x = op.reshape_to(&x, &[-1, hidden as i64])?;
@@ -114,9 +131,7 @@ impl OrderedExperts {
             })?;
         }
         let y = op.reshape(&accumulated, &shape)?;
-        let y = op.cast(&y, self.dtype)?;
-        graph.output("routed_output", &y)?;
-        graph.finish()
+        op.cast(&y, self.dtype)
     }
 }
 

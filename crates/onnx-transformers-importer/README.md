@@ -801,6 +801,9 @@ rotary, causal attention and the head-gated output projection. It accepts
 already normalized `hidden_states`, `position_ids`, and the layer's prior KV.
 `import_step3p7_dense_block_checkpoint` adds the two offset RMS norms,
 residuals and dense SwiGLU for a non-routed layer.
+`import_step3p7_routed_block_checkpoint` uses the same inputs and feedback
+for a routed layer, combining expert routing, ordered expert execution, and
+the shared FFN before the second residual.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as
