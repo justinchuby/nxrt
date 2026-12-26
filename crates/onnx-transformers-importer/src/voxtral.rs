@@ -5,17 +5,19 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
-    models::mel_transformer_encoder::projector::PackedFrameProjector,
+    models::mel_transformer_encoder::{
+        FeatureConvolution, MelTransformerEncoder, projector::PackedFrameProjector,
+    },
     nn::{Activation, Linear},
 };
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
-pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("voxtral")
-    .with_explicit_component("import_voxtral_projector_checkpoint");
+pub(crate) const REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("voxtral").with_explicit_component("import_voxtral_audio_checkpoint");
 
 #[derive(Deserialize)]
 struct Config {
@@ -37,6 +39,15 @@ struct Audio {
     max_source_positions: NonZeroUsize,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+    #[serde(alias = "encoder_layers")]
+    num_hidden_layers: Option<NonZeroUsize>,
+    #[serde(alias = "encoder_attention_heads")]
+    num_attention_heads: Option<NonZeroUsize>,
+    num_key_value_heads: Option<NonZeroUsize>,
+    num_mel_bins: Option<NonZeroUsize>,
+    head_dim: Option<NonZeroUsize>,
+    scale_embedding: Option<bool>,
+    activation_function: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +81,38 @@ pub fn import_voxtral_projector_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
+) -> Result<ImportedVoxtralProjector> {
+    import_audio(directory, admission, options, false)
+}
+
+/// Import Voxtral's offline audio encoder and multimodal projection together.
+/// Pass padded `input_features` in `[clips, mel_bins, mel_frames]` order
+/// and checkpoint dtype. This route does not accept streaming state.
+pub fn import_voxtral_audio_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedVoxtralProjector> {
+    import_audio(directory, admission, options, true)
+}
+
+fn audio_prefix(mut has: impl FnMut(&str) -> bool) -> Result<&'static str> {
+    let mut found = ["audio_tower.", "model.audio_tower."]
+        .into_iter()
+        .filter(|p| has(&format!("{p}conv1.weight")));
+    match (found.next(), found.next()) {
+        (Some(prefix), None) => Ok(prefix),
+        _ => bail!(
+            "Voxtral requires exactly one original audio tower namespace; restore its convolution weights"
+        ),
+    }
+}
+
+fn import_audio(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    encode: bool,
 ) -> Result<ImportedVoxtralProjector> {
     ensure!(
         options.context_limit.is_none(),
@@ -120,7 +163,7 @@ pub fn import_voxtral_projector_checkpoint(
         declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?,
     );
     let keys = ["linear_1.weight", "linear_2.weight"];
-    let (source, prefix) = if directory
+    let (source, prefix, audio_namespace) = if directory
         .join(INDEX)
         .try_exists()
         .context("inspect Voxtral SafeTensors index")?
@@ -132,19 +175,34 @@ pub fn import_voxtral_projector_checkpoint(
         )?)
         .context("read the original Voxtral SafeTensors index")?;
         let prefix = projector_prefix(|key| index.weight_map.contains_key(key))?;
-        let roles = keys.map(|key| format!("{prefix}{key}"));
+        let mut roles = keys.map(|key| format!("{prefix}{key}")).to_vec();
+        let audio = encode
+            .then(|| audio_prefix(|key| index.weight_map.contains_key(key)))
+            .transpose()?;
+        if let Some(audio) = audio {
+            roles.extend(
+                index
+                    .weight_map
+                    .keys()
+                    .filter(|key| key.starts_with(audio))
+                    .cloned(),
+            );
+        }
         let source = index
             .open_selected(
                 directory,
                 roles.iter().map(String::as_str),
                 admission.clone(),
             )
-            .context("open original Voxtral projector shards; restore the listed weight files")?;
-        (source, prefix)
+            .context("open original Voxtral audio shards; restore the listed weight files")?;
+        (source, prefix, audio)
     } else {
         let source = open_checkpoint_weights(directory, admission.clone())?;
         let prefix = projector_prefix(|key| source.tensors().any(|(name, _)| name == key))?;
-        (source, prefix)
+        let audio = encode
+            .then(|| audio_prefix(|key| source.tensors().any(|(name, _)| name == key)))
+            .transpose()?;
+        (source, prefix, audio)
     };
     let mut roles = Roles::in_namespace(&source, prefix, keys[0], dtype)?;
     let dtype = roles.dtype;
@@ -163,26 +221,124 @@ pub fn import_voxtral_projector_checkpoint(
         "unexpected Voxtral projector tensor {:?}; restore the original biasless MLP",
         roles.source.keys().next()
     );
-    let graph = PackedFrameProjector {
+    let projector = PackedFrameProjector {
         frames: audio.max_source_positions,
         frame_width: audio.hidden_size,
         dtype,
         up,
         down,
         activation,
-    }
-    .build(options.graph_limits)
-    .context("build the Voxtral offline projector with standard ONNX opset 29")?;
-    let (artifact, weights) = bind_component(
-        "voxtral_projector",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
+    };
+    let (component, graph) = if let Some(prefix) = audio_namespace {
+        (
+            "voxtral_audio",
+            bind_encoder(&audio, &source, prefix, dtype)?
+                .build_projected(
+                    "input_features",
+                    "audio_embeds",
+                    &projector,
+                    options.graph_limits,
+                )
+                .context(
+                    "build Voxtral offline encoder and projector with standard ONNX opset 29",
+                )?,
+        )
+    } else {
+        (
+            "voxtral_projector",
+            ComponentArtifact::from_graph(
+                projector
+                    .build(options.graph_limits)
+                    .context("build the Voxtral offline projector with standard ONNX opset 29")?,
+            ),
+        )
+    };
+    let (artifact, weights) = bind_component(component, graph, &source, admission)?;
     Ok(ImportedVoxtralProjector {
         graph: artifact.into_parts().0,
         weights,
         dtype,
         audio_tokens_per_clip: frames / group,
+    })
+}
+
+fn bind_encoder(
+    audio: &Audio,
+    source: &AdmittedSafeTensors,
+    prefix: &str,
+    dtype: DataType,
+) -> Result<MelTransformerEncoder> {
+    use crate::whisper::{affine_norm, encoder_layer};
+    let h = audio.hidden_size.get();
+    let depth = audio
+        .num_hidden_layers
+        .context("Voxtral audio requires num_hidden_layers")?
+        .get();
+    let heads = audio
+        .num_attention_heads
+        .context("Voxtral audio requires num_attention_heads")?
+        .get();
+    let mel_bins = audio
+        .num_mel_bins
+        .context("Voxtral audio requires num_mel_bins")?
+        .get();
+    let positions = audio.max_source_positions.get();
+    let mel_frames = positions
+        .checked_mul(2)
+        .filter(|&n| i64::try_from(n).is_ok())
+        .context("Voxtral mel window must fit Int64")?;
+    ensure!(
+        depth <= 512
+            && h.is_multiple_of(heads)
+            && audio.num_key_value_heads.is_none_or(|n| n.get() == heads)
+            && audio.head_dim.is_none_or(|n| n.get() == h / heads)
+            && audio.scale_embedding != Some(true)
+            && audio
+                .activation_function
+                .as_deref()
+                .is_none_or(|a| a == "gelu")
+            && positions
+                .checked_pow(2)
+                .and_then(|n| n.checked_mul(heads))
+                .is_some_and(|n| n <= 64 * 1024 * 1024),
+        "Voxtral requires the original exact-GELU, unscaled encoder with matching head counts and bounded clip attention"
+    );
+    let pos = "embed_positions.weight";
+    let mut roles = Roles::in_namespace(source, prefix, "conv1.weight", Some(dtype))?;
+    let positions = Roles::in_namespace(source, prefix, pos, Some(DataType::Float32))?
+        .take_parameter(pos, &[positions, h])?;
+    roles.source.remove(pos);
+    let mut take = |key: &str, shape: &[usize]| roles.take_parameter(key, shape);
+    let stem = [(1, mel_bins, 1), (2, h, 2)]
+        .into_iter()
+        .map(|(i, input, stride)| {
+            Ok(FeatureConvolution {
+                weight: take(&format!("conv{i}.weight"), &[h, input, 3])?,
+                bias: take(&format!("conv{i}.bias"), &[h])?,
+                stride,
+                padding: 1,
+                activation: Activation::GeluErf,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let layers = (0..depth)
+        .map(|i| encoder_layer(&mut take, i, h, audio.intermediate_size.get()))
+        .collect::<Result<Vec<_>>>()?;
+    let final_norm = affine_norm(&mut take, "layer_norm", h)?;
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected Voxtral encoder tensor {:?}; restore the original offline tower",
+        roles.source.keys().next()
+    );
+    Ok(MelTransformerEncoder {
+        mel_bins,
+        mel_frames,
+        num_heads: heads,
+        dtype,
+        stem,
+        positions,
+        layers,
+        final_norm,
+        block_clip: (dtype == DataType::Float16).then_some(64_504.),
     })
 }

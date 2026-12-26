@@ -817,6 +817,11 @@ and multimodal MLP. Feed checkpoint-dtype `audio_hidden_states` in
 `[clips, frames, hidden]` order. `audio_embeds` contains all groups in
 clip/frame order; the released 1,500-frame encoder output packs four frames
 per row. This import does not run the encoder or language model.
+`import_voxtral_audio_checkpoint` combines the offline encoder and projector.
+Pass padded `input_features` in `[clips, mel_bins, mel_frames]` order and
+checkpoint dtype. It preserves the original Float32 position table and
+returns packed `audio_embeds`; waveform preprocessing and text decoding
+are separate.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as
