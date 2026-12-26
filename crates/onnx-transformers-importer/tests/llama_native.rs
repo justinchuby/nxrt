@@ -36,6 +36,8 @@ mod learned_decoder;
 mod lilt;
 #[path = "support/llava_onevision15_native.rs"]
 mod llava_onevision15;
+#[path = "support/lxmert_native.rs"]
+mod lxmert;
 #[path = "support/mistral_large4_indexer_native.rs"]
 mod mistral_large4_indexer;
 #[path = "support/omniasr_audio_native.rs"]

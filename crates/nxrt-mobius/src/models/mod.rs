@@ -60,6 +60,7 @@ pub mod patch_token_encoder;
 pub mod poolformer;
 pub mod pose_heatmap;
 pub mod position_pool;
+pub mod region_embeddings;
 pub mod relative_bias_vision;
 pub mod relative_conformer;
 pub mod relative_frame_attention;
