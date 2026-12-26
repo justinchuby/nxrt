@@ -64,6 +64,7 @@ pub mod poolformer;
 pub mod pose_heatmap;
 pub mod position_pool;
 pub mod positioned_memory;
+pub mod prompt_pixel_decoder;
 pub mod prompt_query_scoring;
 pub mod region_embeddings;
 pub mod relative_bias_vision;

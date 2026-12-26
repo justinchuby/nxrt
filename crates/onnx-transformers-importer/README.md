@@ -686,6 +686,13 @@ as `[layers, batch, queries, hidden]`, Float32 `prompt_features` as
 It returns clamped raw `pred_logits` for all layers and queries, before
 presence weighting or postprocessing.
 
+`import_sam3_mask_decoder_checkpoint` imports instance and semantic masks
+from `Sam3Model` or `Sam3LiteTextModel`. Feed BHWC `encoder_features`, final
+`decoder_queries`, and prepared `prompt_features` with Boolean `prompt_mask`.
+Supply any `skip_features.{i}` in NCHW, from the next finer detector level
+to the finest. The import reports the required `skip_levels`. Outputs
+`pred_masks` and `semantic_seg` are raw logits at the decoded resolution.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,

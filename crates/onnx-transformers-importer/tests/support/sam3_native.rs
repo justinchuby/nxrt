@@ -1,6 +1,7 @@
 use super::*;
 use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
+use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
 use onnx_transformers_importer::{
     import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
@@ -784,6 +785,107 @@ fn sam3_decoder_carries_refined_boxes_and_keeps_presence_separate() {
         &first[..8],
         &[1.4142065, -1.4142065, 0., 0., 0., 0., 1.4142065, -1.4142065],
         "presence excluded from query rows",
+    );
+}
+
+#[test]
+fn sam3_mask_decoder_uses_floor_resize_skip_and_separate_readouts() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3","vision_config":{"scale_factors":[2.,1.,0.5]},
+        "mask_decoder_config":{"hidden_size":8,"num_attention_heads":2,"num_upsampling_stages":1}});
+    let mut tensors = Vec::new();
+    let mut add = |key: String, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: format!("mask_decoder.{key}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    let id: Vec<_> = (0..64).map(|i| if i % 9 == 0 { 1. } else { 0. }).collect();
+    for proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+        let w = if matches!(proj, "v_proj" | "o_proj") {
+            id.as_slice()
+        } else {
+            &[0.; 64]
+        };
+        add(format!("prompt_cross_attn.{proj}.weight"), &[8, 8], w);
+        add(format!("prompt_cross_attn.{proj}.bias"), &[8], &[0.; 8]);
+    }
+    for i in 0..3 {
+        add(format!("mask_embedder.layers.{i}.weight"), &[8, 8], &id);
+        add(format!("mask_embedder.layers.{i}.bias"), &[8], &[0.; 8]);
+    }
+    let mut conv = [0.; 576];
+    for i in 0..8 {
+        conv[i * 81 + 4] = 1.;
+    }
+    add(
+        "pixel_decoder.conv_layers.0.weight".into(),
+        &[8, 8, 3, 3],
+        &conv,
+    );
+    add("pixel_decoder.conv_layers.0.bias".into(), &[8], &[0.; 8]);
+    for role in ["pixel_decoder.norms.0", "prompt_cross_attn_norm"] {
+        add(format!("{role}.weight"), &[8], &[1.; 8]);
+        add(format!("{role}.bias"), &[8], &[0.; 8]);
+    }
+    add("instance_projection.weight".into(), &[8, 8, 1, 1], &id);
+    add("instance_projection.bias".into(), &[8], &[0.; 8]);
+    add(
+        "semantic_projection.weight".into(),
+        &[1, 8, 1, 1],
+        &[2., 0., 0., 0., 0., 0., 0., 0.],
+    );
+    add("semantic_projection.bias".into(), &[1], &[0.5]);
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_mask_decoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(m.skip_levels, 1);
+    let mut image = [0.; 16];
+    image[8] = 2.;
+    let image = Tensor::from_f32(&[1, 1, 2, 8], &image).unwrap();
+    let mut skip = [0.; 48];
+    skip[..6].copy_from_slice(&[0., 1., 0., 1., 0., 1.]);
+    let skip = Tensor::from_f32(&[1, 8, 2, 3], &skip).unwrap();
+    let mut prompt = [0.; 16];
+    prompt[0] = 1.;
+    prompt[8] = 400.;
+    let prompt = Tensor::from_f32(&[1, 2, 8], &prompt).unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![1, 2], &[1, 0]).unwrap();
+    let mut queries = [0.; 16];
+    queries[0] = 1.;
+    queries[8] = 3.;
+    let queries = Tensor::from_f32(&[1, 2, 8], &queries).unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[
+            ("encoder_features", &image),
+            ("decoder_queries", &queries),
+            ("prompt_features", &prompt),
+            ("prompt_mask", &mask),
+            ("skip_features.0", &skip),
+        ])
+        .unwrap();
+    let v = [1., 2., 3., 2., 1., 4.];
+    let mean = v.iter().sum::<f32>() / 6.;
+    let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / 6.;
+    let norm = v.map(|x| ((x - mean) / (var + 1e-5).sqrt()).max(0.));
+    assert_eq!(out[0].shape, [1, 2, 2, 3]);
+    assert_eq!(out[1].shape, [1, 1, 2, 3]);
+    near(
+        &out[0].to_vec_f32(),
+        &[norm, norm.map(|x| 3. * x)].concat(),
+        "SAM3 instance masks",
+    );
+    near(
+        &out[1].to_vec_f32(),
+        &norm.map(|x| 2. * x + 0.5),
+        "SAM3 semantic projection",
     );
 }
 
