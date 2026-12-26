@@ -1,8 +1,122 @@
 use super::*;
+use onnx_transformers_importer::import_cohere_compass_frame_block_checkpoint;
 use onnx_transformers_importer::{
     CohereCompassMerger, import_cohere_compass_merger_checkpoint,
     import_cohere_compass_patch_stem_checkpoint, import_cohere_compass_positions_checkpoint,
 };
+
+#[test]
+fn compass_frame_block_keeps_packed_qkv_and_matches_eager_bf16() {
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type": "cohere_compass", "architectures": ["CohereCompassForConditionalGeneration"],
+        "vision_config": {"model_type": "cohere_compass_vision", "hidden_size": 4, "num_heads": 1,
+            "depth": 2, "intermediate_size": 1,"in_channels": 3, "patch_size": 2,
+            "temporal_patch_size": 2, "dtype": "bfloat16", "hidden_act": "gelu_pytorch_tanh"}
+    });
+    let diag = |gain| {
+        (0..16)
+            .map(|i| if i % 5 == 0 { gain } else { 0. })
+            .collect::<Vec<_>>()
+    };
+    let prefix = "model.visual.blocks";
+    let mut tensors = Vec::new();
+    for (role, shape, values) in [
+        ("norm1.weight", vec![4], vec![1.; 4]),
+        ("norm1.bias", vec![4], vec![0.; 4]),
+        (
+            "attn.qkv.weight",
+            vec![12, 4],
+            [diag(1.), diag(-0.5), diag(2.)].concat(),
+        ),
+        ("attn.qkv.bias", vec![12], vec![0.; 12]),
+        ("attn.proj.weight", vec![4, 4], diag(1.)),
+        ("attn.proj.bias", vec![4], vec![0.; 4]),
+        ("norm2.weight", vec![4], vec![1.; 4]),
+        ("norm2.bias", vec![4], vec![0.; 4]),
+        ("mlp.linear_fc1.weight", vec![1, 4], vec![0.5, 0., 0., 0.]),
+        ("mlp.linear_fc1.bias", vec![1], vec![0.25]),
+        (
+            "mlp.linear_fc2.weight",
+            vec![4, 1],
+            vec![0.5, -1., 0., 0.25],
+        ),
+        ("mlp.linear_fc2.bias", vec![4], vec![0., 0.125, 0., 0.]),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("{prefix}.1.{role}"),
+            shape,
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&values),
+        });
+        tensors.push(SourceTensor {
+            name: format!("{prefix}.0.{role}"),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: vec![0; 2],
+        });
+    }
+    let windows = write_checkpoint(root.path(), &config, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let admission = Arc::new(Admission::default());
+    let (graph, weights) = import_cohere_compass_frame_block_checkpoint(
+        root.path(),
+        1,
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
+    let qkv = &tensors[4];
+    let initializer = weights.named_initializer(&qkv.name).unwrap();
+    let weight = initializer.weight();
+    let WeightRef::External {
+        path, offset, dims, ..
+    } = weight
+    else {
+        panic!("expected external fused QKV");
+    };
+    assert_eq!(
+        (path, *offset),
+        (&windows[&qkv.name].0, windows[&qkv.name].1)
+    );
+    assert_eq!(dims, &[12, 4]);
+    assert_eq!(weights.bytes(weight).unwrap(), qkv.bytes);
+    let states = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![3, 4],
+        &voxtral_bf16_bytes(&[3., 1., 0., -1., 0., 2., 3., 1., -2., 1., 0., 4.]),
+    )
+    .unwrap();
+    let cos = Tensor::from_f32(&[3, 2], &[1., 0., 0., 1., 1., 1.]).unwrap();
+    let sin = Tensor::from_f32(&[3, 2], &[0., 1., 1., 0., 0., 0.]).unwrap();
+    let ids = Tensor::from_i64(&[3], &[10, 10, 22]).unwrap();
+    let out = session(graph, weights, "none")
+        .run(&[
+            ("hidden_states", &states),
+            ("rotary_cos", &cos),
+            ("rotary_sin", &sin),
+            ("frame_ids", &ids),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [3, 4]);
+    // Scalar segmented eager attention and tanh GELU with source BF16 rounding points.
+    let expected = [
+        1.78125,
+        1.546875,
+        1.8515625,
+        -2.125,
+        1.8515625,
+        2.390625,
+        2.828125,
+        -0.980_468_75,
+        -4.625,
+        1.4921875,
+        -0.691_406_25,
+        6.96875,
+    ];
+    assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&expected));
+}
 
 #[test]
 fn compass_positions_follow_aligned_corners_and_packed_merge_order() {
