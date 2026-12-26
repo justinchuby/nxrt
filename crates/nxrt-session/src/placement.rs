@@ -1514,16 +1514,15 @@ impl PlacementPlanner {
         let authored_host_pins = scope == SessionRegionScope::AuthoredHostPins;
         // Structural selectors can match nodes introduced by expansion.
         let function_source_with_exact_pins = !unprepared_source && hard.pins_use_source_node_ids();
-        let can_fork_for_function_pin = function_source_with_exact_pins
-            && (authored_host_pins
-                || context.preparation.conversion == crate::OpsetConversionPolicy::Auto)
+        let can_cover_function_pin = function_source_with_exact_pins
+            && context.preparation.conversion != crate::OpsetConversionPolicy::Strict
             && source.subgraphs().is_empty()
             && crate::hetero::is_unprepared_region_source(&source)
             && providers.iter().all(|slot| {
                 slot.provider.device_id().is_host_accessible()
                     && resident_device_plugin(slot.provider.as_ref()).is_none()
             });
-        if authored_host_pins && !unprepared_source && !can_fork_for_function_pin {
+        if authored_host_pins && !unprepared_source && !can_cover_function_pin {
             return Ok(None);
         }
         let fixed_budget_geometry =
@@ -1589,7 +1588,7 @@ impl PlacementPlanner {
         // An exact compile-only pin on a live call needs a closed offer on
         // the original source. The expansion audit still charges every call,
         // and ordinary legalization remains available after a decline.
-        let function_pin_requires_cover = can_fork_for_function_pin
+        let function_pin_requires_cover = can_cover_function_pin
             && pinned.iter().any(|(&node, &(ep, _))| {
                 source
                     .model_functions
