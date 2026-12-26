@@ -514,3 +514,6 @@ mod projected;
 
 #[path = "invoke/multiple.rs"]
 mod multiple;
+
+#[path = "invoke/stack.rs"]
+mod stack;

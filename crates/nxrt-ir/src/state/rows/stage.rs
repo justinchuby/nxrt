@@ -43,7 +43,21 @@ impl KvTensorStage {
         }
         let mut boundary = boundary.into_iter().collect::<Vec<_>>();
         boundary.sort_unstable_by_key(|id| id.0);
-        let mut graph = g.isolate_region(&nodes, &boundary, outputs).ok()?;
+        // A residual or other shared intermediate may be needed again
+        // after a row dispatch. Export it at the first computation only.
+        let owned = nodes.iter().copied().collect::<HashSet<_>>();
+        let mut exports = outputs.to_vec();
+        let requested = outputs.iter().copied().collect::<HashSet<_>>();
+        for &node in &nodes {
+            for value in g.node(node).output_values() {
+                if !requested.contains(&value)
+                    && g.consumers(value).iter().any(|id| !owned.contains(id))
+                {
+                    exports.push(value);
+                }
+            }
+        }
+        let mut graph = g.isolate_region(&nodes, &boundary, &exports).ok()?;
         graph.retain_inputs(|id| !g.is_initializer(id));
         graph.remove_opset_import(DOMAIN);
         let mut names = HashSet::new();
