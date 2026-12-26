@@ -148,7 +148,9 @@ fn additive_rows_borrow_the_declared_slice_and_validate_before_dispatch() -> any
             .reader_options()
             .map(|rule| rule.score)
             .collect::<Vec<_>>(),
-        [Some(KvScoreKind::Additive); 2]
+        [Some(KvScoreKind::Additive {
+            shared_heads: false
+        }); 2]
     );
     let history = KvHistory {
         batch: 1,
