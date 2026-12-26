@@ -961,7 +961,7 @@ pub(super) fn build_with_placement(
     } else {
         automatic_host_fallback(&graph, &ep, &environment)
     };
-    let host_fallback = match host_fallback {
+    let (host_fallback, no_declared_fallback) = match host_fallback {
         Some(AutomaticHostFallback::Explicit {
             cpu,
             has_live_functions,
@@ -970,7 +970,8 @@ pub(super) fn build_with_placement(
                 // Keep legacy legalization and its diagnostics ahead of this
                 // retry where they already applied. Closed discovery still
                 // uses the unmodified source and audits portable expansion.
-                if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment, None)? {
+                if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment, None, false)?
+                {
                     return Ok(exec);
                 }
             }
@@ -984,12 +985,20 @@ pub(super) fn build_with_placement(
                 has_live_functions,
             );
         }
-        Some(AutomaticHostFallback::Declared(cpu)) => Some(cpu),
-        None => None,
+        Some(AutomaticHostFallback::Declared(cpu)) => (Some(cpu), false),
+        Some(AutomaticHostFallback::NoDeclaredFallback) => (None, true),
+        None => (None, false),
     };
     let may_retry_host_cover = !homogeneous_host_discovery_attempted && host_fallback.is_none();
     if !exclusive
-        && let Some(exec) = try_build(&graph, &weights, &ep, &mut environment, host_fallback)?
+        && let Some(exec) = try_build(
+            &graph,
+            &weights,
+            &ep,
+            &mut environment,
+            host_fallback,
+            no_declared_fallback,
+        )?
     {
         if let Some(scope) = &environment.selected.node_state_scope {
             scope.mark_mixed_placement()?;
@@ -1384,6 +1393,7 @@ fn ordered_device_decline(selection: Selection, error: SessionError) -> SessionE
 }
 
 enum AutomaticHostFallback {
+    NoDeclaredFallback,
     Declared(Arc<dyn ExecutionProvider>),
     Explicit {
         cpu: Arc<dyn ExecutionProvider>,
@@ -1407,7 +1417,7 @@ fn automatic_host_fallback(
     let declared = ep.host_region_compiler()?.automatic_host_fallback();
     let configured = selected.fallback_ep.as_ref();
     if declared.is_none() && configured.is_none() {
-        return None;
+        return Some(AutomaticHostFallback::NoDeclaredFallback);
     }
     if declared.as_ref().is_some_and(|fallback| {
         Arc::ptr_eq(ep, fallback) || configured.is_some_and(|cpu| !Arc::ptr_eq(cpu, fallback))
@@ -1458,6 +1468,7 @@ fn try_build(
     ep: &Arc<dyn ExecutionProvider>,
     environment: &mut SessionBuildEnvironment,
     host_fallback: Option<Arc<dyn ExecutionProvider>>,
+    no_declared_fallback: bool,
 ) -> Result<Option<SessionPlan>> {
     let BuildPlacement {
         require_cuda,
@@ -1499,12 +1510,12 @@ fn try_build(
         }
         None => resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?,
     };
-    if !discover_host
+    let sole_closed_host = !discover_host
         && environment.selected.fallback_ep.is_none()
         && ep.device_type() != DeviceType::Cuda
         && crate::placement::compile_only_host_compiler(ep.as_ref())
-        && crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
-    {
+        && crate::hetero::is_unprepared_region_source(graph);
+    if sole_closed_host && !nxrt_executor::contains_model_function_calls(graph) {
         // The implicit CPU cannot form a split without a source assignment
         // on the requested provider. Keep the legacy source-limit check,
         // but let the selected Host compiler admit the graph instead.
@@ -1631,16 +1642,26 @@ fn try_build(
             Err(error) => return Err(error),
         }
     }
-    let plan =
-        crate::hetero::classify_placement(graph, &providers, limits).map(
-            |selection| match selection {
-                PlacementDecision::Heterogeneous(plan) => Some(*plan),
-                PlacementDecision::SingleProvider(_) => None,
-            },
-        );
-    let plan = match plan {
-        Ok(Some(plan)) => plan,
-        Ok(None) => return Ok(None),
+    let discovery = if sole_closed_host && no_declared_fallback {
+        let (source, legalized) = nxrt_executor::legalize_for_placement(
+            graph,
+            &providers,
+            limits,
+            crate::executor::executor_owns_node,
+        )?;
+        if crate::hetero::is_unprepared_region_source(&source) {
+            // Both a whole implicit CPU assignment and a leaf miss defer to
+            // the requested compiler. Compatibility leaves can still form a split.
+            source.topological_order()?;
+            return Ok(None);
+        }
+        crate::hetero::classify_legalized_placement(source, legalized, &providers)
+    } else {
+        crate::hetero::classify_placement(graph, &providers, limits)
+    };
+    let plan = match discovery {
+        Ok(PlacementDecision::Heterogeneous(plan)) => *plan,
+        Ok(PlacementDecision::SingleProvider(_)) => return Ok(None),
         // Source leaf discovery cannot rule out whole-graph preparation.
         Err(SessionError::UnsupportedOp { .. }) if !managed_strings => {
             environment.placement_mode.hetero_enabled = false;

@@ -19709,24 +19709,27 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     let compiled = Arc::new(AtomicUsize::new(0));
     let whole_prepares = Arc::new(AtomicBool::new(false));
     let fail_compile = Arc::new(AtomicBool::new(false));
-    let make_provider = |partial_only, discovered, compiled| -> Arc<dyn ExecutionProvider> {
-        Arc::new(
-            CpuExecutionProvider::initialized_with_resources(Default::default())
-                .unwrap()
-                .with_host_region_compiler(Arc::new(OverlappingOffers {
-                    native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
-                    discovered,
-                    compiled,
-                    whole_prepares: whole_prepares.clone(),
-                    fail_compile: fail_compile.clone(),
-                    partial_only,
-                })),
-        )
+    let make_provider = |partial_only, discovered, compiled| {
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(OverlappingOffers {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                discovered,
+                compiled,
+                whole_prepares: whole_prepares.clone(),
+                fail_compile: fail_compile.clone(),
+                partial_only,
+            }))
     };
     let declined_discovery = Arc::new(AtomicUsize::new(0));
     let declined_compile = Arc::new(AtomicUsize::new(0));
-    let first = make_provider(true, declined_discovery.clone(), declined_compile.clone());
-    let cpu = make_provider(false, discovered.clone(), compiled.clone());
+    let first = Arc::new(make_provider(
+        true,
+        declined_discovery.clone(),
+        declined_compile.clone(),
+    ));
+    let cpu: Arc<dyn ExecutionProvider> =
+        Arc::new(make_provider(false, discovered.clone(), compiled.clone()));
     let build = |source: &Graph, ordered, hetero, limits| {
         let order = if ordered {
             crate::ExecutionProviderOrder::new(first.clone()).then(cpu.clone())
@@ -19852,6 +19855,98 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
         );
     }
     assert!(excluded_queries.lock().unwrap().is_empty());
+
+    let cache = source_view_cache(&custom).unwrap();
+    let view = nxrt_ir::GraphView::new(&custom, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let offers: Vec<_> = [&nodes[..1], &nodes[1..]]
+        .into_iter()
+        .map(|members| {
+            SourceRegionClaim::from_membership(&view, members, |node| members.contains(&node))
+        })
+        .collect();
+    let make_accelerator = |fallback| {
+        let mut accelerator = AcceleratorEp::new(vec![]);
+        accelerator.device = DeviceId::cpu();
+        accelerator.reported_device_type = Some(DeviceType::Mlx);
+        accelerator.compiled_regions_only = true;
+        accelerator.host_model_paths = Some(ModelPathLog::default());
+        accelerator.return_host_artifact = true;
+        accelerator.legacy_optimizer_decline = Some("fixture needs closed Host offers");
+        accelerator.host_offers = Some(offers.clone());
+        accelerator.automatic_host_fallback = fallback;
+        accelerator.inner = make_provider(false, Arc::new(Default::default()), compiled.clone());
+        Arc::new(accelerator)
+    };
+    let accelerator = make_accelerator(None);
+    let build_sole = |source: &Graph, provider: Arc<AcceleratorEp>, limits| {
+        crate::session_build::build_ordered_with_mode(
+            source.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(provider),
+            false,
+            true,
+            None,
+            None,
+            limits,
+        )
+    };
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    assert!(matches!(
+        build_sole(&custom, accelerator.clone(), &limited),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            maximum: 8,
+            ..
+        }))
+    ));
+    assert!(accelerator.compiled_host_claims.lock().unwrap().is_empty());
+    let with_body_op = |change: fn(&mut Graph, NodeId)| {
+        let mut source = custom.clone();
+        let key = ModelFunctionKey::new("custom.domain", "InnerFusedAddRelu", "");
+        let body = &mut source.model_functions.get_mut(&key).unwrap().body;
+        let last = body.topological_order().unwrap()[1];
+        change(body, last);
+        source
+    };
+    let malformed = with_body_op(|body, last| body.node_mut(last).set_op_type("Cast"));
+    let error = build_sole(&malformed, accelerator.clone(), &limits)
+        .err()
+        .expect("function legalization still validates inferred shapes");
+    assert!(error.to_string().contains("Cast"), "{error}");
+    assert!(
+        accelerator
+            .host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    let mut session = build_sole(&custom, accelerator.clone(), &limits).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[1].to_vec_f32(),
+        [-0., -1., -5., -80.]
+    );
+    assert!(session.routing().unwrap().program.plan.transfers.is_empty());
+    assert_eq!(accelerator.compiled_host_claims.lock().unwrap().len(), 2);
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
+    let compatibility = with_body_op(|body, last| {
+        body.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        body.node_mut(last).set_domain(nxrt_ir::RUNTIME_DOMAIN);
+    });
+    let mut session = build_sole(&compatibility, accelerator, &limits).unwrap();
+    assert!(SOURCE_LEAF_DISCOVERY_CALLS.get() > before);
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[1].to_vec_f32(),
+        [-0., -1., -5., -80.]
+    );
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    let declaring = make_accelerator(Some(cpu_slot(1).provider));
+    let session = build_sole(&custom, declaring.clone(), &limits).unwrap();
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before + 1);
+    assert_eq!(declaring.compiled_host_claims.lock().unwrap().len(), 2);
+    assert!(session.routing().unwrap().program.plan.transfers.is_empty());
 
     let before = declined_discovery.load(Ordering::SeqCst);
     let incomplete = crate::session_build::build_ordered_with_mode(
