@@ -2,9 +2,12 @@ use super::{
     attention::{AttentionConfig, bind_attention},
     *,
 };
-use nxrt_mobius::models::{
-    clipped_swiglu::ClippedSwiGlu,
-    conformer_encoder::{ConformerLayer, build_conformer_encoder},
+use nxrt_mobius::{
+    builder::Parameter,
+    models::{
+        clipped_swiglu::ClippedSwiGlu,
+        conformer_encoder::{ConformerLayer, ConformerReadout, build_conformer_encoder},
+    },
 };
 
 #[derive(Deserialize)]
@@ -33,6 +36,25 @@ struct BridgeFields {
     torch_dtype: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct TimestampConfig {
+    alignment_head_config: TimestampFields,
+}
+
+#[derive(Deserialize)]
+struct TimestampFields {
+    model_type: String,
+    word_timestamp_layer: usize,
+    vocab_size: NonZeroUsize,
+}
+
+#[derive(Clone, Copy)]
+enum EncoderTask {
+    Raw,
+    DecoderMemory,
+    WordTimestamps,
+}
+
 /// Import the original mel-to-encoder-state graph. Feed checkpoint-dtype
 /// mel rows and a Boolean right-padding mask with at least one valid frame.
 pub fn import_cohere_asr_v2_encoder_checkpoint(
@@ -40,7 +62,7 @@ pub fn import_cohere_asr_v2_encoder_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<(Graph, Arc<WeightStore>)> {
-    import_encoder(directory, admission, options, false)
+    import_encoder(directory, admission, options, EncoderTask::Raw)
 }
 
 /// Import the mel encoder plus the original biasless cross-attention bridge.
@@ -50,14 +72,24 @@ pub fn import_cohere_asr_v2_projected_encoder_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<(Graph, Arc<WeightStore>)> {
-    import_encoder(directory, admission, options, true)
+    import_encoder(directory, admission, options, EncoderTask::DecoderMemory)
+}
+
+/// Import the mel encoder and Float32 CTC word-timestamp logits from the
+/// configured encoder layer, before final RMS normalization.
+pub fn import_cohere_asr_v2_timestamp_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    import_encoder(directory, admission, options, EncoderTask::WordTimestamps)
 }
 
 fn import_encoder(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
-    project: bool,
+    task: EncoderTask,
 ) -> Result<(Graph, Arc<WeightStore>)> {
     ensure!(
         options.context_limit.is_none(),
@@ -83,7 +115,7 @@ fn import_encoder(
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let stem = bind_subsampler(&cfg, &source)?;
     let h = enc.hidden_size.get();
-    let bridge = project.then(|| -> Result<Linear> {
+    let bridge = matches!(task, EncoderTask::DecoderMemory).then(|| -> Result<Linear> {
         let dec = serde_json::from_slice::<BridgeConfig>(&bytes)
             .context("read original Cohere ASR v2 encoder bridge geometry")?.decoder_config;
         ensure!(dec.model_type == "cohere_asr_v2_decoder"
@@ -99,6 +131,9 @@ fn import_encoder(
             "Cohere ASR v2 encoder bridge is biasless; supply the original projection matrix");
         Ok(Linear::new(role.take_parameter("weight", &[dec.hidden_size.get(), h])?, None, DataType::Float32)?)
     }).transpose()?;
+    let timestamp = matches!(task, EncoderTask::WordTimestamps)
+        .then(|| bind_timestamp(&bytes, &source, depth, h, stem.dtype))
+        .transpose()?;
     let inner = ffn.intermediate_size.get();
     let mut layers = Vec::with_capacity(depth);
     for i in 0..depth {
@@ -162,19 +197,59 @@ fn import_encoder(
         &final_norm,
         attn.rms_norm_eps.unwrap_or(2.441_406_2e-10),
         ffn.feed_forward_residual_scale.unwrap_or(0.5),
-        bridge.as_ref(),
+        match (&bridge, &timestamp) {
+            (Some(bridge), _) => ConformerReadout::DecoderMemory(bridge),
+            (_, Some((index, projection))) => ConformerReadout::LayerLogits {
+                index: *index,
+                projection,
+            },
+            _ => ConformerReadout::None,
+        },
         options.graph_limits,
     )
     .context("compose the Cohere ASR v2 mel subsampler and Macaron encoder")?;
     let (artifact, weights) = bind_component(
-        if project {
-            "cohere_asr_v2_projected_encoder"
-        } else {
-            "cohere_asr_v2_encoder"
+        match task {
+            EncoderTask::Raw => "cohere_asr_v2_encoder",
+            EncoderTask::DecoderMemory => "cohere_asr_v2_projected_encoder",
+            EncoderTask::WordTimestamps => "cohere_asr_v2_timestamp_encoder",
         },
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
     )?;
     Ok((artifact.into_parts().0, weights))
+}
+
+fn bind_timestamp(
+    bytes: &[u8],
+    source: &AdmittedSafeTensors,
+    depth: usize,
+    hidden: usize,
+    dtype: DataType,
+) -> Result<(usize, Linear)> {
+    let cfg = serde_json::from_slice::<TimestampConfig>(bytes)
+        .context("read original Cohere ASR v2 timestamp configuration")?
+        .alignment_head_config;
+    let index = cfg.word_timestamp_layer;
+    ensure!(
+        cfg.model_type == "cohere_asr_v2_alignment_head" && index < depth,
+        "Cohere ASR v2 timestamp head needs the original alignment configuration and layer {index} within depth {depth}"
+    );
+    let vocab = cfg.vocab_size.get();
+    let prefix = format!("aux_ctc.heads.{index}.net.1.");
+    let mut roles = Roles::in_namespace(source, &prefix, "weight", Some(dtype))?;
+    let weight = roles.take_parameter("weight", &[vocab, hidden, 1])?;
+    let bias = roles.take_parameter("bias", &[vocab])?;
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected Cohere ASR v2 timestamp tensor under {prefix}: {:?}; restore the original pointwise CTC head",
+        roles.source.keys().next()
+    );
+    let mut binding = weight.binding().clone();
+    binding.logical_shape = vec![vocab, hidden];
+    Ok((
+        index,
+        Linear::new(Parameter::new(binding), Some(bias), DataType::Float32)?,
+    ))
 }

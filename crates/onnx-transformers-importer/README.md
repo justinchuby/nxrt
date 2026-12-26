@@ -726,6 +726,11 @@ layer's cross-attention branch. Pass pre-normalized `hidden_states`, projected
 valid memory row per batch item. It returns `cross_attention_output` before
 residual addition. The graph projects memory each call and has no mutable state.
 
+`import_cohere_asr_v2_timestamp_encoder_checkpoint` adds Float32
+`word_timestamp_logits` from the configured intermediate encoder layer, using
+the original CTC head. It preserves raw states and the Int32 mask; word
+boundary prediction and timestamp alignment are not part of this graph.
+
 `import_cohere_asr_v2_decoder_checkpoint` imports the tied decoder. Feed
 unpadded Int64 `input_ids` and chronological `position_ids` `[batch, tokens]`,
 projected `encoder_memory`, and its Int32 `output_attention_mask`. Initialize

@@ -215,11 +215,13 @@ fn cohere_asr_v2_cross_attention_reads_projected_memory_and_int32_mask() {
 fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
     use onnx_transformers_importer::{
         import_cohere_asr_v2_encoder_checkpoint, import_cohere_asr_v2_projected_encoder_checkpoint,
+        import_cohere_asr_v2_timestamp_encoder_checkpoint,
     };
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({
         "model_type": "cohere_asr_v2", "dtype": "bfloat16",
         "decoder_config": {"model_type": "cohere_asr_v2_decoder", "hidden_size": 3, "encoder_hidden_size": 2},
+        "alignment_head_config": {"model_type": "cohere_asr_v2_alignment_head", "word_timestamp_layer": 0, "vocab_size": 3},
         "encoder_config": {
             "model_type": "cohere_asr_v2_encoder", "hidden_size": 2, "num_mel_bins": 2,
             "subsampling_factor": 2, "subsampling_conv_channels": 1,
@@ -293,6 +295,19 @@ fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
             }
         }
     }
+    let n_encoder = tensors.len();
+    let timestamp = "aux_ctc.heads.0.net.1.";
+    for (role, shape, data) in [
+        ("weight", vec![3, 2, 1], vec![1., -1., 0., 2., 0.5, 0.25]),
+        ("bias", vec![3], vec![0.125, 0.25, -0.5]),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("{timestamp}{role}"),
+            shape,
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&data),
+        });
+    }
     let bridge = "transf_decoder._decoder.encoder_bridge.weight";
     let bridge_bytes = voxtral_bf16_bytes(&[1., 0., 0., -2., 0.5, 0.25]);
     tensors.push(SourceTensor {
@@ -309,7 +324,7 @@ fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
     assert!(weights.named_initializer(bridge).is_none());
-    for t in &tensors[..tensors.len() - 1] {
+    for t in &tensors[..n_encoder] {
         let w = weights.named_initializer(&t.name).unwrap();
         assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
     }
@@ -336,12 +351,14 @@ fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
         ]
     };
     let mut x = [1., -0.5];
-    for _ in 0..2 {
+    let layer = |mut x: [f32; 2]| {
         x = ffn(x);
         x = [bf(x[0] + 0.125), bf(x[1] + 0.5)];
         x = [bf(x[0] + 0.25), bf(x[1] - 0.25)];
-        x = ffn(x);
-    }
+        ffn(x)
+    };
+    let tap = layer(x);
+    x = layer(tap);
     let [a, b] = norm(x);
     assert_eq!(y[0].shape, [1, 2, 2]);
     assert_eq!(
@@ -369,6 +386,28 @@ fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
     let row = [a, -2. * b, 0.5 * a + 0.25 * b];
     assert_eq!(projected[2].shape, [1, 2, 3]);
     assert_eq!(projected[2].as_bytes(), voxtral_bf16_bytes(&row.repeat(2)));
+
+    let (graph, weights) = import_cohere_asr_v2_timestamp_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for t in &tensors[n_encoder..n_encoder + 2] {
+        let w = weights.named_initializer(&t.name).unwrap();
+        assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let mut native = session(graph, weights, "none");
+    let logits = native
+        .run(&[("input_features", &mel), ("attention_mask", &keep)])
+        .unwrap();
+    assert_eq!(logits[0].as_bytes(), y[0].as_bytes());
+    assert_eq!(logits[1].as_bytes(), y[1].as_bytes());
+    assert_eq!(logits[2].shape, [1, 2, 3]);
+    assert_eq!(logits[2].dtype, DataType::Float32);
+    let [a, b] = tap;
+    let row = [a - b + 0.125, 2. * b + 0.25, 0.5 * a + 0.25 * b - 0.5];
+    assert_eq!(logits[2].to_vec_f32(), row.repeat(2));
 }
 
 #[test]
