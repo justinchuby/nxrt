@@ -1753,7 +1753,9 @@ fn voxtral_offline_adds_original_float32_positions_before_bf16_rounding() {
 
 #[test]
 fn voxtral_projector_packs_every_frame_group_in_clip_order() {
-    use onnx_transformers_importer::import_voxtral_projector_checkpoint;
+    use onnx_transformers_importer::{
+        import_voxtral_projector_checkpoint, import_voxtral_realtime_projector_checkpoint,
+    };
     let root = tempfile::tempdir().unwrap();
     let mut cfg = json!({
         "model_type":"voxtral", "architectures":["VoxtralForConditionalGeneration"],"torch_dtype":"bfloat16",
@@ -1816,6 +1818,35 @@ fn voxtral_projector_packs_every_frame_group_in_clip_order() {
     cfg["audio_config"]["max_source_positions"] = json!(3);
     write_config(root.path(), &cfg);
     assert!(format!("{:#}", import().err().unwrap()).contains("complete frame groups"));
+    let realtime = json!({
+        "model_type":"voxtral_realtime", "architectures":["VoxtralRealtimeForConditionalGeneration"],
+        "dtype":"bfloat16", "projector_hidden_act":"relu", "downsample_factor":2,
+        "audio_config":{"model_type":"voxtral_realtime_encoder","hidden_size":1},
+        "text_config":{"model_type":"voxtral_realtime_text","hidden_size":2},
+    });
+    write_config(root.path(), &realtime);
+    let m = import_voxtral_realtime_projector_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(m.frames_per_token.get(), 2);
+    let mut m = session(m.graph, m.weights, "none");
+    for (groups, rows, expected) in [
+        (
+            2,
+            &[1., -2., 3., 4., -5., -6., 7., -8.][..],
+            &[2., 1., 0., 3., 6., 0., 8., 7.][..],
+        ),
+        (1, &[3., 4., 7., -8.][..], &[0., 3., 8., 7.][..]),
+    ] {
+        let states =
+            Tensor::from_raw(DataType::BFloat16, vec![2, groups, 2, 1], &enc(rows)).unwrap();
+        let out = m.run(&[("audio_hidden_states", &states)]).unwrap();
+        assert_eq!(out[0].shape, [2, groups, 2]);
+        assert_eq!(out[0].as_bytes(), enc(expected));
+    }
 }
 
 #[test]
