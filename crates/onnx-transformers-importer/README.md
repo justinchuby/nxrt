@@ -813,6 +813,10 @@ class and presence probabilities, applies the checkpoint's strict score
 threshold, and suppresses overlapping positive-logit masks when enabled.
 It returns accepted query indices and scores in detector order; use those
 indices to select boxes and masks for the tracker.
+Use `import_sam3_video_associator` to compare accepted detections with
+existing tracks on a common mask raster. It keeps prompt groups separate
+and returns new detections, unmatched and empty tracks, and candidates
+for reconditioning. It does not allocate tracks or publish state.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

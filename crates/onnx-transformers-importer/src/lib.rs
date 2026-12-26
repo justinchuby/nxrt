@@ -349,7 +349,9 @@ pub use vision::sam3::{
     import_sam3_tracker_video_override_pointer_gate_checkpoint,
 };
 pub use vision::sam3::{
-    Sam3VideoDetection, Sam3VideoDetectionFilter, import_sam3_video_detection_filter,
+    Sam3VideoAssociation, Sam3VideoAssociationDetection, Sam3VideoAssociationTrack,
+    Sam3VideoAssociator, Sam3VideoDetection, Sam3VideoDetectionFilter,
+    import_sam3_video_associator, import_sam3_video_detection_filter,
 };
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{
