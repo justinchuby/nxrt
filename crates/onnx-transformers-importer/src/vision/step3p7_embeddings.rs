@@ -11,6 +11,7 @@ use nxrt_mobius::models::{
     clipped_swiglu::ClippedSwiGlu, embedding::build_placeholder_embeddings,
     rms_lm_readout::build_rms_lm_readout,
 };
+use nxrt_mobius::nn::{Linear, build_corrected_sigmoid_router};
 use serde::Deserialize;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
@@ -38,6 +39,12 @@ struct Text {
     share_expert_dim: Option<NonZeroUsize>,
     moe_layers_enum: Option<MoeLayers>,
     swiglu_limits_shared: Option<Vec<Option<f32>>>,
+    moe_num_experts: Option<NonZeroUsize>,
+    moe_top_k: Option<NonZeroUsize>,
+    need_fp32_gate: Option<bool>,
+    use_moe_router_bias: Option<bool>,
+    moe_router_activation: Option<String>,
+    moe_router_scaling_factor: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -70,30 +77,7 @@ pub fn import_step3p7_feed_forward_checkpoint(
     let cfg = Config::read(directory)?;
     let text = &cfg.text_config;
     let hidden = text.geometry()?.1;
-    let depth = text
-        .num_hidden_layers
-        .context("Step3.7 feed-forward requires num_hidden_layers")?
-        .get();
-    ensure!(
-        depth <= 512 && layer < depth,
-        "Step3.7 feed-forward requires layer {layer} inside num_hidden_layers={depth}, with at most 512 layers"
-    );
-    let routed = match &text.moe_layers_enum {
-        None => (1..depth).collect::<Vec<_>>(),
-        Some(MoeLayers::Indices(indices)) => indices.clone(),
-        Some(MoeLayers::Csv(csv)) => csv
-            .split(',')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(str::parse::<usize>)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("Step3.7 moe_layers_enum requires comma-separated layer indices")?,
-    };
-    ensure!(
-        routed.iter().all(|&i| i < depth),
-        "Step3.7 moe_layers_enum contains an index outside num_hidden_layers={depth}"
-    );
-    let shared_expert = routed.contains(&layer);
+    let (depth, shared_expert) = text.routed_layer(layer)?;
     let inner = if shared_expert {
         text.share_expert_dim
     } else {
@@ -149,6 +133,115 @@ pub fn import_step3p7_feed_forward_checkpoint(
         weights,
         dtype,
         shared_expert,
+    })
+}
+
+impl Text {
+    fn routed_layer(&self, layer: usize) -> Result<(usize, bool)> {
+        let depth = self
+            .num_hidden_layers
+            .context("Step3.7 layer selection requires num_hidden_layers")?
+            .get();
+        ensure!(
+            depth <= 512 && layer < depth,
+            "Step3.7 requires layer {layer} inside num_hidden_layers={depth}, with at most 512 layers"
+        );
+        let routed = match &self.moe_layers_enum {
+            None => return Ok((depth, layer != 0)),
+            Some(MoeLayers::Indices(indices)) => indices.clone(),
+            Some(MoeLayers::Csv(csv)) => csv
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::parse::<usize>)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("Step3.7 moe_layers_enum requires comma-separated layer indices")?,
+        };
+        ensure!(
+            routed.iter().all(|&i| i < depth),
+            "Step3.7 moe_layers_enum contains an index outside num_hidden_layers={depth}"
+        );
+        Ok((depth, routed.contains(&layer)))
+    }
+}
+
+pub struct ImportedStep3p7Router {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub dtype: DataType,
+}
+
+/// Import expert selection without executing the expert bank.
+/// Feed checkpoint-dtype `hidden_states` after the FFN input norm. Outputs are
+/// `selected_experts` (Int64) and `routing_weights` (Float32).
+pub fn import_step3p7_router_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+) -> Result<ImportedStep3p7Router> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Step3.7 expert router does not take context_limit"
+    );
+    let cfg = Config::read(directory)?;
+    let text = &cfg.text_config;
+    ensure!(
+        text.routed_layer(layer)?.1,
+        "Step3.7 layer {layer} is dense and has no expert router"
+    );
+    ensure!(
+        text.need_fp32_gate == Some(true)
+            && text.use_moe_router_bias == Some(true)
+            && text.moe_router_activation.as_deref() == Some("sigmoid"),
+        "Step3.7 router import requires Float32 gate arithmetic and the released corrected sigmoid policy"
+    );
+    let hidden = text.geometry()?.1;
+    let experts = text
+        .moe_num_experts
+        .context("Step3.7 router requires moe_num_experts")?
+        .get();
+    let selected = text
+        .moe_top_k
+        .context("Step3.7 router requires moe_top_k")?
+        .get();
+    ensure!(
+        selected <= experts && i64::try_from(experts).is_ok(),
+        "Step3.7 moe_top_k={selected} must fit moe_num_experts={experts} and Int64 geometry"
+    );
+    let prefix = format!("model.layers.{layer}.moe.");
+    let gate = format!("{prefix}gate.weight");
+    let bias = format!("{prefix}router_bias");
+    let source = open_text_shards(directory, &[&gate, &bias], admission.clone())?;
+    let mut roles = Roles::new(&source, &gate, cfg.dtype()?)?;
+    let dtype = roles.dtype;
+    let gate = Linear::new(
+        roles.take_parameter(&gate, &[experts, hidden])?,
+        None,
+        DataType::Float32,
+    )?;
+    let correction =
+        Roles::new(&source, &bias, Some(DataType::Float32))?.take_parameter(&bias, &[experts])?;
+    let graph = build_corrected_sigmoid_router(
+        gate,
+        correction,
+        selected,
+        text.moe_router_scaling_factor.unwrap_or(1.),
+        1e-20,
+        dtype,
+        options.graph_limits,
+    )
+    .context("build Step3.7 corrected sigmoid expert routing")?;
+    let (artifact, weights) = bind_component(
+        "step3p7_router",
+        crate::ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedStep3p7Router {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype,
     })
 }
 

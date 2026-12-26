@@ -847,6 +847,7 @@ pub use routed::{
 };
 pub use routed::{
     ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing, SelectedNormalization,
+    build_corrected_sigmoid_router,
 };
 pub(crate) use split_routed::{SplitExpert, SplitRoutedMlp};
 
