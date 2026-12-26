@@ -765,6 +765,10 @@ it does not publish state or turn raw masks into video predictions.
 Use `import_sam3_tracker_video_mask_feedback_checkpoint` to re-decode
 conditioned features with prior mask logits and optional correction clicks.
 This is not the external mask override path.
+`import_sam3_tracker_video_mask_override_checkpoint` prepares a supplied
+binary mask as the prediction. It returns mask logits and presence scores
+without using the decoder's prediction, and returns the checkpoint's
+learned downsampled mask input for separate pointer decoding.
 For the initial conditioning frame, use
 `import_sam3_tracker_video_initial_masks_checkpoint` with the raw coarse
 map instead. It adds the learned no-memory embedding when `num_maskmem`

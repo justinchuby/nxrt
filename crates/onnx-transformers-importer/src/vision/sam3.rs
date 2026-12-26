@@ -34,6 +34,7 @@ mod tower;
 mod tracker_decoder;
 mod tracker_frame_bank;
 mod tracker_frame_selection;
+mod tracker_mask_override;
 mod tracker_memory;
 mod tracker_memory_attention;
 mod tracker_pointers;
@@ -44,6 +45,9 @@ pub use tracker_frame_bank::{
 pub use tracker_frame_selection::{
     Sam3TrackerFrameSelection, Sam3TrackerFrameSelector, Sam3TrackerStoredFrame,
     import_sam3_tracker_frame_selector,
+};
+pub use tracker_mask_override::{
+    ImportedSam3TrackerMaskOverride, import_sam3_tracker_video_mask_override_checkpoint,
 };
 mod tracker_prompts;
 
