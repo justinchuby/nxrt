@@ -15,6 +15,8 @@ enum Edges {
     ReadBack,
     Join,
     Embedded(DataType),
+    PackedRotary,
+    HeadMajorRotary,
 }
 
 fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::WeightStore>)> {
@@ -31,7 +33,18 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
     let a = g.kv_state_input("a")?;
     let t = g.symbol("tokens")?;
     let l = g.symbol("length")?;
+    let rotary = if matches!(edges, Edges::PackedRotary | Edges::HeadMajorRotary) {
+        use nxrt_mobius::models::dense::{Rotary, RotaryLayout};
+        let positions = g.input("positions", DataType::Int64, vec![1.into(), t])?;
+        let rope = Rotary::new(2, 10000., 1., RotaryLayout::SplitHalves, None, 1.)?;
+        Some((rope, positions))
+    } else {
+        None
+    };
     let input = match edges {
+        Edges::PackedRotary | Edges::HeadMajorRotary => {
+            g.input("indices", DataType::Int64, vec![1.into(), t])?
+        }
         Edges::Embedded(dtype) => g.input("indices", dtype, vec![1.into(), t])?,
         _ => g.input("hidden", DataType::Float32, vec![1.into(), t, 3.into()])?,
     };
@@ -47,7 +60,7 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
     let wq = weight(&[4, 3], &[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., -1., 0.])?;
     let wk = weight(&[3, 2], &[1., 0., 0., 1., 0., -1.])?;
     let wv = weight(&[2, 3], &[0., 1., 0., -1., 0., 2.])?;
-    let scale = matches!(edges, Edges::Embedded(_))
+    let scale = (matches!(edges, Edges::Embedded(_)) || rotary.is_some())
         .then(|| weight(&[3], &[1., 0.5, 0.25]))
         .transpose()?;
     let mut x = if scale.is_some() {
@@ -62,20 +75,27 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
             .as_ref()
             .map(|s| nxrt_mobius::functional::rms_norm(&mut op, &x, s, -1, 1e-5))
             .transpose()?;
-        let mut project = |w, orientation, heads| {
-            let z = linear(
-                &mut op,
-                normalized.as_ref().unwrap_or(&x),
-                w,
-                None,
-                orientation,
-            )?;
-            let split = op.reshape_to(&z, &[0, 0, heads, 2])?;
+        let input = normalized.as_ref().unwrap_or(&x);
+        let mut q = linear(&mut op, input, &wq, None, WeightOrientation::OutputInput)?;
+        let mut k = linear(&mut op, input, &wk, None, WeightOrientation::InputOutput)?;
+        let v = linear(&mut op, input, &wv, None, WeightOrientation::OutputInput)?;
+        if let Some((rope, positions)) = &rotary
+            && matches!(edges, Edges::PackedRotary)
+        {
+            (q, k) = rope.rotate_pair(&mut op, positions, (&q, 2), (&k, 1))?;
+        }
+        let mut split = |x: &nxrt_mobius::builder::Value, heads| {
+            let split = op.reshape_to(x, &[0, 0, heads, 2])?;
             op.transpose(&split, &[0, 2, 1, 3])
         };
-        let q = project(&wq, WeightOrientation::OutputInput, 2)?;
-        let k = project(&wk, WeightOrientation::InputOutput, 1)?;
-        let v = project(&wv, WeightOrientation::OutputInput, 1)?;
+        q = split(&q, 2)?;
+        k = split(&k, 1)?;
+        let v = split(&v, 1)?;
+        if let Some((rope, positions)) = &rotary
+            && matches!(edges, Edges::HeadMajorRotary)
+        {
+            (q, k) = rope.rotate_pair(&mut op, positions, (&q, 2), (&k, 1))?;
+        }
         let next = history.append(&mut op, &k, &v)?;
         let context = next.attention(&mut op, &q, Some(&mask))?;
         let merged = op.transpose(&context, &[0, 2, 1, 3])?;

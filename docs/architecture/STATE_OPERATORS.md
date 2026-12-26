@@ -1593,6 +1593,34 @@ all histories for both integer types. Lowering to tensor feedback and
 recognizing it again yields the same logical operations. Changing the
 Gather or normalization axis invalidates this proof on both paths.
 
+#### Rotary projections
+
+Position and history length can differ. Keep position IDs, phase generation
+and standard ONNX `RotaryEmbedding` in the tensor program. The state plan
+only needs the number of rows. It follows the data input through the
+rotation and checks the declared head geometry and phase dimensions.
+
+```text
+positions ─► cos, sin ───┬──────────────► later layers
+                         ▼
+Gemm ──► packed rotation ──► split + transpose ──► K for append or Q for attention
+Gemm ──────────────────────► split + transpose ──► head-major rotation ──► K or Q
+```
+
+The [FP32 proof](../../crates/nxrt-ir/src/state/projection/rotary.rs)
+accepts packed `[B,T,H*D]` with an explicit head count or head-major
+`[B,H,T,D]`, including direct head-major feeds. Rotate an even prefix
+`R <= D` with adjacent or split-half pairing. The phase tensors are either
+`[B,T,R/2]` or matching tables `[N,R/2]` indexed by Int64 `[B,T]`.
+The tensor kernel validates lookup bounds before the affected append.
+
+Mobius `Rotary::rotate_pair` lets Q and K use different head counts with
+shared phases. In the [three-layer test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)
+the first stage produces both phase tensors once per invocation and the
+last reader releases them. The [indexed test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/rotary.rs)
+checks the stored keys by hand, including the unrotated suffix, and retries
+from the same state after a failed lookup.
+
 #### Paged execution with tensor producers
 
 For a single row, a graph can keep its projections and avoid exporting
