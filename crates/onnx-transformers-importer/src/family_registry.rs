@@ -109,6 +109,8 @@ impl FamilyRegistration {
 }
 
 pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
+    crate::vision::vitpose::POSE,
+    crate::vision::vitpose::BACKBONE,
     crate::lilt::REGISTRATION,
     crate::vision::uvdoc::REGISTRATION,
     crate::vision::uvdoc::BACKBONE,

@@ -599,6 +599,13 @@ intact. Tokenization and selecting spans from the logits are caller-owned.
 
 ## Specialized feature components
 
+`import_vitpose_patch_stem_checkpoint` accepts original Float32 ViTPose
+backbone or pose-estimation checkpoints. Feed prepared NCHW `pixel_values`
+at the configured height and width. `patch_embeddings` contains raster
+patch rows with the learned positional table and shared offset added; it has
+no class token. The transformer blocks and pose decoder are not part of
+this component.
+
 `import_lilt_embeddings_checkpoint` imports LiLT's paired text and
 bounding-box embeddings from base or task checkpoints with original
 Float32 weights. Feed Int64 `input_ids`, `token_type_ids`, and

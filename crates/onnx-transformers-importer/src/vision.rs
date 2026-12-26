@@ -38,6 +38,7 @@ pub(crate) mod swiftformer;
 pub(crate) mod swin;
 pub(crate) mod uvdoc;
 pub(crate) mod vit;
+pub(crate) mod vitpose;
 
 use crate::{
     CONFIG, INDEX, ImportOptions, ShardIndex, config::label_rows, open_checkpoint_weights,
