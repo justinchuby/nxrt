@@ -1,4 +1,6 @@
 use super::*;
+#[path = "sam3_video_replay.rs"]
+mod video_replay;
 use nxrt_mobius::models::two_way_spatial_attention::TwoWayGuidance;
 use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
@@ -3003,6 +3005,7 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
             );
         }
     }
+    video_replay::check(root.path(), video, video_weights);
     let (mut backbone, tower) = windowed_tower();
     backbone["image_size"] = json!(4);
     cfg["vision_config"] = json!({"backbone_config":backbone,"fpn_hidden_size":8,
