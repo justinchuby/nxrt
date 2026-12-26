@@ -5,6 +5,7 @@ mod alibi;
 mod ast;
 mod bloom;
 mod clip;
+mod cohere_asr_v2;
 mod config;
 mod dac;
 mod decision_transformer;
@@ -23,6 +24,7 @@ mod jev_head;
 mod lfm3;
 mod minimax_m3_projector;
 mod mistral_large4_indexer;
+pub use cohere_asr_v2::import_cohere_asr_v2_subsampler_checkpoint;
 mod mistral_large4_projector;
 pub use mistral_large4_indexer::{
     ImportedMistralLarge4Indexer, import_mistral_large4_indexer_checkpoint,
