@@ -1834,31 +1834,39 @@ impl SessionBuilder {
                         placement::compile_only_host_compiler(candidate.provider.as_ref())
                     }));
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
-            let can_plan_closed_regions = can_plan_closed_regions
-                || (can_plan_controlled_regions
-                    && opset_conversion == OpsetConversionPolicy::None
-                    && planner.authored_host_pin_requires_cover(&graph)?);
             let cost_model = self.placement_cost_model.take();
             let compare_unpinned_covers = cost_model.is_some() && level == OptimizationLevel::None;
             if let Some(cost_model) = cost_model {
                 planner = planner.with_cost_model(cost_model);
             }
-            let region_planning =
-                can_plan_closed_regions.then_some(placement::SessionRegionPlanning {
-                    model_path: model_path.as_deref(),
-                    weights: &weights,
-                    compare_unpinned_covers,
-                    preparation: PreparationOptions {
-                        level,
-                        conversion: opset_conversion,
-                    },
-                });
-            Some(planner.plan_for_session(
-                &graph,
-                Some(weights.as_ref()),
-                &self.load_limits,
-                region_planning,
-            )?)
+            let region_planning = placement::SessionRegionPlanning {
+                model_path: model_path.as_deref(),
+                weights: &weights,
+                compare_unpinned_covers,
+                preparation: PreparationOptions {
+                    level,
+                    conversion: opset_conversion,
+                },
+            };
+            Some(
+                if !can_plan_closed_regions
+                    && can_plan_controlled_regions
+                    && opset_conversion == OpsetConversionPolicy::None
+                {
+                    planner.plan_for_authored_host_pins(
+                        &graph,
+                        &self.load_limits,
+                        region_planning,
+                    )?
+                } else {
+                    planner.plan_for_session(
+                        &graph,
+                        Some(weights.as_ref()),
+                        &self.load_limits,
+                        can_plan_closed_regions.then_some(region_planning),
+                    )?
+                },
+            )
         } else {
             None
         };
