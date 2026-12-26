@@ -6,6 +6,7 @@ use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_guided_masks_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
+use onnx_transformers_importer::import_sam3_tracker_memory_mask_checkpoint;
 use onnx_transformers_importer::{
     Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
 };
@@ -1527,6 +1528,110 @@ fn sam3_tracker_mask_prompt_normalizes_each_pixel_and_uses_image_fourier_table()
         &out[1].to_vec_f32(),
         &[-1., 1., -1., 1., -s, -s, s, s, 0., 0., 0., 0., s, s, s, s],
         "SAM3 tracker image midpoint Fourier coordinates in x/y order",
+    );
+}
+
+#[test]
+fn sam3_tracker_video_memory_mask_projects_padded_rectangular_masks() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = json!({
+        "model_type":"sam3_tracker_video", "architectures":["Sam3TrackerVideoModel"],
+        "mask_downsampler_embed_dim":2, "mask_downsampler_total_stride":4,
+        "mask_downsampler_hidden_act":"relu"
+    });
+    let mut tensors = Vec::new();
+    let mut add = |name: &str, shape: &[usize], data: &[f32]| {
+        tensors.push(SourceTensor {
+            name: format!("tracker_model.memory_encoder.mask_downsampler.{name}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    let mut first = [0.; 36];
+    first[4] = 1.;
+    first[13] = -1.;
+    let mut second = [0.; 576];
+    second[0] = 1.;
+    second[36] = -1.;
+    for (i, channels, input, weights) in [(0, 4, 1, &first[..]), (1, 16, 4, &second[..])] {
+        add(
+            &format!("layers.{i}.conv.weight"),
+            &[channels, input, 3, 3],
+            weights,
+        );
+        add(
+            &format!("layers.{i}.conv.bias"),
+            &[channels],
+            &vec![0.; channels],
+        );
+        add(
+            &format!("layers.{i}.layer_norm.weight"),
+            &[channels],
+            &vec![1.; channels],
+        );
+        add(
+            &format!("layers.{i}.layer_norm.bias"),
+            &[channels],
+            &vec![0.; channels],
+        );
+    }
+    let mut projection = [0.; 32];
+    projection[0] = 1.;
+    add("final_conv.weight", &[2, 16, 1, 1], &projection);
+    add("final_conv.bias", &[2], &[0.01, -0.02]);
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let opts = ImportOptions::default();
+    let model = import_sam3_tracker_memory_mask_checkpoint(root.path(), admission.clone(), opts)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.width, 2);
+    assert!(
+        model
+            .weights
+            .named_initializer("tracker_model.memory_encoder.mask_downsampler.final_conv.weight")
+            .is_some()
+    );
+    let values = (0..126)
+        .map(|i| (i as f32 - 27.) * 0.0001)
+        .collect::<Vec<_>>();
+    let mask = Tensor::from_f32(&[2, 1, 7, 9], &values).unwrap();
+    let out = session(model.graph, model.weights, "none")
+        .run(&[("memory_masks", &mask)])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 2, 2, 3]);
+    let project = |x: f32| {
+        let x = (x / (0.5 * x * x + 1e-6).sqrt()).max(0.);
+        0.01 + x / (0.125 * x * x + 1e-6).sqrt()
+    };
+    let want = [0, 63]
+        .into_iter()
+        .flat_map(|base| {
+            [
+                0.01,
+                0.01,
+                0.01,
+                0.01,
+                project(values[base + 20]),
+                project(values[base + 24]),
+            ]
+            .into_iter()
+            .chain([-0.02; 6])
+        })
+        .collect::<Vec<_>>();
+    near(
+        &out[0].to_vec_f32(),
+        &want,
+        "SAM3 tracker video two-stage memory mask",
+    );
+    cfg["mask_downsampler_total_stride"] = json!(6);
+    fs::write(root.path().join("config.json"), cfg.to_string()).unwrap();
+    let error = import_sam3_tracker_memory_mask_checkpoint(root.path(), admission, opts)
+        .err()
+        .expect("inexact stage count must be rejected");
+    assert!(
+        error.to_string().contains("not an exact power"),
+        "{error:#}"
     );
 }
 

@@ -90,6 +90,7 @@ pub mod sparse_prompt_mask_pipeline;
 pub mod spatial_conv;
 pub mod spatial_feature_pyramid;
 pub mod spatial_fold_projection;
+pub mod spatial_mask_downsampler;
 pub mod spatial_prompt_encoder;
 pub mod spatial_query_decoder;
 pub mod spatial_reduction_vision;
