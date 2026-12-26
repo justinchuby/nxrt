@@ -79,7 +79,14 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 KvScore::Plain | KvScore::Mask(KvRowMask::Additive(..)) => None,
             };
             let span = match visibility {
-                Some(([1, 1, 1, _], visible)) => crate::kernels::attention::boolean_span(visible),
+                Some(([1, 1, 1, _], visible)) => {
+                    // The first query has the earliest window start and
+                    // the last query aligns with the final key. Older holes
+                    // cannot force per-key filtering inside this chunk.
+                    let (lo, _) =
+                        AttentionWindow::kv_range(reader.options.visibility, end, rows.row_count());
+                    crate::kernels::attention::boolean_span(visible, lo, end)
+                }
                 _ => None,
             };
             let (first, last) = span.unwrap_or((0, end));
