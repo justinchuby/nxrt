@@ -20,6 +20,21 @@ pub struct KvAttentionOptions {
     pub softcap: Option<f32>,
 }
 
+/// ONNX Attention qk_matmul_output_mode. A score tensor is only produced
+/// on explicit request and costs B * Hq * U * L FP32 elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+pub enum KvScoreMode {
+    /// Scaled QK product, before softcap.
+    Raw = 0,
+    /// After optional softcap, before mask and bias.
+    Capped = 1,
+    /// After mask and bias, before softmax.
+    Masked = 2,
+    /// Softmax probabilities.
+    Probabilities = 3,
+}
+
 fn positive(name: &str, n: f32) -> Result<f32, String> {
     if n.is_finite() && n > 0. {
         Ok(n)
@@ -31,7 +46,8 @@ fn positive(name: &str, n: f32) -> Result<f32, String> {
 }
 
 impl KvAttentionOptions {
-    pub(super) fn parse(node: &Node) -> Result<Self, String> {
+    pub(super) fn parse(node: &Node) -> Result<(Self, KvScoreMode), String> {
+        let mut mode = KvScoreMode::Raw;
         let mut opts = Self::default();
         let rule = &mut opts.visibility;
         for (name, value) in &node.attributes {
@@ -41,6 +57,19 @@ impl KvAttentionOptions {
                 ))
             };
             match name.as_str() {
+                "qk_matmul_output_mode" => {
+                    mode = match value.as_int() {
+                        Some(0) => KvScoreMode::Raw,
+                        Some(1) => KvScoreMode::Capped,
+                        Some(2) => KvScoreMode::Masked,
+                        Some(3) => KvScoreMode::Probabilities,
+                        _ => {
+                            return Err(error(
+                                "KVAttention qk_matmul_output_mode must be an INT in 0..=3",
+                            ));
+                        }
+                    };
+                }
                 "scale" => {
                     opts.scale = Some(positive(name, value.as_float().ok_or_else(invalid)?)?)
                 }
@@ -68,7 +97,7 @@ impl KvAttentionOptions {
                 _ => return Err(invalid()),
             }
         }
-        Ok(opts)
+        Ok((opts, mode))
     }
 
     /// Emit the same options on a fresh native read or its ONNX projection.

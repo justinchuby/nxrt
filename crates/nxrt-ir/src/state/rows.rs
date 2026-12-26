@@ -180,6 +180,7 @@ impl KvRowRegion {
                     query,
                     mask,
                     options,
+                    scores: None,
                     output: y,
                 } if state == observed && *y == output => Some((*query, *mask, *options)),
                 _ => None,

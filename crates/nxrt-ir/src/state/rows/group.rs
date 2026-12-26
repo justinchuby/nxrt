@@ -41,6 +41,7 @@ impl RowGroup {
                     state,
                     query,
                     mask,
+                    scores: None,
                     output,
                     ..
                 } => {

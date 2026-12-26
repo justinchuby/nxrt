@@ -206,6 +206,7 @@ fn project_kv(
                 query,
                 mask,
                 options,
+                scores,
                 output,
             } => {
                 let node = graph
@@ -222,6 +223,11 @@ fn project_kv(
                 }
                 let mut read = Node::new(NodeId(0), "Attention", inputs, vec![output]);
                 read.attributes = options.attributes()?;
+                if let Some((id, mode)) = scores {
+                    read.set_outputs(vec![Some(output), None, None, Some(id)]);
+                    read.attributes
+                        .insert("qk_matmul_output_mode".into(), Attribute::Int(mode as i64));
+                }
                 graph.replace_node(node, read);
             }
             _ => {
