@@ -1723,12 +1723,25 @@ fn step3p7_attention_context_replays_typed_kv_with_local_causality() {
 
 #[test]
 fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
+    check_step3p7_block(false);
+}
+
+#[test]
+fn step3p7_routed_block_matches_separate_experts_and_shared_ffn() {
+    check_step3p7_block(true);
+}
+
+fn check_step3p7_block(routed: bool) {
     use onnx_transformers_importer::{
         import_step3p7_attention_checkpoint, import_step3p7_attention_context_checkpoint,
         import_step3p7_attention_readout_checkpoint,
     };
     use onnx_transformers_importer::{
         import_step3p7_dense_block_checkpoint, import_step3p7_feed_forward_checkpoint,
+    };
+    use onnx_transformers_importer::{
+        import_step3p7_experts_checkpoint, import_step3p7_routed_block_checkpoint,
+        import_step3p7_router_checkpoint,
     };
     use onnx_transformers_importer::{
         import_step3p7_qkv_checkpoint, import_step3p7_rotary_qkv_checkpoint,
@@ -1747,6 +1760,20 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
             "attention_other_setting":{"num_attention_heads":2,"num_attention_groups":1},
         },
     });
+    if routed {
+        let text = cfg["text_config"].as_object_mut().unwrap();
+        text.extend(
+            json!({
+                "moe_layers_enum":[0], "share_expert_dim":1, "moe_num_experts":2,
+                "moe_top_k":1, "moe_intermediate_size":1, "need_fp32_gate":true,
+                "use_moe_router_bias":true, "moe_router_activation":"sigmoid",
+                "swiglu_limits":[1.],
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+    }
     let enc = |x: &[f32]| {
         x.iter()
             .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
@@ -1787,6 +1814,33 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
             shape,
             dtype: "BF16",
             bytes: enc(&x),
+        });
+    }
+    if routed {
+        for tensor in &mut tensors {
+            tensor.name = tensor.name.replace(".mlp.", ".share_expert.");
+        }
+        for (role, shape, values) in [
+            ("gate.weight", vec![2, 2], [1., 0., 0., 1.]),
+            ("gate_proj.weight", vec![2, 1, 2], [1., 0., 0., 1.]),
+            ("up_proj.weight", vec![2, 1, 2], [0., 1., 1., 0.]),
+            ("down_proj.weight", vec![2, 2, 1], [0.5, -1., 0.75, 1.]),
+        ] {
+            tensors.push(SourceTensor {
+                name: format!("model.layers.0.moe.{role}"),
+                shape,
+                dtype: "BF16",
+                bytes: enc(&values),
+            });
+        }
+        tensors.push(SourceTensor {
+            name: "model.layers.0.moe.router_bias".into(),
+            shape: vec![2],
+            dtype: "F32",
+            bytes: [0.25f32, 0.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
         });
     }
     write_checkpoint(root.path(), &cfg, &tensors, true);
@@ -1872,13 +1926,13 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
         let (graph, groups) = combined.into_parts();
         assert_eq!(groups[0].ports.len(), 2);
         let mut combined = session(graph, weights, "none");
-        let (block, weights) = import_step3p7_dense_block_checkpoint(
-            root.path(),
-            Arc::new(Admission::default()),
-            opts,
-            0,
-        )
-        .unwrap();
+        let import_block = if routed {
+            import_step3p7_routed_block_checkpoint
+        } else {
+            import_step3p7_dense_block_checkpoint
+        };
+        let (block, weights) =
+            import_block(root.path(), Arc::new(Admission::default()), opts, 0).unwrap();
         let (block, state) = block.into_parts();
         assert_eq!(state[0].ports.len(), 2);
         let mut block = session(block, weights, "none");
@@ -1890,6 +1944,26 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
         )
         .unwrap();
         let mut ffn = session(ffn.graph, ffn.weights, "none");
+        let mut experts = routed.then(|| {
+            let router = import_step3p7_router_checkpoint(
+                root.path(),
+                Arc::new(Admission::default()),
+                opts,
+                0,
+            )
+            .unwrap();
+            let bank = import_step3p7_experts_checkpoint(
+                root.path(),
+                Arc::new(Admission::default()),
+                opts,
+                0,
+            )
+            .unwrap();
+            (
+                session(router.graph, router.weights, "none"),
+                session(bank.graph, bank.weights, "none"),
+            )
+        });
         let mut context = session(context, Arc::new(WeightStore::new()), "none");
         let mut readout = session(readout.graph, readout.weights, "none");
         let rotated_2 = import_step3p7_rotary_qkv_checkpoint(
@@ -1980,7 +2054,20 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
                 &enc(&norm(residual, [-0.25, 0.5])),
             )
             .unwrap();
-            let f = decode(&ffn.run(&[("hidden_states", &fi)]).unwrap()[0]);
+            let mut f = decode(&ffn.run(&[("hidden_states", &fi)]).unwrap()[0]);
+            if let Some((router, experts)) = &mut experts {
+                let route = router.run(&[("hidden_states", &fi)]).unwrap();
+                let y = experts
+                    .run(&[
+                        ("hidden_states", &fi),
+                        ("selected_experts", &route[0]),
+                        ("routing_weights", &route[1]),
+                    ])
+                    .unwrap();
+                for (f, y) in f.iter_mut().zip(decode(&y[0])) {
+                    *f = round(*f + y);
+                }
+            }
             let expected = std::array::from_fn::<_, 2, _>(|i| round(residual[i] + f[i]));
             let out = block
                 .run(&[
