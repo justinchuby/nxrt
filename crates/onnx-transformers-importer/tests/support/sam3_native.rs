@@ -3,7 +3,6 @@ use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
-use onnx_transformers_importer::import_sam3_tracker_mask_feedback_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
 use onnx_transformers_importer::{
     Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
@@ -17,6 +16,10 @@ use onnx_transformers_importer::{
 };
 use onnx_transformers_importer::{
     import_sam3_lite_text_encoder_checkpoint, import_sam3_lite_text_prompt_checkpoint,
+};
+use onnx_transformers_importer::{
+    import_sam3_tracker_image_mask_feedback_checkpoint,
+    import_sam3_tracker_mask_feedback_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_tracker_image_masks_checkpoint, import_sam3_tracker_mask_decoder_checkpoint,
@@ -1969,7 +1972,7 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
             "tracker first-frame pixel composition",
         );
     }
-    check_sam3_mask_feedback(&path, &image, &fine, &mid, &pos);
+    check_sam3_mask_feedback(&path, &pixels, &image, &fine, &mid, &pos);
     cfg["vision_config"]["backbone_feature_sizes"][2] = json!([3, 3]);
     fs::write(path.join("config.json"), cfg.to_string()).unwrap();
     let error = import_sam3_tracker_image_masks_checkpoint(
@@ -1989,6 +1992,7 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
 
 fn check_sam3_mask_feedback(
     path: &Path,
+    pixels: &Tensor,
     image: &Tensor,
     fine: &Tensor,
     mid: &Tensor,
@@ -2017,7 +2021,8 @@ fn check_sam3_mask_feedback(
         ])
         .unwrap();
     let m =
-        import_sam3_tracker_mask_feedback_checkpoint(path, admission, None, false, opts).unwrap();
+        import_sam3_tracker_mask_feedback_checkpoint(path, admission.clone(), None, false, opts)
+            .unwrap();
     assert!(
         m.weights
             .named_initializer("prompt_encoder.no_mask_embed.weight")
@@ -2029,18 +2034,27 @@ fn check_sam3_mask_feedback(
             .is_some()
     );
     let mut native = session(m.graph, m.weights, "none");
+    let model =
+        import_sam3_tracker_image_mask_feedback_checkpoint(path, admission, None, false, opts)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut pixel_graph = session(model.graph, model.weights, "none");
     for shape in [[2, 1, 8, 8], [2, 1, 13, 17]] {
         let input = Tensor::from_f32(&shape, &vec![0.5; shape.iter().product()]).unwrap();
         let out = native
             .run(&[shares[0], shares[1], shares[2], ("input_masks", &input)])
             .unwrap();
-        for (actual, expected) in out.iter().zip(&expected) {
-            assert_eq!(actual.shape, expected.shape);
-            near(
-                &actual.to_vec_f32(),
-                &expected.to_vec_f32(),
-                "tracker mask-only feedback",
-            );
+        let pixel_out = pixel_graph
+            .run(&[("pixel_values", pixels), ("input_masks", &input)])
+            .unwrap();
+        for (outputs, label) in [
+            (out, "tracker mask-only feedback"),
+            (pixel_out, "tracker first-frame pixel and mask feedback"),
+        ] {
+            assert_eq!(outputs.len(), expected.len());
+            for (actual, expected) in outputs.iter().zip(&expected) {
+                assert_eq!(actual.shape, expected.shape);
+                near(&actual.to_vec_f32(), &expected.to_vec_f32(), label);
+            }
         }
     }
 }
