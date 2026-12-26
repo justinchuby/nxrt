@@ -245,10 +245,10 @@ pub(crate) fn execute(
     }
     // Derive views here from the validated original operands. Callers cannot
     // substitute unchecked shape/stride slices into the pointer-access loop.
-    let mut a_shape: SmallVec<[usize; 6]> = inputs[0].shape.iter().copied().collect();
-    let mut a_strides: SmallVec<[i64; 6]> = inputs[0].strides.iter().copied().collect();
-    let mut b_shape: SmallVec<[usize; 6]> = inputs[1].shape.iter().copied().collect();
-    let mut b_strides: SmallVec<[i64; 6]> = inputs[1].strides.iter().copied().collect();
+    let mut a_shape: SmallVec<usize, 6> = inputs[0].shape.iter().copied().collect();
+    let mut a_strides: SmallVec<i64, 6> = inputs[0].strides.iter().copied().collect();
+    let mut b_shape: SmallVec<usize, 6> = inputs[1].shape.iter().copied().collect();
+    let mut b_strides: SmallVec<i64, 6> = inputs[1].strides.iter().copied().collect();
     for (shape, strides, transpose) in [
         (&mut a_shape, &mut a_strides, epilogue.transpose_a),
         (&mut b_shape, &mut b_strides, epilogue.transpose_b),
@@ -273,7 +273,7 @@ pub(crate) fn execute(
         )));
     }
     let geometry = super::matmul_geometry_from_shapes(&a_shape, &b_shape)?;
-    let mut expected: SmallVec<[usize; 6]> = geometry.batch_shape.iter().copied().collect();
+    let mut expected: SmallVec<usize, 6> = geometry.batch_shape.iter().copied().collect();
     if a_shape.len() > 1 {
         expected.push(geometry.m);
     }

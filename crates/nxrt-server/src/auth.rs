@@ -33,7 +33,7 @@ impl ApiKeys {
                 continue;
             }
             ensure!(
-                axum::http::HeaderValue::from_str(key).is_ok(),
+                axum::http::HeaderValue::from_bytes(key.as_bytes()).is_ok(),
                 "API key {} cannot be sent as an HTTP header; remove invalid HTTP header control characters or line breaks",
                 index + 1
             );
@@ -320,7 +320,7 @@ mod tests {
         ] {
             let mut request = axum::http::Request::builder().uri(path);
             if let Some(value) = auth {
-                request = request.header(header::AUTHORIZATION, value);
+                request = request.header(header::AUTHORIZATION, value.as_bytes());
             }
             if let Some(value) = xkey {
                 request = request.header("x-api-key", value);

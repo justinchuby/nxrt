@@ -67,7 +67,7 @@ fn load() -> std::result::Result<CudaRt, String> {
     // they disagreed the failure surfaced as the *last* candidate tried (e.g. a
     // Linux `.so` name failing on Windows), reading like "this machine has no
     // CUDA" rather than "this list is stale".
-    for name in nxrt_cuda_version_guard::cudart_candidates() {
+    for &name in nxrt_cuda_version_guard::cudart_candidates() {
         // SAFETY: loading a shared library can run initializers; `cudart` is a
         // trusted NVIDIA runtime that the CUDA EP already loads in-process.
         let lib = match unsafe { Library::new(name) } {

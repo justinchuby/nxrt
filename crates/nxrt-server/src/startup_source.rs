@@ -149,7 +149,7 @@ mod tests {
                 seen.lock().unwrap().push(path.into());
                 for (repository, files) in &repositories {
                     if path == format!("/api/models/{repository}/revision/main") || path == format!("/api/models/{repository}/revision/{}", "a".repeat(40)) {
-                        let siblings = files.iter().map(|(name, bytes)| json!({"rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}})).collect::<Vec<_>>();
+                        let siblings = files.iter().map(|(name, bytes)| json!({"rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":hex::encode(Sha256::digest(bytes))}})).collect::<Vec<_>>();
                         return axum::Json(json!({"sha":"a".repeat(40),"siblings":siblings})).into_response();
                     }
                     let prefix = format!("/{repository}/resolve/{}/", "a".repeat(40));

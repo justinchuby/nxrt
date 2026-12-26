@@ -165,7 +165,7 @@ optional = true
 default-features = false
 
 [dependencies.regex-syntax]
-version = "0.8.5"
+version = "0.8.12"
 optional = true
 default-features = false
 

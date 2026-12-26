@@ -203,6 +203,7 @@ fn enforce_inventory(count: usize) -> Result<(), String> {
 
 fn repo_root() -> PathBuf {
     let output = Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .expect("git must be available to locate the repository root");

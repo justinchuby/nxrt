@@ -463,7 +463,7 @@ impl CompletedTransfer {
     }
 }
 fn record_name(prefix: &str, id: &str) -> String {
-    format!("{prefix}{:x}", Sha256::digest(id.as_bytes()))
+    format!("{prefix}{}", hex::encode(Sha256::digest(id.as_bytes())))
 }
 fn package_name(id: &str) -> String {
     record_name("package-", id)
@@ -938,7 +938,7 @@ impl CacheRoot {
             .map_err(|_| anyhow::anyhow!("model cache accounting lock poisoned"))?;
         let mut nonce = [0_u8; 16];
         getrandom::fill(&mut nonce).context("allocate cache deletion transaction id")?;
-        let trash = format!(".nxrt-trash-{:x}", Sha256::digest(nonce));
+        let trash = format!(".nxrt-trash-{}", hex::encode(Sha256::digest(nonce)));
         self.directory
             .rename(name, &self.directory, &trash)
             .with_context(|| {
@@ -1532,7 +1532,7 @@ pub mod gguf_execution_tests {
             "purpose":{"kind":"gguf_artifacts","artifacts":{
                 "primary":primary,"sidecars":sidecars,"resolved_sidecars":if draft.is_empty() { vec!["mmproj"] } else { vec!["mmproj", "mtp"] }}},
             "siblings":files.iter().map(|(name,bytes)| serde_json::json!({
-                "rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}
+                "rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":hex::encode(Sha256::digest(bytes))}
             })).collect::<Vec<_>>()
         });
         DownloadPlan::decode(

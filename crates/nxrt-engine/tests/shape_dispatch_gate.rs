@@ -57,6 +57,7 @@ fn allowance() -> BTreeMap<&'static str, usize> {
 
 fn repo_root() -> PathBuf {
     let output = Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .expect("git must be available to locate the repository root");

@@ -983,7 +983,7 @@ pub(super) struct WorkspaceMembershipPatch {
     members: Vec<(WorkspaceSiteId, Option<Arc<WorkspaceKernelMembership>>)>,
 }
 #[derive(Default)]
-struct WorkspaceKernelSubscribers(SmallVec<[std::sync::Weak<WorkspaceKernelMembership>; 1]>);
+struct WorkspaceKernelSubscribers(SmallVec<std::sync::Weak<WorkspaceKernelMembership>, 1>);
 impl WorkspaceKernelSubscribers {
     fn subscribe(&mut self, site: WorkspaceSiteId, scope: &mut WorkspaceCollectionBuilder) {
         // Only dead memberships are removed. An invalid scope may still need
@@ -1156,7 +1156,7 @@ pub(crate) struct KernelCache {
     /// lookup stay O(variants_per_node) instead of scanning the full cache.
     /// Verified against `entries.len()` via `indexed_entry_count` so direct
     /// mutations to `entries` self-heal cleanly.
-    node_keys: FastMap<u32, smallvec::SmallVec<[KernelKey; 4]>>,
+    node_keys: FastMap<u32, smallvec::SmallVec<KernelKey, 4>>,
     indexed_entry_count: usize,
     /// Node-scoped immutable owners survive every compiled variant. Keep
     /// load-time provider ownership distinct from the kernel's shared memo.
@@ -1431,7 +1431,7 @@ impl KernelCache {
         if keys.len() <= bound {
             return Ok(());
         }
-        let mut variants: smallvec::SmallVec<[(u64, KernelKey); 8]> = keys
+        let mut variants: smallvec::SmallVec<(u64, KernelKey), 8> = keys
             .iter()
             .filter_map(|key| {
                 self.entries

@@ -2989,7 +2989,7 @@ impl SpmdDecodePools {
     /// worker counts (contiguous, non-overlapping, last node absorbs the
     /// remainder), matching [`crate::decode_numa`] so weight placement and
     /// compute dispatch always line up.
-    fn node_row_lengths(&self, n: usize) -> smallvec::SmallVec<[usize; 8]> {
+    fn node_row_lengths(&self, n: usize) -> smallvec::SmallVec<usize, 8> {
         let node_count = self.node_worker_counts.len();
         let mut lengths = smallvec::SmallVec::with_capacity(node_count);
         let mut assigned = 0;
@@ -3012,7 +3012,7 @@ impl SpmdDecodePools {
     /// Alignment is computed on this order (see
     /// [`Self::worker_row_segments_aligned`]) so that permuting cannot change
     /// which boundaries exist, only who receives them.
-    fn worker_row_segments_canonical(&self, n: usize) -> smallvec::SmallVec<[(usize, usize); 64]> {
+    fn worker_row_segments_canonical(&self, n: usize) -> smallvec::SmallVec<(usize, usize), 64> {
         let node_lengths = self.node_row_lengths(n);
         let mut segments = smallvec::SmallVec::with_capacity(self.total_workers);
         let mut node_start = 0;
@@ -3056,7 +3056,7 @@ impl SpmdDecodePools {
     /// [`Self::worker_row_segments_canonical`] with the configured chunk
     /// permutation applied. This is what dispatch and `place_rows` both read, so
     /// a lane touches and computes the same rows.
-    fn worker_row_segments(&self, n: usize) -> smallvec::SmallVec<[(usize, usize); 64]> {
+    fn worker_row_segments(&self, n: usize) -> smallvec::SmallVec<(usize, usize), 64> {
         let mut segments = self.worker_row_segments_canonical(n);
         self.permute_segments(&mut segments);
         segments
@@ -3077,7 +3077,7 @@ impl SpmdDecodePools {
         &self,
         n: usize,
         align: usize,
-    ) -> smallvec::SmallVec<[(usize, usize); 64]> {
+    ) -> smallvec::SmallVec<(usize, usize), 64> {
         let base = self.worker_row_segments_canonical(n);
         if align <= 1 {
             let mut base = base;
@@ -3168,7 +3168,7 @@ impl SpmdDecodePools {
         &self,
         n: usize,
         align: usize,
-    ) -> smallvec::SmallVec<[(usize, usize); 64]> {
+    ) -> smallvec::SmallVec<(usize, usize), 64> {
         self.work_stealing_segments_with_tiles(n, align, self.effective_steal_tiles_per_worker())
     }
 
@@ -3184,9 +3184,9 @@ impl SpmdDecodePools {
         n: usize,
         align: usize,
         tiles_per_worker: usize,
-    ) -> smallvec::SmallVec<[(usize, usize); 64]> {
+    ) -> smallvec::SmallVec<(usize, usize), 64> {
         if n == 0 {
-            return smallvec::smallvec![(0, 0)];
+            return smallvec::SmallVec::from([(0, 0)]);
         }
         let (align, target) = self.work_stealing_tile_plan(n, align, tiles_per_worker);
         // A shortcut, not a semantic: at `target <= total_workers` the loop
@@ -3207,7 +3207,7 @@ impl SpmdDecodePools {
         &self,
         n: usize,
         align: usize,
-    ) -> smallvec::SmallVec<[(usize, usize); 64]> {
+    ) -> smallvec::SmallVec<(usize, usize), 64> {
         if self.uses_work_stealing() {
             self.work_stealing_segments_aligned(n, align)
         } else {

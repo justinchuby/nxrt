@@ -198,7 +198,7 @@ impl Packed {
                         if !cfg!(miri) && work >= 64 * 1024 && rayon::current_num_threads() > 1 {
                             let tokens = routes.len() / l.selections;
                             let unique_count = tokens * slots;
-                            let mut unique_acts: smallvec::SmallVec<[&[f32]; 8]> =
+                            let mut unique_acts: smallvec::SmallVec<&[f32], 8> =
                                 smallvec::SmallVec::with_capacity(unique_count);
                             for idx in 0..unique_count {
                                 unique_acts.push(rows.get(idx, &mut [])?);
@@ -416,7 +416,7 @@ impl Packed {
                         {
                             let tokens = routes.len() / l.selections;
                             let unique_count = tokens * slots;
-                            let mut unique_acts: smallvec::SmallVec<[&[f32]; 8]> =
+                            let mut unique_acts: smallvec::SmallVec<&[f32], 8> =
                                 smallvec::SmallVec::with_capacity(unique_count);
                             for idx in 0..unique_count {
                                 unique_acts.push(rows.get(idx, &mut [])?);
@@ -1056,7 +1056,7 @@ impl Packed {
 
                 let col_chunk = if l.n >= 64 { 64 } else { l.n };
                 let col_tiles = l.n.div_ceil(col_chunk);
-                let mut runs: smallvec::SmallVec<[ExpertRun; 64]> = smallvec::SmallVec::new();
+                let mut runs: smallvec::SmallVec<ExpertRun, 64> = smallvec::SmallVec::new();
                 let mut start = 0;
                 while start < order.len() {
                     let expert = routes[order[start]];

@@ -431,7 +431,7 @@ pub fn validate_case_signature(
 /// SHA-256 of canonical compact JSON for legal corpus records.
 pub fn corpus_digest(cases: &[CaseRecord]) -> String {
     let bytes = serde_json::to_vec(cases).expect("CaseRecord serialization is infallible");
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn checked_numel(shape: &[usize]) -> Option<usize> {

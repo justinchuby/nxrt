@@ -434,7 +434,7 @@ impl QLinearMatMulKernel {
                 )
             }
         };
-        let mut batch_index = SmallVec::<[usize; 4]>::new();
+        let mut batch_index = SmallVec::<usize, 4>::new();
         batch_index.resize(geometry.batch_shape.len(), 0);
         for batch in 0..geometry.batch_count {
             let a_batch = geometry.a_batch_offset(&batch_index);
@@ -1113,12 +1113,12 @@ struct Geometry {
     a_matrix_len: usize,
     b_matrix_len: usize,
     tile_len: usize,
-    a_batch: SmallVec<[usize; 4]>,
-    b_batch: SmallVec<[usize; 4]>,
+    a_batch: SmallVec<usize, 4>,
+    b_batch: SmallVec<usize, 4>,
     batch_shape: Vec<usize>,
     batch_count: usize,
     result_len: usize,
-    output_shape: SmallVec<[usize; 4]>,
+    output_shape: SmallVec<usize, 4>,
 }
 
 fn checked_elements(shape: &[usize], name: &str) -> Result<usize> {
@@ -1150,10 +1150,8 @@ impl Geometry {
                 "QLinearMatMul: inner dims disagree ({k} vs {b_k})"
             )));
         }
-        let a_batch: SmallVec<[usize; 4]> =
-            a[..a.len().saturating_sub(2)].iter().copied().collect();
-        let b_batch: SmallVec<[usize; 4]> =
-            b[..b.len().saturating_sub(2)].iter().copied().collect();
+        let a_batch: SmallVec<usize, 4> = a[..a.len().saturating_sub(2)].iter().copied().collect();
+        let b_batch: SmallVec<usize, 4> = b[..b.len().saturating_sub(2)].iter().copied().collect();
         let batch_shape = broadcast_shapes(&a_batch, &b_batch)?;
         let batch_count = if m == 0 || n == 0 {
             0
@@ -1176,7 +1174,7 @@ impl Geometry {
         } else {
             checked_elements(&[k, n], "B matrix")?
         };
-        let mut output_shape: SmallVec<[usize; 4]> = batch_shape.iter().copied().collect();
+        let mut output_shape: SmallVec<usize, 4> = batch_shape.iter().copied().collect();
         if !a_1d {
             output_shape.push(m);
         }

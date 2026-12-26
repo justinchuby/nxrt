@@ -10,11 +10,12 @@ categories = ["science"]
 
 [features]
 # Shared independent oracle for the native EP integration tests.
-test-conformance = ["dep:sha2"]
+test-conformance = ["dep:hex", "dep:sha2"]
 
 [dependencies]
 half = { workspace = true }
 nxrt-ir = { workspace = true }
+hex = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
 [lints]

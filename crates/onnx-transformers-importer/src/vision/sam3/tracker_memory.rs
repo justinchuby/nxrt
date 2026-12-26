@@ -478,7 +478,7 @@ impl Config {
                 .checked_add(pad)
                 .and_then(|x| x.checked_sub(kernel))
                 .context("tracker memory mask padded extent cannot fit the downsampling kernel")?
-                / mask.stride.get()
+                / mask.stride
                 + 1;
         }
         Ok(extent)

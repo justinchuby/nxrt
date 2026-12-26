@@ -17,8 +17,8 @@ use crate::config::MirostatVersion;
 use nxrt_llguidance::api::{GrammarInit, ParserLimits, TopLevelGrammar};
 use nxrt_llguidance::toktrie::{ApproximateTokEnv, InferenceCapabilities, TokRxInfo, TokTrie};
 use nxrt_llguidance::{Constraint as LlgConstraint, ParserFactory};
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha12Rng;
 
 /// Token id used by the generation engine.
 pub type TokenId = u32;
@@ -4054,12 +4054,12 @@ impl LogitProcessor for AdaptivePProcessor {
 pub struct XtcProcessor {
     pub probability: f32,
     pub threshold: f32,
-    rng: Mutex<StdRng>,
+    rng: Mutex<ChaCha12Rng>,
 }
 
 impl XtcProcessor {
     pub fn new(probability: f32, threshold: f32, seed: Option<u64>) -> Self {
-        let rng = seed.map_or_else(StdRng::from_os_rng, StdRng::seed_from_u64);
+        let rng = seed.map_or_else(rand::make_rng, ChaCha12Rng::seed_from_u64);
         Self {
             probability,
             threshold,
@@ -4998,7 +4998,7 @@ mod tests {
             vec![10, 11],
             10,
         );
-        let mut rng = StdRng::seed_from_u64(191);
+        let mut rng = ChaCha12Rng::seed_from_u64(191);
         for case in 0..160 {
             let mut original: Vec<f32> = (0..12).map(|_| rng.random_range(-4..=4) as f32).collect();
             original[10] = if case % 4 == 0 { 1.0 } else { -20.0 };

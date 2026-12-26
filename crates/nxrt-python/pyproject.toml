@@ -40,12 +40,12 @@ mlx = ["onnxruntime-ep-mlx>=0.27 ; platform_system == 'Darwin'"]
 # cuDNN to execute those claimed kernels. These wheels target Linux/Windows.
 cuda = [
     "nvidia-cuda-runtime==13.1.80",
-    "nvidia-cublas==13.1.1.3", # provides libcublas + libcublasLt
+    "nvidia-cublas==13.1.2.11", # provides libcublas + libcublasLt
     "nvidia-cufft==12.1.0.78", # cuFFT release paired with CUDA 13.1
     "nvidia-nvjitlink==13.1.115", # cuFFT JIT dependency
     "nvidia-cuda-nvrtc==13.1.115", # runtime NVRTC compilation
     "nvidia-cuda-cupti==13.1.115", # tracer cupti feature
-    "nvidia-cudnn-cu13==9.24.0.43", # required by advertised Conv/pooling
+    "nvidia-cudnn-cu13==9.29.0.40", # required by advertised Conv/pooling
 ]
 
 [project.urls]
