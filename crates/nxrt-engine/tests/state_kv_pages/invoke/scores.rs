@@ -12,8 +12,8 @@ fn graph(dtype: DataType) -> anyhow::Result<Graph> {
 
 fn readers(dtype: DataType, queries: usize, axes: Option<[usize; 2]>) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
-        max_nodes: 2,
-        max_inline_bytes: 0,
+        max_nodes: 4,
+        max_inline_bytes: 16,
     });
     let past = g.kv_state_input("kv_tensor_0")?;
     let q = g.input(
@@ -25,7 +25,12 @@ fn readers(dtype: DataType, queries: usize, axes: Option<[usize; 2]>) -> anyhow:
         Some(axes) => axes.map(Into::into),
         None => [g.symbol("mask_heads")?, g.symbol("mask_queries")?],
     };
-    let mask = g.input("mask", dtype, vec![1.into(), h, u, 4.into()])?;
+    let mask = if dtype == DataType::Int64 {
+        let valid = g.input("mask", dtype, vec![1.into(), 4.into()])?;
+        g.ops().kv_padding(&valid)?
+    } else {
+        g.input("mask", dtype, vec![1.into(), h, u, 4.into()])?
+    };
     let options = KvAttentionOptions {
         visibility: KvVisibility {
             causal: true,
@@ -50,6 +55,7 @@ fn readers(dtype: DataType, queries: usize, axes: Option<[usize; 2]>) -> anyhow:
 fn one_padding_row_serves_distinct_readers_without_expansion() -> anyhow::Result<()> {
     for keep in [[1, 0, 1, 1], [0, 1, 1, 1], [1, 1, 0, 0], [0; 4]] {
         compare(DataType::Bool, keep)?;
+        compare(DataType::Int64, keep)?;
     }
     Ok(())
 }
@@ -215,11 +221,13 @@ fn projected(graph: Graph, owner: KvOwner) -> anyhow::Result<InvocationSession> 
 
 fn compare(dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
     let graph = graph(dtype)?;
-    let compact = dtype == DataType::Bool;
+    let compact = dtype != DataType::Float32;
     let counts = StoreCounts::chunks();
     let cap = 8.try_into()?;
     let bias = [0.1, -0.3, 0.8, -0.2];
-    let mask = if compact {
+    let mask = if dtype == DataType::Int64 {
+        Tensor::from_i64(&[1, 4], &keep.map(i64::from))?
+    } else if compact {
         Tensor::from_raw(dtype, vec![1, 1, 1, 4], &keep)?
     } else {
         Tensor::from_f32(&[1, 1, 1, 4], &bias)?

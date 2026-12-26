@@ -25,9 +25,21 @@ pub(super) enum Projection {
         dtype: DataType,
         shape: [Dim; 2],
     },
+    Padding {
+        input: String,
+        dtype: DataType,
+        shape: [Dim; 2],
+    },
 }
 
 impl Projection {
+    pub(super) fn output_dtype(&self) -> DataType {
+        match self {
+            Self::Padding { .. } => DataType::Bool,
+            _ => DataType::Float32,
+        }
+    }
+
     /// Geometry alone does not prove prefix independence. Every data edge
     /// must either be row-local from the feed or an immutable parameter.
     pub(super) fn prefix_feed(&self) -> Option<(&str, usize)> {
@@ -54,9 +66,71 @@ impl Projection {
                 input,
                 dtype,
                 shape,
+            }
+            | Self::Padding {
+                input,
+                dtype,
+                shape,
             } => (input, *dtype, shape),
         }
     }
+}
+
+/// A public [B,L] validity matrix can add two broadcast axes. Keep the
+/// Cast and Unsqueeze in the tensor stage. Their output size depends only
+/// on the public binding, never on a query or an annotated internal length.
+pub(super) fn padding(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Projection> {
+    let [b, Dim::Static(1), Dim::Static(1), l] = shape else {
+        return None;
+    };
+    let expand = g.node(producer(g, id, "Unsqueeze").ok()?);
+    let [Some(matrix), Some(axes)] = expand.inputs() else {
+        return None;
+    };
+    let WeightRef::Inline(axes) = immutable(g, *axes)? else {
+        return None;
+    };
+    let matrix_value = g.value(*matrix);
+    if !expand.attributes.is_empty()
+        || axes.dtype != DataType::Int64
+        || axes.dims != [2]
+        || axes.data.len() != 16
+        || !matches!(
+            read_vec_le::<i64>(&axes.data).ok()?.as_slice(),
+            [1, 2] | [2, 1]
+        )
+        || matrix_value.tensor_dtype()? != DataType::Bool
+        || matrix_value.tensor_shape()?.as_slice() != [b, l]
+        || g.is_initializer(*matrix)
+    {
+        return None;
+    }
+    let feed = if matrix_value.is_graph_input() {
+        *matrix
+    } else {
+        let cast = g.node(producer(g, *matrix, "Cast").ok()?);
+        let [Some(feed)] = cast.inputs() else {
+            return None;
+        };
+        if cast.attributes.len() != 1
+            || cast.attr("to")?.as_int()? != i64::from(DataType::Bool.to_onnx())
+        {
+            return None;
+        }
+        *feed
+    };
+    let input = g.value(feed);
+    let dtype = input.tensor_dtype()?;
+    (input.is_graph_input()
+        && input.producer().is_none()
+        && !g.is_initializer(feed)
+        && matches!(dtype, DataType::Int32 | DataType::Int64 | DataType::Bool)
+        && input.tensor_shape()?.as_slice() == [b, l])
+    .then_some(Projection::Padding {
+        input: input.name.clone()?,
+        dtype,
+        shape: [b, l],
+    })
 }
 
 fn immutable(g: &Graph, id: ValueId) -> Option<&WeightRef> {

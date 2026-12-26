@@ -490,10 +490,14 @@ projections, rotary transforms, residuals and output head. Only the attention
 step splits the projected rows into heads and issues `KVAppend` followed
 by `KVAttention` on the successor.
 
-For append-order causal chunks, omit the mask. Each reader derives its own
+For unpadded append-order chunks, pass `None` as the last argument to
+`build_with_history`. Each reader derives its own
 frontier from the observed version. After two cached rows, a two-token chunk
 sees three keys then four. A sliding window clips that span without allocating
-a query-by-key mask. A shared Boolean padding row can further restrict keys.
+a query-by-key mask. Pass `Some("attention_mask")` to declare an INT64
+[batch,total_tokens] input for key padding, including past tokens. This
+works with learned sinks. In a composed graph call `op.kv_padding(&valid)?`
+once and share the resulting Boolean [B,1,1,L] across readers.
 Position IDs used for embeddings may skip indices. Explicit position-ordered
 visibility still needs the tensor task.
 

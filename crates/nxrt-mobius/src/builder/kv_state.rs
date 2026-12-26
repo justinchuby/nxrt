@@ -135,14 +135,11 @@ impl KvState {
         output.shape[3] = self.geometry[4].clone();
         let mut inputs = vec![query, &self.edge];
         if let Some(mask) = mask {
-            let id = op.builder.check(mask)?;
-            let feed = op.builder.graph.value(id).is_graph_input();
             if !op.type_info(mask)?.is_some_and(|ty| {
-                ty.rank() == 4
-                    && (ty.dtype == DataType::Float32 || feed && ty.dtype == DataType::Bool)
+                ty.rank() == 4 && matches!(ty.dtype, DataType::Bool | DataType::Float32)
             }) {
                 return Err(invalid(
-                    "KVAttention mask requires a rank-four Boolean or FP32 graph input or a proven FP32 key bias",
+                    "KVAttention mask requires a rank-four Boolean or FP32 tensor. Supply a graph input, broadcast padding or a proven key bias",
                 ));
             }
             inputs.push(mask);
@@ -152,6 +149,30 @@ impl KvState {
 }
 
 impl OpBuilder<'_> {
+    /// Project [B,L] key validity to [B,1,1,L] once for all readers.
+    /// Nonzero integers mean visible. Each reader keeps its own window.
+    pub fn kv_padding(&mut self, input: &Value) -> Result<Value> {
+        let Some(ty) = self.type_info(input)? else {
+            return Err(invalid(
+                "KV padding needs known rank and type, supply Boolean or INT32/INT64 [batch,keys]",
+            ));
+        };
+        if ty.rank() != 2 || !matches!(ty.dtype, DataType::Bool | DataType::Int32 | DataType::Int64)
+        {
+            return Err(invalid(format!(
+                "KV padding requires Boolean or INT32/INT64 [batch,keys], got {:?} rank {}",
+                ty.dtype,
+                ty.rank()
+            )));
+        }
+        let visible = if ty.dtype == DataType::Bool {
+            input.clone()
+        } else {
+            self.cast(input, DataType::Bool)?
+        };
+        self.onnx("Unsqueeze", &[(&visible).into(), Input::Ints(&[1, 2])], &[])
+    }
+
     fn require_kv_node(&self, name: &str) -> Result<()> {
         if self.builder.graph.num_nodes() >= self.builder.limits.max_nodes {
             return Err(invalid(format!(

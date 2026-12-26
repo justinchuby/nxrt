@@ -4312,7 +4312,8 @@ impl DenseDecoder {
                     let AttentionModule::Causal(layer) = &self.blocks[i].attention else {
                         return false;
                     };
-                    layer.width == layer.value_width
+                    layer.sinks.is_none()
+                        && layer.width == layer.value_width
                         && layer.attention_scale.is_none()
                         && layer.attention_softcap.is_none()
                         && matches!(layer.mask, ResolvedCausalMask::AppendOrder { window: None })
@@ -4326,7 +4327,7 @@ impl DenseDecoder {
         if masked && !self.supports_attention_mask() {
             return Err(invalid(
                 "attention_mask",
-                "this dense decoder uses position-history or attention-sink attention and does not accept an external attention_mask input",
+                "external key padding requires append-order full or windowed attention without a separate score bias. Omit attention_mask or compose the score operands explicitly",
             ));
         }
         Ok(())
@@ -4348,7 +4349,7 @@ impl DenseDecoder {
     /// `left_window_size` for sliding-window layers).
     pub fn supports_attention_mask(&self) -> bool {
         self.uses_append_order() && self.cache_layers.iter().all(|&i| {
-            matches!(&self.blocks[i].attention, AttentionModule::Causal(layer) if layer.sinks.is_none() && matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. }))
+            matches!(&self.blocks[i].attention, AttentionModule::Causal(layer) if matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. }))
         })
     }
 
@@ -4662,13 +4663,7 @@ impl DenseForward<'_> {
                 let mask = p.causal_mask.clone();
                 (Some(p), Some(mask))
             }
-            StackMask::Padding(Some(mask)) => {
-                let mask = op.cast(mask, DataType::Bool)?;
-                (
-                    None,
-                    Some(op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[1, 2])], &[])?),
-                )
-            }
+            StackMask::Padding(Some(mask)) => (None, Some(op.kv_padding(mask)?)),
             StackMask::Padding(None) => (None, None),
             StackMask::Attention(mask) => (None, mask),
         };
@@ -4765,14 +4760,16 @@ struct ResidualProfile<'a> {
 
 impl CausalLMTask {
     /// Build an opaque KV graph. Each attention layer consumes past.i and
-    /// publishes present.i, indexed by source block. For contiguous, unpadded
-    /// calls the graph derives visibility from each observed KV version.
-    /// For an explicit mask use [DenseForward::forward_with_history].
+    /// publishes present.i, indexed by source block. Optionally supply a
+    /// name for INT64 [batch,total_tokens] key validity across the full
+    /// history. Padding restricts reads and does not suppress appends.
     pub fn build_with_history(
         self,
         module: &DenseDecoder,
         limits: Limits,
+        attention_mask_input: Option<&str>,
     ) -> Result<nxrt_ir::Graph> {
+        module.validate_attention_inputs(false, attention_mask_input.is_some())?;
         let capacity =
             std::num::NonZeroUsize::new(self.options.effective_context(module.max_sequence_length))
                 .ok_or_else(|| invalid("task context", "effective capacity must be positive"))?;
@@ -4781,6 +4778,9 @@ impl CausalLMTask {
         let batch = graph.symbol("batch")?;
         let tokens = graph.symbol("tokens")?;
         let (embeddings, positions) = self.sequence_inputs(&mut graph, module, batch, tokens)?;
+        let padding = Self::padding_input(&mut graph, batch, attention_mask_input)?
+            .map(|input| graph.ops().kv_padding(&input))
+            .transpose()?;
         let caches = module
             .cache_layers
             .iter()
@@ -4794,7 +4794,7 @@ impl CausalLMTask {
                 caches,
                 position_history: None,
             },
-            None,
+            padding,
         )?;
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
@@ -4807,6 +4807,18 @@ impl CausalLMTask {
             graph.kv_state_output(&format!("present.{i}"), &state)?;
         }
         graph.finish()
+    }
+
+    fn padding_input(
+        graph: &mut GraphBuilder,
+        batch: nxrt_ir::Dim,
+        name: Option<&str>,
+    ) -> Result<Option<Value>> {
+        name.map(|name| {
+            let total = graph.symbol("total_tokens")?;
+            graph.input(name, DataType::Int64, vec![batch, total])
+        })
+        .transpose()
     }
 
     fn sequence_inputs(
@@ -5027,12 +5039,7 @@ impl CausalLMTask {
         } else {
             None
         };
-        let attention_mask = if let Some(name) = attention_mask_input {
-            let total = graph.symbol("total_tokens")?;
-            Some(graph.input(name, DataType::Int64, vec![batch, total])?)
-        } else {
-            None
-        };
+        let attention_mask = Self::padding_input(&mut graph, batch, attention_mask_input)?;
         let visual = if visual_features == 0 {
             None
         } else {
@@ -5585,13 +5592,16 @@ mod tests {
             resolve_with_extensions(def, 4, 64, BTreeMap::new(), BTreeMap::from([(0, ext)]))?;
         let module = DenseDecoder::new(model, 4096)?;
         assert!(module.validate_attention_inputs(true, false).is_err());
+        assert!(module.supports_attention_mask());
         let g = CausalLMTask::default().build_with_history(
             &module,
             Limits {
                 max_nodes: 1024,
                 max_inline_bytes: 4096,
             },
+            Some("valid"),
         )?;
+        nxrt_ir::state::validate_native_schema(&g).unwrap();
         let reader = g
             .nodes()
             .values()
@@ -5632,7 +5642,7 @@ mod tests {
         };
         layer.mask = CausalMaskPolicy::AppendOrder { window: Some(4) };
         let module = DenseDecoder::new(resolve(windowed, 4, 64)?, 4096)?;
-        let graph = CausalLMTask::default().build_with_history(&module, limits)?;
+        let graph = CausalLMTask::default().build_with_history(&module, limits, None)?;
         assert!(graph.nodes().values().any(|n| n.op_type == "KVAttention"
             && n.attr("left_window_size").and_then(Attribute::as_int) == Some(3)));
         for (def, attr, expected) in [
@@ -5642,7 +5652,7 @@ mod tests {
             (capped, "softcap", 3.),
         ] {
             let module = DenseDecoder::new(resolve(def, 4, 64)?, 4096)?;
-            let graph = CausalLMTask::default().build_with_history(&module, limits)?;
+            let graph = CausalLMTask::default().build_with_history(&module, limits, None)?;
             assert!(graph.nodes().values().any(|n| n.op_type == "KVAttention"
                 && n.attr(attr).and_then(Attribute::as_float) == Some(expected)));
             assert!(module.validate_attention_inputs(true, false).is_err());
