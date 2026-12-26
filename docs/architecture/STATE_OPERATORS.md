@@ -2038,13 +2038,14 @@ valid [B,L] → Cast → Unsqueeze → keep ───────┘
 
 The visibility can also be a public rank-four Boolean input with
 broadcast axes. Check its key length independently. A singleton key
-axis cannot authorize a longer history. For a paged read the tensor
-stage owns only the visibility projection. A reader advertising
-`MaskedLinear` consumes that Boolean operand and the slopes separately.
+axis cannot authorize a longer history. For the direct CPU page reader
+the tensor stage owns only the visibility projection. The reader accepts
+`KvScoreKind::Linear { masked: true, .. }` and consumes that Boolean
+operand and the slopes separately.
 It skips hidden keys before loading K/V and adds the original key term
 after softcap. With shared padding this needs L Boolean elements per
 lane and Hq slopes, independent of query length. A reader that only
-implements `Linear` cannot claim the combination.
+accepts `masked: false` cannot claim the combination.
 
 For example, visibility [1,0,1] retains the bias terms at 0 and 2.
 Use a different position expression if the model renumbers visible
@@ -3378,7 +3379,35 @@ the latter at the total table entries. This bounds the pools, table,
 explicit mask bindings and any dense fallback. A preallocated tensor
 replica keeps its original shapes. If a query exceeds the available
 width, staging fails before any fork. Use `InvocationSession` for
-computed linear or coordinate rules, or a log normalizer.
+readers that also need a log normalizer.
+
+The [replica score plan](../../crates/nxrt-engine/src/native_decode/paged_state/versions/replica/dispatch/score.rs)
+distinguishes three update frequencies. A compiled reader can serve many
+batches, and one batch may run several readers serially.
+
+|Input|When it changes|Shape on the private graph|
+|---|---|---|
+|Unmasked linear bias without a left bound|Once per reader|FP32 `[1,H,1,C]`|
+|Valid lengths|Once per batch|INT64 `[B]`|
+|Explicit mask, local or masked linear bias, coordinate rule|Each reader execution|Boolean or FP32 `[B,H,1,C]`|
+
+`B` counts flattened queries and `C` is the projected page capacity.
+`H` is one only when both slopes and visibility allow sharing. An
+unbounded linear reader forces the projection to start at key zero.
+Its bias therefore depends only on the immutable slopes and column
+index. Persistent bindings upload it once after admission, retrying
+initialization if the first upload fails. Different readers retain
+separate biases even if their shapes match.
+
+For a local linear rule, apply the slope to the original key index.
+Coordinate readers consume the full logical INT32 history for each query
+through `KvRowMask::Coordinates` shaped `[1,1,1,L]`, even when only a
+suffix of the pages is projected. Entry `L-1` supplies the current query.
+Intersect key validity and the logical window with the model's causal
+or prefix rule. Distance uses the full unsigned difference of two INT32
+coordinates before FP32 conversion. Write directly into the reusable
+binding. These dynamic rows still cost space proportional to `B × H × C`.
+The direct CPU row kernel can evaluate them while reading keys.
 
 Identical compiled policies reuse one set of bindings serially. Different
 policies run in one graph with shared page views, one Q per distinct graph

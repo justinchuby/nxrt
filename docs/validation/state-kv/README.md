@@ -755,12 +755,23 @@ the first. The original pin and the new 32,768-row version share 2,047
 complete pages. Each has its own tail. These counts exclude the source
 store, page metadata and workspace.
 
+The [position tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/positions.rs)
+reuse one compiled reader for prefixes of 31 and 5 rows. Both two-query
+batches are checked against sequential CPU forks. Cases include distinct
+slopes of the same shape, a shared slope with per-head holes, repeated
+and reversed coordinates, INT32 extremes, fully hidden heads and a
+rejected short coordinate history. With capacity 48, each immutable bias
+uploads 192 bytes for one slope or 384 for two across both batches
+combined. Lengths upload 32 bytes total. The two static readers together
+fit 1,288 or 1,672 binding bytes respectively. One byte less fails.
+These are binding counters, excluding provider packing and workspace.
+
 Use the Metal environment and lock above, with timing disabled. Repeat the
 first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control.
 
 ```sh
 cargo test --locked -p nxrt-engine --test state_kv_pages -- \
-    --ignored replica::dispatch::lengths::metal_ --test-threads=1
+    --ignored replica::dispatch::lengths::metal_ replica::dispatch::positions::metal_ --test-threads=1
 cargo test --locked -p nxrt-ep-drift --no-default-features --lib -- \
     --ignored --exact attention::indexed::tests::metal_rebinds_across_invalid_and_negative_tables
 ```

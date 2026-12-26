@@ -2,6 +2,8 @@
 mod chunks;
 #[path = "dispatch/lengths.rs"]
 mod lengths;
+#[path = "dispatch/positions.rs"]
+mod positions;
 use super::*;
 use nxrt_session::state::WriteTicket;
 
