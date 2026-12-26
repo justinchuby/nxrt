@@ -73,7 +73,7 @@ prior ─────────────┤ StateReplace(prior, h1, c1, str
               └── stream0 ─ Philox ───┘
 ```
 
-In a flat IR 14+ graph with standard opset 29 and `pkg.nxrt.state`
+In an IR 14+ graph with standard opset 29 and `pkg.nxrt.state`
 opset 2, use `opaque(pkg.nxrt.state, TensorBundle)` for the root and each
 successor. Both operations declare a versioned UTF-8 `schema` string and
 an ordered `fields` list of unique nonempty UTF-8 names. Each field has a
@@ -1347,7 +1347,7 @@ a provider permission to mutate or publish any of these results.
 
 ## Wire contract
 
-Flat ONNX IR 14 or newer, standard opset 29 and `pkg.nxrt.state` opset 2.
+ONNX IR 14 or newer, standard opset 29 and `pkg.nxrt.state` opset 2.
 Guarded execution requires model precision. An explicit FP16 decoder
 rewrite is rejected even where it would currently be a no-op. Ordinary
 sessions reject the domain before optimization, including a node missing
@@ -1356,7 +1356,8 @@ For KV, state inputs, intermediate versions and returned successors have type
 `opaque(pkg.nxrt.state, KVCache)`. The caller supplies live values. The graph
 stores no pages, owners, capacities or initializers for these ports. Both
 operators have one result and no attributes. Reject v1, unknown state
-operators, local functions, control flow, extra domains and state overloads.
+operators, local functions, extra domains and state overloads. The only
+supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop).
 Concrete shapes must agree with all declared symbols.
 
 |Operation|Contract|Standard expansion|
@@ -1713,6 +1714,43 @@ shows why an optimizer must preserve both the samples and stream position.
 
 ### Cancel and replay a graph loop
 
+Keep the publication boundary in the outer graph. A body receives all its
+working state by position. This lets the provider run several steps without
+a host round trip or a new slot version per iteration.
+
+```text
+checkpoint ── StateRead ──► latent, stream ──┐
+                                             ▼
+trip limit, start ─────────► Loop (step, running, latent, stream)
+                              │             │               │
+                              │      next latent, stream    └─► scan rows
+                              │             │
+                              └─ repeat ◄───┤
+                                            ▼
+checkpoint ────────────────────────── StateReplace ──► candidate
+```
+
+```rust
+let fields = checkpoint.read(&mut op)?;
+let step = op.tensor_loop(&trips, &start, &[&fields[0], &fields[1]], body)?;
+let updated = checkpoint.replace(
+    &mut op,
+    &[("latent", &step.carried[0]), ("stream", &step.carried[1])],
+)?;
+root.bundle_output("updated", &updated)?;
+root.output("draws", &step.scans[0])?;
+```
+
+Pass an INT64 scalar trip limit and a BOOL scalar entry condition.
+The body takes the INT64 iteration, BOOL condition and at least one tensor.
+Return a BOOL continue flag, updated tensors of the same fixed shapes and
+dtypes, then optional fixed-shape rows. All stacked scans share one symbolic
+leading dimension for the number of iterations actually executed.
+Mobius accepts inline constants and accounts for body nodes and bytes in
+the parent limits. Keep parameters and model metadata outside the body.
+Native admission excludes captures, nested graphs, opaque body operations,
+`If` and `Scan`. These restrictions apply to native state graphs.
+
 An ONNX `Loop` can carry the latent and the six stream words together.
 The [denoising fixture](../../crates/nxrt-mobius/src/state/tests/conformance/denoising.rs)
 exposes the raw draws as a scan output so a test can observe the whole
@@ -1736,9 +1774,14 @@ cancels after the last draw and before publication, drops the executor and
 retries on a fresh sibling. Two one-step calls on an independent fork give
 the same state and scan rows. A zero trip limit or false entry condition
 leaves both inputs unchanged. Only a complete invocation can publish here.
+Use separate calls for cancellation points between steps. The
+[native replay tests](../../crates/nxrt-mobius/src/state/tests/conformance/native_loop.rs)
+also restore a solver's previous derivative, position, latent and stream
+across sessions. Enabling two scans on resume preserves the result.
+Deterministic steps advance the schedule without consuming a random block.
 
 A seeded `RandomUniformLike` inside a body still owns a hidden cursor.
-Ordinary execution can preserve it across calls. Tensor feedback rejects
+Ordinary execution can preserve it across calls. Native invocation and tensor feedback reject
 the [implicit stream](../../crates/nxrt-session/tests/nested_execution_state.rs)
 at binding, even before the first iteration. The diagnostic identifies the
 subgraph path and codec. Use explicit loop-carried inputs for exact retry.
