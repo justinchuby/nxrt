@@ -1,6 +1,6 @@
 //! Persistent row inputs on one executor. These bindings are a disposable
 //! read cache. The page store alone owns the committed versions.
-use super::dispatch::{Operand, POOL_PORTS, ReaderPorts, Staged};
+use super::dispatch::{POOL_PORTS, ReaderPorts, Refresh, Staged};
 use super::{
     PagedKvStore, Placement, ReplicaInput, ReplicaLayout, ReplicaWrites, Source, index_plan,
     unchanged,
@@ -173,11 +173,11 @@ impl BoundPools {
         &mut self,
         session: &mut InferenceSession,
         staging: &[Staged],
-        first: bool,
+        refresh: Refresh,
     ) -> Result<&[Tensor]> {
         let outputs = POOL_PORTS + staging.len();
         for (port, input) in self.ports[POOL_PORTS..outputs].iter_mut().zip(staging) {
-            if first || !matches!(input.source, Operand::Lengths) {
+            if input.source.active(refresh) {
                 port.write_bytes(0, input.tensor.try_as_host_bytes()?)
                     .with_context(|| format!("upload paged input {}", input.name))?;
             }
