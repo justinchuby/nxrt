@@ -1,5 +1,7 @@
 use super::*;
-use onnx_transformers_importer::import_sam3_box_embedding_checkpoint;
+use onnx_transformers_importer::{
+    import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
+};
 use onnx_transformers_importer::{
     import_sam3_lite_text_encoder_checkpoint, import_sam3_lite_text_prompt_checkpoint,
 };
@@ -406,6 +408,107 @@ fn sam3_box_embeddings_use_batched_unaligned_regions_and_yx_positions() {
             -1.,
         ],
         "SAM3 region offset, batch indices, y/x positions and labels",
+    );
+}
+
+#[test]
+fn sam3_geometry_inserts_cls_at_each_valid_length_and_masks_padding() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3","geometry_encoder_config":{
+        "hidden_size":2,"num_attention_heads":1,"num_layers":1,"intermediate_size":2}});
+    let mut tensors = Vec::new();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        tensors.push(SourceTensor {
+            name: format!("geometry_encoder.{key}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    add("cls_embed.weight", &[1, 2], &[0.2, -0.2]);
+    for role in [
+        "prompt_layer_norm",
+        "output_layer_norm",
+        "layers.0.layer_norm1",
+        "layers.0.layer_norm2",
+        "layers.0.layer_norm3",
+    ] {
+        add(&format!("{role}.weight"), &[2], &[1., 1.]);
+        add(&format!("{role}.bias"), &[2], &[0., 0.]);
+    }
+    for role in [
+        "final_proj",
+        "layers.0.self_attn.q_proj",
+        "layers.0.self_attn.k_proj",
+        "layers.0.self_attn.v_proj",
+        "layers.0.self_attn.o_proj",
+        "layers.0.cross_attn.q_proj",
+        "layers.0.cross_attn.k_proj",
+        "layers.0.cross_attn.v_proj",
+        "layers.0.cross_attn.o_proj",
+        "layers.0.mlp.fc1",
+        "layers.0.mlp.fc2",
+    ] {
+        let w = if matches!(
+            role,
+            "final_proj"
+                | "layers.0.self_attn.v_proj"
+                | "layers.0.self_attn.o_proj"
+                | "layers.0.cross_attn.q_proj"
+                | "layers.0.cross_attn.k_proj"
+                | "layers.0.cross_attn.v_proj"
+                | "layers.0.cross_attn.o_proj"
+        ) {
+            [1., 0., 0., 1.]
+        } else {
+            [0.; 4]
+        };
+        add(&format!("{role}.weight"), &[2, 2], &w);
+        add(&format!("{role}.bias"), &[2], &[0., 0.]);
+    }
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_geometry_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let boxes =
+        Tensor::from_f32(&[2, 2, 2], &[0.1, -0.1, -0.3, 0.3, 0.6, -0.6, -0.2, 0.2]).unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![2, 2], &[1, 0, 0, 0]).unwrap();
+    let vision =
+        Tensor::from_f32(&[2, 2, 1, 2], &[0.1, -0.3, -0.1, 0.3, 0.1, -0.3, -0.1, 0.3]).unwrap();
+    let positions =
+        Tensor::from_f32(&[2, 2, 1, 2], &[-0.5, 0.7, 0.5, -0.7, -0.5, 0.7, 0.5, -0.7]).unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[
+            ("box_embeddings", &boxes),
+            ("box_mask", &mask),
+            ("vision_features", &vision),
+            ("vision_positions", &positions),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 3, 2]);
+    assert_eq!(out[1].shape, [2, 3]);
+    assert_eq!(out[1].as_bytes(), &[1, 1, 0, 1, 0, 0]);
+    let norm = |x: f32| x / (x * x + 1e-5).sqrt();
+    let expected = [([0.1, 0.2, 0.], 2), ([0.2, -0.2, 0.], 1)]
+        .into_iter()
+        .flat_map(|(prompts, n)| {
+            let mean = prompts[..n].iter().map(|&x| norm(norm(x))).sum::<f32>() / n as f32;
+            prompts.into_iter().flat_map(move |x| {
+                let y = norm(x) + mean;
+                let z = norm(y) * std::f32::consts::SQRT_2;
+                let (a, b) = ((-0.4 * z).exp(), (0.4 * z).exp());
+                let y = norm(y + (0.1 * a - 0.3 * b) / (a + b));
+                [y, -y]
+            })
+        })
+        .collect::<Vec<_>>();
+    near(
+        &out[0].to_vec_f32(),
+        &expected,
+        "SAM3 right-padded CLS, self mask, and positioned cross keys",
     );
 }
 
