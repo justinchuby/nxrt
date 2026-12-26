@@ -309,6 +309,7 @@ pub use vision::sam3::{
     import_sam3_box_embedding_checkpoint, import_sam3_vision_checkpoint,
     import_sam3_vit_checkpoint, import_sam3_vit_patch_stem_checkpoint,
 };
+pub use vision::sam3::{ImportedSam3DetrDecoder, import_sam3_detr_decoder_checkpoint};
 pub use vision::sam3::{ImportedSam3DetrEncoder, import_sam3_detr_encoder_checkpoint};
 pub use vision::sam3::{ImportedSam3GeometryEncoder, import_sam3_geometry_encoder_checkpoint};
 pub use vision::sam3::{ImportedSam3QueryScoring, import_sam3_query_scoring_checkpoint};

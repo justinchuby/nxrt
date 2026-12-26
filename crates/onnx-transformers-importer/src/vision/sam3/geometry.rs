@@ -274,7 +274,11 @@ pub(super) fn norm(roles: &mut Roles<'_>, name: &str, width: usize) -> Result<La
     )?)
 }
 
-fn attention(roles: &mut Roles<'_>, name: &str, width: usize) -> Result<PromptAttention> {
+pub(super) fn attention(
+    roles: &mut Roles<'_>,
+    name: &str,
+    width: usize,
+) -> Result<PromptAttention> {
     Ok(PromptAttention {
         query: linear(roles, &format!("{name}.q_proj"), width, width)?,
         key: linear(roles, &format!("{name}.k_proj"), width, width)?,

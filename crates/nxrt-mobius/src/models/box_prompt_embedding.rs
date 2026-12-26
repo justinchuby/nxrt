@@ -112,7 +112,7 @@ impl BoxPromptEmbedding {
             &[("axis", Attribute::Int(0))],
         )?;
         let pooled = op.onnx("Reshape", &[(&pooled).into(), (&shape).into()], &[])?;
-        let [y, x] = sine_centers(&mut op, &cy, &cx, self.width / 2)?;
+        let [y, x] = sine_coordinates(&mut op, [&cy, &cx], self.width / 2)?;
         let bh = unsqueeze(&mut op, &bh, &[2])?;
         let bw = unsqueeze(&mut op, &bw, &[2])?;
         let pos = op.onnx(
@@ -145,7 +145,11 @@ fn columns(op: &mut OpBuilder<'_>, values: &[Value; 4]) -> Result<Value> {
     )
 }
 
-fn sine_centers(op: &mut OpBuilder<'_>, y: &Value, x: &Value, width: usize) -> Result<[Value; 2]> {
+pub(super) fn sine_coordinates<const N: usize>(
+    op: &mut OpBuilder<'_>,
+    coordinates: [&Value; N],
+    width: usize,
+) -> Result<[Value; N]> {
     let bytes = width.checked_mul(5).ok_or_else(|| {
         MobiusError::InvalidArgument(
             "box positions exceed the inline constant limit; reduce position width".into(),
@@ -185,5 +189,11 @@ fn sine_centers(op: &mut OpBuilder<'_>, y: &Value, x: &Value, width: usize) -> R
             &[],
         )
     };
-    Ok([encode(op, y)?, encode(op, x)?])
+    let values = coordinates
+        .into_iter()
+        .map(|x| encode(op, x))
+        .collect::<Result<Vec<_>>>()?;
+    values.try_into().map_err(|_| {
+        MobiusError::InvalidArgument("box coordinate encoding changed the number of axes".into())
+    })
 }
