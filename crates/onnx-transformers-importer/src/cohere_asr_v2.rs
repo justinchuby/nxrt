@@ -16,6 +16,9 @@ use nxrt_mobius::{
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
+mod attention;
+pub use attention::import_cohere_asr_v2_attention_checkpoint;
+
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("cohere_asr_v2")
     .with_explicit_component("import_cohere_asr_v2_subsampler_checkpoint");
 
@@ -48,12 +51,16 @@ struct Encoder {
 impl Config {
     fn read(directory: &Path) -> Result<Self> {
         let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+        Self::parse(&bytes)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(
-            resolver::checkpoint_identity(&bytes)?.model_type == "cohere_asr_v2",
+            resolver::checkpoint_identity(bytes)?.model_type == "cohere_asr_v2",
             "Cohere ASR v2 encoder requires the original cohere_asr_v2 parent config"
         );
         let cfg: Self =
-            serde_json::from_slice(&bytes).context("read original Cohere ASR v2 encoder config")?;
+            serde_json::from_slice(bytes).context("read original Cohere ASR v2 encoder config")?;
         ensure!(
             cfg.encoder_config.model_type == "cohere_asr_v2_encoder",
             "Cohere ASR v2 parent must declare the original cohere_asr_v2_encoder"
