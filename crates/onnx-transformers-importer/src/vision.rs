@@ -27,6 +27,7 @@ pub(crate) mod qwen4_vision;
 pub(crate) mod regnet;
 pub(crate) mod relative_bias;
 pub(crate) mod resnet;
+pub(crate) mod sam3;
 pub(crate) mod siglip2_vision;
 pub(crate) mod siglip_vision;
 pub(crate) mod spatial_reduction;

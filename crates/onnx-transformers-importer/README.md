@@ -599,6 +599,12 @@ intact. Tokenization and selecting spans from the logits are caller-owned.
 
 ## Specialized feature components
 
+`import_sam3_vit_patch_stem_checkpoint` imports the bias-free patch projection
+and learned position grid from a standalone Float32 SAM3 ViT checkpoint.
+Feed prepared NCHW `pixel_values` at the configured image shape. Positions
+repeat along each patch-grid axis, without interpolation or a class token.
+This component returns `patch_embeddings`, not attention features or masks.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,

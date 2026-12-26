@@ -297,6 +297,7 @@ pub use vision::qwen4_vision::{
     ImportedQwen3_5Vision, ImportedQwen4Vision, import_qwen3_5_vision_checkpoint,
     import_qwen4_vision_checkpoint,
 };
+pub use vision::sam3::{ImportedSam3VitPatchStem, import_sam3_vit_patch_stem_checkpoint};
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{
     ImportedSiglip2ImageClassifier, ImportedSiglip2Vision,
