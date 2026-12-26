@@ -114,6 +114,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     crate::vision::sam3::IMAGE,
     crate::vision::sam3::TRACKER,
     crate::vision::sam3::TRACKER_VIDEO,
+    crate::vision::sam3::VIDEO,
     crate::encoder::sam3_lite_text::TEXT,
     crate::encoder::sam3_lite_text::IMAGE,
     crate::moonshine_streaming::MODEL,

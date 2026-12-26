@@ -71,8 +71,11 @@ pub fn import_sam3_tracker_video_vision_checkpoint(
     let bytes = vision_config(directory, options)?;
     let config = PyramidConfig::read(&bytes)?;
     ensure!(
-        matches!(config.route, VisionRoute::TrackerVideo),
-        "video tracking features require a built-in Sam3TrackerVideoModel checkpoint"
+        matches!(
+            config.route,
+            VisionRoute::TrackerVideo | VisionRoute::VideoParent
+        ),
+        "video tracking features require a built-in Sam3TrackerVideoModel or Sam3VideoModel checkpoint"
     );
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let pyramid = config.bind(&source)?;
@@ -140,6 +143,14 @@ impl PyramidConfig {
             Some("sam3_tracker_video") => {
                 check_config(&root, "sam3_tracker_video", "Sam3TrackerVideoModel")?;
                 (nested(&root, "vision_config"), VisionRoute::TrackerVideo)
+            }
+            Some("sam3_video") => {
+                check_config(&root, "sam3_video", "Sam3VideoModel")?;
+                let detector = nested(&root, "detector_config");
+                check_config(&detector, "sam3", "Sam3Model")?;
+                let tracker = nested(&root, "tracker_config");
+                check_config(&tracker, "sam3_tracker_video", "Sam3TrackerVideoModel")?;
+                (nested(&detector, "vision_config"), VisionRoute::VideoParent)
             }
             other => anyhow::bail!(
                 "model_type={other:?} does not provide a supported SAM3 vision pyramid; use a built-in SAM3 vision, image, or tracker checkpoint"
@@ -240,6 +251,7 @@ enum VisionRoute {
     Image,
     Tracker,
     TrackerVideo,
+    VideoParent,
 }
 
 impl VisionRoute {
@@ -252,6 +264,7 @@ impl VisionRoute {
         match self {
             Self::Standalone => Ok(["backbone.", "neck."]),
             Self::Image => Ok(IMAGE),
+            Self::VideoParent => Ok(["detector_model.vision_encoder.backbone.", "tracker_neck."]),
             Self::Tracker | Self::TrackerVideo => {
                 let wrapped = if matches!(self, Self::TrackerVideo) {
                     [

@@ -118,6 +118,8 @@ pub(crate) const TRACKER: FamilyRegistration = FamilyRegistration::new("sam3_tra
     .with_explicit_component("import_sam3_vision_checkpoint");
 pub(crate) const TRACKER_VIDEO: FamilyRegistration = FamilyRegistration::new("sam3_tracker_video")
     .with_explicit_component("import_sam3_tracker_video_vision_checkpoint");
+pub(crate) const VIDEO: FamilyRegistration = FamilyRegistration::new("sam3_video")
+    .with_explicit_component("import_sam3_tracker_video_vision_checkpoint");
 
 #[derive(Deserialize)]
 struct Config {
