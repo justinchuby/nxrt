@@ -109,6 +109,7 @@ impl FamilyRegistration {
 }
 
 pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
+    crate::vision::uvdoc::REGISTRATION,
     crate::cohere_compass_text::REGISTRATION,
     crate::voxtral::REGISTRATION,
     crate::voxtral::REALTIME_REGISTRATION,
