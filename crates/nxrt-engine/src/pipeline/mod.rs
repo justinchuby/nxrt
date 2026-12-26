@@ -47,6 +47,7 @@ mod device_ops;
 pub mod device_transfer;
 mod execution_admission;
 mod execution_observation;
+pub mod frame_bank;
 pub(crate) mod generation;
 mod native_component;
 pub(crate) use native_component::native_tensor_to_value;
