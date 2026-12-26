@@ -1,9 +1,12 @@
 //! Downsample a mask prompt and encode its image grid with learned Fourier frequencies.
 
-use super::{absolute_seq2seq::unsqueeze, fourier_sparse_prompts::encode_fourier};
+use super::{
+    absolute_seq2seq::unsqueeze, fourier_sparse_prompts::encode_fourier,
+    spatial_mask_downsampler::resize_mask,
+};
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Limits, Module, OpBuilder, Parameter, Value},
     nn::{Activation, LayerNorm, read_parameter},
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
@@ -56,25 +59,7 @@ impl DenseMaskPrompts {
         )?;
         let mut op = graph.ops();
         let mut dense = if resize {
-            op.onnx(
-                "Resize",
-                &[
-                    (&mask).into(),
-                    Input::Missing,
-                    Input::Missing,
-                    Input::Ints(&[mask_side; 2]),
-                ],
-                &[
-                    ("axes", Attribute::Ints(vec![2, 3])),
-                    ("mode", Attribute::String(b"linear".to_vec())),
-                    (
-                        "coordinate_transformation_mode",
-                        Attribute::String(b"half_pixel".to_vec()),
-                    ),
-                    ("antialias", Attribute::Int(1)),
-                    ("exclude_outside", Attribute::Int(1)),
-                ],
-            )?
+            resize_mask(&mut op, &mask, [mask_side; 2])?
         } else {
             mask
         };

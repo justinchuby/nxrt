@@ -11,7 +11,7 @@ use nxrt_mobius::{
     builder::Parameter,
     models::{
         spatial_mask_downsampler::SpatialMaskDownsampler,
-        spatial_memory_encoder::{SpatialMemoryBlock, SpatialMemoryEncoder},
+        spatial_memory_encoder::{SpatialMemoryBlock, SpatialMemoryEncoder, SpatialMemoryEntry},
     },
     nn::{Activation, LayerNorm},
 };
@@ -38,6 +38,16 @@ struct Config {
     memory_fuser_kernel_size: Option<NonZeroUsize>,
     memory_fuser_padding: Option<usize>,
     memory_fuser_hidden_act: Option<String>,
+    image_size: Option<NonZeroUsize>,
+    prompt_encoder_config: Option<PromptGeometry>,
+    sigmoid_scale_for_mem_enc: Option<f32>,
+    sigmoid_bias_for_mem_enc: Option<f32>,
+    enable_occlusion_spatial_embedding: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct PromptGeometry {
+    patch_size: Option<NonZeroUsize>,
 }
 
 #[derive(Deserialize)]
@@ -95,14 +105,50 @@ pub fn import_sam3_tracker_memory_encoder_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMemoryEncoder> {
+    import_memory_encoder(directory, admission, options, None)
+}
+
+/// Import one memory entry from Float32 raster-major `[pixels, batch, channels]`
+/// vision features and `[batch, 1, height, width]` `mask_logits`. Point-derived
+/// masks use a strict positive threshold; other masks use sigmoid. Feed
+/// `[batch, 1]` `object_score_logits` when the checkpoint enables occlusion.
+/// Returns raster-major BFloat16 features and Float32 positions, without state.
+pub fn import_sam3_tracker_memory_entry_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mask_from_points: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMemoryEncoder> {
+    import_memory_encoder(directory, admission, options, Some(mask_from_points))
+}
+
+fn import_memory_encoder(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    entry: Option<bool>,
+) -> Result<ImportedSam3TrackerMemoryEncoder> {
     let config = read_config(directory, options)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let component = config.bind_encoder(&source)?;
-    let graph = component
-        .build(options.graph_limits)
-        .context("build tracker video spatial memory encoder")?;
+    let component = config.bind_encoder(&source, entry.is_some())?;
+    let (graph, name) = if let Some(mask_from_points) = entry {
+        let entry = config.bind_entry(&source, component.memory_width.get(), mask_from_points)?;
+        (
+            component
+                .build_entry(&entry, options.graph_limits)
+                .context("build tracker video memory entry")?,
+            "sam3_tracker_memory_entry",
+        )
+    } else {
+        (
+            component
+                .build(options.graph_limits)
+                .context("build tracker video spatial memory encoder")?,
+            "sam3_tracker_memory_encoder",
+        )
+    };
     let (artifact, weights) = bind_component(
-        "sam3_tracker_memory_encoder",
+        name,
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
@@ -227,7 +273,11 @@ impl Config {
         ))
     }
 
-    fn bind_encoder(&self, source: &AdmittedSafeTensors) -> Result<SpatialMemoryEncoder> {
+    fn bind_encoder(
+        &self,
+        source: &AdmittedSafeTensors,
+        entry: bool,
+    ) -> Result<SpatialMemoryEncoder> {
         let (mask, mask_width) = self.bind_mask(source)?;
         let input_width = self
             .memory_encoder_hidden_size
@@ -264,10 +314,14 @@ impl Config {
             num_blocks == 0 || padding.checked_mul(2) == Some(kernel - 1),
             "memory_fuser_kernel_size={kernel} and memory_fuser_padding={padding} must preserve the residual grid"
         );
-        let mask_shape = [
-            self.mask_extent(&mask, grid[0])?,
-            self.mask_extent(&mask, grid[1])?,
-        ];
+        let mask_shape = if entry {
+            self.entry_mask_shape(&mask, grid)?
+        } else {
+            [
+                self.mask_extent(&mask, grid[0])?,
+                self.mask_extent(&mask, grid[1])?,
+            ]
+        };
         let namespace = mask_namespace(source)?
             .strip_suffix("mask_downsampler.")
             .context("resolve tracker memory encoder namespace")?;
@@ -346,6 +400,15 @@ impl Config {
             )
             .filter(|&size| i64::try_from(size).is_ok())
             .context("tracker memory mask extent exceeds ONNX Int64")?;
+        let extent = self.projected_mask_extent(mask, size)?;
+        ensure!(
+            extent == grid,
+            "tracker memory mask size {size} projects to {extent}, not the declared vision extent {grid}"
+        );
+        Ok(size)
+    }
+
+    fn projected_mask_extent(&self, mask: &SpatialMaskDownsampler, size: usize) -> Result<usize> {
         let kernel = self
             .mask_downsampler_kernel_size
             .map_or(3, NonZeroUsize::get);
@@ -362,11 +425,56 @@ impl Config {
                 / mask.stride.get()
                 + 1;
         }
+        Ok(extent)
+    }
+
+    fn entry_mask_shape(
+        &self,
+        mask: &SpatialMaskDownsampler,
+        grid: [usize; 2],
+    ) -> Result<[usize; 2]> {
+        let image_size = self.image_size.map_or(1008, NonZeroUsize::get);
+        let patch_size = self
+            .prompt_encoder_config
+            .as_ref()
+            .and_then(|c| c.patch_size)
+            .map_or(14, NonZeroUsize::get);
+        let size = image_size.checked_mul(4).map(|side| side / patch_size)
+            .and_then(|side| side.checked_mul(4))
+            .filter(|&side| side > 0 && i64::try_from(side).is_ok())
+            .context("tracker video memory mask resize target must be positive and fit ONNX Int64; check image_size and prompt_encoder_config.patch_size")?;
+        let projected = self.projected_mask_extent(mask, size)?;
         ensure!(
-            extent == grid,
-            "tracker memory mask size {size} projects to {extent}, not the declared vision extent {grid}"
+            grid == [projected; 2],
+            "tracker memory entry resize target {size} projects to {projected}x{projected}, not the declared vision grid {grid:?}; restore matching patch and mask geometry"
         );
-        Ok(size)
+        Ok([size; 2])
+    }
+
+    fn bind_entry(
+        &self,
+        source: &AdmittedSafeTensors,
+        width: usize,
+        mask_from_points: bool,
+    ) -> Result<SpatialMemoryEntry> {
+        let occlusion = if self.enable_occlusion_spatial_embedding.unwrap_or(true) {
+            let prefix = mask_namespace(source)?
+                .strip_suffix("memory_encoder.mask_downsampler.")
+                .context("resolve tracker occlusion tensor namespace")?;
+            let name = format!("{prefix}occlusion_spatial_embedding_parameter");
+            Some(
+                Roles::new(source, &name, Some(DataType::Float32))?
+                    .take_parameter(&name, &[1, width])?,
+            )
+        } else {
+            None
+        };
+        Ok(SpatialMemoryEntry {
+            mask_from_points,
+            mask_scale: self.sigmoid_scale_for_mem_enc.unwrap_or(20.),
+            mask_bias: self.sigmoid_bias_for_mem_enc.unwrap_or(-10.),
+            occlusion,
+        })
     }
 }
 

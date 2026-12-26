@@ -728,6 +728,11 @@ normalize logits into mask values, or update the temporal memory bank.
 image and mask features with the learned depthwise residual blocks and
 returns NCHW `memory_features` and `memory_positions`. Occlusion handling,
 memory storage conversion, and temporal updates are outside this stage.
+`import_sam3_tracker_memory_entry_checkpoint` instead consumes raw Float32
+`mask_logits`, raster-major `vision_features`, and `object_score_logits`
+when occlusion is enabled. It resizes and conditions the mask, then
+returns BFloat16 memory features and Float32 positions in
+`[pixels, batch, channels]` order. It does not store or select frames.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
