@@ -11140,7 +11140,7 @@ fn controlled_host_cover_with_conversion_disabled_preserves_the_source_opset() {
 }
 
 #[test]
-fn controlled_authored_host_cover_ignores_an_excluded_standalone_registration() {
+fn controlled_host_cover_ignores_an_excluded_standalone_registration() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 11);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
@@ -11171,22 +11171,26 @@ fn controlled_authored_host_cover_ignores_an_excluded_standalone_registration() 
                 })),
         )
     };
-    let build = |excluded_device, tail: Arc<dyn ExecutionProvider>| {
+    let build = |excluded_device, tail: Arc<dyn ExecutionProvider>, conversion| {
         let mut excluded = AcceleratorEp::new(vec!["Unsqueeze", "Relu"]);
         excluded.device = excluded_device;
-        excluded.must_not_probe = vec!["Unsqueeze", "Relu"];
+        excluded.must_not_probe = vec!["Constant", "Unsqueeze", "Relu"];
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(
-                crate::ExecutionProviderOrder::new(host("Unsqueeze"))
-                    .then(Arc::new(excluded))
+                crate::ExecutionProviderOrder::new(Arc::new(excluded))
+                    .then(host(if conversion == "strict" {
+                        "Abs"
+                    } else {
+                        "Unsqueeze"
+                    }))
                     .then(tail),
             )
-            .option("opset_conversion", "none")
+            .option("opset_conversion", conversion)
             .placement_control(PlacementControl::new().phase_override(
                 crate::PhaseKind::General,
                 crate::PhasePlacementOverride {
-                    excluded_eps: [EpId(1)].into(),
+                    excluded_eps: [EpId(0)].into(),
                     ..Default::default()
                 },
             ))
@@ -11194,11 +11198,58 @@ fn controlled_authored_host_cover_ignores_an_excluded_standalone_registration() 
     };
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     assert!(matches!(
-        build(DeviceId::new(DeviceType::Cuda, 0), host("Relu")),
+        build(DeviceId::new(DeviceType::Cuda, 0), host("Relu"), "none"),
         Err(SessionError::UnsupportedOp { .. })
     ));
+    assert!(matches!(
+        build(DeviceId::cpu(), host("Relu"), "strict"),
+        Err(SessionError::OpsetConversion { diagnostics })
+            if diagnostics.contains("Constant") && diagnostics.contains("unsupported after conversion")
+    ));
+    let mut exclusive = AcceleratorEp::new(vec![]);
+    exclusive.device = DeviceId::cpu();
+    exclusive.compiled_regions_only = true;
+    exclusive.exclusive_host = true;
+    exclusive.host_model_paths = Some(ModelPathLog::default());
+    exclusive.host_offers = Some(vec![]);
+    let exclusive = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(Arc::new(exclusive))
+                .then(linked_compile_only_cpu(&weights, limits))
+                .then(cpu_slot(2).provider),
+        )
+        .option("opset_conversion", "strict")
+        .placement_control(PlacementControl::new().exclude_ep(EpId(2)))
+        .build();
+    assert!(matches!(
+        exclusive,
+        Err(SessionError::OpsetConversion { diagnostics })
+            if diagnostics.contains("unsupported after conversion")
+    ));
     assert_eq!(compiled.load(Ordering::SeqCst), 0);
-    let result = build(DeviceId::cpu(), host("Relu"));
+    let input = Tensor::from_f32(&[2], &[-2., 3.]).unwrap();
+    let mut strict = build(
+        DeviceId::cpu(),
+        linked_compile_only_cpu(&weights, limits),
+        "strict",
+    )
+    .expect("strict conversion must use only the eligible Host providers");
+    let plan = strict.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(plan.node_placement[&expand], EpId(2));
+    assert_eq!(plan.node_placement[&relu], EpId(2));
+    assert!(plan.node_placement.values().all(|&owner| owner == EpId(2)));
+    assert_eq!(strict.graph().opset_import(""), Some(29));
+    let converted = strict.graph().node(expand);
+    assert_eq!(converted.inputs().len(), 2);
+    assert!(converted.attr("axes").is_none());
+    let outputs = strict.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].shape, [1, 2]);
+    assert_eq!(outputs[0].to_vec_f32(), [0., 3.]);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    assert_eq!(compiled.load(Ordering::SeqCst), 0);
+    let result = build(DeviceId::cpu(), host("Relu"), "none");
     if !crate::session_build::hetero_placement_env_enabled(true) {
         assert!(
             matches!(result, Err(SessionError::HeterogeneousExecutionUnsupported {
@@ -11206,8 +11257,12 @@ fn controlled_authored_host_cover_ignores_an_excluded_standalone_registration() 
         }) if placement_summary.contains("forbids mixed covers"))
         );
         assert_eq!(compiled.load(Ordering::SeqCst), 0);
-        let mut session = build(DeviceId::cpu(), linked_compile_only_cpu(&weights, limits))
-            .expect("a complete Host offer still works with mixing disabled");
+        let mut session = build(
+            DeviceId::cpu(),
+            linked_compile_only_cpu(&weights, limits),
+            "none",
+        )
+        .expect("a complete Host offer still works with mixing disabled");
         let plan = session.heterogeneous_plan().unwrap();
         assert!(plan.is_compiled_host_cover());
         assert_eq!(
@@ -11215,7 +11270,6 @@ fn controlled_authored_host_cover_ignores_an_excluded_standalone_registration() 
             HashMap::from([(expand, EpId(2)), (relu, EpId(2))])
         );
         assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
-        let input = Tensor::from_f32(&[2], &[-2., 3.]).unwrap();
         assert_eq!(
             session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
             [0., 3.]
@@ -11227,7 +11281,7 @@ fn controlled_authored_host_cover_ignores_an_excluded_standalone_registration() 
     assert!(plan.is_compiled_host_cover());
     assert_eq!(
         plan.node_placement,
-        HashMap::from([(expand, EpId(0)), (relu, EpId(2))])
+        HashMap::from([(expand, EpId(1)), (relu, EpId(2))])
     );
     assert_eq!(plan.transfers.len(), 1);
     let source = session.graph();
@@ -11238,7 +11292,6 @@ fn controlled_authored_host_cover_ignores_an_excluded_standalone_registration() 
     );
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
     assert_eq!(compiled.load(Ordering::SeqCst), 2);
-    let input = Tensor::from_f32(&[2], &[-2., 3.]).unwrap();
     let outputs = session.run(&[("x", &input)]).unwrap();
     assert_eq!(outputs[0].shape, [1, 2]);
     assert_eq!(outputs[0].to_vec_f32(), [0., 3.]);
@@ -21031,7 +21084,7 @@ fn compile_only_host_covers_opt_out_child() {
     costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cover();
     compile_only_host_placement_keeps_private_symbols_inside_selected_regions();
     compile_only_host_search_reserves_a_later_whole_offer();
-    controlled_authored_host_cover_ignores_an_excluded_standalone_registration();
+    controlled_host_cover_ignores_an_excluded_standalone_registration();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         controlled_device_host_cover_accepts_custom_source_offers();
