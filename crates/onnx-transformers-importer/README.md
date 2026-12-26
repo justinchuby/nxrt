@@ -655,6 +655,10 @@ has a singleton batch dimension for broadcasting.
 
 `import_sam3_tracker_two_way_checkpoint` updates prepared point tokens and
 raster image embeddings with the tracker decoder's two-way transformer.
+Use `import_sam3_tracker_guided_two_way_checkpoint` with `TwoWayGuidance`
+to add either or both Float32 inputs: rank-four `attention_similarity`
+(additive bias for per-layer token-to-image attention) and rank-three
+`target_embedding` (added to the tokens at each layer).
 Use Float32 `[prompt_batch, rows, width]` inputs `point_embeddings`,
 `image_embeddings`, and `image_positions`; repeat image rows and positions
 per prompt set. Include the learned output tokens and dense prompt addition

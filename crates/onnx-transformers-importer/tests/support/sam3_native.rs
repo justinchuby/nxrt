@@ -1,4 +1,5 @@
 use super::*;
+use nxrt_mobius::models::two_way_spatial_attention::TwoWayGuidance;
 use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
@@ -18,6 +19,7 @@ use onnx_transformers_importer::{
     import_sam3_lite_text_encoder_checkpoint, import_sam3_lite_text_prompt_checkpoint,
 };
 use onnx_transformers_importer::{
+    import_sam3_tracker_guided_two_way_checkpoint,
     import_sam3_tracker_image_mask_feedback_checkpoint,
     import_sam3_tracker_mask_feedback_checkpoint,
 };
@@ -1549,9 +1551,7 @@ fn sam3_tracker_two_way_first_layer_replaces_tokens_before_cross_attention() {
         "final_attn_token_to_image",
     ] {
         for role in ["q_proj", "k_proj", "v_proj", "o_proj"] {
-            let w = if name.contains("cross_attn_token_to_image")
-                && matches!(role, "v_proj" | "o_proj")
-            {
+            let w = if name.contains("cross_attn_token_to_image") {
                 [1., 0., 0., 1.]
             } else {
                 [0.; 4]
@@ -1592,12 +1592,23 @@ fn sam3_tracker_two_way_first_layer_replaces_tokens_before_cross_attention() {
         ])
         .unwrap();
     let norm = |x: f32| x / (x * x + 1e-5).sqrt();
-    let token = norm(norm(norm(0.03)));
+    let reference = |target: f32, bias: [f32; 3]| {
+        [-0.5_f32, 0.2]
+            .map(|x| {
+                let scores =
+                    [3.2, 6.96, -10.98].map(|k| (x + target) * k * std::f32::consts::FRAC_1_SQRT_2);
+                let e = std::array::from_fn::<_, 3, _>(|i| (scores[i] + bias[i]).exp());
+                let x = (0.1 * e[0] - 0.02 * e[1] + 0.01 * e[2]) / e.iter().sum::<f32>();
+                let token = norm(norm(norm(x)));
+                [token, -token]
+            })
+            .concat()
+    };
     assert_eq!(out[0].shape, [1, 2, 2]);
     assert_eq!(out[1].shape, [1, 3, 2]);
     near(
         &out[0].to_vec_f32(),
-        &[token, -token, token, -token],
+        &reference(0., [0.; 3]),
         "SAM3 tracker first token-to-image update",
     );
     near(
@@ -1608,6 +1619,47 @@ fn sam3_tracker_two_way_first_layer_replaces_tokens_before_cross_attention() {
             .collect::<Vec<_>>(),
         "SAM3 tracker image output keeps raster rows and excludes positions",
     );
+    for (use_target, use_bias) in [(true, false), (false, true), (true, true)] {
+        let model = import_sam3_tracker_guided_two_way_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            TwoWayGuidance {
+                target_embedding: use_target,
+                attention_similarity: use_bias,
+            },
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let target = Tensor::from_f32(&[1, 1, 2], &[4., -4.]).unwrap();
+        let bias = Tensor::from_f32(&[1, 1, 1, 3], &[15., 0., 0.]).unwrap();
+        let mut inputs = vec![
+            ("point_embeddings", &point),
+            ("image_embeddings", &image),
+            ("image_positions", &pos),
+        ];
+        if use_target {
+            inputs.push(("target_embedding", &target));
+        }
+        if use_bias {
+            inputs.push(("attention_similarity", &bias));
+        }
+        let guided = session(model.graph, model.weights, "none")
+            .run(&inputs)
+            .unwrap();
+        near(
+            &guided[0].to_vec_f32(),
+            &reference(
+                if use_target { 4. } else { 0. },
+                if use_bias { [15., 0., 0.] } else { [0.; 3] },
+            ),
+            "SAM3 tracker target-guided token-to-image update",
+        );
+        near(
+            &guided[1].to_vec_f32(),
+            &out[1].to_vec_f32(),
+            "guidance does not directly bias image-to-token attention",
+        );
+    }
 }
 
 #[test]

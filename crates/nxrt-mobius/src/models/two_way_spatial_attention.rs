@@ -6,7 +6,7 @@ use crate::{
     builder::{GraphBuilder, Limits, Module, OpBuilder, Value},
     nn::{Activation, LayerNorm, Linear},
 };
-use nxrt_ir::{DataType, Graph};
+use nxrt_ir::{DataType, Dim, Graph};
 use std::num::NonZeroUsize;
 
 pub struct SpatialFeedForward {
@@ -42,8 +42,61 @@ pub struct TwoWaySpatialAttention {
     pub final_norm: LayerNorm,
 }
 
+/// Optional Float32 inputs for target-guided two-way attention.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TwoWayGuidance {
+    /// Additive bias broadcastable to `[prompt_batch, heads, tokens, pixels]`.
+    pub attention_similarity: bool,
+    /// Target embedding broadcastable to `[prompt_batch, tokens, width]`.
+    pub target_embedding: bool,
+}
+
+#[derive(Default)]
+pub(super) struct GuidanceInputs {
+    similarity: Option<Value>,
+    target: Option<Value>,
+}
+
+impl TwoWayGuidance {
+    pub(super) fn inputs(
+        self,
+        graph: &mut GraphBuilder,
+        pixels: Dim,
+        width: Dim,
+    ) -> Result<GuidanceInputs> {
+        let similarity = if self.attention_similarity {
+            let batch = graph.symbol("similarity_batch")?;
+            let heads = graph.symbol("similarity_heads")?;
+            let tokens = graph.symbol("similarity_tokens")?;
+            Some(graph.input(
+                "attention_similarity",
+                DataType::Float32,
+                vec![batch, heads, tokens, pixels],
+            )?)
+        } else {
+            None
+        };
+        let target = if self.target_embedding {
+            let batch = graph.symbol("target_batch")?;
+            let tokens = graph.symbol("target_tokens")?;
+            Some(graph.input(
+                "target_embedding",
+                DataType::Float32,
+                vec![batch, tokens, width],
+            )?)
+        } else {
+            None
+        };
+        Ok(GuidanceInputs { similarity, target })
+    }
+}
+
 impl TwoWaySpatialAttention {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        self.build_with_guidance(TwoWayGuidance::default(), limits)
+    }
+
+    pub fn build_with_guidance(&self, guidance: TwoWayGuidance, limits: Limits) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("two_way_spatial_attention");
         let batch = graph.symbol("prompt_batch")?;
@@ -58,7 +111,9 @@ impl TwoWaySpatialAttention {
         let image_shape = vec![batch, pixels, width];
         let image = graph.input("image_embeddings", DataType::Float32, image_shape.clone())?;
         let positions = graph.input("image_positions", DataType::Float32, image_shape)?;
-        let [tokens, image] = self.forward(&mut graph.ops(), &token, &image, &positions)?;
+        let guidance = guidance.inputs(&mut graph, pixels, width)?;
+        let [tokens, image] =
+            self.forward(&mut graph.ops(), &token, &image, &positions, &guidance)?;
         graph.output("point_embeddings_out", &tokens)?;
         graph.output("image_embeddings_out", &image)?;
         graph.finish()
@@ -70,23 +125,33 @@ impl TwoWaySpatialAttention {
         tokens: &Value,
         image: &Value,
         positions: &Value,
+        guidance: &GuidanceInputs,
     ) -> Result<[Value; 2]> {
         let heads = i64::try_from(self.heads.get()).ok()
             .filter(|_| self.width.get().is_multiple_of(self.heads.get()) && !self.layers.is_empty())
             .ok_or_else(|| MobiusError::InvalidArgument(
                 "two-way spatial attention requires nonempty layers and hidden width divisible by its head count".into(),
             ))?;
+        // The source's first in-place update also shifts the shared token positions.
+        let tokens = match &guidance.target {
+            Some(target) => op.add(tokens, target)?,
+            None => tokens.clone(),
+        };
         let mut query = tokens.clone();
         let mut image = image.clone();
         for (i, layer) in self.layers.iter().enumerate() {
             [query, image] = op.with_scope(format!("layers/{i}"), |op| {
+                let query = match (i, &guidance.target) {
+                    (1.., Some(target)) => op.add(&query, target)?,
+                    _ => query,
+                };
                 let x = if i == 0 {
                     // The first SAM-style layer replaces the tokens rather than adding a residual.
                     layer
                         .self_attention
                         .forward(op, [&query, &query, &query], heads, None)?
                 } else {
-                    let positioned = op.add(&query, tokens)?;
+                    let positioned = op.add(&query, &tokens)?;
                     let update = layer.self_attention.forward(
                         op,
                         [&positioned, &positioned, &query],
@@ -96,18 +161,20 @@ impl TwoWaySpatialAttention {
                     op.add(&query, &update)?
                 };
                 let x = layer.norms[0].forward(op, x)?;
-                let positioned = op.add(&x, tokens)?;
+                let positioned = op.add(&x, &tokens)?;
                 let key = op.add(&image, positions)?;
-                let update =
-                    layer
-                        .token_to_image
-                        .forward(op, [&positioned, &key, &image], heads, None)?;
+                let update = layer.token_to_image.forward(
+                    op,
+                    [&positioned, &key, &image],
+                    heads,
+                    guidance.similarity.as_ref(),
+                )?;
                 let x = op.add(&x, &update)?;
                 let x = layer.norms[1].forward(op, x)?;
                 let update = layer.mlp.forward(op, x.clone())?;
                 let x = op.add(&x, &update)?;
                 let x = layer.norms[2].forward(op, x)?;
-                let positioned = op.add(&x, tokens)?;
+                let positioned = op.add(&x, &tokens)?;
                 let update =
                     layer
                         .image_to_token
@@ -117,7 +184,7 @@ impl TwoWaySpatialAttention {
                 Ok([x, image])
             })?;
         }
-        let positioned = op.add(&query, tokens)?;
+        let positioned = op.add(&query, &tokens)?;
         let key = op.add(&image, positions)?;
         let update = self
             .final_attention
