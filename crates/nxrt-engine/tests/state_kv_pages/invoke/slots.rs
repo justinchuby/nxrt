@@ -433,5 +433,8 @@ fn managed_admission_checks_actual_graph_type_lineage_and_owner() -> anyhow::Res
 #[path = "slots/recovery.rs"]
 mod recovery;
 
+#[path = "slots/weights.rs"]
+mod weights;
+
 #[path = "slots/workflow.rs"]
 mod workflow;

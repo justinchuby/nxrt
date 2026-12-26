@@ -9,8 +9,8 @@ mod lower;
 pub use lower::{KvTensorGraph, NativeKvGraph, lower_kv};
 mod native;
 pub use native::{
-    KvHistory, KvRequirements, NativeKvInput, NativeStateVersion, inspect_kv, kv_schema_lineage,
-    uses_state_domain, validate_kv_schema,
+    KvEmptyError, KvHistory, KvRequirements, NativeKvInput, NativeStateVersion, inspect_kv,
+    kv_schema_lineage, uses_state_domain, validate_kv_schema,
 };
 mod plan;
 mod projection;
