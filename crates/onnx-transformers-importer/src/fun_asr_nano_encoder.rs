@@ -6,10 +6,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
-    models::value_memory_encoder::{ValueMemoryEncoder, ValueMemoryLayer, build_audio_adaptor},
+    models::value_memory_encoder::{AudioAdaptor, ValueMemoryEncoder, ValueMemoryLayer},
     nn::{Activation, LayerNorm, Linear, Projection3},
 };
 use serde::Deserialize;
@@ -84,6 +84,24 @@ pub fn import_fun_asr_nano_encoder_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedFunAsrNanoEncoder> {
+    import_audio(directory, admission, options, false)
+}
+
+/// Import stacked mel to raw encoder states and packed audio embeddings.
+pub fn import_fun_asr_nano_audio_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedFunAsrNanoEncoder> {
+    import_audio(directory, admission, options, true)
+}
+
+fn import_audio(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    with_adaptor: bool,
+) -> Result<ImportedFunAsrNanoEncoder> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     ensure!(
         resolver::checkpoint_identity(&bytes)?.model_type == "fun_asr_nano",
@@ -151,18 +169,37 @@ pub fn import_fun_asr_nano_encoder_checkpoint(
         "unexpected Fun-ASR-Nano audio tensor {:?}; restore the original model.audio_tower namespace",
         roles.source.keys().next()
     );
-    let graph = ValueMemoryEncoder {
+    let encoder = ValueMemoryEncoder {
         input_width: feature_width,
         hidden_width: a.hidden_size,
         heads: a.num_attention_heads,
         dtype,
         activation,
         layers,
-    }
-    .build(options.graph_limits)
-    .context("build the Fun-ASR-Nano SAN-M encoder")?;
+    };
+    let (graph, name) = if with_adaptor {
+        let (stack, [up, down]) = bind_adaptor(&bytes, &source, options.graph_limits.max_nodes)?;
+        let adaptor = AudioAdaptor {
+            stack: &stack,
+            projection: [&up, &down],
+            activation: Activation::Relu,
+        };
+        (
+            encoder
+                .build_with_adaptor(&adaptor, options.graph_limits)
+                .context("compose the Fun-ASR-Nano encoder and adaptor")?,
+            "fun_asr_nano_audio",
+        )
+    } else {
+        (
+            encoder
+                .build(options.graph_limits)
+                .context("build the Fun-ASR-Nano SAN-M encoder")?,
+            "fun_asr_nano_encoder",
+        )
+    };
     let (artifact, weights) = bind_component(
-        "fun_asr_nano_encoder",
+        name,
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
@@ -240,14 +277,37 @@ pub fn import_fun_asr_nano_adaptor_checkpoint(
         resolver::checkpoint_identity(&bytes)?.model_type == "fun_asr_nano",
         "Fun-ASR-Nano adaptor requires the original fun_asr_nano parent config"
     );
-    let cfg: AdaptorConfig = serde_json::from_slice(&bytes)
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let (stack, [up, down]) = bind_adaptor(&bytes, &source, options.graph_limits.max_nodes)?;
+    let graph = AudioAdaptor {
+        stack: &stack,
+        projection: [&up, &down],
+        activation: Activation::Relu,
+    }
+    .build(options.graph_limits)
+    .context("build the Fun-ASR-Nano audio adaptor and valid-frame packing")?;
+    let (artifact, weights) = bind_component(
+        "fun_asr_nano_adaptor",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok((artifact.into_parts().0, weights))
+}
+
+fn bind_adaptor(
+    bytes: &[u8],
+    source: &AdmittedSafeTensors,
+    max_nodes: usize,
+) -> Result<(ValueMemoryEncoder, [Linear; 2])> {
+    let cfg: AdaptorConfig = serde_json::from_slice(bytes)
         .context("read original Fun-ASR-Nano adaptor configuration")?;
     let a = cfg.adaptor_config;
     let h = a.hidden_size.get();
     let inner = a.intermediate_size.get();
     let depth = a.num_hidden_layers.get();
     ensure!(
-        a.hidden_size == cfg.text_config.hidden_size && depth <= options.graph_limits.max_nodes,
+        a.hidden_size == cfg.text_config.hidden_size && depth <= max_nodes,
         "Fun-ASR-Nano adaptor requires the original text width and a layer count within the graph budget"
     );
     ensure!(
@@ -256,9 +316,8 @@ pub fn import_fun_asr_nano_adaptor_checkpoint(
         "Fun-ASR-Nano adaptor supports the original ReLU projection and FFN"
     );
     let declared = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
-    let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut roles = Roles::in_namespace(
-        &source,
+        source,
         "model.multi_modal_projector.",
         "linear_1.weight",
         declared,
@@ -288,13 +347,5 @@ pub fn import_fun_asr_nano_adaptor_checkpoint(
         activation: Activation::Relu,
         layers,
     };
-    let graph = build_audio_adaptor(&stack, [&up, &down], Activation::Relu, options.graph_limits)
-        .context("build the Fun-ASR-Nano audio adaptor and valid-frame packing")?;
-    let (artifact, weights) = bind_component(
-        "fun_asr_nano_adaptor",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok((artifact.into_parts().0, weights))
+    Ok((stack, [up, down]))
 }

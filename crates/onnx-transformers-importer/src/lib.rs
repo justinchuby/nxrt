@@ -36,7 +36,7 @@ mod fun_asr_nano_encoder;
 mod mistral_large4_projector;
 pub use fun_asr_nano_encoder::{
     ImportedFunAsrNanoEncoder, import_fun_asr_nano_adaptor_checkpoint,
-    import_fun_asr_nano_encoder_checkpoint,
+    import_fun_asr_nano_audio_checkpoint, import_fun_asr_nano_encoder_checkpoint,
 };
 pub use mistral_large4_indexer::{
     ImportedMistralLarge4Indexer, import_mistral_large4_indexer_checkpoint,
