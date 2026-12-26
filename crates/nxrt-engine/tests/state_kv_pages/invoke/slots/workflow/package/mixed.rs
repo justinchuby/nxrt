@@ -123,6 +123,21 @@ fn one_plan_proves_fixed_feeds_and_rejects_partial_or_malformed_claims() -> anyh
     assert_eq!(plan.kv().unwrap().direct_appends().count(), 0);
     assert!(uses_state_domain(admitted.graph()));
     assert!(admitted.kv_row_region().is_none());
+    let (region, wiring) = admitted.mixed_kv_rows().unwrap();
+    assert!(std::ptr::eq(region.plan(), plan.kv().unwrap()));
+    assert_eq!(
+        region.nodes(),
+        &[append, admitted.graph().value(y).producer().unwrap()]
+    );
+    assert_eq!(region.fields().len(), 2);
+    assert_eq!(wiring.history, history);
+    assert_eq!(wiring.successor, extended);
+    assert_eq!(wiring.contexts, [y]);
+    use nxrt_ir::state::KvRowOperand::{Context, Feed};
+    assert_eq!(
+        wiring.replacements[&next],
+        [Context(y), Feed("kv_tensor_0".into())]
+    );
     let flat = admitted.lower().map_err(anyhow::Error::msg)?;
     assert!(!uses_state_domain(&flat.graph));
     let inputs = flat.graph.inputs();
@@ -140,10 +155,13 @@ fn one_plan_proves_fixed_feeds_and_rejects_partial_or_malformed_claims() -> anyh
 fn mixed_successors_cross_sessions_and_publish_together() -> anyhow::Result<()> {
     let model = bytes()?;
     let store = pool(16)?;
-    for owner in [
-        KvOwner::dense(2.try_into()?),
-        KvOwner::with_store(2.try_into()?, Arc::new(store.clone())),
-    ] {
+    for paged in [false, true] {
+        let counts = Arc::new(StoreCounts::default());
+        let owner = if paged {
+            KvOwner::with_store(2.try_into()?, counts.observe(store.clone()))
+        } else {
+            KvOwner::dense(2.try_into()?)
+        };
         let bindings: [(&str, StateOwner); 2] = [
             ("history", owner.into()),
             ("prior", BundleOwner::new().into()),
@@ -155,7 +173,8 @@ fn mixed_successors_cross_sessions_and_publish_together() -> anyhow::Result<()> 
             Ok(InvocationSession::new(g, w, cpu()?, &bindings)?)
         };
         let mut raw = open()?;
-        assert!(raw.row_provider().is_none());
+        assert_eq!(raw.row_provider().is_some(), paged);
+        assert_eq!(raw.has_tensor_projection(), !paged);
         let empty = raw.empty("history")?;
         let seed = raw.initial_fields("prior", initial()?)?;
         let a = row([1., 2.])?;
@@ -189,10 +208,17 @@ fn mixed_successors_cross_sessions_and_publish_together() -> anyhow::Result<()> 
             &committed.outputs["state_field_0"].to_vec_f32(),
             second([3., 4.]),
         );
+        if paged {
+            // Empty import, zero exports and three private appends (one cancelled).
+            assert_eq!(counts.calls(), (1, 0, 3));
+        }
         let state = committed.state.get();
         let [k, v] = state.get("a")?.export()?;
         assert_eq!(k.to_vec_f32(), [0., 0., 1., 2.]);
         assert_eq!(v.to_vec_f32(), [1., 2., 3., 4.]);
+        if paged {
+            assert_eq!(counts.calls(), (1, 1, 3));
+        }
         let fields = state.get("b")?.export_fields()?;
         close(&fields[0].1.to_vec_f32(), second([3., 4.]));
         assert_eq!(fields[1].1.to_vec_f32(), [3., 4.]);
@@ -284,9 +310,33 @@ pipeline:
     let path = dest.path().join("feedback.nxrtpackage");
     pack(source.path(), &path)?;
     source.close()?;
+    replay_archive(&path, None, (0, 0, 0))?;
+    // Use a real paged owner both with and without the Native row extension.
+    replay_archive(&path, Some(cpu()?), (1, 2, 3))?;
+    replay_archive(
+        &path,
+        Some(ExecutionProviderOrder::new(Arc::new(
+            CpuExecutionProvider::for_ort_plugin()?,
+        ))),
+        (4, 5, 0),
+    )?;
+    Ok(())
+}
+
+fn replay_archive(
+    path: &std::path::Path,
+    providers: Option<ExecutionProviderOrder>,
+    expected: (usize, usize, usize),
+) -> anyhow::Result<()> {
     let mut opts = options(Arc::new(Mappings::default()))?;
     opts.capacity = 2.try_into()?;
-    let mut program = ManagedWorkflow::open_package(&path, None, opts)?;
+    let counts = Arc::new(StoreCounts::default());
+    if let Some(order) = providers {
+        opts.providers = order;
+        let owner = KvOwner::with_store(opts.capacity, counts.observe(pool(12)?));
+        opts.owners.insert("history".into(), owner.into());
+    }
+    let mut program = ManagedWorkflow::open_package(path, None, opts)?;
     let seed = program.initial_fields("carry", initial()?)?;
     let mut state = program.start(&[("carry", seed)])?;
     let feeds = |x: [f32; 2]| -> anyhow::Result<nxrt_engine::PipelineTensors> {
@@ -306,6 +356,8 @@ pipeline:
         assert_eq!(k.to_vec_f32(), [0., 0., 1., 2.]);
         assert_eq!(v.to_vec_f32(), [1., 2., x[0], x[1]]);
     }
+    // Three invocations, two explicit exports and no retries on overflow.
+    assert_eq!(counts.calls(), expected);
     Ok(())
 }
 
@@ -313,11 +365,17 @@ pipeline:
 fn mixed_dynamic_row_operands_bind_the_actual_tuple_before_dispatch() -> anyhow::Result<()> {
     let (graph, weights) =
         nxrt_loader::load_model_ir_bytes_with_weights(&model(true)?, ".", &Default::default())?;
+    let counts = Arc::new(StoreCounts::default());
     let owners: [(&str, StateOwner); 2] = [
-        ("history", KvOwner::dense(2.try_into()?).into()),
+        (
+            "history",
+            KvOwner::with_store(2.try_into()?, counts.observe(pool(12)?)).into(),
+        ),
         ("prior", BundleOwner::new().into()),
     ];
     let mut s = InvocationSession::new(graph, weights, cpu()?, &owners)?;
+    assert!(s.row_provider().is_some());
+    assert!(!s.has_tensor_projection());
     let empty = s.empty("history")?;
     let field = |n| Tensor::zeros(DataType::Float32, vec![1, 1, n, 2]);
     assert!(
@@ -340,13 +398,194 @@ fn mixed_dynamic_row_operands_bind_the_actual_tuple_before_dispatch() -> anyhow:
         "{mismatch}"
     );
     assert!(run(&three, &field(3)?).is_err());
-    for (carry, rows) in [(&two, 2), (&one, 1), (&two, 2)] {
+    assert_eq!(counts.calls(), (1, 0, 0));
+    for (carry, rows, want) in [
+        (&one, 1, (1, 0, 1)),
+        (&two, 2, (2, 1, 1)),
+        (&one, 1, (2, 1, 2)),
+        (&two, 2, (3, 2, 2)),
+    ] {
         let out = run(carry, &field(rows)?)?;
+        assert_eq!(counts.calls(), want);
         assert_eq!(out.state("extended")?.history()?.length, rows);
         assert_eq!(
             out.state("next")?.export_fields()?[0].1.shape,
             [1, 1, rows, 2]
         );
     }
+    Ok(())
+}
+
+// No tensor inputs or outputs. One history and two alternative successors
+// of the same tuple. The KV result is deliberately in the middle.
+fn hidden_context(transform: bool) -> anyhow::Result<Vec<u8>> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 0,
+    });
+    let rows = g.symbol("rows")?;
+    let shape = vec![1.into(), 1.into(), rows, 2.into()];
+    let carry = g.bundle_input(
+        "prior",
+        BundleSpec {
+            schema: "example.internal.v1".into(),
+            fields: ["q", "k", "v"]
+                .map(|name| BundleField {
+                    name: name.into(),
+                    dtype: DataType::Float32,
+                    shape: shape.clone(),
+                })
+                .into_iter()
+                .chain([BundleField {
+                    name: "tag".into(),
+                    dtype: DataType::Int64,
+                    shape: vec![],
+                }])
+                .collect(),
+        },
+    )?;
+    let history = g.kv_state_input("history")?;
+    let mut op = g.ops();
+    let fields = carry.read(&mut op)?;
+    let extended = history.append(&mut op, &fields[1], &fields[2])?;
+    let context = extended.attention(&mut op, &fields[0], None)?;
+    let result = if transform {
+        op.unary("Neg", &context)?
+    } else {
+        context
+    };
+    let next = carry.replace(
+        &mut op,
+        &[
+            ("q", &result),
+            ("k", &fields[1]),
+            ("v", &result),
+            ("tag", &fields[3]),
+        ],
+    )?;
+    let alternate = carry.replace(
+        &mut op,
+        &[
+            ("q", &fields[0]),
+            ("k", &result),
+            ("v", &fields[2]),
+            ("tag", &fields[3]),
+        ],
+    )?;
+    g.bundle_output("next", &next)?;
+    g.kv_state_output("extended", &extended)?;
+    g.bundle_output("alternate", &alternate)?;
+    Ok(nxrt_loader::encode_model(&nxrt_loader::Model::new(
+        &g.finish()?,
+    ))?)
+}
+
+#[test]
+fn internal_context_and_unrelated_scalar_survive_dispatch_and_fallback() -> anyhow::Result<()> {
+    for transform in [false, true] {
+        let counts = Arc::new(StoreCounts::default());
+        let owners: [(&str, StateOwner); 2] = [
+            (
+                "history",
+                KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?)).into(),
+            ),
+            ("prior", BundleOwner::new().into()),
+        ];
+        let (graph, weights) = nxrt_loader::load_model_ir_bytes_with_weights(
+            &hidden_context(transform)?,
+            ".",
+            &Default::default(),
+        )?;
+        let mut s = InvocationSession::new(graph, weights, cpu()?, &owners)?;
+        assert_eq!(s.row_provider().is_some(), !transform);
+        let past = s.empty("history")?;
+        for n in [1, 2, 1] {
+            let shape = [1, 1, n, 2];
+            let prior = s.initial_fields(
+                "prior",
+                vec![
+                    ("q", Tensor::zeros(DataType::Float32, shape.into())?),
+                    ("k", Tensor::from_f32(&shape, &vec![1.; 2 * n])?),
+                    ("v", Tensor::from_f32(&shape, &vec![3.; 2 * n])?),
+                    ("tag", Tensor::from_i64(&[], &[53])?),
+                ],
+            )?;
+            let out = s.invoke(&[], &[("prior", &prior), ("history", &past)])?;
+            let t = out.state("next")?.export_fields()?;
+            assert_eq!(
+                t[0].1.to_vec_f32(),
+                vec![if transform { -3. } else { 3. }; 2 * n]
+            );
+            assert_eq!(t[0].1.as_bytes(), t[2].1.as_bytes());
+            assert_eq!(t[1].1.to_vec_f32(), vec![1.; 2 * n]);
+            assert_eq!(t[3].1.to_vec_i64(), [53]);
+            let alt = out.state("alternate")?.export_fields()?;
+            assert_eq!(alt[0].1.to_vec_f32(), vec![0.; 2 * n]);
+            assert_eq!(alt[1].1.as_bytes(), t[0].1.as_bytes());
+            assert_eq!(out.state("extended")?.history()?.length, n);
+        }
+        assert!(s.has_tensor_projection());
+        assert_eq!(
+            counts.calls(),
+            if transform { (4, 3, 0) } else { (2, 1, 2) }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_mixed_append_never_replays_or_publishes_either_slot() -> anyhow::Result<()> {
+    let store = one_page()?;
+    let counts = Arc::new(StoreCounts::default());
+    let owners: [(&str, StateOwner); 2] = [
+        (
+            "history",
+            KvOwner::with_store(8.try_into()?, counts.observe(store.clone())).into(),
+        ),
+        ("prior", BundleOwner::new().into()),
+    ];
+    let (graph, weights) = nxrt_loader::load_model_ir_bytes_with_weights(
+        &hidden_context(false)?,
+        ".",
+        &Default::default(),
+    )?;
+    let s = InvocationSession::new(graph, weights, cpu()?, &owners)?;
+    let head = StateSlots::start(&[
+        ("a", s.empty("history")?),
+        (
+            "b",
+            s.initial_fields(
+                "prior",
+                vec![
+                    ("q", row([1., 2.])?),
+                    ("k", row([3., 4.])?),
+                    ("v", row([5., 6.])?),
+                    ("tag", Tensor::from_i64(&[], &[17])?),
+                ],
+            )?,
+        ),
+    ])?;
+    let mut step = s.bind_slots(&[
+        binding("b", "prior", Some("alternate")),
+        binding("a", "history", Some("extended")),
+    ])?;
+    step.run(head.reserve(&head.version()?)?, &[])?;
+    let version = head.version()?;
+    let failed = step.run(head.reserve(&version)?, &[]);
+    assert!(failed.is_err());
+    assert!(!step.session().has_tensor_projection());
+    assert_eq!(counts.calls(), (1, 0, 2));
+    assert_eq!(head.version()?, version);
+    let base = head.pin()?;
+    assert_eq!(base.get().get("a")?.history()?.length, 1);
+    assert_eq!(
+        base.get().get("b")?.export_fields()?[1].1.to_vec_f32(),
+        [5., 6.]
+    );
+    assert_eq!(
+        base.get().get("b")?.export_fields()?[0].1.to_vec_f32(),
+        [1., 2.]
+    );
+    assert_eq!(store.live_page_counts()?, (1, 0));
     Ok(())
 }

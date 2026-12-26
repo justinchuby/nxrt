@@ -1,0 +1,162 @@
+//! The EP handles only the append and its readers. Any tuple reads and
+//! replacements stay with the invocation, under the same publication ticket.
+use super::*;
+use nxrt_ir::state::{KvRowOperand, KvRowWiring};
+
+pub(super) struct Rows {
+    pub(super) program: StateProgram<KvRowRegion>,
+    mixed: Option<KvRowWiring>,
+}
+
+impl Rows {
+    pub(super) fn select(
+        graph: &state::NativeStateGraph,
+        providers: &ExecutionProviderOrder,
+    ) -> Result<Option<Self>> {
+        let (region, mixed) = if let Some(region) = graph.kv_row_region() {
+            (region, None)
+        } else if let Some((region, wiring)) = graph.mixed_kv_rows() {
+            (region, Some(wiring))
+        } else {
+            return Ok(None);
+        };
+        let order = std::iter::once(&providers.primary)
+            .chain(&providers.additional)
+            .map(|p| p.as_ref())
+            .collect::<Vec<_>>();
+        Ok(StateProgram::select(region, &order)?
+            .program
+            .map(|program| Self { program, mixed }))
+    }
+
+    fn fields<'a>(
+        &'a self,
+        states: &'a HashMap<ValueId, &StateValue>,
+    ) -> impl Iterator<Item = (&'a str, &'a Tensor)> {
+        self.program.region().fields().iter().map(|field| {
+            let tuple = states[&field.root]
+                .dense()
+                .expect("validated incoming tuple");
+            (field.name.as_str(), &tuple[field.index])
+        })
+    }
+
+    // Called only after the source plan has checked rank, actual extents,
+    // row agreement, capacity and mask visibility for all operands.
+    pub(super) fn accepts(
+        &self,
+        tensors: &[(&str, &Tensor)],
+        states: &HashMap<ValueId, &StateValue>,
+    ) -> bool {
+        !self.program.region().dynamic_rows()
+            || tensors
+                .iter()
+                .map(|(_, t)| *t)
+                .chain(self.fields(states).map(|(_, t)| t))
+                .all(|t| t.shape[0] == 1 && t.shape[2] == 1)
+    }
+
+    pub(super) fn invoke(
+        &self,
+        outputs: &[InvocationPort],
+        feeds: &HashMap<&str, Option<&Tensor>>,
+        states: &HashMap<ValueId, &StateValue>,
+        expected: &HashMap<ValueId, KvHistory>,
+        selected: Option<&HashSet<ValueId>>,
+    ) -> Result<InvocationOutputs> {
+        let mut rows = Vec::new();
+        let mut masks = Vec::new();
+        let public = feeds.iter().filter_map(|(&name, &t)| Some((name, t?)));
+        for (name, t) in public.chain(self.fields(states)) {
+            if t.dtype == DataType::Bool {
+                masks.push((name, t.try_as_host_bytes()?));
+            } else {
+                rows.push((
+                    name,
+                    t.try_as_slice_f32().ok_or_else(|| {
+                        rejected(format!(
+                            "KV row {name:?} requires aligned Host FP32 storage"
+                        ))
+                    })?,
+                ));
+            }
+        }
+        let (past, successor) = match &self.mixed {
+            Some(w) => (states[&w.history], w.successor),
+            None => (
+                *states.values().next().expect("single history"),
+                outputs.last().expect("closed successor").id,
+            ),
+        };
+        let h = past.history()?;
+        let region = self.program.region();
+        let bound = region
+            .bind(
+                h.length,
+                h.heads,
+                h.key_width,
+                h.value_width,
+                KvRowInputs {
+                    rows: &rows,
+                    masks: &masks,
+                },
+            )
+            .map_err(rejected)?;
+        let (next, contexts) = past.advance(&self.program, &bound, expected[&successor])?;
+        let contexts = contexts
+            .into_iter()
+            .map(|data| Tensor::from_f32(&[1, region.query_heads(), 1, h.value_width], &data));
+        let mut result = InvocationOutputs::default();
+        let Some(wiring) = &self.mixed else {
+            for (port, data) in outputs.iter().zip(contexts) {
+                result.tensors.insert(port.name.clone(), data?);
+            }
+            result
+                .states
+                .insert(outputs.last().unwrap().name.clone(), next);
+            return Ok(result);
+        };
+
+        let mut computed = HashMap::new();
+        for (&id, data) in wiring.contexts.iter().zip(contexts) {
+            computed.insert(id, data?);
+        }
+        // Detach retained fields from public tensors, prior state and each
+        // other before handing any of them to the caller.
+        for port in outputs {
+            let Some(operands) = wiring.replacements.get(&port.id) else {
+                continue;
+            };
+            let prior = states[&port.lineage.expect("tuple lineage").root];
+            let binding = prior.bundle().expect("validated tuple");
+            let sources = operands.iter().map(|operand| match operand {
+                KvRowOperand::Context(id) => &computed[id],
+                KvRowOperand::Field { root, index } => {
+                    &states[root].dense().expect("tuple")[*index]
+                }
+                KvRowOperand::Feed(name) => feeds[name.as_str()].expect("tensor feed"),
+            });
+            if selected.is_some_and(|ids| !ids.contains(&port.id)) {
+                binding.check(sources, prior.dense())?;
+            } else {
+                let fields = sources
+                    .map(Tensor::try_clone)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                result
+                    .states
+                    .insert(port.name.clone(), binding.retain(fields, prior.dense())?);
+            }
+        }
+        for port in outputs {
+            if port.id == successor {
+                result.states.insert(port.name.clone(), next.clone());
+            } else if port.lineage.is_none() {
+                result.tensors.insert(
+                    port.name.clone(),
+                    computed.remove(&port.id).expect("proven context"),
+                );
+            }
+        }
+        Ok(result)
+    }
+}

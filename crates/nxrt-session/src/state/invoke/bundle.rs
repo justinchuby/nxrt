@@ -67,7 +67,11 @@ impl BundleBinding {
         Ok(())
     }
 
-    pub(super) fn check(&self, fields: &[Tensor], prior: Option<&[Tensor]>) -> Result<()> {
+    pub(super) fn check<'a>(
+        &self,
+        fields: impl ExactSizeIterator<Item = &'a Tensor>,
+        prior: Option<&[Tensor]>,
+    ) -> Result<()> {
         self.check_count(fields.len())?;
         for (i, (f, t)) in self.spec.fields.iter().zip(fields).enumerate() {
             if t.dtype != f.dtype
@@ -92,9 +96,6 @@ impl BundleBinding {
             }
             t.try_as_host_bytes()?;
         }
-        if prior.is_none() {
-            bind_symbols(&self.spec, fields, &mut HashMap::new())?;
-        }
         Ok(())
     }
 
@@ -105,7 +106,10 @@ impl BundleBinding {
         fields: Vec<Tensor>,
         prior: Option<&[Tensor]>,
     ) -> Result<StateValue> {
-        self.check(&fields, prior)?;
+        self.check(fields.iter(), prior)?;
+        if prior.is_none() {
+            bind_symbols(&self.spec, &fields, &mut HashMap::new())?;
+        }
         let fields = fields
             .into_iter()
             .map(Tensor::into_owned_host_contiguous)

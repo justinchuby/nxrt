@@ -20,6 +20,8 @@ use std::{
 mod bundle;
 use bundle::BundleBinding;
 pub use bundle::BundleOwner;
+mod rows;
+use rows::Rows;
 mod projection;
 use projection::{Projection, Wider};
 mod shared_input;
@@ -90,7 +92,7 @@ impl InvocationOutputs {
 
 enum Execution {
     Rows {
-        program: StateProgram<KvRowRegion>,
+        rows: Box<Rows>,
         wider: Option<Wider>,
     },
     Tensor(Box<Projection>),
@@ -209,25 +211,19 @@ impl InvocationSession {
         let mut direct = None;
         if let [input] = inputs.as_slice()
             && matches!(&owners[&input.input], StateOwner::Kv(owner) if owner.supports_rows())
-            && let Some(region) = admitted.kv_row_region()
         {
-            let order = std::iter::once(&providers.primary)
-                .chain(&providers.additional)
-                .map(|p| p.as_ref())
-                .collect::<Vec<_>>();
-            direct = StateProgram::select(region, &order)?.program;
+            direct = Rows::select(&admitted, &providers)?;
         }
-        let execution = if let Some(program) = direct {
-            // The graph is closed and has no weights in this profile. Keep
-            // its source only if a future call can require a wider kernel.
-            let dynamic = in_ports.iter().any(|p| match &p.kind {
-                InvocationType::Tensor { shape: Some(s), .. } => {
-                    s[0].as_static().is_none() || s[2].as_static().is_none()
-                }
-                _ => false,
-            });
-            let wider = dynamic.then(|| Wider::new(admitted, weights, providers));
-            Execution::Rows { program, wider }
+        let execution = if let Some(rows) = direct {
+            let wider = rows
+                .program
+                .region()
+                .dynamic_rows()
+                .then(|| Wider::new(admitted, weights, providers));
+            Execution::Rows {
+                rows: Box::new(rows),
+                wider,
+            }
         } else {
             let projection = Projection::new(admitted, weights, providers)?;
             Execution::Tensor(Box::new(projection))
@@ -298,7 +294,7 @@ impl InvocationSession {
 
     fn kv_plan(&self) -> Option<&KvPlan> {
         match &self.execution {
-            Execution::Rows { program, .. } => Some(program.region().plan()),
+            Execution::Rows { rows, .. } => Some(rows.program.region().plan()),
             Execution::Tensor(p) => p.kv_plan.as_deref(),
         }
     }
@@ -311,7 +307,7 @@ impl InvocationSession {
     /// A direct synchronous row claim, or None for the tensor projection.
     pub fn row_provider(&self) -> Option<&str> {
         match &self.execution {
-            Execution::Rows { program, .. } => Some(program.provider()),
+            Execution::Rows { rows, .. } => Some(rows.program.provider()),
             Execution::Tensor(_) => None,
         }
     }
@@ -367,8 +363,8 @@ impl InvocationSession {
     }
 
     // Raw callers retain all graph results. Managed callers only need
-    // backing for explicitly selected state outputs. A closed row claim
-    // always has exactly one successor, required by bind_slots.
+    // backing for explicitly selected state outputs. All returned versions
+    // still need validation, including unselected tuple replacements.
     fn invoke_selected(
         &mut self,
         tensors: &[(&str, &Tensor)],
@@ -475,12 +471,9 @@ impl InvocationSession {
             HashMap::new()
         };
         match &mut self.execution {
-            Execution::Rows { program, wider } => {
-                if tensors
-                    .iter()
-                    .all(|(_, t)| t.shape[0] == 1 && t.shape[2] == 1)
-                {
-                    row_invoke(program, &self.outputs, tensors, states[0].1, &expected)
+            Execution::Rows { rows, wider } => {
+                if rows.accepts(tensors, &values) {
+                    rows.invoke(&self.outputs, &feeds, &values, &expected, selected)
                 } else {
                     let wider = wider.as_mut().ok_or_else(|| {
                         rejected(
@@ -496,57 +489,4 @@ impl InvocationSession {
             Execution::Tensor(p) => p.invoke(&self.outputs, tensors, &values, &expected, selected),
         }
     }
-}
-
-fn row_invoke(
-    program: &StateProgram<KvRowRegion>,
-    outputs: &[InvocationPort],
-    tensors: &[(&str, &Tensor)],
-    past: &StateValue,
-    expected: &HashMap<ValueId, KvHistory>,
-) -> Result<InvocationOutputs> {
-    let mut rows = Vec::new();
-    let mut masks = Vec::new();
-    for &(name, t) in tensors {
-        if t.dtype == DataType::Bool {
-            masks.push((name, t.try_as_host_bytes()?));
-        } else {
-            rows.push((
-                name,
-                t.try_as_slice_f32().ok_or_else(|| {
-                    rejected(format!(
-                        "KV row {name:?} requires aligned Host FP32 storage"
-                    ))
-                })?,
-            ));
-        }
-    }
-    let h = past.history()?;
-    let bound = program
-        .region()
-        .bind(
-            h.length,
-            h.heads,
-            h.key_width,
-            h.value_width,
-            KvRowInputs {
-                rows: &rows,
-                masks: &masks,
-            },
-        )
-        .map_err(rejected)?;
-    let successor = outputs.last().expect("closed region has a successor");
-    let (next, contexts) = past.advance(program, &bound, expected[&successor.id])?;
-    let mut result = InvocationOutputs::default();
-    for (port, data) in outputs.iter().zip(contexts) {
-        result.tensors.insert(
-            port.name.clone(),
-            Tensor::from_f32(
-                &[1, program.region().query_heads(), 1, h.value_width],
-                &data,
-            )?,
-        );
-    }
-    result.states.insert(successor.name.clone(), next);
-    Ok(result)
 }

@@ -504,3 +504,7 @@ mod slots;
 
 #[path = "invoke/window.rs"]
 mod window;
+
+#[path = "invoke/counts.rs"]
+mod counts;
+use counts::StoreCounts;

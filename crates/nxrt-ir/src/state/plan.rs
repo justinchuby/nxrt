@@ -79,6 +79,12 @@ impl KvPlan {
         })
     }
 
+    pub(super) fn reads_field(&self, id: ValueId) -> bool {
+        self.ports
+            .get(&id)
+            .is_some_and(|p| matches!(p.source, Source::Field { .. }))
+    }
+
     pub(super) fn source(&self, id: StateValueId) -> KvSource {
         self.effects.source(id)
     }
@@ -335,7 +341,7 @@ impl KvPlan {
         Ok(outputs)
     }
 
-    fn check<'a>(
+    pub(super) fn check<'a>(
         &self,
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
         histories: impl Fn(ValueId) -> Option<KvHistory>,

@@ -176,11 +176,34 @@ from its actual source input and field index. This proof does not extend to
 an arbitrary internal tensor or a read after a computed replacement.
 The latter still needs a proof of its actual dimensions.
 
-A whole-graph KV row provider must decline a graph with additional
-bundle effects. The current fallback prepares one tensor graph, preserving
-the original port order. A paged store exports and imports KV on this
-path. For eligible KV-only graphs, the row probe shares the validated
-KV plan with the fallback and can avoid tensor lowering altogether.
+An EP that implements KV alone cannot claim the whole mixed graph.
+`NativeStateGraph::mixed_kv_rows` can prove a smaller, complete region.
+The session owns the tuple operations and the EP owns one append and
+all its attention readers. They share the original KV guards and IDs.
+
+```text
+prior ── StateRead ──► Q, K ──┐
+input ─────────────────► V ────┼──► KVAppend + KVAttention ──► extended
+history ───────────────────────┘              │
+                                           context ──────────► optional output
+                                              │
+prior, input ─────────────────────────────────┴──► StateReplace ──► next
+                                                    │
+                                     publish extended and next together
+```
+
+The session resolves each replacement field at preparation time to a
+public input, an incoming tuple field or a reader result. A context can
+remain internal. Unrelated fields such as a scalar can pass through
+without becoming row operands. A compatible paged store borrows the old
+history and stages one private append. Retained tuple fields need their
+own storage. Any failure discards all candidates.
+
+For a dynamic graph, even one with only opaque inputs, the first wider
+call builds a cached tensor projection. Additional computation such as
+negating a context before replacement also requires tensor execution.
+This path exports and imports paged KV. An eligible later single row can
+use the direct path again.
 
 A row cut cannot reconstruct a replaced tuple. Even when all K and V
 rows come from public feeds, use whole-call recovery for a coupled
