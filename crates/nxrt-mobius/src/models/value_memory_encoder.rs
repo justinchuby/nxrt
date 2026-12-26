@@ -15,7 +15,7 @@ pub struct ValueMemoryLayer {
     pub input_norm: LayerNorm,
     pub projections: Projection3,
     pub output: Linear,
-    pub temporal_filter: Parameter,
+    pub temporal_filter: Option<Parameter>,
     pub ffn_norm: LayerNorm,
     pub expand: Linear,
     pub contract: Linear,
@@ -43,17 +43,9 @@ impl ValueMemoryEncoder {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let input = self.input_width.get();
         let hidden = self.hidden_width.get();
-        let heads = self.heads.get();
-        let [Ok(input_i), Ok(hidden_i), Ok(heads_i)] = [input, hidden, heads].map(i64::try_from)
-        else {
+        let Ok(input_i) = i64::try_from(input) else {
             return Err(MobiusError::InvalidArgument(
                 "value-memory encoder widths must fit Int64".into(),
-            ));
-        };
-        let head = NonZeroUsize::new(hidden / heads).filter(|_| hidden.is_multiple_of(heads));
-        let Some(head) = head else {
-            return Err(MobiusError::InvalidArgument(
-                "value-memory hidden width must divide into nonempty attention heads".into(),
             ));
         };
         if input < 4
@@ -65,21 +57,6 @@ impl ValueMemoryEncoder {
                 "value-memory encoder requires a positive stack of layers, Float32 or BF16 and an even input width of at least four".into(),
             ));
         }
-        let kernels = self.layers.iter().enumerate().map(|(i, l)| {
-            let in_width = if i == 0 { input } else { hidden };
-            let [groups, 1, kernel] = *l.temporal_filter.binding().logical_shape.as_slice() else {
-                return Err(MobiusError::InvalidArgument(format!("value-memory layer {i} filter needs [hidden, 1, kernel]")));
-            };
-            if groups != hidden || kernel == 0
-                || l.projections.input_width() != in_width || l.projections.output_widths() != [hidden;3]
-                || [l.output.input_width(), l.output.output_width()] != [hidden;2]
-                || l.expand.input_width() != hidden || l.expand.output_width() != l.contract.input_width()
-                || l.contract.output_width() != hidden
-            {
-                return Err(MobiusError::InvalidArgument(format!("value-memory layer {i} has inconsistent projection, FFN or depthwise filter geometry")));
-            }
-            i64::try_from(kernel).map_err(|_| MobiusError::InvalidArgument(format!("value-memory layer {i} kernel must fit Int64")))
-        }).collect::<Result<Vec<_>>>()?;
         let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
         let frames = graph.symbol("frames")?;
@@ -119,10 +96,57 @@ impl ValueMemoryEncoder {
         )?;
         let features = round(op, features)?;
         let x = op.add(&features, &pos)?;
-        let mut x = round(op, x)?;
-        let keep = op.onnx("Equal", &[(&mask).into(), 1i64.into()], &[])?;
-        let rows = unsqueeze(op, &keep, &[2])?;
-        let rows = op.cast(&rows, F32)?;
+        let x = round(op, x)?;
+        let x = self.forward_layers(op, x, &mask)?;
+        let x = op.cast(&x, self.dtype)?;
+        graph.output("last_hidden_state", &x)?;
+        graph.finish()
+    }
+
+    fn forward_layers(&self, op: &mut OpBuilder<'_>, mut x: Value, mask: &Value) -> Result<Value> {
+        let input = self.input_width.get();
+        let hidden = self.hidden_width.get();
+        let heads = self.heads.get();
+        let [Ok(hidden_i), Ok(heads_i)] = [hidden, heads].map(i64::try_from) else {
+            return Err(MobiusError::InvalidArgument(
+                "frame stack widths must fit Int64".into(),
+            ));
+        };
+        let head = NonZeroUsize::new(hidden / heads)
+            .filter(|_| hidden.is_multiple_of(heads))
+            .ok_or_else(|| {
+                MobiusError::InvalidArgument(
+                    "frame stack hidden width must divide into nonempty attention heads".into(),
+                )
+            })?;
+        let kernels = self.layers.iter().enumerate().map(|(i, l)| {
+            let in_width = if i == 0 { input } else { hidden };
+            let invalid = || MobiusError::InvalidArgument(format!(
+                "frame stack layer {i} has inconsistent projection, FFN or depthwise filter geometry"
+            ));
+            if l.projections.input_width() != in_width || l.projections.output_widths() != [hidden;3]
+                || [l.output.input_width(), l.output.output_width()] != [hidden;2]
+                || l.expand.input_width() != hidden || l.expand.output_width() != l.contract.input_width()
+                || l.contract.output_width() != hidden
+            {
+                return Err(invalid());
+            }
+            l.temporal_filter.as_ref().map(|p| {
+                match p.binding().logical_shape.as_slice() {
+                    &[groups, 1, kernel] if groups == hidden && kernel > 0 =>
+                        Ok((p, i64::try_from(kernel).map_err(|_| invalid())?)),
+                    _ => Err(invalid()),
+                }
+            }).transpose()
+        }).collect::<Result<Vec<_>>>()?;
+        let round = |op: &mut OpBuilder<'_>, x| round_source(op, x, self.dtype);
+        let keep = op.onnx("Equal", &[mask.into(), 1i64.into()], &[])?;
+        let rows = if kernels.iter().any(Option::is_some) {
+            let rows = unsqueeze(op, &keep, &[2])?;
+            Some(op.cast(&rows, F32)?)
+        } else {
+            None
+        };
         let keep = unsqueeze(op, &keep, &[1, 2])?;
         for (i, (l, kernel)) in self.layers.iter().zip(kernels).enumerate() {
             x = op.with_scope(format!("layers/{i}"), |op| {
@@ -148,29 +172,33 @@ impl ValueMemoryEncoder {
                 let attn = op.cast(&attn, F32)?;
                 let attn = l.output.forward(op, attn)?;
                 let attn = round(op, attn)?;
-                let value = op.mul(&v, &rows)?;
-                let channel_first = op.transpose(&value, &[0, 2, 1])?;
-                let w = read_parameter(op, &l.temporal_filter, F32)?;
-                let left = (kernel - 1) / 2;
-                let memory = conv(
-                    op,
-                    &channel_first,
-                    &w,
-                    None,
-                    ConvGeometry {
-                        strides: &[1],
-                        dilations: &[1],
-                        pads_begin: &[left],
-                        pads_end: &[kernel - 1 - left],
-                        groups: hidden_i,
-                    },
-                )?;
-                let memory = round(op, memory)?;
-                let memory = op.transpose(&memory, &[0, 2, 1])?;
-                let memory = op.add(&memory, &value)?;
-                let memory = round(op, memory)?;
-                let y = op.add(&attn, &memory)?;
-                let y = round(op, y)?;
+                let y = if let (Some((filter, kernel)), Some(rows)) = (kernel, &rows) {
+                    let value = op.mul(&v, rows)?;
+                    let channel_first = op.transpose(&value, &[0, 2, 1])?;
+                    let w = read_parameter(op, filter, F32)?;
+                    let left = (kernel - 1) / 2;
+                    let memory = conv(
+                        op,
+                        &channel_first,
+                        &w,
+                        None,
+                        ConvGeometry {
+                            strides: &[1],
+                            dilations: &[1],
+                            pads_begin: &[left],
+                            pads_end: &[kernel - 1 - left],
+                            groups: hidden_i,
+                        },
+                    )?;
+                    let memory = round(op, memory)?;
+                    let memory = op.transpose(&memory, &[0, 2, 1])?;
+                    let memory = op.add(&memory, &value)?;
+                    let memory = round(op, memory)?;
+                    let y = op.add(&attn, &memory)?;
+                    round(op, y)?
+                } else {
+                    attn
+                };
                 let y = if i != 0 || input == hidden {
                     let y = op.add(&x, &y)?;
                     round(op, y)?
@@ -195,8 +223,57 @@ impl ValueMemoryEncoder {
                 }
             })?;
         }
-        let x = op.cast(&x, self.dtype)?;
-        graph.output("last_hidden_state", &x)?;
-        graph.finish()
+        Ok(x)
     }
+}
+
+/// Project and refine already encoded audio rows, then pack valid frames in
+/// batch-major/time-major order. This path adds neither positions nor FSMN.
+pub fn build_audio_adaptor(
+    stack: &ValueMemoryEncoder,
+    projection: [&Linear; 2],
+    activation: Activation,
+    limits: Limits,
+) -> Result<Graph> {
+    let [up, down] = projection;
+    let dtype = stack.dtype;
+    if up.output_width() != down.input_width()
+        || down.output_width() != stack.input_width.get()
+        || stack.input_width != stack.hidden_width
+        || stack.layers.is_empty()
+        || stack
+            .layers
+            .iter()
+            .any(|layer| layer.temporal_filter.is_some())
+        || !matches!(dtype, F32 | DataType::BFloat16)
+    {
+        return Err(MobiusError::InvalidArgument(
+            "audio adaptor requires matching affine widths and a nonempty attention-only frame stack".into(),
+        ));
+    }
+    let mut graph = GraphBuilder::new(limits);
+    let batch = graph.symbol("batch")?;
+    let frames = graph.symbol("frames")?;
+    let x = graph.input(
+        "audio_hidden_states",
+        dtype,
+        vec![batch, frames, up.input_width().into()],
+    )?;
+    let mask = graph.input("input_features_mask", DataType::Int64, vec![batch, frames])?;
+    let op = &mut graph.ops();
+    let x = op.cast(&x, F32)?;
+    let x = up.forward(op, x)?;
+    let x = round_source(op, x, dtype)?;
+    let x = activation.forward(op, x)?;
+    let x = round_source(op, x, dtype)?;
+    let x = down.forward(op, x)?;
+    let x = round_source(op, x, dtype)?;
+    let x = stack.forward_layers(op, x, &mask)?;
+    let x = op.cast(&x, dtype)?;
+    let keep = op.onnx("Equal", &[(&mask).into(), 1i64.into()], &[])?;
+    let indices = op.unary("NonZero", &keep)?;
+    let indices = op.transpose(&indices, &[1, 0])?;
+    let x = op.onnx("GatherND", &[(&x).into(), (&indices).into()], &[])?;
+    graph.output("audio_embeds", &x)?;
+    graph.finish()
 }
