@@ -696,6 +696,13 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_cohere_compass_patch_stem_checkpoint` imports the biased Compass
+Conv3d stem from a North Micro Vision parent or standalone vision
+checkpoint with scalar patch geometry. Feed Float32 flattened complete
+patches in channel/time/height/width order. The graph returns
+`patch_embeddings` in checkpoint precision, before position addition,
+attention, and DeepStack merging.
+
 `import_ovis25_vision_checkpoint` composes the released full-attention
 vision stack from prepared Float32 patches through `visual_tokens`.
 Use `prepare_inputs` with one image or video grid to derive the position

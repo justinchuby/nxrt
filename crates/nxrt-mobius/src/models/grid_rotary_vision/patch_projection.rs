@@ -19,6 +19,11 @@ impl VideoPatchProjection {
         Self::from_kernel(weight, None, 5)
     }
 
+    /// Interpret a biased Conv3d kernel as one affine projection per complete patch.
+    pub fn temporal(weight: Parameter, bias: Parameter) -> Result<Self> {
+        Self::from_kernel(weight, Some(bias), 5)
+    }
+
     /// Interpret a Conv2d kernel as one affine projection per complete patch.
     pub fn spatial(weight: Parameter, bias: Option<Parameter>) -> Result<Self> {
         Self::from_kernel(weight, bias, 4)
