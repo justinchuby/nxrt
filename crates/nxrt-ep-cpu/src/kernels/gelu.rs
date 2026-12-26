@@ -335,11 +335,17 @@ mod tests {
             .execute(&[a.view()], &mut [out.view_mut()])
             .unwrap();
         // Transposed read order: [-1, 2, 1, -2].
-        let expect: Vec<f32> = [-1.0f32, 2.0, 1.0, -2.0]
-            .iter()
-            .map(|&v| reference(v))
-            .collect();
-        assert_eq!(out.to_f32(), expect);
+        let xs = [-1.0f32, 2.0, 1.0, -2.0];
+        let dense = Owned::f32(&[2, 2], &xs);
+        let mut expected = Owned::zeros_f32(&[2, 2]);
+        GeluKernel::default()
+            .execute(&[dense.view()], &mut [expected.view_mut()])
+            .unwrap();
+        let got = out.to_f32();
+        assert_eq!(got, expected.to_f32());
+        for (x, y) in xs.into_iter().zip(got) {
+            assert!((y - reference(x)).abs() <= 1e-6, "gelu({x}) = {y}");
+        }
     }
 
     /// Reference tanh-approximation GELU computed independently in `f64`.

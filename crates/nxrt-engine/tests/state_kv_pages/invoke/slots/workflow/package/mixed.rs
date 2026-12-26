@@ -410,17 +410,19 @@ fn handoff_moves_one_complete_cut_without_moving_payloads() -> anyhow::Result<()
     )?;
     // The fixed bundle validates first, then the wrong KV owner must
     // leave both values and the original execution right intact.
-    let error = wrong.handoff_slots(&mut state).unwrap_err();
+    let error = wrong.plan_handoff(&mut state).err().expect("foreign owner");
     assert!(format!("{error:#}").contains("foreign KVCache owner"));
-    assert!(producer.handoff_slots(&mut state).is_err());
+    assert!(producer.plan_handoff(&mut state).is_err());
     assert!(
         open("empty", "empty", "allowed", &owner)?
-            .handoff_slots(&mut state)
+            .plan_handoff(&mut state)
             .is_err()
     );
     assert_eq!(state.turn(), 1);
     let mut consumer = open("b", "required", "allowed", &owner)?;
-    consumer.handoff_slots(&mut sibling)?;
+    let plan = consumer.plan_handoff(&mut sibling)?;
+    assert_eq!(plan.host_copy_bytes(), 0);
+    plan.install()?;
     assert_eq!(sibling.turn(), 0);
     assert!(
         producer
@@ -439,11 +441,11 @@ fn handoff_moves_one_complete_cut_without_moving_payloads() -> anyhow::Result<()
     assert_eq!(counts.exported_bytes(), 0);
 
     let restricted = open("c", "required", "denied", &owner)?;
-    restricted.handoff_slots(&mut state)?;
-    assert!(consumer.handoff_slots(&mut state).is_err());
+    restricted.plan_handoff(&mut state)?.install()?;
+    assert!(consumer.plan_handoff(&mut state).is_err());
     assert!(restricted.fork(&state).is_err());
     let next = open("d", "required", "denied", &owner)?;
-    next.handoff_slots(&mut state)?;
+    next.plan_handoff(&mut state)?.install()?;
     assert!(next.fork(&state).is_err());
     for (s, row) in [(&state, x), (&sibling, y)] {
         close(&s.export_fields("carry")?[0].1.to_vec_f32(), second(row));

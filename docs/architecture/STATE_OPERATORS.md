@@ -888,12 +888,12 @@ The [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 check same-turn visibility, page release, cancellation, capacity exhaustion,
 isolation and independent forks.
 
-### Handing committed slots to another workflow
+### Handing a committed bundle to another workflow
 
 Two independently loaded workflows can advance the same history. Bind
 the same owner for each logical slot in both workflows (for packages,
-use `ManagedLoadOptions::owners`). The application must ensure that slot
-names refer to the same model state, including weights and position
+use `ManagedLoadOptions::owners`). The application must ensure that cell
+and slot names refer to the same model state, including weights and position
 conventions. Matching shapes alone cannot establish this.
 
 ```rust,ignore
@@ -901,7 +901,9 @@ let mut state = producer.start(&seeds)?;
 producer.run_tensors(&mut state, first_inputs)?;
 // Optional, when all groups allow independent branches.
 let retained = producer.fork(&state)?;
-consumer.handoff_slots(&mut state)?;
+let plan = consumer.plan_handoff(&mut state)?;
+anyhow::ensure!(plan.host_copy_bytes() <= max_copy_bytes, "handoff over budget");
+plan.install()?;
 assert_eq!(state.turn(), 0);
 consumer.run_tensors(&mut state, next_inputs)?;
 ```
@@ -911,13 +913,22 @@ the original slot map, pages and allocation grants. The retained branch
 still belongs to the producer. The consumer starts its own turn count and
 output cursors. Output delivery remains the caller's responsibility.
 
-Both workflows must use the same set of slot names and have no session
-tensor cells. Each destination slot must declare `initializer: required`.
-The runtime checks all owners and input contracts and rejects an increase
-in branch permissions before switching workers. Any failure leaves the
-source usable. There is no automatic conversion or Host staging. The
-[mixed package test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
-checks a fixed recurrent bundle and paged KV together.
+Both workflows must have the same slots and semantic session tensor cells.
+Destination slots must declare `initializer: required`. The runtime checks
+owners and input contracts and refuses to increase branch permissions.
+Every tensor cell needs a committed Host value and matching contract,
+carry mechanism, lifecycle, recurrence, lease and service binding. Advisory
+caches stay local to each run. No device download or conversion is implicit.
+
+Within one allocation scope the consumer shares immutable tensor payloads.
+Across scopes it copies them into the consumer's budget. The plan reports
+payload bytes only. Installation also needs space for descriptors and tables.
+Dropping the plan or failing any allocation leaves the producer in charge.
+
+The [package test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+moves opaque recurrent and KV slots. The [mixed test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
+keeps two KV histories, LSTM state, an accumulator, a random stream and a
+pending draw consistent across a change of worker.
 
 ### Opening a managed package
 
@@ -3378,11 +3389,26 @@ boundary. Otherwise the chunk reader stages Boolean visibility over the
 projection. It intersects any explicit visibility using absolute logical
 positions, including when the chunk size does not divide the page size.
 
-An explicit Boolean visibility row or FP32 additive bias uses the reader's
-own binding. Host staging intersects the operand with the window and live
-prefix directly in that binding. Hidden keys receive false or negative
-infinity. The bias applies after softcap. This keeps later tokens in the
-same frozen fork invisible to an earlier query.
+Readers in the same graph can share a Boolean mask or FP32 additive bias
+when they consume the same score edge of the same KV version. A matching
+shape or even identical buffer contents cannot prove that relationship.
+Host staging intersects the operand with the widest participating window
+and live prefix. Hidden keys receive false or negative infinity. Each
+narrower reader applies its own left bound relative to the same projected
+length. Scale and softcap remain independent, with bias added after softcap.
+
+```text
+one projected score row ──┬──► Attention (global)
+                          └──► Attention (local, left = W − 1)
+                                         ▲
+projected live lengths [B] ──────────────┘
+```
+
+The [32K boundary test](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+checks two queries over 32,784 allocated columns. Two independent FP32
+inputs upload 524,544 bias bytes. One shared input uploads 262,272 bias
+bytes and 16 length bytes. These counts exclude Q, KV, page indices and
+context downloads. The global reader still needs the full prefix.
 
 The graph determines the budget. A singleton head axis uses one row per
 query. An explicit per-head or symbolic axis reserves all query heads.
@@ -3403,14 +3429,15 @@ batches, and one batch may run several readers serially.
 |---|---|---|
 |Unmasked linear bias without a left bound|Once per reader|FP32 `[1,H,1,C]`|
 |Valid lengths|Once per batch|INT64 `[B]`|
-|Explicit mask, local or masked linear bias, coordinate rule|Each reader execution|Boolean or FP32 `[B,H,1,C]`|
+|Explicit mask, local or masked linear bias, coordinate rule|Once per distinct staged row in a joint graph, or per serial execution unless shared across the batch|Boolean or FP32 `[B,H,1,C]`|
 
 `B` counts flattened queries and `C` is the projected page capacity.
 `H` is one only when both slopes and visibility allow sharing. An
 unbounded linear reader forces the projection to start at key zero.
 Its bias therefore depends only on the immutable slopes and column
 index. Persistent bindings upload it once after admission, retrying
-initialization if the first upload fails. Different readers retain
+initialization if the first upload fails. A local reader of that same
+edge can use the ramp with its own window. Distinct linear terms retain
 separate biases even if their shapes match.
 
 For a local linear rule, apply the slope to the original key index.
@@ -3423,7 +3450,10 @@ coordinates before FP32 conversion. Write directly into the reusable
 binding. These dynamic rows still cost space proportional to `B × H × C`.
 The direct CPU row kernel can evaluate them while reading keys.
 
-Identical compiled policies reuse one set of bindings serially. Different
+Identical compiled policies reuse one set of bindings serially. Stage Q
+once per batch if all serial readers share the input. A staged mask can
+also survive the next execution if all readers share its score edge and
+left bound. A new batch always refreshes these dynamic inputs. Different
 policies run in one graph with shared page views, one Q per distinct graph
 input and one context per reader. Drift can remove a shared view when
 every consumer reads it through the indexed kernel. Other consumers keep

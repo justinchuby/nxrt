@@ -476,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_activation_records_the_length_selected_implementation() {
+    fn canonical_activation_records_the_same_isa_at_both_lengths() {
         let _guard = recorder_guard();
         enable();
         reset();
@@ -501,9 +501,7 @@ mod tests {
             let x = vec![0.25; length];
             let mut y = vec![0.; length];
             crate::kernels::simd_activations::erf_f32_slice(&x, &mut y);
-            let expected = if length < 32 {
-                Isa::Scalar
-            } else {
+            let expected = {
                 #[cfg(target_arch = "aarch64")]
                 {
                     if std::arch::is_aarch64_feature_detected!("neon") {

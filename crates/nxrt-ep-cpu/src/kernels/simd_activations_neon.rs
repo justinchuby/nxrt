@@ -150,7 +150,11 @@ unsafe fn map(
         };
     }
     let tail = input.len() - body;
-    if tail != 0 {
+    if tail == 1 {
+        // Single-value decode gates still use the vector polynomial. Avoid
+        // copying a partial vector into and out of a stack buffer.
+        output[body] = vgetq_lane_f32::<0>(kernel(vdupq_n_f32(input[body])));
+    } else if tail != 0 {
         let mut lanes = [0.0; 4];
         lanes[..tail].copy_from_slice(&input[body..]);
         // SAFETY: stack buffer has four lanes; only the live prefix is copied.
@@ -850,13 +854,12 @@ mod tests {
                         } else {
                             erf_gelu_scalar(x)
                         };
-                        let want = if n < SIMD_MIN_LEN { scalar } else { vector };
                         assert_eq!(
                             got.to_bits(),
-                            want.to_bits(),
+                            vector.to_bits(),
                             "op={op}, offset={offset}, n={n}, x={x}"
                         );
-                        *witness |= n >= SIMD_MIN_LEN && vector.to_bits() != scalar.to_bits();
+                        *witness |= n < SIMD_MIN_LEN && vector.to_bits() != scalar.to_bits();
                     }
                     assert!(
                         backing[..4]
@@ -1125,7 +1128,7 @@ mod tests {
 
         for (name, dispatch_fn, neon_fn) in ops {
             for offset in 0..4 {
-                for n in SIMD_MIN_LEN..=SIMD_MIN_LEN + 19 {
+                for n in 0..=SIMD_MIN_LEN + 19 {
                     let input = &source[offset..offset + n];
                     let mut backing = vec![-12345.5; n + 8];
                     let actual = &mut backing[4..4 + n];

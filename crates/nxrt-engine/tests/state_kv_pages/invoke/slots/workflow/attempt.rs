@@ -175,6 +175,18 @@ fn spec() -> anyhow::Result<WorkflowSpec> {
 }
 
 fn program(owner: &KvOwner) -> anyhow::Result<ManagedWorkflow> {
+    bind_program(
+        owner,
+        &spec()?,
+        ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+    )
+}
+
+fn bind_program(
+    owner: &KvOwner,
+    workflow: &WorkflowSpec,
+    scope: ProcessorAllocationScope,
+) -> anyhow::Result<ManagedWorkflow> {
     fn tensor(graph: Graph) -> anyhow::Result<InferenceSession> {
         Ok(InferenceSession::from_graph_with_provider(
             graph,
@@ -185,7 +197,7 @@ fn program(owner: &KvOwner) -> anyhow::Result<ManagedWorkflow> {
         )?)
     }
     ManagedWorkflow::bind(
-        spec()?.view(),
+        workflow.view(),
         BTreeMap::from([
             ("populate".into(), pair(owner)?),
             ("inspect".into(), reader_session(owner.clone())?),
@@ -197,7 +209,7 @@ fn program(owner: &KvOwner) -> anyhow::Result<ManagedWorkflow> {
             ("readout".into(), tensor(readout()?)?),
         ]),
         HostTensorAllocator::standalone(),
-        ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+        scope,
     )
 }
 
@@ -278,6 +290,93 @@ fn check_output(
             BLOCKS[counter - 1]
         }
     );
+    Ok(())
+}
+
+#[test]
+fn mixed_handoff_moves_only_committed_state_under_the_target_budget() -> anyhow::Result<()> {
+    let store = pool(64)?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(12.try_into()?, counts.observe(store.clone()));
+    let scope = ProcessorAllocationScope::standalone(8 * 1024 * 1024);
+    let mut spec = spec()?;
+    let mut source = bind_program(&owner, &spec, scope.clone())?;
+    let mut state = source.start(&[])?;
+    source.run_tensors(&mut state, step_inputs(Some(1.), 2)?)?;
+    let mut sibling = source.fork(&state)?;
+    let live = store.live_page_counts()?;
+    for slot in spec
+        .slot_groups
+        .get_mut("history")
+        .unwrap()
+        .binding
+        .slots
+        .values_mut()
+    {
+        slot.initializer = nxrt_metadata::SlotInitializer::Required;
+    }
+    let shared = bind_program(&owner, &spec, scope.clone())?;
+    let mut target = bind_program(
+        &owner,
+        &spec,
+        ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+    )?;
+    let small = bind_program(&owner, &spec, ProcessorAllocationScope::standalone(1))?;
+    // Two accumulator elements, H/C, six stream words and a pending block.
+    let payload = (2 + 2 + 6 + 4) * 4;
+    assert_eq!(target.plan_handoff(&mut state)?.host_copy_bytes(), payload);
+    let refused = small.plan_handoff(&mut state)?;
+    assert_eq!(refused.host_copy_bytes(), payload);
+    let error = refused.install().unwrap_err();
+    assert!(format!("{error:#}").contains("Host headroom"), "{error:#}");
+    let cell = spec.state.get_mut("hidden").unwrap();
+    cell.management = nxrt_metadata::StateManagement::Workflow;
+    cell.release_boundary = None;
+    let incompatible = bind_program(&owner, &spec, scope)?;
+    let err = incompatible.plan_handoff(&mut state).err().unwrap();
+    assert!(
+        err.to_string().contains("lifecycle") && err.to_string().contains("hidden"),
+        "{err:#}"
+    );
+    assert_eq!(state.turn(), 1);
+    assert_eq!(store.live_page_counts()?, live);
+    // The producer still has the only write authority after both failures.
+    check_output(
+        &source.run_tensors(&mut state, step_inputs(Some(2.), 1)?)?,
+        &[1., 2.],
+        3,
+    )?;
+    let live = store.live_page_counts()?;
+    let kv_io = (counts.calls(), counts.reads());
+    let plan = shared.plan_handoff(&mut state)?;
+    assert_eq!(plan.host_copy_bytes(), 0);
+    plan.install()?;
+    assert_eq!(state.turn(), 0);
+    assert!(
+        source
+            .run_tensors(&mut state, step_inputs(Some(3.), 1)?)
+            .is_err()
+    );
+    let plan = target.plan_handoff(&mut state)?;
+    assert_eq!(plan.host_copy_bytes(), payload);
+    plan.install()?;
+    assert_eq!(store.live_page_counts()?, live);
+    assert_eq!((counts.calls(), counts.reads()), kv_io);
+    check_output(
+        &source.run_tensors(&mut sibling, step_inputs(Some(4.), 0)?)?,
+        &[1., 4.],
+        2,
+    )?;
+    drop((source, shared, sibling));
+    // A new worker must read both the pending draw and the next RNG counter.
+    check_output(
+        &target.run_tensors(&mut state, step_inputs(Some(3.), 0)?)?,
+        &[1., 2., 3.],
+        3,
+    )?;
+    history(&state, &[1., 3., 6.])?;
+    drop(state);
+    assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }
 

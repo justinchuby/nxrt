@@ -392,8 +392,24 @@ impl WorkflowStateValue {
             )
     }
 
+    fn copies_payload(&self, scope: &ProcessorAllocationScope) -> bool {
+        !self.scope.same_scope(scope) && self.value.is_host_accessible()
+    }
+
+    pub(super) fn host_copy_bytes(&self, scope: &ProcessorAllocationScope) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            self.value.is_host_accessible(),
+            "handoff needs a Host tensor, use an explicit device transfer before switching workflows"
+        );
+        if self.copies_payload(scope) {
+            Ok(u64::try_from(self.value.as_raw_bytes()?.len())?)
+        } else {
+            Ok(0)
+        }
+    }
+
     pub(super) fn try_clone(&self, scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
-        if !self.scope.same_scope(scope) && self.value.is_host_accessible() {
+        if self.copies_payload(scope) {
             return Ok(Self::capture(&self.value, scope)?.with_encoder_source(self.encoder_source));
         }
         let shape_bytes = self.value.owned_descriptor_allocation_bytes()?;
