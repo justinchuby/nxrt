@@ -2701,7 +2701,7 @@ impl PlacementPlanner {
         )
     }
 
-    pub(super) fn plan_for_authored_host_pins(
+    pub(super) fn plan_for_authored_source(
         &self,
         graph: &Graph,
         limits: &OnnxLoadLimits,
@@ -2767,6 +2767,15 @@ impl PlacementPlanner {
             })
             .collect();
 
+        let scope = if scope == SessionRegionScope::AuthoredHostPins
+            && supports_closed_cover_priority(&provider_slots)
+        {
+            // With no standalone alternative, authored opsets do not change
+            // which source claims the closed-cover planner can consider.
+            SessionRegionScope::General
+        } else {
+            scope
+        };
         let region_planning = region_planning.filter(|_| {
             (scope == SessionRegionScope::General
                 || (hard.exclusive.is_none()
