@@ -1,5 +1,5 @@
 use super::*;
-use onnx_transformers_importer::import_uvdoc_checkpoint;
+use onnx_transformers_importer::{import_uvdoc_backbone_checkpoint, import_uvdoc_checkpoint};
 
 #[test]
 fn uvdoc_combines_parallel_bridges_and_reflects_the_grid_head() {
@@ -108,4 +108,45 @@ fn uvdoc_combines_parallel_bridges_and_reflects_the_grid_head() {
     };
     assert!(e.to_string().contains("all 2 bridge branches"));
     assert_eq!(bad.calls.load(Ordering::SeqCst), 0);
+    let standalone = tempfile::tempdir().unwrap();
+    let mut backbone = cfg["backbone_config"].clone();
+    backbone["out_indices"] = json!([0, -1]);
+    backbone["out_features"] = json!(["stem", "stage2"]);
+    let tensors = tensors
+        .into_iter()
+        .filter_map(|mut t| {
+            t.name = t.name.strip_prefix("backbone.")?.to_owned();
+            Some(t)
+        })
+        .collect::<Vec<_>>();
+    write_checkpoint(standalone.path(), &backbone, &tensors, false);
+    let m =
+        import_uvdoc_backbone_checkpoint(standalone.path(), admission, ImportOptions::default())
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(m.stages, [0, 2]);
+    assert_eq!(m.grid_stride, 2);
+    assert!(
+        m.weights
+            .named_initializer("bridge.bridge.0.blocks.0.convolution.weight")
+            .is_none()
+    );
+    let mut native = session(m.graph, m.weights, "none");
+    assert_eq!(
+        native
+            .outputs()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["feature_map_0", "feature_map_2"]
+    );
+    let maps = native.run(&[("pixel_values", &x)]).unwrap();
+    let want = [1., 3., 5., 7., 15., 17., 19., 21., 29., 31., 33., 35.];
+    assert_eq!(maps[0].shape, [1, 1, 3, 4]);
+    assert_eq!(maps[1].shape, maps[0].shape);
+    near(&maps[0].to_vec_f32(), &want, "UVDoc common trunk tap");
+    near(
+        &maps[1].to_vec_f32(),
+        &want.map(|x| 2. * x),
+        "UVDoc independent bridge tap",
+    );
 }
