@@ -48,8 +48,12 @@ impl NativeStateGraph {
     /// Partition without materializing a KV tensor. Execute any tensor
     /// producers before staging and validate all replacements before commit.
     pub fn partition_kv_rows(&self) -> Option<KvRowPartition<'_>> {
-        let g = self.graph();
-        let plan = self.plan();
+        KvRowPartition::prepare(self.graph(), self.plan())
+    }
+}
+
+impl<'g> KvRowPartition<'g> {
+    pub(in crate::state) fn prepare(g: &'g Graph, plan: &NativeStatePlan) -> Option<Self> {
         let kv = plan.kv.clone()?;
         let groups = group::RowGroup::split(&kv)?;
         let mut names = g
@@ -70,10 +74,12 @@ impl NativeStateGraph {
         }
         let mut results = HashSet::new();
         for group in &groups {
-            if !public.contains(&group.successor) {
-                return None;
+            for &id in group.successor.ports() {
+                if !public.contains(&id) {
+                    return None;
+                }
+                results.insert(id);
             }
-            results.insert(group.successor);
             for &id in &group.contexts {
                 results.insert(id);
             }
@@ -131,7 +137,7 @@ impl NativeStateGraph {
         }
         let mut regions = Vec::with_capacity(groups.len());
         let mut waves = Vec::new();
-        for batch in schedule::batches(g, groups)? {
+        for batch in schedule::batches(g, groups, &results)? {
             let mut needed: Vec<_> = batch
                 .iter()
                 .flat_map(|group| group.inputs.iter().copied())

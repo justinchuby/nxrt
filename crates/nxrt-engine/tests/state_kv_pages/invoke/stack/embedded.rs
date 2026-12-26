@@ -49,6 +49,15 @@ fn indices(dtype: DataType, words: &[i32]) -> anyhow::Result<Tensor> {
 
 #[test]
 fn token_rows_use_paged_storage_after_tensor_prefill() -> anyhow::Result<()> {
+    token_rows(false)
+}
+
+#[test]
+fn tensor_kv_and_native_sessions_exchange_paged_histories() -> anyhow::Result<()> {
+    token_rows(true)
+}
+
+fn token_rows(exchange: bool) -> anyhow::Result<()> {
     for edges in [
         Edges::Embedded(DataType::Int32),
         Edges::Embedded(DataType::Int64),
@@ -79,10 +88,55 @@ fn token_rows_use_paged_storage_after_tensor_prefill() -> anyhow::Result<()> {
             )?)
         };
         let counts = Arc::new(StoreCounts::default());
-        let mut direct = open(KvOwner::with_store(
-            8.try_into()?,
-            counts.observe(pool(20)?),
-        ))?;
+        let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(20)?));
+        let mut direct = open(owner.clone())?;
+        let mut paired = if exchange {
+            use nxrt_session::state::TensorKvBinding;
+            let roots = g.inputs()[..3]
+                .iter()
+                .map(|&input| NativeKvInput {
+                    input,
+                    capacity: owner.capacity(),
+                })
+                .collect::<Vec<_>>();
+            let mut flat = NativeStateGraph::new(g.clone(), &roots)
+                .and_then(|n| n.lower())
+                .map_err(anyhow::Error::msg)?;
+            // Reverse the entire output list, including V before K.
+            flat.graph
+                .set_outputs(flat.graph.outputs().iter().rev().copied().collect());
+            let bindings = roots
+                .iter()
+                .map(|root| {
+                    let next = g
+                        .outputs()
+                        .iter()
+                        .find(|&&id| {
+                            flat.plan
+                                .schema()
+                                .version(id)
+                                .is_some_and(|v| v.root == root.input)
+                        })
+                        .unwrap();
+                    TensorKvBinding {
+                        input: g.value(root.input).name.as_deref().unwrap(),
+                        past: flat.kv_ports[&root.input],
+                        present: Some((
+                            g.value(*next).name.as_deref().unwrap(),
+                            flat.kv_ports[next],
+                        )),
+                        owner: owner.clone(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let session =
+                InvocationSession::from_tensor_kv(flat.graph, weights.clone(), cpu()?, &bindings)?;
+            assert!(session.row_provider().is_some());
+            assert!(!session.has_tensor_projection());
+            Some(session)
+        } else {
+            None
+        };
         let mut control = open(KvOwner::dense(8.try_into()?))?;
         assert!(direct.row_provider().is_some());
         let initial = |s: &InvocationSession| -> anyhow::Result<_> {
@@ -112,7 +166,11 @@ fn token_rows_use_paged_storage_after_tensor_prefill() -> anyhow::Result<()> {
                     Ok(s.invoke(&feeds, &[("a", a), ("b", b), ("c", c)])?)
                 };
             let (i, e, a) = counts.calls();
-            let actual = run(&mut direct, &past)?;
+            let active = match &mut paired {
+                Some(s) if p == 1 || p == 3 => s,
+                _ => &mut direct,
+            };
+            let actual = run(active, &past)?;
             assert_eq!(
                 counts.calls(),
                 if t == 1 {

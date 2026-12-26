@@ -307,6 +307,51 @@ cover different session lifetimes, paged forks, a tensor-only provider,
 alternating dynamic chunk sizes, nonzero read-only inputs and page limits.
 Ordinary tensor-only applications continue using `InferenceSession::run`.
 
+### Sharing a history with a standard ONNX graph
+
+Suppose one session appends to an opaque KVCache and another model exposes
+two past inputs and two present outputs. The caller can reuse the same
+immutable value in both sessions. Resolve the four IDs on the loaded tensor
+graph, supply them in K,V order, and clone the owner used by the first session.
+The caller must establish compatible model semantics, including head order,
+position conventions and the meaning of each layer.
+
+```rust,ignore
+let mut reader = InvocationSession::from_tensor_kv(
+    graph, weights, providers,
+    &[TensorKvBinding {
+        input: "history",
+        past: [past_k, past_v],
+        present: Some(("updated", [next_k, next_v])),
+        owner: owner.clone(),
+    }],
+)?;
+let result = reader.invoke(&tensor_feeds, &[("history", prior.state("cache")?)])?;
+let next = result.state("updated")?;
+```
+
+The logical name takes the position of K in each public signature. V is
+part of that same state even when it precedes K or other outputs intervene.
+All remaining tensors keep their original names and relative order. Use
+`present: None` to borrow a proven read-only bank. Use `bind_slots` for
+publication, including a fork or an accepted prefix of a direct append.
+
+```text
+opaque input   -> native admission  ─┐
+                                    ├─ logical versions + guards -> row program if proven
+declared pair  -> tensor recognition ┘                          └-> full tensor execution
+```
+
+Both paths validate concrete lengths, masks, symbols and capacity before a
+write. An EP may consume a single row from a closed append and its readers
+without exporting the history. An extra tensor user of K or V requires
+full tensor execution. That path retains the original ONNX operators, including
+fused Attention, and gathers the two resulting lanes by their declared roles.
+An ambiguous declaration or a direct export of an unbound state lane fails
+admission. Use [ordinary tensor feedback](#two-graph-entry-points) when the
+caller needs those individual projections. Ordinary loading never selects
+this calling convention by name or by metadata.
+
 ### Independent paged histories
 
 Two histories can share inputs and computation without sharing a cursor.

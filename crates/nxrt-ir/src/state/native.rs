@@ -50,40 +50,31 @@ pub struct NativeStateVersion {
 }
 
 impl KvPlan {
-    /// Project graph-local lineage from the same validated effects used for
-    /// execution. Tensor-only histories have no native graph value identity.
+    /// Tensor pairs have disjoint projections. Use the K port as a lookup
+    /// key for the pair, never as evidence that two versions are equivalent.
     fn record_lineage(&self, versions: &mut HashMap<ValueId, NativeStateVersion>) {
         for op in self.source_operations() {
-            match op {
-                KvOp::Import {
-                    state: KvSource::Native(root),
-                    ..
-                } => {
-                    versions.insert(
+            let (state, root) = match op {
+                KvOp::Import { state, .. } => (state, state.anchor()),
+                KvOp::Update { past, next, .. } => {
+                    for id in past.ports() {
+                        versions
+                            .get_mut(id)
+                            .expect("validated source order")
+                            .updated = true;
+                    }
+                    (next, versions[&past.anchor()].root)
+                }
+                KvOp::Attention { .. } => continue,
+            };
+            for &id in state.ports() {
+                versions.insert(
+                    id,
+                    NativeStateVersion {
                         root,
-                        NativeStateVersion {
-                            root,
-                            updated: false,
-                        },
-                    );
-                }
-                KvOp::Update {
-                    past: KvSource::Native(parent),
-                    next: KvSource::Native(child),
-                    ..
-                } => {
-                    let previous = versions.get_mut(&parent).expect("validated source order");
-                    previous.updated = true;
-                    let root = previous.root;
-                    versions.insert(
-                        child,
-                        NativeStateVersion {
-                            root,
-                            updated: false,
-                        },
-                    );
-                }
-                _ => {}
+                        updated: false,
+                    },
+                );
             }
         }
     }
@@ -145,6 +136,17 @@ pub struct NativeStatePlan {
 }
 
 impl NativeStatePlan {
+    pub(super) fn recognized(graph: &Graph, mut kv: KvPlan) -> Result<Self, String> {
+        let mut schema = NativeSchema::default();
+        kv.record_lineage(&mut schema.lineage);
+        resolve_geometry(graph, &mut kv, &schema.lineage)?;
+        Ok(Self {
+            schema,
+            bundles: Vec::new(),
+            kv: Some(Arc::new(kv)),
+        })
+    }
+
     pub fn schema(&self) -> &NativeSchema {
         &self.schema
     }
@@ -386,37 +388,54 @@ fn resolve_geometry(
             .tensor_shape()
             .expect("validated rank-four operand")
     };
+    let pair_dims = |k, v| {
+        let (k, v) = (dims(k), dims(v));
+        [
+            k[0].as_static().or(v[0].as_static()),
+            k[1].as_static().or(v[1].as_static()),
+            k[3].as_static(),
+            v[3].as_static(),
+        ]
+    };
     for op in plan.source_operations() {
         let (state, constraints) = match op {
-            KvOp::Import {
-                state: KvSource::Native(id),
-                ..
-            } => {
-                geometry.insert(id, InputFacts::default());
+            KvOp::Import { state, .. } => {
+                let facts = match state {
+                    KvSource::Native(_) => InputFacts::default(),
+                    KvSource::Tensors([k, v]) => InputFacts {
+                        dims: pair_dims(k, v),
+                        reads_input: dims(k)[2]
+                            .as_static()
+                            .or(dims(v)[2].as_static())
+                            .is_some_and(|n| n > 0),
+                        query_heads_gcd: None,
+                    },
+                };
+                geometry.insert(state.anchor(), facts);
                 continue;
             }
             KvOp::Update {
-                past: KvSource::Native(past),
+                past,
                 step: [k, v],
+                write,
                 ..
             } => {
-                let (k, v) = (dims(k), dims(v));
-                (
-                    past,
-                    [
-                        k[0].as_static().or(v[0].as_static()),
-                        k[1].as_static().or(v[1].as_static()),
-                        k[3].as_static(),
-                        v[3].as_static(),
-                    ],
-                )
+                let past = past.anchor();
+                if write.control().is_some() && past == lineage[&past].root {
+                    geometry
+                        .get_mut(&past)
+                        .expect("validated input")
+                        .reads_input = true;
+                }
+                (past, pair_dims(k, v))
             }
             KvOp::Attention {
-                state: KvSource::Native(id),
+                state,
                 query,
                 output,
                 ..
             } => {
+                let id = state.anchor();
                 let root = lineage[&id].root;
                 let facts = geometry.get_mut(&root).expect("validated input");
                 facts.reads_input |= id == root;
@@ -440,7 +459,6 @@ fn resolve_geometry(
                     ],
                 )
             }
-            _ => unreachable!("native schema has no tensor state sources"),
         };
         let root = lineage[&state].root;
         let shape = &mut geometry.get_mut(&root).expect("validated input").dims;
