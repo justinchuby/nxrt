@@ -17,6 +17,7 @@ pub use tower::{
 };
 
 const ENTRY: &str = "import_cohere_compass_vision_checkpoint";
+pub(crate) const DEFAULT_DEEPSTACK_LAYERS: [usize; 3] = [8, 16, 24];
 mod block;
 mod merger;
 mod positions;

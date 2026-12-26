@@ -4284,7 +4284,7 @@ impl DenseForward<'_> {
         input: DenseInputs,
         logits_indices: Option<&Value>,
     ) -> Result<DenseOutputs> {
-        self.forward_with_inputs(op, input, logits_indices, None, None)
+        self.forward_with_inputs(op, input, logits_indices, None, None, None)
     }
 
     fn forward_with_inputs(
@@ -4294,6 +4294,7 @@ impl DenseForward<'_> {
         logits_indices: Option<&Value>,
         attention_mask: Option<&Value>,
         mut residuals: Option<&mut Vec<Value>>,
+        visual_residuals: Option<(&Value, &[Value])>,
     ) -> Result<DenseOutputs> {
         let decoder = self.decoder;
         let embeddings = op.type_info(&input.embeddings)?.ok_or_else(|| {
@@ -4460,6 +4461,9 @@ impl DenseForward<'_> {
         } else {
             None
         };
+        let visual_locations = visual_residuals
+            .map(|(mask, _)| crate::models::embedding::mask_indices(op, mask))
+            .transpose()?;
         let mut caches = Vec::new();
         let mut supplied = input.caches.into_iter();
         let hidden = op.with_scope("model", |op| {
@@ -4486,6 +4490,17 @@ impl DenseForward<'_> {
                     )
                 })?;
                 hidden = result.hidden;
+                if let Some((_, features)) = visual_residuals
+                    && let Some(feature) = features.get(layer_idx)
+                    && let Some(locations) = &visual_locations
+                {
+                    hidden =
+                        op.with_scope(format!("layers.{layer_idx}/visual_residual"), |op| {
+                            crate::models::embedding::add_indexed_rows(
+                                op, hidden, locations, feature,
+                            )
+                        })?;
+                }
                 if let Some(residuals) = residuals.as_mut() {
                     residuals.push(hidden.clone());
                 }
@@ -4530,6 +4545,13 @@ impl DenseForward<'_> {
 pub struct CausalLMTask {
     pub options: crate::models::decoder::TaskOptions,
 }
+
+#[derive(Default)]
+struct ResidualProfile<'a> {
+    tap_layers: &'a [usize],
+    visual_features: usize,
+}
+
 impl CausalLMTask {
     pub fn build(self, module: &DenseDecoder, limits: Limits) -> Result<BuiltModel> {
         self.build_with_logits_indices(module, limits, None)
@@ -4597,6 +4619,66 @@ impl CausalLMTask {
         fixed: bool,
         tap_layers: &[usize],
     ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
+        self.build_residual_profile(
+            module,
+            limits,
+            logits_indices_input,
+            attention_mask_input,
+            fixed,
+            ResidualProfile {
+                tap_layers,
+                ..ResidualProfile::default()
+            },
+        )
+    }
+
+    /// Add packed visual features to the masked token rows after each of the
+    /// first `feature_count` blocks. Supply zero feature rows and an all-false
+    /// mask for text-only steps.
+    pub fn build_with_visual_residuals(
+        self,
+        module: &DenseDecoder,
+        limits: Limits,
+        feature_count: NonZeroUsize,
+    ) -> Result<BuiltModel> {
+        self.build_residual_profile(
+            module,
+            limits,
+            None,
+            None,
+            false,
+            ResidualProfile {
+                visual_features: feature_count.get(),
+                ..ResidualProfile::default()
+            },
+        )
+        .map(|(model, _)| model)
+    }
+
+    fn build_residual_profile(
+        self,
+        module: &DenseDecoder,
+        limits: Limits,
+        logits_indices_input: Option<&str>,
+        attention_mask_input: Option<&str>,
+        fixed: bool,
+        profile: ResidualProfile<'_>,
+    ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
+        let ResidualProfile {
+            tap_layers,
+            visual_features,
+        } = profile;
+        if visual_features != 0 {
+            require(
+                "visual residuals",
+                module.rotary_sections.is_some()
+                    && self.options.sequence_source
+                        == nxrt_metadata::SequenceInputKind::InputsEmbeds
+                    && visual_features <= module.blocks.len()
+                    && module.embedding_projections.is_none(),
+                "supply prepared embeddings with three-axis positions, no embedding projection and at most one visual feature stream per block",
+            )?;
+        }
         if !tap_layers.is_empty() {
             require(
                 "hidden_tap_layers",
@@ -4684,6 +4766,23 @@ impl CausalLMTask {
         } else {
             None
         };
+        let visual = if visual_features == 0 {
+            None
+        } else {
+            let mask = graph.input("visual_pos_mask", DataType::Bool, vec![batch, tokens])?;
+            let rows = graph.symbol("visual_rows")?;
+            let width = module.input_embedding.binding().logical_shape[1].into();
+            let features = (0..visual_features)
+                .map(|i| {
+                    graph.input(
+                        &format!("deepstack_features.{i}"),
+                        DataType::Float32,
+                        vec![rows, width],
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Some((mask, features))
+        };
         let history_state = lowered.position_history_input(&mut graph, batch, past)?;
         let mut caches = Vec::new();
         let mut cache_states = Vec::new();
@@ -4710,6 +4809,9 @@ impl CausalLMTask {
             logits_indices.as_ref(),
             attention_mask.as_ref(),
             (fixed || !tap_layers.is_empty()).then_some(&mut residuals),
+            visual
+                .as_ref()
+                .map(|(mask, features)| (mask, features.as_slice())),
         )?;
         if !tap_layers.is_empty() {
             // Block N consumes the residual left after block N-1, not the

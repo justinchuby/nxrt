@@ -62,7 +62,7 @@ pub(super) fn keys(namespace: &str) -> [String; 6] {
 pub(super) fn taps(v: &Vision) -> &[usize] {
     v.deepstack_visual_indexes
         .as_deref()
-        .unwrap_or(&[8, 16, 24])
+        .unwrap_or(&DEFAULT_DEEPSTACK_LAYERS)
 }
 
 pub(super) struct MergerGeometry {

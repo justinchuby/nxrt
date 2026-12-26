@@ -26,10 +26,25 @@ pub(crate) const REGISTRATION: FamilyRegistration =
 struct Parent {
     architectures: Option<Vec<String>>,
     text_config: Value,
+    vision_config: Option<VisionTaps>,
     #[serde(default)]
     dtype: Option<String>,
     #[serde(default)]
     torch_dtype: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VisionTaps {
+    #[serde(alias = "num_hidden_layers")]
+    depth: NonZeroUsize,
+    deepstack_visual_indexes: Option<Vec<usize>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecoderInput {
+    Text,
+    Multimodal,
+    DeepStack,
 }
 
 #[derive(Deserialize)]
@@ -181,7 +196,7 @@ pub fn import_cohere_compass_text_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedCheckpoint> {
-    import_parent_decoder(directory, admission, options, false)
+    import_parent_decoder(directory, admission, options, DecoderInput::Text)
 }
 
 /// Import Compass's language graph from a multimodal parent. Feed prepared
@@ -192,20 +207,31 @@ pub fn import_cohere_compass_multimodal_decoder_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedCheckpoint> {
-    import_parent_decoder(directory, admission, options, true)
+    import_parent_decoder(directory, admission, options, DecoderInput::Multimodal)
+}
+
+/// Import the original Compass parent decoder with three-axis positions and
+/// packed visual residuals. Supply each `deepstack_features.N` in Float32
+/// and `visual_pos_mask` in batch-major prompt order.
+pub fn import_cohere_compass_deepstack_decoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedCheckpoint> {
+    import_parent_decoder(directory, admission, options, DecoderInput::DeepStack)
 }
 
 fn import_parent_decoder(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
-    three_axes: bool,
+    input: DecoderInput,
 ) -> Result<ImportedCheckpoint> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let identity = resolver::checkpoint_identity(&bytes)?;
     if identity.model_type == "cohere_compass_text" {
         ensure!(
-            !three_axes,
+            input == DecoderInput::Text,
             "Compass three-axis decoding needs the original cohere_compass multimodal parent"
         );
         return crate::import_checkpoint(directory, admission, options);
@@ -224,7 +250,28 @@ fn import_parent_decoder(
         "Compass text requires the original conditional generation parent"
     );
     let text = Text::read(parent.text_config)?;
-    let sections = three_axes.then(|| text.sections()).transpose()?;
+    let sections = (input != DecoderInput::Text)
+        .then(|| text.sections())
+        .transpose()?;
+    let feature_count = if input == DecoderInput::DeepStack {
+        let vision = parent
+            .vision_config
+            .context("Compass DeepStack needs the original vision_config depth and tap layout")?;
+        let taps = vision
+            .deepstack_visual_indexes
+            .as_deref()
+            .unwrap_or(&crate::vision::cohere_compass::DEFAULT_DEEPSTACK_LAYERS);
+        let count = NonZeroUsize::new(taps.len()).context("Compass DeepStack decoder needs at least one vision tap; choose the ordinary multimodal decoder for no taps")?;
+        ensure!(
+            count.get() <= text.config.num_hidden_layers
+                && taps.windows(2).all(|pair| pair[0] < pair[1])
+                && taps.last().is_some_and(|&layer| layer < vision.depth.get()),
+            "Compass DeepStack taps must be strictly increasing, within vision depth, and no more numerous than decoder blocks; restore the original architecture"
+        );
+        Some(count)
+    } else {
+        None
+    };
     ensure!(
         text.geometry.tied_head,
         "Compass parent text requires the original tied language embedding table"
@@ -270,10 +317,14 @@ fn import_parent_decoder(
     let mut model = if let Some(sections) = sections {
         let mut module = dense_module(definition, options.graph_limits)?;
         module.set_interleaved_rotary_sections(sections)?;
-        CausalLMTask {
+        let task = CausalLMTask {
             options: task.with_inputs_embeds(),
+        };
+        if let Some(count) = feature_count {
+            task.build_with_visual_residuals(&module, options.graph_limits, count)?
+        } else {
+            task.build(&module, options.graph_limits)?
         }
-        .build(&module, options.graph_limits)?
     } else {
         build_dense(definition, task, options.graph_limits)?
     };
