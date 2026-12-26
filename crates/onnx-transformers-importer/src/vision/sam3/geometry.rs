@@ -56,7 +56,7 @@ pub fn import_sam3_box_embedding_checkpoint(
 ) -> Result<ImportedSam3BoxEmbedding> {
     let geometry = read_geometry(&vision_config(directory, options)?)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let component = geometry.bind_embedding(&source)?;
+    let component = geometry.bind_embedding(&source, "")?;
     let graph = component
         .build(options.graph_limits)
         .context("build SAM3 box coordinate and region embeddings")?;
@@ -78,6 +78,7 @@ impl Geometry {
     pub(super) fn bind_embedding(
         &self,
         source: &AdmittedSafeTensors,
+        prefix: &str,
     ) -> Result<BoxPromptEmbedding> {
         let width = self.hidden_size.unwrap_or(256);
         let roi_size = self.roi_size.unwrap_or(7);
@@ -91,9 +92,10 @@ impl Geometry {
                 && i64::try_from(roi_size).is_ok(),
             "SAM3 geometry hidden_size={width} must be divisible by four and roi_size={roi_size} must be positive; both must fit ONNX Int64"
         );
+        let namespace = format!("{prefix}geometry_encoder.");
         let mut roles = Roles::in_namespace(
             source,
-            "geometry_encoder.",
+            &namespace,
             "label_embed.weight",
             Some(DataType::Float32),
         )?;
@@ -160,7 +162,7 @@ pub fn import_sam3_geometry_encoder_checkpoint(
 ) -> Result<ImportedSam3GeometryEncoder> {
     let config = read_geometry(&vision_config(directory, options)?)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let component = config.bind_encoder(&source)?;
+    let component = config.bind_encoder(&source, "")?;
     let graph = component
         .build(options.graph_limits)
         .context("build SAM3 geometry refinement")?;
@@ -181,6 +183,7 @@ impl Geometry {
     pub(super) fn bind_encoder(
         &self,
         source: &AdmittedSafeTensors,
+        prefix: &str,
     ) -> Result<SpatialPromptEncoder> {
         let width = self.hidden_size.unwrap_or(256);
         let heads = self
@@ -190,9 +193,10 @@ impl Geometry {
         let depth = self.num_layers.unwrap_or(3);
         let width_type = validate_layers(width, inner, heads, depth)?;
         let activation = activation(self.hidden_act.as_deref())?;
+        let namespace = format!("{prefix}geometry_encoder.");
         let mut roles = Roles::in_namespace(
             source,
-            "geometry_encoder.",
+            &namespace,
             "cls_embed.weight",
             Some(DataType::Float32),
         )?;
