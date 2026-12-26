@@ -2303,6 +2303,8 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
     extra.return_host_artifact = true;
     let extra = Arc::new(extra);
     let installed = linked_compile_only_cpu(&weights, limits);
+    let pinned_custom =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([custom].into()), EpId(2));
     if !crate::session_build::hetero_placement_env_enabled(true) {
         assert!(result.is_err());
         assert!(
@@ -2314,10 +2316,20 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
         assert!(
             build_controlled(
                 &custom_graph,
-                installed,
+                installed.clone(),
                 extra.clone(),
                 limits,
                 PlacementControl::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            build_controlled(
+                &custom_graph,
+                installed,
+                extra.clone(),
+                limits,
+                pinned_custom
             )
             .is_err()
         );
@@ -2398,6 +2410,12 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
             extra.clone(),
             PlacementControl::new(),
         ),
+        (
+            &custom_graph,
+            installed.clone(),
+            extra.clone(),
+            pinned_custom.clone(),
+        ),
     ] {
         let limited = OnnxLoadLimits {
             expanded_nodes: (1..30)
@@ -2426,7 +2444,7 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
             })) if maximum == limited.expanded_nodes.get()
         ));
     }
-    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 4);
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 5);
     assert_eq!(forks.load(Ordering::SeqCst), 3);
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
     assert!(
@@ -2465,16 +2483,18 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
 
     let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
-    for (peer, forked, pinned_call) in [
-        (cpu.clone() as Arc<dyn ExecutionProvider>, true, true),
-        (installed.clone(), false, true),
-        (installed, false, false),
+    for (peer, forked, pinned_call, control) in [
+        (
+            cpu.clone() as Arc<dyn ExecutionProvider>,
+            true,
+            true,
+            pinned.clone(),
+        ),
+        (installed.clone(), false, true, pinned.clone()),
+        (installed.clone(), false, false, PlacementControl::new()),
+        (installed, false, false, pinned_custom.clone()),
     ] {
-        let control = if pinned_call {
-            pinned.clone()
-        } else {
-            PlacementControl::new()
-        };
+        let pins = control.pinned_regions.clone();
         let mut custom_session = build_controlled(
             &custom_graph,
             peer.clone(),
@@ -2483,7 +2503,7 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
             control,
         )
         .unwrap_or_else(|error| {
-            panic!("custom source with {conversion}/{optimization}, forked={forked}, pinned={pinned_call}: {error}")
+            panic!("custom source with {conversion}/{optimization}, forked={forked}, pins={pins:?}: {error}")
         });
         let plan = custom_session.heterogeneous_plan().unwrap();
         assert!(plan.is_compiled_host_cover());
@@ -2513,10 +2533,30 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
             [-1., 0., -15., -60.]
         );
     }
-    assert_eq!(extra.compiled_host_claims.lock().unwrap().len(), 3);
-    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 3);
+    assert_eq!(extra.compiled_host_claims.lock().unwrap().len(), 4);
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 4);
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
     let compiled = compiles.load(Ordering::SeqCst);
+    let fork_count = forks.load(Ordering::SeqCst);
+    let queries = extra.host_model_paths.as_ref().unwrap();
+    let query_count = queries.lock().unwrap().len();
+    let error = build_controlled(
+        &custom_graph,
+        cpu.clone(),
+        extra.clone(),
+        limits,
+        pinned_custom,
+    )
+    .err()
+    .expect("a custom-only pin must not authorize an ordinary compiler fork");
+    assert!(
+        matches!(&error, SessionError::UnsupportedOp { domain: unsupported, op_type, .. } if unsupported == domain && op_type == "Neg"),
+        "{error}"
+    );
+    assert_eq!(queries.lock().unwrap().len(), query_count);
+    assert_eq!(forks.load(Ordering::SeqCst), fork_count);
+    assert_eq!(extra.compiled_host_claims.lock().unwrap().len(), 4);
+    assert_eq!(compiles.load(Ordering::SeqCst), compiled);
     let error = build(&custom_graph, cpu, limits)
         .err()
         .expect("declaring a custom domain alone does not authorize a cover");
