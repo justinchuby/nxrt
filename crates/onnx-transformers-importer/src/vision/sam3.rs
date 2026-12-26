@@ -34,6 +34,7 @@ mod tower;
 mod tracker_decoder;
 mod tracker_memory;
 mod tracker_memory_attention;
+mod tracker_pointers;
 mod tracker_prompts;
 
 pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
@@ -53,6 +54,10 @@ pub use tracker_memory::{
 };
 pub use tracker_memory_attention::{
     ImportedSam3TrackerMemoryAttention, import_sam3_tracker_memory_attention_checkpoint,
+};
+pub use tracker_pointers::{
+    ImportedSam3TrackerPointerStage, import_sam3_tracker_pointer_packing_checkpoint,
+    import_sam3_tracker_pointer_projection_checkpoint,
 };
 pub use tracker_prompts::{
     ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,

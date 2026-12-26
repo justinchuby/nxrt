@@ -329,11 +329,12 @@ pub use vision::sam3::{
 };
 pub use vision::sam3::{
     ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerMemoryAttention,
-    ImportedSam3TrackerMemoryEncoder, ImportedSam3TrackerMemoryMask, ImportedSam3TrackerPrompts,
-    Sam3TrackerSparsePrompts, import_sam3_tracker_mask_prompt_checkpoint,
-    import_sam3_tracker_memory_attention_checkpoint, import_sam3_tracker_memory_encoder_checkpoint,
-    import_sam3_tracker_memory_entry_checkpoint, import_sam3_tracker_memory_mask_checkpoint,
-    import_sam3_tracker_prompts_checkpoint,
+    ImportedSam3TrackerMemoryEncoder, ImportedSam3TrackerMemoryMask,
+    ImportedSam3TrackerPointerStage, ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,
+    import_sam3_tracker_mask_prompt_checkpoint, import_sam3_tracker_memory_attention_checkpoint,
+    import_sam3_tracker_memory_encoder_checkpoint, import_sam3_tracker_memory_entry_checkpoint,
+    import_sam3_tracker_memory_mask_checkpoint, import_sam3_tracker_pointer_packing_checkpoint,
+    import_sam3_tracker_pointer_projection_checkpoint, import_sam3_tracker_prompts_checkpoint,
 };
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{
