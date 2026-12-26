@@ -50,6 +50,7 @@ impl CausalReader {
         p: ProjectionValues,
         positions: &Positions,
         cache: &KvCache,
+        padding: Option<&Value>,
     ) -> Result<(Value, KvCache)> {
         let (query, scale) = op.attention_scale(p.query, self.scale)?;
         let mut split = |v: &Value, heads: usize, width: usize| -> Result<Value> {
@@ -75,7 +76,7 @@ impl CausalReader {
                     },
                 },
             },
-            None,
+            padding,
         )?;
         let ctx = op.transpose(&context, &[0, 2, 1, 3])?;
         Ok((op.reshape_to(&ctx, &[0, 0, -1])?, next))

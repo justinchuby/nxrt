@@ -3104,8 +3104,10 @@ pub struct DenseOutputs<C = KvCache> {
     pub position_history: Option<PositionHistory>,
 }
 enum StackMask<'a> {
-    Indexed,
-    Padding(Option<&'a Value>),
+    Tensor {
+        indexed: bool,
+        padding: Option<&'a Value>,
+    },
     Attention(Option<Value>),
 }
 struct BlockInputs<C> {
@@ -3323,6 +3325,7 @@ impl LayerHistory for KvCache {
                 crate::nn::ProjectionValues { query, key, value },
                 positions,
                 self,
+                input.attention_mask.as_ref(),
             )
         } else {
             causal_attention_with_state(
@@ -4360,8 +4363,8 @@ impl DenseDecoder {
                 });
             require(
                 "fixed KV",
-                supported && !masked,
-                "requires contiguous unpadded append-order attention without learned sinks. Use the dynamic cache for this graph",
+                supported,
+                "requires contiguous append-order attention without learned sinks. Use the dynamic cache for this graph",
             )?;
         }
         if masked && !self.supports_attention_mask() {
@@ -4468,6 +4471,19 @@ impl DenseForward<'_> {
         logits_indices: Option<&Value>,
     ) -> Result<DenseOutputs> {
         self.forward_with_inputs(op, input, logits_indices, None, None, None)
+    }
+
+    /// Restrict reads with Boolean or INT32/INT64 key validity [batch, keys].
+    /// Append banks use past + new rows. Linear indexed banks use capacity,
+    /// with the written prefix derived from positions independently of padding.
+    /// Masked rows are still written and keep their absolute positions.
+    pub fn forward_with_padding(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: DenseInputs,
+        padding: &Value,
+    ) -> Result<DenseOutputs> {
+        self.forward_with_inputs(op, input, None, Some(padding), None, None)
     }
 
     /// Compose the same decoder stack with immutable KV versions in a caller's
@@ -4619,6 +4635,20 @@ impl DenseForward<'_> {
         let fixed = indexed.unwrap_or(false);
         decoder.validate_attention_inputs(fixed, attention_mask.is_some())?;
         if fixed {
+            if let Some(mask) = attention_mask {
+                require(
+                    "fixed KV padding",
+                    op.type_info(mask)?.is_some_and(|ty| {
+                        ty.rank() == 2
+                            && ty.shape[0] == embeddings.shape[0]
+                            && ty.shape[1] == nxrt_ir::Dim::Static(self.capacity.get()).into()
+                    }),
+                    &format!(
+                        "supply [batch, {}] key validity covering all indexed slots, including unused ones",
+                        self.capacity
+                    ),
+                )?;
+            }
             require(
                 "fixed KV positions",
                 embeddings.rank() == 3
@@ -4635,10 +4665,9 @@ impl DenseForward<'_> {
             op,
             input,
             logits_indices,
-            if fixed {
-                StackMask::Indexed
-            } else {
-                StackMask::Padding(attention_mask)
+            StackMask::Tensor {
+                indexed: fixed,
+                padding: attention_mask,
             },
             residuals,
             visual_residuals,
@@ -4696,15 +4725,12 @@ impl DenseForward<'_> {
             hidden = op.with_scope("embedding_norm", |op| emb_norm.forward(op, hidden))?;
         }
         let (fixed, attn_mask_4d) = match mask {
-            StackMask::Indexed => (
-                Some(super::fixed_attention::Positions::new(
-                    op,
-                    &input.positions,
-                )?),
-                None,
+            StackMask::Tensor { indexed, padding } => (
+                indexed
+                    .then(|| super::fixed_attention::Positions::new(op, &input.positions))
+                    .transpose()?,
+                padding.map(|mask| op.kv_padding(mask)).transpose()?,
             ),
-            StackMask::Padding(Some(mask)) => (None, Some(op.kv_padding(mask)?)),
-            StackMask::Padding(None) => (None, None),
             StackMask::Attention(mask) => (None, mask),
         };
         let visual_locations = visual_residuals
@@ -5076,6 +5102,13 @@ impl CausalLMTask {
             )?;
         }
         module.validate_attention_inputs(fixed, attention_mask_input.is_some())?;
+        // A generated decoder step supplies [batch, past + query] validity.
+        // A caller composing an indexed graph can instead bind all slots.
+        require(
+            "attention_mask_input",
+            !fixed || attention_mask_input.is_none(),
+            "the decoder step mask covers past + query rows. Use DenseForward::forward_with_padding for capacity-wide indexed validity or choose append KV",
+        )?;
         let capacity =
             std::num::NonZeroUsize::new(self.options.effective_context(module.max_sequence_length))
                 .ok_or_else(|| invalid("task context", "effective capacity must be positive"))?;
@@ -5828,7 +5861,67 @@ mod tests {
     }
 
     #[test]
-    fn fixed_attention_declares_replacement_state_and_rejects_external_masks() -> Result<()> {
+    fn indexed_stack_intersects_padding_without_expanding_query_rows() -> Result<()> {
+        let mut def = definition();
+        causal(&mut def.layers[0]).mask = CausalMaskPolicy::AppendOrder { window: Some(4) };
+        let module = DenseDecoder::new(resolve(def, 4, 64)?, 4096)?;
+        let lowered = module.lower(NonZeroUsize::new(32).unwrap())?;
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 1024,
+            max_inline_bytes: 4096,
+        });
+        let tokens = graph.symbol("tokens")?;
+        let embeddings = graph.input("x", DataType::Float32, vec![1.into(), tokens, 16.into()])?;
+        let positions = graph.input("pos", DataType::Int64, vec![1.into(), tokens])?;
+        let short = graph.input("short", DataType::Bool, vec![1.into(), tokens])?;
+        let padding = graph.input("keep", DataType::Int64, vec![1.into(), 32.into()])?;
+        let (layer, spec) = lowered.cache_specs(1.into()).next().unwrap()?;
+        let cache =
+            graph.indexed_kv_input("self", layer, spec, nxrt_metadata::StateAliasing::Permitted)?;
+        let inputs = || DenseInputs {
+            embeddings: embeddings.clone(),
+            positions: positions.clone(),
+            caches: vec![cache.clone()],
+            position_history: None,
+        };
+        let error = lowered
+            .forward_with_padding(&mut graph.ops(), inputs(), &short)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("[batch, 32]"), "{error}");
+        let result = lowered.forward_with_padding(&mut graph.ops(), inputs(), &padding)?;
+        graph.output("logits", &result.logits)?;
+        graph.kv_output(&cache, &result.caches[0])?;
+        let mut g = graph.finish_component()?.into_parts().0;
+        let reader = g
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Attention")
+            .unwrap();
+        assert_eq!(
+            reader.attr("left_window_size").and_then(Attribute::as_int),
+            Some(3)
+        );
+        let mask = reader.inputs()[3].unwrap();
+        assert_eq!(g.value(mask).dtype(), DataType::Bool);
+        assert_eq!(
+            g.value(mask).shape(),
+            &[1.into(), 1.into(), 1.into(), 32.into()]
+        );
+        let id = reader.id();
+        nxrt_ir::state::lower_fixed_attention_prefix(&mut g, 32).unwrap();
+        let reader = g.node(id);
+        let keys = g.value(reader.inputs()[1].unwrap()).shape()[2];
+        assert!(matches!(keys, nxrt_ir::Dim::Symbolic(_)));
+        assert_eq!(
+            g.value(reader.inputs()[3].unwrap()).shape(),
+            &[1.into(), 1.into(), 1.into(), keys]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_attention_declares_replacement_state_and_rejects_append_width_masks() -> Result<()> {
         use nxrt_metadata::{StateAliasing, StateUpdate, TensorDimension::Fixed};
         let module = DenseDecoder::new(resolve(definition(), 4, 64)?, 4096)?;
         let build = |fixed, mask| {
@@ -5939,7 +6032,11 @@ mod tests {
             assert_eq!(slice.inputs()[2], Some(lengths));
             assert_eq!(lowered.value(old).shape(), graph.value(old).shape());
         }
-        assert!(build(true, Some("mask")).is_err());
+        let error = build(true, Some("mask")).err().unwrap();
+        assert!(
+            error.to_string().contains("forward_with_padding"),
+            "{error}"
+        );
         assert!(
             !build(false, None)?
                 .0

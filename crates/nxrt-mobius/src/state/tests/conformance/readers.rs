@@ -1,6 +1,141 @@
 use super::*;
 use nxrt_ir::state::KvVisibility;
 
+#[test]
+fn fixed_prefix_slices_one_bank_with_independent_score_operands() -> Result<()> {
+    use nxrt_ir::state::lower_fixed_attention_prefix;
+    let mut g = builder();
+    let cache = g.indexed_kv_input("kv", 0, spec(), StateAliasing::Forbidden)?;
+    let t = g.symbol("tokens")?;
+    let rows = vec![1.into(), 1.into(), t, 1.into()];
+    let q = g.input("q", DataType::Float32, rows.clone())?;
+    let k = g.input("k", DataType::Float32, rows.clone())?;
+    let v = g.input("v", DataType::Float32, rows)?;
+    let pos = g.input("pos", DataType::Int64, vec![1.into(), t])?;
+    let keep = g.input("keep", DataType::Bool, vec![1.into(), 8.into()])?;
+    let bias = g.input(
+        "bias",
+        DataType::Float32,
+        vec![1.into(), 1.into(), t, 8.into()],
+    )?;
+    let mut op = g.ops();
+    let start = op.onnx(
+        "Gather",
+        &[(&pos).into(), Input::I64(0)],
+        &[("axis", Attribute::Int(1))],
+    )?;
+    let count = op.onnx(
+        "Shape",
+        &[(&pos).into()],
+        &[("start", Attribute::Int(1)), ("end", Attribute::Int(2))],
+    )?;
+    let end = op.add(&start, &count)?;
+    let next = op.kv_indexed_update(&cache, &k, &v, &start)?;
+    let padding = op.kv_padding(&keep)?;
+    let mut read = |left, mask| {
+        op.kv_indexed_attention(
+            &q,
+            &next,
+            IndexedKvRead::Prefix {
+                valid_lengths: &end,
+                options: KvAttentionOptions {
+                    visibility: KvVisibility {
+                        causal: true,
+                        left,
+                        right: None,
+                    },
+                    ..Default::default()
+                },
+            },
+            mask,
+        )
+    };
+    let all = read(None, None)?;
+    let holes = read(None, Some(&padding))?;
+    let local = read(Some(1), Some(&padding))?;
+    let biased = read(None, Some(&bias))?;
+    for (name, y) in [
+        ("all", all),
+        ("holes", holes),
+        ("local", local),
+        ("biased", biased),
+    ] {
+        g.output(name, &y)?;
+    }
+    g.kv_output(&cache, &next)?;
+    let full = g.finish_component()?.into_parts().0;
+    let mut malformed = full.clone();
+    let last = malformed
+        .nodes()
+        .values()
+        .find(|n| {
+            n.op_type == "Attention"
+                && n.inputs()[3].is_some_and(|id| malformed.value(id).dtype() == DataType::Float32)
+        })
+        .unwrap();
+    let operand = last.inputs()[3].unwrap();
+    malformed
+        .value_mut(operand)
+        .set_tensor_facts(DataType::Float32, vec![1.into(), 1.into(), t, 7.into()]);
+    assert!(
+        lower_fixed_attention_prefix(&mut malformed, 8)
+            .unwrap_err()
+            .contains("capacity 8")
+    );
+    assert_eq!(malformed.num_nodes(), full.num_nodes());
+    for node in full.nodes().values() {
+        assert_eq!(malformed.node(node.id()).inputs(), node.inputs());
+    }
+    let mut bounded = full.clone();
+    lower_fixed_attention_prefix(&mut bounded, 8).unwrap();
+    // K, V, the shared key mask, and a distinct per-query score bias.
+    assert_eq!(
+        bounded
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "Slice")
+            .count(),
+        4
+    );
+    let run = |graph| {
+        let bank = [1, 1, 8, 1];
+        let rows = [1, 1, 2, 1];
+        let mut scores = [0.; 16];
+        scores[..8].fill(f32::NEG_INFINITY);
+        scores[8] = f32::NEG_INFINITY;
+        session(graph)
+            .run(&[
+                ("past_state.0.key", &float(&bank, &[0.; 8])),
+                (
+                    "past_state.0.value",
+                    &float(&bank, &[2., 99., 99., 99., 99., 99., 99., 99.]),
+                ),
+                ("q", &float(&rows, &[0.; 2])),
+                ("k", &float(&rows, &[1., 2.])),
+                ("v", &float(&rows, &[4., 6.])),
+                ("pos", &int(&[1, 2], &[1, 2])),
+                (
+                    "keep",
+                    &Tensor::from_raw(DataType::Bool, vec![1, 8], &[1, 0, 1, 1, 1, 1, 1, 1])
+                        .unwrap(),
+                ),
+                ("bias", &float(&[1, 1, 2, 8], &scores)),
+            ])
+            .unwrap()
+            .into_iter()
+            .map(|v| v.to_vec_f32())
+            .collect::<Vec<_>>()
+    };
+    let actual = run(bounded);
+    assert_eq!(actual, run(full));
+    assert_eq!(actual[0], [3., 4.]);
+    assert_eq!(actual[1], [2., 4.]);
+    assert_eq!(actual[2], [2., 6.]);
+    assert_eq!(actual[3], [0., 5.]);
+    assert_eq!(actual[5], [2., 4., 6., 99., 99., 99., 99., 99.]);
+    Ok(())
+}
+
 // Both storage layouts consume the same chronological inputs. A full write
 // rotates the ring by a different amount for each lane.
 fn indexed(circular: bool) -> Result<Vec<Vec<f32>>> {
