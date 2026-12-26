@@ -826,7 +826,7 @@ jobs:
       # The completed CPU tests and clippy configurations form a separate
       # artifact cohort. A main run retained 67 GB here with only 19 GB free
       # before linking the ORT integration binaries. Retire that cohort before
-      # compiling the next one, keeping line tables and every test enabled.
+      # compiling the next one, keeping every test enabled.
       # This trades dependency rebuild time for bounded concurrent disk use.
       - name: Retire completed build cohort before ORT-backed tests
         run: |
@@ -859,8 +859,14 @@ jobs:
       - name: Test ORT-backed workspace crates
         env:
           NXRT_REQUIRE_ORT_TESTS: "1"
+          # Four concurrent links hit SIGBUS in run 51995306039. Bound
+          # linker concurrency separately from the serial test harness.
+          CARGO_BUILD_JOBS: "2"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
         shell: bash
         run: |
+          trap 'df -h "$GITHUB_WORKSPACE"; du -sh target' ERR
           packages="$(python .github/scripts/workspace_test_packages.py cargo-args ort-backed)"
           test -n "$packages" || { echo "::error::lane 'ort-backed' resolved to an empty package set"; exit 1; }
           cargo test --locked $packages -- --test-threads=1
