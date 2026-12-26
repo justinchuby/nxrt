@@ -39,12 +39,6 @@ enum TargetOs {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TargetArch {
-    Aarch64,
-    Other,
-}
-
 #[cfg(target_os = "linux")]
 fn target_os() -> TargetOs {
     TargetOs::Linux
@@ -63,14 +57,6 @@ fn target_os() -> TargetOs {
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn target_os() -> TargetOs {
     TargetOs::Other
-}
-
-fn target_arch() -> TargetArch {
-    if cfg!(target_arch = "aarch64") {
-        TargetArch::Aarch64
-    } else {
-        TargetArch::Other
-    }
 }
 
 /// Map this crate's [`TargetOs`] onto the version-guard [`HostOs`] selector used
@@ -387,15 +373,29 @@ fn load_library(library: CudaLibrary) -> Result<Library, Vec<String>> {
             return Ok(handle);
         }
     }
-    for name in candidates(library) {
-        tried.push((*name).to_string());
+    load_first_by_name(candidates(library), &mut tried).ok_or(tried)
+}
+
+/// Load the first of `names` through the platform search order, recording each
+/// failure with the loader's reason. A library built for another architecture
+/// is present but unloadable, which a bare "not found" would hide.
+fn load_first_by_name(names: &[&str], tried: &mut Vec<String>) -> Option<Library> {
+    for name in names {
         // SAFETY: these are trusted NVIDIA libraries. The returned handle is
         // retained for the process lifetime by `require`.
-        if let Ok(handle) = unsafe { Library::new(name) } {
-            return Ok(handle);
+        match unsafe { Library::new(name) } {
+            Ok(handle) => return Some(handle),
+            Err(error) => {
+                // libloading keeps the Windows OS error in `source`, not `Display`.
+                let reason = match std::error::Error::source(&error) {
+                    Some(source) => format!("{error}: {source}"),
+                    None => error.to_string(),
+                };
+                tried.push(format!("{name} ({reason})"));
+            }
         }
     }
-    Err(tried)
+    None
 }
 
 pub(crate) fn is_available(library: CudaLibrary) -> bool {
@@ -451,17 +451,7 @@ fn preload_component_siblings(directory: &Path, loaded: &Path) {
     }
 }
 
-fn cuda_supported(os: TargetOs, arch: TargetArch) -> bool {
-    !(os == TargetOs::Windows && arch == TargetArch::Aarch64)
-}
-
 pub(crate) fn require(library: CudaLibrary) -> Result<(), String> {
-    if !cuda_supported(target_os(), target_arch()) {
-        return Err(
-            "CUDA is unavailable on Windows ARM64 because NVIDIA ships x64-only CUDA libraries"
-                .into(),
-        );
-    }
     let mut loaded = loaded_libraries()
         .lock()
         .expect("CUDA loaded-library lock poisoned");
@@ -471,8 +461,14 @@ pub(crate) fn require(library: CudaLibrary) -> Result<(), String> {
     {
         return Ok(());
     }
-    let handle = load_library(library)
-        .map_err(|tried| format!("CUDA {library:?} library not found; tried {tried:?}"))?;
+    let handle = load_library(library).map_err(|tried| {
+        format!(
+            "CUDA {library:?} library could not be loaded; tried {tried:?}. Install a CUDA \
+             toolkit or NVIDIA wheels built for this process's architecture ({}) and put \
+             their library directory on the loader path",
+            std::env::consts::ARCH
+        )
+    })?;
     loaded.push((library, handle));
     Ok(())
 }
@@ -728,8 +724,22 @@ mod tests {
     }
 
     #[test]
-    fn windows_arm64_is_an_explicit_cpu_only_target() {
-        assert!(!cuda_supported(TargetOs::Windows, TargetArch::Aarch64));
-        assert!(cuda_supported(TargetOs::Windows, TargetArch::Other));
+    fn a_failed_name_load_reports_the_loader_reason() {
+        let missing = "nxrt-ep-cuda-test-missing-library";
+        let mut tried = Vec::new();
+        assert!(load_first_by_name(&[missing], &mut tried).is_none());
+        assert_eq!(tried.len(), 1);
+        let entry = &tried[0];
+        let reason = entry
+            .strip_prefix(missing)
+            .and_then(|rest| rest.strip_prefix(" ("))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("tried entry should be `<name> (<reason>)`: {entry}"));
+        if cfg!(windows) {
+            // The OS error that explains the failure, not just "LoadLibraryExW failed".
+            assert!(reason.contains("os error"), "missing OS error: {entry}");
+        } else {
+            assert!(!reason.is_empty(), "missing loader reason: {entry}");
+        }
     }
 }
