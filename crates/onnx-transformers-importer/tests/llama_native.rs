@@ -1633,12 +1633,18 @@ fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
 
 #[test]
 fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
-    use onnx_transformers_importer::import_step3p7_qkv_checkpoint;
+    use onnx_transformers_importer::{
+        import_step3p7_qkv_checkpoint, import_step3p7_rotary_qkv_checkpoint,
+    };
     let root = tempfile::tempdir().unwrap();
-    let cfg = json!({
+    let mut cfg = json!({
         "model_type":"step3p7", "image_token_id":3, "text_config":{
             "model_type":"step3p5", "hidden_size":2, "vocab_size":4, "dtype":"bfloat16",
             "num_hidden_layers":1, "head_dim":2, "layer_types":["sliding_attention"],
+            "num_attention_heads":2, "num_attention_groups":1,
+            "rope_theta":[10000], "partial_rotary_factors":[1.],
+            "rope_scaling":{"rope_type":"llama3","original_max_position_embeddings":2,"low_freq_factor":1.,"high_freq_factor":4.,"factor":2.},
+            "yarn_only_types":["full_attention"],
             "attention_other_setting":{"num_attention_heads":2,"num_attention_groups":1},
         },
     });
@@ -1704,6 +1710,40 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
             }
         }
         assert_eq!(o.as_bytes(), enc(&expected));
+    }
+    for (kind, angle) in [("sliding_attention", 1.0_f32), ("full_attention", 0.5)] {
+        cfg["text_config"]["layer_types"] = json!([kind]);
+        write_config(root.path(), &cfg);
+        let m = import_step3p7_rotary_qkv_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+            0,
+        )
+        .unwrap();
+        let pos = Tensor::from_i64(&[1, 1], &[1]).unwrap();
+        let rotated = session(m.graph, m.weights, "none")
+            .run(&[("hidden_states", &input), ("position_ids", &pos)])
+            .unwrap();
+        let (s, c) = angle.sin_cos();
+        let (s, c) = (round(s), round(c));
+        for (source, actual) in out[..2].iter().zip(&rotated[..2]) {
+            let expected: Vec<_> = source
+                .as_bytes()
+                .chunks_exact(4)
+                .flat_map(|x| {
+                    let a = half::bf16::from_le_bytes([x[0], x[1]]).to_f32();
+                    let b = half::bf16::from_le_bytes([x[2], x[3]]).to_f32();
+                    [
+                        round(round(a * c) - round(b * s)),
+                        round(round(b * c) + round(a * s)),
+                    ]
+                })
+                .collect();
+            assert_eq!(source.shape, actual.shape);
+            assert_eq!(actual.as_bytes(), enc(&expected));
+        }
+        assert_eq!(rotated[2].as_bytes(), out[2].as_bytes());
     }
 }
 
