@@ -96,7 +96,8 @@ pub use tracker_decoder::{
     import_sam3_tracker_image_mask_feedback_checkpoint, import_sam3_tracker_image_masks_checkpoint,
     import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_mask_feedback_checkpoint,
     import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
-    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_initial_masks_checkpoint,
+    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_external_mask_checkpoint,
+    import_sam3_tracker_video_initial_masks_checkpoint,
     import_sam3_tracker_video_mask_feedback_checkpoint, import_sam3_tracker_video_masks_checkpoint,
 };
 pub use tracker_memory::{

@@ -34,15 +34,6 @@ impl DenseMaskPrompts {
         graph: &mut GraphBuilder,
         resize: bool,
     ) -> Result<[Value; 2]> {
-        let side = self.grid_side;
-        let mask_side = i64::try_from(self.mask_side)
-            .ok()
-            .filter(|_| side > 0 && self.mask_side / 4 == side);
-        let Some(mask_side) = mask_side else {
-            return Err(MobiusError::InvalidArgument(
-                "mask prompt requires a positive mask side whose two stride-two stages produce the configured image grid".into(),
-            ));
-        };
         let batch = graph.symbol("batch")?;
         let [height, width] = if resize {
             [
@@ -57,21 +48,38 @@ impl DenseMaskPrompts {
             DataType::Float32,
             vec![batch, 1.into(), height, width],
         )?;
-        let mut op = graph.ops();
+        self.forward(&mut graph.ops(), mask, resize)
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        mask: Value,
+        resize: bool,
+    ) -> Result<[Value; 2]> {
+        let side = self.grid_side;
+        let mask_side = i64::try_from(self.mask_side)
+            .ok()
+            .filter(|_| side > 0 && self.mask_side / 4 == side);
+        let Some(mask_side) = mask_side else {
+            return Err(MobiusError::InvalidArgument(
+                "mask prompt requires a positive mask side whose two stride-two stages produce the configured image grid".into(),
+            ));
+        };
         let mut dense = if resize {
-            resize_mask(&mut op, &mask, [mask_side; 2])?
+            resize_mask(op, &mask, [mask_side; 2])?
         } else {
             mask
         };
         for (conv, norm) in self.convolutions.iter().zip(&self.norms) {
-            dense = convolution(&mut op, &dense, conv, 2)?;
+            dense = convolution(op, &dense, conv, 2)?;
             dense = op.transpose(&dense, &[0, 2, 3, 1])?;
-            dense = norm.forward(&mut op, dense)?;
-            dense = self.activation.forward(&mut op, dense)?;
+            dense = norm.forward(op, dense)?;
+            dense = self.activation.forward(op, dense)?;
             dense = op.transpose(&dense, &[0, 3, 1, 2])?;
         }
-        let dense = convolution(&mut op, &dense, &self.convolutions[2], 1)?;
-        let positions = image_positions(&mut op, side, &self.image_fourier)?;
+        let dense = convolution(op, &dense, &self.convolutions[2], 1)?;
+        let positions = image_positions(op, side, &self.image_fourier)?;
         Ok([dense, positions])
     }
 }

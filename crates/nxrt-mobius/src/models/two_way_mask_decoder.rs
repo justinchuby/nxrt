@@ -126,9 +126,25 @@ impl TwoWayMaskDecoder {
         &self,
         mut graph: GraphBuilder,
         selection: MaskSelection,
-        [image, dense, pos, sparse, fine, middle]: [Value; 6],
+        inputs: [Value; 6],
         guidance: TwoWayGuidance,
     ) -> Result<Graph> {
+        let [masks, iou, mask_tokens, obj] =
+            self.forward(&mut graph, selection, inputs, guidance)?;
+        graph.output("pred_masks", &masks)?;
+        graph.output("iou_scores", &iou)?;
+        graph.output("mask_tokens", &mask_tokens)?;
+        graph.output("object_score_logits", &obj)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        graph: &mut GraphBuilder,
+        selection: MaskSelection,
+        [image, dense, pos, sparse, fine, middle]: [Value; 6],
+        guidance: TwoWayGuidance,
+    ) -> Result<[Value; 4]> {
         let c = i64::try_from(self.transformer.width.get())
             .ok()
             .filter(|c| c % 8 == 0)
@@ -145,7 +161,7 @@ impl TwoWayMaskDecoder {
                     "two-way mask decoder requires at least one mask hypernetwork".into(),
                 )
             })?;
-        let guidance = guidance.inputs(&mut graph, None, self.transformer.width.get().into())?;
+        let guidance = guidance.inputs(graph, None, self.transformer.width.get().into())?;
         let mut op = graph.ops();
         let sparse_shape = op.shape(&sparse)?;
         let leading = slice(&mut op, &sparse_shape, 0, 0, 2)?;
@@ -247,11 +263,7 @@ impl TwoWayMaskDecoder {
         let mask_tokens = restore(&mut op, &leading, &mask_tokens, &[count, c])?;
         let [masks, iou, mask_tokens] =
             select(&mut op, selection, [masks, iou, mask_tokens], count)?;
-        graph.output("pred_masks", &masks)?;
-        graph.output("iou_scores", &iou)?;
-        graph.output("mask_tokens", &mask_tokens)?;
-        graph.output("object_score_logits", &obj)?;
-        graph.finish()
+        Ok([masks, iou, mask_tokens, obj])
     }
 }
 

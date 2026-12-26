@@ -1,9 +1,12 @@
 //! Select matching mask and token rows for the next video memory entry.
 
-use super::{absolute_seq2seq::unsqueeze, spatial_memory_pointers::SpatialPointerProjection};
+use super::{
+    absolute_seq2seq::unsqueeze,
+    spatial_memory_pointers::{SpatialPointerProjection, squeeze_prompt},
+};
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits},
+    builder::{GraphBuilder, Input, Limits, OpBuilder, Value},
 };
 use nxrt_ir::{Attribute, DataType, Graph};
 use std::num::NonZeroUsize;
@@ -42,27 +45,10 @@ pub fn build(
         vec![batch, 1.into(), 1.into()],
     )?;
     let mut op = graph.ops();
-    let best = op.onnx(
-        "ArgMax",
-        &[(&scores).into()],
-        &[
-            ("axis", Attribute::Int(2)),
-            ("keepdims", Attribute::Int(0)),
-            ("select_last_index", Attribute::Int(0)),
-        ],
-    )?;
-    let best = unsqueeze(&mut op, &best, &[2])?;
-    let gather = |op: &mut crate::builder::OpBuilder<'_>, x: &crate::builder::Value| {
-        op.onnx(
-            "GatherND",
-            &[x.into(), (&best).into()],
-            &[("batch_dims", Attribute::Int(2))],
-        )
-    };
-    let mask = gather(&mut op, &masks)?;
-    let token = gather(&mut op, &tokens)?;
-    let token = op.onnx("Squeeze", &[(&token).into(), Input::Ints(&[1])], &[])?;
-    let score = op.onnx("Squeeze", &[(&score).into(), Input::Ints(&[1])], &[])?;
+    let best = best_candidate(&mut op, &scores)?;
+    let mask = gather_candidate(&mut op, &masks, &best)?;
+    let score = squeeze_prompt(&mut op, &score)?;
+    let pointer = project_candidate(&mut op, projection, &tokens, &best, &score)?;
     let present = op.onnx("Greater", &[(&score).into(), Input::F32(0.)], &[])?;
     let present = unsqueeze(&mut op, &present, &[2, 3])?;
     let mask = op.onnx(
@@ -87,9 +73,41 @@ pub fn build(
             ),
         ],
     )?;
-    let pointer = projection.forward(&mut op, token, &score)?;
     graph.output("selected_mask_logits", &mask)?;
     graph.output("high_res_mask_logits", &high)?;
     graph.output("object_pointer", &pointer)?;
     graph.finish()
+}
+
+pub(super) fn best_candidate(op: &mut OpBuilder<'_>, scores: &Value) -> Result<Value> {
+    let best = op.onnx(
+        "ArgMax",
+        &[scores.into()],
+        &[
+            ("axis", Attribute::Int(2)),
+            ("keepdims", Attribute::Int(0)),
+            ("select_last_index", Attribute::Int(0)),
+        ],
+    )?;
+    unsqueeze(op, &best, &[2])
+}
+
+fn gather_candidate(op: &mut OpBuilder<'_>, values: &Value, best: &Value) -> Result<Value> {
+    op.onnx(
+        "GatherND",
+        &[values.into(), best.into()],
+        &[("batch_dims", Attribute::Int(2))],
+    )
+}
+
+pub(super) fn project_candidate(
+    op: &mut OpBuilder<'_>,
+    projection: &SpatialPointerProjection,
+    tokens: &Value,
+    best: &Value,
+    score: &Value,
+) -> Result<Value> {
+    let token = gather_candidate(op, tokens, best)?;
+    let token = squeeze_prompt(op, &token)?;
+    projection.forward(op, token, score)
 }

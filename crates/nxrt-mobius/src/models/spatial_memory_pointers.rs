@@ -65,11 +65,23 @@ pub fn build_pointer_gate(
         FLOAT,
         vec![batch, 1.into(), 1.into()],
     )?;
-    let mut op = graph.ops();
-    let score = op.onnx("Squeeze", &[(&score).into(), Input::Ints(&[1])], &[])?;
-    let pointer = apply_presence(&mut op, &pointer, &score, absent)?;
+    let pointer = gate_pointer(&mut graph.ops(), &pointer, &score, absent)?;
     graph.output("object_pointer", &pointer)?;
     graph.finish()
+}
+
+pub(super) fn gate_pointer(
+    op: &mut OpBuilder<'_>,
+    pointer: &Value,
+    score: &Value,
+    absent: &Parameter,
+) -> Result<Value> {
+    let score = squeeze_prompt(op, score)?;
+    apply_presence(op, pointer, &score, absent)
+}
+
+pub(super) fn squeeze_prompt(op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
+    op.onnx("Squeeze", &[x.into(), Input::Ints(&[1])], &[])
 }
 
 fn apply_presence(

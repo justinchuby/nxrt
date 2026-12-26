@@ -4,6 +4,9 @@ use super::{
     dense_mask_prompts::{DenseMaskPrompts, image_positions},
     fourier_sparse_prompts::{FourierSparsePrompts, SparsePrompts},
     spatial_feature_pyramid::{PyramidLevel, forward_features},
+    spatial_mask_override,
+    spatial_memory_pointers::{SpatialPointerProjection, gate_pointer, squeeze_prompt},
+    spatial_tracking_readout::{best_candidate, project_candidate},
     tiled_patch_transformer::TiledPatchTransformer,
     two_way_mask_decoder::{MaskSelection, TwoWayMaskDecoder},
 };
@@ -13,6 +16,7 @@ use crate::{
     nn::read_parameter,
 };
 use nxrt_ir::{DataType, Graph};
+use std::num::NonZeroUsize;
 
 pub enum MaskPrompts<'a> {
     Sparse(Option<SparsePrompts>, &'a Parameter),
@@ -105,6 +109,54 @@ pub fn build_with_mask(
         selection,
         [image, dense, positions, sparse, fine, middle],
     )
+}
+
+/// Prepare an external prediction and derive its propagation pointer from
+/// the best mask-only decoder token. Decoder masks are not predictions here.
+pub fn build_external_mask(
+    prompts: (&FourierSparsePrompts, &DenseMaskPrompts),
+    decoder: &TwoWayMaskDecoder,
+    projection: &SpatialPointerProjection,
+    mask_override: (NonZeroUsize, NonZeroUsize, &[Parameter; 2]),
+    limits: Limits,
+) -> Result<Graph> {
+    let (prompts, masks) = prompts;
+    let (image_side, logits_side, downsample) = mask_override;
+    validate(prompts, decoder)?;
+    if masks.grid_side != prompts.grid_side
+        || projection.projection.input.input_width() != prompts.width
+    {
+        return Err(MobiusError::InvalidArgument(
+            "external mask pipeline requires matching prompt grids and decoder and pointer widths"
+                .into(),
+        ));
+    }
+    let mut graph = GraphBuilder::new(limits);
+    graph.set_name("external_mask_pointer_pipeline");
+    let [image, fine, middle] = prepared_image(&mut graph, prompts, decoder)?;
+    let input = spatial_mask_override::mask_input(&mut graph)?;
+    let mut op = graph.ops();
+    let [low, high, iou, score, mask] =
+        spatial_mask_override::forward(&mut op, &input, image_side, logits_side, downsample)?;
+    let [dense, positions] = masks.forward(&mut op, mask, true)?;
+    let sparse = prompts.absent_points(&mut op, &image)?;
+    let [_, candidate_scores, tokens, candidate_presence] = decoder.forward(
+        &mut graph,
+        MaskSelection::Multimask,
+        [image, dense, positions, sparse, fine, middle],
+        Default::default(),
+    )?;
+    let mut op = graph.ops();
+    let best = best_candidate(&mut op, &candidate_scores)?;
+    let candidate_presence = squeeze_prompt(&mut op, &candidate_presence)?;
+    let pointer = project_candidate(&mut op, projection, &tokens, &best, &candidate_presence)?;
+    let pointer = gate_pointer(&mut op, &pointer, &score, &projection.absent)?;
+    graph.output("selected_mask_logits", &low)?;
+    graph.output("high_res_mask_logits", &high)?;
+    graph.output("iou_scores", &iou)?;
+    graph.output("object_score_logits", &score)?;
+    graph.output("object_pointer", &pointer)?;
+    graph.finish()
 }
 
 fn prepared_image(

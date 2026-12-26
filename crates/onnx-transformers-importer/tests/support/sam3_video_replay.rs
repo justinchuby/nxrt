@@ -5,7 +5,8 @@ use nxrt_session::{
 };
 use onnx_transformers_importer::{
     ImportedSam3TrackerVideoComponents, ImportedSam3TrackerVideoExternalMaskComponents,
-    import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_components,
+    import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_checkpoint,
+    import_sam3_tracker_video_external_mask_components,
 };
 
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
@@ -222,6 +223,9 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         pointer_gate: gate,
     } = import_sam3_tracker_video_external_mask_components(&path, admission.clone(), options)
         .unwrap_or_else(|e| panic!("{e:#}"));
+    let composed_external =
+        import_sam3_tracker_video_external_mask_checkpoint(&path, admission.clone(), options)
+            .unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(writer.graph.inputs().len(), 5);
     assert_eq!(writer.graph.outputs().len(), 1);
     let mut invalid = config;
@@ -268,6 +272,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let mut masks = session(masks.graph, masks.weights, "none");
     let mut readout = session(readout.graph, readout.weights, "none");
     let mut external = session(external.graph, external.weights, "none");
+    let mut composed_external = session(composed_external.graph, composed_external.weights, "none");
     let mut external_masks = session(external_masks.graph, external_masks.weights, "none");
     let mut gate = session(gate.graph, gate.weights, "none");
     let mut entry = session(entry.graph, entry.weights, "none");
@@ -448,7 +453,22 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 .unwrap();
             assert_eq!(absent[0].to_vec_f32(), [0.; 8]);
             assert_eq!(supplied[1].to_vec_f32(), [10.; 16]);
-            selected = vec![supplied[0].clone(), supplied[1].clone(), gated[0].clone()];
+            let mut run_composed = |mask: &Tensor| {
+                let mut feeds = decoder_feeds(coarse, fine, middle).to_vec();
+                feeds.push(("input_masks", mask));
+                composed_external.run(&feeds).unwrap()
+            };
+            let present = run_composed(&external_mask);
+            let empty = run_composed(&empty_mask);
+            for (actual, expected) in [(&present, &supplied), (&empty, &empty_override)] {
+                for (actual, expected) in actual[..4].iter().zip(&expected[..4]) {
+                    assert_eq!(actual.shape, expected.shape);
+                    assert_eq!(actual.as_bytes(), expected.as_bytes());
+                }
+            }
+            assert_eq!(present[4].as_bytes(), gated[0].as_bytes());
+            assert_eq!(empty[4].as_bytes(), absent[0].as_bytes());
+            selected = vec![present[0].clone(), present[1].clone(), present[4].clone()];
         }
         let encoded = entry
             .run(&[("vision_features", vision), ("mask_logits", &selected[1])])
