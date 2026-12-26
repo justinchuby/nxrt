@@ -753,6 +753,10 @@ independent `read_pointer_slots`, and a `write_slot` for the new entry.
 normalized pointer offsets from committed conditioning and tracked frame
 indices. The graph reads the parent version and adds the learned temporal
 positions. The caller owns slot allocation and publication.
+Use `import_sam3_tracker_frame_reader_checkpoint` with the same bundle
+owner and capacity to read a committed version before decoding the next
+frame. The reader takes only the selection inputs and produces no state
+successor; pass the newly encoded entry to the writer after inference.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

@@ -15,7 +15,7 @@ use onnx_transformers_importer::{
 };
 use onnx_transformers_importer::{
     Sam3TrackerStoredFrame, import_sam3_tracker_frame_bank_checkpoint,
-    import_sam3_tracker_frame_selector,
+    import_sam3_tracker_frame_reader_checkpoint, import_sam3_tracker_frame_selector,
 };
 use onnx_transformers_importer::{
     import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
@@ -2242,11 +2242,12 @@ fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
         ImportOptions::default(),
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
+    let owner = BundleOwner::new();
     let mut native = InvocationSession::new(
         m.graph,
         m.weights,
         ExecutionProviderOrder::new(crate::cpu_for_test("none")),
-        &[("prior_frames", BundleOwner::new())],
+        &[("prior_frames", owner.clone())],
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
     let zero = |dtype| Tensor::zeros(dtype, vec![2, 2, 1, 2]).unwrap();
@@ -2326,6 +2327,41 @@ fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
         [17., 13., 10., 21.]
     );
     let child = second.state("next_frames").unwrap().clone();
+    let reader = import_sam3_tracker_frame_reader_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        2.try_into().unwrap(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut reader = InvocationSession::new(
+        reader.graph,
+        reader.weights,
+        ExecutionProviderOrder::new(crate::cpu_for_test("none")),
+        &[("prior_frames", owner)],
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for (version, value) in [(&parent, 7.), (&child, 9.)] {
+        let result = reader
+            .invoke(
+                &[
+                    ("read_slots", &indices(&[1])),
+                    ("relative_offsets", &indices(&[0])),
+                    ("read_pointer_slots", &indices(&[1])),
+                ],
+                &[("prior_frames", version)],
+            )
+            .unwrap();
+        assert!(result.state("next_frames").is_err());
+        assert_eq!(
+            result.tensor("frame_pointers").unwrap().to_vec_f32(),
+            [value, 2., 3., 4.]
+        );
+        assert_eq!(
+            result.tensor("memory_positions").unwrap().to_vec_f32(),
+            [100. + value, 200. - value, 100., 201.]
+        );
+    }
     let third = step(&child, 0, &[1], &[1], &[1], 4.);
     assert_eq!(
         third.tensor("frame_pointers").unwrap().to_vec_f32(),

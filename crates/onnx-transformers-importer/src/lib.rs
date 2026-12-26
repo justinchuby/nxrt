@@ -322,7 +322,7 @@ pub use vision::sam3::{
 pub use vision::sam3::{
     ImportedSam3TrackerFrameBank, Sam3TrackerFrameSelection, Sam3TrackerFrameSelector,
     Sam3TrackerStoredFrame, import_sam3_tracker_frame_bank_checkpoint,
-    import_sam3_tracker_frame_selector,
+    import_sam3_tracker_frame_reader_checkpoint, import_sam3_tracker_frame_selector,
 };
 pub use vision::sam3::{
     ImportedSam3TrackerImageMasks, ImportedSam3TrackerMaskDecoder, ImportedSam3TrackerTwoWay,

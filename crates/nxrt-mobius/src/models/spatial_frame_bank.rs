@@ -19,6 +19,14 @@ pub struct SpatialFrameBank {
 
 impl SpatialFrameBank {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        self.build_graph(true, limits)
+    }
+
+    pub fn build_read(&self, limits: Limits) -> Result<Graph> {
+        self.build_graph(false, limits)
+    }
+
+    fn build_graph(&self, write: bool, limits: Limits) -> Result<Graph> {
         if [
             self.capacity,
             self.pixels,
@@ -33,7 +41,11 @@ impl SpatialFrameBank {
             ));
         }
         let mut graph = GraphBuilder::new(limits);
-        graph.set_name("spatial_frame_bank");
+        graph.set_name(if write {
+            "spatial_frame_bank"
+        } else {
+            "spatial_frame_read"
+        });
         let batch = graph.symbol("batch")?;
         let frames = graph.symbol("selected_frames")?;
         let pointer_frames = graph.symbol("selected_pointer_frames")?;
@@ -71,14 +83,20 @@ impl SpatialFrameBank {
                     .collect(),
             },
         )?;
-        let update = graph.input("write_slot", DataType::Int64, vec![1.into()])?;
+        let update = if write {
+            Some(graph.input("write_slot", DataType::Int64, vec![1.into()])?)
+        } else {
+            None
+        };
         let selected = graph.input("read_slots", DataType::Int64, vec![frames])?;
         let selected_pointers =
             graph.input("read_pointer_slots", DataType::Int64, vec![pointer_frames])?;
         let offsets = graph.input("relative_offsets", DataType::Int64, vec![frames])?;
         let mut inputs = Vec::new();
-        for (field, input, dtype, shape) in entries {
-            inputs.push((field, graph.input(input, dtype, shape)?));
+        if write {
+            for (field, input, dtype, shape) in entries {
+                inputs.push((field, graph.input(input, dtype, shape)?));
+            }
         }
         let mut op = graph.ops();
         let fields = prior.read(&mut op)?;
@@ -96,26 +114,32 @@ impl SpatialFrameBank {
         let temporal = read_parameter(&mut op, &self.temporal_positions, DataType::Float32)?;
         let temporal = gather(&mut op, &temporal, &offsets)?;
         let positions = op.add(&positions, &temporal)?;
-        let update = op.reshape_to(&update, &[1, 1])?;
-        let mut next_fields = Vec::new();
-        for ((field, entry), old) in inputs.iter().zip(fields.iter()) {
-            let entry = unsqueeze(&mut op, entry, &[0])?;
-            let updated = op.onnx(
-                "ScatterND",
-                &[old.into(), (&update).into(), (&entry).into()],
-                &[],
-            )?;
-            next_fields.push((*field, updated));
-        }
-        let bindings = next_fields
-            .iter()
-            .map(|(name, value)| (*name, value))
-            .collect::<Vec<_>>();
-        let next = prior.replace(&mut op, &bindings)?;
+        let next = if let Some(update) = update {
+            let update = op.reshape_to(&update, &[1, 1])?;
+            let mut next_fields = Vec::new();
+            for ((field, entry), old) in inputs.iter().zip(fields.iter()) {
+                let entry = unsqueeze(&mut op, entry, &[0])?;
+                let updated = op.onnx(
+                    "ScatterND",
+                    &[old.into(), (&update).into(), (&entry).into()],
+                    &[],
+                )?;
+                next_fields.push((*field, updated));
+            }
+            let bindings = next_fields
+                .iter()
+                .map(|(name, value)| (*name, value))
+                .collect::<Vec<_>>();
+            Some(prior.replace(&mut op, &bindings)?)
+        } else {
+            None
+        };
         graph.output("memory_features", &features)?;
         graph.output("memory_positions", &positions)?;
         graph.output("frame_pointers", &pointers)?;
-        graph.bundle_output("next_frames", &next)?;
+        if let Some(next) = next {
+            graph.bundle_output("next_frames", &next)?;
+        }
         graph.finish()
     }
 }
