@@ -16,6 +16,7 @@ mod causal_stack;
 pub mod clip;
 pub mod clipped_swiglu;
 mod codebook;
+pub mod conformer_convolution;
 pub mod conv_norm;
 pub mod convnext;
 pub mod dac;
