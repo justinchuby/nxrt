@@ -2,7 +2,7 @@
 //! the same admitted version. The store retains page and publication policy.
 use crate::{
     CpuExecutionProvider,
-    kernels::sdpa::{SoftmaxExp, try_sdpa_decode_row_accessor},
+    kernels::sdpa::{ScoreBias, SoftmaxExp, try_sdpa_decode_row_accessor},
 };
 use nxrt_ep_api::{
     EpError, Result,
@@ -11,7 +11,7 @@ use nxrt_ep_api::{
         ConvDispatch, KvRowDispatch, KvRowReader, StateCompiler, StateKernel, StateSupport,
     },
 };
-use nxrt_ir::state::{ConvRegion, KvRowRegion};
+use nxrt_ir::state::{ConvRegion, KvRowMask, KvRowRegion, KvScore};
 
 impl StateCompiler<ConvRegion> for CpuExecutionProvider {
     fn probe(&self, _: &ConvRegion) -> StateSupport {
@@ -34,7 +34,7 @@ impl StateKernel<ConvRegion> for ChunkConvolution {
 impl StateCompiler<KvRowRegion> for CpuExecutionProvider {
     fn probe(&self, _: &KvRowRegion) -> StateSupport {
         // Every admitted rule is implemented by clipping the logical key
-        // interval and applying optional Boolean visibility or linear bias.
+        // interval and applying visibility or a score bias in logical order.
         StateSupport::Whole
     }
 
@@ -73,12 +73,13 @@ impl StateKernel<KvRowRegion> for RowAttention {
             let scale = reader.options.scale.unwrap_or(default_scale);
             // Decode contiguous padding once per reader. A mask with
             // holes still filters the bounded interval in logical order.
-            let span = reader
-                .mask
-                .filter(|mask| mask.len() == end)
-                .and_then(crate::kernels::attention::boolean_span);
+            let span = match reader.score {
+                KvScore::Mask(KvRowMask::Boolean([1, 1, 1, _], visible)) => {
+                    crate::kernels::attention::boolean_span(visible)
+                }
+                _ => None,
+            };
             let (first, last) = span.unwrap_or((0, end));
-            let mask = reader.mask.filter(|_| span.is_none());
             let mut output = vec![0.; rows.context_len()];
             for (index, (q, out)) in reader
                 .values
@@ -86,8 +87,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 .zip(output.chunks_exact_mut(value_width))
                 .enumerate()
             {
-                // The flattened row order is [query head, token]. All heads
-                // use the same mask for a token, including noncausal reads.
+                // Broadcast on the query head before mapping it to a KV head.
                 let head = index / rows.row_count();
                 let kv_head = head / group;
                 let token = index % rows.row_count();
@@ -97,10 +97,12 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     rows.row_count() - token,
                 );
                 let (lo, hi) = (lo.max(first), hi.min(last));
-                let visibility = mask.map(|mask| {
-                    let start = if mask.len() == end { 0 } else { token * end };
-                    &mask[start..start + end]
-                });
+                let range = |[_, h, u, _]: [usize; 4]| {
+                    let start = ((if h == 1 { 0 } else { head * u })
+                        + if u == 1 { 0 } else { token })
+                        * end;
+                    start..start + end
+                };
                 let read = RowRead {
                     history,
                     kv_head,
@@ -108,13 +110,29 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     out,
                     scale,
                     softcap: reader.options.softcap,
-                    key_slope: reader
-                        .key_slopes
-                        .map(|s| s[if s.len() == 1 { 0 } else { head }]),
                 };
-                match visibility {
-                    Some(mask) => read.attend((lo..hi).filter(|&i| mask[i] == 1), &mut scores)?,
-                    None => read.attend(lo..hi, &mut scores)?,
+                let keys = lo..hi;
+                match reader.score {
+                    KvScore::Mask(KvRowMask::Boolean(shape, data)) if span.is_none() => {
+                        let row = &data[range(shape)];
+                        read.attend(keys.filter(|&i| row[i] == 1), None, &mut scores)?;
+                    }
+                    KvScore::Mask(KvRowMask::Additive(shape, data)) => {
+                        let row = &data[range(shape)];
+                        // Skip hidden K/V and use the empty-row rule if all keys are hidden.
+                        read.attend(
+                            keys.filter(|&i| row[i] != f32::NEG_INFINITY),
+                            Some(ScoreBias::Additive(row)),
+                            &mut scores,
+                        )?;
+                    }
+                    KvScore::Linear(slopes) => {
+                        let slope = slopes[if slopes.len() == 1 { 0 } else { head }];
+                        read.attend(keys, Some(ScoreBias::Linear(slope)), &mut scores)?;
+                    }
+                    KvScore::Plain | KvScore::Mask(KvRowMask::Boolean(..)) => {
+                        read.attend(keys, None, &mut scores)?
+                    }
                 }
             }
             outputs.push(output);
@@ -130,13 +148,13 @@ struct RowRead<'a> {
     out: &'a mut [f32],
     scale: f32,
     softcap: Option<f32>,
-    key_slope: Option<f32>,
 }
 
 impl RowRead<'_> {
     fn attend(
         self,
         positions: impl Iterator<Item = usize> + Clone,
+        bias: Option<ScoreBias<'_>>,
         scores: &mut Vec<f32>,
     ) -> Result<()> {
         let Self {
@@ -146,7 +164,6 @@ impl RowRead<'_> {
             out,
             scale,
             softcap,
-            key_slope,
         } = self;
         let checked = |row: &[f32], width: usize| {
             if row.len() != width {
@@ -176,7 +193,7 @@ impl RowRead<'_> {
             positions,
             scale,
             softcap,
-            key_slope,
+            bias,
             SoftmaxExp::F64Intermediate,
             None,
             out,

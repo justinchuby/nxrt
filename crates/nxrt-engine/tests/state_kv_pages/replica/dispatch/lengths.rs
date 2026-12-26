@@ -136,6 +136,33 @@ fn compact_prefixes_and_distinct_windows_preserve_scores() -> anyhow::Result<()>
 }
 
 #[test]
+fn replica_declines_head_visibility_and_additive_scores_before_dispatch() -> anyhow::Result<()> {
+    let (store, _) = setup()?;
+    for (dtype, heads) in [(DataType::Bool, 2), (DataType::Float32, 1)] {
+        let mut graph = fixture_with_masks(16, 2, [Some("visible"), None])?;
+        let id = *graph
+            .inputs()
+            .iter()
+            .find(|&&id| graph.value(id).name.as_deref() == Some("visible"))
+            .unwrap();
+        graph.value_mut(id).set_dtype(dtype);
+        graph.value_mut(id).set_dim(1, heads.into());
+        let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 16))
+            .expect("valid CPU score operand");
+        let error = store
+            .compile_bound_rows(LAYOUT, proof, InferenceSession::builder(), 1024, false)
+            .err()
+            .expect("unsupported replica score operand");
+        assert!(
+            error.to_string().contains("head-shared Boolean"),
+            "{error:#}"
+        );
+        assert_eq!(store.live_page_counts()?, (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn incompatible_score_rules_decline_before_dispatch() -> anyhow::Result<()> {
     let (store, _) = setup()?;
     let region = region_with([None; 2], [0.25, 0.5])?;

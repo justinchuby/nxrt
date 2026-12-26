@@ -564,6 +564,13 @@ pub fn sdpa_decode_row_accessor<'a>(
     );
 }
 
+/// Additive contribution after score capping, indexed by logical key.
+#[derive(Clone, Copy)]
+pub enum ScoreBias<'a> {
+    Linear(f32),
+    Additive(&'a [f32]),
+}
+
 /// Accessors either lend an FP32 row or fill the shared scratch row. Only
 /// one row is live during a dot product or weighted value accumulation.
 /// Supply the visible positions in logical order. Both passes replay that
@@ -576,7 +583,7 @@ pub fn try_sdpa_decode_row_accessor<'a, E>(
     positions: impl Iterator<Item = usize> + Clone,
     scale: f32,
     softcap: Option<f32>,
-    key_slope: Option<f32>,
+    bias: Option<ScoreBias<'_>>,
     exp: SoftmaxExp,
     head_sink: Option<f32>,
     output: &mut [f32],
@@ -591,8 +598,10 @@ pub fn try_sdpa_decode_row_accessor<'a, E>(
         if let Some(softcap) = softcap {
             score = softcap * (score / softcap).tanh();
         }
-        if let Some(slope) = key_slope {
-            score += slope * ks as f32;
+        match bias {
+            Some(ScoreBias::Linear(slope)) => score += slope * ks as f32,
+            Some(ScoreBias::Additive(values)) => score += values[ks],
+            None => {}
         }
         scores.push(score);
     }
