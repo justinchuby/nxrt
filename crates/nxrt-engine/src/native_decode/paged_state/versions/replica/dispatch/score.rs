@@ -151,12 +151,6 @@ impl Policy {
             !policies.is_empty(),
             "paged replica requires a reader, use a direct append for write-only state"
         );
-        // Identical programs can reuse one set of scratch bindings serially.
-        if policies.iter().all(|p| *p == policies[0]) {
-            policies.truncate(1);
-        } else {
-            Self::share_scores(region, &mut policies);
-        }
         Ok(policies)
     }
 
@@ -164,7 +158,7 @@ impl Policy {
     // widest reader therefore stages a superset of every sibling's keys.
     // Reuse that binding and let narrower readers intersect it with their
     // own ONNX window, aligned using the projected prefix length.
-    fn share_scores(region: &KvRowRegion, policies: &mut [Self]) {
+    pub(super) fn share_scores(region: &KvRowRegion, policies: &mut [Self]) {
         let sources = || {
             region
                 .reader_score_sources()

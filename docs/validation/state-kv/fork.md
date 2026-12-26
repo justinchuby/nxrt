@@ -1,11 +1,11 @@
 # Fork cost at a page boundary
 
-The two paths compute the same two attention results and the same published
-K/V state. On this small fixture the ordinary tensor graph has the lower
-warm median on both processors. The shared Metal replica reduces repeated
-packing but requires two graph executions for the two readers. Compare
-against both the ordinary tensor path and the same paged computation with
-partition compilation disabled before choosing a placement.
+On an M5 Ultra, grouping two compatible paged reads into one Attention
+reduced the warm median time from fork through publication by **49.6%**
+at 16 rows and **50.0%** at 19 rows. It was faster in all six matched
+pairs at each cut. There were three Metal submissions per fork, down
+from six. The ordinary tensor path remained faster on CPU. This small
+fixture measures scheduling overhead and cannot establish a model speedup.
 
 ## Work and correctness
 
@@ -24,9 +24,13 @@ still match its seed. No child becomes the next parent.
   persistent shared replica with a 1,304-byte payload. The graph placement
   is exclusive, with every prepared graph node checked for plugin ownership.
   Page ownership and writes stay on the host.
+- **Serial** runs the original Metal replica at [352288b12](https://github.com/justinchuby/nxrt/commit/352288b125a3c6c330d70c931ba3a885ecd9d334).
+  The new paged path groups Q by KV head, reader, then query head within
+  the group. The identical plugin handles both cases. The serial version
+  executes twice and the new version executes once.
 - **Split** uses the same paged Metal inputs and reader with
-  `NXRT_DRIFT_COMPILE_PARTITION=0`. The trace must distinguish all three
-  Metal paths. There were no captured segments.
+  `NXRT_DRIFT_COMPILE_PARTITION=0`. The traces also verify the graph
+  count in each execution mode. There were no captured segments.
 
 ## Results
 
@@ -40,16 +44,18 @@ metering. [Raw samples](fork.csv) retain all repetitions.
 
 |Path|Prefix|Setup ms|First µs|Warm p50 µs [range]|Warm p95 µs|Peak RSS MiB|
 |---|---:|---:|---:|---:|---:|---:|
-|CPU dense|16|5.55|67.04|4.04 [3.75–4.46]|4.81|17.78|
-|CPU dense|19|5.55|67.54|4.17 [4.12–4.67]|4.96|17.79|
-|CPU paged|16|0.42|18.54|15.46 [14.75–17.08]|16.96|10.84|
-|CPU paged|19|0.42|23.98|19.88 [18.33–21.42]|22.08|10.85|
-|Metal dense|16|75.13|6117.75|275.65 [263.46–293.04]|1008.65|152.35|
-|Metal dense|19|75.99|6137.08|271.19 [256.50–288.08]|988.40|152.46|
-|Metal paged|16|75.97|6732.44|502.04 [481.25–523.42]|1247.96|153.86|
-|Metal paged|19|74.91|6951.31|505.35 [497.62–512.08]|1225.83|153.66|
-|Metal split|16|42.95|45438.15|2174.00 [2110.08–2210.88]|2393.00|154.76|
-|Metal split|19|43.04|44628.60|2179.77 [2040.25–2339.00]|2386.04|154.45|
+|CPU dense|16|4.76|58.00|3.69 [3.62–3.71]|3.75|19.45|
+|CPU dense|19|4.75|57.69|3.79 [3.79–3.83]|3.88|19.41|
+|CPU paged|16|0.35|16.90|13.35 [13.29–13.38]|13.92|12.87|
+|CPU paged|19|0.35|21.25|17.02 [16.88–17.08]|17.44|12.87|
+|Metal dense|16|38.93|5270.73|266.77 [260.67–268.08]|295.27|62.55|
+|Metal dense|19|39.17|5285.81|268.21 [259.67–269.46]|293.35|62.62|
+|Metal serial|16|39.52|5562.02|508.29 [502.96–515.62]|552.67|65.02|
+|Metal serial|19|39.73|5572.77|512.71 [503.96–515.88]|550.25|64.88|
+|Metal paged|16|39.72|5307.21|256.00 [253.38–258.88]|297.75|65.19|
+|Metal paged|19|39.67|5337.38|256.17 [254.92–257.46]|294.19|65.21|
+|Metal split|16|30.86|15314.56|1055.00 [1046.33–1062.88]|1300.65|65.77|
+|Metal split|19|30.97|15315.33|1054.38 [1039.42–1258.96]|1301.27|65.73|
 
 Setup includes graph or program construction and provider loading where
 applicable. The first call can include lazy compilation. System caches
@@ -76,7 +82,7 @@ difference concerns store payload only. The builds also differ in session
 and provider code, so the timings cannot isolate the copy change.
 
 The peak tracks page payload and rollback scratch. Replica storage is
-separate. Both Metal replica paths also write 16 index bytes initially
+separate. All Metal replica paths also write 16 index bytes initially
 and zero thereafter, with no clears. Full paged exports occur only for
 test validation.
 
@@ -87,13 +93,16 @@ counts across the 128 warm calls. Wait times include tracing.
 |Metal path|Graphs|Submissions|Host input B at 16 / 19|Repacked B at 16 / 19|
 |---|---:|---:|---:|---:|
 |Dense|1|3|744 / 864|744 / 864|
-|Paged|2|6|320 / 320|64 / 64|
-|Split|10|30|5,472 / 5,472|5,216 / 5,216|
+|Serial|2|6|72 / 72|72 / 72|
+|Paged|1|3|68 / 68|68 / 68|
+|Split|5|15|2,644 / 2,644|2,644 / 2,644|
 
 These counters describe different boundaries. A shared replica write, a
 backend input binding and a repack can concern the same bytes. Adding them
-would overstate physical transfers. Fusing both readers into one dispatch
-is a candidate for a separate experiment.
+would overstate physical transfers. On the compiled path the repack
+difference is four bytes. The main reduction is in executions and waits.
+The packed session needs both Q rows and both output rows live at once.
+A persistent binding budget can still select the serial path.
 
 ## Eight branches at 32K
 
@@ -133,15 +142,16 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
 
 ## Reproduce
 
-Apple M5 Ultra, macOS 27.2.1, Rust 1.100.1 release on `c3b6305b2` plus
-the atomic page reuse change. The [driver](fork_probe.py) holds the shared Darwin host lock,
+Apple M5 Ultra, macOS 27.2.1, Rust 1.100.1 release on `352288b12` with
+and without the replica scheduling change. The [driver](fork_probe.py) holds the shared Darwin host lock,
 checks artifact digests before every process and waits for GPU utilization
 at or below 10% and no observed compiler or linker. It alternates prefix
-and CPU order and exercises every permutation of the three Metal paths.
+and CPU order, exercises every permutation of dense, paged and split
+Metal, and alternates serial and packed order within each adjacent pair.
 The trace runs use separate processes. Each exact selector must run once
 and report 137 checks. ORT is unavailable. Every untraced run sampled
 0% GPU usage before launch. The one-minute system load average ranged
-from 13.27 to 14.17 at the sweep and round boundaries. The shared lock
+from 4.02 to 4.70 at the sweep and round boundaries. The shared lock
 does not exclude unrelated host activity.
 
 ```sh
@@ -150,12 +160,14 @@ cargo test --release --locked -p nxrt-engine --test state_kv_pages \
   --features workflow-test-support --no-run
 export NXRT_TEST_PLUGIN_PATH="$PWD/target/release/libnxrt_ep_drift.dylib"
 export NXRT_ML_DRIFT_BACKEND_LIBRARY=/trusted/path/libnxrt_drift_metal.dylib
-# Supply the executable reported by Cargo and a new directory.
-python3 docs/validation/state-kv/fork_probe.py "$TEST_BINARY" /tmp/fork-results
+# Build the same test at 352288b12 in a separate tree for SERIAL_BINARY.
+# Omit the last argument to run just the current implementation.
+python3 docs/validation/state-kv/fork_probe.py "$TEST_BINARY" /tmp/fork-results "$SERIAL_BINARY"
 ```
 
 |Artifact|SHA-256|
 |---|---|
-|state_kv_pages-d4e89b8f3a86df14|d3c06345e715f20aa5f88c311b0a41d32c9a6551d460038e90611f0cfe605494|
-|libnxrt_ep_drift.dylib|aa6ce55850a1b682d269d80f375a7dc5162e6eb6bff2a10ea0385f5923df00c7|
+|serial|e31705e86226432bf824d0eb4f658567f1be9a557089978fca9bc890d61d6549|
+|state_kv_pages-5a0eb4012448d6b6|d85fc9437e8c795062edfa12a7a0df49ae0035a17655957cda2628d2645fcecc|
+|libnxrt_ep_drift.dylib|8c137ca0561629279122c4acf5ea83c0d93b246b1b44cc1f00c9dcf5f92724f3|
 |libnxrt_drift_metal.dylib|a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d|

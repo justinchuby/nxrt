@@ -297,9 +297,10 @@ fn check_routed_reader(builder: nxrt_session::SessionBuilder) -> anyhow::Result<
         1024,
         true,
     )?;
-    // The two queries warm and attempt capture on the first batch. The
-    // second batch must still read the same committed prefix after rollback.
-    for value in [3., 9.] {
+    // The packed graph warms once, attempts capture next and then runs
+    // eagerly. Each batch must see the same prefix after rollback.
+    assert_eq!(reader.runs_per_batch(), 1);
+    for (batch, value) in [3., 9., 5.].into_iter().enumerate() {
         let rows = [
             ("q", &[0.; 4][..]),
             ("q2", &[0.; 4]),
@@ -318,12 +319,122 @@ fn check_routed_reader(builder: nxrt_session::SessionBuilder) -> anyhow::Result<
                 ]
             );
         }
+        assert_eq!(store.live_page_counts()?, (1, 0));
+        if batch == 0 {
+            assert!(reader.capture_decline().is_none());
+            continue;
+        }
         let decline = reader
             .capture_decline()
             .expect("expected a routed capture decline");
         assert!(decline.contains("per-call binding"), "{decline}");
         assert_eq!(reader.captured_segments(), 0);
-        assert_eq!(store.live_page_counts()?, (1, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_heads_preserve_kv_groups_and_the_binding_limit() -> anyhow::Result<()> {
+    packed_heads(None)
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement"]
+fn metal_packed_heads_preserve_kv_groups_and_the_binding_limit() -> anyhow::Result<()> {
+    packed_heads(Some(metal()?))
+}
+
+fn packed_heads(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
+    let cache = PagedKvCache::new_with_layer_tensor_configs(
+        16,
+        KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3)],
+        8,
+    );
+    let (store, reference) = bind(cache, fixture_with_heads(64, 3, [Some("keep"); 2], 2, 4)?)?;
+    let graph = fixture_with_heads(64, 3, [Some("keep"); 2], 2, 4)?;
+    let proof = || KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
+    let placement = || match &plugin {
+        Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+        None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+    };
+    let q = [0., 1., 1., 0., -1., 0., 0., -1.];
+    let q2 = [1., 1., -1., 1., 2., 1., -2., -1.];
+    let data = [
+        [
+            ("q", &q[..]),
+            ("q2", &q2),
+            ("k", &[1., 0., 0., -1.]),
+            ("v", &[2., 1., -3., 4., -5., 6.]),
+        ],
+        [
+            ("q", &q2[..]),
+            ("q2", &q),
+            ("k", &[0., 1., -1., 0.]),
+            ("v", &[-2., 3., 1., -4., 2., 5.]),
+        ],
+    ];
+    let masks = [
+        [("keep", KvRowMask::padding(&[1]))],
+        [("keep", KvRowMask::padding(&[1, 1]))],
+    ];
+    let feeds: [_; 2] = std::array::from_fn(|i| KvRowInputs {
+        rows: &data[i],
+        masks: &masks[i],
+    });
+    let control = store.start()?;
+    let expected = feeds
+        .into_iter()
+        .map(|feed| -> anyhow::Result<_> {
+            Ok(reference
+                .stage(reserve(&control), feed)?
+                .publish()?
+                .contexts)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert_ne!(expected[1][0], expected[1][1]);
+    // Two pools, one table, one mask and either one or two Q/context pairs.
+    let fixed = 3 * 16 * 2 * (2 + 3) * 4 + 16 + 2 * 32;
+    let pair = 2 * 4 * (2 + 3) * 4;
+    let err = store
+        .compile_bound_rows(LAYOUT, proof(), placement(), fixed + pair - 1, false)
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string()
+            .contains(&format!("{} binding bytes", fixed + pair)),
+        "{err:#}"
+    );
+    for (limit, runs) in [(fixed + 2 * pair, 1), (fixed + 2 * pair - 1, 2)] {
+        let mut reader = store.compile_bound_rows(LAYOUT, proof(), placement(), limit, false)?;
+        assert_eq!(reader.runs_per_batch(), runs);
+        if plugin.is_some() {
+            assert!(
+                reader.graph().num_nodes() > 0
+                    && reader.graph().nodes().values().all(is_plugin_fused_node)
+            );
+        }
+        let head = store.start()?;
+        let (mut staged, _) = reader.stage_chunks([(reserve(&head), feeds)])?;
+        let pending = staged.pop().unwrap();
+        for (got, want) in pending.contexts().iter().zip(&expected) {
+            assert_eq!(got.len(), 2);
+            for (a, b) in got.iter().zip(want) {
+                assert_eq!(a.len(), 12);
+                assert!(
+                    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 4e-5),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
+        assert_eq!(head.pin()?.get().rows(), 0);
+        assert_eq!(pending.publish_prefix(NonZeroUsize::MIN)?.get().rows(), 1);
+        let stats = reader
+            .binding_transfers()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(stats["mask"].host_upload_bytes, 64);
+        assert_eq!(stats["q"].host_upload_bytes, 128);
+        assert_eq!(stats["context"].host_download_bytes, 192);
     }
     Ok(())
 }
@@ -346,7 +457,14 @@ fn exercise_failure(bound: bool, mixed: bool) -> anyhow::Result<()> {
     append(&cpu, &a, 1.)?;
     let b = a.pin()?.fork();
     let versions = [a.version()?, b.version()?];
-    let mut graph = fixture_with_geometry(64, 2)?;
+    // Independent masks require distinct staged rows. The unmasked
+    // binding case instead forces serial execution by its byte limit.
+    let masked = !bound && !mixed;
+    let mut graph = if masked {
+        fixture_with_masks(64, 2, [Some("a"), Some("b")])?
+    } else {
+        fixture_with_geometry(64, 2)?
+    };
     if mixed {
         let reader = graph
             .nodes()
@@ -363,7 +481,13 @@ fn exercise_failure(bound: bool, mixed: bool) -> anyhow::Result<()> {
     let builder = InferenceSession::builder()
         .execution_provider(super::super::negotiation::fail_second_tensor_read()?);
     let mut session = if bound {
-        store.compile_bound_rows(LAYOUT, proof, builder, 1024, false)?
+        store.compile_bound_rows(
+            LAYOUT,
+            proof,
+            builder,
+            if mixed { 1024 } else { 864 },
+            false,
+        )?
     } else {
         store
             .host_replica(LAYOUT, &HostTensorAllocator::standalone())?
@@ -375,7 +499,12 @@ fn exercise_failure(bound: bool, mixed: bool) -> anyhow::Result<()> {
         ("k", &[2., 1.]),
         ("v", &[3., -3.]),
     ];
-    let feed = KvRowInputs::unmasked(&rows);
+    let masks = ["a", "b"].map(|name| (name, KvRowMask::padding(&[1, 1])));
+    let feed = KvRowInputs {
+        rows: &rows,
+        masks: if masked { &masks } else { &[] },
+    };
+    assert_eq!(session.runs_per_batch(), if mixed { 1 } else { 2 });
     let batch = || vec![(reserve(&a), feed), (reserve(&b), feed)];
     assert_eq!(session.graph().outputs().len(), if mixed { 2 } else { 1 });
     let err = session
@@ -408,7 +537,10 @@ fn exercise_failure(bound: bool, mixed: bool) -> anyhow::Result<()> {
     // Recycled page IDs must never read the failed attempt's values.
     let mut retry_rows = rows;
     retry_rows[3].1 = &[9., -9.];
-    let retry = KvRowInputs::unmasked(&retry_rows);
+    let retry = KvRowInputs {
+        rows: &retry_rows,
+        ..feed
+    };
     let (retried, writes) = session.stage(vec![(reserve(&a), retry), (reserve(&b), retry)])?;
     assert_eq!(writes.pages, 2);
     for step in retried {

@@ -1,0 +1,162 @@
+//! Choose a reader schedule before provider compilation and allocation.
+use super::*;
+
+/// Distinguish a reusable program from equivalent computations. Sharing
+/// one prepared graph does not imply that two readers have the same Q.
+#[derive(Clone, Copy)]
+pub(super) enum Schedule {
+    Joint,
+    Packed { kv_heads: usize, heads: usize },
+    Serial,
+    Repeat,
+}
+
+impl Schedule {
+    pub(super) fn heads(self, region: &KvRowRegion) -> usize {
+        match self {
+            Self::Packed { heads, .. } => heads,
+            _ => region.query_heads(),
+        }
+    }
+
+    // Undo the grouped query permutation directly into the caller's
+    // per-reader outputs. The context width can differ from the query width.
+    pub(super) fn unpack(
+        self,
+        part: &[u8],
+        readers: usize,
+        contexts: &mut Vec<Vec<f32>>,
+    ) -> Result<()> {
+        match self {
+            Schedule::Packed { kv_heads, .. } => {
+                let width = part.len() / kv_heads / readers;
+                for reader in 0..readers {
+                    let mut context = Vec::with_capacity(part.len() / readers / size_of::<f32>());
+                    for group in part.chunks_exact(width * readers) {
+                        let values = &group[reader * width..][..width];
+                        context.extend(
+                            values
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .copied()
+                                .map(f32::from_le_bytes),
+                        );
+                    }
+                    contexts.push(context);
+                }
+            }
+            Schedule::Repeat => {
+                for _ in 0..readers {
+                    contexts.push(nxrt_ir::read_vec_le::<f32>(part)?);
+                }
+            }
+            Schedule::Joint | Schedule::Serial => contexts.push(nxrt_ir::read_vec_le::<f32>(part)?),
+        }
+        Ok(())
+    }
+
+    pub(super) fn runs(self, readers: usize) -> usize {
+        if matches!(self, Self::Serial) {
+            readers
+        } else {
+            1
+        }
+    }
+}
+
+impl ReaderPorts {
+    fn require_budget(&self, limit: usize) -> Result<()> {
+        let total = self.binding_bytes()?;
+        ensure!(
+            total <= limit,
+            "paged reader requires {total} binding bytes, increase the limit from {limit} or reduce the layout"
+        );
+        Ok(())
+    }
+
+    fn binding_bytes(&self) -> Result<usize> {
+        self.shapes
+            .iter()
+            .try_fold(0usize, |total, (name, dtype, shape)| {
+                let bytes = nxrt_ir::checked_expected_bytes(*dtype, shape)
+                    .filter(|n| *n <= isize::MAX as usize)
+                    .with_context(|| {
+                        format!("paged binding '{name}' size overflow, reduce the layout")
+                    })?;
+                total
+                    .checked_add(bytes)
+                    .context("paged binding total overflow, reduce the layout")
+            })
+    }
+}
+
+pub(super) fn plan_readers(
+    layout: ReplicaLayout,
+    layer: LayerTensorConfig,
+    size: usize,
+    region: &KvRowRegion,
+    limit: Option<usize>,
+) -> Result<(Graph, ReaderPorts, Schedule)> {
+    let mut policies = Policy::resolve(region, size)?;
+    let first = policies[0];
+    let build = |rules: &[Policy], schedule| -> Result<_> {
+        let (g, ports) = reader_graph(layout, layer, size, region, rules, schedule)?;
+        if let Some(limit) = limit {
+            ports.require_budget(limit)?;
+        }
+        Ok((g, ports, schedule))
+    };
+    // A batch of independent queries with the same score rule can use
+    // Attention's existing grouped head axis. Every operand other than
+    // Q must be independent of the reader, including the logical window.
+    if policies.len() > 1
+        && identical(region.reader_score_sources())
+        && identical(region.reader_options())
+    {
+        if identical(region.reader_queries()) {
+            return build(&[first], Schedule::Repeat);
+        }
+        if matches!(
+            first.score,
+            ScorePort::Lengths | ScorePort::Rows(_, 1) | ScorePort::Linear { heads: 1, .. }
+        ) {
+            // Check the larger Q, context and possible dense score shape
+            // before constructing the graph. The ordinary shape is already
+            // admitted even when the product of heads and readers is not.
+            let largest = layer
+                .key_width
+                .max(layer.value_width)
+                .max(size * layout.blocks_per_sequence);
+            let Some(heads) = region
+                .query_heads()
+                .checked_mul(region.readers())
+                .filter(|&h| {
+                    nxrt_ir::checked_expected_bytes(
+                        DataType::Float32,
+                        &[layout.batch, h, 1, largest],
+                    )
+                    .is_some_and(|n| n <= isize::MAX as usize)
+                })
+            else {
+                return build(&[first], Schedule::Serial);
+            };
+            let packed = Schedule::Packed {
+                kv_heads: layer.num_kv_heads,
+                heads,
+            };
+            let (g, ports) = reader_graph(layout, layer, size, region, &[first], packed)?;
+            if limit.is_none_or(|max| ports.binding_bytes().is_ok_and(|bytes| bytes <= max)) {
+                return Ok((g, ports, packed));
+            }
+            // The packed output and Q grow with the number of readers.
+            // Decide before compiling or acquiring any persistent binding.
+            return build(&[first], Schedule::Serial);
+        }
+    }
+    if policies.len() > 1 && policies.iter().all(|p| *p == first) {
+        return build(&[first], Schedule::Serial);
+    }
+    Policy::share_scores(region, &mut policies);
+    build(&policies, Schedule::Joint)
+}

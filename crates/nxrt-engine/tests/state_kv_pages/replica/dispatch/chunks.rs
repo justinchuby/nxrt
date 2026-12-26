@@ -220,6 +220,7 @@ fn reject_invalid_chunks_before_mutation_and_release_every_ticket() -> anyhow::R
         )?;
     let head = store.start()?;
     let version = head.version()?;
+    assert_eq!(reader.runs_per_batch(), 1);
     let data = [
         ("q", &[0.; 4][..]),
         ("q2", &[0.; 4]),
@@ -239,7 +240,6 @@ fn reject_invalid_chunks_before_mutation_and_release_every_ticket() -> anyhow::R
             "token 1 at position 1",
         ),
         (vec![good, nonfinite], "nonfinite future KV"),
-        (vec![good; 2], "injected second reader failure"),
     ] {
         let err = reader
             .stage_chunks([(reserve(&head), feeds)])
@@ -249,6 +249,19 @@ fn reject_invalid_chunks_before_mutation_and_release_every_ticket() -> anyhow::R
         assert_eq!(head.version()?, version);
         assert_eq!(store.live_page_counts()?, (0, 0));
     }
+    // Only admitted chunks reach the kernel. Drop the first successful
+    // batch and inject a fault in the second packed execution.
+    drop(reader.stage_chunks([(reserve(&head), [good; 2])])?);
+    let error = reader
+        .stage_chunks([(reserve(&head), [good; 2])])
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("injected second reader failure"),
+        "{error:#}"
+    );
+    assert_eq!(head.version()?, version);
+    assert_eq!(store.live_page_counts()?, (0, 0));
     let (mut chunks, _) = reader.stage_chunks([(reserve(&head), [good; 2])])?;
     let pin = chunks.pop().unwrap().publish_prefix(NonZeroUsize::MIN)?;
     assert_eq!(pin.get().rows(), 1);
