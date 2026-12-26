@@ -696,6 +696,16 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_omniasr_audio_checkpoint` imports the Float32 waveform tower from the
+original OmniASR CTC parent. Pass normalized mono `input_values` shaped
+`[batch, 1, samples]` with at least `minimum_samples` valid samples per item.
+The masked variant also takes right-padded binary Int64 `padding_mask` and
+returns the reduced Int32 `attention_mask` alongside `last_hidden_state`.
+`import_omniasr_ctc_checkpoint` uses the same inputs and optional mask but
+returns frame-wise Float32 `logits` from the original CTC head instead of
+hidden states, with the vocabulary size and blank token ID as metadata.
+Waveform normalization and transcript decoding are caller-owned.
+
 `import_fun_asr_nano_encoder_checkpoint` imports the audio tower from the
 original Fun-ASR-Nano parent. Feed Float32 stacked mel `input_features` shaped
 `[batch, frames, feature_width]` and a binary Int64 `input_features_mask`.

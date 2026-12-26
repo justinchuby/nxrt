@@ -32,6 +32,8 @@ mod fun_asr_nano;
 mod learned_decoder;
 #[path = "support/mistral_large4_indexer_native.rs"]
 mod mistral_large4_indexer;
+#[path = "support/omniasr_audio_native.rs"]
+mod omniasr_audio;
 #[path = "support/qwen3_5_native.rs"]
 mod qwen3_5;
 #[path = "support/voxtral_realtime_text_native.rs"]
