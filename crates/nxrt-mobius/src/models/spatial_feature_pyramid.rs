@@ -126,6 +126,39 @@ pub fn build(
     graph.finish()
 }
 
+pub fn build_tracking_features(
+    tower: &TiledPatchTransformer,
+    levels: &[PyramidLevel],
+    width: usize,
+    limits: Limits,
+) -> Result<Graph> {
+    let mut graph = GraphBuilder::new(limits);
+    graph.set_name("spatial_tracking_features");
+    let pixels = tower.input(&mut graph)?;
+    let mut op = graph.ops();
+    let (_, features) = forward_features(&mut op, tower, levels, width, &pixels)?;
+    let [(fine, fine_side), (middle, middle_side), (coarse, side)] =
+        <[_; 3]>::try_from(features).map_err(|_| invalid("tracking needs three feature maps"))?;
+    if side.checked_mul(4) != Some(fine_side) || side.checked_mul(2) != Some(middle_side) {
+        return Err(invalid(
+            "tracking feature maps must have 4x, 2x, and 1x the coarse side",
+        ));
+    }
+    let positions = sine_positions(&mut op, &coarse, [side; 2], width)?;
+    let raster = |op: &mut OpBuilder<'_>, x| {
+        let x = op.reshape_to(x, &[0, 0, -1])?;
+        op.transpose(&x, &[2, 0, 1])
+    };
+    let rows = raster(&mut op, &coarse)?;
+    let positions = raster(&mut op, &positions)?;
+    graph.output("high_res_features.0", &fine)?;
+    graph.output("high_res_features.1", &middle)?;
+    graph.output("image_embeddings", &coarse)?;
+    graph.output("vision_features", &rows)?;
+    graph.output("vision_positions", &positions)?;
+    graph.finish()
+}
+
 pub(super) fn forward(
     op: &mut OpBuilder<'_>,
     tower: &TiledPatchTransformer,
