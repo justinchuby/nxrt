@@ -1,0 +1,175 @@
+//! Independent spatial scales and normalized sine positions over a patch tower.
+
+use super::{absolute_seq2seq::unsqueeze, tiled_patch_transformer::TiledPatchTransformer};
+use crate::{
+    MobiusError, Result,
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    nn::{Activation, read_parameter},
+};
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
+
+pub struct PyramidConvolution {
+    pub weight: Parameter,
+    pub bias: Parameter,
+}
+
+pub enum PyramidScale {
+    Half,
+    Identity,
+    Double(PyramidConvolution),
+    Quadruple(Box<[PyramidConvolution; 2]>),
+}
+
+pub struct PyramidLevel {
+    pub scale: PyramidScale,
+    pub projection: [PyramidConvolution; 2],
+}
+
+fn invalid(message: &str) -> MobiusError {
+    MobiusError::InvalidArgument(format!("spatial feature pyramid: {message}"))
+}
+
+fn dim(n: usize) -> Result<i64> {
+    i64::try_from(n)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| invalid("use nonzero channel and spatial extents within Int64"))
+}
+
+impl PyramidConvolution {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: &Value,
+        transposed: bool,
+        pads: i64,
+    ) -> Result<Value> {
+        let weight = read_parameter(op, &self.weight, DataType::Float32)?;
+        let bias = read_parameter(op, &self.bias, DataType::Float32)?;
+        let (name, stride) = if transposed {
+            ("ConvTranspose", 2)
+        } else {
+            ("Conv", 1)
+        };
+        op.onnx(
+            name,
+            &[x.into(), (&weight).into(), (&bias).into()],
+            &[
+                ("pads", Attribute::Ints(vec![pads; 4])),
+                ("strides", Attribute::Ints(vec![stride; 2])),
+            ],
+        )
+    }
+}
+
+impl PyramidLevel {
+    fn forward(&self, op: &mut OpBuilder<'_>, x: &Value, side: usize) -> Result<(Value, usize)> {
+        let (x, side) = match &self.scale {
+            PyramidScale::Half => {
+                dim(side / 2)?;
+                let x = op.onnx(
+                    "MaxPool",
+                    &[x.into()],
+                    &[
+                        ("kernel_shape", Attribute::Ints(vec![2; 2])),
+                        ("strides", Attribute::Ints(vec![2; 2])),
+                    ],
+                )?;
+                (x, side / 2)
+            }
+            PyramidScale::Identity => (x.clone(), side),
+            PyramidScale::Double(layer) => (layer.forward(op, x, true, 0)?, scaled_side(side, 2)?),
+            PyramidScale::Quadruple(layers) => {
+                let side = scaled_side(side, 4)?;
+                let x = layers[0].forward(op, x, true, 0)?;
+                let x = Activation::GeluErf.forward(op, x)?;
+                (layers[1].forward(op, &x, true, 0)?, side)
+            }
+        };
+        let x = self.projection[0].forward(op, &x, false, 0)?;
+        Ok((self.projection[1].forward(op, &x, false, 1)?, side))
+    }
+}
+
+fn scaled_side(side: usize, factor: usize) -> Result<usize> {
+    let n = side
+        .checked_mul(factor)
+        .ok_or_else(|| invalid("reduce the input image or upsampling scale"))?;
+    dim(n)?;
+    Ok(n)
+}
+
+pub fn build(
+    tower: &TiledPatchTransformer,
+    levels: &[PyramidLevel],
+    width: usize,
+    limits: Limits,
+) -> Result<Graph> {
+    let [_, h, w] = tower.stem.image;
+    let p = tower.stem.patch.get();
+    if h != w || width == 0 || !width.is_multiple_of(4) || levels.is_empty() {
+        return Err(invalid(
+            "use a square image, at least one level, and positive position width divisible by four",
+        ));
+    }
+    let side = h / p;
+    let side_i64 = dim(side)?;
+    let mut graph = GraphBuilder::new(limits);
+    let pixels = tower.input(&mut graph)?;
+    let mut op = graph.ops();
+    let hidden = tower.forward(&mut op, &pixels)?;
+    let spatial = op.transpose(&hidden, &[0, 2, 1])?;
+    let spatial = op.reshape_to(&spatial, &[0, 0, side_i64, side_i64])?;
+    graph.output("last_hidden_state", &hidden)?;
+    for (i, level) in levels.iter().enumerate() {
+        let (feature, position) = graph.ops().with_scope(format!("pyramid/{i}"), |op| {
+            let (feature, side) = level.forward(op, &spatial, side)?;
+            let position = positions(op, &feature, side, width)?;
+            Ok((feature, position))
+        })?;
+        graph.output(&format!("fpn_hidden_states.{i}"), &feature)?;
+        graph.output(&format!("fpn_position_encoding.{i}"), &position)?;
+    }
+    graph.finish()
+}
+
+fn positions(op: &mut OpBuilder<'_>, feature: &Value, side: usize, width: usize) -> Result<Value> {
+    let half = width / 2;
+    let bytes = half
+        .checked_mul(side)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| {
+            invalid("reduce positional width or spatial scale to fit the inline budget")
+        })?;
+    op.check_inline_budget(bytes)?;
+    let mut table = Vec::with_capacity(bytes);
+    for c in 0..half {
+        let scale = 10_000_f32.powf((2 * (c / 2)) as f32 / half as f32);
+        for i in 0..side {
+            let phase = ((i + 1) as f32 / (side as f32 + 1e-6)) * std::f32::consts::TAU / scale;
+            let position = if c.is_multiple_of(2) {
+                phase.sin()
+            } else {
+                phase.cos()
+            };
+            table.extend(position.to_le_bytes());
+        }
+    }
+    let axis = op.constant(&TensorData::from_raw(
+        DataType::Float32,
+        vec![half, side],
+        table,
+    ))?;
+    let y = unsqueeze(op, &axis, &[2])?;
+    let x = unsqueeze(op, &axis, &[1])?;
+    let dims = [dim(half)?, dim(side)?, dim(side)?];
+    let y = op.onnx("Expand", &[(&y).into(), Input::Ints(&dims)], &[])?;
+    let x = op.onnx("Expand", &[(&x).into(), Input::Ints(&dims)], &[])?;
+    let pos = op.onnx(
+        "Concat",
+        &[(&y).into(), (&x).into()],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    let shape = op.unary("Shape", feature)?;
+    op.onnx("Expand", &[(&pos).into(), (&shape).into()], &[])
+}
