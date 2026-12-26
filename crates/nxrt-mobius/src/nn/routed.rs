@@ -5,7 +5,64 @@ use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
 };
-use nxrt_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType, Graph};
+
+/// Corrected routing ranks sigmoid scores plus bias but mixes using unbiased scores.
+pub fn build_corrected_sigmoid_router(
+    router: Linear,
+    correction: Parameter,
+    selected: usize,
+    scale: f32,
+    epsilon: f32,
+    dtype: DataType,
+    limits: crate::builder::Limits,
+) -> Result<Graph> {
+    if router.dtype != DataType::Float32
+        || !(1..=router.output_width()).contains(&selected)
+        || correction.binding().logical_shape != [router.output_width()]
+        || !scale.is_finite()
+        || scale <= 0.
+        || !epsilon.is_finite()
+        || epsilon <= 0.
+        || !matches!(dtype, DataType::BFloat16 | DataType::Float32)
+    {
+        return Err(invalid(
+            "corrected sigmoid routing requires a Float32 router, one correction per expert, valid top-k and positive finite scale and epsilon",
+        ));
+    }
+    let k = i64::try_from(selected).map_err(|_| invalid("router top-k must fit Int64"))?;
+    let mut graph = crate::builder::GraphBuilder::new(limits);
+    let batch = graph.symbol("batch")?;
+    let tokens = graph.symbol("tokens")?;
+    let x = graph.input(
+        "hidden_states",
+        dtype,
+        vec![batch, tokens, router.input_width().into()],
+    )?;
+    let op = &mut graph.ops();
+    let x = op.cast(&x, DataType::Float32)?;
+    let logits = router.forward(op, x)?;
+    let prob = op.unary("Sigmoid", &logits)?;
+    let bias = read_parameter(op, &correction, DataType::Float32)?;
+    let scores = op.add(&prob, &bias)?;
+    let [_, ids] = topk_descending(op, &scores, k)?;
+    let weights = op.onnx(
+        "GatherElements",
+        &[(&prob).into(), (&ids).into()],
+        &[("axis", Attribute::Int(-1))],
+    )?;
+    let sum = op.onnx(
+        "ReduceSum",
+        &[(&weights).into(), Input::Ints(&[-1])],
+        &[("keepdims", Attribute::Int(1))],
+    )?;
+    let denominator = op.onnx("Add", &[(&sum).into(), epsilon.into()], &[])?;
+    let weights = op.div(&weights, &denominator)?;
+    let weights = op.onnx("Mul", &[(&weights).into(), scale.into()], &[])?;
+    graph.output("selected_experts", &ids)?;
+    graph.output("routing_weights", &weights)?;
+    graph.finish()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum SelectedNormalization {
