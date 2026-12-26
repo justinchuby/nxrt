@@ -720,6 +720,11 @@ downsampler. Feed already prepared Float32 `memory_masks` shaped
 `[batch, 1, height, width]`; the graph returns spatial `mask_features` after
 the learned strided stages and channel projection. It does not resize,
 normalize logits into mask values, or update the temporal memory bank.
+`import_sam3_tracker_memory_encoder_checkpoint` also takes Float32
+`vision_features` on the configured coarsest grid. It fuses the projected
+image and mask features with the learned depthwise residual blocks and
+returns NCHW `memory_features` and `memory_positions`. Occlusion handling,
+memory storage conversion, and temporal updates are outside this stage.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

@@ -6,6 +6,7 @@ use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_guided_masks_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
+use onnx_transformers_importer::import_sam3_tracker_memory_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_memory_mask_checkpoint;
 use onnx_transformers_importer::{
     Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
@@ -1632,6 +1633,149 @@ fn sam3_tracker_video_memory_mask_projects_padded_rectangular_masks() {
     assert!(
         error.to_string().contains("not an exact power"),
         "{error:#}"
+    );
+}
+
+#[test]
+fn sam3_tracker_video_memory_encoder_fuses_mask_and_image_with_rectangular_positions() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"sam3_tracker_video", "architectures":["Sam3TrackerVideoModel"],
+        "vision_config":{"backbone_feature_sizes":[[2,3]]},
+        "mask_downsampler_embed_dim":2, "mask_downsampler_total_stride":2,
+        "mask_downsampler_hidden_act":"relu",
+        "memory_encoder_hidden_size":2, "memory_encoder_output_channels":4,
+        "memory_fuser_num_layers":1, "memory_fuser_embed_dim":2,
+        "memory_fuser_kernel_size":3, "memory_fuser_padding":1,
+        "memory_fuser_intermediate_dim":1, "memory_fuser_hidden_act":"relu"
+    });
+    let mut tensors = Vec::new();
+    let mut add = |name: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: format!("memory_encoder.{name}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    let mut mask_kernel = [0.; 36];
+    mask_kernel[4] = 1.;
+    mask_kernel[13] = -1.;
+    let mut depthwise = [0.; 18];
+    depthwise[4] = 1.;
+    depthwise[13] = 2.;
+    for (name, shape, data) in [
+        (
+            "mask_downsampler.layers.0.conv.weight",
+            &[4, 1, 3, 3][..],
+            &mask_kernel[..],
+        ),
+        ("mask_downsampler.layers.0.conv.bias", &[4], &[0.; 4]),
+        (
+            "mask_downsampler.layers.0.layer_norm.weight",
+            &[4],
+            &[1.; 4],
+        ),
+        ("mask_downsampler.layers.0.layer_norm.bias", &[4], &[0.; 4]),
+        (
+            "mask_downsampler.final_conv.weight",
+            &[2, 4, 1, 1],
+            &[1., 0., 0., 0., 0., 0., 0., 0.],
+        ),
+        ("mask_downsampler.final_conv.bias", &[2], &[1., -1.]),
+        (
+            "feature_projection.weight",
+            &[2, 2, 1, 1],
+            &[1., 0., 0., 1.],
+        ),
+        ("feature_projection.bias", &[2], &[0.; 2]),
+        (
+            "memory_fuser.layers.0.depthwise_conv.weight",
+            &[2, 1, 3, 3],
+            &depthwise,
+        ),
+        ("memory_fuser.layers.0.depthwise_conv.bias", &[2], &[0.; 2]),
+        ("memory_fuser.layers.0.layer_norm.weight", &[2], &[1.; 2]),
+        ("memory_fuser.layers.0.layer_norm.bias", &[2], &[0.; 2]),
+        (
+            "memory_fuser.layers.0.pointwise_conv1.weight",
+            &[1, 2],
+            &[1., 0.],
+        ),
+        ("memory_fuser.layers.0.pointwise_conv1.bias", &[1], &[0.]),
+        (
+            "memory_fuser.layers.0.pointwise_conv2.weight",
+            &[2, 1],
+            &[2., 3.],
+        ),
+        ("memory_fuser.layers.0.pointwise_conv2.bias", &[2], &[0.; 2]),
+        ("memory_fuser.layers.0.scale", &[2], &[0.5, -0.25]),
+        (
+            "projection.weight",
+            &[4, 2, 1, 1],
+            &[1., 0., 0., 1., 1., 1., 0., 0.],
+        ),
+        ("projection.bias", &[4], &[0., 0., 0., 0.25]),
+    ] {
+        add(name, shape, data);
+    }
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_tracker_memory_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!((m.grid, m.mask_shape, m.width), ([2, 3], [4, 6], 4));
+    let mask = (0..24)
+        .map(|i| (i as f32 - 10.) * 0.001)
+        .collect::<Vec<_>>();
+    let vision = [1., -3., 1., -4., 1., -5., 2., 0., -1., 0., 1., 2.];
+    let output = session(m.graph, m.weights, "none")
+        .run(&[
+            (
+                "vision_features",
+                &Tensor::from_f32(&[1, 2, 2, 3], &vision).unwrap(),
+            ),
+            (
+                "memory_masks",
+                &Tensor::from_f32(&[1, 1, 4, 6], &mask).unwrap(),
+            ),
+        ])
+        .unwrap();
+    assert_eq!(output[0].shape, [1, 4, 2, 3]);
+    assert_eq!(output[1].shape, [1, 4, 2, 3]);
+    let mut expected = [0.; 24];
+    let mut positions = [0.; 24];
+    for p in 0..6 {
+        let y = p / 3;
+        let x = p % 3;
+        let m = mask[y * 12 + x * 2];
+        let m = (m / (0.5 * m * m + 1e-6).sqrt()).max(0.);
+        let [a, b] = [vision[p] + 1. + m, vision[p + 6] - 1.];
+        let d = (a - 2. * b) * 0.5;
+        let update = (d / (d * d + 1e-6).sqrt()).max(0.);
+        expected[p] = a + update;
+        expected[p + 6] = b - 0.75 * update;
+        expected[p + 12] = expected[p] + expected[p + 6];
+        expected[p + 18] = 0.25;
+        let y = (y + 1) as f32 / (2. + 1e-6) * std::f32::consts::TAU;
+        let x = (x + 1) as f32 / (3. + 1e-6) * std::f32::consts::TAU;
+        positions[p] = y.sin();
+        positions[p + 6] = y.cos();
+        positions[p + 12] = x.sin();
+        positions[p + 18] = x.cos();
+    }
+    near(
+        &output[0].to_vec_f32(),
+        &expected,
+        "tracker video spatial memory",
+    );
+    near(
+        &output[1].to_vec_f32(),
+        &positions,
+        "tracker video y/x sine positions",
     );
 }
 

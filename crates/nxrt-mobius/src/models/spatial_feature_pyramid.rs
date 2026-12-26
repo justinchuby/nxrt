@@ -139,7 +139,7 @@ pub(super) fn forward(
         .enumerate()
         .map(|(i, (feature, side))| {
             let position = op.with_scope(format!("pyramid/{i}/positions"), |op| {
-                positions(op, &feature, side, width)
+                sine_positions(op, &feature, [side; 2], width)
             })?;
             Ok((feature, position))
         })
@@ -179,8 +179,39 @@ pub(super) fn forward_features(
     Ok((hidden, pyramid))
 }
 
-fn positions(op: &mut OpBuilder<'_>, feature: &Value, side: usize, width: usize) -> Result<Value> {
-    let half = width / 2;
+pub(super) fn sine_positions(
+    op: &mut OpBuilder<'_>,
+    feature: &Value,
+    [height, width]: [usize; 2],
+    channels: usize,
+) -> Result<Value> {
+    if channels == 0 || !channels.is_multiple_of(4) {
+        return Err(invalid(
+            "use a positive sine position width divisible by four",
+        ));
+    }
+    let half = channels / 2;
+    let y_axis = sine_axis(op, height, half)?;
+    let x_axis = if height == width {
+        y_axis.clone()
+    } else {
+        sine_axis(op, width, half)?
+    };
+    let y = unsqueeze(op, &y_axis, &[2])?;
+    let x = unsqueeze(op, &x_axis, &[1])?;
+    let dims = [dim(half)?, dim(height)?, dim(width)?];
+    let y = op.onnx("Expand", &[(&y).into(), Input::Ints(&dims)], &[])?;
+    let x = op.onnx("Expand", &[(&x).into(), Input::Ints(&dims)], &[])?;
+    let pos = op.onnx(
+        "Concat",
+        &[(&y).into(), (&x).into()],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    let shape = op.unary("Shape", feature)?;
+    op.onnx("Expand", &[(&pos).into(), (&shape).into()], &[])
+}
+
+fn sine_axis(op: &mut OpBuilder<'_>, side: usize, half: usize) -> Result<Value> {
     let bytes = half
         .checked_mul(side)
         .and_then(|n| n.checked_mul(4))
@@ -201,21 +232,9 @@ fn positions(op: &mut OpBuilder<'_>, feature: &Value, side: usize, width: usize)
             table.extend(position.to_le_bytes());
         }
     }
-    let axis = op.constant(&TensorData::from_raw(
+    op.constant(&TensorData::from_raw(
         DataType::Float32,
         vec![half, side],
         table,
-    ))?;
-    let y = unsqueeze(op, &axis, &[2])?;
-    let x = unsqueeze(op, &axis, &[1])?;
-    let dims = [dim(half)?, dim(side)?, dim(side)?];
-    let y = op.onnx("Expand", &[(&y).into(), Input::Ints(&dims)], &[])?;
-    let x = op.onnx("Expand", &[(&x).into(), Input::Ints(&dims)], &[])?;
-    let pos = op.onnx(
-        "Concat",
-        &[(&y).into(), (&x).into()],
-        &[("axis", Attribute::Int(0))],
-    )?;
-    let shape = op.unary("Shape", feature)?;
-    op.onnx("Expand", &[(&pos).into(), (&shape).into()], &[])
+    ))
 }
