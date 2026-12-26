@@ -21,6 +21,7 @@ pub mod conformer_convolution;
 pub mod conformer_encoder;
 pub mod conv_norm;
 pub mod convnext;
+pub mod coupled_region_encoder;
 pub mod dac;
 pub mod decision;
 pub mod delay_conditioned_decoder;

@@ -1,5 +1,152 @@
 use super::*;
-use onnx_transformers_importer::import_lxmert_region_embeddings_checkpoint;
+use onnx_transformers_importer::{
+    import_lxmert_encoder_checkpoint, import_lxmert_region_embeddings_checkpoint,
+};
+
+#[test]
+fn lxmert_encoder_crosses_both_original_streams_with_distinct_key_masks() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"lxmert","hidden_size":3,"visual_feat_dim":3,"visual_pos_dim":3,
+        "vocab_size":3,"max_position_embeddings":4,"type_vocab_size":1,
+        "num_attention_heads":1,"intermediate_size":3,"l_layers":0,"r_layers":0,"x_layers":1
+    });
+    let words = [[1f32, -1., 0.], [0., 1., -1.], [-1., 0., 1.]];
+    let identity = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+    let zeros = [0.; 9];
+    let mut tensors = Vec::new();
+    let mut emit = |key: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: format!("lxmert.{key}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    emit(
+        "embeddings.word_embeddings.weight",
+        &[3, 3],
+        words.as_flattened(),
+    );
+    emit("embeddings.position_embeddings.weight", &[4, 3], &[0.; 12]);
+    emit("embeddings.token_type_embeddings.weight", &[1, 3], &[0.; 3]);
+    for (base, matrix) in [
+        ("encoder.visn_fc.visn_fc", &identity),
+        ("encoder.visn_fc.box_fc", &identity),
+        ("pooler.dense", &identity),
+    ] {
+        emit(&format!("{base}.weight"), &[3, 3], matrix);
+        emit(&format!("{base}.bias"), &[3], &[0.; 3]);
+    }
+    for base in [
+        "embeddings.LayerNorm",
+        "encoder.visn_fc.visn_layer_norm",
+        "encoder.visn_fc.box_layer_norm",
+    ] {
+        emit(&format!("{base}.weight"), &[3], &[1.; 3]);
+        emit(&format!("{base}.bias"), &[3], &[0.; 3]);
+    }
+    let prefix = "encoder.x_layers.0";
+    for (name, qkv, cross) in [
+        ("visual_attention", "att", true),
+        ("lang_self_att", "self", false),
+        ("visn_self_att", "self", false),
+    ] {
+        for (role, matrix) in [
+            (format!("{qkv}.query"), &zeros),
+            (format!("{qkv}.key"), &zeros),
+            (format!("{qkv}.value"), &identity),
+            (
+                "output.dense".into(),
+                if cross { &identity } else { &zeros },
+            ),
+        ] {
+            let stem = format!("{prefix}.{name}.{role}");
+            emit(&format!("{stem}.weight"), &[3, 3], matrix);
+            emit(&format!("{stem}.bias"), &[3], &[0.; 3]);
+        }
+        emit(
+            &format!("{prefix}.{name}.output.LayerNorm.weight"),
+            &[3],
+            &[1.; 3],
+        );
+        emit(
+            &format!("{prefix}.{name}.output.LayerNorm.bias"),
+            &[3],
+            &[0.; 3],
+        );
+    }
+    for stream in ["lang", "visn"] {
+        for component in ["inter", "output"] {
+            let stem = format!("{prefix}.{stream}_{component}.dense");
+            emit(&format!("{stem}.weight"), &[3, 3], &zeros);
+            emit(&format!("{stem}.bias"), &[3], &[0.; 3]);
+        }
+        emit(
+            &format!("{prefix}.{stream}_output.LayerNorm.weight"),
+            &[3],
+            &[1.; 3],
+        );
+        emit(
+            &format!("{prefix}.{stream}_output.LayerNorm.bias"),
+            &[3],
+            &[0.; 3],
+        );
+    }
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let model = import_lxmert_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let norm = |v: [f32; 3]| {
+        let m = v.iter().sum::<f32>() / 3.;
+        let d = (v.iter().map(|a| (a - m).powi(2)).sum::<f32>() / 3. + 1e-12).sqrt();
+        v.map(|a| (a - m) / d)
+    };
+    let text = [norm(words[0]), norm(words[1])];
+    let image = [norm(words[2]), norm(words[0]), norm(words[1])];
+    let average = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|i| (a[i] + b[i]) * 0.5);
+    let cross = |a: [f32; 3], b: [f32; 3]| norm(norm(norm(std::array::from_fn(|i| a[i] + b[i]))));
+    let expected_text = [image[0], image[1]].map(|ctx| text.map(|x| cross(x, ctx)));
+    let expected_vision =
+        [average(text[0], text[1]), text[1]].map(|ctx| image.map(|x| cross(x, ctx)));
+    let expected_pool = expected_text.map(|rows| rows[0].map(f32::tanh));
+    let ids = Tensor::from_i64(&[2, 2], &[0, 1, 0, 1]).unwrap();
+    let tt = Tensor::from_i64(&[2, 2], &[0; 4]).unwrap();
+    let tm = Tensor::from_i64(&[2, 2], &[0, 0, 0, 1]).unwrap();
+    let vm = Tensor::from_i64(&[2, 3], &[1, 0, 0, 0, 1, 0]).unwrap();
+    let v = [words[2], words[0], words[1]].concat().repeat(2);
+    let feats = Tensor::from_f32(&[2, 3, 3], &v).unwrap();
+    let out = session(model.graph, model.weights, "none")
+        .run(&[
+            ("input_ids", &ids),
+            ("token_type_ids", &tt),
+            ("attention_mask", &tm),
+            ("visual_feats", &feats),
+            ("visual_pos", &feats),
+            ("visual_attention_mask", &vm),
+        ])
+        .unwrap();
+    for (actual, shape, expected) in [
+        (
+            &out[0],
+            vec![2, 2, 3],
+            expected_text.as_flattened().as_flattened(),
+        ),
+        (
+            &out[1],
+            vec![2, 3, 3],
+            expected_vision.as_flattened().as_flattened(),
+        ),
+        (&out[2], vec![2, 3], expected_pool.as_flattened()),
+    ] {
+        assert_eq!(actual.shape, shape);
+        near(&actual.to_vec_f32(), expected, "LXMERT coupled output");
+    }
+}
 
 #[test]
 fn lxmert_region_embeddings_average_independent_affine_norms() {
