@@ -88,6 +88,7 @@ pub mod lfm3;
 pub mod nemochonk;
 mod proposal_facts;
 pub mod rwkv;
+pub mod rwkv_v4;
 pub mod sequential_hybrid;
 pub mod waveform_transformer_encoder;
 pub mod wavtokenizer;

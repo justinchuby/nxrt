@@ -688,6 +688,12 @@ image dimensions. It returns raw `character_logits`, `bpe_logits`, and
 `output_a3_attentions=true`, the graph also outputs the corresponding
 attention maps over the CLS and patch rows. Text decoding is caller-side.
 
+`import_rwkv4_step_checkpoint` imports the original Float32 `RwkvForCausalLM`
+as a one-token step with explicit recurrent feedback. Feed `input_ids` of
+shape `[1, 1]`, initialize the first state from the returned binding
+metadata, and feed each successor to the next step. This route does not
+perform multi-token prefill in a single invocation.
+
 ## Multimodal connectors
 
 `import_image_feature_checkpoint` accepts standalone Float32
