@@ -2,10 +2,60 @@
 //! cannot prove that the length belongs to the version being read.
 use super::*;
 
+#[derive(Debug, Clone, Copy)]
+pub(in crate::state) struct KeyBias {
+    pub scale: ValueId,
+    pub visible: Option<ValueId>,
+}
+
+/// Only negative infinity excludes a key. A finite sentinel contributes
+/// to the softmax, including when every key takes the false branch.
+pub(in crate::state) fn per_key(g: &Graph, mask: ValueId, state: KvSource) -> Option<KeyBias> {
+    let Some(select) = node(g, mask, "Where") else {
+        return Some(KeyBias {
+            scale: linear(g, mask, state)?,
+            visible: None,
+        });
+    };
+    let [Some(keep), Some(bias), Some(hidden)] = select.inputs() else {
+        return None;
+    };
+    let WeightRef::Inline(neg) = immutable(g, *hidden)? else {
+        return None;
+    };
+    if !select.attributes.is_empty()
+        || neg.dtype != DataType::Float32
+        || !neg.dims.is_empty()
+        || neg.data.as_slice() != f32::NEG_INFINITY.to_le_bytes()
+        || g.value(*keep).tensor_dtype()? != DataType::Bool
+    {
+        return None;
+    }
+    let scale = linear(g, *bias, state)?;
+    // The key axes are checked independently against the observed version.
+    // Only the slope count can widen the visibility's other axes.
+    let [batch, heads, rows, _] = g.value(*keep).tensor_shape()?[..] else {
+        return None;
+    };
+    let slopes = g.value(*bias).tensor_shape()?[1];
+    let h = if slopes.as_static() == Some(1) {
+        heads
+    } else {
+        slopes
+    };
+    let [b, qh, u, _] = g.value(mask).tensor_shape()?[..] else {
+        return None;
+    };
+    ([b, qh, u] == [batch, h, rows]).then_some(KeyBias {
+        scale,
+        visible: Some(*keep),
+    })
+}
+
 /// Prove [1,H,1,L] from a broadcast parameter and Range(0,L,1).
 /// Return the parameter ID so a row provider can opt into this exact rule.
 /// The tensor fallback retains the arithmetic and original parameter.
-pub(in crate::state) fn per_key(g: &Graph, mask: ValueId, state: KvSource) -> Option<ValueId> {
+fn linear(g: &Graph, mask: ValueId, state: KvSource) -> Option<ValueId> {
     let mul = node(g, mask, "Mul")?;
     let [Some(indices), Some(scale)] = mul.inputs() else {
         return None;

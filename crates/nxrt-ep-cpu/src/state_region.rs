@@ -73,10 +73,13 @@ impl StateKernel<KvRowRegion> for RowAttention {
             let scale = reader.options.scale.unwrap_or(default_scale);
             // Decode contiguous padding once per reader. A mask with
             // holes still filters the bounded interval in logical order.
-            let span = match reader.score {
-                KvScore::Mask(KvRowMask::Boolean([1, 1, 1, _], visible)) => {
-                    crate::kernels::attention::boolean_span(visible)
-                }
+            let visibility = match reader.score {
+                KvScore::Mask(KvRowMask::Boolean(shape, data)) => Some((shape, data)),
+                KvScore::Linear { visible, .. } => visible,
+                KvScore::Plain | KvScore::Mask(KvRowMask::Additive(..)) => None,
+            };
+            let span = match visibility {
+                Some(([1, 1, 1, _], visible)) => crate::kernels::attention::boolean_span(visible),
                 _ => None,
             };
             let (first, last) = span.unwrap_or((0, end));
@@ -116,11 +119,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     log_normalizer: normalizers.as_mut().map(|v| &mut v[index]),
                 };
                 let keys = lo..hi;
-                match reader.score {
-                    KvScore::Mask(KvRowMask::Boolean(shape, data)) if span.is_none() => {
-                        let row = &data[range(shape)];
-                        read.attend(keys.filter(|&i| row[i] == 1), None, &mut scores)?;
-                    }
+                let bias = match reader.score {
                     KvScore::Mask(KvRowMask::Additive(shape, data)) => {
                         let row = &data[range(shape)];
                         // Skip hidden K/V and use the empty-row rule if all keys are hidden.
@@ -129,14 +128,20 @@ impl StateKernel<KvRowRegion> for RowAttention {
                             Some(ScoreBias::Additive(row)),
                             &mut scores,
                         )?;
+                        continue;
                     }
-                    KvScore::Linear(slopes) => {
-                        let slope = slopes[if slopes.len() == 1 { 0 } else { head }];
-                        read.attend(keys, Some(ScoreBias::Linear(slope)), &mut scores)?;
-                    }
-                    KvScore::Plain | KvScore::Mask(KvRowMask::Boolean(..)) => {
-                        read.attend(keys, None, &mut scores)?
-                    }
+                    KvScore::Linear { slopes, .. } => Some(ScoreBias::Linear(
+                        slopes[if slopes.len() == 1 { 0 } else { head }],
+                    )),
+                    KvScore::Plain | KvScore::Mask(KvRowMask::Boolean(..)) => None,
+                };
+                if let Some((shape, data)) = visibility
+                    && span.is_none()
+                {
+                    let row = &data[range(shape)];
+                    read.attend(keys.filter(|&i| row[i] == 1), bias, &mut scores)?;
+                } else {
+                    read.attend(keys, bias, &mut scores)?;
                 }
             }
             outputs.push(output);

@@ -46,8 +46,11 @@ The graph derives causal visibility
 from the history length independently of rotary position IDs. Each local
 layer additionally bounds the keys it reads. Both kinds of layer preserve
 the full history. Per-layer scale and softcap
-travel with the read. Append-order ALiBi requires unpadded input and uses a per-head bias broadcast
-across queries. The [MPT](tests/support/mpt_native.rs),
+travel with the read. Append-order ALiBi combines key padding with a per-head
+bias broadcast across queries. The key index counts physical appends.
+Leading padding shifts all visible terms by a constant per head. Internal
+holes retain their distance, so this profile does not model a cumulative
+count of visible tokens. The [MPT](tests/support/mpt_native.rs),
 [Falcon](tests/support/falcon_native.rs) and [BLOOM](tests/support/bloom_native.rs)
 tests compare branched native execution with independent scalar evaluation.
 Use `import_checkpoint` for other score policies or

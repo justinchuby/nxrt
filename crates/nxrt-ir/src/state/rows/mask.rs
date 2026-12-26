@@ -68,6 +68,8 @@ pub enum KvScoreKind {
     Additive,
     /// Chronological key index times the query head's slope after capping.
     Linear,
+    /// Linear bias restricted by a broadcast Boolean visibility operand.
+    MaskedLinear,
 }
 
 /// Checked score operand. A linear term uses one slope or one per query head.
@@ -75,13 +77,22 @@ pub enum KvScoreKind {
 pub enum KvScore<'a> {
     Plain,
     Mask(KvRowMask<'a>),
-    Linear(&'a [f32]),
+    Linear {
+        slopes: &'a [f32],
+        visible: Option<([usize; 4], &'a [u8])>,
+    },
 }
 
 pub(super) enum ScoreSource {
     Plain,
-    Mask { name: String, kind: KvScoreKind },
-    Linear(Box<[f32]>),
+    Mask {
+        name: String,
+        kind: KvScoreKind,
+    },
+    Linear {
+        slopes: Box<[f32]>,
+        visible: Option<String>,
+    },
 }
 
 impl ScoreSource {
@@ -89,7 +100,18 @@ impl ScoreSource {
         match self {
             Self::Plain => None,
             Self::Mask { kind, .. } => Some(*kind),
-            Self::Linear(_) => Some(KvScoreKind::Linear),
+            Self::Linear { visible: None, .. } => Some(KvScoreKind::Linear),
+            Self::Linear {
+                visible: Some(_), ..
+            } => Some(KvScoreKind::MaskedLinear),
+        }
+    }
+
+    pub(super) fn input(&self) -> Option<&str> {
+        match self {
+            Self::Mask { name, .. } => Some(name),
+            Self::Linear { visible, .. } => visible.as_deref(),
+            Self::Plain => None,
         }
     }
 
@@ -103,7 +125,7 @@ impl ScoreSource {
         let Some(id) = mask else {
             return Some(Self::Plain);
         };
-        let Some(scale) = plan.key_scale(id) else {
+        let Some(bias) = plan.key_bias(id) else {
             if !inputs.contains(&id) {
                 return None;
             }
@@ -123,7 +145,7 @@ impl ScoreSource {
         };
         // Only immutable inline parameters are available to this profile.
         // Mapped and converted weights keep their tensor path.
-        let crate::WeightRef::Inline(w) = g.initializer(scale)? else {
+        let crate::WeightRef::Inline(w) = g.initializer(bias.scale)? else {
             return None;
         };
         let [1, count, 1, 1] = w.dims[..] else {
@@ -133,9 +155,14 @@ impl ScoreSource {
             return None;
         }
         let values = crate::read_vec_le::<f32>(&w.data).ok()?;
-        values
-            .iter()
-            .all(|x| x.is_finite())
-            .then(|| Self::Linear(values.into_boxed_slice()))
+        let visible = match bias.visible {
+            Some(id) if inputs.contains(&id) => Some(g.value(id).name.clone()?),
+            Some(_) => return None,
+            None => None,
+        };
+        values.iter().all(|x| x.is_finite()).then(|| Self::Linear {
+            slopes: values.into_boxed_slice(),
+            visible,
+        })
     }
 }

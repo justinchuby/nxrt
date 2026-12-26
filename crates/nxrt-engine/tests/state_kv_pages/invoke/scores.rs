@@ -292,6 +292,18 @@ fn compare(dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
 
 #[test]
 fn per_head_bias_uses_the_live_version_after_reload_and_projection() -> anyhow::Result<()> {
+    compare_linear(None)
+}
+
+#[test]
+fn chronological_bias_keeps_original_indices_across_padding_and_holes() -> anyhow::Result<()> {
+    for shape in [[1, 1], [2, 1], [1, 3], [2, 3]] {
+        compare_linear(Some(shape))?;
+    }
+    Ok(())
+}
+
+fn compare_linear(axes: Option<[usize; 2]>) -> anyhow::Result<()> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 16,
         max_inline_bytes: 256,
@@ -303,8 +315,26 @@ fn per_head_bias_uses_the_live_version_after_reload_and_projection() -> anyhow::
         vec![1.into(), 2.into(), 3.into(), 2.into()],
     )?;
     let slopes = [-0.25f32, 0.5];
+    let mask = if let Some([h, u]) = axes {
+        let len = g.symbol("keys")?;
+        Some(if [h, u] == [1, 1] {
+            let visible = g.input("valid", DataType::Int64, vec![1.into(), len])?;
+            g.ops().kv_padding(&visible)?
+        } else {
+            let queries = g.symbol("mask_rows")?;
+            g.input(
+                "valid",
+                DataType::Bool,
+                vec![1.into(), h.into(), queries, len],
+            )?
+        })
+    } else {
+        None
+    };
     let bias = nxrt_mobius::nn::LinearDistanceBias::new(slopes.to_vec())?
         .for_history(&mut g.ops(), &past)?;
+    let bias =
+        nxrt_mobius::nn::PositionMaskValue::restrict_bias(&mut g.ops(), bias, mask.as_ref())?;
     let options = KvAttentionOptions {
         visibility: KvVisibility {
             causal: true,
@@ -318,6 +348,42 @@ fn per_head_bias_uses_the_live_version_after_reload_and_projection() -> anyhow::
     let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
     let counts = StoreCounts::chunks();
     let cap = 8.try_into()?;
+    if axes.is_some() {
+        use nxrt_ir::state::{KvScoreKind, NativeKvInput, NativeStateGraph};
+        let root = NativeKvInput {
+            input: graph.inputs()[0],
+            capacity: cap,
+        };
+        let admitted = NativeStateGraph::new(graph.clone(), &[root]).map_err(anyhow::Error::msg)?;
+        let part = admitted
+            .partition_kv_rows()
+            .expect("linear with visibility");
+        let region = &part.regions[0].0;
+        assert_eq!(region.mask_inputs(), 1);
+        assert_eq!(
+            region.reader_options().next().unwrap().score,
+            Some(KvScoreKind::MaskedLinear)
+        );
+        // A finite value still contributes softmax mass. The source
+        // annotation and the rest of the recipe remain unchanged.
+        let mut finite = graph.clone();
+        let hidden = finite
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Where")
+            .unwrap()
+            .inputs()[2]
+            .unwrap();
+        finite.set_initializer(
+            hidden,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![],
+                (-1e4f32).to_le_bytes().to_vec(),
+            ))),
+        );
+        assert!(NativeStateGraph::new(finite, &[root]).is_err());
+    }
     let owner = KvOwner::with_store(cap, counts.observe(pool(8)?));
     let query = Tensor::zeros(DataType::Float32, vec![1, 2, 3, 2])?;
     for (paged, mut s) in [
@@ -335,7 +401,31 @@ fn per_head_bias_uses_the_live_version_after_reload_and_projection() -> anyhow::
                     Tensor::from_f32(&shape, &values)?,
                 ],
             )?;
-            let out = s.invoke(&[("q", &query)], &[("kv_tensor_0", &history)])?;
+            let keep = |row: usize, j: usize| match axes {
+                None => true,
+                Some([1, 1]) => j == 1 || j >= 3,
+                Some(_) => row != 0 && !(row + j).is_multiple_of(3),
+            };
+            let mut feeds = vec![("q", &query)];
+            let mask;
+            if let Some([h, u]) = axes {
+                mask = if [h, u] == [1, 1] {
+                    Tensor::from_i64(
+                        &[1, len],
+                        &(0..len).map(|j| i64::from(keep(0, j))).collect::<Vec<_>>(),
+                    )?
+                } else {
+                    Tensor::from_raw(
+                        DataType::Bool,
+                        vec![1, h, u, len],
+                        &(0..h * u * len)
+                            .map(|i| u8::from(keep(i / len, i % len)))
+                            .collect::<Vec<_>>(),
+                    )?
+                };
+                feeds.push(("valid", &mask));
+            }
+            let out = s.invoke(&feeds, &[("kv_tensor_0", &history)])?;
             assert_eq!(s.has_tensor_projection(), !paged);
             let y = out.tensor("y")?;
             assert_eq!(y.shape, [1, 2, 3, 2]);
@@ -343,12 +433,17 @@ fn per_head_bias_uses_the_live_version_after_reload_and_projection() -> anyhow::
                 let pos = len - 3 + i % 3;
                 let mut sum = 0.;
                 let mut norm = 0.;
-                for key in 0..=pos {
+                let row = axes.map_or(0, |[h, u]| (i / 3 % h) * u + (i % 3 % u));
+                for key in (0..=pos).filter(|&j| keep(row, j)) {
                     let weight = (-slopes[i / 3] * (pos - key) as f32).exp();
                     sum += key as f32 * weight;
                     norm += weight;
                 }
-                assert!((pair[0] - sum / norm).abs() < 2e-5 && (pair[1] - 1.).abs() < 2e-5);
+                if norm == 0. {
+                    assert_eq!(pair, [0., 0.]);
+                } else {
+                    assert!((pair[0] - sum / norm).abs() < 2e-5 && (pair[1] - 1.).abs() < 2e-5);
+                }
             }
         }
     }
