@@ -20,6 +20,7 @@ pub mod conv_norm;
 pub mod convnext;
 pub mod dac;
 pub mod decision;
+pub mod delay_conditioned_decoder;
 pub mod dense;
 pub mod depthformer;
 pub mod dflash2;

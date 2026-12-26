@@ -851,6 +851,14 @@ Start the offset at zero and advance it by `audio_tokens * downsample_factor`
 encoder frames each call. Replay both convolution histories and all layer KV
 successors. `audio_embeds` is `[1, audio_tokens, text_width]`; the component
 does not perform waveform preprocessing or run the text decoder.
+`import_voxtral_realtime_text_checkpoint` imports the separate tied text
+decoder. For each unpadded chunk, feed Int64 `input_ids` and chronological
+`position_ids` shaped `[1, tokens]`, plus checkpoint-dtype `audio_embeds`
+shaped `[1, tokens, text_width]` in the same order. Use zero rows only where
+no acoustic conditioning is desired. Pass the same Int64 scalar
+`num_delay_tokens` across the request. Initialize each text KV port with zero
+sequence length, then replay its bounded successor. The graph returns
+checkpoint-dtype `logits` for every token in the chunk.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as
