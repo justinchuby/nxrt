@@ -45,11 +45,45 @@ pub fn import_sam3_prompt_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedSam3Prompt> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let text = bind_sam3_prompt(&bytes, &source)?;
+    let graph = text
+        .sequence
+        .build_causal_projected_text(&text.stack, &text.projector, options.graph_limits)
+        .context("build the SAM3 per-token prompt projection")?;
+    let (artifact, weights) = bind_component(
+        "sam3_prompt",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    let max_sequence_length = options
+        .context_limit
+        .map_or(text.positions, |limit| limit.get().min(text.positions));
+    Ok(ImportedSam3Prompt {
+        graph: artifact.into_parts().0,
+        weights,
+        max_sequence_length,
+        vocab_size: text.vocab,
+        projection_width: text.projection_width,
+    })
+}
+
+pub(crate) struct Sam3Text {
+    pub sequence: AbsoluteSequence,
+    pub stack: EncoderStack,
+    pub projector: LinearWeights,
+    pub positions: usize,
+    pub vocab: usize,
+    pub projection_width: usize,
+}
+
+pub(crate) fn bind_sam3_prompt(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<Sam3Text> {
     ensure!(
-        checkpoint_identity(&bytes)?.model_type == "sam3",
+        checkpoint_identity(bytes)?.model_type == "sam3",
         "SAM3 prompt projection requires the full Sam3Model checkpoint"
     );
-    let config: Sam3PromptConfig = serde_json::from_slice(&bytes)
+    let config: Sam3PromptConfig = serde_json::from_slice(bytes)
         .context("read the SAM3 CLIP text and detector projection configuration")?;
     ensure!(
         config
@@ -69,8 +103,7 @@ pub fn import_sam3_prompt_checkpoint(
         projection_width > 0 && i64::try_from(projection_width).is_ok(),
         "SAM3 DETR hidden_size={projection_width} must be a positive ONNX Int64 dimension"
     );
-    let source = open_checkpoint_weights(directory, admission.clone())?;
-    let (stack, mut roles) = profile.backbone.bind(&source, "text_encoder.text_model.")?;
+    let (stack, mut roles) = profile.backbone.bind(source, "text_encoder.text_model.")?;
     roles.linear(
         "text_encoder.text_projection",
         clip_width,
@@ -93,23 +126,12 @@ pub fn import_sam3_prompt_checkpoint(
         );
     }
     let sequence = profile.backbone.finish(roles);
-    let graph = sequence
-        .build_causal_projected_text(&stack, &projector, options.graph_limits)
-        .context("build the SAM3 per-token prompt projection")?;
-    let (artifact, weights) = bind_component(
-        "sam3_prompt",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    let max_sequence_length = options.context_limit.map_or(profile.positions(), |limit| {
-        limit.get().min(profile.positions())
-    });
-    Ok(ImportedSam3Prompt {
-        graph: artifact.into_parts().0,
-        weights,
-        max_sequence_length,
-        vocab_size: profile.vocab(),
+    Ok(Sam3Text {
+        sequence,
+        stack,
+        projector,
+        positions: profile.positions(),
+        vocab: profile.vocab(),
         projection_width,
     })
 }

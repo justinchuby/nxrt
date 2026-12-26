@@ -315,6 +315,7 @@ pub use vision::sam3::{ImportedSam3GeometryEncoder, import_sam3_geometry_encoder
 pub use vision::sam3::{ImportedSam3ImageHead, import_sam3_image_head_checkpoint};
 pub use vision::sam3::{ImportedSam3MaskDecoder, import_sam3_mask_decoder_checkpoint};
 pub use vision::sam3::{ImportedSam3QueryScoring, import_sam3_query_scoring_checkpoint};
+pub use vision::sam3::{ImportedSam3TextPromptedImage, import_sam3_text_prompted_image_checkpoint};
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{
     ImportedSiglip2ImageClassifier, ImportedSiglip2Vision,

@@ -702,6 +702,12 @@ Outputs are raw final-layer `pred_masks`, normalized corner-form
 `pred_boxes`, `pred_logits`, `presence_logits`, and `semantic_seg`.
 Image, text, and box prompt preparation remain separate.
 
+For text-only prompts, `import_sam3_text_prompted_image_checkpoint` runs the
+complete `Sam3Model` image graph from prepared NCHW `pixel_values`, Int64
+`input_ids`, and binary Int64 `attention_mask`. It returns the same five
+raw image-head outputs. Image preprocessing, tokenization, box prompts,
+and mask postprocessing are not part of this graph.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,
