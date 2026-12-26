@@ -57,13 +57,37 @@ pub fn import_sam3_tracker_memory_attention_checkpoint(
     let config: Config = read_video_config(directory, options)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let attention = config.bind(&source)?;
+    bind_attention(&attention, &source, admission, with_pointers, options)
+}
+
+pub(super) fn import_attention_pair(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<[ImportedSam3TrackerMemoryAttention; 2]> {
+    let config: Config = read_video_config(directory, options)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let attention = config.bind(&source)?;
+    Ok([
+        bind_attention(&attention, &source, admission.clone(), true, options)?,
+        bind_attention(&attention, &source, admission, false, options)?,
+    ])
+}
+
+fn bind_attention(
+    attention: &SpatialMemoryAttention,
+    source: &AdmittedSafeTensors,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    with_pointers: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMemoryAttention> {
     let graph = attention
         .build(with_pointers, options.graph_limits)
         .context("build SAM3 Tracker Video memory attention")?;
     let (artifact, weights) = bind_component(
         "sam3_tracker_memory_attention",
         ComponentArtifact::from_graph(graph),
-        &source,
+        source,
         admission,
     )?;
     Ok(ImportedSam3TrackerMemoryAttention {

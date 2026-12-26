@@ -800,6 +800,8 @@ memory-conditioned map for decoding, not for encoding the new entry.
 `import_sam3_tracker_video_components` loads the graphs for sparse
 initialization and unprompted propagation together. The returned set does
 not choose execution providers, allocate published state, or run a frame.
+When frame selection returns no pointer slots, skip pointer packing and
+use `attention_without_pointers` with the selected spatial memories.
 The tracker prompt, decoder, memory, pointer, and frame-bank imports also
 accept the nested `tracker_config` and original `tracker_model.*` weights
 from a built-in `Sam3VideoModel` checkpoint.

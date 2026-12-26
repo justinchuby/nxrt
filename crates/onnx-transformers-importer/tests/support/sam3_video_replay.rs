@@ -189,6 +189,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         readout,
         predicted_memory: entry,
         attention,
+        attention_without_pointers,
         pointer_packing: packing,
         reader,
         writer,
@@ -282,6 +283,11 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let mut gate = session(gate.graph, gate.weights, "none");
     let mut entry = session(entry.graph, entry.weights, "none");
     let mut attention = session(attention.graph, attention.weights, "none");
+    let mut spatial_attention = session(
+        attention_without_pointers.graph,
+        attention_without_pointers.weights,
+        "none",
+    );
     let mut packing = session(packing.graph, packing.weights, "none");
 
     let points = Tensor::from_f32(&[1, 1, 1, 2], &[0., 0.]).unwrap();
@@ -362,6 +368,30 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     .unwrap()
             };
             let conditioned = condition(memory);
+            if frame == 1 {
+                let reverse = selector
+                    .select(
+                        frame,
+                        true,
+                        None,
+                        &committed.conditioning,
+                        &committed.tracked,
+                    )
+                    .unwrap();
+                assert_eq!(reverse.read_slots, [0]);
+                assert!(reverse.read_pointer_slots.is_empty());
+                let spatial = spatial_attention
+                    .run(&[
+                        ("vision_features", vision),
+                        ("vision_positions", vision_pos),
+                        ("memory_features", memory),
+                        ("memory_positions", positions),
+                    ])
+                    .unwrap();
+                assert_eq!(spatial[0].shape, conditioned[0].shape);
+                assert!(spatial[0].to_vec_f32().iter().all(|x| x.is_finite()));
+                assert_ne!(spatial[0].as_bytes(), conditioned[0].as_bytes());
+            }
             let zero = Tensor::zeros(DataType::BFloat16, memory.shape.to_vec()).unwrap();
             let without_spatial_memory = condition(&zero);
             assert!(
