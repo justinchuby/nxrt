@@ -98,14 +98,11 @@ fn every_cpu_wheel_platform_has_a_native_ci_plugin_build() {
 /// `sys.platform`-style names of every operating system on which some `ci.yml`
 /// step compiles the native plugin cdylib.
 fn systems_building_native_plugin_in_ci() -> std::collections::BTreeSet<&'static str> {
-    let ci: &'static str = Box::leak(
-        std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml"),
-        )
-        .expect("read ci.yml")
-        .into_boxed_str(),
-    );
-    let workflow: serde_yaml::Value = serde_yaml::from_str(ci).expect("ci.yml parses as YAML");
+    let ci = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml"),
+    )
+    .expect("read ci.yml");
+    let workflow: serde_yaml::Value = serde_yaml::from_str(&ci).expect("ci.yml parses as YAML");
     let jobs = workflow
         .get("jobs")
         .and_then(serde_yaml::Value::as_mapping)
@@ -160,26 +157,62 @@ fn runner_systems(job: &serde_yaml::Value) -> std::collections::BTreeSet<&'stati
     };
     // `runs-on: ${{ matrix.os }}` over either `matrix.include[].os` or a plain
     // `matrix.os` list.
-    let include = matrix
-        .get("include")
-        .and_then(serde_yaml::Value::as_sequence)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| row.get("os"))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let plain = matrix
-        .get("os")
-        .and_then(serde_yaml::Value::as_sequence)
-        .map(|values| values.iter().collect::<Vec<_>>())
-        .unwrap_or_default();
-    include
-        .into_iter()
-        .chain(plain)
-        .filter_map(serde_yaml::Value::as_str)
-        .filter_map(runner_label_system)
-        .collect()
+    let mut systems = std::collections::BTreeSet::new();
+    if let Some(include) = matrix.get("include") {
+        let collect = |row: &serde_yaml::Value| {
+            row.get("os")
+                .and_then(serde_yaml::Value::as_str)
+                .and_then(runner_label_system)
+        };
+        if let Some(rows) = include.as_sequence() {
+            systems.extend(rows.iter().filter_map(collect));
+        } else if let Some(expr) = include.as_str() {
+            // Coverage runs on both PR and push/schedule events. Only accept
+            // the two literal JSON arms of the repository's event selector.
+            let Some((pr, regular)) = expr
+                .trim()
+                .strip_prefix("${{ fromJSON(github.event_name == 'pull_request' && '")
+                .and_then(|s| s.strip_suffix("') }}"))
+                .and_then(|s| s.split_once("' || '"))
+            else {
+                return systems;
+            };
+            for arm in [pr, regular] {
+                let rows: Vec<serde_yaml::Value> = serde_json::from_str(arm)
+                    .expect("CI matrix include must contain valid JSON runner rows");
+                systems.extend(rows.iter().filter_map(collect));
+            }
+        }
+    }
+    if let Some(labels) = matrix.get("os").and_then(serde_yaml::Value::as_sequence) {
+        systems.extend(
+            labels
+                .iter()
+                .filter_map(serde_yaml::Value::as_str)
+                .filter_map(runner_label_system),
+        );
+    }
+    systems
+}
+
+#[test]
+fn conditional_matrix_counts_only_runner_labels() {
+    let job: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+runs-on: ${{ matrix.os }}
+strategy:
+  matrix:
+    include: >-
+      ${{ fromJSON(github.event_name == 'pull_request'
+      && '[{"os":"ubuntu-latest"}]'
+      || '[{"name":"macos-latest","os":"windows-latest"}]') }}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        runner_systems(&job),
+        std::collections::BTreeSet::from(["linux", "windows"])
+    );
 }
 
 /// Map a GitHub runner label (`ubuntu-latest`, `windows-11-arm`, ...) to the
