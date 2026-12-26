@@ -249,6 +249,16 @@ bazelisk test --lockfile_mode=error //...
 git diff -- Cargo.lock MODULE.bazel.lock bazel/packages.bzl
 ```
 
+crate_universe's lock check covers the root manifest, Cargo.lock and the
+`MODULE.bazel` settings, but not member manifests. If a member manifest change
+leaves Cargo.lock unchanged, such as moving a dependency between target tables,
+`--lockfile_mode=error` still passes against stale dependency records. Force a
+repin and commit the updated `MODULE.bazel.lock`:
+
+```sh
+CARGO_BAZEL_REPIN=true CARGO_BAZEL_REPIN_ONLY=crates bazelisk build --nobuild //...
+```
+
 The generator reads locked Cargo metadata, the normal dependency tree for
 all platforms and, for packages whose dev-dependencies enable features, the
 `cargo test -p` feature resolution. Cargo owns Cargo.lock. The rules resolve external dependencies
