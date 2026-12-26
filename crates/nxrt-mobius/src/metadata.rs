@@ -256,7 +256,7 @@ mod tests {
             ..Default::default()
         };
         let model: InferenceMetadata = serde_json::from_value(serde_json::json!({
-            "schema_version": nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string(),
+            "schema_version": nxrt_metadata::SCHEMA_VERSION,
             "model": {"max_sequence_length":16}
         }))
         .unwrap();

@@ -2624,7 +2624,10 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
     )
     .unwrap();
     let h_meta = hinted.inference_metadata.unwrap();
-    assert_eq!(h_meta.schema_version.as_deref(), Some("v1"));
+    assert_eq!(
+        h_meta.schema_version,
+        nxrt_metadata::schema::MetadataRevision::V2
+    );
     let h_group = &h_meta
         .pipeline
         .unwrap()

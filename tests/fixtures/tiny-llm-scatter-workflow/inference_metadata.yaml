@@ -5,7 +5,7 @@
 # component's port roles. Its sibling `tiny-llm-scatter/` is the same graph as
 # converted by `migrate_model_io`, so this hand-authored form and the generated
 # one are both exercised against the same driver.
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

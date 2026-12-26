@@ -1,5 +1,5 @@
 # Cosmos3 Edge world-model step: observation + action + persistent latent world state.
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

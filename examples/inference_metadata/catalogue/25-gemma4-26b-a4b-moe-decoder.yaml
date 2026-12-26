@@ -34,7 +34,7 @@
 #
 # `final_logit_softcapping: 30.0` and `tie_word_embeddings: true` are
 # graph-internal to the decoder artifact and are not restated as metadata.
-schema_version: v1
+schema_version: v2
 model:
   mixture_of_experts:
     representation: moe

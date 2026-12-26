@@ -36,7 +36,6 @@ fn fixture() -> InferenceMetadata {
         "../../../../examples/inference_metadata/catalogue/17-causal-convolution-recurrent.yaml"
     ))
     .expect("causal-convolution catalogue fixture parses");
-    metadata.schema_version = Some("v1".to_string());
     let workflow = &mut metadata
         .pipeline
         .as_mut()

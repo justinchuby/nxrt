@@ -1,5 +1,5 @@
 # WeatherNext autoregressive weather rollout with persistent atmospheric state.
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

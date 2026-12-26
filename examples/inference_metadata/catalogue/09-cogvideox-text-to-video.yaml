@@ -1,5 +1,5 @@
 # CogVideoX text-to-video denoising loop with a temporal latent and video output.
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

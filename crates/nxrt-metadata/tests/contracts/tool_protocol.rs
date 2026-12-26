@@ -4,7 +4,7 @@ use nxrt_metadata::{parse_metadata, validate_metadata};
 fn tool_protocol_declares_one_exact_identity_and_version() {
     let metadata = parse_metadata(
         r#"
-schema_version: v1
+schema_version: v2
 package:
   tool_protocol:
     identity: tagged-json
@@ -27,6 +27,7 @@ package:
 fn tool_protocol_refuses_boolean_capability_and_ambiguous_values() {
     let error = parse_metadata(
         r#"
+schema_version: v2
 package:
   tool_protocol:
     supports_tools: true
@@ -39,7 +40,7 @@ package:
 
     let metadata = parse_metadata(
         r#"
-schema_version: v1
+schema_version: v2
 package:
   tool_protocol:
     identity: " "
@@ -64,10 +65,10 @@ package:
 }
 
 #[test]
-fn tool_protocol_validates_in_v1() {
+fn version_one_tool_protocol_validates_in_v2_core() {
     let metadata = parse_metadata(
         r#"
-schema_version: v1
+schema_version: v2
 package:
   tool_protocol:
     identity: tagged-json

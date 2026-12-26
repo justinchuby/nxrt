@@ -2,7 +2,7 @@
 # emits TWO packed image tensor outputs plus a rich token-expansion contract.
 # Every concrete number here is model DATA carried in the fixture; none of it is
 # baked into the schema or runtime. No model-family name appears anywhere.
-schema_version: v1
+schema_version: v2
 preprocessing:
   image:
     transforms:

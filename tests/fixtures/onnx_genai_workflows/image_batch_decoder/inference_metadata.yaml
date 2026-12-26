@@ -913,7 +913,7 @@
       "publication_mode": "commit_only"
     }
   },
-  "schema_version": "v1",
+  "schema_version": "v2",
   "package": {
     "tokenizer": {
       "algorithm": "word_level",

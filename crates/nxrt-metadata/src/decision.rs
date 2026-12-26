@@ -762,7 +762,7 @@ mod set_tests {
     fn private_workflow_storage_defaults_to_reusable_and_omits_default_on_serialization() {
         let mut value = source();
         value["profiles"] = serde_json::json!({});
-        value["schema_version"] = serde_json::json!("v1");
+        value["schema_version"] = serde_json::json!("v2");
         value["pipeline"]["workflow"]
             .as_object_mut()
             .unwrap()
@@ -797,7 +797,6 @@ mod named_program_tests {
         .unwrap()
     }
     fn with_named(mut metadata: InferenceMetadata) -> InferenceMetadata {
-        metadata.schema_version = Some("v1".into());
         let pipeline = metadata.pipeline.as_mut().unwrap();
         let mut decision = pipeline.workflow.clone();
         decision.components = Default::default();

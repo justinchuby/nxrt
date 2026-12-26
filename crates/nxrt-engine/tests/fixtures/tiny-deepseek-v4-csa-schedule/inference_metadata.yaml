@@ -10305,7 +10305,7 @@ pipeline:
         next: body.accepted_len
       - cell: sequence
         next: step.token
-schema_version: v1
+schema_version: v2
 package:
   tokenizer:
     algorithm: bpe

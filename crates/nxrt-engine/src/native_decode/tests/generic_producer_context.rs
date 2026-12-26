@@ -179,7 +179,7 @@ graph {name:"generic_embedding_decoder"
         output.family = nxrt_metadata::WorkflowOutputFamily::Materialized;
     }
     workflow.inputs.insert("request.copies".into(), serde_json::from_value(serde_json::json!({"contract":{"dtype":"int64","shape":[1]},"role":{"kind":"opaque"},"source":{"kind":"application","name":"copies"},"required":true}))?);
-    let metadata = serde_json::json!({"schema_version":nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string(),"model":{"max_sequence_length":32,"vocab_size":1},"package":{"tokenizer":{"vocab_size":32,"artifacts":[{"location":"tokenizer.json"}],"special_tokens":{"eos_token_id":[3]}}},"pipeline":{"workflow":workflow}});
+    let metadata = serde_json::json!({"schema_version":nxrt_metadata::SCHEMA_VERSION,"model":{"max_sequence_length":32,"vocab_size":1},"package":{"tokenizer":{"vocab_size":32,"artifacts":[{"location":"tokenizer.json"}],"special_tokens":{"eos_token_id":[3]}}},"pipeline":{"workflow":workflow}});
     // Validate the complete serialized authored document before either loader
     // runs, so a missing required protocol field reports at fixture creation.
     let parsed = nxrt_metadata::parse_metadata_json(&metadata)?;

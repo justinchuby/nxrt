@@ -113,16 +113,17 @@ fn model_capabilities(
 
 #[test]
 fn key_sequence_lengths_policy_is_generic_and_strict_by_default() {
-    let absent: InferenceMetadata =
-        serde_yaml::from_str("model:\n  attention:\n    type: future_attention\n")
-            .expect("valid attention metadata");
+    let absent: InferenceMetadata = serde_yaml::from_str(
+        "schema_version: v2\nmodel:\n  attention:\n    type: future_attention\n",
+    )
+    .expect("valid attention metadata");
     assert_eq!(
         key_sequence_lengths_policy(&absent),
         KeySequenceLengthsPolicy::Canonical
     );
 
     let present: InferenceMetadata = serde_yaml::from_str(
-        "model:\n  attention:\n    type: future_attention\n    key_sequence_lengths:\n      scalar_broadcast: unit_batch\n",
+        "schema_version: v2\nmodel:\n  attention:\n    type: future_attention\n    key_sequence_lengths:\n      scalar_broadcast: unit_batch\n",
     )
     .expect("valid generalized attention metadata");
     assert_eq!(

@@ -51,8 +51,8 @@ pub fn load_metadata(path: &Path) -> Result<InferenceMetadata, crate::MetadataEr
 /// migrations have to happen before a typed reader sees the bytes. Retired
 /// shapes and batching hints are recognized so a package gets an actionable
 /// conversion instead of an unknown-field error. The schema version is compared
-/// first for migrations whose meaning is scoped to the v1 vocabulary, because every
-/// structure in this schema denies unknown fields: a document from a newer
+/// before interpreting any fields in the current vocabulary. Every
+/// structure in this schema denies unknown fields. A document from a newer
 /// runtime is not malformed, and reporting the first field this build happens
 /// not to know would send a reader hunting for a typo that is not there.
 ///
@@ -142,9 +142,6 @@ fn preparse(content: &str) -> Result<(), crate::MetadataError> {
 }
 
 fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataError> {
-    reject_retired_model_io(document)?;
-    reject_retired_top_level_tokens(document)?;
-    reject_invalid_tensor_contract_shapes(document, String::new())?;
     let declared = crate::version::declared_in(document).map_err(crate::MetadataError::Parse)?;
     let _version = crate::version::gate(declared).map_err(|error| match error {
         crate::version::SchemaVersionError::Invalid(reason) => crate::MetadataError::Parse(reason),
@@ -152,6 +149,9 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
             crate::MetadataError::UnsupportedSchema(error)
         }
     })?;
+    reject_retired_model_io(document)?;
+    reject_retired_top_level_tokens(document)?;
+    reject_invalid_tensor_contract_shapes(document, String::new())?;
     reject_retired_streaming_emit(document)?;
     reject_flat_token_packed(document, String::new())
         .and_then(|_| reject_retired_batching_hints(document))
@@ -833,6 +833,7 @@ mod tests {
     fn tensor_contract_rank_is_rejected_with_its_full_path_and_required_shape() {
         let document: serde_yaml::Value = serde_yaml::from_str(
             "\
+schema_version: v2
 pipeline:
   workflow:
     components:
@@ -861,6 +862,7 @@ pipeline:
     fn tensor_contract_without_shape_is_rejected_with_its_full_path() {
         let document: serde_yaml::Value = serde_yaml::from_str(
             "\
+schema_version: v2
 pipeline:
   workflow:
     inputs:
@@ -885,7 +887,7 @@ pipeline:
     #[test]
     fn compact_state_group_templates_expand_into_canonical_decoder_abi() {
         let yaml = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -1054,7 +1056,7 @@ pipeline:
     #[test]
     fn compact_state_group_template_rejects_missing_placeholder_for_multiple_layers() {
         let yaml = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -1092,7 +1094,7 @@ pipeline:
     #[test]
     fn compact_state_group_template_rejects_conflicting_input_ports() {
         let yaml = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -1154,7 +1156,7 @@ pipeline:
     #[test]
     fn additional_workflow_expands_port_templates_against_root_components() {
         let yaml = r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

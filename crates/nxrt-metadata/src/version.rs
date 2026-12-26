@@ -1,6 +1,6 @@
 //! Schema version normalization and the gate that runs before typed parsing.
 //!
-//! Inference metadata uses a single unified `v1` core contract (`v1` / `v1.0`).
+//! Inference metadata uses a required `v2` core revision.
 //! Optional semantic modules (task profiles, tool protocols, adapter ABIs,
 //! speculative proposers) carry their own independent identity and version
 //! rather than bumping a linear minor number on the core document.
@@ -26,7 +26,7 @@ impl SchemaVersion {
 }
 
 impl fmt::Display for SchemaVersion {
-    /// The canonical spelling: `v<major>.<minor>`.
+    /// Numeric display for diagnostics. Writers use [`crate::SCHEMA_VERSION`].
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "v{}.{}", self.major, self.minor)
     }
@@ -71,30 +71,24 @@ pub struct UnsupportedSchemaVersion {
 
 impl fmt::Display for UnsupportedSchemaVersion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.observed.major != self.supported.maximum.major {
+        write!(
+            formatter,
+            "{} document from {} declares unsupported schema version {}. ",
+            self.family, self.document, self.observed
+        )?;
+        if self.observed > self.supported.maximum {
             write!(
                 formatter,
-                "{} document from {} declares unsupported schema version {}, and this build reads \
-                 major version {} ({}). A major version is a different contract, not a longer one. \
-                 The document is not malformed: use a runtime that declares {}.x support",
-                self.family,
-                self.document,
-                self.observed,
-                self.supported.maximum.major,
+                "This build reads up to {}. Use a runtime that supports {} or rebuild the inference metadata with schema_version '{}'",
                 self.supported.maximum,
-                self.observed.major
+                self.observed,
+                crate::SCHEMA_VERSION
             )
         } else {
             write!(
                 formatter,
-                "{} document from {} declares unsupported schema version {}, and this build reads \
-                 up to {}. The document is not malformed: upgrade the runtime, or re-emit the \
-                 package against {}",
-                self.family,
-                self.document,
-                self.observed,
-                self.supported.maximum,
-                self.supported.maximum
+                "Rebuild the inference metadata with schema_version '{}' using the current exporter",
+                crate::SCHEMA_VERSION
             )
         }
     }
@@ -136,8 +130,8 @@ pub enum SchemaVersionError {
     Unsupported(UnsupportedSchemaVersion),
 }
 
-/// The unified v1 core schema version.
-pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
+/// The current core schema version.
+pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(2, 0);
 
 /// Every inference-metadata schema version this build reads.
 pub const SUPPORTED_SCHEMA_VERSIONS: SupportedSchemaVersions = SupportedSchemaVersions {
@@ -145,19 +139,20 @@ pub const SUPPORTED_SCHEMA_VERSIONS: SupportedSchemaVersions = SupportedSchemaVe
     maximum: SUPPORTED_SCHEMA_VERSION,
 };
 
-/// Normalize a declared `schema_version` spelling.
-///
-/// Absent, `v1`, `1`, `1.0`, and `v1.0` all denote `v1.0`.
+/// Parse a revision for comparison and diagnostics. Use [`gate`] for admission.
 pub fn normalize(spelling: Option<&str>) -> Result<SchemaVersion, String> {
     let Some(raw) = spelling else {
-        return Ok(SUPPORTED_SCHEMA_VERSION);
+        return Err(format!(
+            "missing schema_version. Rebuild the inference metadata with schema_version '{}'",
+            crate::SCHEMA_VERSION
+        ));
     };
     let trimmed = raw.trim();
     let digits = trimmed.strip_prefix('v').unwrap_or(trimmed);
     let unreadable = || {
         format!(
-            "schema_version '{raw}' is not a version this reader can compare. Write it as \
-             'v<major>.<minor>' or 'v1' ('{SUPPORTED_SCHEMA_VERSION}' is supported by this build)"
+            "schema_version '{raw}' is not a version this reader can compare. Rebuild the inference metadata with schema_version '{}'",
+            crate::SCHEMA_VERSION
         )
     };
     if digits.is_empty() {
@@ -175,12 +170,17 @@ pub fn normalize(spelling: Option<&str>) -> Result<SchemaVersion, String> {
 /// Refuse a document this build does not support before `serde` sees it.
 pub fn gate(spelling: Option<&str>) -> Result<SchemaVersion, SchemaVersionError> {
     let version = normalize(spelling).map_err(SchemaVersionError::Invalid)?;
-    if version.major != SUPPORTED_SCHEMA_VERSION.major
-        || version.minor > SUPPORTED_SCHEMA_VERSION.minor
-    {
+    if version != SUPPORTED_SCHEMA_VERSION {
         return Err(SchemaVersionError::Unsupported(
             UnsupportedSchemaVersion::inference_metadata(version),
         ));
+    }
+    if spelling != Some(crate::SCHEMA_VERSION) {
+        return Err(SchemaVersionError::Invalid(format!(
+            "schema_version '{}' must use the canonical spelling '{}'",
+            spelling.unwrap_or_default(),
+            crate::SCHEMA_VERSION
+        )));
     }
     Ok(version)
 }
@@ -190,14 +190,11 @@ pub fn declared_in(document: &serde_yaml::Value) -> Result<Option<&str>, String>
     let Some(value) = document.get("schema_version") else {
         return Ok(None);
     };
-    if value.is_null() {
-        return Ok(None);
-    }
     match value.as_str() {
         Some(spelling) => Ok(Some(spelling)),
         None => Err(format!(
-            "schema_version must be a quoted string such as 'v1' or '{SUPPORTED_SCHEMA_VERSION}'. \
-             Unquoted numbers lose precision in YAML (for example 1.10 parses as 1.1)"
+            "schema_version must be a quoted string. Rebuild the inference metadata with schema_version '{}'",
+            crate::SCHEMA_VERSION
         )),
     }
 }
@@ -207,33 +204,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_v1_spelling_normalizes_to_supported_version() {
-        for spelling in [None, Some("v1"), Some("1"), Some("1.0"), Some("v1.0")] {
-            assert_eq!(
-                normalize(spelling).expect("v1 spelling normalizes"),
-                SUPPORTED_SCHEMA_VERSION,
-                "{spelling:?}"
-            );
-            assert_eq!(
-                gate(spelling).expect("v1 spelling passes gate"),
-                SUPPORTED_SCHEMA_VERSION,
-                "{spelling:?}"
-            );
+    fn only_the_canonical_wire_spelling_is_admitted() {
+        assert_eq!(
+            gate(Some(crate::SCHEMA_VERSION)).unwrap(),
+            SUPPORTED_SCHEMA_VERSION
+        );
+        for spelling in [None, Some("2"), Some("2.0"), Some("v2.0"), Some(" v2")] {
+            assert!(matches!(
+                gate(spelling),
+                Err(SchemaVersionError::Invalid(_))
+            ));
         }
     }
 
     #[test]
     fn canonical_version_display() {
         assert_eq!(SchemaVersion::new(12, 34).to_string(), "v12.34");
-        assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.0");
+        assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v2.0");
     }
 
     #[test]
     fn unreadable_spelling_reports_expected_format() {
         let error = normalize(Some("latest")).expect_err("'latest' is not a version");
         assert!(
-            error.contains("'v<major>.<minor>'")
-                && error.contains(&SUPPORTED_SCHEMA_VERSION.to_string()),
+            error.contains("latest") && error.contains(crate::SCHEMA_VERSION),
             "{error}"
         );
         assert!(normalize(Some("v1.2.3")).is_err());
@@ -255,14 +249,14 @@ mod tests {
 
     #[test]
     fn unsupported_minor_or_major_is_refused_before_serde() {
-        let error = gate(Some("v1.1")).expect_err("v1.1 exceeds v1.0");
-        assert!(error.to_string().contains("v1.1") && error.to_string().contains("v1.0"));
+        let error = gate(Some("v2.1")).expect_err("v2.1 exceeds v2.0");
+        assert!(error.to_string().contains("v2.1") && error.to_string().contains("v2.0"));
 
-        let major = gate(Some("v2.0")).expect_err("v2.0 is a different major");
+        let major = gate(Some("v3.0")).expect_err("v3.0 is a different major");
         assert!(matches!(
             major,
             SchemaVersionError::Unsupported(UnsupportedSchemaVersion {
-                observed: SchemaVersion { major: 2, minor: 0 },
+                observed: SchemaVersion { major: 3, minor: 0 },
                 ..
             })
         ));

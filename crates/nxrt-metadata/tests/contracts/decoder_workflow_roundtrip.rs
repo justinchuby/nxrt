@@ -253,7 +253,6 @@ fn rebuilding_each_package_reproduces_its_abi() {
         });
         let mut rebuilt_metadata = nxrt_metadata::schema::InferenceMetadata::default();
         if !expected_compressed.is_empty() {
-            rebuilt_metadata.schema_version = Some(nxrt_metadata::SCHEMA_VERSION.to_string());
             rebuilt_metadata.package = metadata.package.clone();
         }
         rebuilt_metadata.pipeline = Some(nxrt_metadata::schema::PipelineSpec {

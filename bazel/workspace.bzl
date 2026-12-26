@@ -57,6 +57,10 @@ def _declare(name, spec):
         config = spec.get("bin_features", {}).get(binary)
         options = crate_options(name, spec, config)
         deps = options.pop("deps") + ([label(name, config)] if rlib else [])
+        # These generators read or update the checkout, including when run
+        # as subprocesses of a test. The compiler sandbox no longer exists then.
+        if binary in ["gen_extension_registry", "gen_schema"] and name == "nxrt-metadata":
+            options["rustc_env_files"] = ["@manifest_dirs//:{}.env".format(path)]
         rust_binary(
             name = bin_label(name, binary)[1:],
             crate_name = binary.replace("-", "_"),

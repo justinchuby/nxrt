@@ -1279,7 +1279,7 @@ def export_lm(
 
 def write_real_metadata(out_dir: Path, snapshot: Path, **plan) -> Path:
     print("[5/5] Writing inference_metadata.yaml (v1 self-contained contract)...")
-    yaml_text = """schema_version: v1
+    yaml_text = """schema_version: v2
 hardware_requirements:
   weight_memory_mb: 21500.0
   max_activation_memory_mb: 2048.0

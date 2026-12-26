@@ -36,11 +36,9 @@ variants count toward input usage; tokenizer padding does not.
 
 ## Package contract
 
-Decision profiles require at least `schema_version: v1.10`. New packages using
-`schema_version: v1.11` must explicitly declare `input_policy`. Both parsed and
-programmatically constructed metadata enforce the version gates. A v1.10
-package retains its defined rules: required instructions, explicit question
-type, lexical choices, score levels 2–10, and strict false-first boolean options.
+Declare `schema_version: v2` on the inference metadata document. The decision
+profile has its own version. Declare `input_policy` explicitly to specify
+the supported question types, instructions, options and score levels.
 
 ```yaml
 profiles:
@@ -86,7 +84,7 @@ profiles:
       score: expected_level
 ```
 
-The example uses core schema v1.11. Omit a question kind from `input_policy` to
+Omit a question kind from `input_policy` to
 disable it. Instructions may be required, optional with an authored default, or
 forbidden. Payload admission may allow any JSON, any non-null JSON, text only,
 text/object/array (`payload`), those types plus null (`payload_or_null`), or
@@ -259,7 +257,7 @@ Encoded audio support and decoder limitations are documented in
 
 ## v4 joint and packed heads
 
-An authored `decision` version `4` profile requires metadata schema v1.25 and a
+An authored `decision` version `4` profile requires metadata schema v2 and a
 stateless `private_host` workflow. The package declares its recipe, six distinct
 structural input ports, fixed output-head width and actual label groups. See the
 committed `decision_sets/inference_metadata.json` fixture for a complete example.

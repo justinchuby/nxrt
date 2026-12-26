@@ -5,7 +5,7 @@
 # tokenizer.json and the ONNX graphs, including fixed draws and noise in condition.
 # The root emits LM token IDs and stereo PCM. The named render_audio workflow
 # accepts zero-based music codes, text conditions and noise directly.
-schema_version: v1
+schema_version: v2
 hardware_requirements:
   weight_memory_mb: 21500.0
   max_activation_memory_mb: 2048.0

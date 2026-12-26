@@ -2387,7 +2387,7 @@ graph {name: "authored_graph_owned_sampler"
                 let path = root.path().join("inference_metadata.yaml");
                 let mut metadata: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                metadata["schema_version"] = serde_json::json!("v1");
+                metadata["schema_version"] = serde_json::json!("v2");
                 let workflow = &mut metadata["pipeline"]["workflow"];
                 workflow["components"]
                     .as_object_mut()
@@ -2512,7 +2512,7 @@ graph {name:"actual_recurrent_accumulator"
             let path = root.path().join("inference_metadata.yaml");
             let mut metadata: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            metadata["schema_version"] = serde_json::json!("v1");
+            metadata["schema_version"] = serde_json::json!("v2");
             let token = serde_json::json!({"dtype":"int64","shape":[1,"Any"],"batch_layout":{"kind":"request_aligned","axis":0}});
             let history = serde_json::json!({"dtype":"float32","shape":[1]});
             let workflow = &mut metadata["pipeline"]["workflow"];
@@ -2649,7 +2649,7 @@ graph {name:"actual_full_prefix_append"
         let path = root.path().join("inference_metadata.yaml");
         let mut metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        metadata["schema_version"] = serde_json::json!("v1");
+        metadata["schema_version"] = serde_json::json!("v2");
         let workflow = &mut metadata["pipeline"]["workflow"];
         workflow["effects"] = serde_json::json!({});
         let token = serde_json::json!({"dtype":"int64","shape":[1,"Any"],"batch_layout":{"kind":"request_aligned","axis":0}});

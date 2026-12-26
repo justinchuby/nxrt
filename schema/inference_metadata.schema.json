@@ -3448,6 +3448,13 @@
       ],
       "type": "object"
     },
+    "MetadataRevision": {
+      "description": "Revision of the core document. Extensions carry independent versions.",
+      "enum": [
+        "v2"
+      ],
+      "type": "string"
+    },
     "MixtureOfExpertsSpec": {
       "additionalProperties": false,
       "description": "Explicit sparse mixture-of-experts structure and graph representation.",
@@ -8400,10 +8407,10 @@
       "type": "object"
     }
   },
-  "$id": "https://github.com/onnx/onnx/issues/8184",
+  "$id": "https://github.com/justinchuby/nxrt/schema/inference_metadata/v2",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Portable, runtime-agnostic inference metadata for ONNX generative models. The v1 top-level surface is closed; executable composite packages use pipeline.workflow.",
+  "description": "Portable, runtime-agnostic inference metadata for ONNX generative models. The v2 top-level surface is closed. Executable composite packages use pipeline.workflow.",
   "properties": {
     "adapters": {
       "anyOf": [
@@ -8522,11 +8529,8 @@
       "description": "Model weight quantization intent, independent of the packed representation."
     },
     "schema_version": {
-      "description": "Schema version of this inference-metadata document (`\"v1\"` or `\"1.0\"`).\n\nUnified `v1` is the single core contract; every core struct enforces\n`deny_unknown_fields` so unknown fields or unsupported versions fail\nclosed at parse time. Absence normalizes to `v1` (`1.0`).",
-      "type": [
-        "string",
-        "null"
-      ]
+      "$ref": "#/$defs/MetadataRevision",
+      "description": "Required on disk. Programmatic builders emit the current revision by default."
     },
     "speculative": {
       "anyOf": [
@@ -8540,6 +8544,9 @@
       "description": "Portable speculative-decoding compatibility facts."
     }
   },
+  "required": [
+    "schema_version"
+  ],
   "title": "ONNX Inference Metadata",
   "type": "object"
 }

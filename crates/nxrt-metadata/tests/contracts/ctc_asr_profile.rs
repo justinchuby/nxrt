@@ -22,7 +22,7 @@ fn errors(document: &str) -> Vec<String> {
 /// CTC. Model identity lives only in this comment and the artifact path; the
 /// schema and validator never see a model name.
 const CTC_ASR_DOCUMENT: &str = r#"
-schema_version: v1
+schema_version: v2
 preprocessing:
   audio:
     transforms:
@@ -182,6 +182,7 @@ fn unknown_profile_kind_with_ignorable_requirement_still_validates() {
     // kind is still ignorable, and its absent `decoding` block is never
     // interpreted by `validate_profile_decoding` either.
     let document = r#"
+schema_version: v2
 profiles:
   future_asr:
     kind: some.future.transcription
@@ -194,6 +195,7 @@ profiles:
 #[test]
 fn ctc_decoding_without_blank_id_is_rejected() {
     let document = r#"
+schema_version: v2
 profiles:
   transcription:
     kind: transcription
@@ -216,6 +218,7 @@ profiles:
 #[test]
 fn decoding_time_axis_equal_to_class_axis_is_rejected() {
     let document = r#"
+schema_version: v2
 profiles:
   transcription:
     kind: transcription
@@ -238,6 +241,7 @@ profiles:
 #[test]
 fn decoding_lengths_role_must_be_a_declared_profile_output() {
     let document = r#"
+schema_version: v2
 profiles:
   transcription:
     kind: transcription
@@ -262,6 +266,7 @@ profiles:
 #[test]
 fn transcription_profile_without_decoding_is_rejected() {
     let document = r#"
+schema_version: v2
 profiles:
   transcription:
     kind: transcription
@@ -280,6 +285,7 @@ profiles:
 #[test]
 fn inline_vocabulary_with_empty_tokens_is_rejected() {
     let document = r#"
+schema_version: v2
 profiles:
   transcription:
     kind: transcription
@@ -305,6 +311,7 @@ profiles:
 #[test]
 fn vocabulary_size_disagreeing_with_tokens_length_is_rejected() {
     let document = r#"
+schema_version: v2
 profiles:
   transcription:
     kind: transcription
@@ -331,6 +338,7 @@ profiles:
 #[test]
 fn audio_adapter_without_preprocessing_audio_metadata_is_rejected() {
     let document = r#"
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -366,6 +374,7 @@ pipeline:
 #[test]
 fn audio_output_not_produced_by_adapter_is_rejected() {
     let document = r#"
+schema_version: v2
 preprocessing:
   audio:
     outputs:
@@ -409,6 +418,7 @@ pipeline:
 #[test]
 fn word_delimiter_absent_from_inline_tokens_is_rejected() {
     let document = r#"
+schema_version: v2
 profiles:
   transcription:
     kind: transcription
@@ -436,6 +446,7 @@ profiles:
 #[test]
 fn ignored_token_absent_from_inline_tokens_is_rejected() {
     let document = r#"
+schema_version: v2
 profiles:
   transcription:
     kind: transcription
@@ -463,6 +474,7 @@ profiles:
 #[test]
 fn blank_id_outside_inline_vocabulary_is_rejected() {
     let document = r#"
+schema_version: v2
 profiles:
   transcription:
     kind: transcription

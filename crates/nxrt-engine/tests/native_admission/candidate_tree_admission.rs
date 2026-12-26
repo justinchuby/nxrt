@@ -80,7 +80,7 @@ fn staged_unsupported_version_boundary_fixture() -> PathBuf {
     fs::create_dir_all(&root).expect("create unsupported version boundary fixture");
     let source = fs::read_to_string(fixture().join("inference_metadata.yaml"))
         .expect("read candidate-tree fixture")
-        .replacen("schema_version: v1", "schema_version: v2", 1);
+        .replacen("schema_version: v2", "schema_version: v3", 1);
     fs::write(root.join("inference_metadata.yaml"), source)
         .expect("write unsupported version boundary fixture");
     root
@@ -168,12 +168,12 @@ fn unsupported_version_boundary_precedes_candidate_and_memory_admission() {
         EngineConfig::default(),
         authority_provider(),
     ) {
-        Ok(_) => panic!("v2 document must be rejected before candidate admission"),
+        Ok(_) => panic!("v3 document must be rejected before candidate admission"),
         Err(error) => error,
     };
     let message = format!("{error:#}");
     assert!(
-        message.contains("unsupported schema version v2"),
+        message.contains("unsupported schema version v3"),
         "{message}"
     );
     assert!(

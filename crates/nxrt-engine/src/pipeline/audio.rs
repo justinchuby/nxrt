@@ -1072,7 +1072,7 @@ mod tests {
     fn speech_delivery_capability_requires_buffered_pcm16_wav_audio() {
         let metadata: InferenceMetadata = serde_yaml::from_str(
             r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}
@@ -1132,7 +1132,7 @@ pipeline:
         // output by name so the caller can bind exactly one.
         let metadata: InferenceMetadata = serde_yaml::from_str(&format!(
             r#"
-schema_version: v1
+schema_version: v2
 pipeline:
   workflow:
     manifest: {{}}

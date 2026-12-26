@@ -3216,7 +3216,7 @@ mod prompt_template_validation_tests {
     fn workflow_input_prompt_template_validates_role_and_nonempty() {
         let mut metadata: crate::InferenceMetadata = serde_yaml::from_str(
             r#"
-schema_version: v1.0
+schema_version: v2
 pipeline:
   workflow:
     manifest: {}

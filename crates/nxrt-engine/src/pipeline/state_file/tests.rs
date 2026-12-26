@@ -34,7 +34,7 @@ fn package(legacy: bool) -> anyhow::Result<tempfile::TempDir> {
     let path = root.path().join("inference_metadata.yaml");
     let mut metadata: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
     if !legacy {
-        metadata["schema_version"] = serde_yaml::Value::String("v1".into());
+        metadata["schema_version"] = serde_yaml::Value::String("v2".into());
     }
     let workflow = &mut metadata["pipeline"]["workflow"];
     let sampler = workflow["components"]["token_sampler"]

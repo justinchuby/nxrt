@@ -7,7 +7,6 @@ fn fixture(mode: WorkflowEmitMode) -> InferenceMetadata {
         "../../../../examples/inference_metadata/catalogue/01-gemma4-text-decoder.yaml"
     ))
     .expect("catalogue fixture parses");
-    metadata.schema_version = Some("v1".to_string());
     let workflow = &mut metadata.pipeline.as_mut().expect("pipeline").workflow;
     let output = workflow.outputs.keys().next().expect("output").clone();
     workflow.outputs.get_mut(&output).expect("output").family = WorkflowOutputFamily::Revisions {

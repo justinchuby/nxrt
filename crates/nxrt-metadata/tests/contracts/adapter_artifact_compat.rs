@@ -26,7 +26,7 @@ fn phase1_peft_and_phase2_ort_artifacts_load_through_one_manifest() {
         .expect("write ORT adapter");
 
     let metadata = r#"
-schema_version: v1
+schema_version: v2
 adapters:
   targets:
     kind: explicit

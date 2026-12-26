@@ -1766,6 +1766,20 @@ pub struct StateGroupContract<B> {
     pub binding: B,
 }
 
+impl<B> StateGroupContract<B> {
+    /// Apply the same management defaults as a document declaring only a binding.
+    pub fn new(binding: B) -> Self {
+        Self {
+            retention: None,
+            extension: None,
+            reuse: StateReuse::default(),
+            recovery: StateRecovery::default(),
+            checkpoint: None,
+            binding,
+        }
+    }
+}
+
 /// Logical names are unique across the entire workflow.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
