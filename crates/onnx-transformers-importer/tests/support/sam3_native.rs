@@ -18,7 +18,8 @@ use onnx_transformers_importer::{
     import_sam3_lite_text_encoder_checkpoint, import_sam3_lite_text_prompt_checkpoint,
 };
 use onnx_transformers_importer::{
-    import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_two_way_checkpoint,
+    import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_selected_masks_checkpoint,
+    import_sam3_tracker_two_way_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
@@ -1605,7 +1606,7 @@ fn sam3_tracker_two_way_first_layer_replaces_tokens_before_cross_attention() {
 }
 
 #[test]
-fn sam3_tracker_decoder_restores_image_and_prompt_set_axes_for_all_candidates() {
+fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback() {
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({"model_type":"sam3_tracker","mask_decoder_config":{
         "hidden_size":8,"mlp_dim":8,"num_hidden_layers":1,"num_attention_heads":1,
@@ -1687,6 +1688,28 @@ fn sam3_tracker_decoder_restores_image_and_prompt_set_axes_for_all_candidates() 
     put("obj_score_token.weight", &[1, 8], 0.);
     put("iou_token.weight", &[1, 8], 0.);
     put("mask_tokens.weight", &[2, 8], 0.);
+    let weight = |t: &mut SourceTensor, idx: usize, value: f32| {
+        t.bytes[idx * 4..idx * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    for t in &mut tensors {
+        if t.name
+            .starts_with("mask_decoder.transformer.layers.0.self_attn.")
+            && t.name.ends_with(".weight")
+        {
+            for i in 0..8 {
+                weight(t, 9 * i, 1.);
+            }
+        }
+        if t.name == "mask_decoder.mask_tokens.weight" {
+            weight(t, 2, 2.);
+            weight(t, 3, -2.);
+            weight(t, 8, 2.);
+            weight(t, 9, -2.);
+        }
+        if t.name == "mask_decoder.iou_prediction_head.proj_out.bias" {
+            weight(t, 1, 1.);
+        }
+    }
     write_checkpoint(root.path(), &cfg, &tensors, true);
     let m = import_sam3_tracker_mask_decoder_checkpoint(
         root.path(),
@@ -1699,25 +1722,24 @@ fn sam3_tracker_decoder_restores_image_and_prompt_set_axes_for_all_candidates() 
     let sparse = Tensor::from_f32(&[2, 3, 1, 8], &[0.; 48]).unwrap();
     let mid = Tensor::from_f32(&[2, 8, 2, 4], &[0.; 128]).unwrap();
     let mut fine = [0.; 512];
-    fine[..32].fill(0.5);
+    fine[..32].fill(0.025);
     fine[256..288].fill(1.);
     let fine = Tensor::from_f32(&[2, 8, 4, 8], &fine).unwrap();
-    let out = session(m.graph, m.weights, "none")
-        .run(&[
-            ("image_embeddings", &image),
-            ("dense_prompt_embeddings", &image),
-            ("image_positions", &pos),
-            ("sparse_prompt_embeddings", &sparse),
-            ("high_res_features.0", &fine),
-            ("high_res_features.1", &mid),
-        ])
-        .unwrap();
+    let feeds = [
+        ("image_embeddings", &image),
+        ("dense_prompt_embeddings", &image),
+        ("image_positions", &pos),
+        ("sparse_prompt_embeddings", &sparse),
+        ("high_res_features.0", &fine),
+        ("high_res_features.1", &mid),
+    ];
+    let out = session(m.graph, m.weights, "none").run(&feeds).unwrap();
     assert_eq!(
         out.iter().map(|t| t.shape.as_slice()).collect::<Vec<_>>(),
         [&[2, 3, 2, 4, 8][..], &[2, 3, 2], &[2, 3, 2, 8], &[2, 3, 1]]
     );
     let mut want = Vec::new();
-    for x in [0.34573123f32, 0.8413447] {
+    for x in [0.012749313f32, 0.8413447] {
         for _ in 0..3 {
             want.extend([x; 32]);
             want.extend([-2. * x; 32]);
@@ -1728,13 +1750,66 @@ fn sam3_tracker_decoder_restores_image_and_prompt_set_axes_for_all_candidates() 
         &want,
         "SAM3 tracker masks follow image and prompt set order",
     );
-    near(&out[1].to_vec_f32(), &[0.5; 12], "SAM3 tracker IoU sigmoid");
-    near(&out[2].to_vec_f32(), &[0.; 96], "SAM3 tracker mask tokens");
+    near(
+        &out[1].to_vec_f32(),
+        &[0.5, 0.7310586].repeat(6),
+        "SAM3 tracker IoU sigmoid",
+    );
+    let tokens = out[2].to_vec_f32();
+    assert!(
+        (tokens[0] - tokens[8]).abs() > 1e-3,
+        "fixture must distinguish mask tokens"
+    );
     near(
         &out[3].to_vec_f32(),
         &[-2.; 6],
         "SAM3 tracker raw object scores",
     );
+    for multimask in [false, true] {
+        let m = import_sam3_tracker_selected_masks_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            multimask,
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(m.mask_candidates, 1);
+        let selected = session(m.graph, m.weights, "none").run(&feeds).unwrap();
+        assert_eq!(selected[0].shape, [2, 3, 1, 4, 8]);
+        assert_eq!(selected[1].shape, [2, 3, 1]);
+        assert_eq!(selected[2].shape, [2, 3, 1, 8]);
+        let mut want_masks = Vec::new();
+        let mut want_scores = Vec::new();
+        let mut want_tokens = Vec::new();
+        for set in 0..6 {
+            let candidate = usize::from(multimask || set < 3);
+            let start = (2 * set + candidate) * 32;
+            want_masks.extend_from_slice(&want[start..start + 32]);
+            want_scores.push([0.5, 0.7310586][candidate]);
+            let start = (2 * set + usize::from(multimask)) * 8;
+            want_tokens.extend_from_slice(&tokens[start..start + 8]);
+        }
+        near(
+            &selected[0].to_vec_f32(),
+            &want_masks,
+            "selected tracker mask",
+        );
+        near(
+            &selected[1].to_vec_f32(),
+            &want_scores,
+            "selected tracker IoU",
+        );
+        near(
+            &selected[2].to_vec_f32(),
+            &want_tokens,
+            "single-mask fallback retains token zero",
+        );
+        near(
+            &selected[3].to_vec_f32(),
+            &[-2.; 6],
+            "selection leaves object scores unchanged",
+        );
+    }
 }
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {
