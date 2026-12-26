@@ -2,8 +2,9 @@ mod realtime;
 mod text;
 
 pub use realtime::{
-    ImportedVoxtralRealtimeProjector, import_voxtral_realtime_encoder_checkpoint,
-    import_voxtral_realtime_projector_checkpoint, import_voxtral_realtime_stem_checkpoint,
+    ImportedVoxtralRealtimeProjector, import_voxtral_realtime_audio_checkpoint,
+    import_voxtral_realtime_encoder_checkpoint, import_voxtral_realtime_projector_checkpoint,
+    import_voxtral_realtime_stem_checkpoint,
 };
 pub use text::{ImportedVoxtralText, import_voxtral_text_checkpoint};
 

@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     mel_transformer_encoder::projector::build_grouped_frame_projector,
@@ -15,7 +15,11 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 mod encoder;
-pub use encoder::import_voxtral_realtime_encoder_checkpoint;
+pub use encoder::{
+    import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
+};
+
+const STEM_KEYS: [&str; 4] = ["conv1.weight", "conv1.bias", "conv2.weight", "conv2.bias"];
 
 #[derive(Deserialize)]
 struct Config {
@@ -73,6 +77,43 @@ impl Config {
             self.torch_dtype.as_deref(),
         )?))
     }
+
+    fn mel_bins(&self) -> usize {
+        self.audio_config
+            .num_mel_bins
+            .map_or(128, NonZeroUsize::get)
+    }
+
+    fn projector_geometry(&self) -> Result<(NonZeroUsize, usize, usize)> {
+        let group = self
+            .downsample_factor
+            .unwrap_or(NonZeroUsize::new(4).unwrap());
+        let inner = self
+            .audio_config
+            .hidden_size
+            .get()
+            .checked_mul(group.get())
+            .filter(|&w| i64::try_from(w).is_ok())
+            .context("Voxtral Realtime hidden_size times downsample_factor must fit Int64")?;
+        let output = self.text_config.hidden_size.get();
+        ensure!(
+            i64::try_from(output).is_ok(),
+            "Voxtral Realtime text width must fit Int64"
+        );
+        Ok((group, inner, output))
+    }
+
+    fn validate_projector_dtype(&self, dtype: DataType) -> Result<()> {
+        let text_dtype = declared_dtype(
+            self.text_config.dtype.as_deref(),
+            self.text_config.torch_dtype.as_deref(),
+        )?;
+        ensure!(
+            text_dtype.is_none_or(|text| text == dtype),
+            "Voxtral Realtime projector {dtype:?} disagrees with text dtype {text_dtype:?}; restore matching original configs"
+        );
+        Ok(())
+    }
 }
 
 /// Import Realtime's two causal stem convolutions with typed history feedback.
@@ -88,12 +129,6 @@ pub fn import_voxtral_realtime_stem_checkpoint(
         "Voxtral Realtime stem does not take a text context_limit"
     );
     let cfg = Config::read(directory)?;
-    let mel_bins = cfg
-        .audio_config
-        .num_mel_bins
-        .unwrap_or(NonZeroUsize::new(128).unwrap())
-        .get();
-    let hidden = cfg.audio_config.hidden_size.get();
     let prefix = |has: &mut dyn FnMut(&str) -> bool| -> Result<&'static str> {
         let mut found = ["audio_tower.embedder.", "model.audio_tower.embedder."]
             .into_iter()
@@ -117,8 +152,7 @@ pub fn import_voxtral_realtime_stem_checkpoint(
         )?)
         .context("read the original Voxtral Realtime SafeTensors index")?;
         let name = prefix(&mut |key| index.weight_map.contains_key(key))?;
-        let keys = ["conv1.weight", "conv1.bias", "conv2.weight", "conv2.bias"]
-            .map(|key| format!("{name}{key}"));
+        let keys = STEM_KEYS.map(|key| format!("{name}{key}"));
         (
             index.open_selected(
                 directory,
@@ -132,9 +166,22 @@ pub fn import_voxtral_realtime_stem_checkpoint(
         let name = prefix(&mut |key| source.tensors().any(|(name, _)| name == key))?;
         (source, name)
     };
-    let mut roles = Roles::in_namespace(&source, name, "conv1.weight", cfg.dtype()?)?;
+    let (stages, dtype) = bind_stem(&source, name, cfg.dtype()?, &cfg)?;
+    let artifact = build_streaming_mel_stem(&stages, dtype, options.graph_limits)
+        .context("build the Voxtral Realtime causal mel stem with typed history")?;
+    bind_component("voxtral_realtime_stem", artifact, &source, admission)
+}
+
+fn bind_stem(
+    source: &AdmittedSafeTensors,
+    name: &str,
+    declared: Option<DataType>,
+    cfg: &Config,
+) -> Result<(Vec<StreamingMelConvolution>, DataType)> {
+    let mut roles = Roles::in_namespace(source, name, STEM_KEYS[0], declared)?;
     let dtype = roles.dtype;
-    let stages = [(1, mel_bins), (2, hidden)]
+    let hidden = cfg.audio_config.hidden_size.get();
+    let stages = [(1, cfg.mel_bins()), (2, hidden)]
         .into_iter()
         .map(|(i, input)| {
             Ok(StreamingMelConvolution {
@@ -149,9 +196,7 @@ pub fn import_voxtral_realtime_stem_checkpoint(
         "unexpected Voxtral Realtime stem tensor {:?}; restore the original convolutions",
         roles.source.keys().next()
     );
-    let artifact = build_streaming_mel_stem(&stages, dtype, options.graph_limits)
-        .context("build the Voxtral Realtime causal mel stem with typed history")?;
-    bind_component("voxtral_realtime_stem", artifact, &source, admission)
+    Ok((stages, dtype))
 }
 
 pub struct ImportedVoxtralRealtimeProjector {
@@ -175,25 +220,9 @@ pub fn import_voxtral_realtime_projector_checkpoint(
         "Voxtral Realtime projector does not take a text context_limit"
     );
     let cfg = Config::read(directory)?;
-    let group = cfg
-        .downsample_factor
-        .unwrap_or(NonZeroUsize::new(4).unwrap());
+    let (group, inner, output) = cfg.projector_geometry()?;
     let hidden = cfg.audio_config.hidden_size;
-    let inner = hidden
-        .get()
-        .checked_mul(group.get())
-        .filter(|&w| i64::try_from(w).is_ok())
-        .context("Voxtral Realtime hidden_size times downsample_factor must fit Int64")?;
-    let output = cfg.text_config.hidden_size.get();
-    ensure!(
-        i64::try_from(output).is_ok(),
-        "Voxtral Realtime text width must fit Int64"
-    );
     let dtype = cfg.dtype()?;
-    let text_dtype = declared_dtype(
-        cfg.text_config.dtype.as_deref(),
-        cfg.text_config.torch_dtype.as_deref(),
-    )?;
     let (source, prefix) = if directory
         .join(INDEX)
         .try_exists()
@@ -219,10 +248,7 @@ pub fn import_voxtral_realtime_projector_checkpoint(
         (source, prefix)
     };
     let (up, down, dtype) = bind_projector(&source, prefix, dtype, inner, output)?;
-    ensure!(
-        text_dtype.is_none_or(|text| text == dtype),
-        "Voxtral Realtime projector {dtype:?} disagrees with text dtype {text_dtype:?}; restore matching original configs"
-    );
+    cfg.validate_projector_dtype(dtype)?;
     let graph = build_grouped_frame_projector(
         up,
         down,

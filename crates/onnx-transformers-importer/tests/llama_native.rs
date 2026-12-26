@@ -1714,24 +1714,16 @@ fn voxtral_realtime_stem_replays_both_convolution_histories() {
     assert_ne!(h2.to_vec_f32(), [0.]);
 }
 
-#[test]
-fn voxtral_realtime_encoder_replays_beyond_the_sliding_window() {
-    use onnx_transformers_importer::import_voxtral_realtime_encoder_checkpoint;
-    let root = tempfile::tempdir().unwrap();
+fn voxtral_realtime_encoder_fixture() -> (Value, Vec<SourceTensor>) {
     let cfg = json!({
-        "model_type":"voxtral_realtime", "dtype":"bfloat16",
-        "audio_config":{"model_type":"voxtral_realtime_encoder","hidden_size":3,
+        "model_type":"voxtral_realtime", "dtype":"bfloat16", "downsample_factor":2,
+        "audio_config":{"model_type":"voxtral_realtime_encoder","hidden_size":3,"num_mel_bins":1,
             "intermediate_size":4,"num_hidden_layers":1,"num_attention_heads":2,
             "num_key_value_heads":1,"head_dim":2,"sliding_window":3,
             "rope_parameters":{"rope_type":"default","rope_theta":1000000.0}},
         "text_config":{"model_type":"voxtral_realtime_text","hidden_size":3},
     });
-    let enc = |x: &[f32]| {
-        x.iter()
-            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
-            .collect::<Vec<_>>()
-    };
-    let tensors: Vec<_> = [
+    let tensors = [
         ("norm.weight", vec![3]),
         ("layers.0.self_attn_layer_norm.weight", vec![3]),
         ("layers.0.self_attn.q_proj.weight", vec![4, 3]),
@@ -1757,10 +1749,24 @@ fn voxtral_realtime_encoder_replays_beyond_the_sliding_window() {
             name: format!("audio_tower.{key}"),
             shape,
             dtype: "BF16",
-            bytes: enc(&data),
+            bytes: voxtral_bf16_bytes(&data),
         }
     })
     .collect();
+    (cfg, tensors)
+}
+
+fn voxtral_bf16_bytes(x: &[f32]) -> Vec<u8> {
+    x.iter()
+        .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+        .collect()
+}
+
+#[test]
+fn voxtral_realtime_encoder_replays_beyond_the_sliding_window() {
+    use onnx_transformers_importer::import_voxtral_realtime_encoder_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let (cfg, tensors) = voxtral_realtime_encoder_fixture();
     write_checkpoint(root.path(), &cfg, &tensors, true);
     let (artifact, weights) = import_voxtral_realtime_encoder_checkpoint(
         root.path(),
@@ -1785,7 +1791,7 @@ fn voxtral_realtime_encoder_replays_beyond_the_sliding_window() {
         let input = Tensor::from_raw(
             DataType::BFloat16,
             vec![1, n, 3],
-            &enc(&samples[3 * start..3 * (start + n)]),
+            &voxtral_bf16_bytes(&samples[3 * start..3 * (start + n)]),
         )
         .unwrap();
         let ids = (start..start + n)
@@ -1836,6 +1842,129 @@ fn voxtral_realtime_encoder_replays_beyond_the_sliding_window() {
     let changed = run(0, 7, &changed, &empty, &empty);
     assert_ne!(&changed[0].as_bytes()[..6], &out[..6]);
     assert_eq!(&changed[0].as_bytes()[18..], &out[18..]);
+}
+
+#[test]
+fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
+    use onnx_transformers_importer::{
+        import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
+        import_voxtral_realtime_projector_checkpoint, import_voxtral_realtime_stem_checkpoint,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (cfg, mut tensors) = voxtral_realtime_encoder_fixture();
+    for (name, shape) in [
+        ("audio_tower.embedder.conv1.weight", vec![3, 1, 3]),
+        ("audio_tower.embedder.conv1.bias", vec![3]),
+        ("audio_tower.embedder.conv2.weight", vec![3, 3, 3]),
+        ("audio_tower.embedder.conv2.bias", vec![3]),
+        ("multi_modal_projector.linear_1.weight", vec![3, 6]),
+        ("multi_modal_projector.linear_2.weight", vec![3, 3]),
+    ] {
+        let data = (0..shape.iter().product::<usize>())
+            .map(|i| (i * 3 % 13) as f32 / 16. - 0.375)
+            .collect::<Vec<_>>();
+        tensors.push(SourceTensor {
+            name: name.into(),
+            shape,
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&data),
+        });
+    }
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let opts = ImportOptions::default();
+    let (whole, weights) =
+        import_voxtral_realtime_audio_checkpoint(root.path(), admission.clone(), opts).unwrap();
+    for t in tensors {
+        let w = weights.named_initializer(&t.name).unwrap();
+        assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let (graph, groups) = whole.into_parts();
+    assert_eq!(
+        groups.iter().map(|g| g.ports.len()).collect::<Vec<_>>(),
+        [1, 1, 2]
+    );
+    let mut audio = session(graph, weights, "none");
+    let (stem, weights) =
+        import_voxtral_realtime_stem_checkpoint(root.path(), admission.clone(), opts).unwrap();
+    let mut stem = session(stem.into_parts().0, weights, "none");
+    let (encoder, weights) =
+        import_voxtral_realtime_encoder_checkpoint(root.path(), admission.clone(), opts).unwrap();
+    let mut encoder = session(encoder.into_parts().0, weights, "none");
+    let projector =
+        import_voxtral_realtime_projector_checkpoint(root.path(), admission, opts).unwrap();
+    let mut projector = session(projector.graph, projector.weights, "none");
+    let samples = [0.5, -1., 2., 3., 0.25, 1.5, -3., 1.75];
+    let input = |rows: &[f32], group| {
+        Tensor::from_raw(
+            DataType::BFloat16,
+            vec![1, 1, rows.len() / group, group],
+            &voxtral_bf16_bytes(rows),
+        )
+        .unwrap()
+    };
+    let [h1, h2, k, v] = [
+        Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2]).unwrap(),
+        Tensor::zeros(DataType::Float32, vec![1, 3, 1, 1]).unwrap(),
+        Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap(),
+        Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap(),
+    ];
+    let stem_out = stem
+        .run(&[
+            ("input_features", &input(&samples, 2)),
+            ("past_state.0.convolution", &h1),
+            ("past_state.1.convolution", &h2),
+        ])
+        .unwrap();
+    let ids = (0i64..4).flat_map(i64::to_le_bytes).collect::<Vec<_>>();
+    let ids = Tensor::from_raw(DataType::Int64, vec![1, 4], &ids).unwrap();
+    let encoded = encoder
+        .run(&[
+            ("inputs_embeds", &stem_out[0]),
+            ("position_ids", &ids),
+            ("past_state.0.key", &k),
+            ("past_state.0.value", &v),
+        ])
+        .unwrap();
+    let packed =
+        Tensor::from_raw(DataType::BFloat16, vec![1, 2, 2, 3], encoded[0].as_bytes()).unwrap();
+    let projected = projector.run(&[("audio_hidden_states", &packed)]).unwrap();
+    let mut run = |rows: &[f32], offset: i64, [h1, h2, k, v]: [&Tensor; 4]| {
+        let offset = Tensor::from_raw(DataType::Int64, vec![], &offset.to_le_bytes()).unwrap();
+        audio
+            .run(&[
+                ("input_features", &input(rows, 4)),
+                ("position_offset", &offset),
+                ("past_state.0.convolution", h1),
+                ("past_state.1.convolution", h2),
+                ("past_state.0.key", k),
+                ("past_state.0.value", v),
+            ])
+            .unwrap()
+    };
+    let all = run(&samples, 0, [&h1, &h2, &k, &v]);
+    assert_eq!(all[0].shape, [1, 2, 3]);
+    for (actual, expected) in all.iter().zip([
+        &projected[0],
+        &stem_out[1],
+        &stem_out[2],
+        &encoded[1],
+        &encoded[2],
+    ]) {
+        assert_eq!(actual.shape, expected.shape);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
+    let first = run(&samples[..4], 0, [&h1, &h2, &k, &v]);
+    let second = run(
+        &samples[4..],
+        2,
+        [&first[1], &first[2], &first[3], &first[4]],
+    );
+    let joined = [first[0].as_bytes(), second[0].as_bytes()].concat();
+    assert_eq!(joined, all[0].as_bytes());
+    for (actual, expected) in second[1..].iter().zip(&all[1..]) {
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
 }
 
 #[test]
