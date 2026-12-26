@@ -139,7 +139,9 @@ impl Projection {
                     let fields = (0..binding.spec.fields.len())
                         .map(|_| next())
                         .collect::<Result<Vec<_>>>()?;
-                    let prior = source.dense().expect("validated bundle");
+                    let prior = port.prior(source, |name| {
+                        tensors.iter().find_map(|&(n, t)| (n == name).then_some(t))
+                    })?;
                     if discarded || port.id == root {
                         binding.check(fields.iter(), Some(prior))?;
                         if !discarded {

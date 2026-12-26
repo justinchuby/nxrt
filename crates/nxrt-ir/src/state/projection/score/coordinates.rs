@@ -7,23 +7,33 @@ pub(in crate::state) type PositionRule = KvPositionRule<ValueId>;
 
 #[derive(Debug, Clone)]
 pub(in crate::state) struct Coordinates {
-    pub feeds: [(String, [Dim; 2]); 2],
+    pub feeds: [(CoordinateSource, [Dim; 2]); 2],
     pub output: Option<String>,
 }
 
-fn feed(g: &Graph, id: ValueId) -> Option<(String, [Dim; 2])> {
+#[derive(Debug, Clone)]
+pub(in crate::state) enum CoordinateSource {
+    Input(String),
+    Field(ValueId, usize),
+}
+
+fn feed(
+    g: &Graph,
+    id: ValueId,
+    field: Option<&(ValueId, usize)>,
+) -> Option<(CoordinateSource, [Dim; 2])> {
     let v = g.value(id);
-    if !v.is_graph_input()
-        || v.producer().is_some()
-        || g.is_initializer(id)
-        || v.tensor_dtype()? != DataType::Int32
-    {
+    if g.is_initializer(id) || v.tensor_dtype()? != DataType::Int32 {
         return None;
     }
-    Some((
-        v.name.clone()?,
-        v.tensor_shape()?.as_slice().try_into().ok()?,
-    ))
+    let source = match field {
+        Some(&(root, index)) if !v.is_graph_input() => CoordinateSource::Field(root, index),
+        None if v.is_graph_input() && v.producer().is_none() => {
+            CoordinateSource::Input(v.name.clone()?)
+        }
+        _ => return None,
+    };
+    Some((source, v.tensor_shape()?.as_slice().try_into().ok()?))
 }
 
 fn matrix(g: &Graph, id: ValueId, axes: &[i64]) -> Option<ValueId> {
@@ -100,6 +110,7 @@ pub(in crate::state) fn coordinates(
     g: &Graph,
     mask: ValueId,
     query: ValueId,
+    fields: &HashMap<ValueId, (ValueId, usize)>,
 ) -> Option<(ValueId, PositionRule, Coordinates)> {
     let (local, causal, bias) =
         if let Some([local, causal]) = binary(g, mask, "And", DataType::Bool) {
@@ -119,7 +130,7 @@ pub(in crate::state) fn coordinates(
     if cat.attributes.len() != 1 || cat.attr("axis")?.as_int()? != 1 || current != *step {
         return None;
     }
-    let feeds = [feed(g, *past)?, feed(g, current)?];
+    let feeds = [feed(g, *past, fields.get(past))?, feed(g, current, None)?];
     let [batch, rows] = feeds[1].1;
     let [qb, _, u, _] = g.value(query).tensor_shape()?[..] else {
         return None;

@@ -135,6 +135,48 @@ cannot restore it. A snapshot limit failure aborts the entire attempt.
 The [Native tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 cover mixed rollback, a moved archive, branch isolation and owner rejection.
 
+## Appending a tensor field
+
+Some state grows with each observation. Position histories and time-major
+features are two examples. Keep the ordinary tensor expression visible
+and make the extent change explicit on the replacement.
+
+```text
+step [U,D] ───────────┐
+prior ─ StateRead ─ [P,D] ─ Concat(axis=0) ─ [P+U,D] ─┬─ other readers
+  │                                                  │
+  └───────────────────── StateReplace(append_axis=0) ◄─┘
+                                  │
+                                  ▼
+                               successor
+```
+
+The optional integer `append_axis` on `StateReplace` authorizes one
+single-field transition from a graph input. Use a nonnegative axis.
+The operands of standard `Concat` must be the field read from that exact
+version followed by a public tensor input. Match the axes, dtype, rank
+and every dimension outside the append axis. The previous and successor
+lengths use distinct symbols. The successor must still be compatible
+with the input schema under symbol renaming.
+
+`NativeSchema::bundle_append` identifies the step and axis. The session
+checks the concrete result against the previous length plus the bound
+step length before retaining it. This includes discarded results. A
+missing attribute keeps the fixed-shape contract. Use one append per
+lineage per call and carry its result into the next call. A sibling
+append may independently read the same parent.
+
+The tensor graph retains the Concat. A paged reader can borrow its
+result before publication. Once all readers finish, a private result
+with one destination can move into the retained bundle. Shared and public
+results require independent storage. Whole-invocation recovery pins
+the previous tensor. The append proof alone grants no interior cut,
+bounded retention or right to evict. Account for the full tensor and
+any pinned versions when sizing a trajectory.
+
+See [Mobius construction](MOBIUS_MODELING.md#appending-observations) and
+the [session tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/coordinates.rs).
+
 ## Mixed state in one graph
 
 State edges identify immutable versions. Ordinary tensor edges carry
@@ -2031,18 +2073,22 @@ see the later 6 and the tied 9 under position causality alone. Truncating
 the KV read at the query's storage index changes the result.
 
 ```text
-past_position_history [B,P] ─┐
-position_ids [B,U] ──────────┴─ Concat(axis 1) ─► present_position_history [B,L]
-         │                                            │
-         └─ query coordinates                 key coordinates
-                 └──────────── reader rule ───────────┘
-                                   │
+past_position_history ─ StateRead ─ [B,P] ─┐
+position_ids [B,U] ────────────────► Concat(axis 1)
+       │                                  ├─ StateReplace ─► present_position_history
+       └─ query coordinates         key coordinates [B,L]
+                └────── reader rule ──────┘
+                             │
 past.i ─ KVAppend(K,V) ─► present.i ─ KVAttention(Q, rule)
 ```
 
-Mobius emits one INT32 feedback pair for the stack. Retain it with the
-matching KV versions across calls, forks and retries. A length check cannot
-identify coordinates from another branch of the same length. A graph that
+Mobius emits one [appendable bundle](#appending-a-tensor-field) for the
+stack. Its schema is `pkg.nxrt.position_history.v1` with one INT32 field
+`positions`. Seed it with [B,0] for an empty history. Bind its two ports
+to one slot in the same handle as the KV slots. This keeps the matched
+versions together across sessions, forks, cancellation and restore.
+Raw invocation still lets the caller choose independent snapshots. A
+length check cannot identify a different branch of equal length. A graph that
 uses only append indices needs no coordinate feedback. A separate key
 padding input and speculative trunk cuts remain disabled for these rules.
 

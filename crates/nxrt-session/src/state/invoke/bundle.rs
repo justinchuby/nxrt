@@ -1,5 +1,5 @@
-//! Immutable shape-invariant tensor state. A binding identifies both the authorization
-//! to share and the exact schema that its graph proved before execution.
+//! Immutable tensor state with checked version transitions. A binding
+//! identifies the sharing authority and the exact schema proved by its graph.
 use super::*;
 use nxrt_ir::{Dim, SymbolId, state::BundleSpec};
 
@@ -24,6 +24,38 @@ impl Default for BundleOwner {
 pub(super) struct BundleBinding {
     pub(super) owner: BundleOwner,
     pub(super) spec: Arc<BundleSpec>,
+}
+
+/// The caller's retained binding can belong to another graph. Only this
+/// output's proved transition can change a concrete extent.
+pub(super) struct Prior<'a> {
+    fields: &'a [Tensor],
+    append: Option<(usize, usize)>,
+}
+
+impl InvocationPort {
+    pub(super) fn prior<'a, 'b>(
+        &self,
+        value: &'a StateValue,
+        feed: impl Fn(&str) -> Option<&'b Tensor>,
+    ) -> Result<Prior<'a>> {
+        let fields = value.dense().expect("validated bundle");
+        let append = if let Some((axis, name)) = &self.append {
+            let length = feed(name)
+                .and_then(|t| t.shape.get(*axis))
+                .and_then(|n| fields[0].shape[*axis].checked_add(*n))
+                .ok_or_else(|| {
+                    rejected(format!(
+                        "bundle output {:?} needs a representable append from {name:?} axis {axis}",
+                        self.name
+                    ))
+                })?;
+            Some((*axis, length))
+        } else {
+            None
+        };
+        Ok(Prior { fields, append })
+    }
 }
 
 impl BundleBinding {
@@ -70,7 +102,7 @@ impl BundleBinding {
     pub(super) fn check<'a>(
         &self,
         fields: impl ExactSizeIterator<Item = &'a Tensor>,
-        prior: Option<&[Tensor]>,
+        prior: Option<Prior<'_>>,
     ) -> Result<()> {
         self.check_count(fields.len())?;
         for (i, (f, t)) in self.spec.fields.iter().zip(fields).enumerate() {
@@ -86,13 +118,19 @@ impl BundleBinding {
                     self.spec.schema, f.name, f.dtype, f.shape, t.dtype, t.shape
                 )));
             }
-            if let Some(old) = prior
-                && t.shape != old[i].shape
-            {
-                return Err(rejected(format!(
-                    "bundle {:?} field {:?} changed shape from {:?} to {:?}, preserve the bound extents",
-                    self.spec.schema, f.name, old[i].shape, t.shape
-                )));
+            if let Some(old) = &prior {
+                for (axis, &actual) in t.shape.iter().enumerate() {
+                    let expected = match old.append {
+                        Some((a, n)) if a == axis => n,
+                        _ => old.fields[i].shape[axis],
+                    };
+                    if actual != expected {
+                        return Err(rejected(format!(
+                            "bundle {:?} field {:?} changed shape from {:?} to {:?}, axis {axis} requires {expected}, preserve all extents except a declared append",
+                            self.spec.schema, f.name, old.fields[i].shape, t.shape
+                        )));
+                    }
+                }
             }
             t.try_as_host_bytes()?;
         }
@@ -104,10 +142,11 @@ impl BundleBinding {
     pub(super) fn retain(
         &self,
         fields: Vec<Tensor>,
-        prior: Option<&[Tensor]>,
+        prior: Option<Prior<'_>>,
     ) -> Result<StateValue> {
+        let initial = prior.is_none();
         self.check(fields.iter(), prior)?;
-        if prior.is_none() {
+        if initial {
             bind_symbols(&self.spec, &fields, &mut HashMap::new())?;
         }
         let fields = fields

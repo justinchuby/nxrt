@@ -606,17 +606,35 @@ fn opaque_histories_preserve_position_rules_and_explicit_feedback() -> Result<()
                 .build_with_history(&module, limits, Some("valid"))
                 .is_err()
         );
-        let g = CausalLMTask::default().build_with_history(&module, limits, None)?;
+        let mut g = CausalLMTask::default().build_with_history(&module, limits, None)?;
+        // This shape-only decoder fixture has no backing checkpoint.
+        for (_, w) in g.initializers_mut() {
+            if let nxrt_ir::WeightRef::Unresolved { dtype, dims } = w {
+                let bytes = vec![0; dims.iter().product::<usize>() * dtype.byte_size()];
+                *w = nxrt_ir::WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                    *dtype,
+                    dims.clone(),
+                    bytes,
+                )));
+            }
+        }
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap();
+        let g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+        let schema = nxrt_ir::state::native_schema(&g).unwrap();
         for (ports, name) in [
             (g.inputs(), "past_position_history"),
             (g.outputs(), "present_position_history"),
         ] {
-            let port = ports
+            let port = *ports
                 .iter()
-                .map(|&id| g.value(id))
-                .find(|v| v.name.as_deref() == Some(name))
+                .find(|&&id| g.value(id).name.as_deref() == Some(name))
                 .unwrap();
-            assert_eq!(port.tensor_dtype(), Some(DataType::Int32));
+            let spec = schema.bundle_spec(port).unwrap();
+            assert_eq!(spec.fields[0].dtype, DataType::Int32);
+            assert_eq!(
+                schema.bundle_append(port).map(|a| a.axis),
+                (!g.value(port).is_graph_input()).then_some(1)
+            );
         }
         let roots = g
             .inputs()

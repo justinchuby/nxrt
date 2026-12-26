@@ -758,3 +758,69 @@ fn one_feed_reaches_both_the_tensor_producer_and_paged_kernel() -> anyhow::Resul
     assert_eq!(tuple[1].1.to_vec_f32(), [4., 6.]);
     Ok(())
 }
+
+#[test]
+fn moved_package_keeps_growing_positions_with_their_pages() -> anyhow::Result<()> {
+    use super::super::super::coordinates;
+    let source = tempfile::tempdir()?;
+    let dest = tempfile::tempdir()?;
+    let mut doc = manifest()?;
+    let workflow = &mut doc["pipeline"]["workflow"];
+    let slots = &mut workflow["slot_groups"]["coupled"]["binding"]["slots"];
+    slots["history"]["bindings"]["step"] = json!({"input":"kv","successor":"next"});
+    slots["carry"]["bindings"]["step"] = json!({"input":"coordinates","successor":"extended"});
+    workflow["inputs"]["ids"] = json!({"contract":{"dtype":"int32","shape":[1,1]},"role":{"kind":"opaque"},"source":{"kind":"application","name":"ids"}});
+    workflow["inputs"]["values"] = workflow["inputs"]["x"].clone();
+    workflow["inputs"]["values"]["source"]["name"] = json!("values");
+    workflow["steps"][0]["inputs"] = json!({"q":"x","k":"x","v":"values","ids":"ids"});
+    workflow["steps"][0]["outputs"] = json!({"y":"y"});
+    fs::write(
+        source.path().join("step.onnx"),
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(&coordinates::model()?))?,
+    )?;
+    save(source.path(), &doc)?;
+    let path = dest.path().join("positions.nxrtpackage");
+    pack(source.path(), &path)?;
+    source.close()?;
+
+    let mut opts = options(Arc::new(Mappings::default()))?;
+    opts.capacity = 2.try_into()?;
+    let counts = StoreCounts::chunks();
+    opts.owners.insert(
+        "history".into(),
+        KvOwner::with_store(opts.capacity, counts.observe(pool(8)?)).into(),
+    );
+    let mut program = ManagedWorkflow::open_package(&path, None, opts)?;
+    let seed = program.initial_fields(
+        "carry",
+        vec![("rows", Tensor::zeros(DataType::Int32, vec![1, 0])?)],
+    )?;
+    let mut head = program.start(&[("carry", seed)])?;
+    let request = |position: i32, v: f32| -> anyhow::Result<_> {
+        let mut args = feeds([0., 0.])?;
+        args.insert(
+            "values".into(),
+            Value::from_slice_f32(&[v, 0.], &[1, 1, 1, 2])?,
+        );
+        args.insert(
+            "ids".into(),
+            Value::from_raw_bytes(position.to_le_bytes().to_vec(), &[1, 1], DataType::Int32)?,
+        );
+        Ok(args)
+    };
+    program.run_tensors(&mut head, request(4, 3.)?)?;
+    let mut fork = program.fork(&head)?;
+    for (s, pos, want) in [(&mut head, 1, 7.), (&mut fork, 6, 5.)] {
+        let result = program.run_tensors(s, request(pos, 7.)?)?;
+        assert_eq!(result["result"].to_vec_f32()?, [want, 0.]);
+        assert!(program.run_tensors(s, request(9, 11.)?).is_err());
+        assert_eq!(s.turn(), 2);
+        assert_eq!(
+            s.export_fields("carry")?[0].1.as_bytes(),
+            [4i32, pos].map(i32::to_le_bytes).concat()
+        );
+        assert_eq!(s.export_bytes("history")?, 32);
+    }
+    assert_eq!(counts.exported_bytes(), 0);
+    Ok(())
+}

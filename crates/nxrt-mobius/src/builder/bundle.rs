@@ -23,6 +23,41 @@ impl GraphBuilder {
         })
     }
 
+    /// Publish the result of Concat(StateRead(input), step) as a
+    /// single-field successor. The IR checks direct origins, public step,
+    /// axis and invariant dimensions at finish. Supply the same tensor
+    /// to any readers to avoid a second concatenation.
+    pub fn bundle_append_output(
+        &mut self,
+        name: &str,
+        input: &StateBundle,
+        axis: usize,
+        joined: &Value,
+    ) -> Result<()> {
+        let [field] = input.spec.fields.as_slice() else {
+            return Err(invalid("bundle append requires exactly one field"));
+        };
+        if !matches!(field.shape.get(axis), Some(Dim::Symbolic(_))) {
+            return Err(invalid(format!(
+                "bundle append axis {axis} must be symbolic in field {field:?}"
+            )));
+        }
+        let id = self.check(joined)?;
+        let prior = input.check(&self.ops())?;
+        let next = self.auto_value();
+        self.graph
+            .value_mut(next)
+            .set_declared_type(Some(bundle_type()));
+        input.emit(
+            &mut self.ops(),
+            "StateReplace",
+            vec![Some(prior), Some(id)],
+            vec![next],
+            Some(axis),
+        );
+        self.output(name, &self.handle(next))
+    }
+
     pub fn bundle_output(&mut self, name: &str, state: &StateBundle) -> Result<()> {
         self.require_state_output(&state.edge)?;
         self.output(name, &state.edge)
@@ -51,9 +86,14 @@ impl StateBundle {
         name: &str,
         inputs: Vec<Option<ValueId>>,
         outputs: Vec<ValueId>,
+        append_axis: Option<usize>,
     ) {
         let mut n = Node::new(NodeId(0), name, inputs, outputs).with_domain(DOMAIN);
         n.attributes.extend(self.spec.attributes());
+        if let Some(axis) = append_axis {
+            n.attributes
+                .insert("append_axis".into(), Attribute::Int(axis as i64));
+        }
         n.name = op.next_node_name(name);
         n.version = Some(VERSION as i64);
         op.builder.graph.insert_node(n);
@@ -72,7 +112,7 @@ impl StateBundle {
             outputs.push(id);
         }
         let values = outputs.iter().map(|&id| op.builder.handle(id)).collect();
-        self.emit(op, "StateRead", vec![Some(state)], outputs);
+        self.emit(op, "StateRead", vec![Some(state)], outputs, None);
         Ok(values)
     }
 
@@ -114,7 +154,7 @@ impl StateBundle {
             .graph
             .value_mut(next)
             .set_declared_type(Some(bundle_type()));
-        self.emit(op, "StateReplace", inputs, vec![next]);
+        self.emit(op, "StateReplace", inputs, vec![next], None);
         Ok(Self {
             edge: op.builder.handle(next),
             spec: self.spec.clone(),

@@ -5,7 +5,9 @@
 use super::decoder::{BuiltModel, head_major_decoder_io};
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    builder::{
+        BundleField, BundleSpec, GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value,
+    },
     component::{LinearWeights, TensorBinding},
     functional::WeightOrientation,
     nn::{
@@ -4789,9 +4791,10 @@ impl CausalLMTask {
     /// publishes present.i, indexed by source block. Optionally supply a
     /// name for INT64 [batch,total_tokens] key validity across the full
     /// history. Padding restricts reads and does not suppress appends.
-    /// Coordinate rules take INT32 position_ids and past_position_history
-    /// and return present_position_history. Retain it alongside the matching
-    /// KV versions. These rules do not accept a separate padding input.
+    /// Coordinate rules take INT32 position_ids and an opaque
+    /// past_position_history bundle. Publish present_position_history
+    /// together with the matching KV versions. These rules do not accept
+    /// a separate padding input.
     pub fn build_with_history(
         self,
         module: &DenseDecoder,
@@ -4810,12 +4813,26 @@ impl CausalLMTask {
         let padding = Self::padding_input(&mut graph, batch, attention_mask_input)?
             .map(|input| graph.ops().kv_padding(&input))
             .transpose()?;
-        let position_history = if module.position_history {
+        let (coordinates, position_history) = if module.position_history {
             let past = graph.symbol("past_tokens")?;
-            let input = graph.input("past_position_history", DataType::Int32, vec![batch, past])?;
-            Some(PositionHistory::new(&graph.ops(), input)?)
+            let input = graph.bundle_input(
+                "past_position_history",
+                BundleSpec {
+                    schema: "pkg.nxrt.position_history.v1".into(),
+                    fields: vec![BundleField {
+                        name: "positions".into(),
+                        dtype: DataType::Int32,
+                        shape: vec![batch, past],
+                    }],
+                },
+            )?;
+            let positions = input.read(&mut graph.ops())?.remove(0);
+            (
+                Some(input),
+                Some(PositionHistory::new(&graph.ops(), positions)?),
+            )
         } else {
-            None
+            (None, None)
         };
         let caches = module
             .cache_layers
@@ -4832,8 +4849,14 @@ impl CausalLMTask {
             },
             padding,
         )?;
-        if let Some(history) = result.position_history {
-            graph.output("present_position_history", history.value())?;
+        if let Some(input) = coordinates {
+            let next = result.position_history.ok_or_else(|| {
+                invalid(
+                    "position history",
+                    "missing successor for the coordinate bundle",
+                )
+            })?;
+            graph.bundle_append_output("present_position_history", &input, 1, next.value())?;
         }
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
