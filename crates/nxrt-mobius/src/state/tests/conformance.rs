@@ -57,6 +57,166 @@ fn constant(op: &mut OpBuilder<'_>, dims: &[usize], values: &[f32]) -> Value {
     .unwrap()
 }
 
+fn placed_session(builder: nxrt_session::SessionBuilder, metal: bool) -> InferenceSession {
+    use nxrt_session::{
+        PluginExecutionProvider,
+        plugin_interop::{NativePluginSpec, PluginPlacement, is_plugin_fused_node},
+    };
+    let builder = if metal {
+        let path = std::env::var_os("NXRT_TEST_PLUGIN_PATH")
+            .expect("set NXRT_TEST_PLUGIN_PATH to the trusted Drift plugin");
+        let spec = NativePluginSpec::host(
+            path.into(),
+            Some("ml_drift:metal".into()),
+            "ml_drift",
+            "metal",
+            Default::default(),
+            PluginPlacement::Exclusive,
+        )
+        .unwrap();
+        let cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
+        builder.execution_provider(Arc::new(
+            PluginExecutionProvider::new(spec, Arc::new(cpu)).unwrap(),
+        ))
+    } else {
+        builder.device(DevicePreference::Cpu)
+    };
+    let session = builder.build().unwrap();
+    if metal {
+        let nodes = session.graph().nodes();
+        assert!(
+            !nodes.is_empty() && nodes.values().all(is_plugin_fused_node),
+            "expected the entire graph on the plugin, got {nodes:?}"
+        );
+    }
+    session
+}
+
+#[test]
+fn linear_prefix_aligns_each_lane_and_intersects_explicit_holes() -> Result<()> {
+    check_linear_prefix(false)
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement"]
+fn metal_linear_prefix_aligns_each_lane_and_intersects_explicit_holes() -> Result<()> {
+    check_linear_prefix(true)
+}
+
+fn check_linear_prefix(metal: bool) -> Result<()> {
+    use nxrt_ir::state::{KvAttentionOptions, KvVisibility};
+    let mut g = builder();
+    let cache = g.indexed_kv_input(
+        "bank",
+        0,
+        KvSpec {
+            batch: 2.into(),
+            value_width: nz(2),
+            capacity: nz(4),
+            ..spec()
+        },
+        StateAliasing::Forbidden,
+    )?;
+    let shape = vec![2.into(), 1.into(), 2.into(), 1.into()];
+    let q = g.input("q", DataType::Float32, shape.clone())?;
+    let k = g.input("k", DataType::Float32, shape)?;
+    let v = g.input(
+        "v",
+        DataType::Float32,
+        vec![2.into(), 1.into(), 2.into(), 2.into()],
+    )?;
+    let start = g.input("start", DataType::Int64, vec![2.into()])?;
+    let length = g.input("valid", DataType::Int64, vec![2.into()])?;
+    let mask = g.kv_visibility_input("holes", &q, &cache)?;
+    let mut op = g.ops();
+    let next = op.kv_indexed_update(&cache, &k, &v, &start)?;
+    let read = |left| IndexedKvRead::Prefix {
+        valid_lengths: &length,
+        options: KvAttentionOptions {
+            visibility: KvVisibility {
+                causal: true,
+                left: Some(left),
+                right: None,
+            },
+            scale: Some(0.25),
+            softcap: Some(2.),
+        },
+    };
+    assert!(
+        op.kv_indexed_attention(&q, &next, read(-2), None)
+            .unwrap_err()
+            .to_string()
+            .contains("left_window_size")
+    );
+    let local = op.kv_indexed_attention(&q, &next, read(1), None)?;
+    let holes = op.kv_indexed_attention(&q, &next, read(1), Some(&mask))?;
+    g.output("local", &local)?;
+    g.output("masked", &holes)?;
+    g.kv_output(&cache, &next)?;
+    let graph = g.finish_component()?.into_parts().0;
+    assert!(
+        graph
+            .nodes()
+            .values()
+            .all(|n| !matches!(n.op_type.as_str(), "Less" | "Range" | "And"))
+    );
+    let mut s = placed_session(
+        InferenceSession::builder().model_graph(graph, Arc::new(WeightStore::new())),
+        metal,
+    );
+    let outputs = s
+        .run(&[
+            (
+                "past_state.0.key",
+                &float(&[2, 1, 4, 1], &[99., 99., 99., 99., 0., 1., 99., 99.]),
+            ),
+            (
+                "past_state.0.value",
+                &float(
+                    &[2, 1, 4, 2],
+                    &[99.; 8]
+                        .into_iter()
+                        .chain([0., 0., 1., -1., 99., 99., 99., 99.])
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            ("q", &float(&[2, 1, 2, 1], &[1.; 4])),
+            ("k", &float(&[2, 1, 2, 1], &[1., 3., 3., 5.])),
+            (
+                "v",
+                &float(&[2, 1, 2, 2], &[1., -1., 3., -3., 3., -3., 5., -5.]),
+            ),
+            ("start", &int(&[2], &[0, 2])),
+            ("valid", &int(&[2], &[2, 4])),
+            (
+                "holes",
+                &Tensor::from_raw(
+                    DataType::Bool,
+                    vec![2, 1, 2, 4],
+                    &[1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0],
+                )
+                .unwrap(),
+            ),
+        ])
+        .unwrap();
+    let average = |a: f32, b: f32| {
+        let weight = |x: f32| (2. * (x * 0.25 / 2.).tanh()).exp();
+        (a * weight(a) + b * weight(b)) / (weight(a) + weight(b))
+    };
+    let x = average(1., 3.);
+    let y = average(3., 5.);
+    assert_eq!(outputs[0].shape, [2, 1, 2, 2]);
+    for (got, expected) in outputs[0]
+        .to_vec_f32()
+        .iter()
+        .zip([1., -1., x, -x, x, -x, y, -y])
+    {
+        assert!((got - expected).abs() < 1e-5, "{got} vs {expected}");
+    }
+    assert_eq!(outputs[1].to_vec_f32(), [1., -1., 1., -1., 3., -3., 0., 0.]);
+    Ok(())
+}
+
 #[test]
 fn indexed_kv_keeps_unwritten_rows_and_cross_attention_never_writes() {
     let mut g = builder();
@@ -99,10 +259,18 @@ fn indexed_kv_keeps_unwritten_rows_and_cross_attention_never_writes() {
             .contains("valid lengths")
     );
     assert!(
-        op.kv_indexed_attention(&q, &next, IndexedKvRead::Prefix { valid_lengths: &q }, None)
-            .unwrap_err()
-            .to_string()
-            .contains("valid lengths")
+        op.kv_indexed_attention(
+            &q,
+            &next,
+            IndexedKvRead::Prefix {
+                valid_lengths: &q,
+                options: Default::default()
+            },
+            None
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("valid lengths")
     );
     assert!(
         op.kv_indexed_attention(
@@ -124,6 +292,7 @@ fn indexed_kv_keeps_unwritten_rows_and_cross_attention_never_writes() {
             &next,
             IndexedKvRead::Prefix {
                 valid_lengths: &length,
+                options: Default::default(),
             },
             None,
         )

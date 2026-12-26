@@ -2,8 +2,7 @@
 //! feedback. Keep model policy and the numerical oracle outside the session.
 use super::*;
 use nxrt_session::{
-    PluginExecutionProvider, SharedWeightGroup,
-    plugin_interop::{NativePluginSpec, PluginPlacement, is_plugin_fused_node},
+    SharedWeightGroup,
     state::{
         FeedbackSession, GraphStateBinding, StateConflict, StateDecision, StateExtent, StateHandle,
         TensorSlot, TensorState, TensorStateSpec, WriteOutcome,
@@ -76,34 +75,7 @@ fn session_for(group: &SharedWeightGroup, width: usize, metal: bool) -> Inferenc
     let builder = InferenceSession::builder()
         .model_graph(graph(width), Arc::new(WeightStore::new()))
         .weight_sharing_group(group);
-    let builder = if metal {
-        let path = std::env::var_os("NXRT_TEST_PLUGIN_PATH")
-            .expect("set NXRT_TEST_PLUGIN_PATH to the trusted Drift plugin");
-        let spec = NativePluginSpec::host(
-            path.into(),
-            Some("ml_drift:metal".into()),
-            "ml_drift",
-            "metal",
-            Default::default(),
-            PluginPlacement::Exclusive,
-        )
-        .unwrap();
-        let cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
-        builder.execution_provider(Arc::new(
-            PluginExecutionProvider::new(spec, Arc::new(cpu)).unwrap(),
-        ))
-    } else {
-        builder.device(DevicePreference::Cpu)
-    };
-    let session = builder.build().unwrap();
-    if metal {
-        let nodes = session.graph().nodes();
-        assert!(
-            !nodes.is_empty() && nodes.values().all(is_plugin_fused_node),
-            "expected the entire filter on the plugin, got {nodes:?}"
-        );
-    }
-    session
+    placed_session(builder, metal)
 }
 
 fn schema(group: &SharedWeightGroup) -> TensorStateSpec {

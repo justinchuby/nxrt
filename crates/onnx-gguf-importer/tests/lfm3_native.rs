@@ -744,6 +744,28 @@ fn native_lfm3_fixed_kv_tensor_scatter_matches_scalar_reference() {
     assert!(edges.iter().all(|&id| built.graph.try_value(id).is_some()));
     assert!(edges.windows(2).all(|pair| pair[0] != pair[1]));
 
+    // Full and local readers share a length vector across prefill and decode.
+    let readers: Vec<_> = built
+        .graph
+        .nodes()
+        .values()
+        .filter(|n| n.op_type == "Attention")
+        .collect();
+    assert_eq!(readers.len(), 2);
+    let lengths = readers[0].inputs()[6].unwrap();
+    let mut windows = Vec::new();
+    for reader in readers {
+        assert_eq!(reader.inputs()[3..6], [None; 3]);
+        assert_eq!(reader.inputs()[6], Some(lengths));
+        assert_eq!(reader.attr("is_causal").and_then(|a| a.as_int()), Some(1));
+        windows.push(reader.attr("left_window_size").and_then(|a| a.as_int()));
+    }
+    windows.sort();
+    assert_eq!(windows, [None, Some(WINDOW as i64 - 1)]);
+    let mut sliced = built.graph.clone();
+    nxrt_ir::state::lower_fixed_attention_prefix(&mut sliced, built.max_sequence_length).unwrap();
+    assert_eq!(sliced.outputs(), built.graph.outputs());
+
     // Fixed-capacity LFM3 emits TensorScatter KV updates with StateAliasing::Permitted.
     let scatter_count = built
         .graph

@@ -421,8 +421,11 @@ pub struct KvSpec {
 /// in 1..=capacity. Circular origins are nonnegative and wrap modulo capacity.
 #[derive(Clone, Copy, Debug)]
 pub enum IndexedKvRead<'a> {
+    /// Logical key zero is physical slot zero. Align the last query with
+    /// the last valid key when applying a causal or windowed rule.
     Prefix {
         valid_lengths: &'a Value,
+        options: nxrt_ir::state::KvAttentionOptions,
     },
     Circular {
         oldest: &'a Value,
@@ -1138,15 +1141,6 @@ impl OpBuilder<'_> {
                 "kv_attention reads append storage; indexed KV requires valid lengths via kv_indexed_attention and local KV requires its window mask",
             ));
         }
-        self.kv_masked_attention(query, state, mask)
-    }
-
-    pub(crate) fn kv_masked_attention(
-        &mut self,
-        query: &Value,
-        state: &KvCache,
-        mask: Option<&Value>,
-    ) -> Result<Value> {
         let state = state.declared()?;
         self.builder.check_edge(&state.edge)?;
         let [key, value] = &state.edge.values;
@@ -1166,17 +1160,15 @@ impl OpBuilder<'_> {
     ) -> Result<Value> {
         let state = state.declared()?;
         self.builder.check_edge(&state.edge)?;
-        let (oldest, valid_lengths) = match (state.update, read) {
-            (KvUpdate::Indexed(IndexedMode::Linear), IndexedKvRead::Prefix { valid_lengths }) => {
-                (None, valid_lengths)
-            }
+        let valid_lengths = match (state.update, read) {
             (
+                KvUpdate::Indexed(IndexedMode::Linear),
+                IndexedKvRead::Prefix { valid_lengths, .. },
+            )
+            | (
                 KvUpdate::Indexed(IndexedMode::Circular),
-                IndexedKvRead::Circular {
-                    oldest,
-                    valid_lengths,
-                },
-            ) => (Some(oldest), valid_lengths),
+                IndexedKvRead::Circular { valid_lengths, .. },
+            ) => valid_lengths,
             (KvUpdate::Indexed(IndexedMode::Circular), _) => {
                 return Err(invalid(
                     "circular KV requires the oldest position per row; use IndexedKvRead::Circular",
@@ -1197,12 +1189,33 @@ impl OpBuilder<'_> {
         self.validate_kv_query(query, key)?;
         let batch = rank4(self, key, "indexed KV storage")?.shape[0].clone();
         self.kv_control(valid_lengths, &batch, "valid lengths")?;
-        if let Some(origin) = oldest {
-            self.kv_control(origin, &batch, "oldest positions")?;
-        }
         if let Some(mask) = mask {
             self.check_kv_mask(query, key, mask)?;
         }
+        let origin = match read {
+            IndexedKvRead::Prefix { options, .. } => {
+                let attrs = options.attributes().map_err(invalid)?;
+                let attrs = attrs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.clone()))
+                    .collect::<Vec<_>>();
+                return self.onnx(
+                    "Attention",
+                    &[
+                        query.into(),
+                        key.into(),
+                        value.into(),
+                        mask.map_or(Input::Missing, Input::Value),
+                        Input::Missing,
+                        Input::Missing,
+                        valid_lengths.into(),
+                    ],
+                    &attrs,
+                );
+            }
+            IndexedKvRead::Circular { oldest, .. } => oldest,
+        };
+        self.kv_control(origin, &batch, "oldest positions")?;
         let capacity = state.capacity.get() as i64;
         let slots = self.onnx(
             "Range",
@@ -1211,13 +1224,9 @@ impl OpBuilder<'_> {
         )?;
         // Keep both caches in physical order. Rotate just the visibility
         // information. Subtraction is safe even for an INT64_MAX origin.
-        let positions = if let Some(origin) = oldest {
-            let origin = self.onnx("Unsqueeze", &[origin.into(), Input::Ints(&[1, 2, 3])], &[])?;
-            let distance = self.sub(&slots, &origin)?;
-            self.onnx("Mod", &[(&distance).into(), Input::I64(capacity)], &[])?
-        } else {
-            slots
-        };
+        let origin = self.onnx("Unsqueeze", &[origin.into(), Input::Ints(&[1, 2, 3])], &[])?;
+        let distance = self.sub(&slots, &origin)?;
+        let positions = self.onnx("Mod", &[(&distance).into(), Input::I64(capacity)], &[])?;
         let lengths = self.onnx(
             "Unsqueeze",
             &[valid_lengths.into(), Input::Ints(&[1, 2, 3])],
@@ -1225,20 +1234,14 @@ impl OpBuilder<'_> {
         )?;
         let visible = self.onnx("Less", &[(&positions).into(), (&lengths).into()], &[])?;
         let visible = if let Some(mask) = mask {
-            let physical;
-            let mask = if oldest.is_some() {
-                let shape = self.shape(mask)?;
-                let indices = self.onnx("Expand", &[(&positions).into(), (&shape).into()], &[])?;
-                physical = self.onnx(
-                    "GatherElements",
-                    &[mask.into(), (&indices).into()],
-                    &[("axis", Attribute::Int(3))],
-                )?;
-                &physical
-            } else {
-                mask
-            };
-            self.onnx("And", &[(&visible).into(), mask.into()], &[])?
+            let shape = self.shape(mask)?;
+            let indices = self.onnx("Expand", &[(&positions).into(), (&shape).into()], &[])?;
+            let physical = self.onnx(
+                "GatherElements",
+                &[mask.into(), (&indices).into()],
+                &[("axis", Attribute::Int(3))],
+            )?;
+            self.onnx("And", &[(&visible).into(), (&physical).into()], &[])?
         } else {
             visible
         };

@@ -87,6 +87,21 @@ pub(super) fn position_rows(graph: &Graph, view: ValueId) -> Result<ValueId, Str
     input(expand, 0)
 }
 
+fn first_position(graph: &Graph, start: ValueId) -> Result<ValueId, String> {
+    let gather = producer(graph, start, "Gather")?;
+    if !super::standard_output(gather, start)
+        || gather.inputs().len() != 2
+        || gather.attributes.len() != 1
+        || gather.attr("axis").and_then(Attribute::as_int) != Some(1)
+        || !scalar(graph, input(gather, 1)?, 0)
+    {
+        return Err(format!(
+            "fixed prefix start {start:?} must gather position zero along the token axis"
+        ));
+    }
+    input(gather, 0)
+}
+
 fn writes_positions(graph: &Graph, scatter: &Node, positions: ValueId) -> Result<bool, String> {
     if !scatter.domain().is_empty()
         || !matches!(scatter.attributes.get("axis"), Some(Attribute::Int(2)))
@@ -102,20 +117,96 @@ fn writes_positions(graph: &Graph, scatter: &Node, positions: ValueId) -> Result
                     .attr("reduction")
                     .is_none_or(|attr| matches!(attr, Attribute::String(mode) if mode == b"none")))
         }
-        "TensorScatter" => {
-            let start = producer(graph, input(scatter, 2)?, "Gather")?;
-            Ok(
-                matches!(scatter.attributes.get("mode"), Some(Attribute::String(mode)) if mode == b"linear")
-                    && matches!(start.attributes.get("axis"), Some(Attribute::Int(1)))
-                    && input(start, 0)? == positions
-                    && scalar(graph, input(start, 1)?, 0),
-            )
-        }
+        "TensorScatter" => Ok(
+            matches!(scatter.attributes.get("mode"), Some(Attribute::String(mode)) if mode == b"linear")
+                && first_position(graph, input(scatter, 2)?)? == positions,
+        ),
         _ => Ok(false),
     }
 }
 
-/// Restrict all fixed K/V reads and their causal mask to the last written
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prefix {
+    Lengths(ValueId),
+    Mask(ValueId),
+}
+
+impl Prefix {
+    fn positions(self, graph: &Graph, capacity: usize) -> Result<ValueId, String> {
+        match self {
+            Self::Lengths(end) => {
+                // The end of a linear write is start + U. Bind both operands
+                // to the same position tensor before using this as a slice end.
+                let sum = producer(graph, end, "Add")?;
+                let positions = first_position(graph, input(sum, 0)?)?;
+                let count = input(sum, 1)?;
+                let shape = producer(graph, count, "Shape")?;
+                if !super::standard_output(sum, end)
+                    || !sum.attributes.is_empty()
+                    || sum.inputs().len() != 2
+                    || !super::standard_output(shape, count)
+                    || shape.inputs() != [Some(positions)]
+                    || shape.attributes.len() != 2
+                    || shape.attr("start").and_then(Attribute::as_int) != Some(1)
+                    || shape.attr("end").and_then(Attribute::as_int) != Some(2)
+                    || graph.value(end).tensor_dtype() != Some(DataType::Int64)
+                    || !matches!(
+                        graph.value(end).tensor_shape().map(Vec::as_slice),
+                        Some([Dim::Static(1)])
+                    )
+                {
+                    return Err(format!(
+                        "logical prefix requires INT64 [1] lengths {end:?} from the first position plus the position count. Use full-capacity reads for other controls"
+                    ));
+                }
+                Ok(positions)
+            }
+            Self::Mask(mask) => {
+                let causal = producer(graph, mask, "LessOrEqual")?;
+                if !canonical_slots(graph, input(causal, 0)?, capacity)
+                    || graph.value(mask).tensor_dtype() != Some(DataType::Bool)
+                    || graph
+                        .value(mask)
+                        .tensor_shape()
+                        .is_none_or(|s| s.len() != 4)
+                {
+                    return Err(format!(
+                        "logical prefix requires a rank-four causal mask over slots [0, {capacity}) at {mask:?}. Use full reads for other slot orders"
+                    ));
+                }
+                position_rows(graph, input(causal, 1)?)
+            }
+        }
+    }
+}
+
+// A tensor graph with an explicit causal mask can also use bounded reads.
+fn mask_end(graph: &mut Graph, positions: ValueId, zero: ValueId) -> ValueId {
+    let shape_param = i64_vector(graph, &[-1]);
+    let sentinel = i64_vector(graph, &[-1]);
+    let one = i64_vector(graph, &[1]);
+    let flat_len = Dim::Symbolic(graph.create_symbol(None));
+    let flat = graph.create_value(DataType::Int64, vec![flat_len]);
+    append(graph, "Reshape", &[positions, shape_param], flat);
+    // The sentinel gives empty position tensors an exclusive end of zero.
+    let sentinel_len = Dim::Symbolic(graph.create_symbol(None));
+    let with_sentinel = graph.create_value(DataType::Int64, vec![sentinel_len]);
+    let mut concat = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(flat), Some(sentinel)],
+        vec![with_sentinel],
+    );
+    concat.attributes.insert("axis".into(), Attribute::Int(0));
+    graph.insert_node(concat);
+    let max = graph.create_value(DataType::Int64, vec![Dim::Static(1)]);
+    append(graph, "ReduceMax", &[with_sentinel, zero], max);
+    let end = graph.create_value(DataType::Int64, vec![Dim::Static(1)]);
+    append(graph, "Add", &[max, one], end);
+    end
+}
+
+/// Restrict all fixed K/V reads and any causal mask to the last written
 /// position. The caller supplies a producer graph with one unpadded sequence
 /// and contiguous absolute positions. Storage and observable presents retain
 /// their full capacity. Validate every reader before mutating any of them.
@@ -138,27 +229,30 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
     let mut shared = None;
     for id in attention {
         let node = graph.node(id);
-        if node.inputs().len() != 4
-            || node.outputs().len() != 1
-            || !matches!(node.attr("is_causal"), None | Some(Attribute::Int(0)))
-        {
+        let prefix = match (node.inputs(), node.attr("is_causal")) {
+            ([Some(_), Some(_), Some(_), None, None, None, Some(end)], Some(Attribute::Int(1))) => {
+                Prefix::Lengths(*end)
+            }
+            ([Some(_), Some(_), Some(_), Some(mask)], None | Some(Attribute::Int(0))) => {
+                Prefix::Mask(*mask)
+            }
+            _ => {
+                return Err(format!(
+                    "logical prefix requires fixed Attention with causal lengths or an explicit causal mask at {id:?}"
+                ));
+            }
+        };
+        if !matches!(node.outputs(), [Some(out)] if super::standard_output(node, *out)) {
             return Err(format!(
-                "logical prefix requires the fixed Attention ABI at {id:?}"
+                "logical prefix requires one standard Attention context at {id:?}. Keep full reads for additional outputs"
             ));
         }
-        let mask = input(node, 3)?;
         let positions = match shared {
-            Some((previous, positions)) if previous == mask => positions,
-            Some(_) => return Err("fixed Attention layers disagree on their causal mask. Use one shared position tensor for fixed prefix reads".into()),
+            Some((previous, positions)) if previous == prefix => positions,
+            Some(_) => return Err("fixed Attention layers disagree on their causal prefix. Use one shared control for fixed prefix reads".into()),
             None => {
-                let causal = producer(graph, mask, "LessOrEqual")?;
-                if !canonical_slots(graph, input(causal, 0)?, capacity) {
-                    return Err(format!(
-                        "logical prefix requires causal slots [0, {capacity}) at {id:?}. Use the full mask for other slot orders"
-                    ));
-                }
-                let positions = position_rows(graph, input(causal, 1)?)?;
-                shared = Some((mask, positions));
+                let positions = prefix.positions(graph, capacity)?;
+                shared = Some((prefix, positions));
                 positions
             }
         };
@@ -176,12 +270,16 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
                 .ok_or_else(|| {
                     format!("fixed attention {id:?} input {slot} requires a scatter producer")
                 })?;
-            if !writes_positions(graph, scatter, positions)?
+            if !super::standard_output(scatter, present)
+                || !writes_positions(graph, scatter, positions)?
                 || !matches!(graph.value(present).tensor_shape().map(Vec::as_slice), Some([Dim::Static(1), _, Dim::Static(n), _]) if *n == capacity)
                 || graph.value(output).tensor_dtype() != Some(DataType::Float32)
                 || graph.value(output).tensor_shape() != graph.value(present).tensor_shape()
-                || (cast.is_some()
-                    && (graph.value(output).is_graph_output() || graph.num_uses(output) != 1))
+                || cast.is_some_and(|n| {
+                    !super::standard_output(n, output)
+                        || graph.value(output).is_graph_output()
+                        || graph.num_uses(output) != 1
+                })
             {
                 return Err(format!(
                     "logical prefix requires fixed BNSH K/V, exclusive casts and shared linear write positions at {id:?} input {slot}"
@@ -191,47 +289,21 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
         };
         verified.push((id, verify_read(1)?, verify_read(2)?));
     }
-    let (mask, positions) = shared.ok_or("logical prefix has no shared causal mask")?;
-    if graph.value(mask).tensor_dtype() != Some(DataType::Bool)
-        || graph
-            .value(mask)
-            .tensor_shape()
-            .is_none_or(|shape| shape.len() != 4)
-        || graph.value(positions).tensor_dtype() != Some(DataType::Int64)
+    let (prefix, positions) = shared.ok_or("logical prefix has no shared control")?;
+    if graph.value(positions).tensor_dtype() != Some(DataType::Int64)
         || !matches!(
             graph.value(positions).tensor_shape().map(Vec::as_slice),
             Some([Dim::Static(1), _])
         )
     {
-        return Err(
-            "logical prefix requires rank-four boolean masks and rank-two INT64 positions".into(),
-        );
+        return Err("logical prefix requires INT64 positions shaped [1, tokens]".into());
     }
-
-    let shape_param = i64_vector(graph, &[-1]);
     let zero = i64_vector(graph, &[0]);
-    let sentinel = i64_vector(graph, &[-1]);
-    let one = i64_vector(graph, &[1]);
     let kv_axis = i64_vector(graph, &[2]);
-    let mask_axis = i64_vector(graph, &[3]);
-    let flat_len = Dim::Symbolic(graph.create_symbol(None));
-    let flat = graph.create_value(DataType::Int64, vec![flat_len]);
-    append(graph, "Reshape", &[positions, shape_param], flat);
-    // The sentinel gives empty position tensors an exclusive end of zero.
-    let sentinel_len = Dim::Symbolic(graph.create_symbol(None));
-    let with_sentinel = graph.create_value(DataType::Int64, vec![sentinel_len]);
-    let mut concat = Node::new(
-        NodeId(0),
-        "Concat",
-        vec![Some(flat), Some(sentinel)],
-        vec![with_sentinel],
-    );
-    concat.attributes.insert("axis".into(), Attribute::Int(0));
-    graph.insert_node(concat);
-    let max = graph.create_value(DataType::Int64, vec![Dim::Static(1)]);
-    append(graph, "ReduceMax", &[with_sentinel, zero], max);
-    let end = graph.create_value(DataType::Int64, vec![Dim::Static(1)]);
-    append(graph, "Add", &[max, one], end);
+    let end = match prefix {
+        Prefix::Lengths(end) => end,
+        Prefix::Mask(_) => mask_end(graph, positions, zero),
+    };
     let active = Dim::Symbolic(graph.create_symbol(None));
     let slice = |graph: &mut Graph, value, axis_value, axis: usize| {
         let input = graph.value(value);
@@ -241,7 +313,13 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
         append(graph, "Slice", &[value, zero, end, axis_value], output);
         output
     };
-    let mask = slice(graph, mask, mask_axis, 3);
+    let mask = match prefix {
+        Prefix::Mask(mask) => {
+            let axis = i64_vector(graph, &[3]);
+            Some(slice(graph, mask, axis, 3))
+        }
+        Prefix::Lengths(_) => None,
+    };
     for (id, key, value) in verified {
         let mut node = graph.node(id).clone();
         for (slot, (cast, present, output)) in [(1, key), (2, value)] {
@@ -258,7 +336,7 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
                 .set_tensor_facts(DataType::Float32, shape);
             graph.replace_node(cast, cast_node);
         }
-        node.set_input(3, Some(mask));
+        node.set_input(3, mask);
         graph.replace_node(id, node);
     }
     Ok(())
