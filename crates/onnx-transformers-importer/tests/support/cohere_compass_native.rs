@@ -1,8 +1,88 @@
 use super::*;
 use onnx_transformers_importer::{
     CohereCompassMerger, import_cohere_compass_merger_checkpoint,
-    import_cohere_compass_patch_stem_checkpoint,
+    import_cohere_compass_patch_stem_checkpoint, import_cohere_compass_positions_checkpoint,
 };
+
+#[test]
+fn compass_positions_follow_aligned_corners_and_packed_merge_order() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "cohere_compass_vision", "hidden_size": 1, "in_channels": 3,
+        "patch_size": 2, "temporal_patch_size": 2, "dtype": "bfloat16",
+        "spatial_merge_size": 2, "num_position_embeddings": 9
+    });
+    let table = [0., 1., 4., 2., 3., 5., 8., 10., 18.];
+    let tensors = [
+        SourceTensor {
+            name: "pos_embed.weight".into(),
+            shape: vec![9, 1],
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&table),
+        },
+        SourceTensor {
+            name: "unrelated.weight".into(),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: vec![0; 2],
+        },
+    ];
+    let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let admission = Arc::new(Admission::default());
+    let model = import_cohere_compass_positions_checkpoint(
+        root.path(),
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
+    let key = "pos_embed.weight";
+    let initializer = model.weights.named_initializer(key).unwrap();
+    let weight = initializer.weight();
+    let WeightRef::External {
+        path, offset, dims, ..
+    } = weight
+    else {
+        panic!("expected external position table");
+    };
+    assert_eq!((path, *offset), (&windows[key].0, windows[key].1));
+    assert_eq!(dims, &[9, 1]);
+    assert_eq!(model.weights.bytes(weight).unwrap(), tensors[0].bytes);
+
+    let grids = [[2, 2, 4], [1, 2, 2]];
+    let error = model.prepare_inputs([20, 1], &grids, 79).err().unwrap();
+    assert!(error.to_string().contains("79-element budget"));
+    let plan = model.prepare_inputs([20, 1], &grids, 80).unwrap();
+    assert_eq!(plan.interp_indices[0], [0, 1, 3, 4]);
+    assert_eq!(plan.interp_indices[3], [6, 7, 6, 7]);
+    assert_eq!(plan.interp_weights[0], [1., 0., 0., 0.]);
+    let ids = Tensor::from_i64(&[20, 4], plan.interp_indices.as_flattened()).unwrap();
+    let weights = Tensor::from_f32(&[20, 4], plan.interp_weights.as_flattened()).unwrap();
+    let states = [-0.5; 20];
+    let x = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![20, 1],
+        &voxtral_bf16_bytes(&states),
+    )
+    .unwrap();
+    let out = session(model.graph, model.weights, "none")
+        .run(&[
+            ("patch_hidden_states", &x),
+            ("interp_indices", &ids),
+            ("interp_weights", &weights),
+        ])
+        .unwrap();
+    let row = [0., 2. / 3., 8., 28. / 3., 2., 4., 38. / 3., 18.];
+    let want = row
+        .repeat(2)
+        .into_iter()
+        .chain([0., 4., 8., 18.])
+        .map(|pos| half::bf16::from_f32(pos).to_f32() - 0.5)
+        .collect::<Vec<_>>();
+    assert_eq!(out[0].shape, [20, 1]);
+    assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&want));
+}
 
 #[test]
 fn compass_mergers_normalize_the_final_patches_and_deepstack_groups_differently() {

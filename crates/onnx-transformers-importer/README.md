@@ -702,6 +702,11 @@ checkpoint with scalar patch geometry. Feed Float32 flattened complete
 patches in channel/time/height/width order. The graph returns
 `patch_embeddings` in checkpoint precision, before position addition,
 attention, and DeepStack merging.
+`import_cohere_compass_positions_checkpoint` adds the learned bilinear
+positions to projected `patch_hidden_states` in checkpoint precision. Use
+`prepare_inputs` to derive aligned-corner `interp_indices` and
+`interp_weights` for the packed processor grids and bound the interpolation
+intermediate. The result is `patch_embeddings`.
 `import_cohere_compass_merger_checkpoint` takes grouped `patch_hidden_states`
 in checkpoint precision. Select `Final` to normalize each patch before
 flattening, or `DeepStack(slot)` to normalize the flattened group from a
