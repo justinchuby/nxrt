@@ -151,7 +151,7 @@ impl Projection {
                         .collect::<Result<Vec<_>>>()?;
                     let prior = source.dense().expect("validated bundle");
                     if discarded || port.id == root {
-                        binding.check(&fields, Some(prior))?;
+                        binding.check(fields.iter(), Some(prior))?;
                         if !discarded {
                             result.states.insert(port.name.clone(), source.clone());
                         }

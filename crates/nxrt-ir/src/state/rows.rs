@@ -1,6 +1,8 @@
 //! Whole, single-row attention regions with one functional append.
+mod wiring;
 use super::*;
 use std::sync::Arc;
+pub use wiring::{KvRowField, KvRowOperand, KvRowWiring};
 
 /// Named, contiguous inputs for one append. Masks use canonical Boolean bytes
 /// (0 hidden, 1 visible) over the post-append length, independent of capacity.
@@ -46,6 +48,8 @@ pub struct KvRowRegion {
     query_inputs: usize,
     mask_inputs: usize,
     heads: usize,
+    fields: Vec<KvRowField>,
+    dynamic: bool,
 }
 
 impl KvRowRegion {
@@ -67,6 +71,25 @@ impl KvRowRegion {
     }
 
     fn closed(g: &Graph, plan: Arc<KvPlan>) -> Option<Self> {
+        Self::prove(
+            g,
+            plan,
+            g.inputs(),
+            g.outputs(),
+            &HashSet::new(),
+            Vec::new(),
+        )
+    }
+
+    fn prove(
+        g: &Graph,
+        plan: Arc<KvPlan>,
+        inputs: &[ValueId],
+        outputs: &[ValueId],
+        host: &HashSet<NodeId>,
+        fields: Vec<KvRowField>,
+    ) -> Option<Self> {
+        let mut dynamic = false;
         let [
             KvOp::Import { state: source, .. },
             KvOp::Update {
@@ -90,8 +113,8 @@ impl KvRowRegion {
         if reads.is_empty()
             || !g.initializers().is_empty()
             || !g.sparse_initializers().is_empty()
-            || g.outputs().len() != reads.len() + exports.len()
-            || !g.outputs().ends_with(exports)
+            || outputs.len() != reads.len() + exports.len()
+            || !outputs.ends_with(exports)
         {
             return None;
         }
@@ -99,7 +122,7 @@ impl KvRowRegion {
         // Dynamic dimensions are checked again against the concrete row
         // geometry at bind time. Decline already incompatible static geometry.
         let mut widths = [None, None];
-        for &input in g.inputs() {
+        for &input in inputs {
             if matches!(source,KvSource::Native(id) if input == id) {
                 continue;
             }
@@ -110,6 +133,7 @@ impl KvRowRegion {
             {
                 return None;
             }
+            dynamic |= !dims[0].is_static() || (!past.contains(&input) && !dims[2].is_static());
             // Boolean inputs are proven mask ports below. Their final
             // extent is the post-append history length, never a head width.
             if g.value(input).tensor_dtype() == Some(DataType::Bool) {
@@ -128,7 +152,7 @@ impl KvRowRegion {
         let mut heads = None;
         let mut query_ports = HashSet::new();
         let mut mask_ports = HashSet::new();
-        for &output in &g.outputs()[..reads.len()] {
+        for &output in &outputs[..reads.len()] {
             let (query, mask) = reads.iter().find_map(|op| match op {
                 KvOp::Attention {
                     state,
@@ -138,12 +162,12 @@ impl KvRowRegion {
                 } if state == next && *y == output => Some((*query, *mask)),
                 _ => None,
             })?;
-            if !g.inputs().contains(&query) || past.contains(&query) || step.contains(&query) {
+            if !inputs.contains(&query) || past.contains(&query) || step.contains(&query) {
                 return None;
             }
             query_ports.insert(query);
             let mask = if let Some(id) = mask {
-                if !g.inputs().contains(&id) {
+                if !inputs.contains(&id) {
                     return None;
                 }
                 mask_ports.insert(id);
@@ -166,8 +190,8 @@ impl KvRowRegion {
             KvSource::Tensors([k, v]) if g.value(k).producer() == g.value(v).producer() => 0,
             KvSource::Tensors(_) => 2,
         };
-        if g.num_nodes() != append_nodes + reads.len()
-            || g.inputs().len() != past.len() + 2 + query_ports.len() + mask_ports.len()
+        if g.num_nodes() != host.len() + append_nodes + reads.len()
+            || inputs.len() != past.len() + 2 + query_ports.len() + mask_ports.len()
         {
             return None;
         }
@@ -176,7 +200,7 @@ impl KvRowRegion {
         if step[0] == step[1]
             || !step
                 .iter()
-                .all(|id| g.inputs().contains(id) && !past.contains(id))
+                .all(|id| inputs.contains(id) && !past.contains(id))
         {
             return None;
         }
@@ -186,7 +210,14 @@ impl KvRowRegion {
         };
         let step = [name(step[0])?, name(step[1])?];
         Some(Self {
-            nodes: g.topological_order().ok()?,
+            nodes: g
+                .topological_order()
+                .ok()?
+                .into_iter()
+                .filter(|id| !host.contains(id))
+                .collect(),
+            fields,
+            dynamic,
             plan,
             past,
             step,
@@ -195,6 +226,16 @@ impl KvRowRegion {
             mask_inputs: mask_ports.len(),
             heads: heads?,
         })
+    }
+
+    /// Incoming fields to borrow in addition to public tensor inputs.
+    pub fn fields(&self) -> &[KvRowField] {
+        &self.fields
+    }
+
+    /// A larger batch or more than one step may require a tensor projection.
+    pub fn dynamic_rows(&self) -> bool {
+        self.dynamic
     }
 
     pub fn nodes(&self) -> &[NodeId] {
@@ -264,37 +305,38 @@ impl KvRowRegion {
                 .iter()
                 .find_map(|&(n, data)| (n == name).then_some(data))
         };
-        self.plan.bind_with_states(
-            |name| {
-                if let Some(mask) = visibility(name) {
-                    return Some(Binding {
-                        dtype: DataType::Bool,
-                        shape: &mask_shape,
-                        data: Some(mask),
-                    });
-                }
-                let shape = if let Some(i) = match &self.past {
-                    History::Tensors(names) => names.iter().position(|n| n == name),
-                    History::Native(_) => None,
-                } {
-                    &past[i]
+        let tensor = |name: &str| {
+            if let Some(mask) = visibility(name) {
+                return Some(Binding {
+                    dtype: DataType::Bool,
+                    shape: &mask_shape,
+                    data: Some(mask),
+                });
+            }
+            let shape = if let Some(i) = match &self.past {
+                History::Tensors(names) => names.iter().position(|n| n == name),
+                History::Native(_) => None,
+            } {
+                &past[i]
+            } else {
+                let shape = if let Some(i) = self.step.iter().position(|n| n == name) {
+                    &step[i]
                 } else {
-                    let shape = if let Some(i) = self.step.iter().position(|n| n == name) {
-                        &step[i]
-                    } else {
-                        &query
-                    };
-                    if get(name)?.len() != shape[1].checked_mul(shape[3])? {
-                        return None;
-                    }
-                    shape
+                    &query
                 };
-                Some(Binding {
-                    dtype: DataType::Float32,
-                    shape,
-                    data: None,
-                })
-            },
+                if get(name)?.len() != shape[1].checked_mul(shape[3])? {
+                    return None;
+                }
+                shape
+            };
+            Some(Binding {
+                dtype: DataType::Float32,
+                shape,
+                data: None,
+            })
+        };
+        self.plan.check(
+            tensor,
             |id| {
                 matches!(self.past,History::Native(port) if port==id).then_some(KvHistory {
                     batch: 1,
@@ -304,6 +346,15 @@ impl KvRowRegion {
                     value_width,
                 })
             },
+            |root, index| {
+                let field = self
+                    .fields
+                    .iter()
+                    .find(|f| f.root == root && f.index == index)?;
+                tensor(&field.name)
+            },
+            true,
+            |_, _| {},
         )?;
         let row =
             |name: &String| get(name).ok_or_else(|| error(format!("missing FP32 row {name:?}")));

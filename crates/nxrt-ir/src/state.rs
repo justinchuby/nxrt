@@ -28,7 +28,9 @@ pub use fixed_prefix::lower_fixed_attention_prefix;
 pub use plan::{Binding, KvPlan};
 pub use recognize::{KvBinding, recognize_kv};
 
-pub use rows::{BoundKvRows, KvQueryRow, KvRowInputs, KvRowRegion};
+pub use rows::{
+    BoundKvRows, KvQueryRow, KvRowField, KvRowInputs, KvRowOperand, KvRowRegion, KvRowWiring,
+};
 
 pub const DOMAIN: &str = "pkg.nxrt.state";
 pub const VERSION: u64 = 2;

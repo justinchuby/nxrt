@@ -1,0 +1,63 @@
+//! Observe the actual storage boundary without production instrumentation.
+use super::*;
+use nxrt_session::state::{KvRowStore, RowAppend, StoredKv};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Default)]
+pub(super) struct StoreCounts {
+    imports: AtomicUsize,
+    exports: AtomicUsize,
+    appends: AtomicUsize,
+}
+impl StoreCounts {
+    pub(super) fn observe(self: &Arc<Self>, store: PagedKvStore) -> Arc<dyn KvRowStore> {
+        Arc::new(CountOperations {
+            inner: store,
+            counts: self.clone(),
+        })
+    }
+
+    pub(super) fn calls(&self) -> (usize, usize, usize) {
+        (
+            self.imports.load(Ordering::Relaxed),
+            self.exports.load(Ordering::Relaxed),
+            self.appends.load(Ordering::Relaxed),
+        )
+    }
+}
+
+struct CountOperations<T> {
+    inner: T,
+    counts: Arc<StoreCounts>,
+}
+
+type StoreResult<T> = Result<T, nxrt_session::SessionError>;
+
+impl KvRowStore for CountOperations<PagedKvStore> {
+    fn import(
+        &self,
+        history: nxrt_ir::state::KvHistory,
+        pair: &[Tensor; 2],
+    ) -> StoreResult<Box<dyn StoredKv>> {
+        self.counts.imports.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(CountOperations {
+            inner: self.inner.import(history, pair)?,
+            counts: self.counts.clone(),
+        }))
+    }
+}
+
+impl StoredKv for CountOperations<Box<dyn StoredKv>> {
+    fn export(&self) -> StoreResult<[Tensor; 2]> {
+        self.counts.exports.fetch_add(1, Ordering::Relaxed);
+        self.inner.export()
+    }
+
+    fn append(&self, request: RowAppend<'_>) -> StoreResult<Box<dyn StoredKv>> {
+        self.counts.appends.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(Self {
+            inner: self.inner.append(request)?,
+            counts: self.counts.clone(),
+        }))
+    }
+}

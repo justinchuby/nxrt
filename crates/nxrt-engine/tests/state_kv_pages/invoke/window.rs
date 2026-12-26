@@ -1,45 +1,6 @@
 //! A mask limits one reader. It grants no permission to truncate a version.
 use super::*;
-use nxrt_session::state::{
-    KvRowStore, RowAppend, SlotBinding, StateConflict, StateSlots, StoredKv, WriteOutcome,
-};
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-// Observe the store boundary without adding counters to the runtime. The
-// multi-row projection may export, while the next direct row must not.
-struct CountExports<T> {
-    inner: T,
-    exports: Arc<AtomicUsize>,
-}
-
-type StoreResult<T> = Result<T, nxrt_session::SessionError>;
-
-impl KvRowStore for CountExports<PagedKvStore> {
-    fn import(
-        &self,
-        history: nxrt_ir::state::KvHistory,
-        pair: &[Tensor; 2],
-    ) -> StoreResult<Box<dyn StoredKv>> {
-        Ok(Box::new(CountExports {
-            inner: self.inner.import(history, pair)?,
-            exports: self.exports.clone(),
-        }))
-    }
-}
-
-impl StoredKv for CountExports<Box<dyn StoredKv>> {
-    fn export(&self) -> StoreResult<[Tensor; 2]> {
-        self.exports.fetch_add(1, Ordering::Relaxed);
-        self.inner.export()
-    }
-
-    fn append(&self, request: RowAppend<'_>) -> StoreResult<Box<dyn StoredKv>> {
-        Ok(Box::new(Self {
-            inner: self.inner.append(request)?,
-            exports: self.exports.clone(),
-        }))
-    }
-}
+use nxrt_session::state::{SlotBinding, StateConflict, StateSlots, WriteOutcome};
 
 const BINDING: SlotBinding<'static> = SlotBinding {
     slot: "history",
@@ -95,15 +56,9 @@ fn windowed_chunk_retains_global_history_across_fork_cancel_and_decode() -> anyh
     let graph = graph()?;
     let store = pool(8)?;
     for paged in [false, true] {
-        let exports = Arc::new(AtomicUsize::new(0));
+        let counts = Arc::new(StoreCounts::default());
         let owner = if paged {
-            KvOwner::with_store(
-                8.try_into()?,
-                Arc::new(CountExports {
-                    inner: store.clone(),
-                    exports: exports.clone(),
-                }),
-            )
+            KvOwner::with_store(8.try_into()?, counts.observe(store.clone()))
         } else {
             KvOwner::dense(8.try_into()?)
         };
@@ -138,7 +93,7 @@ fn windowed_chunk_retains_global_history_across_fork_cancel_and_decode() -> anyh
                 .err()
                 .unwrap();
             assert!(err.to_string().contains("exact imported prefixes"), "{err}");
-            assert_eq!(exports.load(Ordering::Relaxed), 0);
+            assert_eq!(counts.calls().1, 0);
             assert!(!prefill.session().has_tensor_projection());
             assert_eq!(head.version()?, *base.version());
         }
@@ -163,7 +118,7 @@ fn windowed_chunk_retains_global_history_across_fork_cancel_and_decode() -> anyh
         drop((head, base, prefill));
 
         // A fresh session can consume the fork without preparing a tensor graph.
-        let before = exports.load(Ordering::Relaxed);
+        let before = counts.calls().1;
         let mut decode = session(graph.clone(), cpu()?, &owner)?.bind_slots(&[BINDING])?;
         let q = pairs(&[0.])?;
         let v = pairs(&[21.])?;
@@ -183,7 +138,7 @@ fn windowed_chunk_retains_global_history_across_fork_cancel_and_decode() -> anyh
         check(&result.outputs["near"], &[11.])?;
         check(&result.outputs["all"], &[9.])?;
         if paged {
-            assert_eq!(exports.load(Ordering::Relaxed), before);
+            assert_eq!(counts.calls().1, before);
             assert!(decode.session().row_provider().is_some());
             assert!(!decode.session().has_tensor_projection());
             // Three complete prefix pages shared, one private tail page.
@@ -195,7 +150,7 @@ fn windowed_chunk_retains_global_history_across_fork_cancel_and_decode() -> anyh
             check(&values, &[0., 0., 30., 0., 0., 12., 21.][..len])?;
         }
         if paged {
-            assert_eq!(exports.load(Ordering::Relaxed), before + 2);
+            assert_eq!(counts.calls().1, before + 2);
         }
     }
     assert_eq!(store.live_page_counts()?, (0, 0));
