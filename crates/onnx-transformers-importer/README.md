@@ -631,12 +631,11 @@ encoder and decoder in one graph. Feed Float32 `input_values`, an Int64
 `attention_mask` for the text prefix. The graph feeds the downsampled audio
 mask into decoder cross-attention. It returns `logits`, not a transcript.
 
-`import_moonshine_streaming_self_attention_checkpoint` splits one decoder
-layer's self-attention at the projected Q/K/V rows. Its first graph applies
-the source normalization, projections and RoPE from `hidden_states` and
-`position_ids`. Its second graph accepts those rows, a caller-provided
-Boolean causal mask, and opaque `past` history, and returns the projected
-`attention_update` before the layer residual plus opaque `present` history.
+`import_moonshine_streaming_self_attention_checkpoint` imports one decoder
+layer's self-attention as a single graph. Supply `hidden_states`,
+`position_ids`, a Boolean causal `attention_mask` and opaque `past`.
+Normalization, Q/K/V projections and RoPE stay inside the graph. The
+outputs are `attention_update` before the residual and opaque `present`.
 This component is not an incremental full decoder.
 
 `import_lxmert_region_embeddings_checkpoint` accepts original Float32

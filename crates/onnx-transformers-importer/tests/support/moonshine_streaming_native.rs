@@ -227,65 +227,93 @@ fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
         "decoder value-before-gate projection order",
     );
 
-    use nxrt_ir::state::KvHistory;
+    check_self_attention(dir.path(), &identity, a);
+}
+
+fn check_self_attention(directory: &Path, identity: &[f32; 16], a: f32) {
+    use nxrt_ir::state::{KvHistory, NativeKvInput, NativeStateGraph};
     use nxrt_session::{
         ExecutionProviderOrder, cpu_allocator,
         state::{InvocationSession, KvOwner},
     };
     let model = import_moonshine_streaming_self_attention_checkpoint(
-        dir.path(),
+        directory,
         0,
         Arc::new(Admission::default()),
         ImportOptions::default(),
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
-    assert!(
-        model
-            .projection_weights
-            .named_initializer("proj_out.weight")
-            .is_none()
-    );
-    let mut project = session(model.projection_graph, model.projection_weights, "none");
-    let mut read = InvocationSession::new(
-        model.attention_graph,
-        model.attention_weights,
-        ExecutionProviderOrder::new(cpu_allocator()),
-        &[(
-            "past",
-            KvOwner::dense(std::num::NonZeroUsize::new(4).unwrap()),
-        )],
-    )
-    .unwrap_or_else(|e| panic!("{e:#}"));
-    let mut state = read
-        .empty_with(
-            "past",
-            KvHistory {
-                batch: 1,
-                heads: 1,
-                length: 0,
-                key_width: 4,
-                value_width: 4,
-            },
-        )
+    assert!(model.weights.named_initializer("proj_out.weight").is_none());
+    assert_eq!(model.graph.inputs().len(), 4);
+    assert_eq!(model.graph.outputs().len(), 2);
+    let capacity = std::num::NonZeroUsize::new(4).unwrap();
+    let past = model
+        .graph
+        .inputs()
+        .iter()
+        .copied()
+        .find(|&id| model.graph.value(id).name.as_deref() == Some("past"))
         .unwrap();
+    let native = NativeStateGraph::new(
+        model.graph.clone(),
+        &[NativeKvInput {
+            input: past,
+            capacity,
+        }],
+    )
+    .unwrap();
+    let plan = native
+        .partition_kv_rows()
+        .expect("self-attention admits runtime partitioning");
+    assert_eq!(plan.regions.len(), 1);
+    assert!(plan.waves[0].projections.is_some());
+    assert!(plan.consumers.is_some());
+
+    let open = |graph| {
+        InvocationSession::new(
+            graph,
+            model.weights.clone(),
+            ExecutionProviderOrder::new(cpu_allocator()),
+            &[("past", KvOwner::dense(capacity))],
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"))
+    };
+    // Inspect Q only in the diagnostic copy. K and V are observable in present.
+    let mut tapped = model.graph.clone();
+    let query = tapped
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "KVAttention")
+        .unwrap()
+        .inputs()[0]
+        .unwrap();
+    tapped.value_mut(query).set_name(Some("probe_query".into()));
+    tapped.add_output(query);
+    let mut read = open(tapped);
+    let empty = |session: &InvocationSession| {
+        session
+            .empty_with(
+                "past",
+                KvHistory {
+                    batch: 1,
+                    heads: 1,
+                    length: 0,
+                    key_width: 4,
+                    value_width: 4,
+                },
+            )
+            .unwrap()
+    };
+    let mut state = empty(&read);
     let mut keys = Vec::new();
     let mut values = Vec::new();
+    let mut updates = Vec::new();
     for step in 0..2 {
         let hidden = Tensor::from_f32(&[1, 1, 4], &IDENTITY[4 * step..4 * (step + 1)]).unwrap();
         let position = Tensor::from_i64(&[1, 1], &[step as i64]).unwrap();
-        let rows = project
-            .run(&[("hidden_states", &hidden), ("position_ids", &position)])
-            .unwrap();
         let v = std::array::from_fn::<_, 4, _>(|i| if i == step { a } else { -a / 3. });
         let (sin, cos) = (step as f32).sin_cos();
         let q = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos, v[2], v[3]];
-        near(
-            &rows[0].to_vec_f32(),
-            &q,
-            "Moonshine projected adjacent-pair rotary",
-        );
-        near(&rows[1].to_vec_f32(), &q, "Moonshine projected key rotary");
-        near(&rows[2].to_vec_f32(), &v, "Moonshine unrotated values");
         keys.push(q);
         values.push(v);
         let scores = keys
@@ -305,9 +333,8 @@ fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
         let out = read
             .invoke(
                 &[
-                    ("query", &rows[0]),
-                    ("key", &rows[1]),
-                    ("value", &rows[2]),
+                    ("hidden_states", &hidden),
+                    ("position_ids", &position),
                     ("attention_mask", &mask),
                 ],
                 &[("past", &state)],
@@ -318,9 +345,54 @@ fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
             &expected,
             "Moonshine typed attention replay",
         );
+        near(
+            &out.tensor("probe_query").unwrap().to_vec_f32(),
+            &q,
+            "Moonshine projected adjacent-pair rotary",
+        );
+        updates.extend(expected);
         state = out.state("present").unwrap().clone();
         assert_eq!(state.history().unwrap().length, step + 1);
+        let [k, v] = state.export().unwrap();
+        near(
+            &k.to_vec_f32(),
+            keys.as_flattened(),
+            "Moonshine projected key rotary",
+        );
+        near(
+            &v.to_vec_f32(),
+            values.as_flattened(),
+            "Moonshine unrotated values",
+        );
     }
+
+    let mut chunk = open(model.graph);
+    let initial = empty(&chunk);
+    let hidden = Tensor::from_f32(&[1, 2, 4], &identity[..8]).unwrap();
+    let position = Tensor::from_i64(&[1, 2], &[0, 1]).unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 2, 2], &[1, 0, 1, 1]).unwrap();
+    let out = chunk
+        .invoke(
+            &[
+                ("hidden_states", &hidden),
+                ("position_ids", &position),
+                ("attention_mask", &mask),
+            ],
+            &[("past", &initial)],
+        )
+        .unwrap();
+    near(
+        &out.tensor("attention_update").unwrap().to_vec_f32(),
+        &updates,
+        "Moonshine causal chunk",
+    );
+    let [k, v] = out.state("present").unwrap().export().unwrap();
+    near(&k.to_vec_f32(), keys.as_flattened(), "Moonshine chunk keys");
+    near(
+        &v.to_vec_f32(),
+        values.as_flattened(),
+        "Moonshine chunk values",
+    );
 }
 use onnx_transformers_importer::{
     import_moonshine_streaming_encoder_checkpoint, import_moonshine_streaming_frontend_checkpoint,

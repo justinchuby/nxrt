@@ -134,18 +134,15 @@ pub fn import_moonshine_streaming_waveform_logits_checkpoint(
 }
 
 pub struct ImportedMoonshineStreamingSelfAttention {
-    pub projection_graph: Graph,
-    pub projection_weights: Arc<WeightStore>,
-    pub attention_graph: Graph,
-    pub attention_weights: Arc<WeightStore>,
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
 }
 
-/// Import one decoder layer's self-attention as two graphs.
-/// Projection takes Float32 `hidden_states` `[batch, chunk, hidden]` and Int64
-/// `position_ids` `[batch, chunk]`. Feed the resulting `query`, `key`, and
-/// `value` into the attention graph, with an opaque `past` state and Boolean
+/// Import one decoder layer's self-attention as a single stateful graph.
+/// Supply Float32 `hidden_states` `[batch, chunk, hidden]`, Int64
+/// `position_ids` `[batch, chunk]`, opaque `past` and a Boolean
 /// `attention_mask` `[batch, 1, chunk, total]` with at least one visible key
-/// per query. It returns `attention_update` (before the residual) and `present`.
+/// per query. Returns `attention_update` before the residual and `present`.
 pub fn import_moonshine_streaming_self_attention_checkpoint(
     directory: &Path,
     layer: usize,
@@ -157,27 +154,19 @@ pub fn import_moonshine_streaming_self_attention_checkpoint(
         "Moonshine Streaming layer attention takes its history capacity from the state owner; omit context_limit"
     );
     let bound = bind_decoder(directory, admission.clone(), options)?;
-    let [project, attention] = bound
+    let graph = bound
         .decoder
-        .build_self_attention_parts(layer, options.graph_limits)
+        .build_self_attention(layer, options.graph_limits)
         .with_context(|| format!("build Moonshine Streaming self-attention for layer {layer}"))?;
-    let (project, projection_weights) = bind_component(
-        "moonshine_streaming_self_attention_projection",
-        ComponentArtifact::from_graph(project),
-        &bound.source,
-        admission.clone(),
-    )?;
-    let (attention, attention_weights) = bind_component(
-        "moonshine_streaming_self_attention_history",
-        ComponentArtifact::from_graph(attention),
+    let (component, weights) = bind_component(
+        "moonshine_streaming_self_attention",
+        ComponentArtifact::from_graph(graph),
         &bound.source,
         admission,
     )?;
     Ok(ImportedMoonshineStreamingSelfAttention {
-        projection_graph: project.into_parts().0,
-        projection_weights,
-        attention_graph: attention.into_parts().0,
-        attention_weights,
+        graph: component.into_parts().0,
+        weights,
     })
 }
 
@@ -216,9 +205,7 @@ fn bind_decoder(
         query_heads.get().is_multiple_of(kv_heads.get()),
         "Moonshine Streaming decoder num_attention_heads={query_heads} must be divisible by num_key_value_heads={kv_heads}"
     );
-    let head_dim = cfg
-        .head_dim
-        .map_or(hidden / query_heads.get(), NonZeroUsize::get);
+    let head_dim = cfg.head_dim.map_or(hidden / query_heads, NonZeroUsize::get);
     ensure!(
         cfg.pad_head_dim_to_multiple_of
             .is_none_or(|n| head_dim.is_multiple_of(n.get())),

@@ -93,9 +93,9 @@ pub struct RotaryCrossDecoder {
 }
 
 impl RotaryCrossDecoder {
-    /// Split the layer at its projected rows for runtimes that cannot yet prove
-    /// the complete rotary decoder as a single stateful invocation.
-    pub fn build_self_attention_parts(&self, layer: usize, limits: Limits) -> Result<[Graph; 2]> {
+    /// Project, rotate and attend in one component. The runtime may place
+    /// the tensor regions and opaque history operations independently.
+    pub fn build_self_attention(&self, layer: usize, limits: Limits) -> Result<Graph> {
         let block = self.layers.get(layer).ok_or_else(|| {
             MobiusError::InvalidArgument(format!(
                 "decoder layer {layer} is outside 0..{}",
@@ -122,54 +122,43 @@ impl RotaryCrossDecoder {
             [qh, kh, head, q_width].map(|n| i64::try_from(n).map_err(|_| invalid()));
         let (qh_i, kh_i, d, w) = (qh_i?, kh_i?, d?, w?);
         let dtype = DataType::Float32;
-        let mut project = GraphBuilder::new(limits);
-        let batch = project.symbol("batch")?;
-        let chunk = project.symbol("chunk")?;
-        let x = project.input(
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let chunk = graph.symbol("chunk")?;
+        let x = graph.input(
             "hidden_states",
             dtype,
             vec![batch, chunk, attn.query.input_width().into()],
         )?;
-        let position = project.input("position_ids", DataType::Int64, vec![batch, chunk])?;
-        let mut op = project.ops();
-        let x = block.self_norm.forward(&mut op, x)?;
-        let q = attn.query.forward(&mut op, x.clone())?;
-        let k = attn.key.forward(&mut op, x.clone())?;
-        let v = attn.value.forward(&mut op, x)?;
-        let (cos, sin) = self.rotary.phases(&mut op, &position)?;
-        let q = self.rotary.rotate(&mut op, &q, &cos, &sin, qh)?;
-        let k = self.rotary.rotate(&mut op, &k, &cos, &sin, kh)?;
-        let mut split = |x, heads| {
-            let x = op.reshape_to(x, &[0, 0, heads, d])?;
-            op.transpose(&x, &[0, 2, 1, 3])
-        };
-        let rows = [split(&q, qh_i)?, split(&k, kh_i)?, split(&v, kh_i)?];
-        for (name, row) in ["query", "key", "value"].into_iter().zip(rows) {
-            project.output(name, &row)?;
-        }
-
-        let mut read = GraphBuilder::new(limits);
-        let batch = read.symbol("batch")?;
-        let chunk = read.symbol("chunk")?;
-        let total = read.symbol("history_after_append")?;
-        let q = read.input("query", dtype, vec![batch, qh.into(), chunk, head.into()])?;
-        let k = read.input("key", dtype, vec![batch, kh.into(), chunk, head.into()])?;
-        let v = read.input("value", dtype, vec![batch, kh.into(), chunk, head.into()])?;
-        let mask = read.input(
+        let position = graph.input("position_ids", DataType::Int64, vec![batch, chunk])?;
+        let total = graph.symbol("history_after_append")?;
+        let mask = graph.input(
             "attention_mask",
             DataType::Bool,
             vec![batch, 1.into(), chunk, total],
         )?;
-        let past = read.kv_state_input("past")?;
-        let mut op = read.ops();
+        let past = graph.kv_state_input("past")?;
+        let mut op = graph.ops();
+        let x = block.self_norm.forward(&mut op, x)?;
+        let q = attn.query.forward(&mut op, x.clone())?;
+        let k = attn.key.forward(&mut op, x.clone())?;
+        let v = attn.value.forward(&mut op, x)?;
+        let (q, k) = self
+            .rotary
+            .rotate_pair(&mut op, &position, (&q, qh), (&k, kh))?;
+        let mut split = |x, heads| {
+            let x = op.reshape_to(x, &[0, 0, heads, d])?;
+            op.transpose(&x, &[0, 2, 1, 3])
+        };
+        let [q, k, v] = [split(&q, qh_i)?, split(&k, kh_i)?, split(&v, kh_i)?];
         let present = past.append(&mut op, &k, &v)?;
         let y = present.attention(&mut op, &q, Some(&mask))?;
         let y = op.transpose(&y, &[0, 2, 1, 3])?;
         let y = op.reshape_to(&y, &[0, 0, w])?;
         let y = attn.output.forward(&mut op, y)?;
-        read.output("attention_update", &y)?;
-        read.kv_state_output("present", &present)?;
-        Ok([project.finish()?, read.finish()?])
+        graph.output("attention_update", &y)?;
+        graph.kv_state_output("present", &present)?;
+        graph.finish()
     }
 
     pub fn build(&self, limits: Limits) -> Result<Graph> {
