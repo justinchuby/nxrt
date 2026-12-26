@@ -21,7 +21,7 @@ use std::{
 pub(crate) use workflow::ManagedBackend;
 pub use workflow::{
     ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,
-    ProvisionalTensor, WorkflowAttempt,
+    ProvisionalTensor, WorkflowAttempt, WorkflowHandoff,
 };
 
 struct BundlePolicy {
@@ -37,7 +37,7 @@ impl BundlePolicy {
                 "tensor group {group} needs a retention, checkpoint or extension service"
             );
             if g.recovery.branch_access == BranchAccess::Denied {
-                blocked_branch.get_or_insert_with(|| group.to_owned());
+                blocked_branch.get_or_insert_with(|| format!("tensor group {group}"));
             }
         }
 
@@ -47,7 +47,7 @@ impl BundlePolicy {
                 "slot_groups.{group} requires an extension, checkpoint or retention service unavailable for direct invocation"
             );
             if g.recovery.branch_access == BranchAccess::Denied {
-                blocked_branch.get_or_insert_with(|| group.clone());
+                blocked_branch.get_or_insert_with(|| format!("slot_groups.{group}"));
             }
         }
         Ok(Self { blocked_branch })
@@ -55,9 +55,7 @@ impl BundlePolicy {
 
     fn require_branch(&self) -> Result<()> {
         if let Some(group) = &self.blocked_branch {
-            anyhow::bail!(
-                "slot_groups.{group}.recovery.branch_access denies branching this bundle"
-            );
+            anyhow::bail!("{group}.recovery.branch_access denies branching this bundle");
         }
         Ok(())
     }

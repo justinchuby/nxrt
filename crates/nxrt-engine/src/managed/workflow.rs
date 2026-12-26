@@ -36,6 +36,36 @@ pub struct ManagedWorkflowState {
     runtime: WorkflowRuntime,
 }
 
+/// An exclusive, checked handoff of one committed workflow boundary.
+/// Drop the plan to keep the source unchanged. Neither planning nor
+/// installation runs a graph or grants a second writer.
+#[must_use = "install the handoff or drop it to keep the original workflow"]
+pub struct WorkflowHandoff<'a> {
+    target: &'a ManagedWorkflow,
+    state: &'a mut ManagedWorkflowState,
+    host_copy_bytes: u64,
+}
+
+impl WorkflowHandoff<'_> {
+    /// Tensor payload to copy into a different Host allocation scope.
+    /// Excludes descriptors and table capacity. Opaque slots stay in place.
+    pub fn host_copy_bytes(&self) -> u64 {
+        self.host_copy_bytes
+    }
+
+    /// Stage all tensor carries before changing either execution authority.
+    /// A failed allocation or copy leaves the original state usable.
+    pub fn install(self) -> Result<()> {
+        let runtime = self
+            .target
+            .plan
+            .worker_with_carries(&self.state.runtime, SESSION)?;
+        self.state.runtime = runtime;
+        self.state.policy = self.target.graphs.policy.clone();
+        Ok(())
+    }
+}
+
 impl ManagedWorkflowState {
     /// Logical payload bytes of one Host export of this committed slot.
     /// Querying a paged history never reads its pages.
@@ -55,7 +85,7 @@ impl ManagedWorkflowState {
     }
 
     /// Counts committed turns of the current workflow, including read-only turns.
-    /// A successful slot handoff starts a new workflow at turn zero.
+    /// A successful handoff starts a new workflow at turn zero.
     pub fn turn(&self) -> u64 {
         self.runtime.session_turn_version(SESSION)
     }
@@ -327,15 +357,17 @@ impl ManagedWorkflow {
         })
     }
 
-    /// Move all committed opaque slots into a fresh run of this workflow.
-    /// The caller asserts that matching slot names have the same meaning and
-    /// explicitly shares their owners. No export, conversion or fork occurs.
-    /// On error the original workflow can still advance the state.
+    /// Continue a complete committed bundle under a new workflow. The
+    /// caller vouches for the meaning of matching cell and slot names,
+    /// including weights and coordinate conventions. Share opaque owners
+    /// explicitly. Inspect Host copy cost before installing the handoff.
     ///
-    /// Turn numbers and output cursors are local to each run. Session tensor
-    /// cells cannot cross this boundary. To keep the original run, fork it
-    /// first and hand off the child.
-    pub fn handoff_slots(&self, state: &mut ManagedWorkflowState) -> Result<()> {
+    /// Turn numbers, output cursors and advisory caches are run-local.
+    /// To retain another writer, fork first and hand off the child.
+    pub fn plan_handoff<'a>(
+        &'a self,
+        state: &'a mut ManagedWorkflowState,
+    ) -> Result<WorkflowHandoff<'a>> {
         let target = &self.graphs;
         ensure!(
             !Arc::ptr_eq(&target.policy, &state.policy),
@@ -346,15 +378,7 @@ impl ManagedWorkflow {
                 "handoff would grant branch access, use a destination that also denies branching",
             )?;
         }
-        let runtime = self.plan.worker();
-        for (side, worker) in [("source", &state.runtime), ("destination", &runtime)] {
-            for (id, cell) in &worker.workflow_spec().state {
-                ensure!(
-                    cell.scope != nxrt_metadata::WorkflowStateScope::Session,
-                    "{side} session tensor cell {id:?} cannot participate in slot handoff, keep the workflow intact or use an opaque bundle"
-                );
-            }
-        }
+        let host_copy_bytes = self.plan.check_carries(&state.runtime, SESSION)?;
         let source = state.runtime.resolved_state_plan().opaque_slots();
         for group in source.groups().values() {
             for id in group.binding.slots.keys() {
@@ -378,11 +402,11 @@ impl ManagedWorkflow {
                 )
             })?;
         }
-        // The exclusive borrow keeps the original slot map and its grants
-        // intact. Only the authority and interpreter change at publication.
-        state.policy = target.policy.clone();
-        state.runtime = runtime;
-        Ok(())
+        Ok(WorkflowHandoff {
+            target: self,
+            state,
+            host_copy_bytes,
+        })
     }
 
     fn check(&self, state: &ManagedWorkflowState) -> Result<()> {

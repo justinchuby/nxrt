@@ -2,6 +2,13 @@
 //! interpreter worker. The immutable plan and executable graphs are shared.
 use super::*;
 
+use nxrt_metadata::state_plan::{ResolvedStateCell, ResolvedStatePlan};
+
+fn carries(plan: &ResolvedStatePlan) -> impl Iterator<Item = (&str, &ResolvedStateCell)> {
+    plan.session_cells()
+        .filter(|(_, cell)| cell.transaction.required)
+}
+
 pub(crate) struct ManagedPlan {
     plan: Arc<runtime_state::WorkflowPlan>,
     scope: crate::ProcessorAllocationScope,
@@ -60,6 +67,149 @@ impl ManagedPlan {
             worker: runtime_state::WorkerRuntimeState::new(self.scope.clone()),
             backend: runtime_state::WorkerBackend::new(models, None),
         }
+    }
+
+    /// Validate both inventories before allocating any destination storage.
+    /// Component names and control flow may differ. Session leases and the
+    /// interpretation of each committed tensor must agree across the cut.
+    pub(crate) fn check_carries(
+        &self,
+        source: &WorkflowRuntime,
+        session: &str,
+    ) -> anyhow::Result<u64> {
+        source.require_session_idle(session)?;
+        let from = &source.plan.compiled_workflow;
+        let to = &self.plan.compiled_workflow;
+        let prior = from.state_plan();
+        let next = to.state_plan();
+        if carries(prior).next().is_none() && carries(next).next().is_none() {
+            return Ok(0);
+        }
+        let old = &source.plan.workflow;
+        let new = &self.plan.workflow;
+        let values = source.worker.session_state.borrow();
+        let mut symbols = HashMap::new();
+        let dynamic = workflow::workflow_dynamic_symbols(new);
+        let mut checked_groups = HashSet::new();
+        let mut bytes = 0u64;
+        for (name, cell) in carries(prior) {
+            let value = values.get_cell(session, name).with_context(|| format!(
+                "source session tensor cell {name:?} has no committed value, run the producer before handoff"
+            ))?;
+            let target = next.cell(name).with_context(|| {
+                format!(
+                    "handoff would drop session tensor cell {name:?}, declare it in the destination"
+                )
+            })?;
+            let source_spec = old
+                .state
+                .get(name)
+                .with_context(|| format!("missing source cell declaration {name:?}"))?;
+            let target_spec = new
+                .state
+                .get(name)
+                .with_context(|| format!("missing target cell declaration {name:?}"))?;
+            let carrier = from.session_state().carrier(name);
+            for (field, matches) in [
+                (
+                    "carry mechanism",
+                    carrier.is_some() && carrier == to.session_state().carrier(name),
+                ),
+                (
+                    "transaction participation",
+                    cell.transaction == target.transaction,
+                ),
+                ("lifecycle", cell.lifecycle == target.lifecycle),
+                ("tensor contract", cell.contract == target.contract),
+                ("semantic role", cell.semantic_role == target.semantic_role),
+                ("update relation", cell.update == target.update),
+                ("service", cell.service == target.service),
+                (
+                    "recurrence",
+                    source_spec.recurrence == target_spec.recurrence,
+                ),
+                ("session lease", source_spec.session == target_spec.session),
+                (
+                    "session input binding",
+                    old.manifest.session_input_cells.contains(name)
+                        == new.manifest.session_input_cells.contains(name),
+                ),
+            ] {
+                anyhow::ensure!(
+                    matches,
+                    "incompatible {field} for session tensor cell {name:?}, match both declarations or convert explicitly"
+                );
+            }
+            if let Some(service) = &cell.service
+                && checked_groups.insert(&service.group)
+            {
+                let group = &service.group;
+                anyhow::ensure!(
+                    prior.tensor_group(group).is_some_and(|a| next
+                        .tensor_group(group)
+                        .is_some_and(|b| a.binding == b.binding)),
+                    "tensor group {group:?} changed its binding, keep the same storage interpretation or convert explicitly"
+                );
+            }
+            workflow::validate_workflow_value(
+                name,
+                value,
+                &target.contract,
+                &mut symbols,
+                &dynamic,
+            )?;
+            let cost = value
+                .host_copy_bytes(&self.scope)
+                .with_context(|| format!("cannot hand off session tensor cell {name:?}"))?;
+            bytes = bytes
+                .checked_add(cost)
+                .context("handoff payload exceeds u64, reduce session state")?;
+        }
+        for (name, _) in carries(next) {
+            anyhow::ensure!(
+                prior.cell(name).is_some_and(|c| c.transaction.required
+                    && c.lifecycle.scope == nxrt_metadata::WorkflowStateScope::Session),
+                "missing source session tensor cell {name:?}, supply the complete destination inventory"
+            );
+        }
+        Ok(bytes)
+    }
+
+    /// Only called under the handoff's exclusive source borrow. Reuse the
+    /// durable value's own funding rule. The destination is private through
+    /// the final allocation so even a late failure needs no undo.
+    pub(crate) fn worker_with_carries(
+        &self,
+        source: &WorkflowRuntime,
+        session: &str,
+    ) -> anyhow::Result<WorkflowRuntime> {
+        let worker = self.worker();
+        let mut cells = carries(source.resolved_state_plan()).peekable();
+        if cells.peek().is_none() {
+            return Ok(worker);
+        }
+        let values = source.worker.session_state.borrow();
+        let mut writes = session_tables::StagedSessionWrites::new(&self.scope);
+        for (name, _) in cells {
+            let value = values.get_cell(session, name).with_context(|| {
+                format!("missing committed session tensor cell {name:?}, replan the handoff")
+            })?;
+            let key = session_tables::PreparedSessionKey::cell(&self.scope, session, name)
+                .with_context(|| {
+                    format!("reserve handoff key for {name:?}, check destination Host headroom")
+                })?;
+            let carried = value.try_clone(&self.scope).with_context(|| {
+                format!("stage session tensor cell {name:?}, check destination Host headroom")
+            })?;
+            writes.push(key, carried)?;
+        }
+        worker
+            .worker
+            .session_state
+            .borrow_mut()
+            .prepare(writes)?
+            .publish();
+        Ok(worker)
     }
 
     pub(crate) fn fork(

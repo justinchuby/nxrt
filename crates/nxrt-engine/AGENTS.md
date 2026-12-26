@@ -8,7 +8,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Move an inspected managed workflow package into its execution thread with the original load limits and pinned archive source. Keep physical history capacity independent of sampling controls.
 - Bind opaque graph invocations into the common generation workflow. Share the interpreter, token policy, output validation and commit boundary.
 - Open a selected package program with caller-provided Native resources. Share immutable package assets across managed workers and validate tensor and opaque ports before dispatch.
-- Execute mixed tensor and opaque workflows in the existing interpreter. Commit the private slot frame with tensor carries under exclusive access.
+- Execute mixed tensor and opaque workflows in the existing interpreter. Commit the private slot frame with tensor carries under exclusive access. Price Host copies and stage all committed carries before transferring workflow ownership.
 - Expose bounded candidate selection and lineage-checked restoration of complete managed bundles. Only committed results may reach consumers.
 - Bind declared opaque slots to graph sessions. Keep the direct component API separate from workflow scheduling and reject unsupported tensor-only execution.
 - Enforce branch authorization for both Native and workflow session forks. Validate the live participants and their retained state before publishing a child.

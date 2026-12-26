@@ -247,7 +247,10 @@ fn managed_workflow_refuses_ambiguous_ownership_and_wrong_ports() -> anyhow::Res
     let mut a = bind(&spec, &owner)?;
     let mut b = bind(&spec, &owner)?;
     let mut state = a.start(&[])?;
-    let error = b.handoff_slots(&mut state).unwrap_err();
+    let error = b
+        .plan_handoff(&mut state)
+        .err()
+        .expect("missing committed carry");
     assert!(
         error
             .to_string()
