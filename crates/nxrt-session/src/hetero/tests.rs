@@ -12752,11 +12752,7 @@ fn compile_only_host_search_reserves_a_later_whole_offer() {
         )
     };
     let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
-    let mixing = crate::session_build::hetero_placement_env_enabled(true);
     for (pinned, excluded) in [(false, false), (true, false), (true, true)] {
-        if mixing && pinned && !excluded {
-            continue;
-        }
         let first = host(None);
         let second = host(Some(nxrt_executor::NativeGraphCompiler::new(
             weights.clone(),
@@ -12780,7 +12776,9 @@ fn compile_only_host_search_reserves_a_later_whole_offer() {
             .placement_cost_model(PlacementCostModel::new())
             .placement_control(control)
             .build()
-            .expect("incomplete prefixes must not hide an exact whole offer");
+            .unwrap_or_else(|error| {
+                panic!("incomplete prefixes must not hide an exact whole offer (pinned={pinned}, excluded={excluded}): {error}")
+            });
         let plan = session.heterogeneous_plan().unwrap();
         let [region] = plan.partitions.as_slice() else {
             panic!("the later provider offered a whole program");
@@ -12788,6 +12786,12 @@ fn compile_only_host_search_reserves_a_later_whole_offer() {
         assert_eq!(region.ep, EpId(1));
         assert!(plan.is_compiled_host_cover());
         assert!(plan.transfers.is_empty());
+        if pinned {
+            assert!(matches!(
+                session.placement_plan().unwrap().partitions[0].rationale,
+                crate::PlacementRationale::PinnedByCaller { .. }
+            ));
+        }
         assert_eq!(
             session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
             [1, 1]
