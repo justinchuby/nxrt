@@ -832,8 +832,10 @@ when another provider has a standalone path. A missing exact offer from a
 provider with a standalone path keeps legacy placement. Other providers with
 standalone paths still require independent coverage. If mixed search
 reaches its trial limit, it gives each unreached whole-program provider one
-trial. Only a strictly better comparable estimate displaces the best cover
-already reached.
+trial. Unpinned compile-only cohorts reserve the same opportunity for any
+provider's exact whole offer, whether mixed placement is enabled or the
+search is limited to one owner per cover. Only a strictly better comparable
+estimate displaces the best cover already reached.
 An effective pin to an exclusive Host provider fixes the whole owner unless
 another effective pin conflicts. When pins target only nonexclusive
 providers, an exclusive Host cannot participate. In that case, any cover

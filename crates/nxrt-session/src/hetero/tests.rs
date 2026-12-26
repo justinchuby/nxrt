@@ -12673,7 +12673,7 @@ fn unpriced_host_search_ignores_estimate_only_variants() {
 }
 
 #[test]
-fn homogeneous_host_search_reserves_a_later_whole_offer() {
+fn compile_only_host_search_reserves_a_later_whole_offer() {
     struct PrefixOffers(Option<nxrt_executor::NativeGraphCompiler>);
     impl nxrt_ep_api::GraphKernelCompiler for PrefixOffers {
         fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
@@ -12701,13 +12701,12 @@ fn homogeneous_host_search_reserves_a_later_whole_offer() {
                 lowered_work: None,
             };
             let mut offers = vec![offer; 80];
+            // Distinct work estimates cannot be deduplicated by the priced
+            // search. No prefix can coexist with the whole offer.
+            for (index, offer) in offers.iter_mut().enumerate() {
+                offer.lowered_work = Some(Arc::from([KernelStructure::from_bytes(index as u64)]));
+            }
             if let Some(native) = &self.0 {
-                // Distinct work estimates cannot be deduplicated by the
-                // priced search. No prefix can coexist with the whole offer.
-                for (index, offer) in offers.iter_mut().enumerate() {
-                    offer.lowered_work =
-                        Some(Arc::from([KernelStructure::from_bytes(index as u64)]));
-                }
                 offers.extend(
                     native
                         .claim_host_regions(graph, leaf, retained, storage, scope, search)?
@@ -12755,24 +12754,19 @@ fn homogeneous_host_search_reserves_a_later_whole_offer() {
     let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
     let mixing = crate::session_build::hetero_placement_env_enabled(true);
     for (pinned, excluded) in [(false, false), (true, false), (true, true)] {
-        if mixing && !excluded {
+        if mixing && pinned && !excluded {
             continue;
         }
         let first = host(None);
-        let (second, control) = if pinned {
-            (
-                host(Some(nxrt_executor::NativeGraphCompiler::new(
-                    weights.clone(),
-                    limits,
-                ))),
-                PlacementControl::new()
-                    .pin_region(crate::RegionSelector::Nodes([shape].into()), EpId(1)),
-            )
+        let second = host(Some(nxrt_executor::NativeGraphCompiler::new(
+            weights.clone(),
+            limits,
+        )));
+        let control = if pinned {
+            PlacementControl::new()
+                .pin_region(crate::RegionSelector::Nodes([shape].into()), EpId(1))
         } else {
-            (
-                linked_compile_only_cpu(&weights, limits),
-                PlacementControl::new(),
-            )
+            PlacementControl::new()
         };
         let control = if excluded {
             control.exclude_ep(EpId(0))
@@ -20898,7 +20892,7 @@ fn compile_only_host_covers_opt_out_child() {
     costed_compile_only_hosts_select_unpriced_fused_offers_by_priority();
     costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cover();
     compile_only_host_placement_keeps_private_symbols_inside_selected_regions();
-    homogeneous_host_search_reserves_a_later_whole_offer();
+    compile_only_host_search_reserves_a_later_whole_offer();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         controlled_device_host_cover_accepts_custom_source_offers();
