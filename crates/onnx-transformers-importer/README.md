@@ -735,6 +735,11 @@ table. Select soft `token_probabilities` or Int64 `token_ids` as the input;
 both return language-width `embeddings` in checkpoint precision. Pass
 visual vocabulary indices, not negative processor marker IDs. This
 component does not splice embeddings into a text prompt.
+`import_ovis25_visual_prompt_checkpoint` accepts the vision graph's
+`visual_tokens` directly as one soft row per atom marker in batch-major
+`input_ids`. It projects atoms and resolves indicator rows with
+`vte.weight`, then returns `inputs_embeds` for Qwen3 prefill. Use the
+text checkpoint's ordinary assembly for text-only continuation.
 `import_ovis25_text_checkpoint` imports the original tied Qwen3 decoder
 and its prompt assembly graph. Supply visual atom and indicator embeddings
 as `projected_features` in batch-major marker order alongside the original

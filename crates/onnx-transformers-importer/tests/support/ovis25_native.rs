@@ -1,13 +1,111 @@
 use super::*;
 use onnx_transformers_importer::{
     Ovis25VisualEmbeddingInput, import_ovis25_visual_embedding_checkpoint,
-    import_ovis25_visual_tokenizer_checkpoint,
+    import_ovis25_visual_prompt_checkpoint, import_ovis25_visual_tokenizer_checkpoint,
 };
 use onnx_transformers_importer::{
     import_ovis25_patch_stem_checkpoint, import_ovis25_positions_checkpoint,
     import_ovis25_vision_block_checkpoint, import_ovis25_vision_checkpoint,
     import_ovis25_vision_encoder_checkpoint,
 };
+
+#[test]
+fn ovis25_visual_prompt_places_atoms_and_indicators_in_batch_major_order() {
+    let root = tempfile::tempdir().unwrap();
+    let mut llm = qwen_config(true, false);
+    llm["hidden_size"] = json!(2);
+    llm["vocab_size"] = json!(4);
+    let cfg = json!({
+        "model_type": "ovis2_5", "torch_dtype": "bfloat16", "hidden_size": 2, "visual_vocab_size": 6,
+        "llm_config": llm,
+        "vit_config": {"model_type": "siglip2_navit", "hidden_size": 1, "num_channels": 3,
+            "patch_size": 2, "num_patches": -1}
+    });
+    let text = [[10., 11.], [12., 13.], [14., 15.], [16., 17.]];
+    let visual = [
+        [1.5, -2.],
+        [3., 5.5],
+        [1., 2.],
+        [7., -8.],
+        [4., -0.5],
+        [-3., 6.],
+    ];
+    let tensors = [
+        SourceTensor {
+            name: "llm.model.embed_tokens.weight".into(),
+            shape: vec![4, 2],
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(text.as_flattened()),
+        },
+        SourceTensor {
+            name: "vte.weight".into(),
+            shape: vec![6, 2],
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(visual.as_flattened()),
+        },
+        SourceTensor {
+            name: "llm.model.unrelated.weight".into(),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: vec![0; 2],
+        },
+    ];
+    let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let (graph, weights) = import_ovis25_visual_prompt_checkpoint(
+        root.path(),
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 2);
+    assert!(weights.named_initializer(&tensors[2].name).is_none());
+    for t in &tensors[..2] {
+        let initializer = weights.named_initializer(&t.name).unwrap();
+        let w = initializer.weight();
+        let WeightRef::External {
+            path, offset, dims, ..
+        } = w
+        else {
+            panic!("expected external embedding table {}", t.name);
+        };
+        assert_eq!((path, *offset), (&windows[&t.name].0, windows[&t.name].1));
+        assert_eq!(dims, &t.shape);
+        assert_eq!(weights.bytes(w).unwrap(), t.bytes);
+    }
+    let ids = Tensor::from_i64(
+        &[2, 5],
+        &[1, -304, -300, -301, -999, -300, -303, 3, -302, -304],
+    )
+    .unwrap();
+    let p = [0.25, 0.75, 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.];
+    let soft = Tensor::from_raw(DataType::BFloat16, vec![2, 6], &voxtral_bf16_bytes(&p)).unwrap();
+    let mut prompt = session(graph, weights, "none");
+    let out = prompt
+        .run(&[("input_ids", &ids), ("visual_tokens", &soft)])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 5, 2]);
+    let want = [
+        text[1],
+        visual[5],
+        [2.625, 3.625],
+        visual[2],
+        text[0],
+        visual[0],
+        visual[4],
+        text[3],
+        visual[3],
+        visual[5],
+    ];
+    assert_eq!(out[0].to_vec_f32(), want.as_flattened());
+    let short =
+        Tensor::from_raw(DataType::BFloat16, vec![1, 6], &voxtral_bf16_bytes(&p[..6])).unwrap();
+    assert!(
+        prompt
+            .run(&[("input_ids", &ids), ("visual_tokens", &short)])
+            .is_err()
+    );
+}
 
 #[test]
 fn ovis25_visual_embeddings_share_original_table_for_soft_and_indicator_tokens() {
