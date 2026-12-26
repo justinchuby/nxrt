@@ -1268,6 +1268,48 @@ impl PlacementPlanner {
         Self::resolve_hard_constraints(&self.control, &known_eps)
     }
 
+    pub(super) fn authored_host_pin_requires_cover(&self, graph: &Graph) -> Result<bool> {
+        if self.control.require_exclusive.is_some()
+            || !self.has_supported_region_cover_preferences()
+            || !graph.subgraphs().is_empty()
+            || !self.candidates.iter().all(|candidate| {
+                candidate.provider.device_id().is_host_accessible()
+                    && resident_device_plugin(candidate.provider.as_ref()).is_none()
+            })
+        {
+            return Ok(false);
+        }
+        let constraints = self.hard_constraints()?;
+        if constraints.pins.is_empty() || !constraints.pins_use_source_node_ids() {
+            return Ok(false);
+        }
+        let compile_only: HashSet<_> = self
+            .candidates
+            .iter()
+            .filter(|candidate| compile_only_host_compiler(candidate.provider.as_ref()))
+            .map(|candidate| candidate.ep)
+            .collect();
+        if compile_only.is_empty()
+            || !crate::hetero::is_plain_region_source(graph)
+            || constraints.validate_source(graph).is_err()
+        {
+            return Ok(false);
+        }
+        // Only effective node-ID pins count: a phase pin can override the
+        // same source node's base assignment.
+        let mut seen = HashSet::new();
+        for (selector, ep) in constraints.pins.iter().rev().copied() {
+            if let RegionSelector::Nodes(ids) = selector {
+                for &id in ids {
+                    if seen.insert(id) && compile_only.contains(ep) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn controlled_compile_only_host_cohort<'a>(
         providers: &'a crate::ExecutionProviderOrder,
         control: &PlacementControl,
