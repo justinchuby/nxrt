@@ -455,7 +455,7 @@ fn multi_axis_rotary_embeds_known_frequency_bands() -> Result<()> {
         vec![3.into(), 1.into(), 2.into()],
     )?;
     let mut rotary = Rotary::new(8, 10000., 1., RotaryLayout::SplitHalves, None, 1.)?;
-    rotary.sections = Some([1, 0, 3]);
+    rotary.sections = Some(super::RotarySections::Contiguous([1, 0, 3]));
     let (cos, sin) = rotary.phases(&mut graph.ops(), &positions)?;
     graph.output("cos", &cos)?;
     graph.output("sin", &sin)?;

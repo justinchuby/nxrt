@@ -2166,7 +2166,13 @@ pub struct Rotary {
     scale: f32,
     width: i64,
     layout: RotaryLayout,
-    sections: Option<[usize; 3]>,
+    sections: Option<RotarySections>,
+}
+
+#[derive(Clone, Copy)]
+enum RotarySections {
+    Contiguous([usize; 3]),
+    Interleaved([usize; 3]),
 }
 impl Rotary {
     pub fn new(
@@ -2407,7 +2413,11 @@ impl Rotary {
             key.push(0);
         }
         if let Some(sections) = self.sections {
-            key.push(1);
+            let (tag, sections) = match sections {
+                RotarySections::Contiguous(sections) => (1, sections),
+                RotarySections::Interleaved(sections) => (2, sections),
+            };
+            key.push(tag);
             for section in sections {
                 key.extend_from_slice(&section.to_le_bytes());
             }
@@ -2424,11 +2434,6 @@ impl Rotary {
                     &[],
                 )?
             };
-            let column = op.onnx(
-                "Unsqueeze",
-                &[Input::Value(&scaled), Input::Ints(&[-1])],
-                &[],
-            )?;
             let frequencies = |op: &mut OpBuilder<'_>| {
                 let base = op.constant(&self.frequencies)?;
                 match &self.factors {
@@ -2439,49 +2444,68 @@ impl Rotary {
                     None => Ok(base),
                 }
             };
-            let angles = if let Some(sections) = self.sections {
-                let factored = self.factors.as_ref().map(|_| frequencies(op)).transpose()?;
-                let mut start = 0;
-                let mut bands = Vec::new();
-                for (axis, pairs) in sections.into_iter().enumerate() {
-                    if pairs == 0 {
-                        continue;
-                    }
-                    let position = op.onnx(
-                        "Gather",
-                        &[(&column).into(), Input::I64(axis as i64)],
-                        &[("axis", Attribute::Int(0))],
-                    )?;
-                    let end = start + pairs;
-                    let frequency = if let Some(factored) = &factored {
-                        op.onnx(
-                            "Slice",
-                            &[
-                                factored.into(),
-                                Input::Ints(&[start as i64]),
-                                Input::Ints(&[end as i64]),
-                            ],
-                            &[],
-                        )?
-                    } else {
-                        // The bands are known at graph construction, so their geometry
-                        // need not be recovered from Device Slice operands at runtime.
-                        let data = &self.frequencies.data
-                            [start * size_of::<f32>()..end * size_of::<f32>()];
-                        op.constant(&TensorData::from_raw(
-                            DataType::Float32,
-                            vec![pairs],
-                            data.to_vec(),
-                        ))?
-                    };
-                    bands.push(op.mul(&position, &frequency)?);
-                    start = end;
-                }
-                let inputs = bands.iter().map(Input::Value).collect::<Vec<_>>();
-                op.onnx("Concat", &inputs, &[("axis", Attribute::Int(-1))])?
-            } else {
+            let angles = if let Some(RotarySections::Interleaved([_, h, w])) = self.sections {
+                let axes = (0..self.width as usize / 2)
+                    .map(|lane| match lane % 3 {
+                        1 if lane / 3 < h => 1,
+                        2 if lane / 3 < w => 2,
+                        _ => 0,
+                    })
+                    .collect::<Vec<i64>>();
+                let by_lane = op.onnx(
+                    "Gather",
+                    &[(&scaled).into(), Input::Ints(&axes)],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                let by_lane = op.transpose(&by_lane, &[1, 2, 0])?;
                 let frequencies = frequencies(op)?;
-                op.mul(&column, &frequencies)?
+                op.mul(&by_lane, &frequencies)?
+            } else {
+                let column = op.onnx("Unsqueeze", &[(&scaled).into(), Input::Ints(&[-1])], &[])?;
+                if let Some(RotarySections::Contiguous(sections)) = self.sections {
+                    let factored = self.factors.as_ref().map(|_| frequencies(op)).transpose()?;
+                    let mut start = 0;
+                    let mut bands = Vec::new();
+                    for (axis, pairs) in sections.into_iter().enumerate() {
+                        if pairs == 0 {
+                            continue;
+                        }
+                        let position = op.onnx(
+                            "Gather",
+                            &[(&column).into(), Input::I64(axis as i64)],
+                            &[("axis", Attribute::Int(0))],
+                        )?;
+                        let end = start + pairs;
+                        let frequency = if let Some(factored) = &factored {
+                            op.onnx(
+                                "Slice",
+                                &[
+                                    factored.into(),
+                                    Input::Ints(&[start as i64]),
+                                    Input::Ints(&[end as i64]),
+                                ],
+                                &[],
+                            )?
+                        } else {
+                            // The bands are known at graph construction, so their geometry
+                            // need not be recovered from Device Slice operands at runtime.
+                            let data = &self.frequencies.data
+                                [start * size_of::<f32>()..end * size_of::<f32>()];
+                            op.constant(&TensorData::from_raw(
+                                DataType::Float32,
+                                vec![pairs],
+                                data.to_vec(),
+                            ))?
+                        };
+                        bands.push(op.mul(&position, &frequency)?);
+                        start = end;
+                    }
+                    let inputs = bands.iter().map(Input::Value).collect::<Vec<_>>();
+                    op.onnx("Concat", &inputs, &[("axis", Attribute::Int(-1))])?
+                } else {
+                    let frequencies = frequencies(op)?;
+                    op.mul(&column, &frequencies)?
+                }
             };
             let mut cos = op.unary("Cos", &angles)?;
             let mut sin = op.unary("Sin", &angles)?;
@@ -3597,7 +3621,7 @@ pub struct DenseDecoder {
     blocks: Vec<DenseBlock>,
     cache_layers: Vec<usize>,
     position_history: bool,
-    rotary_sections: Option<[usize; 3]>,
+    rotary_sections: Option<RotarySections>,
     output_norm: NormalizationModule,
     output: Linear,
     final_softcap: Option<Softcap>,
@@ -3620,12 +3644,27 @@ impl DenseDecoder {
     }
 
     pub fn set_rotary_sections(&mut self, sections: [usize; 3]) -> Result<()> {
+        self.set_rotary_axes(RotarySections::Contiguous(sections))
+    }
+
+    /// Recompose height and width as stride-three lanes over temporal
+    /// coordinates. Causal layers without RoPE remain unrotated.
+    pub fn set_interleaved_rotary_sections(&mut self, sections: [usize; 3]) -> Result<()> {
+        self.set_rotary_axes(RotarySections::Interleaved(sections))
+    }
+
+    fn set_rotary_axes(&mut self, layout: RotarySections) -> Result<()> {
         require(
             "MRoPE position contract",
             self.learned_position.is_none() && !self.position_history && !self.blocks.is_empty(),
             "multi-axis coordinates need rotary-only inputs without one-dimensional history",
         )?;
+        let (sections, interleaved) = match layout {
+            RotarySections::Contiguous(sections) => (sections, false),
+            RotarySections::Interleaved(sections) => (sections, true),
+        };
         let pairs = sections.iter().try_fold(0usize, |n, &s| n.checked_add(s));
+        let mut active = false;
         for (index, block) in self.blocks.iter().enumerate() {
             let AttentionModule::Causal(block) = &block.attention else {
                 return Err(invalid(
@@ -3634,11 +3673,18 @@ impl DenseDecoder {
                 ));
             };
             let Some(rotary) = &block.rotary else {
+                if interleaved
+                    && matches!(block.mask, ResolvedCausalMask::AppendOrder { .. })
+                    && block.temp_tuning.is_none()
+                {
+                    continue;
+                }
                 return Err(invalid(
                     "MRoPE position contract",
                     format!("layer {index} has no rotary frequencies"),
                 ));
             };
+            active = true;
             require(
                 "MRoPE position contract",
                 matches!(block.mask, ResolvedCausalMask::AppendOrder { .. })
@@ -3656,8 +3702,22 @@ impl DenseDecoder {
                     rotary.width / 2,
                 ),
             )?;
+            let half = rotary.width / 2;
+            require(
+                "rope.dimension_sections",
+                !interleaved
+                    || (sections[1] <= half.saturating_add(1) / 3 && sections[2] <= half / 3),
+                &format!(
+                    "sections {sections:?} exceed stride-three lanes in layer {index}; correct the height and width section extents"
+                ),
+            )?;
         }
-        self.rotary_sections = Some(sections);
+        require(
+            "MRoPE position contract",
+            active,
+            "at least one causal layer must use rotary frequencies",
+        )?;
+        self.rotary_sections = Some(layout);
         Ok(())
     }
     /// Declared original factor roles; executable GGUF admission scans these

@@ -3,7 +3,10 @@ use super::{
     reject, write_checkpoint, write_config,
 };
 use nxrt_ir::{Attribute, DataType};
-use onnx_transformers_importer::{ImportOptions, import_cohere_compass_text_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, import_cohere_compass_multimodal_decoder_checkpoint,
+    import_cohere_compass_text_checkpoint,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -21,7 +24,8 @@ fn compass_text_keeps_window_and_rotary_schedules_independent() {
         "num_hidden_layers": layers, "max_position_embeddings": CONTEXT, "vocab_size": fixture.vocab,
         "dtype": "float32", "logit_scale": 0.25, "layer_types": ["full_attention", "sliding_attention"],
         "sliding_window": 2, "rope_parameters": {
-            "full_attention": {"rope_type": "default", "rope_theta": base, "mrope_interleaved": true},
+            "full_attention": {"rope_type": "default", "rope_theta": base, "mrope_interleaved": true,
+                "mrope_section": [2,1,1]},
             "sliding_attention": null
         }
     });
@@ -80,6 +84,9 @@ fn compass_text_keeps_window_and_rotary_schedules_independent() {
                 .sum::<usize>(),
             4
         );
+        if parent {
+            check_compass_axes(root.path(), &fixture, &tensors, base);
+        }
         check_trace(
             imported.model.graph,
             imported.weights,
@@ -94,6 +101,85 @@ fn compass_text_keeps_window_and_rotary_schedules_independent() {
             reject(root.path(), "scaled rotary is unsupported");
         }
     }
+}
+
+fn check_compass_axes(
+    root: &std::path::Path,
+    fixture: &oracle::Fixture,
+    tensors: &[super::SourceTensor],
+    base: f32,
+) {
+    use super::{Tensor, near, session};
+    let model = import_cohere_compass_multimodal_decoder_checkpoint(
+        root,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut native = session(model.model.graph, model.weights, "none");
+    let table = tensors
+        .iter()
+        .find(|t| t.name == "model.language_model.embed_tokens.weight")
+        .unwrap();
+    let stride = fixture.hidden * 4;
+    let inputs = Tensor::from_raw(
+        DataType::Float32,
+        vec![1, 1, fixture.hidden],
+        &table.bytes[stride..2 * stride],
+    )
+    .unwrap();
+    let head = fixture.head_dims[0];
+    assert_eq!(head, 8);
+    let empty = Tensor::zeros(DataType::Float32, vec![1, fixture.kv_heads, 0, head]).unwrap();
+    let mut run = |positions: [i64; 3]| {
+        let pos = Tensor::from_i64(&[3, 1, 1], &positions).unwrap();
+        let out = native
+            .run(&[
+                ("inputs_embeds", &inputs),
+                ("position_ids", &pos),
+                ("past_key_values.0.key", &empty),
+                ("past_key_values.0.value", &empty),
+                ("past_key_values.1.key", &empty),
+                ("past_key_values.1.value", &empty),
+            ])
+            .unwrap();
+        native
+            .outputs()
+            .iter()
+            .zip(out)
+            .map(|(p, t)| (p.name.clone(), t.to_vec_f32()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let oracle = |pos| fixture.reference_positions(&[1], &[pos], 1., DataType::Float32.to_onnx());
+    let same = run([2; 3]);
+    let expected = oracle(2);
+    for (port, out) in same {
+        near(&out, &expected[&port], &port);
+    }
+    let actual = run([2, 70, 130]);
+    let zero = oracle(0);
+    let mut wanted = zero["present.0.key"].clone();
+    for q in wanted.chunks_exact_mut(head) {
+        for (lane, position) in [2., 70., 130., 2.].into_iter().enumerate() {
+            let angle = position * base.powf(-2. * lane as f32 / head as f32);
+            let (s, c) = angle.sin_cos();
+            let (a, b) = (q[lane], q[lane + 4]);
+            q[lane] = a * c - b * s;
+            q[lane + 4] = b * c + a * s;
+        }
+    }
+    assert!(
+        wanted
+            .iter()
+            .zip(&expected["present.0.key"])
+            .any(|(a, b)| (a - b).abs() > 0.01)
+    );
+    near(&actual["present.0.key"], &wanted, "stride-three rotary key");
+    near(
+        &actual["present.1.key"],
+        &zero["present.1.key"],
+        "unrotated key",
+    );
 }
 
 #[test]
