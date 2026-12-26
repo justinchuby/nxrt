@@ -324,7 +324,7 @@ archive or its expanded directory. The server accepts both `.nxpkg` and
 `.nxrtpackage` as archive filenames.
 
 ```sh
-nxrt-server --model assistant.nxpkg --model-id assistant
+nxrt-server assistant.nxpkg --model-id assistant
 ```
 
 The root workflow declares `slot_groups`, the generation loop and the
