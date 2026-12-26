@@ -33,9 +33,13 @@ execution. This selection is independent of model-package variants.
 
 `show` lists declared keys and describes the selected program's files, typed
 inputs, outputs, opaque slots and component contracts without opening sessions.
-The list includes helper programs. Only a managed workflow that meets the
-text generation contract can run through `generate`. Selecting a program
-locally does not expose an HTTP endpoint.
+The list includes helper programs. Use `--workflow` to check the selected
+declarations separately for explicit `ManagedWorkflow` calls and text generation.
+For example, a caller can supply required initial KV through `ManagedWorkflow::start`.
+Text generation needs empty initial slots, one token stream, a tokenizer and a
+context limit. An eligible declaration still needs compatible graph contents,
+providers, resources and request values at execution time. The server continues
+to use the default root. Selecting a key locally creates no HTTP endpoint.
 
 For `generate`, `MODEL PROMPT` is the canonical invocation. `--prompt PROMPT`
 is also supported; supply exactly one prompt, not both forms.

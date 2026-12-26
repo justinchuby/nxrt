@@ -101,6 +101,12 @@ pub struct PreparedWorkflowPackage {
     config: crate::EngineConfig,
 }
 
+struct PackagePlan {
+    workflow: nxrt_metadata::WorkflowSpec,
+    compiled: nxrt_metadata::lowering::CompiledWorkflow,
+    weights: crate::keyed_weights::GraphWeightFiles,
+}
+
 impl PreparedWorkflowPackage {
     /// Resolve an exact additional workflow key or discover the default.
     /// Only implicit discovery can return None for a different source kind.
@@ -126,6 +132,30 @@ impl PreparedWorkflowPackage {
 
     pub fn assets(&self) -> &PipelineAssets {
         &self.assets
+    }
+
+    /// Check the selected declarations and dependency paths for explicit
+    /// ManagedWorkflow execution. Does not open graphs or map weights.
+    /// The caller still supplies required initial state and request tensors.
+    pub fn check_explicit_workflow(&self) -> Result<()> {
+        let plan = ManagedWorkflow::prepare_package(&self.assets, Driver::Explicit)?;
+        BundlePolicy::resolve(&plan.compiled)?;
+        Ok(())
+    }
+
+    /// Check the selected declarations for token generation from text with
+    /// the configured context limit. Graph signatures, placement, concrete
+    /// request inputs and resource availability are checked at load or run.
+    pub fn check_text_generation(&self) -> Result<()> {
+        let plan = ManagedWorkflow::prepare_package(&self.assets, Driver::Engine)?;
+        BundlePolicy::resolve(&plan.compiled)?;
+        pipeline::generation_token_output(&plan.workflow, &plan.compiled)?;
+        self.generation_capacity()?;
+        ensure!(
+            self.assets.shared_tokenizer.is_some(),
+            "text generation requires package.tokenizer.artifacts, include the tokenizer in the package"
+        );
+        Ok(())
     }
 
     /// Bound generation storage by both the published context and the host
@@ -155,12 +185,6 @@ impl PreparedWorkflowPackage {
         let limit = self.config.context_limit;
         let program =
             ManagedWorkflow::bind_package(self.assets, self.source, options, Driver::Engine)?;
-        for (id, (init, _)) in &program.graphs.slots {
-            ensure!(
-                *init == SlotInitializer::Empty,
-                "slot {id} requires external initialization, use ManagedWorkflow::start"
-            );
-        }
         let mut runtime = program.plan.worker();
         runtime.bind_managed_backend(ManagedBackend {
             program,
@@ -217,12 +241,7 @@ impl ManagedWorkflow {
         Self::bind_package(assets, root_source, options, Driver::Explicit)
     }
 
-    fn bind_package(
-        assets: PipelineAssets,
-        root_source: nxrt_loader::PackageRoot,
-        mut options: ManagedLoadOptions,
-        driver: Driver,
-    ) -> Result<Self> {
+    fn prepare_package(assets: &PipelineAssets, driver: Driver) -> Result<PackagePlan> {
         let directory = &assets.directory;
         let metadata = directory
             .metadata
@@ -241,6 +260,49 @@ impl ManagedWorkflow {
             !slots.groups().is_empty(),
             "managed execution requires slot_groups, use the tensor workflow runner for a tensor-only program"
         );
+        if matches!(driver, Driver::Engine) {
+            for group in slots.groups().values() {
+                for (id, slot) in &group.binding.slots {
+                    ensure!(
+                        slot.initializer == SlotInitializer::Empty,
+                        "slot {id} requires external initialization, use ManagedWorkflow::start"
+                    );
+                }
+            }
+        }
+        let artifacts = w
+            .components
+            .values()
+            .filter_map(|component| match &component.implementation {
+                ComponentImplementation::Onnx { artifact } => Some(artifact.as_str()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let weights = crate::keyed_weights::GraphWeightFiles::resolve_for(
+            &directory.root,
+            metadata,
+            |path| artifacts.contains(path),
+        )?;
+        Ok(PackagePlan {
+            workflow: w,
+            compiled,
+            weights,
+        })
+    }
+
+    fn bind_package(
+        assets: PipelineAssets,
+        root_source: nxrt_loader::PackageRoot,
+        mut options: ManagedLoadOptions,
+        driver: Driver,
+    ) -> Result<Self> {
+        let PackagePlan {
+            workflow: w,
+            compiled,
+            weights,
+        } = Self::prepare_package(&assets, driver)?;
+        let directory = &assets.directory;
+        let slots = compiled.state_plan().opaque_slots();
         let mut owners = BTreeMap::new();
         for group in slots.groups().values() {
             for id in group.binding.slots.keys() {
@@ -256,19 +318,6 @@ impl ManagedWorkflow {
             "unknown owner overrides {:?}, bind only slots in the selected workflow",
             options.owners.keys()
         );
-        let artifacts = w
-            .components
-            .values()
-            .filter_map(|component| match &component.implementation {
-                ComponentImplementation::Onnx { artifact } => Some(artifact.as_str()),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
-        let weights = crate::keyed_weights::GraphWeightFiles::resolve_for(
-            &directory.root,
-            metadata,
-            |path| artifacts.contains(path),
-        )?;
         let mut source = PackageGraphs::new(root_source, options.mapping_admission);
         let mut opaque = BTreeMap::new();
         let mut tensors = BTreeMap::new();

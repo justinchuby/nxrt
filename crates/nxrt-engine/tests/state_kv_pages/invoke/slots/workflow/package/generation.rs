@@ -116,6 +116,28 @@ fn prepared_generation_capacity_respects_both_limits() -> anyhow::Result<()> {
 }
 
 #[test]
+fn inspection_checks_text_assets_without_loading_graph_bodies() -> anyhow::Result<()> {
+    use nxrt_engine::managed::PreparedWorkflowPackage;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    let mut doc = fixture(&root)?;
+    let inspect = || -> anyhow::Result<PreparedWorkflowPackage> {
+        Ok(PreparedWorkflowPackage::discover(&root, None, &EngineConfig::default())?.unwrap())
+    };
+    // Inspection checks selected paths. Only execution parses graph contents.
+    fs::write(root.join("decode.onnx"), b"invalid graph")?;
+    let package = inspect()?;
+    package.check_text_generation()?;
+    assert!(package.into_engine(32.try_into()?, None).is_err());
+
+    doc.as_object_mut().unwrap().remove("package");
+    save(&root, &doc)?;
+    let error = inspect()?.check_text_generation().unwrap_err();
+    assert!(error.to_string().contains("package.tokenizer"), "{error:#}");
+    Ok(())
+}
+
+#[test]
 fn named_generation_admits_only_the_selected_closure() -> anyhow::Result<()> {
     use nxrt_engine::managed::PreparedWorkflowPackage;
     let temp = tempfile::tempdir()?;
@@ -146,6 +168,12 @@ fn named_generation_admits_only_the_selected_closure() -> anyhow::Result<()> {
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
         let package = PreparedWorkflowPackage::discover(source, Some("root"), &config)?.unwrap();
+        package.check_text_generation()?;
+        let err = package.check_explicit_workflow().unwrap_err();
+        assert!(
+            err.to_string().contains("delegates token selection"),
+            "{err:#}"
+        );
         let capacity = package.generation_capacity()?;
         let mut engine = package.into_engine(capacity, None)?;
         let result = engine.generate_with_pipeline_callbacks(input("named"), None, None)?;

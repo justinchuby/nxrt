@@ -327,6 +327,16 @@ fn required_initial_history_is_checked_before_the_first_turn() -> anyhow::Result
     doc["pipeline"]["workflow"]["slot_groups"]["history"]["binding"]["slots"]["left"]["initializer"] =
         json!("required");
     save(&root, &doc)?;
+    let package =
+        nxrt_engine::managed::PreparedWorkflowPackage::discover(&root, None, &Default::default())?
+            .unwrap();
+    package.check_explicit_workflow()?;
+    let err = package.check_text_generation().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("slot left requires external initialization"),
+        "{err:#}"
+    );
     let mut program = ManagedWorkflow::open_package(&root, None, options(Default::default())?)?;
     assert!(program.start(&[]).is_err());
     let pair = || -> anyhow::Result<_> {
@@ -447,6 +457,15 @@ fn selected_graphs_only_and_declared_tensor_contracts_are_checked() -> anyhow::R
     components["alternate_sum"] = components["sum"].clone();
     components["alternate_sum"]["implementation"]["artifact"] = json!("absent.onnx");
     save(&root, &doc)?;
+    let inspect = |key| {
+        nxrt_engine::managed::PreparedWorkflowPackage::discover(&root, key, &Default::default())
+    };
+    let package = inspect(None)?.unwrap();
+    package.check_explicit_workflow()?;
+    let err = package.check_text_generation().unwrap_err();
+    assert!(err.to_string().contains("role: tokens"), "{err:#}");
+    let missing = inspect(Some("alternate")).err().unwrap();
+    assert!(format!("{missing:#}").contains("absent.onnx"));
     let _ = ManagedWorkflow::open_package(&root, None, options(Default::default())?)?;
     refuses(
         &root,

@@ -373,10 +373,49 @@ impl WorkflowRuntime {
 }
 
 #[derive(Clone)]
-struct GenerationTokenOutput {
+pub(crate) struct GenerationTokenOutput {
     name: String,
     request_axis: Option<usize>,
     selected_row: Option<usize>,
+}
+
+/// Check only declarations. Physical row and shape guards run on the request.
+pub(crate) fn generation_token_output(
+    workflow: &WorkflowSpec,
+    compiled: &nxrt_metadata::lowering::CompiledWorkflow,
+) -> anyhow::Result<GenerationTokenOutput> {
+    let (output, output_contract) = workflow
+        .outputs
+        .iter()
+        .find(|(_, output)| output.role == WorkflowOutputRole::Tokens)
+        .context("generation requires one package output with role: tokens")?;
+    let generation_output = GenerationTokenOutput::new(
+        output,
+        &output_contract.contract,
+        workflow.serving.is_none(),
+    )?;
+    // Generate has no stream selector. Resolve the identity before any token
+    // observer sees data, not after two streams have shared an accumulator.
+    let mut streams = std::collections::BTreeSet::new();
+    for_each_workflow_emit(compiled.graph(), &mut |emit| {
+        if let WorkflowNode::Emit {
+            output: target,
+            stream,
+            ..
+        } = emit
+            && target == output
+        {
+            streams.insert(stream.as_deref().unwrap_or(output.as_str()));
+        }
+    });
+    anyhow::ensure!(
+        streams.len() == 1,
+        "generation requires exactly one token stream for output '{output}', but the \
+             workflow declares {streams:?}; select one stream in the workflow or use the \
+             tensor workflow API"
+    );
+
+    Ok(generation_output)
 }
 
 impl GenerationTokenOutput {
@@ -560,16 +599,10 @@ impl<'a> WorkflowExecutionPlan<'a> {
 
     pub(crate) fn ensure_single_stream_generation(&mut self) -> anyhow::Result<()> {
         let workflow = &self.engine.plan.workflow;
-        let (output, output_contract) = workflow
-            .outputs
-            .iter()
-            .find(|(_, output)| output.role == WorkflowOutputRole::Tokens)
-            .context("generation requires one package output with role: tokens")?;
-        let generation_output = GenerationTokenOutput::new(
-            output,
-            &output_contract.contract,
-            workflow.serving.is_none(),
-        )?;
+        let generation_output =
+            generation_token_output(workflow, &self.engine.plan.compiled_workflow)?;
+        let output = &generation_output.name;
+        let output_contract = &workflow.outputs[output];
         if let Some(serving) = workflow.serving.as_ref() {
             let active = workflow
                 .state
@@ -606,26 +639,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 output_contract.contract.batch_layout.kind_name()
             );
         }
-        // Generate has no stream selector. Resolve the identity before any token
-        // observer sees data, not after two streams have shared an accumulator.
-        let mut streams = std::collections::BTreeSet::new();
-        for_each_workflow_emit(self.engine.plan.compiled_workflow.graph(), &mut |emit| {
-            if let WorkflowNode::Emit {
-                output: target,
-                stream,
-                ..
-            } = emit
-                && target == output
-            {
-                streams.insert(stream.as_deref().unwrap_or(output.as_str()));
-            }
-        });
-        anyhow::ensure!(
-            streams.len() == 1,
-            "generation requires exactly one token stream for output '{output}', but the \
-             workflow declares {streams:?}; select one stream in the workflow or use the \
-             tensor workflow API"
-        );
         self.generation_output = Some(generation_output);
         Ok(())
     }
