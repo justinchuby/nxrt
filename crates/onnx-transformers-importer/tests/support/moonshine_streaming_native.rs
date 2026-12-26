@@ -227,7 +227,7 @@ fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
         "decoder value-before-gate projection order",
     );
 
-    check_self_attention(dir.path(), &identity, a);
+    check_self_attention(dir.path(), &IDENTITY, a);
 }
 
 fn check_self_attention(directory: &Path, identity: &[f32; 16], a: f32) {
