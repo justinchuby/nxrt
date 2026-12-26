@@ -38,9 +38,10 @@ leaves the graph as received after ingress. External plugins need no ABI change.
   artifacts or live model-local calls, a pin to a compile-only provider can
   use a compiler fork from an ordinary Host peer. This includes custom-domain
   operators. Flat graphs consisting of standard operators and model-local
-  calls can also use this path if every live call has an exact source-node
-  pin to a compile-only owner and a cumulative portable expansion audit
-  succeeds. If the compiled cover declines, existing
+  calls can also use this path if an exact source-node pin assigns a live
+  call to a compile-only owner. A cumulative portable expansion audit
+  still charges all calls, and every node needs an eligible region offer.
+  If the compiled cover declines, existing
   function legalization still owns fallback diagnostics. Required private
   lowering does not change the source imports.
 - `opset_conversion=strict` requires `optimization=all`. The session checks

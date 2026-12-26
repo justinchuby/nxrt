@@ -1580,17 +1580,18 @@ impl PlacementPlanner {
                 && implicit_host_compiler(candidate.provider.as_ref())
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
-        // Only exact pins on all live calls justify bypassing the standalone
-        // basis on authored function source. A declined cover can still
-        // enter ordinary legalization and its existing diagnostics.
+        // An exact compile-only pin on a live call needs a closed offer on
+        // the original source. The expansion audit still charges every call,
+        // and ordinary legalization remains available after a decline.
         let authored_function_pin = authored_function_source
-            && pinned_live_functions(&source, &pinned).is_some_and(|calls| {
-                calls.iter().all(|&(_, ep)| {
-                    self.candidates.iter().any(|candidate| {
+            && pinned.iter().any(|(&node, &(ep, _))| {
+                source
+                    .model_functions
+                    .contains_key(&nxrt_ir::ModelFunctionKey::from_node(source.node(node)))
+                    && self.candidates.iter().any(|candidate| {
                         candidate.ep == ep
                             && compile_only_host_compiler(candidate.provider.as_ref())
                     })
-                })
             });
         let pin_requires_cover = authored_function_pin
             || (unprepared_source
