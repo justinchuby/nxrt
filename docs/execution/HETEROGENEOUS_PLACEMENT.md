@@ -87,7 +87,7 @@ remaining work before a lower-priority provider is queried.
 An exclusive provider queried before any work is retained must offer a
 complete single-provider cover. Its incomplete offers cannot block a later
 provider. Once work is retained, an exclusive provider cannot reserve part
-of the remainder in the requested-fork trial.
+of the remainder in ordered Host discovery.
 A declined compiler or cover leaves the original ordered fallback path
 available; the new trial does not select a whole-provider replacement.
 Flat sources with live model-local calls may use this trial after a

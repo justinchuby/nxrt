@@ -5146,6 +5146,9 @@ fn select_priority_regions<'a>(
             .as_ref()
             .is_some_and(|discovery| !matches!(discovery.mode, HostOfferMode::All)))
     .then(Vec::new);
+    let ordered_host_discovery = host_discovery
+        .as_ref()
+        .is_some_and(|discovery| matches!(discovery.mode, HostOfferMode::PreferWhole));
     let mut retained_requested_fork = false;
     for (index, slot) in providers.iter().enumerate() {
         if covered.len() == graph.num_nodes() {
@@ -5169,10 +5172,10 @@ fn select_priority_regions<'a>(
         // An exclusive provider can't add work to an existing split or
         // participate in the recovery of one.
         let skip_exclusive = !regions.is_empty()
-            && matches!(&prepare, Some(HostCandidatePreparation::Requested { .. }))
+            && ordered_host_discovery
             && slot.provider.requires_exclusive_graph_claim();
         let slot = match &prepare {
-            Some(HostCandidatePreparation::Terminal(prepare)) if last => {
+            Some(HostCandidatePreparation::Terminal(prepare)) if last && !skip_exclusive => {
                 if regions.is_empty() {
                     // The terminal fallback only completes retained work.
                     return Ok(PriorityRegionSelection::NoRetainedRegion);
@@ -5214,7 +5217,7 @@ fn select_priority_regions<'a>(
         if let Some(discovery) = &host_discovery
             && (skip_exclusive || slot.provider.host_region_compiler().is_some())
         {
-            if !slot.provider.device_id().is_host_accessible() {
+            if !skip_exclusive && !slot.provider.device_id().is_host_accessible() {
                 return Err(SessionError::HeterogeneousExecutionUnsupported {
                     placement_summary: format!(
                         "provider '{}' offers a Host compiler with inaccessible boundary storage; select a provider with caller-owned Host buffers",
@@ -5272,7 +5275,7 @@ fn select_priority_regions<'a>(
                     true
                 });
             }
-            if matches!(discovery.mode, HostOfferMode::PreferWhole) && covered.is_empty() {
+            if ordered_host_discovery && covered.is_empty() {
                 for offer in offers
                     .iter()
                     .filter(|offer| offer.node_ids.len() == graph.num_nodes())
@@ -5297,10 +5300,8 @@ fn select_priority_regions<'a>(
             let validate_completion = |candidate: &[&SourceRegionClaim]| {
                 validate_host_completion(graph, slot, &regions, candidate)
             };
-            let require_complete = exclusive
-                && unseeded
-                && providers.len() > 1
-                && matches!(discovery.mode, HostOfferMode::PreferWhole);
+            let require_complete =
+                exclusive && unseeded && providers.len() > 1 && ordered_host_discovery;
             let completion = if require_complete {
                 Some(HostCompletion::RequireComplete(&validate_completion))
             } else {
@@ -5357,7 +5358,9 @@ fn select_priority_regions<'a>(
                 declines.entry(id).or_default().push(LeafDecline {
                     slot_index: index,
                     provider: slot.provider.name(),
-                    reason: if require_complete {
+                    reason: if skip_exclusive {
+                        "requires exclusive graph ownership and cannot complete another provider's retained regions; select its complete cover or use another provider".into()
+                    } else if require_complete {
                         "requires exclusive graph ownership but offered no complete, schedulable Host cover; offer the full graph or select a different provider".into()
                     } else {
                         "no nonoverlapping, schedulable Host offer with a complete source boundary (including initializers) and compatible geometry covers this node".into()
