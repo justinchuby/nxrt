@@ -149,18 +149,8 @@ type NarrowFn = unsafe fn(&[f32], *mut u16);
 
 /// End of the fused-narrow chunk starting at `start`, for a tensor of `n`.
 ///
-/// Two properties matter, and both are about staying bit-identical to a single
-/// whole-tensor pass rather than about speed:
-///
-/// * **No short chunk.** `dispatch!` picks the scalar path for any slice below
-///   [`SIMD_MIN_LEN`], and scalar and vector are not bit-identical for the
-///   approximated kernels. A tensor of `NARROW_CHUNK + 16` elements split
-///   naively would run its last 16 elements scalar where one pass would have
-///   run them vectorised. So a trailing remainder below `SIMD_MIN_LEN` is
-///   absorbed into the chunk before it instead of becoming its own.
-/// * **Lane-aligned boundaries.** `NARROW_CHUNK` is a multiple of 8, so every
-///   boundary lands where the 8-wide vector run would have been anyway and the
-///   scalar remainder is the same `n % 8` elements either way.
+/// Absorb a short final chunk to avoid a second dispatch. Align the other
+/// boundaries to full vectors for both NEON and AVX2.
 #[cfg(any(
     target_arch = "x86",
     target_arch = "x86_64",
@@ -655,14 +645,8 @@ where
     // L1 instead of writing a tensor-sized `f32` buffer out to memory and
     // reading all of it back.
     //
-    // The result stays bit-identical to the unfused arm, but that takes more
-    // than the kernel being elementwise: `dispatch!` picks scalar or vector
-    // from the length of the slice it is handed, and the two are *not*
-    // bit-identical for the approximated kernels. So a chunk must never be
-    // shorter than `SIMD_MIN_LEN` unless it is the whole tensor, and every
-    // boundary must be a multiple of the 8-wide lane so the vector run lines
-    // up with where it would have fallen in one pass. `chunk_end` maintains
-    // both.
+    // Approximate kernels keep the same arithmetic for all slice lengths.
+    // Align stages to vector lanes and absorb tiny tails to avoid extra calls.
     #[cfg(any(
         target_arch = "x86",
         target_arch = "x86_64",
@@ -729,9 +713,8 @@ where
 /// overhead. Below this the scalar loop wins (measured: crossover sits between
 /// 8 and 32 elements; 32 is the conservative side of it).
 ///
-/// Only the `x86_64` dispatch arms consult this, but the tests below use it as
-/// a length unit on every architecture, so it stays compiled rather than
-/// `cfg`-gated.
+/// Only bit-equivalent kernels may use this crossover. A one-ulp shift
+/// in an activation can change a downstream quantized code.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) const SIMD_MIN_LEN: usize = 32;
 
@@ -1499,27 +1482,28 @@ pub(crate) fn vector_path_available() -> bool {
     }
 }
 
-/// Dispatch helper: run `vector` when AVX2+FMA is present and the slice is
-/// long enough to amortise it, otherwise map `scalar` element-wise.
+/// Approximate kernels use one implementation for all nonempty lengths on a
+/// given CPU. Only exact kernels opt into the short scalar path.
+/// Both NEON and AVX2 handle partial vectors, including a single element.
 ///
 /// `input` and `output` must have equal length; the caller guarantees it.
 macro_rules! dispatch {
     (@observe $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {
-        dispatch!(@route true, $input, $output, $scalar, $vector, $neon)
+        dispatch!(@route true, 1, $input, $output, $scalar, $vector, $neon)
     };
     ($input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {
-        dispatch!(@route false, $input, $output, $scalar, $vector, $neon)
+        dispatch!(@route false, 1, $input, $output, $scalar, $vector, $neon)
     };
-    ($input:expr, $output:expr, $scalar:expr, $vector:expr) => {
-        dispatch!(@route false, $input, $output, $scalar, $vector)
+    (@exact $input:expr, $output:expr, $scalar:expr, $vector:expr) => {
+        dispatch!(@route false, SIMD_MIN_LEN, $input, $output, $scalar, $vector)
     };
-    (@route $observe:literal, $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {{
+    (@route $observe:literal, $min:expr, $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {{
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         {
             let input: &[f32] = $input;
             let output: &mut [f32] = $output;
             debug_assert_eq!(input.len(), output.len());
-            if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+            if input.len() >= $min && std::arch::is_aarch64_feature_detected!("neon") {
                 if $observe {
                     crate::dispatch_ledger::record_with(|| {
                         crate::dispatch_ledger::Observation::elementwise(
@@ -1536,16 +1520,16 @@ macro_rules! dispatch {
                 return;
             }
         }
-        dispatch!(@route $observe, $input, $output, $scalar, $vector);
+        dispatch!(@route $observe, $min, $input, $output, $scalar, $vector);
     }};
 
-    (@route $observe:literal, $input:expr, $output:expr, $scalar:expr, $vector:expr) => {{
+    (@route $observe:literal, $min:expr, $input:expr, $output:expr, $scalar:expr, $vector:expr) => {{
         let input: &[f32] = $input;
         let output: &mut [f32] = $output;
         debug_assert_eq!(input.len(), output.len());
         #[cfg(target_arch = "x86_64")]
         {
-            if input.len() >= SIMD_MIN_LEN && vector_path_available() {
+            if input.len() >= $min && vector_path_available() {
                 if $observe {
                     crate::dispatch_ledger::record_with(|| {
                         crate::dispatch_ledger::Observation::elementwise(
@@ -1556,12 +1540,7 @@ macro_rules! dispatch {
                         )
                     });
                 }
-                // The vector/scalar choice is made once, on the whole slice,
-                // and every chunk then inherits it. Deciding per chunk would
-                // let a short tail chunk take the scalar path, and the two are
-                // not bit-identical for the approximated kernels — results
-                // would start depending on the thread count.
-                //
+                // Resolve the ISA once before splitting work across threads.
                 // SAFETY: guarded by the runtime AVX2+FMA detection above.
                 run_chunked(input, output, |i, o| unsafe { $vector(i, o) });
                 return;
@@ -1606,7 +1585,7 @@ pub(crate) fn tanh_f32_slice(input: &[f32], output: &mut [f32]) {
 /// code it replaces. "Subnormals exact" above is a statement about the default
 /// `MXCSR`, not a guarantee this kernel adds or removes.
 pub(crate) fn sqrt_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, f32::sqrt, sqrt_avx2);
+    dispatch!(@exact input, output, f32::sqrt, sqrt_avx2);
 }
 
 /// `y = 1 / (1 + e^-x)`.
@@ -1624,12 +1603,8 @@ pub(crate) fn sigmoid_f32_slice(input: &[f32], output: &mut [f32]) {
 ///
 /// The vector path is a port of `MlasComputeExpVector`
 /// (`onnxruntime/core/mlas/lib/compute.cpp`), the same polynomial MLAS uses
-/// inside its own softmax and logistic kernels. The scalar fallback is
-/// `f32::exp`, which is correctly rounded, so — exactly as for [`erf_f32_slice`]
-/// — a value can differ by ~1 ulp depending on whether the tensor was long
-/// enough to reach [`SIMD_MIN_LEN`]. `Exp` has no bit-exactness contract in
-/// ONNX and ORT's own CPU kernel is a different (Eigen) approximation again, so
-/// this seam is a documented accuracy property, not a correctness bug. Over a
+/// inside its own softmax and logistic kernels. CPUs without these vector
+/// instructions use `f32::exp` at every length. Over a
 /// 65536-point sweep of `[-110, 89]` the worst observed error against an `f64`
 /// reference is **1 ulp**, including through the subnormal range.
 ///
@@ -1653,18 +1628,6 @@ pub(crate) fn exp_f32_slice(input: &[f32], output: &mut [f32]) {
 /// (1 ulp below `1.0`), and against ORT 1.28.0 on identical inputs the two
 /// agree bit-for-bit over 4M+ probed points — which is the point of porting
 /// MLAS's coefficients rather than inventing a polynomial.
-///
-/// # The `SIMD_MIN_LEN` seam
-///
-/// Slices shorter than [`SIMD_MIN_LEN`] take the correctly-rounded scalar
-/// fallback, so the *same* input value can differ by up to 1 ulp depending on
-/// how many elements the tensor has — measured at 286 of 2000 random values
-/// between a 31-element and a 40-element tensor. `Tanh` and `Sigmoid` have had
-/// exactly this seam since they were vectorised, and ORT has it too (MLAS
-/// dispatches its own scalar tail below the vector width). It is accepted for
-/// the same reason: 1 ulp is three orders of magnitude inside the conformance
-/// tolerance, and the alternative is making short tensors 20x slower to buy
-/// bit-stability nothing depends on.
 pub(crate) fn erf_f32_slice(input: &[f32], output: &mut [f32]) {
     dispatch!(@observe input, output, erf_scalar, erf_avx2, neon_erf::erf);
 }
@@ -1795,7 +1758,7 @@ pub(crate) fn selu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32, gamm
     debug_assert_eq!(input.len(), output.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if input.len() >= SIMD_MIN_LEN && vector_path_available() {
+        if vector_path_available() {
             // SAFETY: guarded by the runtime AVX2+FMA detection above.
             run_chunked(input, output, |i, o| unsafe {
                 selu_avx2(i, o, alpha, gamma)
@@ -1804,7 +1767,7 @@ pub(crate) fn selu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32, gamm
         }
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+    if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: runtime NEON detection; map bounds every lane access.
         run_chunked(input, output, |i, o| unsafe {
             neon_erf::selu(i, o, alpha, gamma)
@@ -1821,14 +1784,14 @@ pub(crate) fn elu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
     debug_assert_eq!(input.len(), output.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if input.len() >= SIMD_MIN_LEN && vector_path_available() {
+        if vector_path_available() {
             // SAFETY: guarded by the runtime AVX2+FMA detection above.
             run_chunked(input, output, |i, o| unsafe { elu_avx2(i, o, alpha) });
             return;
         }
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+    if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: runtime NEON detection; map bounds every lane access.
         run_chunked(input, output, |i, o| unsafe { neon_erf::elu(i, o, alpha) });
         return;
@@ -1847,14 +1810,14 @@ pub(crate) fn celu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
     debug_assert!(alpha != 0.0);
     #[cfg(target_arch = "x86_64")]
     {
-        if input.len() >= SIMD_MIN_LEN && vector_path_available() {
+        if vector_path_available() {
             // SAFETY: guarded by the runtime AVX2+FMA detection above.
             run_chunked(input, output, |i, o| unsafe { celu_avx2(i, o, alpha) });
             return;
         }
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+    if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: runtime NEON detection; map bounds every lane access.
         run_chunked(input, output, |i, o| unsafe { neon_erf::celu(i, o, alpha) });
         return;
@@ -1871,7 +1834,7 @@ pub(crate) fn quick_gelu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32
     debug_assert_eq!(input.len(), output.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if input.len() >= SIMD_MIN_LEN && vector_path_available() {
+        if vector_path_available() {
             // SAFETY: guarded by the runtime AVX2+FMA detection above.
             run_chunked(input, output, |i, o| unsafe {
                 quick_gelu_avx2(i, o, alpha)
@@ -1880,7 +1843,7 @@ pub(crate) fn quick_gelu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32
         }
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+    if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: runtime NEON detection; map bounds every lane access.
         run_chunked(input, output, |i, o| unsafe {
             neon_erf::quick_gelu(i, o, alpha)
@@ -1920,11 +1883,8 @@ pub(crate) fn tanh_gelu_bias_f32_slice(
     debug_assert!(width != 0);
     #[cfg(target_arch = "x86_64")]
     {
-        // Gated on total length, exactly as `tanh_gelu_f32_slice` is: whether a
-        // FastGelu node carries a bias must not change which polynomial its
-        // elements go through. `map_bias_ps` handles `width < 8` through its
-        // masked tail, so narrow rows stay correct (if unexciting) here.
-        if input.len() >= SIMD_MIN_LEN && vector_path_available() {
+        // Use the same polynomial as the unbiased kernel even for narrow rows.
+        if vector_path_available() {
             // SAFETY: guarded by the runtime AVX2+FMA detection above; the
             // debug asserts above are the caller's contract.
             run_chunked_rows(input, output, width, |i, o| unsafe {
@@ -1934,8 +1894,7 @@ pub(crate) fn tanh_gelu_bias_f32_slice(
         }
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
-        // Choose on whole tensor length, exactly as the un-biased native op.
+    if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: runtime NEON detection; the row mapper bounds every tail.
         run_chunked_rows(input, output, width, |i, o| unsafe {
             neon_erf::tanh_gelu_bias(i, bias, width, o)
@@ -1967,7 +1926,7 @@ pub(crate) fn erf_gelu_bias_f32_slice(
     debug_assert!(width != 0);
     #[cfg(target_arch = "x86_64")]
     {
-        if input.len() >= SIMD_MIN_LEN && vector_path_available() {
+        if vector_path_available() {
             // SAFETY: guarded by the runtime AVX2+FMA detection above; the
             // debug asserts above are the caller's contract.
             run_chunked_rows(input, output, width, |i, o| unsafe {
@@ -1977,8 +1936,7 @@ pub(crate) fn erf_gelu_bias_f32_slice(
         }
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
-        // Choose on whole tensor length, exactly as the un-biased native op.
+    if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: runtime NEON detection; the row mapper bounds every tail.
         run_chunked_rows(input, output, width, |i, o| unsafe {
             neon_erf::gelu_bias(i, bias, width, o)
@@ -2014,12 +1972,12 @@ pub(crate) fn erf_gelu_bias_f32_slice(
 /// `y = -x`. Flips the sign bit; exact for every input, `NaN` keeps its payload
 /// with the sign flipped and `-0.0 -> +0.0`.
 pub(crate) fn neg_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, |v: f32| -v, neg_avx2);
+    dispatch!(@exact input, output, |v: f32| -v, neg_avx2);
 }
 
 /// `y = |x|`. Clears the sign bit; exact, and `|NaN|` keeps its payload.
 pub(crate) fn abs_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, f32::abs, abs_avx2);
+    dispatch!(@exact input, output, f32::abs, abs_avx2);
 }
 
 /// `y = 1 / x`.
@@ -2029,17 +1987,17 @@ pub(crate) fn abs_f32_slice(input: &[f32], output: &mut [f32]) {
 /// correctly rounded, so this matches `1.0 / x` exactly, including
 /// `1/+0 = +Inf` and `1/-0 = -Inf`.
 pub(crate) fn reciprocal_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, |v: f32| 1.0 / v, reciprocal_avx2);
+    dispatch!(@exact input, output, |v: f32| 1.0 / v, reciprocal_avx2);
 }
 
 /// `y = floor(x)`, `vroundps` mode 1 — identical to `f32::floor`.
 pub(crate) fn floor_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, f32::floor, floor_avx2);
+    dispatch!(@exact input, output, f32::floor, floor_avx2);
 }
 
 /// `y = ceil(x)`, `vroundps` mode 2 — identical to `f32::ceil`.
 pub(crate) fn ceil_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, f32::ceil, ceil_avx2);
+    dispatch!(@exact input, output, f32::ceil, ceil_avx2);
 }
 
 /// `y = round-half-to-even(x)`, `vroundps` mode 0.
@@ -2048,7 +2006,7 @@ pub(crate) fn ceil_f32_slice(input: &[f32], output: &mut [f32]) {
 /// `_MM_FROUND_TO_NEAREST_INT` — *not* `f32::round`, which rounds halves away
 /// from zero.
 pub(crate) fn round_ties_even_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, f32::round_ties_even, round_ties_even_avx2);
+    dispatch!(@exact input, output, f32::round_ties_even, round_ties_even_avx2);
 }
 
 /// ONNX `Sign`: `-1` / `0` / `+1`, with `sign(±0) = 0` and `sign(NaN) = NaN`.
@@ -2057,7 +2015,7 @@ pub(crate) fn round_ties_even_f32_slice(input: &[f32], output: &mut [f32]) {
 /// input falls through both selects and is returned unchanged — matching the
 /// scalar `is_nan()` branch bit-for-bit, payload included.
 pub(crate) fn sign_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, sign_scalar, sign_avx2);
+    dispatch!(@exact input, output, sign_scalar, sign_avx2);
 }
 
 /// `y = x / (1 + |x|)`, ONNX `Softsign`.
@@ -2065,7 +2023,7 @@ pub(crate) fn sign_f32_slice(input: &[f32], output: &mut [f32]) {
 /// One `vandps` and one `vdivps`, both exact, so this is bit-identical to the
 /// scalar form rather than an approximation of it.
 pub(crate) fn softsign_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, softsign_scalar, softsign_avx2);
+    dispatch!(@exact input, output, softsign_scalar, softsign_avx2);
 }
 
 /// ONNX `Sign`: `-1` / `0` / `+1`, with `sign(±0) = +0` and `sign(NaN) = NaN`.
@@ -3500,6 +3458,78 @@ mod tests {
         eprintln!("tanh worst scaled error: {worst:e}");
     }
 
+    fn check_chunk_lengths(activate: fn(&[f32], &mut [f32])) {
+        let input: Vec<_> = (-64..=64).map(|i| i as f32 / 13.0).collect();
+        let mut whole = vec![0.0; input.len()];
+        activate(&input, &mut whole);
+        for width in [1, 2, 3, 4, 7, 8, 17, 31, 32, 33] {
+            let mut split = vec![f32::NAN; input.len()];
+            for (x, y) in input.chunks(width).zip(split.chunks_mut(width)) {
+                activate(x, y);
+            }
+            for (i, (a, b)) in whole.iter().zip(split).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "width {width}, index {i}");
+            }
+        }
+    }
+
+    mod independent_of_chunk_length {
+        use super::*;
+
+        macro_rules! check {
+            ($name:ident, $kernel:expr) => {
+                #[test]
+                fn $name() {
+                    check_chunk_lengths($kernel);
+                }
+            };
+        }
+
+        check!(sigmoid, sigmoid_f32_slice);
+        check!(softplus, softplus_f32_slice);
+        check!(tanh, tanh_f32_slice);
+        check!(exp, exp_f32_slice);
+        check!(erf, erf_f32_slice);
+        check!(erf_gelu, erf_gelu_f32_slice);
+        check!(tanh_gelu, tanh_gelu_f32_slice);
+        check!(log, |x, y| log_f32_slice(
+            &x.iter().map(|v| v.abs() + 0.01).collect::<Vec<_>>(),
+            y
+        ));
+        check!(mish, mish_f32_slice);
+        check!(sin, sin_f32_slice);
+        check!(cos, cos_f32_slice);
+        check!(sqrt, |x, y| sqrt_f32_slice(
+            &x.iter().map(|v| v.abs() + 0.01).collect::<Vec<_>>(),
+            y
+        ));
+        check!(abs, abs_f32_slice);
+        check!(neg, neg_f32_slice);
+        check!(reciprocal, reciprocal_f32_slice);
+        check!(floor, floor_f32_slice);
+        check!(ceil, ceil_f32_slice);
+        check!(round_ties_even, round_ties_even_f32_slice);
+        check!(sign, sign_f32_slice);
+        check!(softsign, softsign_f32_slice);
+        check!(swish, |x, y| swish_f32_slice(x, y, 1.0));
+        check!(leaky_relu, |x, y| leaky_relu_f32_slice(x, y, 0.01));
+        check!(hard_sigmoid, |x, y| hard_sigmoid_f32_slice(x, y, 0.2, 0.5));
+        check!(thresholded_relu, |x, y| thresholded_relu_f32_slice(
+            x, y, 0.25
+        ));
+        check!(selu, |x, y| selu_f32_slice(x, y, 1.6732632, 1.050701));
+        check!(elu, |x, y| elu_f32_slice(x, y, 1.5));
+        check!(celu, |x, y| celu_f32_slice(x, y, 1.25));
+        check!(quick_gelu, |x, y| quick_gelu_f32_slice(x, y, 1.702));
+        check!(bias_gelu, |x, y| erf_gelu_bias_f32_slice(x, &[0.125], 1, y));
+        check!(bias_fast_gelu, |x, y| tanh_gelu_bias_f32_slice(
+            x,
+            &[0.125],
+            1,
+            y
+        ));
+    }
+
     #[test]
     fn sigmoid_dense_sweep_matches_f64_reference() {
         let extra = [
@@ -4074,7 +4104,12 @@ mod tests {
             compare("thresholded_relu", &|i, o| {
                 thresholded_relu_f32_slice(i, o, alpha)
             });
-            compare("selu", &|i, o| selu_f32_slice(i, o, alpha, 1.050_701));
+            let mut selu = vec![0.0; long_in.len()];
+            selu_f32_slice(&long_in, &mut selu, alpha, 1.050_701);
+            for (&x, &got) in specials.iter().zip(&selu[PAD..]) {
+                let expected = selu_scalar(x, alpha, 1.050_701);
+                assert!(got.is_nan() && expected.is_nan() || got.to_bits() == expected.to_bits());
+            }
             for beta in [0.0f32, 0.5, 1.0] {
                 compare("hard_sigmoid", &|i, o| {
                     hard_sigmoid_f32_slice(i, o, alpha, beta)
@@ -4165,11 +4200,7 @@ mod tests {
         }
     }
 
-    /// The scalar fallback must answer exactly what the vector path answers.
-    ///
-    /// Reachable from outside by any tensor shorter than `SIMD_MIN_LEN` and by
-    /// every non-AVX2 host, so a divergence here would make the result depend
-    /// on the tensor's length and on which machine ran it.
+    // Exercise the fallback directly even on hosts that vectorize short slices.
     #[test]
     fn elu_scalar_path_agrees_with_the_vector_path() {
         let specials = [
@@ -4183,13 +4214,8 @@ mod tests {
             -90.0,
             0.25,
         ];
-        assert!(
-            specials.len() < SIMD_MIN_LEN,
-            "the short slice must be short enough to take the scalar path"
-        );
         for alpha in [0.25f32, 1.0, 2.0, 7.5] {
-            let mut short_out = vec![0.0f32; specials.len()];
-            elu_f32_slice(&specials, &mut short_out, alpha);
+            let short_out = specials.map(|x| elu_scalar(x, alpha));
 
             let mut long = vec![0.0f32; PAD];
             long.extend_from_slice(&specials);
@@ -4260,14 +4286,7 @@ mod tests {
         }
     }
 
-    /// The scalar fallback must answer exactly what the vector path answers.
-    ///
-    /// `special_inputs()` pads to `SIMD_MIN_LEN`, so every other special-value
-    /// test in this file takes the vector path -- which is how `celu_scalar`
-    /// silently turning NaN into `0.0` survived being written. A slice shorter
-    /// than `SIMD_MIN_LEN` is the only way to reach the scalar branch from
-    /// outside, and it is reached in production by small tensors and by any
-    /// host without AVX2. Which one runs must not be observable.
+    // Exercise the fallback directly even on hosts that vectorize short slices.
     #[test]
     fn celu_scalar_path_agrees_with_the_vector_path() {
         let specials = [
@@ -4281,13 +4300,8 @@ mod tests {
             -30.0,
             0.25,
         ];
-        assert!(
-            specials.len() < SIMD_MIN_LEN,
-            "the short slice must be short enough to take the scalar path"
-        );
         for alpha in [0.25f32, 1.0, 2.0, 7.5] {
-            let mut short_out = vec![0.0f32; specials.len()];
-            celu_f32_slice(&specials, &mut short_out, alpha);
+            let short_out = specials.map(|x| celu_scalar(x, alpha));
 
             let mut long = vec![0.0f32; PAD];
             long.extend_from_slice(&specials);
@@ -4767,7 +4781,7 @@ mod tests {
         assert!(o.iter().all(|&v| v == 0.5), "sigmoid near zero must be 0.5");
     }
 
-    /// The `< SIMD_MIN_LEN` scalar path and the vector path must agree to
+    /// The scalar reference and the vector path must agree to
     /// within the sum of their documented bounds, so a caller cannot observe a
     /// discontinuity purely from tensor size.
     #[test]
@@ -4857,99 +4871,50 @@ mod tests {
         }
     }
 
-    /// The fused narrow arm evaluates the kernel `NARROW_CHUNK` elements at a
-    /// time. That is only sound if chunking is unobservable, so this pins the
-    /// output bit-for-bit against a single-shot reference over a length that
-    /// spans several chunks and ends mid-chunk — the case where an off-by-one
-    /// in the chunk/`dst` pairing, a stale `scratch` tail, or a kernel that
-    /// looked across lanes would all show up.
-    /// An `x` at which the scalar and vector paths of `kernel` disagree *after*
-    /// narrowing to f16.
-    ///
-    /// A slice shorter than [`SIMD_MIN_LEN`] takes the scalar path and a longer
-    /// one takes the vector path; for the approximated kernels the two are not
-    /// bit-identical. Most of those f32 disagreements are washed out by f16
-    /// rounding, so the witness has to be checked in the same domain the test
-    /// asserts in, or the test proves nothing. Finding it at test time — rather
-    /// than hard-coding a constant a coefficient change could quietly retire —
-    /// is what makes the chunking test below non-vacuous by construction.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    fn scalar_vector_divergence(kernel: fn(&[f32], &mut [f32])) -> Option<f32> {
-        let mut short_in = [0.0f32; 8];
-        let mut short_out = [0.0f32; 8];
-        let mut long_in = vec![0.0f32; SIMD_MIN_LEN * 4];
-        let mut long_out = vec![0.0f32; SIMD_MIN_LEN * 4];
-        let mut probe = |v: f32| {
-            short_in.fill(v);
-            long_in.fill(v);
-            kernel(&short_in, &mut short_out);
-            kernel(&long_in, &mut long_out);
-            half::f16::from_f32(short_out[0]).to_bits()
-                != half::f16::from_f32(long_out[0]).to_bits()
-        };
-        // Sweep every f32 outward from zero across the range the activation
-        // approximations actually bend in; f16 has resolution here, so a
-        // disagreement can survive the narrow.
-        for sign in [1.0f32, -1.0] {
-            let base = (0.001f32).to_bits();
-            for step in 0..200_000u32 {
-                let v = sign * f32::from_bits(base + step);
-                if v.abs() > 12.0 {
-                    break;
-                }
-                if probe(v) {
-                    return Some(v);
-                }
-            }
-        }
-        None
-    }
-
-    /// A trailing chunk shorter than [`SIMD_MIN_LEN`] would take the scalar
-    /// path where a single whole-tensor pass runs the same elements vectorised,
-    /// and the two are not bit-identical. `chunk_end` absorbs such a tail into
-    /// the previous chunk; this pins that the output really is unchanged, using
-    /// an input value where the two paths are *known* to disagree so the test
-    /// cannot pass by luck.
+    // Force the scalar control explicitly. Even after narrowing to f16, a
+    // one-element tail must use the same approximation as the full slice.
     #[test]
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
     fn a_short_tail_does_not_fall_off_the_vector_path() {
+        #[cfg(target_arch = "x86_64")]
+        if !vector_path_available() {
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if !std::arch::is_aarch64_feature_detected!("neon") {
+            return;
+        }
+        let n = NARROW_CHUNK + 1;
+        let input: Vec<_> = (0..65536).map(|i| -9.0 + i as f32 / 4096.0).collect();
         let mut witnesses = 0;
-        for (name, kernel) in [
-            ("Tanh", tanh_f32_slice as fn(&[f32], &mut [f32])),
-            ("Erf", erf_f32_slice as fn(&[f32], &mut [f32])),
-            ("Sigmoid", sigmoid_f32_slice as fn(&[f32], &mut [f32])),
+        for (name, kernel, scalar) in [
+            (
+                "Tanh",
+                tanh_f32_slice as fn(&[f32], &mut [f32]),
+                tanh_scalar as fn(f32) -> f32,
+            ),
+            ("Erf", erf_f32_slice, erf_scalar),
+            ("Sigmoid", sigmoid_f32_slice, sigmoid_scalar),
         ] {
-            let Some(v) = scalar_vector_divergence(kernel) else {
+            let mut expected = vec![0.0; input.len()];
+            kernel(&input, &mut expected);
+            let narrow = |v| half::f16::from_f32(v).to_bits();
+            let Some((x, want)) = input
+                .iter()
+                .copied()
+                .zip(expected)
+                .find(|&(x, y)| narrow(scalar(x)) != narrow(y))
+            else {
                 continue;
             };
             witnesses += 1;
-            for tail in [1usize, 8, 16, 31] {
-                let n = NARROW_CHUNK + tail;
-                // Only the tail carries the divergent value; the body is
-                // ordinary so a failure localises to the seam.
-                let mut src = vec![0.25f32; n];
-                src[n - tail..].fill(v);
-
-                let mut expected = vec![0.0f32; n];
-                kernel(&src, &mut expected);
-
-                let mut got = Owned::f16(&[n], &vec![0.0f32; n]);
-                write_mapped!(name, &mut got.view_mut(), &src, kernel).unwrap();
-                for (i, (g, e)) in got.to_u16_bits().iter().zip(&expected).enumerate() {
-                    assert_eq!(
-                        *g,
-                        half::f16::from_f32(*e).to_bits(),
-                        "{name} tail {tail}: fused != unfused at {i} of {n} (x={})",
-                        src[i]
-                    );
-                }
-            }
+            let mut src = vec![0.25f32; n];
+            src[n - 1] = x;
+            let mut got = Owned::f16(&[n], &vec![0.0f32; n]);
+            write_mapped!(name, &mut got.view_mut(), &src, kernel).unwrap();
+            assert_eq!(got.to_u16_bits()[n - 1], narrow(want), "{name}({x})");
         }
-        assert!(
-            witnesses > 0,
-            "found no scalar/vector divergence at all, so this test proves nothing"
-        );
+        assert!(witnesses > 0, "missing f16 rounding witness");
     }
 
     #[test]
@@ -4959,11 +4924,7 @@ mod tests {
         all(target_arch = "aarch64", not(miri))
     ))]
     fn fused_narrow_is_bit_identical_across_chunk_boundaries() {
-        // A tail shorter than `SIMD_MIN_LEN` is the dangerous case: handed to
-        // the kernel on its own it would take the scalar path, while a single
-        // whole-tensor pass runs those same elements vectorised, and the two
-        // are not bit-identical. 137 is a long tail, 16 and 8 are short ones,
-        // and 8191 leaves a one-element remainder inside a full chunk.
+        // Include short tails and a single-element remainder in a full chunk.
         for tail in [137usize, 31, 16, 8, 7, 1, 8191] {
             let n = NARROW_CHUNK * 2 + tail;
             // Straddle the interesting parts of each kernel's domain: the tanh
@@ -5335,14 +5296,8 @@ mod tests {
             for (i, g) in got.iter().enumerate() {
                 assert!(!g.is_nan(), "n={n} i={i}: element never written");
             }
-            // A short final row can land on the other side of the length
-            // threshold from the reference, so bound rather than bit-compare.
             for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-                let scale = x[i].abs().max(1.0);
-                assert!(
-                    f64::from((g - w).abs()) / f64::from(scale) <= GELU_BOUND,
-                    "n={n} i={i}: {g} vs {w}"
-                );
+                assert_eq!(g.to_bits(), w.to_bits(), "n={n} i={i}");
             }
         }
     }
@@ -5702,9 +5657,7 @@ mod exact_tests {
         assert_bit_exact("softsign", softsign_f32_slice, softsign_scalar);
     }
 
-    /// The exact group must not have the `SIMD_MIN_LEN` accuracy seam the
-    /// approximations do: a value's result cannot depend on how many elements
-    /// share the tensor with it.
+    /// Check the exceptional-value contract of the exact kernels.
     /// Signalling NaN is the one input class where the scalar and AVX2 paths
     /// are **not** bit-identical, so it is deliberately excluded from
     /// [`adversarial`] and pinned here instead.

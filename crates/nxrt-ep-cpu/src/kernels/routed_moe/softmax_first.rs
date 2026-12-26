@@ -234,9 +234,7 @@ impl RoutedMoe<SoftmaxFirst> {
                     }
                 }
             }
-            // One full-axis barrier: the complete length decides whether Exp
-            // uses SIMD_MIN_LEN or its scalar path. Preserve that choice across
-            // all partitions/groups; masked-tail handling is not the boundary.
+            // Evaluate Exp once across the complete set of routed gates.
             crate::kernels::simd_activations::exp_f32_slice(activated, exponential);
             for ((act, &exp), &up) in activated.iter_mut().zip(exponential.iter()).zip(up.iter()) {
                 *act = (-*act / (1.0 + exp)) * up;

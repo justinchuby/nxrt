@@ -1685,16 +1685,15 @@ fn qwen4_mixed_prepared_native_public_text_after_forward_cancel_restores_then_re
 #[test]
 fn qwen4_unequal_prepared_native_engine_readonly_cached_state_and_public_text() -> anyhow::Result<()>
 {
-    qwen4_unequal(config(), false)?;
+    qwen4_unequal(config(), &qwen4_mixed_fixture::UNEQUAL_CHUNKS)?;
+    qwen4_unequal(config(), &[1; qwen4_mixed_fixture::UNEQUAL_TOKENS.len()])?;
     let mut reference = config();
     reference.gguf_import.packed_activation_arithmetic = nxrt_engine::ArithmeticPreference::FLOAT32;
-    qwen4_unequal(reference, true)
+    qwen4_unequal(reference, &qwen4_mixed_fixture::UNEQUAL_CHUNKS)
 }
 
 #[cfg(unix)]
-fn qwen4_unequal(config: EngineConfig, strict_logits: bool) -> anyhow::Result<()> {
-    // The importer's float activation path supports the strict logit check.
-    // With Q8 activation rounding, check greedy decisions at every position.
+fn qwen4_unequal(config: EngineConfig, chunks: &[usize]) -> anyhow::Result<()> {
     let compare = |a: &[f32], b: &[f32]| {
         assert_eq!(a.len(), b.len());
         assert_eq!(a.len() % 7, 0);
@@ -1705,9 +1704,7 @@ fn qwen4_unequal(config: EngineConfig, strict_logits: bool) -> anyhow::Result<()
             };
             assert_eq!(winner(left), winner(right));
         }
-        if strict_logits {
-            near(a, b);
-        }
+        near(a, b);
     };
     let root = tempfile::tempdir()?;
     let path = root.path().join("original-unequal-source");
@@ -1753,7 +1750,7 @@ fn qwen4_unequal(config: EngineConfig, strict_logits: bool) -> anyhow::Result<()
     );
     let mut observed = Vec::new();
     let mut offset = 0;
-    for size in qwen4_mixed_fixture::UNEQUAL_CHUNKS {
+    for &size in chunks {
         let native = chunked.native_decode_session_mut().unwrap();
         let rows = native.decode(&ids[offset..offset + size], offset)?;
         observed.extend(rows.iter().flatten().copied());
