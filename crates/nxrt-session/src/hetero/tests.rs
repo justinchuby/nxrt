@@ -22370,6 +22370,7 @@ fn compile_only_host_covers_opt_out_child() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         controlled_device_host_cover_accepts_custom_source_offers();
+        authored_governed_device_cover_ignores_an_excluded_standalone_provider();
         compile_only_host_placement_preserves_covers_without_exclusive_offers();
         partially_pinned_host_placement_can_select_a_whole_or_mixed_closed_cover();
         partially_pinned_device_cover_allows_a_standard_onnx_ml_host_region();
@@ -26573,6 +26574,97 @@ fn controlled_device_host_cover_accepts_custom_source_offers() {
     for conversion in ["auto", "none"] {
         check_controlled_device_host_cover_with_custom_source(conversion);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn authored_governed_device_cover_ignores_an_excluded_standalone_provider() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "authored-device-cover-with-exclusion",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (mut graph, [writer, relu]) = deferred_device_host_relu_graph();
+    graph.set_opset_import("", 17);
+    let deferred = graph.node(writer).outputs()[0].unwrap();
+    let weights = weights();
+    let host = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let probes = ProbeLog::default();
+    let mut standalone = AcceleratorEp::new(vec!["Relu"]);
+    standalone.probes = Some(probes.clone());
+    let order = crate::ExecutionProviderOrder::new(Arc::new(standalone))
+        .then(host)
+        .then(device);
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order.clone())
+            .option("opset_conversion", "none")
+            .placement_control(control)
+            .build()
+    };
+    assert!(matches!(
+        build(PlacementControl::new()),
+        Err(SessionError::UnsupportedOp { domain, op_type, .. })
+            if domain == "fixture" && op_type == "Deferred"
+    ));
+    assert_eq!(stats()[3], 0);
+    probes.lock().unwrap().clear();
+    let scored_before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let mixed = crate::session_build::hetero_placement_env_enabled(true);
+    for (run, control) in [
+        PlacementControl::new().exclude_ep(EpId(0)),
+        PlacementControl::new().phase_override(
+            crate::PhaseKind::General,
+            crate::PhasePlacementOverride {
+                excluded_eps: [EpId(0)].into(),
+                ..Default::default()
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = build(control);
+        if !mixed {
+            assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
+            assert_eq!(stats()[3], 0);
+            continue;
+        }
+        let mut session = result.unwrap_or_else(|error| {
+            panic!("the eligible authored Device and Host offers must cover the source: {error}")
+        });
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(writer, EpId(2)), (relu, EpId(1))])
+        );
+        assert!(plan.partitions[0].is_compiled_device());
+        let [edge] = plan.transfers.as_slice() else {
+            panic!("expected one cross-provider edge");
+        };
+        assert_eq!(
+            (edge.value, edge.from_ep, edge.to_ep),
+            (deferred, EpId(2), EpId(1))
+        );
+        assert_eq!(session.graph().opset_import(""), Some(17));
+        let input = Tensor::from_f32(&[1], &[3.]).unwrap();
+        assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [4.]);
+        drop(session);
+        assert_eq!(stats()[3], run + 1);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    assert_eq!(
+        crate::placement::SCORED_SOURCE_LEAF_PROBES.get(),
+        scored_before
+    );
+    assert!(probes.lock().unwrap().is_empty());
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

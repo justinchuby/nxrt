@@ -1003,14 +1003,20 @@ fn governed_device_cohort_host<'a>(
         .then_some(host)
 }
 
-fn supports_closed_cover_priority(providers: &[ProviderPlacement]) -> bool {
+fn supports_closed_device_cohort<'a>(
+    providers: impl Iterator<Item = &'a ProviderPlacement> + Clone,
+) -> bool {
     providers
-        .iter()
+        .clone()
         .all(|slot| slot.provider.requires_closed_source_regions())
-        && (providers
-            .iter()
-            .all(|slot| implicit_host_compiler(slot.provider.as_ref()))
-            || governed_device_cohort_host(providers.iter()).is_some())
+        && governed_device_cohort_host(providers).is_some()
+}
+
+fn supports_closed_cover_priority(providers: &[ProviderPlacement]) -> bool {
+    providers.iter().all(|slot| {
+        slot.provider.requires_closed_source_regions()
+            && implicit_host_compiler(slot.provider.as_ref())
+    }) || supports_closed_device_cohort(providers.iter())
 }
 
 fn pinned_live_functions(
@@ -1020,6 +1026,7 @@ fn pinned_live_functions(
     if !crate::hetero::is_unprepared_region_source(source) {
         return None;
     }
+
     let calls = source
         .nodes()
         .iter()
@@ -2768,10 +2775,15 @@ impl PlacementPlanner {
             .collect();
 
         let scope = if scope == SessionRegionScope::AuthoredRestricted
-            && supports_closed_cover_priority(&provider_slots)
-        {
-            // With no standalone alternative, authored opsets do not change
-            // which source claims the closed-cover planner can consider.
+            && (supports_closed_cover_priority(&provider_slots)
+                || (!hard.excluded.is_empty()
+                    && supports_closed_device_cohort(
+                        provider_slots
+                            .iter()
+                            .filter(|slot| hard.allows_provider(slot.ep)),
+                    ))) {
+            // Ignoring excluded owners does not change the original provider
+            // slots, resource checks, or closed-cover obligations.
             SessionRegionScope::General
         } else {
             scope
