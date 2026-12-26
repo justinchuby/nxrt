@@ -1,6 +1,6 @@
 //! Persistent row inputs on one executor. These bindings are a disposable
 //! read cache. The page store alone owns the committed versions.
-use super::dispatch::ReaderPorts;
+use super::dispatch::{Operand, POOL_PORTS, ReaderPorts, Staged};
 use super::{
     PagedKvStore, Placement, ReplicaInput, ReplicaLayout, ReplicaWrites, Source, index_plan,
     unchanged,
@@ -24,21 +24,23 @@ pub(super) struct BoundPools {
     resident: Option<Vec<Option<Source>>>,
     table: Tensor,
     page: Tensor,
-    context: Tensor,
+    contexts: Vec<Tensor>,
 }
 
 impl BoundPools {
     pub(super) fn new(
         session: &InferenceSession,
         layout: ReplicaLayout,
-        shapes: &ReaderPorts,
+        plan: &ReaderPorts,
         limit: usize,
         capture: bool,
     ) -> Result<Self> {
+        let shapes = &plan.shapes;
         let inputs = session.inputs();
         let outputs = session.outputs();
         ensure!(
-            inputs.len() == 5 && outputs.len() == 1,
+            inputs.len() == POOL_PORTS + plan.stages.len()
+                && outputs.len() == shapes.len() - inputs.len(),
             "placement changed the paged reader ports, use the ordinary tensor reader"
         );
         let mut total = 0usize;
@@ -63,12 +65,17 @@ impl BoundPools {
             "paged reader requires {total} binding bytes, increase the limit from {limit} or reduce the layout"
         );
         let mut ports = Vec::with_capacity(shapes.len());
-        for (name, dtype, shape) in shapes {
-            let binding = if *name == "context" {
-                session.allocate_device_output_binding(*name, *dtype, shape.clone(), shape.clone())
+        for (i, (name, dtype, shape)) in shapes.iter().enumerate() {
+            let binding = if i >= inputs.len() {
+                session.allocate_device_output_binding(
+                    name.as_str(),
+                    *dtype,
+                    shape.clone(),
+                    shape.clone(),
+                )
             } else {
                 session.allocate_device_binding(
-                    *name,
+                    name.as_str(),
                     None::<String>,
                     *dtype,
                     shape.clone(),
@@ -88,15 +95,18 @@ impl BoundPools {
             ports.push(binding);
         }
         let host = session.host_tensor_allocator()?;
-        let stride = ports[3].allocation_bytes().max(ports[4].allocation_bytes()) / layout.blocks;
+        let stride = ports[1].allocation_bytes().max(ports[2].allocation_bytes()) / layout.blocks;
         Ok(Self {
             ports,
             decline: None,
             phase: if capture { Phase::Warmup } else { Phase::Eager },
             resident: None,
-            table: host.zeros(DataType::Int32, shapes[2].2.clone())?,
+            table: host.zeros(DataType::Int32, shapes[0].2.clone())?,
             page: host.zeros(DataType::Uint8, vec![stride])?,
-            context: host.zeros(DataType::Float32, shapes[5].2.clone())?,
+            contexts: shapes[inputs.len()..]
+                .iter()
+                .map(|(_, dtype, shape)| host.zeros(*dtype, shape.clone()))
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -123,7 +133,7 @@ impl BoundPools {
             if unchanged(previous, source) {
                 continue;
             }
-            for (i, port) in self.ports[3..5].iter_mut().enumerate() {
+            for (i, port) in self.ports[1..POOL_PORTS].iter_mut().enumerate() {
                 let stride = port.allocation_bytes() / layout.blocks;
                 let scratch = &mut self.page.unique_host_bytes_mut()?[..stride];
                 let upload = writes.refresh(scratch, cache, previous, source, i)?;
@@ -145,13 +155,13 @@ impl BoundPools {
                 bytes[offset..offset + 4].copy_from_slice(&word);
                 writes.index_bytes += 4;
             } else if let Some(begin) = start.take() {
-                self.ports[2]
+                self.ports[0]
                     .write_bytes(begin, &bytes[begin..offset])
                     .context("upload paged block indices, retry the entire batch")?;
             }
         }
         if let Some(begin) = start {
-            self.ports[2]
+            self.ports[0]
                 .write_bytes(begin, &bytes[begin..])
                 .context("upload final paged block indices, retry the entire batch")?;
         }
@@ -159,29 +169,37 @@ impl BoundPools {
         Ok(writes)
     }
 
-    pub(super) fn upload_visibility(&mut self, visibility: &Tensor) -> Result<()> {
-        self.ports[1]
-            .write_bytes(0, visibility.try_as_host_bytes()?)
-            .context("upload paged visibility")
-    }
-
-    pub(super) fn read(&mut self, session: &mut InferenceSession, q: &Tensor) -> Result<&Tensor> {
-        self.ports[0]
-            .write_bytes(0, q.try_as_host_bytes()?)
-            .context("upload paged queries")?;
+    pub(super) fn read(
+        &mut self,
+        session: &mut InferenceSession,
+        staging: &[Staged],
+        first: bool,
+    ) -> Result<&[Tensor]> {
+        let outputs = POOL_PORTS + staging.len();
+        for (port, input) in self.ports[POOL_PORTS..outputs].iter_mut().zip(staging) {
+            if first || !matches!(input.source, Operand::Lengths) {
+                port.write_bytes(0, input.tensor.try_as_host_bytes()?)
+                    .with_context(|| format!("upload paged input {}", input.name))?;
+            }
+        }
         // Only an explicit pre-submit decline can fall back. A failed launch
         // or download leaves no proof that these addresses are reusable.
         let previous = std::mem::replace(&mut self.phase, Phase::Failed);
         let result = self.execute(session, previous).and_then(|next| {
-            self.ports[5]
-                .read_bytes_into(self.context.unique_host_bytes_mut()?)
-                .context("complete paged reader and download its context")?;
+            for (i, (port, context)) in self.ports[outputs..]
+                .iter_mut()
+                .zip(&mut self.contexts)
+                .enumerate()
+            {
+                port.read_bytes_into(context.unique_host_bytes_mut()?)
+                    .with_context(|| format!("complete paged reader and download context {i}"))?;
+            }
             Ok(next)
         });
         self.phase = match result {
             Ok(next) => next,
             Err(error) => {
-                let sync = self.ports[5].allocator().sync();
+                let sync = self.ports[outputs].allocator().sync();
                 let reset = session.reset_device_graph();
                 if sync.is_err() || reset.is_err() {
                     return Err(error.context(format!("retiring failed paged reader (sync {sync:?}, reset {reset:?}), rebuild the executor")));
@@ -189,7 +207,7 @@ impl BoundPools {
                 return Err(error);
             }
         };
-        Ok(&self.context)
+        Ok(&self.contexts)
     }
 
     fn execute(&mut self, session: &mut InferenceSession, previous: Phase) -> Result<Phase> {
@@ -224,7 +242,7 @@ impl BoundPools {
             Phase::Failed => anyhow::bail!("rebuild the bound paged reader after failed execution"),
         };
         ensure!(
-            matches!(outputs.as_slice(), [None]),
+            outputs.len() == self.contexts.len() && outputs.iter().all(Option::is_none),
             "executor did not bind the paged context, select an executor with persistent outputs"
         );
         Ok(next)
