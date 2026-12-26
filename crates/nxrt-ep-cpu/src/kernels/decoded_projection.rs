@@ -208,6 +208,8 @@ impl<'a> ProjectionScratch<'a> {
         ))?;
         // count above proves this clamped chunk multiplication addressable.
         let chunk_rows = rows_per_task.get().min(rows.len());
+        // Stays on Rayon with the rest of MoE's row passes
+        // (docs/benchmarks/2026-12-22-cpu-task-runtime-phase1).
         target.par_chunks_mut(chunk_rows * width).zip(rows.par_chunks(chunk_rows)).try_for_each(|(target, rows)| -> Result<()> {
             for (target, &row) in target.chunks_mut(width).zip(rows) {
                 let start = (row as usize).checked_mul(width).ok_or_else(|| EpError::KernelFailed(

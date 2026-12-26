@@ -530,6 +530,8 @@ where
     let rows = data.len() / width;
     match parallel_rows_per_task(rows, width) {
         Some(rows_per_task) => {
+            // Stays on Rayon: the task runtime lost up to 1.9x on the ORT plugin
+            // (docs/benchmarks/2026-12-22-cpu-task-runtime-phase1).
             use rayon::prelude::*;
             data.par_chunks_mut(rows_per_task * width)
                 .enumerate()
