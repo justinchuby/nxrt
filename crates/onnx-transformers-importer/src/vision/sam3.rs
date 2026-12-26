@@ -40,6 +40,11 @@ mod tracker_memory_attention;
 mod tracker_pointers;
 mod video_association;
 mod video_detections;
+mod video_frame_plan;
+pub use video_frame_plan::{
+    Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
+    import_sam3_video_frame_planner,
+};
 mod video_lifecycle;
 mod video_occlusion;
 pub use video_occlusion::{

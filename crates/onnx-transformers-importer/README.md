@@ -828,6 +828,10 @@ suppressing tracks through the hotstart policy.
 `import_sam3_video_occlusion_policy` compares masks within each prompt
 using the prior occlusion times. Replace suppressed masks with logits of
 `-10` before encoding memory and commit the returned times with that frame.
+`import_sam3_video_frame_planner` combines association, admission,
+reconditioning, lifecycle, and occlusion for one frame. Start with a
+default `Sam3VideoFrameState`; publish its successor together with the
+matching frame-bank versions after running the planned updates.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
