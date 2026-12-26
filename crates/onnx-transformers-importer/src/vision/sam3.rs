@@ -16,7 +16,10 @@ mod detr_encoder;
 pub use detr_decoder::{ImportedSam3DetrDecoder, import_sam3_detr_decoder_checkpoint};
 mod geometry;
 mod image_head;
-pub use image_head::{ImportedSam3ImageHead, import_sam3_image_head_checkpoint};
+pub use image_head::{
+    ImportedSam3ImageHead, ImportedSam3TextPromptedImage, import_sam3_image_head_checkpoint,
+    import_sam3_text_prompted_image_checkpoint,
+};
 mod mask;
 pub use detr_encoder::{ImportedSam3DetrEncoder, import_sam3_detr_encoder_checkpoint};
 pub use mask::{ImportedSam3MaskDecoder, import_sam3_mask_decoder_checkpoint};
@@ -35,8 +38,8 @@ pub(crate) const VIT: FamilyRegistration =
     FamilyRegistration::new("sam3_vit_model").with_explicit_component("import_sam3_vit_checkpoint");
 pub(crate) const VISION: FamilyRegistration = FamilyRegistration::new("sam3_vision_model")
     .with_explicit_component("import_sam3_vision_checkpoint");
-pub(crate) const IMAGE: FamilyRegistration =
-    FamilyRegistration::new("sam3").with_explicit_component("import_sam3_vision_checkpoint");
+pub(crate) const IMAGE: FamilyRegistration = FamilyRegistration::new("sam3")
+    .with_explicit_component("import_sam3_text_prompted_image_checkpoint");
 pub(crate) const TRACKER: FamilyRegistration = FamilyRegistration::new("sam3_tracker")
     .with_explicit_component("import_sam3_vision_checkpoint");
 

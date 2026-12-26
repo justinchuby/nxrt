@@ -1,14 +1,18 @@
 //! Compose the detector and mask readouts over prepared vision and prompts.
 
 use super::{
-    absolute_seq2seq::unsqueeze, prompt_pixel_decoder::PromptPixelDecoder,
+    absolute_seq2seq::{AbsoluteSequence, EncoderStack, unsqueeze},
+    prompt_pixel_decoder::PromptPixelDecoder,
     prompt_query_scoring::PromptQueryScoring,
+    spatial_feature_pyramid::{self, PyramidLevel},
     spatial_prompt_encoder::PromptConditionedVisionEncoder,
     spatial_query_decoder::SpatialQueryDecoder,
+    tiled_patch_transformer::TiledPatchTransformer,
 };
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, OpBuilder, Value},
+    component::LinearWeights,
 };
 use nxrt_ir::{Attribute, DataType, Graph};
 
@@ -22,16 +26,6 @@ pub struct PromptedImageHead {
 impl PromptedImageHead {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let width = self.encoder.width;
-        if self.decoder.width != width || self.scoring.width != width || self.masks.width != width {
-            return Err(MobiusError::InvalidArgument(
-                "prompted image head requires encoder, decoder, scoring, and mask feature widths to agree".into(),
-            ));
-        }
-        let c = i64::try_from(width.get()).map_err(|_| {
-            MobiusError::InvalidArgument(
-                "prompted image head width exceeds ONNX Int64; reduce hidden_size".into(),
-            )
-        })?;
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("prompted_image_head");
         let batch = graph.symbol("batch")?;
@@ -48,39 +42,110 @@ impl PromptedImageHead {
         )?;
         let mask = graph.input("prompt_mask", DataType::Bool, vec![batch, tokens])?;
         let skips = self.masks.skip_inputs(&mut graph, batch)?;
+        let outputs = self.forward(
+            &mut graph.ops(),
+            [&image, &positions, &prompt, &mask],
+            &skips,
+        )?;
+        finish(graph, outputs)
+    }
+
+    /// Compose a vision tower and causal text projection with the detector.
+    pub fn build_text_prompted(
+        &self,
+        vision: (&TiledPatchTransformer, &[PyramidLevel], usize),
+        text: (&AbsoluteSequence, &EncoderStack, &LinearWeights),
+        limits: Limits,
+    ) -> Result<Graph> {
+        let (tower, levels, width) = vision;
+        if width != self.encoder.width.get()
+            || levels.len().checked_sub(2) != Some(self.masks.stages.len())
+        {
+            return Err(MobiusError::InvalidArgument(
+                "image detector requires matching pyramid width and exactly one retained detector map plus one finer map per mask stage".into(),
+            ));
+        }
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("text_prompted_image");
+        let pixels = tower.input(&mut graph)?;
+        let [_, prompt, mask] = text.0.causal_projected_text(&mut graph, text.1, text.2)?;
         let mut op = graph.ops();
-        let image = op.transpose(&image, &[0, 2, 3, 1])?;
-        let positions = op.transpose(&positions, &[0, 2, 3, 1])?;
+        let mask = op.cast(&mask, DataType::Bool)?;
+        // The source parent discards its final pyramid level before detection.
+        let (_, mut features) = op.with_scope("vision", |op| {
+            spatial_feature_pyramid::forward(op, tower, &levels[..levels.len() - 1], width, &pixels)
+        })?;
+        let (image, pos) = features.pop().ok_or_else(|| {
+            MobiusError::InvalidArgument("image detector requires a retained pyramid level".into())
+        })?;
+        let skips = features
+            .into_iter()
+            .rev()
+            .map(|(feature, _)| feature)
+            .collect::<Vec<_>>();
+        let outputs = self.forward(&mut op, [&image, &pos, &prompt, &mask], &skips)?;
+        finish(graph, outputs)
+    }
+
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        [image, positions, prompt, mask]: [&Value; 4],
+        skips: &[Value],
+    ) -> Result<[Value; 5]> {
+        let width = self.encoder.width;
+        if self.decoder.width != width || self.scoring.width != width || self.masks.width != width {
+            return Err(MobiusError::InvalidArgument(
+                "prompted image head requires encoder, decoder, scoring, and mask feature widths to agree".into(),
+            ));
+        }
+        let c = i64::try_from(width.get()).map_err(|_| {
+            MobiusError::InvalidArgument(
+                "prompted image head width exceeds ONNX Int64; reduce hidden_size".into(),
+            )
+        })?;
+        let image = op.transpose(image, &[0, 2, 3, 1])?;
+        let positions = op.transpose(positions, &[0, 2, 3, 1])?;
         let shape = op.shape(&image)?;
         let rows = op.reshape_to(&image, &[0, -1, c])?;
         let pos_rows = op.reshape_to(&positions, &[0, -1, c])?;
         let rows = op.with_scope("encoder", |op| {
-            self.encoder.forward(op, rows, &pos_rows, &prompt, &mask)
+            self.encoder.forward(op, rows, &pos_rows, prompt, mask)
         })?;
         let memory = op.onnx("Reshape", &[(&rows).into(), (&shape).into()], &[])?;
         let query = op.with_scope("decoder", |op| {
-            self.decoder
-                .forward(op, &memory, &positions, &prompt, &mask)
+            self.decoder.forward(op, &memory, &positions, prompt, mask)
         })?;
-        let queries = take(&mut op, &query.hidden, 0, -1)?;
+        let queries = take(op, &query.hidden, 0, -1)?;
         let scores = op.with_scope("scoring", |op| {
-            self.scoring.forward(op, query.hidden, &prompt, &mask)
+            self.scoring.forward(op, query.hidden, prompt, mask)
         })?;
-        let scores = take(&mut op, &scores, 0, -1)?;
+        let scores = take(op, &scores, 0, -1)?;
         let scores = op.onnx("Squeeze", &[(&scores).into(), Input::Ints(&[2])], &[])?;
-        let presence = take(&mut op, &query.presence, 0, -1)?;
-        let boxes = corners(&mut op, &query.boxes)?;
+        let presence = take(op, &query.presence, 0, -1)?;
+        let boxes = corners(op, &query.boxes)?;
         let [instances, semantic] = op.with_scope("masks", |op| {
             self.masks
-                .forward(op, &memory, queries, &prompt, &mask, &skips)
+                .forward(op, &memory, queries, prompt, mask, skips)
         })?;
-        graph.output("pred_masks", &instances)?;
-        graph.output("pred_boxes", &boxes)?;
-        graph.output("pred_logits", &scores)?;
-        graph.output("presence_logits", &presence)?;
-        graph.output("semantic_seg", &semantic)?;
-        graph.finish()
+        Ok([instances, boxes, scores, presence, semantic])
     }
+}
+
+fn finish(mut graph: GraphBuilder, outputs: [Value; 5]) -> Result<Graph> {
+    for (name, value) in [
+        "pred_masks",
+        "pred_boxes",
+        "pred_logits",
+        "presence_logits",
+        "semantic_seg",
+    ]
+    .into_iter()
+    .zip(outputs)
+    {
+        graph.output(name, &value)?;
+    }
+    graph.finish()
 }
 
 fn take(op: &mut OpBuilder<'_>, x: &Value, axis: i64, index: i64) -> Result<Value> {

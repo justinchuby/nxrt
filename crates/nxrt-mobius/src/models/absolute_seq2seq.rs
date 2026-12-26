@@ -181,7 +181,7 @@ impl AbsoluteSequence {
     pub fn build_encoder(&self, encoder: &EncoderStack, limits: Limits) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("absolute_seq2seq_encoder");
-        let (_, hidden) = self.encode_tokens(&mut graph, encoder, false)?;
+        let (_, hidden, _) = self.encode_tokens(&mut graph, encoder, false)?;
         graph.output("encoder_hidden_states", &hidden)?;
         graph.finish()
     }
@@ -209,7 +209,7 @@ impl AbsoluteSequence {
         encoder: &EncoderStack,
         projection: &Linear,
     ) -> Result<(Value, Value)> {
-        let (_, hidden) = self.encode_tokens(graph, encoder, false)?;
+        let (_, hidden, _) = self.encode_tokens(graph, encoder, false)?;
         let mut op = graph.ops();
         let last = op.onnx(
             "Gather",
@@ -251,7 +251,7 @@ impl AbsoluteSequence {
         pool: TokenPool,
         projection: Option<&Linear>,
     ) -> Result<(Value, Value)> {
-        let (ids, hidden) = self.encode_tokens(graph, encoder, true)?;
+        let (ids, hidden, _) = self.encode_tokens(graph, encoder, true)?;
         let mut op = graph.ops();
         let pooled = Self::pool_text(&mut op, &ids, &hidden, pool, projection)?;
         Ok((hidden, pooled))
@@ -266,13 +266,23 @@ impl AbsoluteSequence {
     ) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("causal_projected_text");
-        let (_, hidden) = self.encode_tokens(&mut graph, encoder, true)?;
-        let projected = self
-            .linear(projection)?
-            .forward(&mut graph.ops(), hidden.clone())?;
+        let [hidden, projected, _] = self.causal_projected_text(&mut graph, encoder, projection)?;
         graph.output("last_hidden_state", &hidden)?;
         graph.output("pooler_output", &projected)?;
         graph.finish()
+    }
+
+    pub(super) fn causal_projected_text(
+        &self,
+        graph: &mut GraphBuilder,
+        encoder: &EncoderStack,
+        projection: &LinearWeights,
+    ) -> Result<[Value; 3]> {
+        let (_, hidden, mask) = self.encode_tokens(graph, encoder, true)?;
+        let projected = self
+            .linear(projection)?
+            .forward(&mut graph.ops(), hidden.clone())?;
+        Ok([hidden, projected, mask])
     }
 
     /// Build bidirectional masked text features and a projected readout.
@@ -285,7 +295,7 @@ impl AbsoluteSequence {
     ) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("bidirectional_text");
-        let (ids, mut hidden, bias) = self.token_features(&mut graph, &encoder.input, false)?;
+        let (ids, mut hidden, bias, _) = self.token_features(&mut graph, &encoder.input, false)?;
         let mut op = graph.ops();
         if let Some(mixers) = mixers {
             hidden = op.with_scope("first_mixer", |op| mixers.first.forward(op, hidden))?;
@@ -359,8 +369,8 @@ impl AbsoluteSequence {
         graph: &mut GraphBuilder,
         encoder: &EncoderStack,
         causal: bool,
-    ) -> Result<(Value, Value)> {
-        let (ids, x, bias) = self.token_features(graph, &encoder.input, causal)?;
+    ) -> Result<(Value, Value, Value)> {
+        let (ids, x, bias, mask) = self.token_features(graph, &encoder.input, causal)?;
         let x = self.encode_features(
             &mut graph.ops(),
             x,
@@ -369,7 +379,7 @@ impl AbsoluteSequence {
             encoder.input.heads,
             &bias,
         )?;
-        Ok((ids, x))
+        Ok((ids, x, mask))
     }
 
     fn token_features(
@@ -377,7 +387,7 @@ impl AbsoluteSequence {
         graph: &mut GraphBuilder,
         input: &TokenInput,
         causal: bool,
-    ) -> Result<(Value, Value, Value)> {
+    ) -> Result<(Value, Value, Value, Value)> {
         let batch = graph.symbol("batch")?;
         let seq = graph.symbol("source_sequence")?;
         let ids = graph.input("input_ids", DataType::Int64, vec![batch, seq])?;
@@ -393,7 +403,7 @@ impl AbsoluteSequence {
         }
         let bias = additive_mask(&mut op, &keep)?;
         let x = self.embed(&mut op, &ids, positions.as_ref(), None, input)?;
-        Ok((ids, x, bias))
+        Ok((ids, x, bias, mask))
     }
 
     pub(crate) fn encode_features(

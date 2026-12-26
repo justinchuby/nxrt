@@ -7,8 +7,9 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::spatial_feature_pyramid::{
-    self, PyramidConvolution, PyramidLevel, PyramidScale,
+use nxrt_mobius::models::{
+    spatial_feature_pyramid::{self, PyramidConvolution, PyramidLevel, PyramidScale},
+    tiled_patch_transformer::TiledPatchTransformer,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -35,56 +36,109 @@ pub fn import_sam3_vision_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedSam3Vision> {
     let bytes = vision_config(directory, options)?;
-    let root: Value =
-        serde_json::from_slice(&bytes).context("read SAM3 vision checkpoint config")?;
-    let (config, route) = match root["model_type"].as_str() {
-        Some("sam3_vision_model") => (root, VisionRoute::Standalone),
-        Some("sam3") => {
-            check_config(&root, "sam3", "Sam3Model")?;
-            (nested(&root, "vision_config"), VisionRoute::Image)
-        }
-        Some("sam3_tracker") => {
-            check_config(&root, "sam3_tracker", "Sam3TrackerModel")?;
-            (nested(&root, "vision_config"), VisionRoute::Tracker)
-        }
-        other => anyhow::bail!(
-            "model_type={other:?} does not provide a supported SAM3 vision pyramid; use a built-in Sam3VisionModel, Sam3Model, or Sam3TrackerModel checkpoint"
-        ),
-    };
-    check_config(&config, "sam3_vision_model", "Sam3VisionModel")?;
-    let profile: Profile =
-        serde_json::from_value(config).context("read SAM3 vision pyramid geometry")?;
-    let backbone = profile
-        .backbone_config
-        .unwrap_or_else(|| serde_json::json!({}));
-    check_config(&backbone, "sam3_vit_model", "Sam3ViTModel")?;
-    let config: Config =
-        serde_json::from_value(backbone.clone()).context("read SAM3 ViT patch geometry")?;
-    let c: TowerConfig =
-        serde_json::from_value(backbone).context("read SAM3 ViT attention geometry")?;
+    let config = PyramidConfig::read(&bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let [backbone, neck] = route.namespaces(&source)?;
-    let tower = c.bind(&config, &source, backbone)?;
-    let width = profile.fpn_hidden_size.unwrap_or(256);
-    ensure!(
-        width > 0 && width.is_multiple_of(4),
-        "SAM3 vision fpn_hidden_size={width} must be positive and divisible by four"
-    );
-    let hidden = config.hidden_size.map_or(1024, std::num::NonZeroUsize::get);
-    let scales = profile
-        .scale_factors
-        .unwrap_or_else(|| vec![4., 2., 1., 0.5]);
-    ensure!(
-        !scales.is_empty(),
-        "SAM3 vision scale_factors must include at least one pyramid scale"
-    );
-    let mut roles = Roles::in_namespace(
+    let pyramid = config.bind(&source)?;
+    let graph = spatial_feature_pyramid::build(
+        &pyramid.tower,
+        &pyramid.levels,
+        pyramid.width,
+        options.graph_limits,
+    )
+    .context("build the SAM3 vision feature pyramid")?;
+    let (artifact, weights) = bind_component(
+        "sam3_vision",
+        ComponentArtifact::from_graph(graph),
         &source,
-        neck,
-        "fpn_layers.0.proj1.weight",
-        Some(DataType::Float32),
+        admission,
     )?;
-    let levels = scales.into_iter().enumerate().map(|(i, scale)| {
+    Ok(ImportedSam3Vision {
+        graph: artifact.into_parts().0,
+        weights,
+        image_shape: pyramid.tower.stem.image,
+    })
+}
+
+pub(super) struct VisionPyramid {
+    pub tower: TiledPatchTransformer,
+    pub levels: Vec<PyramidLevel>,
+    pub width: usize,
+}
+
+pub(super) struct PyramidConfig {
+    profile: Profile,
+    stem: Config,
+    tower: TowerConfig,
+    route: VisionRoute,
+}
+
+impl PyramidConfig {
+    pub(super) fn read(bytes: &[u8]) -> Result<Self> {
+        let root: Value =
+            serde_json::from_slice(bytes).context("read SAM3 vision checkpoint config")?;
+        let (config, route) = match root["model_type"].as_str() {
+            Some("sam3_vision_model") => (root, VisionRoute::Standalone),
+            Some("sam3") => {
+                check_config(&root, "sam3", "Sam3Model")?;
+                (nested(&root, "vision_config"), VisionRoute::Image)
+            }
+            Some("sam3_tracker") => {
+                check_config(&root, "sam3_tracker", "Sam3TrackerModel")?;
+                (nested(&root, "vision_config"), VisionRoute::Tracker)
+            }
+            other => anyhow::bail!(
+                "model_type={other:?} does not provide a supported SAM3 vision pyramid; use a built-in Sam3VisionModel, Sam3Model, or Sam3TrackerModel checkpoint"
+            ),
+        };
+        check_config(&config, "sam3_vision_model", "Sam3VisionModel")?;
+        let mut profile: Profile =
+            serde_json::from_value(config).context("read SAM3 vision pyramid geometry")?;
+        let backbone = profile
+            .backbone_config
+            .take()
+            .unwrap_or_else(|| serde_json::json!({}));
+        check_config(&backbone, "sam3_vit_model", "Sam3ViTModel")?;
+        let stem: Config =
+            serde_json::from_value(backbone.clone()).context("read SAM3 ViT patch geometry")?;
+        let tower: TowerConfig =
+            serde_json::from_value(backbone).context("read SAM3 ViT attention geometry")?;
+        Ok(Self {
+            profile,
+            stem,
+            tower,
+            route,
+        })
+    }
+
+    pub(super) fn bind(self, source: &AdmittedSafeTensors) -> Result<VisionPyramid> {
+        let Self {
+            profile,
+            stem: config,
+            tower: c,
+            route,
+        } = self;
+        let [backbone, neck] = route.namespaces(source)?;
+        let tower = c.bind(&config, source, backbone)?;
+        let width = profile.fpn_hidden_size.unwrap_or(256);
+        ensure!(
+            width > 0 && width.is_multiple_of(4),
+            "SAM3 vision fpn_hidden_size={width} must be positive and divisible by four"
+        );
+        let hidden = config.hidden_size.map_or(1024, std::num::NonZeroUsize::get);
+        let scales = profile
+            .scale_factors
+            .unwrap_or_else(|| vec![4., 2., 1., 0.5]);
+        ensure!(
+            !scales.is_empty(),
+            "SAM3 vision scale_factors must include at least one pyramid scale"
+        );
+        let mut roles = Roles::in_namespace(
+            source,
+            neck,
+            "fpn_layers.0.proj1.weight",
+            Some(DataType::Float32),
+        )?;
+        let levels = scales.into_iter().enumerate().map(|(i, scale)| {
         let stem = format!("fpn_layers.{i}");
         let (scale, intermediate) = match scale {
             0.5 => (PyramidScale::Half, hidden),
@@ -109,24 +163,17 @@ pub fn import_sam3_vision_checkpoint(
             ],
         })
     }).collect::<Result<Vec<_>>>()?;
-    if let Some(role) = roles.source.keys().next() {
-        anyhow::bail!(
-            "unexpected SAM3 vision tensor {neck}{role}; restore the weights matching the pyramid configuration"
-        );
+        if let Some(role) = roles.source.keys().next() {
+            anyhow::bail!(
+                "unexpected SAM3 vision tensor {neck}{role}; restore the weights matching the pyramid configuration"
+            );
+        }
+        Ok(VisionPyramid {
+            tower,
+            levels,
+            width,
+        })
     }
-    let graph = spatial_feature_pyramid::build(&tower, &levels, width, options.graph_limits)
-        .context("build the SAM3 vision feature pyramid")?;
-    let (artifact, weights) = bind_component(
-        "sam3_vision",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedSam3Vision {
-        graph: artifact.into_parts().0,
-        weights,
-        image_shape: tower.stem.image,
-    })
 }
 
 enum VisionRoute {
