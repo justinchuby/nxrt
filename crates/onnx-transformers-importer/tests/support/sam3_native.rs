@@ -1,5 +1,6 @@
 use super::*;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
+use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
 use onnx_transformers_importer::{
     import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
 };
@@ -599,6 +600,81 @@ fn sam3_detr_encoder_positions_self_keys_and_masks_cross_prompts() {
         &expected,
         "SAM3 DETR positioned self-attention and masked cross-attention",
     );
+}
+
+#[test]
+fn sam3_query_scoring_preserves_layer_batch_axes_and_clamps_masked_scores() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tensors = Vec::new();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: format!("dot_product_scoring.{key}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    for (role, weight, bias) in [
+        ("text_mlp.layer1", [1., 0., 0., 1.], [0., 0.]),
+        ("text_mlp.layer2", [0.5, 0., -0.25, 0.], [0., 0.]),
+        ("text_proj", [1., 0., 0., 1.], [0.5, 0.25]),
+        ("query_proj", [1., 0., 0., 1.], [0., 0.]),
+    ] {
+        add(&format!("{role}.weight"), &[2, 2], &weight);
+        add(&format!("{role}.bias"), &[2], &bias);
+    }
+    add("text_mlp_out_norm.weight", &[2], &[1., 1.]);
+    add("text_mlp_out_norm.bias", &[2], &[0., 0.]);
+    for family in ["sam3", "sam3_lite_text"] {
+        let cfg = json!({"model_type":family,"detr_decoder_config":{"hidden_size":2,"intermediate_size":2}});
+        let checkpoint = root.path().join(family);
+        fs::create_dir(&checkpoint).unwrap();
+        write_checkpoint(&checkpoint, &cfg, &tensors, true);
+        let m = import_sam3_query_scoring_checkpoint(
+            &checkpoint,
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let rows = [
+            [1., 2.],
+            [50., 0.],
+            [2., 1.],
+            [1., -2.],
+            [-50., 0.],
+            [0., 0.],
+            [0., 3.],
+            [-2., 1.],
+        ];
+        let queries = Tensor::from_f32(&[2, 2, 2, 2], rows.as_flattened()).unwrap();
+        let prompts =
+            Tensor::from_f32(&[2, 2, 2], &[0.004, 0., -1., 1., 9., -2., -1., 2.]).unwrap();
+        let mask = Tensor::from_raw(DataType::Bool, vec![2, 2], &[1, 0, 0, 0]).unwrap();
+        let out = session(m.graph, m.weights, "none")
+            .run(&[
+                ("decoder_hidden_states", &queries),
+                ("prompt_features", &prompts),
+                ("prompt_mask", &mask),
+            ])
+            .unwrap();
+        assert_eq!(out[0].shape, [2, 2, 2, 1]);
+        let centered = 0.0035f32;
+        let n = centered / (centered * centered + 1e-5).sqrt();
+        let expected = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, [q, r])| {
+                let t = if i / 2 % 2 == 0 { n } else { 0. };
+                ((q * (0.5 + t) + r * (0.25 - t)) / std::f32::consts::SQRT_2).clamp(-12., 12.)
+            })
+            .collect::<Vec<_>>();
+        near(
+            &out[0].to_vec_f32(),
+            &expected,
+            "SAM3 query scoring across layers, masks and clamp",
+        );
+    }
 }
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {

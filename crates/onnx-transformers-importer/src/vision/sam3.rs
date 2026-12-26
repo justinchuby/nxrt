@@ -15,10 +15,12 @@ mod detr_encoder;
 mod geometry;
 pub use detr_encoder::{ImportedSam3DetrEncoder, import_sam3_detr_encoder_checkpoint};
 mod pyramid;
+mod scoring;
 pub use geometry::{
     ImportedSam3BoxEmbedding, ImportedSam3GeometryEncoder, import_sam3_box_embedding_checkpoint,
     import_sam3_geometry_encoder_checkpoint,
 };
+pub use scoring::{ImportedSam3QueryScoring, import_sam3_query_scoring_checkpoint};
 mod tower;
 pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
 pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};

@@ -655,6 +655,13 @@ Supply the prepared `prompt_features` and Boolean `prompt_mask`. The
 encoder returns `last_hidden_state` in the same vision row order for
 the detector decoder, which is not part of this graph.
 
+`import_sam3_query_scoring_checkpoint` imports the scoring head of
+`Sam3Model` or `Sam3LiteTextModel`. Feed Float32 `decoder_hidden_states`
+as `[layers, batch, queries, hidden]`, Float32 `prompt_features` as
+`[batch, tokens, hidden]`, and a Boolean `prompt_mask` as `[batch, tokens]`.
+It returns clamped raw `pred_logits` for all layers and queries, before
+presence weighting or postprocessing.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,
