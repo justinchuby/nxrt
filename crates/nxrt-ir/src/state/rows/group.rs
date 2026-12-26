@@ -2,8 +2,8 @@
 use super::*;
 
 pub(super) struct RowGroup {
-    pub history: ValueId,
-    pub successor: ValueId,
+    pub history: KvSource,
+    pub successor: KvSource,
     pub contexts: Vec<ValueId>,
     pub inputs: Vec<ValueId>,
     ops: Vec<KvOp<KvSource>>,
@@ -18,15 +18,12 @@ impl RowGroup {
         let mut groups = Vec::<Self>::new();
         for op in plan.source_operations() {
             match op {
-                KvOp::Import {
-                    state: KvSource::Native(id),
-                    ..
-                } => {
+                KvOp::Import { state: id, .. } => {
                     roots.insert(id, op);
                 }
                 KvOp::Update {
-                    past: KvSource::Native(history),
-                    next: KvSource::Native(successor),
+                    past: history,
+                    next: successor,
                     write: KvWrite::Append,
                     step,
                 } => {
@@ -40,7 +37,7 @@ impl RowGroup {
                     });
                 }
                 KvOp::Attention {
-                    state: KvSource::Native(id),
+                    state: id,
                     query,
                     mask,
                     output,
@@ -87,29 +84,43 @@ impl RowGroup {
                 }),
             }
         }
-        let nodes = std::iter::once(&self.successor)
-            .chain(&self.contexts)
-            .map(|&id| {
-                let node = g.value(id).producer()?;
-                claimed.insert(node).then_some(node)
-            })
-            .collect::<Option<_>>()?;
+        // Fused Attention produces the context and both successor lanes.
+        // Count its producer once, but never share a node across groups.
+        let mut nodes = Vec::new();
+        for &id in self.successor.ports().iter().chain(&self.contexts) {
+            let node = g.value(id).producer()?;
+            if claimed.insert(node) {
+                nodes.push(node);
+            } else if !nodes.contains(&node) {
+                return None;
+            }
+        }
+        let lanes = |source: &KvSource| match source {
+            KvSource::Tensors(pair) => Some(*pair),
+            KvSource::Native(_) => None,
+        };
         let local = plan.row_slice(
-            self.history,
+            self.history.anchor(),
             self.ops,
-            self.inputs.iter().chain(&self.contexts).copied(),
+            self.inputs.iter().chain(&self.contexts).copied().chain(
+                [&self.history, &self.successor]
+                    .into_iter()
+                    .filter_map(lanes)
+                    .flatten(),
+            ),
         )?;
         let mut inputs = self.inputs;
-        inputs.push(self.history);
         let mut outputs = self.contexts;
-        outputs.push(self.successor);
+        let contexts = outputs.len();
+        inputs.extend_from_slice(self.history.ports());
+        outputs.extend_from_slice(self.successor.ports());
         let region = KvRowRegion::prove(g, local, &inputs, &outputs, nodes, fields)?;
-        outputs.pop();
+        outputs.truncate(contexts);
         Some((
             region,
             KvRowWiring {
-                history: self.history,
-                successor: self.successor,
+                history: self.history.anchor(),
+                successor: self.successor.anchor(),
                 contexts: outputs,
                 feeds,
                 projections,

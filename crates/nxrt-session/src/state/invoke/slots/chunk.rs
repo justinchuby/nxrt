@@ -2,7 +2,7 @@
 //! The graph proves the state prefixes. It need not prove that a tensor
 //! output is causal, so no full-chunk output is published as a prefix.
 use super::*;
-use nxrt_ir::state::KvSource;
+
 use std::collections::BTreeMap;
 
 #[must_use = "publish a nonempty KV prefix or drop to reject the entire chunk"]
@@ -34,9 +34,7 @@ impl BoundInvocation {
             let appends = plan
                 .direct_appends()
                 .filter_map(|(past, next, inputs)| {
-                    let (KvSource::Native(input), KvSource::Native(output)) = (past, next) else {
-                        return None;
-                    };
+                    let (input, output) = (past.anchor(), next.anchor());
                     self.selected.contains(&output).then_some((input, inputs))
                 })
                 .collect::<HashMap<_, _>>();

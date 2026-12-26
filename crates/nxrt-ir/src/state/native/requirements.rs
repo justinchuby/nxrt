@@ -2,7 +2,8 @@
 use std::num::NonZeroUsize;
 
 /// Logical facts common to all descendants of one graph input. A graph
-/// that reads its input directly requires nonempty history at invocation.
+/// that reads its input directly, updates a full bank, or declares a
+/// positive input length requires nonempty history at invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvRequirements {
     pub batch: Option<usize>,
@@ -18,7 +19,7 @@ pub struct KvRequirements {
 /// Why this input cannot be initialized empty from graph facts alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KvEmptyError {
-    #[error("a direct reader requires nonempty history")]
+    #[error("this input requires nonempty history")]
     NeedsRows,
     #[error("the graph leaves dimensions unresolved")]
     NeedsDimensions,

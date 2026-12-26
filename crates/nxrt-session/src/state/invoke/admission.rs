@@ -1,0 +1,292 @@
+//! Two source conventions, one logical invocation signature.
+use super::*;
+
+/// Explicitly group graph-local ports in [key, value] order. The caller
+/// supplies logical names, sharing authority and capacity. Omitting the
+/// successor requires a proven read-only history.
+#[derive(Clone)]
+pub struct TensorKvBinding<'a> {
+    pub input: &'a str,
+    pub past: state::Pair,
+    pub present: Option<(&'a str, state::Pair)>,
+    pub owner: KvOwner,
+}
+
+#[derive(Clone)]
+pub(super) enum InvocationGraph {
+    Native(state::NativeStateGraph),
+    Paired(state::RecognizedKvGraph),
+}
+impl InvocationGraph {
+    fn source(&self) -> (&Graph, &state::NativeStatePlan) {
+        match self {
+            Self::Native(g) => (g.graph(), g.plan()),
+            Self::Paired(g) => (g.graph(), g.plan()),
+        }
+    }
+    pub(super) fn partition_kv_rows(&self) -> Option<state::KvRowPartition<'_>> {
+        match self {
+            Self::Native(g) => g.partition_kv_rows(),
+            Self::Paired(g) => g.partition_kv_rows(),
+        }
+    }
+    pub(super) fn lower(self) -> std::result::Result<state::StateTensorGraph, String> {
+        match self {
+            Self::Native(g) => g.lower(),
+            Self::Paired(g) => Ok(g.into_tensor()),
+        }
+    }
+}
+
+// Keys take the caller's logical name. Their companion V ports are
+// suppressed only after recognition proves both lanes of every pair.
+type PortNames<'a> = HashMap<ValueId, Option<&'a str>>;
+
+fn ports(
+    graph: &Graph,
+    ids: &[ValueId],
+    aliases: &PortNames<'_>,
+    resolve: impl Fn(ValueId) -> Option<(NativeStateVersion, StateRequirements)>,
+) -> Result<Vec<InvocationPort>> {
+    let mut names = HashSet::new();
+    ids.iter()
+        .filter(|&&id| !matches!(aliases.get(&id), Some(None)))
+        .map(|&id| {
+            let value = graph.value(id);
+            let name = aliases
+                .get(&id)
+                .and_then(|name| *name)
+                .map(str::to_owned)
+                .or_else(|| value.name.clone())
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| {
+                    rejected(format!(
+                        "give public graph port {id:?} a name before invocation"
+                    ))
+                })?;
+            if !names.insert(name.clone()) {
+                return Err(rejected(format!(
+                    "duplicate invocation port {name:?}, supply unique logical names"
+                )));
+            }
+            let state = resolve(id);
+            let lineage = state.as_ref().map(|(v, _)| *v);
+            let kind = if let Some((_, requirements)) = state {
+                let logical = aliases.contains_key(&id).then(state::kv_cache_type);
+                let ty = logical
+                    .as_ref()
+                    .or(value.declared_type.as_ref())
+                    .and_then(|t| t.opaque_type())
+                    .expect("validated opaque value");
+                InvocationType::State {
+                    domain: ty.domain.clone(),
+                    name: ty.name.clone(),
+                    requirements,
+                }
+            } else {
+                let dtype = value.tensor_dtype().ok_or_else(|| {
+                    rejected(format!(
+                        "port {name:?} needs a tensor type or a supported opaque state type"
+                    ))
+                })?;
+                InvocationType::Tensor {
+                    dtype,
+                    shape: value.tensor_shape().cloned(),
+                }
+            };
+            Ok(InvocationPort {
+                id,
+                name,
+                kind,
+                lineage,
+            })
+        })
+        .collect()
+}
+
+impl InvocationSession {
+    /// Supply one owner per opaque input by its original graph name. This
+    /// authorizes sharing but never establishes an output-to-input mapping.
+    pub fn new(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        providers: ExecutionProviderOrder,
+        bindings: &[(&str, impl Clone + Into<StateOwner>)],
+    ) -> Result<Self> {
+        let mut owners = HashMap::new();
+        let mut inputs = Vec::new();
+        let by_name = graph
+            .inputs()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &id)| Some((graph.try_value(id)?.name.clone()?, index)))
+            .collect::<HashMap<_, _>>();
+        if by_name.len() != graph.inputs().len() {
+            return Err(rejected("give each invocation input a unique name".into()));
+        }
+        for (name, owner) in bindings {
+            let index = by_name.get(*name).ok_or_else(|| {
+                rejected(format!(
+                    "unknown state input {name:?}, supply a declared opaque port"
+                ))
+            })?;
+            let input = graph.inputs()[*index];
+            let owner = owner.clone().into();
+            if let StateOwner::Kv(kv) = &owner {
+                inputs.push(NativeKvInput {
+                    input,
+                    capacity: kv.capacity(),
+                });
+            }
+            if owners.insert(input, owner).is_some() {
+                return Err(rejected(format!(
+                    "duplicate owner for input {name:?}, bind it once"
+                )));
+            }
+        }
+        let admitted = state::NativeStateGraph::new(graph, &inputs).map_err(rejected)?;
+        Self::prepare(
+            InvocationGraph::Native(admitted),
+            weights,
+            providers,
+            owners,
+            &HashMap::new(),
+        )
+    }
+
+    /// Invoke a proven tensor graph with the same state values and slots as
+    /// a native graph. An unproven binding fails without preparing an EP.
+    /// A declined row program executes the original tensor operators.
+    pub fn from_tensor_kv(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        providers: ExecutionProviderOrder,
+        bindings: &[TensorKvBinding<'_>],
+    ) -> Result<Self> {
+        let mut owners = HashMap::new();
+        let mut aliases = HashMap::new();
+        let mut pairs = Vec::with_capacity(bindings.len());
+        for b in bindings {
+            aliases.insert(b.past[0], Some(b.input));
+            aliases.insert(b.past[1], None);
+            if let Some((name, pair)) = b.present {
+                aliases.insert(pair[0], Some(name));
+                aliases.insert(pair[1], None);
+            }
+            owners.insert(b.past[0], StateOwner::Kv(b.owner.clone()));
+            pairs.push(state::KvBinding {
+                past: b.past,
+                present: b.present.map(|(_, pair)| pair),
+                capacity: b.owner.capacity(),
+            });
+        }
+        let admitted = state::RecognizedKvGraph::new(graph, &pairs).map_err(rejected)?;
+        Self::prepare(
+            InvocationGraph::Paired(admitted),
+            weights,
+            providers,
+            owners,
+            &aliases,
+        )
+    }
+
+    fn prepare(
+        admitted: InvocationGraph,
+        weights: Arc<WeightStore>,
+        providers: ExecutionProviderOrder,
+        mut owners: HashMap<ValueId, StateOwner>,
+        aliases: &PortNames<'_>,
+    ) -> Result<Self> {
+        let (in_ports, out_ports) = Self::signature(&admitted, aliases, &owners)?;
+        let by_name = in_ports
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.clone(), i))
+            .collect();
+        let mut direct = None;
+        if admitted.source().1.kv().is_some()
+            && owners.values().all(|owner| match owner {
+                StateOwner::Kv(kv) => kv.supports_rows(),
+                StateOwner::Bundle(_) => true,
+            })
+        {
+            direct = Rows::select(&admitted, &out_ports, &providers, &weights)?;
+        }
+        let execution = if let Some(rows) = direct {
+            let wider = rows
+                .dynamic_rows()
+                .then(|| Wider::new(admitted, weights, providers));
+            Execution::Rows {
+                rows: Box::new(rows),
+                wider,
+            }
+        } else {
+            let projection = Projection::new(admitted, weights, providers)?;
+            Execution::Tensor(Box::new(projection))
+        };
+        let mut bindings = HashMap::with_capacity(owners.len());
+        for port in &in_ports {
+            if let Some(owner) = owners.remove(&port.id) {
+                bindings.insert(port.id, SharedStateInput::bind(port, owner)?);
+            }
+        }
+        Ok(Self {
+            inputs: in_ports,
+            by_name,
+            outputs: out_ports,
+            bindings,
+            execution,
+        })
+    }
+
+    fn signature(
+        admitted: &InvocationGraph,
+        aliases: &PortNames<'_>,
+        owners: &HashMap<ValueId, StateOwner>,
+    ) -> Result<(Vec<InvocationPort>, Vec<InvocationPort>)> {
+        let (graph, plan) = admitted.source();
+        let schema = plan.schema();
+        let kv = plan.kv();
+        let mut specs = HashMap::new();
+        for &id in graph.inputs() {
+            let requirements = match (schema.version(id), owners.get(&id)) {
+                (None, None) => continue,
+                (Some(_), None) if matches!(aliases.get(&id), Some(None)) => continue,
+                (Some(_), Some(StateOwner::Bundle(_))) => {
+                    let spec = schema.bundle_spec(id).ok_or_else(|| {
+                        rejected(format!(
+                            "expected a TensorBundle input at {id:?}, check the bound owner"
+                        ))
+                    })?;
+                    StateRequirements::Bundle(Arc::new(spec.clone()))
+                }
+                (Some(_), Some(StateOwner::Kv(owner))) => {
+                    let constraints = kv.and_then(|k| k.requirements(id)).ok_or_else(|| {
+                        rejected(format!(
+                            "expected a KVCache input at {id:?}, check the bound owner"
+                        ))
+                    })?;
+                    StateRequirements::Kv {
+                        capacity: owner.capacity(),
+                        constraints,
+                    }
+                }
+                _ => {
+                    return Err(rejected(format!(
+                        "input {:?} requires exactly one matching owner for an opaque port and none for a tensor",
+                        graph.value(id).name
+                    )));
+                }
+            };
+            specs.insert(id, requirements);
+        }
+        let resolve = |id| {
+            let v = schema.version(id)?;
+            Some((v, specs[&v.root].clone()))
+        };
+        Ok((
+            ports(graph, graph.inputs(), aliases, resolve)?,
+            ports(graph, graph.outputs(), aliases, resolve)?,
+        ))
+    }
+}

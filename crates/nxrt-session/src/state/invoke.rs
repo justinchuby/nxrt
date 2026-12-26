@@ -1,4 +1,4 @@
-//! Raw invocation of an opaque graph. Caller-supplied authorities and
+//! Raw invocation of a state graph. Caller-supplied authorities and
 //! named results are independent of workflows, slot bindings and publication.
 use super::{
     Binding, DataType, Graph, InferenceSession, Result, StateProgram, Tensor, WeightStore, rejected,
@@ -105,56 +105,9 @@ pub struct InvocationSession {
     execution: Execution,
 }
 
-fn ports(
-    graph: &Graph,
-    ids: &[ValueId],
-    resolve: impl Fn(ValueId) -> Option<(NativeStateVersion, StateRequirements)>,
-) -> Result<Vec<InvocationPort>> {
-    ids.iter()
-        .map(|&id| {
-            let value = graph.value(id);
-            let name = value
-                .name
-                .clone()
-                .filter(|n| !n.is_empty())
-                .ok_or_else(|| {
-                    rejected(format!(
-                        "give public graph port {id:?} a name before invocation"
-                    ))
-                })?;
-            let state = resolve(id);
-            let lineage = state.as_ref().map(|(v, _)| *v);
-            let kind = if let Some((_, requirements)) = state {
-                let ty = value
-                    .declared_type
-                    .as_ref()
-                    .and_then(|t| t.opaque_type())
-                    .expect("validated opaque value");
-                InvocationType::State {
-                    domain: ty.domain.clone(),
-                    name: ty.name.clone(),
-                    requirements,
-                }
-            } else {
-                let dtype = value.tensor_dtype().ok_or_else(|| {
-                    rejected(format!(
-                        "port {name:?} needs a tensor type or a supported opaque state type"
-                    ))
-                })?;
-                InvocationType::Tensor {
-                    dtype,
-                    shape: value.tensor_shape().cloned(),
-                }
-            };
-            Ok(InvocationPort {
-                id,
-                name,
-                kind,
-                lineage,
-            })
-        })
-        .collect()
-}
+mod admission;
+use admission::InvocationGraph;
+pub use admission::TensorKvBinding;
 
 impl KvOwner {
     fn empty(&self, history: KvHistory) -> Result<StateValue> {
@@ -167,129 +120,6 @@ impl KvOwner {
 }
 
 impl InvocationSession {
-    /// Supply one owner per opaque input by its original graph name. This
-    /// authorizes sharing but never establishes an output-to-input mapping.
-    pub fn new(
-        graph: Graph,
-        weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
-        bindings: &[(&str, impl Clone + Into<StateOwner>)],
-    ) -> Result<Self> {
-        let mut owners = HashMap::new();
-        let mut inputs = Vec::new();
-        let by_name = graph
-            .inputs()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &id)| Some((graph.try_value(id)?.name.clone()?, index)))
-            .collect::<HashMap<_, _>>();
-        if by_name.len() != graph.inputs().len() {
-            return Err(rejected("give each invocation input a unique name".into()));
-        }
-        for (name, owner) in bindings {
-            let index = by_name.get(*name).ok_or_else(|| {
-                rejected(format!(
-                    "unknown state input {name:?}, supply a declared opaque port"
-                ))
-            })?;
-            let input = graph.inputs()[*index];
-            let owner = owner.clone().into();
-            if let StateOwner::Kv(kv) = &owner {
-                inputs.push(NativeKvInput {
-                    input,
-                    capacity: kv.capacity(),
-                });
-            }
-            if owners.insert(input, owner).is_some() {
-                return Err(rejected(format!(
-                    "duplicate owner for input {name:?}, bind it once"
-                )));
-            }
-        }
-        let admitted = state::NativeStateGraph::new(graph, &inputs).map_err(rejected)?;
-        let (in_ports, out_ports) = Self::signature(&admitted, &owners)?;
-        let mut direct = None;
-        if !inputs.is_empty()
-            && inputs.iter().all(|input| matches!(&owners[&input.input], StateOwner::Kv(owner) if owner.supports_rows()))
-        {
-            direct = Rows::select(&admitted, &providers, &weights)?;
-        }
-        let execution = if let Some(rows) = direct {
-            let wider = rows
-                .dynamic_rows()
-                .then(|| Wider::new(admitted, weights, providers));
-            Execution::Rows {
-                rows: Box::new(rows),
-                wider,
-            }
-        } else {
-            let projection = Projection::new(admitted, weights, providers)?;
-            Execution::Tensor(Box::new(projection))
-        };
-        let mut bindings = HashMap::with_capacity(owners.len());
-        for port in &in_ports {
-            if let Some(owner) = owners.remove(&port.id) {
-                bindings.insert(port.id, SharedStateInput::bind(port, owner)?);
-            }
-        }
-        Ok(Self {
-            inputs: in_ports,
-            by_name,
-            outputs: out_ports,
-            bindings,
-            execution,
-        })
-    }
-
-    fn signature(
-        admitted: &state::NativeStateGraph,
-        owners: &HashMap<ValueId, StateOwner>,
-    ) -> Result<(Vec<InvocationPort>, Vec<InvocationPort>)> {
-        let graph = admitted.graph();
-        let schema = admitted.plan().schema();
-        let kv = admitted.plan().kv();
-        let mut specs = HashMap::new();
-        for &id in graph.inputs() {
-            let requirements = match (schema.version(id), owners.get(&id)) {
-                (None, None) => continue,
-                (Some(_), Some(StateOwner::Bundle(_))) => {
-                    let spec = schema.bundle_spec(id).ok_or_else(|| {
-                        rejected(format!(
-                            "expected a TensorBundle input at {id:?}, check the bound owner"
-                        ))
-                    })?;
-                    StateRequirements::Bundle(Arc::new(spec.clone()))
-                }
-                (Some(_), Some(StateOwner::Kv(owner))) => {
-                    let constraints = kv.and_then(|k| k.requirements(id)).ok_or_else(|| {
-                        rejected(format!(
-                            "expected a KVCache input at {id:?}, check the bound owner"
-                        ))
-                    })?;
-                    StateRequirements::Kv {
-                        capacity: owner.capacity(),
-                        constraints,
-                    }
-                }
-                _ => {
-                    return Err(rejected(format!(
-                        "input {:?} requires exactly one matching owner for an opaque port and none for a tensor",
-                        graph.value(id).name
-                    )));
-                }
-            };
-            specs.insert(id, requirements);
-        }
-        let resolve = |id| {
-            let v = schema.version(id)?;
-            Some((v, specs[&v.root].clone()))
-        };
-        Ok((
-            ports(graph, graph.inputs(), resolve)?,
-            ports(graph, graph.outputs(), resolve)?,
-        ))
-    }
-
     fn kv_plan(&self) -> Option<&KvPlan> {
         match &self.execution {
             Execution::Rows { rows, .. } => Some(&rows.plan),
@@ -309,7 +139,7 @@ impl InvocationSession {
             Execution::Tensor(_) => None,
         }
     }
-    /// Whether the full state graph has been lowered to tensor feedback.
+    /// Whether full-history tensor execution has been prepared.
     /// Ordinary tensor producers before a row kernel do not export history.
     pub fn has_tensor_projection(&self) -> bool {
         match &self.execution {
@@ -419,7 +249,7 @@ impl InvocationSession {
         // two inputs is a shared symbol (e.g. mask width and gather count).
         let split =
             matches!(&self.execution, Execution::Rows {rows, ..} if rows.needs_dimension_join());
-        if split || !symbols.is_empty() {
+        if split || !symbols.is_empty() || self.kv_plan().is_some_and(KvPlan::has_tensor_history) {
             for &(name, value) in tensors {
                 let InvocationType::Tensor {
                     shape: Some(shape), ..

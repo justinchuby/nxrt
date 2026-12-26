@@ -123,7 +123,8 @@ fn fp32<'a>(name: &str, tensor: &'a Tensor) -> Result<&'a [f32]> {
 
 impl Rows {
     pub(super) fn select(
-        graph: &state::NativeStateGraph,
+        graph: &InvocationGraph,
+        outputs: &[InvocationPort],
         providers: &ExecutionProviderOrder,
         weights: &Arc<WeightStore>,
     ) -> Result<Option<Self>> {
@@ -138,13 +139,10 @@ impl Rows {
         let Some(offer) = Offer::probe(&regions, &order).program else {
             return Ok(None);
         };
-        let output_index = graph
-            .graph()
-            .outputs()
+        let output_index = outputs
             .iter()
-            .copied()
             .enumerate()
-            .map(|(index, id)| (id, index))
+            .map(|(index, port)| (port.id, index))
             .collect::<HashMap<_, _>>();
         let groups = offer
             .compile_all(regions)?
