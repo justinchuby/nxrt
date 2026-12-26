@@ -1,7 +1,9 @@
 use super::{
     geometry::{linear, norm},
     pyramid::PyramidConfig,
-    tracker_prompts::{Sam3TrackerSparsePrompts, bind_image_fourier, read_prompt_config},
+    tracker_prompts::{
+        Sam3TrackerSparsePrompts, bind_image_fourier, read_prompt_config, read_prompt_config_for,
+    },
 };
 use crate::{
     ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
@@ -157,9 +159,42 @@ pub fn import_sam3_tracker_sparse_mask_checkpoint(
     multimask_output: bool,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMaskDecoder> {
+    import_sparse_masks(
+        directory,
+        admission,
+        Some(mode),
+        multimask_output,
+        options,
+        false,
+    )
+}
+
+/// Decode Tracker Video masks from prepared image maps, where the low-resolution
+/// map already includes memory conditioning or the initial no-memory embedding.
+/// Pass `None` for propagation without new prompts, or select points or boxes.
+/// Supply raw high-resolution skip maps, before the decoder's skip projections.
+/// Outputs are selected raw logits, IoUs, mask tokens, and object scores.
+pub fn import_sam3_tracker_video_masks_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: Option<Sam3TrackerSparsePrompts>,
+    multimask_output: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
+    import_sparse_masks(directory, admission, mode, multimask_output, options, true)
+}
+
+fn import_sparse_masks(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: Option<Sam3TrackerSparsePrompts>,
+    multimask_output: bool,
+    options: ImportOptions,
+    video: bool,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
     let bytes = vision_config(directory, options)?;
-    let config = read_config(&bytes)?;
-    let prompts = read_prompt_config(&bytes)?;
+    let config = read_config_for(&bytes, video)?;
+    let prompts = read_prompt_config_for(&bytes, video)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let prompts = prompts.bind_sparse(&source)?;
     let image_fourier = bind_image_fourier(&source, prompts.width)?;
@@ -175,7 +210,11 @@ pub fn import_sam3_tracker_sparse_mask_checkpoint(
     )
     .context("compose SAM3 tracker sparse prompts and mask decoding")?;
     let (artifact, weights) = bind_component(
-        "sam3_tracker_sparse_mask",
+        if video {
+            "sam3_tracker_video_masks"
+        } else {
+            "sam3_tracker_sparse_mask"
+        },
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
@@ -328,7 +367,7 @@ fn import_image_masks(
     let mode = match mode {
         ImagePrompts::Sparse(mode) => {
             image_fourier = bind_image_fourier(&source, prompts.width)?;
-            MaskPrompts::Sparse(mode, &image_fourier)
+            MaskPrompts::Sparse(Some(mode), &image_fourier)
         }
         ImagePrompts::Feedback(mode) => {
             dense = prompt_config.bind_dense(&source)?;
@@ -535,9 +574,26 @@ pub fn import_sam3_tracker_guided_two_way_checkpoint(
 }
 
 fn read_config(bytes: &[u8]) -> Result<Decoder> {
+    read_config_for(bytes, false)
+}
+
+fn read_config_for(bytes: &[u8], video: bool) -> Result<Decoder> {
+    let (model, architecture, nested) = if video {
+        (
+            "sam3_tracker_video",
+            "Sam3TrackerVideoModel",
+            "sam3_tracker_video_mask_decoder",
+        )
+    } else {
+        (
+            "sam3_tracker",
+            "Sam3TrackerModel",
+            "sam3_tracker_mask_decoder",
+        )
+    };
     ensure!(
-        checkpoint_identity(bytes)?.model_type == "sam3_tracker",
-        "SAM3 tracker two-way attention requires a built-in Sam3TrackerModel checkpoint"
+        checkpoint_identity(bytes)?.model_type == model,
+        "SAM3 tracker two-way attention requires a built-in {architecture} checkpoint"
     );
     let config: Config =
         serde_json::from_slice(bytes).context("read SAM3 tracker decoder config")?;
@@ -546,11 +602,11 @@ fn read_config(bytes: &[u8]) -> Result<Decoder> {
         config
             .architectures
             .as_deref()
-            .is_none_or(|a| matches!(a,[name] if name == "Sam3TrackerModel"))
+            .is_none_or(|a| matches!(a,[name] if name == architecture))
             && decoder
                 .model_type
                 .as_deref()
-                .is_none_or(|name| matches!(name, "" | "sam3_tracker_mask_decoder"))
+                .is_none_or(|name| name.is_empty() || name == nested)
             && decoder.auto_map.is_none(),
         "SAM3 tracker two-way attention requires original tracker and mask decoder configs without custom code"
     );

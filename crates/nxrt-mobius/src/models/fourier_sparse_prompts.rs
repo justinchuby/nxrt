@@ -40,6 +40,11 @@ impl FourierSparsePrompts {
         prompts: SparsePrompts,
     ) -> Result<[Value; 2]> {
         let sparse = self.sparse_inputs(graph, prompts)?;
+        let dense = self.absent_mask(&mut graph.ops(), &sparse)?;
+        Ok([sparse, dense])
+    }
+
+    pub(super) fn absent_mask(&self, op: &mut OpBuilder<'_>, batched: &Value) -> Result<Value> {
         let grid = i64::try_from(self.grid_side)
             .ok()
             .filter(|&side| side > 0)
@@ -51,12 +56,10 @@ impl FourierSparsePrompts {
         let width = i64::try_from(self.width).map_err(|_| {
             MobiusError::InvalidArgument("Fourier prompt width must fit ONNX Int64".into())
         })?;
-        let mut op = graph.ops();
-        let shape = Self::batch_shape(&mut op, &sparse, &[width, grid, grid])?;
-        let no_mask = read_parameter(&mut op, &self.no_mask, DataType::Float32)?;
+        let shape = Self::batch_shape(op, batched, &[width, grid, grid])?;
+        let no_mask = read_parameter(op, &self.no_mask, DataType::Float32)?;
         let no_mask = op.reshape_to(&no_mask, &[1, width, 1, 1])?;
-        let dense = op.onnx("Expand", &[(&no_mask).into(), (&shape).into()], &[])?;
-        Ok([sparse, dense])
+        op.onnx("Expand", &[(&no_mask).into(), (&shape).into()], &[])
     }
 
     pub(super) fn sparse_inputs(

@@ -24,6 +24,7 @@ struct Config {
     dtype: Option<String>,
     torch_dtype: Option<String>,
     prompt_encoder_config: Option<PromptConfig>,
+    image_size: Option<Size>,
 }
 
 #[derive(Default, Deserialize)]
@@ -124,22 +125,42 @@ impl PromptConfig {
 }
 
 pub(super) fn read_prompt_config(bytes: &[u8]) -> Result<PromptConfig> {
+    read_prompt_config_for(bytes, false)
+}
+
+pub(super) fn read_prompt_config_for(bytes: &[u8], video: bool) -> Result<PromptConfig> {
+    let (model, architecture, nested) = if video {
+        (
+            "sam3_tracker_video",
+            "Sam3TrackerVideoModel",
+            "sam3_tracker_video_prompt_encoder",
+        )
+    } else {
+        (
+            "sam3_tracker",
+            "Sam3TrackerModel",
+            "sam3_tracker_prompt_encoder",
+        )
+    };
     ensure!(
-        checkpoint_identity(bytes)?.model_type == "sam3_tracker",
-        "SAM3 tracker prompts require a built-in Sam3TrackerModel checkpoint"
+        checkpoint_identity(bytes)?.model_type == model,
+        "SAM3 tracker prompts require a built-in {architecture} checkpoint"
     );
     let config: Config =
         serde_json::from_slice(bytes).context("read SAM3 tracker prompt config")?;
-    let prompt = config.prompt_encoder_config.unwrap_or_default();
+    let mut prompt = config.prompt_encoder_config.unwrap_or_default();
+    if video {
+        prompt.image_size = config.image_size;
+    }
     ensure!(
         config
             .architectures
             .as_deref()
-            .is_none_or(|a| matches!(a, [name] if name == "Sam3TrackerModel"))
+            .is_none_or(|a| matches!(a, [name] if name == architecture))
             && prompt
                 .model_type
                 .as_deref()
-                .is_none_or(|name| matches!(name, "" | "sam3_tracker_prompt_encoder"))
+                .is_none_or(|name| name.is_empty() || name == nested)
             && prompt.auto_map.is_none(),
         "SAM3 tracker prompts require the original built-in tracker and prompt encoder configs"
     );

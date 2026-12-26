@@ -757,6 +757,11 @@ Use `import_sam3_tracker_frame_reader_checkpoint` with the same bundle
 owner and capacity to read a committed version before decoding the next
 frame. The reader takes only the selection inputs and produces no state
 successor; pass the newly encoded entry to the writer after inference.
+`import_sam3_tracker_video_masks_checkpoint` decodes prepared
+memory-conditioned image features using the video checkpoint's own mask
+decoder and raw skip maps. Pass `None` for propagation without new prompts.
+This graph returns selected mask logits, IoUs, tokens, and object scores;
+it does not publish state or turn raw masks into video predictions.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

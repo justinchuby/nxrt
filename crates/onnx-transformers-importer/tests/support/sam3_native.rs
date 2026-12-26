@@ -35,7 +35,7 @@ use onnx_transformers_importer::{
 use onnx_transformers_importer::{
     import_sam3_tracker_image_masks_checkpoint, import_sam3_tracker_mask_decoder_checkpoint,
     import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
-    import_sam3_tracker_two_way_checkpoint,
+    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_masks_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_tracker_pointer_packing_checkpoint,
@@ -2843,6 +2843,47 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
             &a.to_vec_f32(),
             &b.to_vec_f32(),
             "composed tracker with point prompts",
+        );
+    }
+    let video_path = root.path().join("video");
+    fs::create_dir(&video_path).unwrap();
+    let mut video = cfg.clone();
+    video["model_type"] = json!("sam3_tracker_video");
+    video["architectures"] = json!(["Sam3TrackerVideoModel"]);
+    video["image_size"] = json!(4);
+    video["mask_decoder_config"]["model_type"] = json!("sam3_tracker_video_mask_decoder");
+    video["prompt_encoder_config"]["model_type"] = json!("sam3_tracker_video_prompt_encoder");
+    write_checkpoint(&video_path, &video, &tensors, true);
+    let video_no_points = Tensor::from_f32(&[2, 1, 1, 2], &[0.; 4]).unwrap();
+    let video_no_labels = Tensor::from_i64(&[2, 1, 1], &[-1; 2]).unwrap();
+    let mut video_points = shared.to_vec();
+    video_points.extend([
+        ("input_points", &video_no_points),
+        ("input_labels", &video_no_labels),
+    ]);
+    let run_video = |mode, inputs: &[(&str, &Tensor)]| {
+        let model = import_sam3_tracker_video_masks_checkpoint(
+            &video_path,
+            Arc::new(Admission::default()),
+            mode,
+            false,
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        session(model.graph, model.weights, "none")
+            .run(inputs)
+            .unwrap()
+    };
+    let no_prompt = run_video(None, &shared);
+    let padded = run_video(Some(Sam3TrackerSparsePrompts::Points), &video_points);
+    assert_eq!(no_prompt.len(), 4);
+    assert_eq!(no_prompt[0].shape, [2, 1, 1, 8, 8]);
+    for (a, b) in no_prompt.iter().zip(padded) {
+        assert_eq!(a.shape, b.shape);
+        near(
+            &a.to_vec_f32(),
+            &b.to_vec_f32(),
+            "video implicit no-point prompts",
         );
     }
     let (mut backbone, tower) = windowed_tower();
