@@ -28,6 +28,7 @@ pub mod dac;
 pub mod decision;
 pub mod delay_conditioned_decoder;
 pub mod dense;
+pub mod dense_mask_prompts;
 pub mod depthformer;
 pub mod dflash2;
 pub mod dilated_spatial_grid;

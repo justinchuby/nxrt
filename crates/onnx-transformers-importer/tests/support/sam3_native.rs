@@ -3,6 +3,7 @@ use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
+use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
 use onnx_transformers_importer::{
     Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
 };
@@ -1418,6 +1419,103 @@ fn sam3_tracker_sparse_prompts_distinguish_corners_absent_points_and_padding() {
             "SAM3 tracker no-mask grid",
         );
     }
+}
+
+#[test]
+fn sam3_tracker_mask_prompt_normalizes_each_pixel_and_uses_image_fourier_table() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3_tracker","prompt_encoder_config":{
+        "image_size":9,"patch_size":4,"hidden_size":4,"mask_input_channels":8,
+        "hidden_act":"relu","layer_norm_eps":0.25}});
+    let mut tensors = Vec::new();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: key.into(),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    let prefix = "prompt_encoder.mask_embed.";
+    let mut put =
+        |key: &str, shape: &[usize], data: &[f32]| add(&format!("{prefix}{key}"), shape, data);
+    put(
+        "conv1.weight",
+        &[2, 1, 2, 2],
+        &[1., 0., 0., 0., -1., 0., 0., 0.],
+    );
+    put("conv1.bias", &[2], &[0.; 2]);
+    let mut w = [0.; 64];
+    w[0] = 1.;
+    w[8] = -1.;
+    put("conv2.weight", &[8, 2, 2, 2], &w);
+    put("conv2.bias", &[8], &[0.; 8]);
+    let mut w = [0.; 32];
+    w[0] = 2.;
+    put("conv3.weight", &[4, 8, 1, 1], &w);
+    put("conv3.bias", &[4], &[0.5, 1., 2., 3.]);
+    for (i, n) in [(1, 2), (2, 8)] {
+        put(&format!("layer_norm{i}.weight"), &[n], &vec![1.; n]);
+        put(&format!("layer_norm{i}.bias"), &[n], &vec![0.; n]);
+    }
+    add(
+        "shared_image_embedding.positional_embedding",
+        &[2, 2],
+        &[0.5, 0., 0., 0.25],
+    );
+    add(
+        "prompt_encoder.shared_embedding.positional_embedding",
+        &[2, 2],
+        &[0.; 4],
+    );
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_tracker_mask_prompt_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!((m.mask_side, m.grid_side, m.width), (9, 2, 4));
+    assert!(
+        m.weights
+            .named_initializer("prompt_encoder.shared_embedding.positional_embedding")
+            .is_none()
+    );
+    let mut x = [100.; 162];
+    let inputs = [[0., 0.25, 0.5, 1.], [1., -1., 2., -2.]];
+    for (b, image) in inputs.iter().enumerate() {
+        for (i, &p) in image.iter().enumerate() {
+            x[b * 81 + i / 2 * 36 + i % 2 * 4] = p;
+        }
+    }
+    let x = Tensor::from_f32(&[2, 1, 9, 9], &x).unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[("input_masks", &x)])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 4, 2, 2]);
+    assert_eq!(out[1].shape, [1, 4, 2, 2]);
+    let expected = inputs
+        .into_iter()
+        .flat_map(|image| {
+            let first = image.map(|x: f32| {
+                let y = (x / (x * x + 0.25).sqrt()).max(0.);
+                0.5 + 2. * y / (0.25 * y * y + 0.25).sqrt()
+            });
+            [first, [1.; 4], [2.; 4], [3.; 4]].into_iter().flatten()
+        })
+        .collect::<Vec<_>>();
+    near(
+        &out[0].to_vec_f32(),
+        &expected,
+        "SAM3 tracker dense mask features",
+    );
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    near(
+        &out[1].to_vec_f32(),
+        &[-1., 1., -1., 1., -s, -s, s, s, 0., 0., 0., 0., s, s, s, s],
+        "SAM3 tracker image midpoint Fourier coordinates in x/y order",
+    );
 }
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {

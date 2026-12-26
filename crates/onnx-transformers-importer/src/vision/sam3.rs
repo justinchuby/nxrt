@@ -35,7 +35,8 @@ mod tracker_prompts;
 pub use pyramid::{ImportedSam3Vision, import_sam3_vision_checkpoint};
 pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};
 pub use tracker_prompts::{
-    ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
+    ImportedSam3TrackerMaskPrompt, ImportedSam3TrackerPrompts, Sam3TrackerSparsePrompts,
+    import_sam3_tracker_mask_prompt_checkpoint, import_sam3_tracker_prompts_checkpoint,
 };
 
 #[derive(Clone, Copy)]
