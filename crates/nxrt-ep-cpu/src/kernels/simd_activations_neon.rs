@@ -854,13 +854,12 @@ mod tests {
                         } else {
                             erf_gelu_scalar(x)
                         };
-                        let want = if n < SIMD_MIN_LEN { scalar } else { vector };
                         assert_eq!(
                             got.to_bits(),
-                            want.to_bits(),
+                            vector.to_bits(),
                             "op={op}, offset={offset}, n={n}, x={x}"
                         );
-                        *witness |= n >= SIMD_MIN_LEN && vector.to_bits() != scalar.to_bits();
+                        *witness |= n < SIMD_MIN_LEN && vector.to_bits() != scalar.to_bits();
                     }
                     assert!(
                         backing[..4]
@@ -1129,7 +1128,7 @@ mod tests {
 
         for (name, dispatch_fn, neon_fn) in ops {
             for offset in 0..4 {
-                for n in SIMD_MIN_LEN..=SIMD_MIN_LEN + 19 {
+                for n in 0..=SIMD_MIN_LEN + 19 {
                     let input = &source[offset..offset + n];
                     let mut backing = vec![-12345.5; n + 8];
                     let actual = &mut backing[4..4 + n];
