@@ -38,6 +38,28 @@ pub fn import_sam3_tracker_frame_bank_checkpoint(
     capacity: NonZeroUsize,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerFrameBank> {
+    import_frame_bank(directory, admission, capacity, options, true)
+}
+
+/// Import a read-only view of the same frame bank and capacity. Bind
+/// `prior_frames` with the same bundle owner as the writer and supply the
+/// selected slots and relative offsets. No replacement entry is required.
+pub fn import_sam3_tracker_frame_reader_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    capacity: NonZeroUsize,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerFrameBank> {
+    import_frame_bank(directory, admission, capacity, options, false)
+}
+
+fn import_frame_bank(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    capacity: NonZeroUsize,
+    options: ImportOptions,
+    writable: bool,
+) -> Result<ImportedSam3TrackerFrameBank> {
     let config: Config = read_video_config(directory, options)?;
     let temporal_rows = config.num_maskmem.map_or(7, NonZeroUsize::get);
     let memory_width = config
@@ -71,17 +93,24 @@ pub fn import_sam3_tracker_frame_bank_checkpoint(
     }
     let temporal_positions = Roles::new(&source, name, Some(DataType::Float32))?
         .take_parameter(name, &[temporal_rows, 1, 1, memory_width.get()])?;
-    let graph = SpatialFrameBank {
+    let model = SpatialFrameBank {
         capacity,
         pixels,
         memory_width,
         pointer_width,
         temporal_positions,
-    }
-    .build(options.graph_limits)
-    .context("build SAM3 Tracker Video frame bank")?;
+    };
+    let (graph, name) = if writable {
+        (model.build(options.graph_limits), "sam3_tracker_frame_bank")
+    } else {
+        (
+            model.build_read(options.graph_limits),
+            "sam3_tracker_frame_reader",
+        )
+    };
+    let graph = graph.context("build SAM3 Tracker Video frame bank")?;
     let (artifact, weights) = bind_component(
-        "sam3_tracker_frame_bank",
+        name,
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
