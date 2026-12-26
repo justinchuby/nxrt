@@ -159,18 +159,16 @@ impl BoundPools {
         Ok(writes)
     }
 
-    pub(super) fn read(
-        &mut self,
-        session: &mut InferenceSession,
-        q: &Tensor,
-        mask: &Tensor,
-    ) -> Result<&Tensor> {
+    pub(super) fn upload_visibility(&mut self, visibility: &Tensor) -> Result<()> {
+        self.ports[1]
+            .write_bytes(0, visibility.try_as_host_bytes()?)
+            .context("upload paged visibility")
+    }
+
+    pub(super) fn read(&mut self, session: &mut InferenceSession, q: &Tensor) -> Result<&Tensor> {
         self.ports[0]
             .write_bytes(0, q.try_as_host_bytes()?)
             .context("upload paged queries")?;
-        self.ports[1]
-            .write_bytes(0, mask.try_as_host_bytes()?)
-            .context("upload paged visibility")?;
         // Only an explicit pre-submit decline can fall back. A failed launch
         // or download leaves no proof that these addresses are reusable.
         let previous = std::mem::replace(&mut self.phase, Phase::Failed);
