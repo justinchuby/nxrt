@@ -718,6 +718,11 @@ and coordinates and frame IDs from `prepare_inputs`. The graph returns
 post-normalized `last_hidden_state` and the pre-normalization
 `pre_norm_hidden_states` used by the visual tokenizer. It does not run
 the tokenizer head or support windowed encoder profiles.
+`import_ovis25_visual_tokenizer_checkpoint` takes those pre-normalization
+rows in processor order. Supply a whole number of `hidden_stride²` patch
+groups. The graph projects each group, applies affine LayerNorm and
+Float32 softmax over learned visual tokens, then appends four exact zero
+indicator lanes in the checkpoint dtype. It does not look up text embeddings.
 
 `import_llava_onevision15_vision_checkpoint` composes the full Rice-ViT
 vision tower from its Transformers parent. Feed Float32 flattened
