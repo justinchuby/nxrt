@@ -82,6 +82,7 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
                 query: *query,
                 mask: *mask,
                 options: KvAttentionOptions::default(),
+                scores: None,
                 output: *output,
             });
             continue;
@@ -109,6 +110,7 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             query: *query,
             mask: tail.first().copied().flatten(),
             options: KvAttentionOptions::default(),
+            scores: None,
             output: *output,
         });
     }

@@ -1675,7 +1675,7 @@ Concrete shapes must agree with all declared symbols.
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
 |`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Two Identity edges from that version|
-|`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional rank-four Boolean mask or FP32 additive bias. Fully masked rows yield zero. Y [B,Hq,U,Dv].|Attention on complete K,V with matching visibility, scale and softcap|
+|`KVAttention(Q,S,mask?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional rank-four Boolean mask or FP32 additive bias. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
 State defines what persists. Operators define what it means. EPs decide how to execute it.
@@ -1694,6 +1694,15 @@ views. The portable tensor fallback can export the full paged input, costing
 `4 × B × H × P × (D + Dv)` bytes before intermediate allocations. All readers
 of one version share its projected pair. Use `KVAttention` for standard
 attention so eligible graphs can run directly against pages.
+
+`attention_with_scores` selects the ONNX `qk_matmul_output_mode` stage.
+Mode 0 (default) returns scaled QKᵀ, 1 returns capped scores, 2 includes
+the mask and additive bias, and 3 returns softmax probabilities. A mode
+attribute requires a score output. The context is identical at all stages.
+For a learned zero-value sink, multiply the ordinary context by
+`sigmoid(logsumexp(masked_scores, -1) - sink_logit)` per head. The current
+fallback materializes `4 × B × Hq × U × L` score bytes when requested.
+Ordinary readers omit this output and keep the direct paged path when eligible.
 
 Batch, head counts, widths and query length must be positive. Masks
 are public inputs. Indexed banks and quantized caches use standard tensor

@@ -339,3 +339,39 @@ fn kv_read_is_a_pure_pair_projection() -> Result<()> {
     assert!(validate_native_schema(&bad).is_err());
     Ok(())
 }
+
+#[test]
+fn score_output_requires_a_valid_mode_and_matching_geometry() -> Result<()> {
+    use nxrt_ir::state::{KvScoreMode, validate_native_schema};
+    let mut g = builder();
+    let history = g.kv_state_input("past")?;
+    let q = row(&mut g, "q", 2)?;
+    let [ctx, scores] = history.attention_with_scores(
+        &mut g.ops(),
+        &q,
+        Default::default(),
+        None,
+        KvScoreMode::Masked,
+    )?;
+    g.output("context", &ctx)?;
+    g.output("scores", &scores)?;
+    let graph = g.finish()?;
+    let scores = graph.outputs()[1];
+    let node = graph.value(scores).producer().unwrap();
+    for invalid in [
+        nxrt_ir::Attribute::Int(-1),
+        nxrt_ir::Attribute::Int(4),
+        nxrt_ir::Attribute::Float(2.),
+    ] {
+        let mut bad = graph.clone();
+        bad.node_mut(node)
+            .attributes_mut()
+            .insert("qk_matmul_output_mode".into(), invalid);
+        assert!(validate_native_schema(&bad).is_err());
+    }
+    let mut bad = graph;
+    bad.value_mut(scores)
+        .set_shape(vec![1.into(), 1.into(), 2.into(), 4.into()]);
+    assert!(validate_native_schema(&bad).is_err());
+    Ok(())
+}

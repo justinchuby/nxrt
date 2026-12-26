@@ -490,16 +490,24 @@ projections, rotary transforms, residuals and output head. Only the attention
 step splits the projected rows into heads and issues `KVAppend` followed
 by `KVAttention` on the successor.
 
-The caller supplies a complete visibility mask. For example, after two
-cached rows, a two-token causal chunk sees `[1,1,1,0]` then `[1,1,1,1]`.
-Position IDs determine the embeddings and may skip indices. They do not
-control which cached rows are visible. Check `DenseDecoder::supports_history`
-before selecting this task. This checks attention policy only. At graph
-completion the IR must still prove projection axes back to public inputs.
-It can follow a shape-preserving FP16 or BF16 to FP32 cast of an immutable
-parameter or of selected embedding rows. All cast nodes remain executable.
-Windowed, position-ordered and score-modified
-attention require their explicit tensor semantics.
+For append-order causal chunks, omit the mask. Each reader derives its own
+frontier from the observed version. After two cached rows, a two-token chunk
+sees three keys then four. A sliding window clips that span without allocating
+a query-by-key mask. A shared Boolean padding row can further restrict keys.
+Position IDs used for embeddings may skip indices. Explicit position-ordered
+visibility still needs the tensor task.
+
+For a standalone reader, `attention` defaults to unrestricted visibility.
+Use `attention_with_options` to set causal alignment, a window, scale or
+softcap. Choose `attention_with_scores` only for consumers that need a full
+score tensor. For other formulas, `let [k, v] = next.read(&mut g.ops())?;`
+returns the observed version for ordinary tensor dataflow. See the
+[state operator contract](STATE_OPERATORS.md) for fallback costs.
+
+At graph completion the IR must still prove projection axes back to public
+inputs. It can follow a shape-preserving FP16 or BF16 to FP32 cast of an
+immutable parameter or of selected embedding rows. All cast nodes remain
+executable.
 
 ## Authoring a fixed bundle
 

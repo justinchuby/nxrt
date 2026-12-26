@@ -115,3 +115,73 @@ fn compare(dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
     assert_eq!(counts.exported_bytes(), if compact { 0 } else { 64 });
     Ok(())
 }
+
+#[test]
+fn requested_score_stage_survives_projection_without_present_outputs() -> anyhow::Result<()> {
+    use nxrt_ir::state::KvScoreMode;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(4)?));
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 4,
+        max_inline_bytes: 0,
+    });
+    let past = g.kv_state_input("kv_tensor_0")?;
+    let q = g.input(
+        "q",
+        DataType::Float32,
+        vec![1.into(), 1.into(), 2.into(), 2.into()],
+    )?;
+    let options = KvAttentionOptions {
+        visibility: KvVisibility {
+            causal: true,
+            ..Default::default()
+        },
+        scale: Some(0.5),
+        softcap: Some(1.),
+    };
+    let modes = [
+        KvScoreMode::Raw,
+        KvScoreMode::Capped,
+        KvScoreMode::Masked,
+        KvScoreMode::Probabilities,
+    ];
+    for (i, mode) in modes.into_iter().enumerate() {
+        let [y, scores] = past.attention_with_scores(&mut g.ops(), &q, options, None, mode)?;
+        g.output(&format!("y{i}"), &y)?;
+        g.output(&format!("s{i}"), &scores)?;
+    }
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    let mut s = session(graph, cpu()?, &owner)?;
+    assert!(s.row_provider().is_none());
+    let matrix = |values: &[f32]| Tensor::from_f32(&[1, 1, 2, 2], values);
+    let prior = s.initial(
+        "kv_tensor_0",
+        [matrix(&[2., 0., -2., 0.])?, matrix(&[1., 0., 0., 1.])?],
+    )?;
+    let query = matrix(&[1., 0., -1., 0.])?;
+    let out = s.invoke(&[("q", &query)], &[("kv_tensor_0", &prior)])?;
+    let cap = 1f32.tanh();
+    let a = 1. / (1. + (2. * cap).exp());
+    let probs = [1., 0., a, 1. - a];
+    let expected = [
+        [1., -1., -1., 1.],
+        [cap, -cap, -cap, cap],
+        [cap, f32::NEG_INFINITY, -cap, cap],
+        probs,
+    ];
+    for (i, stage) in expected.into_iter().enumerate() {
+        for (name, want) in [("y", probs), ("s", stage)] {
+            let tensor = out.tensor(&format!("{name}{i}"))?;
+            assert_eq!(tensor.shape, [1, 1, 2, 2]);
+            for (actual, expected) in tensor.to_vec_f32().into_iter().zip(want) {
+                assert!(
+                    actual == expected || (actual - expected).abs() < 1e-6,
+                    "{name}{i}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+    assert_eq!(counts.exported_bytes(), 32);
+    Ok(())
+}

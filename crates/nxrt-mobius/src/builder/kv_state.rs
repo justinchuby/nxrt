@@ -2,7 +2,7 @@
 //! version can never be passed to an ordinary tensor builder by accident.
 use super::*;
 use crate::state::rank4;
-use nxrt_ir::state::{DOMAIN, KvAttentionOptions, VERSION, kv_cache_type};
+use nxrt_ir::state::{DOMAIN, KvAttentionOptions, KvScoreMode, VERSION, kv_cache_type};
 
 /// A graph-local immutable KVCache version. Cloning the handle names the
 /// same SSA edge. Only an append defines a successor.
@@ -46,7 +46,12 @@ impl KvState {
         op.builder.require_kv_symbols(1)?;
         let k = rank4(op, key, "KVAppend key")?;
         let v = rank4(op, value, "KVAppend value")?;
-        let edge = op.emit_kv("KVAppend", &[&self.edge, key, value], None, None)?;
+        let [edge] = op.emit_kv(
+            "KVAppend",
+            &[&self.edge, key, value],
+            [None],
+            HashMap::new(),
+        )?;
         Ok(Self {
             edge,
             geometry: Arc::new([
@@ -63,25 +68,14 @@ impl KvState {
     /// This is a logical read. Tensor fallback can materialize the entire
     /// prefix on paged stores. Prefer `attention` for a standard reader.
     pub fn read(&self, op: &mut OpBuilder<'_>) -> Result<[Value; 2]> {
-        let state = op.builder.check(&self.edge)?;
-        op.require_kv_node("KVRead")?;
         let outputs = [3, 4].map(|width| {
-            let id = op.builder.auto_value();
             let shape = [0, 1, 2, width]
                 .map(|i| self.geometry[i].clone())
                 .into_iter()
                 .collect();
-            op.builder
-                .facts
-                .insert(id, NodeIo::typed(TypeInfo::new(DataType::Float32, shape)));
-            id
+            Some(TypeInfo::new(DataType::Float32, shape))
         });
-        let mut node =
-            Node::new(NodeId(0), "KVRead", vec![Some(state)], outputs.to_vec()).with_domain(DOMAIN);
-        node.version = Some(VERSION as i64);
-        node.name = op.next_node_name("KVRead");
-        op.builder.graph.insert_node(node);
-        Ok(outputs.map(|id| op.builder.handle(id)))
+        op.emit_kv("KVRead", &[&self.edge], outputs, HashMap::new())
     }
 
     /// Read exactly this version. An optional input restricts keys or adds a score bias.
@@ -103,6 +97,40 @@ impl KvState {
         options: KvAttentionOptions,
         mask: Option<&Value>,
     ) -> Result<Value> {
+        let (inputs, output) = self.attention_io(op, query, mask)?;
+        let [y] = op.emit_kv(
+            "KVAttention",
+            &inputs,
+            [Some(output)],
+            options.attributes().map_err(invalid)?,
+        )?;
+        Ok(y)
+    }
+
+    /// Also return [B,Hq,U,L] at one ONNX score stage. Only request this
+    /// when the graph consumes the matrix. It may force tensor execution.
+    pub fn attention_with_scores(
+        &self,
+        op: &mut OpBuilder<'_>,
+        query: &Value,
+        options: KvAttentionOptions,
+        mask: Option<&Value>,
+        mode: KvScoreMode,
+    ) -> Result<[Value; 2]> {
+        let (inputs, output) = self.attention_io(op, query, mask)?;
+        let mut scores = output.clone();
+        scores.shape[3] = self.geometry[2].clone();
+        let mut attrs = options.attributes().map_err(invalid)?;
+        attrs.insert("qk_matmul_output_mode".into(), Attribute::Int(mode as i64));
+        op.emit_kv("KVAttention", &inputs, [Some(output), Some(scores)], attrs)
+    }
+
+    fn attention_io<'a>(
+        &'a self,
+        op: &mut OpBuilder<'_>,
+        query: &'a Value,
+        mask: Option<&'a Value>,
+    ) -> Result<(Vec<&'a Value>, TypeInfo)> {
         let mut output = rank4(op, query, "KVAttention query")?;
         output.shape[3] = self.geometry[4].clone();
         let mut inputs = vec![query, &self.edge];
@@ -119,7 +147,7 @@ impl KvState {
             }
             inputs.push(mask);
         }
-        op.emit_kv("KVAttention", &inputs, Some(output), Some(options))
+        Ok((inputs, output))
     }
 }
 
@@ -133,36 +161,35 @@ impl OpBuilder<'_> {
         Ok(())
     }
 
-    fn emit_kv(
+    fn emit_kv<const N: usize>(
         &mut self,
         name: &str,
         inputs: &[&Value],
-        tensor: Option<TypeInfo>,
-        options: Option<KvAttentionOptions>,
-    ) -> Result<Value> {
+        outputs: [Option<TypeInfo>; N],
+        attrs: HashMap<String, Attribute>,
+    ) -> Result<[Value; N]> {
         let inputs = inputs
             .iter()
             .map(|v| self.builder.check(v).map(Some))
             .collect::<Result<Vec<_>>>()?;
         self.require_kv_node(name)?;
-        let attrs = options
-            .map(KvAttentionOptions::attributes)
-            .transpose()
-            .map_err(invalid)?;
-        let id = self.builder.auto_value();
-        let mut node = Node::new(NodeId(0), name, inputs, vec![id]).with_domain(DOMAIN);
-        node.attributes = attrs.unwrap_or_default();
-        if let Some(ty) = tensor {
-            self.builder.facts.insert(id, NodeIo::typed(ty));
-        } else {
-            self.builder
-                .graph
-                .value_mut(id)
-                .set_declared_type(Some(kv_cache_type()));
-        }
+        let ids = outputs.map(|tensor| {
+            let id = self.builder.auto_value();
+            if let Some(ty) = tensor {
+                self.builder.facts.insert(id, NodeIo::typed(ty));
+            } else {
+                self.builder
+                    .graph
+                    .value_mut(id)
+                    .set_declared_type(Some(kv_cache_type()));
+            }
+            id
+        });
+        let mut node = Node::new(NodeId(0), name, inputs, ids.to_vec()).with_domain(DOMAIN);
+        node.attributes = attrs;
         node.version = Some(VERSION as i64);
         node.name = self.next_node_name(name);
         self.builder.graph.insert_node(node);
-        Ok(self.builder.handle(id))
+        Ok(ids.map(|id| self.builder.handle(id)))
     }
 }
