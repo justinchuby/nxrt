@@ -443,23 +443,32 @@ fn attention_past_present_is_one_append_and_one_read_only_when_equivalent() -> R
         .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
     assert!(recognize_kv(&graph, &[binding]).is_none());
     graph.node_mut(id).attributes_mut().remove("is_causal");
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+    let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+    let binding = feedback(&loaded);
+    let mut plain = session(graph);
     let mut s = InferenceSession::builder()
         .device(DevicePreference::Cpu)
-        .build_kv_graph(graph, Arc::new(WeightStore::new()), &[binding])
+        .build_kv_graph(loaded, Arc::new(WeightStore::new()), &[binding])
         .unwrap();
     assert!(
         matches!(s.plan().operations(),[KvOp::Import{..},KvOp::Update{write:KvWrite::Append,next,..},KvOp::Attention{state,..}] if next==state)
     );
     let input = |data: &[f32]| Tensor::from_f32(&[1, 1, data.len(), 1], data).unwrap();
-    let out = s
-        .run(&[
-            ("in_a", &input(&[1.])),
-            ("in_b", &input(&[5.])),
-            ("q", &input(&[0., 0.])),
-            ("k", &input(&[2., 3.])),
-            ("v", &input(&[7., 9.])),
-        ])
-        .unwrap();
+    let feeds = [
+        ("in_a", &input(&[1.])),
+        ("in_b", &input(&[5.])),
+        ("q", &input(&[0., 0.])),
+        ("k", &input(&[2., 3.])),
+        ("v", &input(&[7., 9.])),
+    ];
+    let out = s.run(&feeds).unwrap();
+    let expected = plain.run(&feeds).unwrap();
+    assert_eq!(out.len(), 3);
+    for (a, b) in out.iter().zip(&expected) {
+        assert_eq!(a.shape, b.shape);
+        assert_eq!(a.as_bytes(), b.as_bytes());
+    }
     assert_eq!(out[1].to_vec_f32(), [1., 2., 3.]);
     assert_eq!(out[2].to_vec_f32(), [5., 7., 9.]);
     for y in out[0].to_vec_f32() {
@@ -680,5 +689,126 @@ fn feedback_proves_every_append_even_without_an_attention_reader() -> Result<()>
             .insert("axis".into(), nxrt_ir::Attribute::Int(1));
         assert!(recognize_kv(&graph, &feedback).is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn decoder_can_borrow_encoder_kv_and_update_its_own_pair() -> Result<()> {
+    use nxrt_ir::state::{KvBinding, KvOp, KvRowRegion, recognize_kv};
+    let mut g = builder();
+    let past = g.symbol("past")?;
+    let cache = g.kv_input("decoder", 0, spec(), past)?;
+    let n = g.symbol("source")?;
+    let bank = vec![1.into(), 1.into(), n, 1.into()];
+    let key = g.input("a", DataType::Float32, bank.clone())?;
+    let value = g.input("b", DataType::Float32, bank)?;
+    let q = g.input("query", DataType::Float32, vec![1.into(); 4])?;
+    let row = g.input("row", DataType::Float32, vec![1.into(); 4])?;
+    let mut op = g.ops();
+    let encoder = op.read_only_kv(&key, &value)?;
+    let context = op.kv_cross_attention(&q, &encoder, None)?;
+    let extra = op.add(&value, &value)?;
+    let child = op.kv_append(&cache, &q, &row)?;
+    let y = op.kv_attention(&q, &child, None)?;
+    g.output("context", &context)?;
+    g.output("extra", &extra)?;
+    g.output("y", &y)?;
+    g.kv_output(&cache, &child)?;
+    let graph = g.finish_component()?.into_parts().0;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+    let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+    let writer = feedback(&loaded);
+    let reader = KvBinding {
+        past: loaded.inputs()[2..4].try_into().unwrap(),
+        present: None,
+        capacity: NonZeroUsize::new(2).unwrap(),
+    };
+    assert!(KvRowRegion::probe(&loaded, writer).is_none());
+    for bindings in [[reader, writer], [writer, reader]] {
+        let plan = recognize_kv(&loaded, &bindings).unwrap();
+        assert_eq!(plan.operations().len(), 5);
+        assert_eq!(
+            plan.operations()
+                .iter()
+                .filter(|op| matches!(op, KvOp::Update { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            plan.validate_feedback(&[("a", "context"), ("b", "extra")])
+                .is_err()
+        );
+    }
+    let mut guarded = InferenceSession::builder()
+        .device(DevicePreference::Cpu)
+        .build_kv_graph(loaded, Arc::new(WeightStore::new()), &[reader, writer])
+        .unwrap();
+    let mut plain = session(graph);
+    let data = |xs: &[f32]| Tensor::from_f32(&[1, 1, xs.len(), 1], xs).unwrap();
+    let mut past = [data(&[]), data(&[])];
+    for (step, expected) in [(2., 2.), (8., 5.)] {
+        for len in [0, 3, 2] {
+            let feeds = [
+                ("past_key_values.0.key", &past[0]),
+                ("past_key_values.0.value", &past[1]),
+                ("a", &data(&[0.; 3][..len])),
+                ("b", &data(&[3., 9., 6.][..len])),
+                ("query", &data(&[0.])),
+                ("row", &data(&[step])),
+            ];
+            if len != 2 {
+                assert!(guarded.run(&feeds).is_err());
+                continue;
+            }
+            let outputs = guarded.run(&feeds).unwrap();
+            let control = plain.run(&feeds).unwrap();
+            assert_eq!(outputs.len(), 5);
+            for (a, b) in outputs.iter().zip(&control) {
+                assert_eq!(a.shape, b.shape);
+                assert_eq!(a.as_bytes(), b.as_bytes());
+            }
+            assert_eq!(outputs[0].to_vec_f32(), [6.]);
+            assert_eq!(outputs[1].to_vec_f32(), [6., 18.]);
+            assert_eq!(outputs[2].to_vec_f32(), [expected]);
+            past = [outputs[3].clone(), outputs[4].clone()];
+        }
+    }
+    assert_eq!(past[1].to_vec_f32(), [2., 8.]);
+    Ok(())
+}
+
+#[test]
+fn read_only_proof_never_skips_a_cast_or_an_append() -> Result<()> {
+    use nxrt_ir::state::{KvBinding, recognize_kv};
+    let graph = branch_graph(true)?;
+    assert!(
+        recognize_kv(
+            &graph,
+            &[KvBinding {
+                present: None,
+                ..feedback(&graph)
+            }]
+        )
+        .is_none()
+    );
+
+    let mut g = builder();
+    let mut port = |name| g.input(name, DataType::Float32, vec![1.into(); 4]);
+    let key = port("k")?;
+    let value = port("v")?;
+    let q = port("q")?;
+    let mut op = g.ops();
+    let narrow = op.cast(&key, DataType::Float16)?;
+    let rounded = op.cast(&narrow, DataType::Float32)?;
+    let bank = op.read_only_kv(&rounded, &value)?;
+    let y = op.kv_cross_attention(&q, &bank, None)?;
+    g.output("y", &y)?;
+    let graph = g.finish()?;
+    let binding = KvBinding {
+        past: graph.inputs()[..2].try_into().unwrap(),
+        present: None,
+        capacity: NonZeroUsize::MIN,
+    };
+    assert!(recognize_kv(&graph, &[binding]).is_none());
     Ok(())
 }
