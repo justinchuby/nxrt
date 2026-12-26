@@ -817,6 +817,9 @@ Use `import_sam3_video_associator` to compare accepted detections with
 existing tracks on a common mask raster. It keeps prompt groups separate
 and returns new detections, unmatched and empty tracks, and candidates
 for reconditioning. It does not allocate tracks or publish state.
+`import_sam3_video_update_planner` uses those candidates to plan new
+object IDs under the configured capacity and select a mask source for
+periodic reconditioning. The caller owns track lifecycle and state commits.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
