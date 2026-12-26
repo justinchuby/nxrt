@@ -386,30 +386,34 @@ fn opaque_program_rejects_equal_foreign_ids_and_never_publishes_itself() -> anyh
 
 #[derive(Clone)]
 struct Pause {
-    started: std::sync::mpsc::Sender<()>,
-    released: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    started: std::sync::mpsc::Sender<usize>,
+    released: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<EpResult<()>>>>,
 }
 impl StateKernel<KvRowRegion> for Pause {
     fn run(&self, call: &mut KvRowDispatch<'_>) -> EpResult<Vec<Vec<f32>>> {
         let view = call.acquire()?;
-        self.started.send(()).unwrap();
-        self.released
+        self.started
+            .send(view.value(0, 0)?.as_ptr().addr())
+            .unwrap();
+        let result = self
+            .released
             .lock()
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap();
         assert_eq!(view.value(0, 0)?, [3., 4.]);
+        result?;
         Ok(vec![vec![3., 4., 3., 4.]; 2])
     }
 }
 
-#[test]
-fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> anyhow::Result<()> {
-    use nxrt_engine::native_decode::{PagedChunk, PagedKvStore, PagedStoreBusy};
-    use nxrt_session::state::{StateConflict, WriteOutcome};
-    let g = fixture()?;
-    let proof = || KvRowRegion::probe(&g, fixture_binding(&g, 16)).unwrap();
-    let cpu = CpuExecutionProvider::new()?;
+struct PausedProvider {
+    ep: Mock,
+    row: std::sync::mpsc::Receiver<usize>,
+    release: std::sync::mpsc::Sender<EpResult<()>>,
+}
+
+fn paused_provider() -> anyhow::Result<PausedProvider> {
     let (started, rx) = std::sync::mpsc::channel();
     let (tx, released) = std::sync::mpsc::channel();
     let ep = Mock {
@@ -421,6 +425,25 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
             released: Arc::new(std::sync::Mutex::new(released)),
         }),
     };
+    Ok(PausedProvider {
+        ep,
+        row: rx,
+        release: tx,
+    })
+}
+
+#[test]
+fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> anyhow::Result<()> {
+    use nxrt_engine::native_decode::{PagedChunk, PagedKvStore, PagedStoreBusy};
+    use nxrt_session::state::{StateConflict, WriteOutcome};
+    let g = fixture()?;
+    let proof = || KvRowRegion::probe(&g, fixture_binding(&g, 16)).unwrap();
+    let cpu = CpuExecutionProvider::new()?;
+    let PausedProvider {
+        ep,
+        row: rx,
+        release: tx,
+    } = paused_provider()?;
     let store = PagedKvStore::new(PagedKvCache::new_with_tensor_config(
         PageTensorConfig {
             num_layers: 1,
@@ -460,7 +483,7 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
             .err()
             .unwrap();
         assert!(overlapping.is::<PagedStoreBusy>());
-        tx.send(())?;
+        tx.send(Ok(())).unwrap();
         let err = active.join().unwrap().err().unwrap();
         assert_eq!(
             err.downcast_ref::<StateConflict>(),
@@ -501,9 +524,9 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
         rx.recv_timeout(std::time::Duration::from_secs(10))?;
         assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
         let retry = head.reserve(&base)?;
-        tx.send(())?;
+        tx.send(Ok(())).unwrap();
         rx.recv_timeout(std::time::Duration::from_secs(10))?;
-        tx.send(())?;
+        tx.send(Ok(())).unwrap();
         let mut outcomes = active.join().unwrap()?.into_iter();
         let cancelled = outcomes.next().unwrap();
         assert_eq!(cancelled.base, base);
@@ -594,21 +617,7 @@ fn a_borrow_requires_one_acquisition_and_cannot_stage_a_write() -> anyhow::Resul
             panic!("a borrowed region attempted to append")
         }
     }
-    let mut g = GraphBuilder::new(Limits {
-        max_nodes: 2,
-        max_inline_bytes: 0,
-    });
-    let bank = g.kv_state_input("bank")?;
-    let q = g.input(
-        "q",
-        DataType::Float32,
-        vec![1.into(), 2.into(), 1.into(), 2.into()],
-    )?;
-    for name in ["a", "b"] {
-        let y = bank.attention(&mut g.ops(), &q, None)?;
-        g.output(name, &y)?;
-    }
-    let graph = g.finish()?;
+    let graph = reader_graph()?;
     let proof = || {
         KvRowRegion::native(
             &graph,
@@ -654,5 +663,102 @@ fn a_borrow_requires_one_acquisition_and_cannot_stage_a_write() -> anyhow::Resul
             .unwrap_err();
         assert!(error.to_string().contains("one history borrow"), "{error}");
     }
+    Ok(())
+}
+
+fn reader_graph() -> anyhow::Result<nxrt_ir::Graph> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let bank = g.kv_state_input("bank")?;
+    let q = g.input(
+        "q",
+        DataType::Float32,
+        vec![1.into(), 2.into(), 1.into(), 2.into()],
+    )?;
+    for name in ["a", "b"] {
+        let y = bank.attention(&mut g.ops(), &q, None)?;
+        g.output(name, &y)?;
+    }
+    Ok(g.finish()?)
+}
+
+#[test]
+fn sessions_share_pages_until_the_last_reader_returns() -> anyhow::Result<()> {
+    use nxrt_engine::native_decode::{PagedKvStore, PagedStoreBusy};
+    use nxrt_session::{
+        ExecutionProviderOrder,
+        state::{InvocationSession, KvOwner},
+    };
+    use std::time::Duration;
+    let store = PagedKvStore::new(PagedKvCache::new_with_tensor_config(
+        PageTensorConfig {
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            page_size: 4,
+            dtype: KvDType::F32,
+        },
+        2,
+    ))?;
+    let owner = KvOwner::with_store(2.try_into()?, Arc::new(store.clone()));
+    let open = |ep: Arc<dyn ExecutionProvider>| -> anyhow::Result<_> {
+        Ok(InvocationSession::new(
+            reader_graph()?,
+            Arc::new(nxrt_loader::WeightStore::new()),
+            ExecutionProviderOrder::new(ep),
+            &[("bank", owner.clone())],
+        )?)
+    };
+    let mut cpu = open(Arc::new(CpuExecutionProvider::new()?))?;
+    let seed = |s: &InvocationSession| -> anyhow::Result<_> {
+        Ok(s.initial(
+            "bank",
+            [
+                Tensor::from_f32(&[1, 1, 1, 2], &[1., 2.])?,
+                Tensor::from_f32(&[1, 1, 1, 2], &[3., 4.])?,
+            ],
+        )?)
+    };
+    let bank = seed(&cpu)?;
+    let unrelated = seed(&cpu)?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+    let read = |s: &mut InvocationSession| -> anyhow::Result<()> {
+        let result = s.invoke(&[("q", &q)], &[("bank", &bank)])?;
+        assert_eq!(result.tensor("a")?.to_vec_f32(), [3., 4., 3., 4.]);
+        Ok(())
+    };
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let a = paused_provider()?;
+        let b = paused_provider()?;
+        let first = scope.spawn(|| read(&mut open(Arc::new(a.ep))?));
+        let row = a.row.recv_timeout(Duration::from_secs(5))?;
+        let second = scope.spawn(|| read(&mut open(Arc::new(b.ep))?));
+        // Both EPs hold a live slice into the same committed page.
+        assert_eq!(row, b.row.recv_timeout(Duration::from_secs(5))?);
+        drop(unrelated);
+        assert_eq!(store.live_page_counts()?, (2, 0));
+        assert!(store.start().err().unwrap().is::<PagedStoreBusy>());
+        assert_eq!(bank.export()?[1].to_vec_f32(), [3., 4.]);
+        read(&mut cpu)?;
+        a.release
+            .send(Err(EpError::KernelFailed("injected read failure".into())))
+            .unwrap();
+        let error = first.join().unwrap().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("injected read failure"),
+            "{error:#}"
+        );
+        assert_eq!(store.live_page_counts()?, (2, 0));
+        assert!(store.start().err().unwrap().is::<PagedStoreBusy>());
+        b.release.send(Ok(())).unwrap();
+        second.join().unwrap()?;
+        Ok(())
+    })?;
+    assert_eq!(store.live_page_counts()?, (1, 0));
+    let reused = seed(&cpu)?;
+    drop((reused, bank));
+    assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }

@@ -49,7 +49,7 @@ impl PagedKvStore {
     /// Programs follow physical KV layer order, one per exported pair.
     /// Several attention readers of one pair belong to the same program.
     pub fn bind_layers(&self, programs: Vec<StateProgram<KvRowRegion>>) -> Result<PagedLayers> {
-        let layers = geometries(self.borrow()?.cache())?.len();
+        let layers = geometries(self.read()?.cache())?.len();
         ensure!(
             programs.len() == layers,
             "paged store has {layers} layers but got {} programs, bind one per exported KV pair in order",
@@ -108,7 +108,7 @@ impl PagedLayers {
             .rows()
             .checked_add(inputs.len())
             .context("paged stack length overflow, reduce the chunk")?;
-        let mut loan = self.store.borrow()?;
+        let mut loan = self.store.write()?;
         let cache = loan.cache();
         cache.validate_attention_cut(base.history.sequence, base.rows(), 0, 0)?;
         let candidate = Candidate::fork(cache, base.history.sequence, base.rows())?;

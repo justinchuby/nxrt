@@ -163,7 +163,7 @@ impl PagedKvStore {
         mut allocate: impl FnMut(DataType, Vec<usize>) -> Result<Tensor>,
     ) -> Result<PagedReplica> {
         let (size, layers) = {
-            let mut loan = self.borrow()?;
+            let loan = self.read()?;
             let table = &loan.cache().page_table;
             (table.page_size, table.layer_configs.clone())
         };
@@ -221,7 +221,7 @@ impl PagedReplica {
     pub fn bind(&mut self, inputs: &[ReplicaInput<'_>]) -> Result<ReplicaView<'_>> {
         let layout = self.layout;
         let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
-        let mut loan = store.borrow()?;
+        let loan = store.read()?;
         let cache = loan.cache();
         let plan = index_plan(&store, cache, layout, inputs)?;
         let placement = Placement::build(cache, &plan, layout, self.resident.as_deref())?;
