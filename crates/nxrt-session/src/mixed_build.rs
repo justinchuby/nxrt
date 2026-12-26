@@ -310,26 +310,34 @@ fn plan_ordered_with_host_compiler_forks(
     let Some(first) = regions.first() else {
         return Ok(None);
     };
-    if regions.iter().all(|region| region.ep == first.ep) {
-        return Ok(None);
-    }
-    let mut candidates = providers.to_vec();
     let mut forks = Vec::new();
-    for (candidate, fork) in candidates.iter_mut().zip(prepared) {
-        if let Some(fork) = fork.into_inner()
-            && regions.iter().any(|region| region.ep == fork.ep)
-        {
-            forks.push(HostCompilerFork {
-                ep: fork.ep,
-                registration: Arc::downgrade(&candidate.provider),
-                compiler: Arc::clone(&fork.provider),
-            });
-            *candidate = fork;
+    let mut candidates = std::borrow::Cow::Borrowed(providers);
+    if prepared.iter().any(|slot| slot.get().is_some()) {
+        if regions.iter().all(|region| region.ep == first.ep) {
+            return Ok(None);
         }
-    }
-    if forks.is_empty() {
+        for (candidate, fork) in candidates.to_mut().iter_mut().zip(prepared) {
+            if let Some(fork) = fork.into_inner()
+                && regions.iter().any(|region| region.ep == fork.ep)
+            {
+                forks.push(HostCompilerFork {
+                    ep: fork.ep,
+                    registration: Arc::downgrade(&candidate.provider),
+                    compiler: Arc::clone(&fork.provider),
+                });
+                *candidate = fork;
+            }
+        }
+        if forks.is_empty() {
+            return Ok(None);
+        }
+    } else if live_functions {
+        // Without a participating fork this cohort is not eligible for
+        // ordinary live-function discovery.
         return Ok(None);
     }
+    // Before reaching the first fork, discovery uses the same installed
+    // providers and retained regions as the ordinary ordered pass.
     match bind_discovered_host_cover(
         graph,
         regions,
