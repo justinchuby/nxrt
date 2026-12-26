@@ -1578,6 +1578,7 @@ mod tests {
 
     #[test]
     fn execution_keepalive_waits_for_both_streams_before_last_handle_drop() {
+        let _serial = capture_gate::serialized();
         let _section = capture_gate::synchronizing_section();
         let (queue, compute, copy) = manual_queue(1);
         let drops = Arc::new(AtomicUsize::new(0));
@@ -1603,6 +1604,7 @@ mod tests {
 
     #[test]
     fn execution_keepalive_defers_capture_and_can_enqueue_late_child_retirement() {
+        let _serial = capture_gate::serialized();
         #[derive(Debug)]
         struct Handles {
             queue: Arc<CudaDeferredReleaseQueue>,
@@ -1665,6 +1667,7 @@ mod tests {
 
     #[test]
     fn execution_keepalive_deferred_by_capture_rechecks_device_loss() {
+        let _serial = capture_gate::serialized();
         let (queue, compute, copy) = manual_queue(1);
         compute.store(true, Ordering::Release);
         copy.store(true, Ordering::Release);

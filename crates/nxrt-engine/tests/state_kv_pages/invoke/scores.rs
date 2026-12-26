@@ -368,7 +368,10 @@ fn compare_linear(axes: Option<[usize; 2]>) -> anyhow::Result<()> {
         assert_eq!(region.mask_inputs(), 1);
         assert_eq!(
             region.reader_options().next().unwrap().score,
-            Some(KvScoreKind::MaskedLinear)
+            Some(KvScoreKind::Linear {
+                masked: true,
+                shared_heads: false
+            })
         );
         // A finite value still contributes softmax mass. The source
         // annotation and the rest of the recipe remain unchanged.

@@ -157,14 +157,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                                 return false;
                             }
                             let key = i32::from_le_bytes(positions[i]);
-                            key <= query
-                                && match rule {
-                                    KvPositionRule::Prefix { prefix, width } => {
-                                        i64::from(key) < prefix
-                                            || i64::from(query.abs_diff(key)) < width
-                                    }
-                                    _ => true,
-                                }
+                            rule.allows(query, key)
                         });
                         read.attend(visible, bias, &mut scores)?;
                         continue;

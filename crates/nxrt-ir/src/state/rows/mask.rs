@@ -73,9 +73,7 @@ pub enum KvScoreKind {
     /// FP32 terms after capping, with the same head broadcast contract.
     Additive { shared_heads: bool },
     /// Chronological key index times the query head's slope after capping.
-    Linear,
-    /// Linear bias restricted by a broadcast Boolean visibility operand.
-    MaskedLinear,
+    Linear { masked: bool, shared_heads: bool },
     /// Chronological keys in the trailing query's own chunk.
     SameChunk { size: NonZeroUsize },
     /// Same-chunk membership intersected with Boolean visibility.
@@ -87,6 +85,7 @@ pub enum KvScoreKind {
     Positions {
         rule: KvPositionRule<()>,
         masked: bool,
+        shared_heads: bool,
     },
 }
 
@@ -100,6 +99,17 @@ pub enum KvPositionRule<S> {
 }
 
 impl<S> KvPositionRule<S> {
+    /// Compare actual coordinates, independently of their chronological order.
+    pub fn allows(&self, query: i32, key: i32) -> bool {
+        key <= query
+            && match *self {
+                Self::Prefix { prefix, width } => {
+                    i64::from(key) < prefix || i64::from(query.abs_diff(key)) < width
+                }
+                Self::Causal | Self::Distance(_) => true,
+            }
+    }
+
     pub(super) fn map<'a, T>(&'a self, f: impl FnOnce(&'a S) -> T) -> KvPositionRule<T> {
         match self {
             Self::Causal => KvPositionRule::Causal,
@@ -134,10 +144,7 @@ pub enum KvScore<'a> {
 
 pub(super) enum RowTerm {
     Linear(Box<[f32]>),
-    SameChunk {
-        size: NonZeroUsize,
-        shared_heads: bool,
-    },
+    SameChunk(NonZeroUsize),
     Positions {
         name: String,
         rule: KvPositionRule<Box<[f32]>>,
@@ -153,6 +160,7 @@ pub(super) enum ScoreSource {
     Rule {
         term: RowTerm,
         visible: Option<String>,
+        shared_heads: bool,
     },
 }
 
@@ -161,26 +169,37 @@ impl ScoreSource {
         match self {
             Self::Plain => None,
             Self::Mask { kind, .. } => Some(*kind),
-            Self::Rule { term, visible } => Some(match (term, visible.is_some()) {
-                (RowTerm::Positions { rule, .. }, masked) => KvScoreKind::Positions {
-                    rule: rule.map(|_| ()),
-                    masked,
-                },
-                (RowTerm::Linear(_), false) => KvScoreKind::Linear,
-                (RowTerm::Linear(_), true) => KvScoreKind::MaskedLinear,
-                (RowTerm::SameChunk { size, .. }, false) => KvScoreKind::SameChunk { size: *size },
-                (RowTerm::SameChunk { size, shared_heads }, true) => KvScoreKind::MaskedChunk {
-                    size: *size,
-                    shared_heads: *shared_heads,
-                },
-            }),
+            Self::Rule {
+                term,
+                visible,
+                shared_heads,
+            } => {
+                let shared_heads = *shared_heads;
+                let masked = visible.is_some();
+                Some(match term {
+                    RowTerm::Positions { rule, .. } => KvScoreKind::Positions {
+                        rule: rule.map(|_| ()),
+                        masked,
+                        shared_heads,
+                    },
+                    RowTerm::Linear(_) => KvScoreKind::Linear {
+                        masked,
+                        shared_heads,
+                    },
+                    RowTerm::SameChunk(size) if masked => KvScoreKind::MaskedChunk {
+                        size: *size,
+                        shared_heads,
+                    },
+                    RowTerm::SameChunk(size) => KvScoreKind::SameChunk { size: *size },
+                })
+            }
         }
     }
 
     pub(super) fn uses(&self, input: &str) -> bool {
         match self {
             Self::Mask { name, .. } => name == input,
-            Self::Rule { term, visible } => {
+            Self::Rule { term, visible, .. } => {
                 visible.as_deref() == Some(input)
                     || matches!(term, RowTerm::Positions { name, .. } if name == input)
             }
@@ -220,13 +239,7 @@ impl ScoreSource {
             None => None,
         };
         let term = match rule.term {
-            projection::ScoreTerm::SameChunk(size) => RowTerm::SameChunk {
-                size: size.try_into().ok()?,
-                shared_heads: match rule.visible {
-                    Some(id) => g.value(id).tensor_shape()?.get(1)?.as_static() == Some(1),
-                    None => true,
-                },
-            },
+            projection::ScoreTerm::SameChunk(size) => RowTerm::SameChunk(size.try_into().ok()?),
             projection::ScoreTerm::Positions(keys, rule) => {
                 if !inputs.contains(&keys) {
                     return None;
@@ -246,7 +259,24 @@ impl ScoreSource {
             }
             projection::ScoreTerm::Linear(scale) => RowTerm::Linear(slopes(g, scale, heads)?),
         };
-        Some(Self::Rule { term, visible })
+        // A singleton slope may still be restricted by per-head holes.
+        // Symbolic head axes cannot be specialized from one invocation.
+        let shared_heads = match rule.visible {
+            Some(id) => g.value(id).tensor_shape()?.get(1)?.as_static() == Some(1),
+            None => true,
+        } && match &term {
+            RowTerm::Linear(slopes)
+            | RowTerm::Positions {
+                rule: KvPositionRule::Distance(slopes),
+                ..
+            } => slopes.len() == 1,
+            _ => true,
+        };
+        Some(Self::Rule {
+            term,
+            visible,
+            shared_heads,
+        })
     }
 }
 

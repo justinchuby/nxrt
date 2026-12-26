@@ -437,6 +437,7 @@ impl ExecutionResources {
     }
 }
 
+#[cfg(feature = "ort-bridge")]
 /// Only slots without resident or externally supplied destination storage
 /// may obtain a new allocation during synchronous Compute.
 #[derive(Clone, Copy)]
@@ -449,6 +450,7 @@ pub(crate) struct HostOutputProvider<'a> {
 /// retaining the same outer resource envelope; this context has no issuer.
 #[derive(Clone, Copy)]
 pub struct KernelExecutionContext<'a> {
+    #[cfg(feature = "ort-bridge")]
     pub(crate) output_provider: Option<HostOutputProvider<'a>>,
     workspace: Option<WorkspaceView>,
     resources: Option<&'a ExecutionResources>,
@@ -461,9 +463,11 @@ impl<'a> KernelExecutionContext<'a> {
         Self {
             workspace,
             resources,
+            #[cfg(feature = "ort-bridge")]
             output_provider: None,
         }
     }
+    #[cfg(feature = "ort-bridge")]
     /// Allow a synchronous Host kernel to allocate its dynamic outputs
     /// directly from the executor's provider.
     pub fn with_output_provider(

@@ -13,11 +13,9 @@ crate-type = ["cdylib", "rlib"]
 [features]
 bundle-runtime = []
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.9", default-features = false }
 nxrt-ir = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 nxrt-ep-plugin.workspace = true
 nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
 nxrt-memory-api = { workspace = true }
