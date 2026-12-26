@@ -184,6 +184,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     crate::minimax_m3_projector::REGISTRATION,
     crate::mistral_large4_projector::REGISTRATION,
     crate::mistral_large4_indexer::REGISTRATION,
+    crate::cohere_asr_v2::REGISTRATION,
     crate::vision::step3p7_projector::REGISTRATION,
     crate::vision::exaone45::REGISTRATION,
     crate::vision::qianfan_projector::REGISTRATION,
