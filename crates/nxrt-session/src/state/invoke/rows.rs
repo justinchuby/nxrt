@@ -6,6 +6,7 @@ use crate::state::region::Offer;
 use compute::TensorStage;
 use nxrt_ir::state::{BoundKvRows, KvRowOperand, KvRowWiring};
 use smallvec::SmallVec;
+use std::num::NonZeroUsize;
 
 pub(super) struct Rows {
     pub(super) plan: Arc<KvPlan>,
@@ -13,6 +14,7 @@ pub(super) struct Rows {
     replacements: HashMap<ValueId, Vec<KvRowOperand>>,
     waves: Vec<Wave>,
     consumers: Option<TensorStage>,
+    chunks: bool,
 }
 
 struct Wave {
@@ -55,6 +57,7 @@ impl Group {
         feeds: &HashMap<&str, Option<&'a Tensor>>,
         states: &'a HashMap<ValueId, &StateValue>,
         projected: &'a HashMap<ValueId, Tensor>,
+        count: NonZeroUsize,
     ) -> Result<Operands<'a>> {
         let past = states[&self.wiring.history];
         let history = past.history()?;
@@ -77,7 +80,7 @@ impl Group {
         for (name, id) in &self.wiring.projections {
             let row = &projected[id];
             let shape = region
-                .operand_shape(name, history)
+                .operand_shape(name, history, count)
                 .expect("validated projection");
             if row.dtype != DataType::Float32 || row.shape != shape {
                 return Err(rejected(format!(
@@ -95,15 +98,13 @@ impl Group {
         })
     }
 
-    fn bind<'a>(&'a self, args: &'a Operands<'_>) -> Result<BoundKvRows<'a>> {
+    fn bind<'a>(&'a self, args: &'a Operands<'_>, count: NonZeroUsize) -> Result<BoundKvRows<'a>> {
         let h = args.history;
         self.program
             .region()
-            .bind(
-                h.length,
-                h.heads,
-                h.key_width,
-                h.value_width,
+            .bind_chunk(
+                h,
+                count,
                 KvRowInputs {
                     rows: &args.rows,
                     masks: &args.masks,
@@ -127,16 +128,31 @@ impl Rows {
         outputs: &[InvocationPort],
         providers: &ExecutionProviderOrder,
         weights: &Arc<WeightStore>,
+        stores_support_chunks: bool,
     ) -> Result<Option<Self>> {
         let Some(partition) = graph.partition_kv_rows() else {
             return Ok(None);
         };
         let (regions, wirings): (Vec<_>, Vec<_>) = partition.regions.into_iter().unzip();
-        let order = std::iter::once(&providers.primary)
-            .chain(&providers.additional)
-            .map(|p| p.as_ref())
-            .collect::<Vec<_>>();
-        let Some(offer) = Offer::probe(&regions, &order).program else {
+        // One whole-graph choice. Incompatible fixed extents cannot
+        // share a direct call, even if every individual stage is legal.
+        let mut required = None;
+        for n in regions.iter().filter_map(KvRowRegion::required_rows) {
+            if *required.get_or_insert(n) != n {
+                return Ok(None);
+            }
+        }
+        let needs_chunks = required.is_some_and(|n| n.get() > 1);
+        let mut order = std::iter::once(&providers.primary).chain(&providers.additional);
+        let Some((offer, chunks)) = order.find_map(|provider| {
+            let ep = provider.as_ref();
+            let chunks = stores_support_chunks && regions.iter().all(|r| ep.supports_kv_chunks(r));
+            if needs_chunks && !chunks {
+                return None;
+            }
+            let offer = Offer::probe_one(&regions, ep, ep.kv_row_compiler()).ok()?;
+            Some((offer, chunks))
+        }) else {
             return Ok(None);
         };
         let output_index = outputs
@@ -178,6 +194,7 @@ impl Rows {
             replacements: partition.replacements,
             waves,
             consumers,
+            chunks,
         }))
     }
 
@@ -195,6 +212,10 @@ impl Rows {
             .any(|g| g.program.region().dynamic_rows())
     }
 
+    pub(super) fn direct_count(&self, rows: Option<NonZeroUsize>) -> Option<NonZeroUsize> {
+        rows.filter(|n| n.get() == 1 || self.chunks)
+    }
+
     pub(super) fn invoke(
         &mut self,
         outputs: &[InvocationPort],
@@ -202,6 +223,7 @@ impl Rows {
         states: &HashMap<ValueId, &StateValue>,
         expected: &HashMap<ValueId, KvHistory>,
         selected: Option<&HashSet<ValueId>>,
+        count: NonZeroUsize,
     ) -> Result<InvocationOutputs> {
         let mut computed = HashMap::new();
         let mut result = InvocationOutputs::default();
@@ -215,12 +237,12 @@ impl Rows {
             let groups = &self.groups[wave.regions.clone()];
             let args = groups
                 .iter()
-                .map(|g| g.prepare(feeds, states, &computed))
+                .map(|g| g.prepare(feeds, states, &computed, count))
                 .collect::<Result<SmallVec<[_; 1]>>>()?;
             let ready = groups
                 .iter()
                 .zip(&args)
-                .map(|(g, args)| Ok((g, args.past, g.bind(args)?)))
+                .map(|(g, args)| Ok((g, args.past, g.bind(args, count)?)))
                 .collect::<Result<SmallVec<[_; 1]>>>()?;
             let mut pending = SmallVec::<[(_, _); 2]>::new();
             for (group, past, bound) in ready {
@@ -234,7 +256,12 @@ impl Rows {
                     let index = group.successor_port.expect("proven append output");
                     result.states.insert(outputs[index].name.clone(), next);
                 }
-                let shape = [1, bound.region().query_heads(), 1, bound.value_width()];
+                let shape = [
+                    1,
+                    bound.region().query_heads(),
+                    count.get(),
+                    bound.value_width(),
+                ];
                 for ((&id, port), data) in wiring
                     .contexts
                     .iter()

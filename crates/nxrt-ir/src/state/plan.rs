@@ -2,15 +2,15 @@ mod indices;
 
 use super::*;
 use indices::IndexPort;
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc};
 
 /// Geometry resolved from a single binding of the source plan.
 #[derive(Debug, Default)]
 pub struct BoundKvTransitions {
     pub successors: HashMap<ValueId, KvHistory>,
-    /// Every update and query has batch one and exactly one new row.
-    /// This describes the operands, independent of their producer ranks.
-    pub single_row: bool,
+    /// One batch lane and the same positive row count for every update
+    /// and query, independent of the ranks of their source operands.
+    pub uniform_rows: Option<NonZeroUsize>,
 }
 
 /// Validated logical operations and their binding requirements.
@@ -421,7 +421,7 @@ impl KvPlan {
         symbols: HashMap<crate::SymbolId, usize>,
     ) -> Result<BoundKvTransitions, String> {
         let mut outputs = HashMap::new();
-        let single_row = self.check(
+        let uniform_rows = self.check(
             inputs,
             histories,
             fields,
@@ -433,7 +433,7 @@ impl KvPlan {
         )?;
         Ok(BoundKvTransitions {
             successors: outputs,
-            single_row,
+            uniform_rows,
         })
     }
 
@@ -445,9 +445,17 @@ impl KvPlan {
         boundary: Boundary,
         mut symbols: HashMap<crate::SymbolId, usize>,
         mut successor: impl FnMut(ValueId, KvHistory),
-    ) -> Result<bool, String> {
+    ) -> Result<Option<NonZeroUsize>, String> {
         let bound = !matches!(boundary, Boundary::Static);
-        let mut single_row = true;
+        let mut common = None;
+        let mut uniform = true;
+        let mut observe = |axes: [Option<usize>; 4]| {
+            if let [Some(1), _, Some(count), _] = axes {
+                uniform &= *common.get_or_insert(count) == count;
+            } else {
+                uniform = false;
+            }
+        };
         type Shape = [Option<usize>; 4];
         let mut facts = HashMap::new();
         let mut masks = HashMap::new();
@@ -604,7 +612,7 @@ impl KvPlan {
                 } => {
                     let (capacity, mut k, mut v) = versions[past.index()];
                     let (nk, nv) = pair(step, &facts)?;
-                    single_row &= nk[0] == Some(1) && nk[2] == Some(1);
+                    observe(nk);
                     if nk[2] == Some(0)
                         || nk[2].is_some_and(|t| t > capacity)
                         || ![0, 1, 3]
@@ -690,7 +698,7 @@ impl KvPlan {
                 } => {
                     let (_, k, v) = versions[state.index()];
                     let q = facts[&query];
-                    single_row &= q[0] == Some(1) && q[2] == Some(1);
+                    observe(q);
                     if q.contains(&Some(0))
                         || k[2] == Some(0)
                         || !agree(q[0], k[0])
@@ -734,7 +742,7 @@ impl KvPlan {
                 }
             }
         }
-        Ok(single_row)
+        Ok(common.filter(|_| uniform).and_then(NonZeroUsize::new))
     }
 }
 

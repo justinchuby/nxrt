@@ -1,4 +1,4 @@
-//! Single-row attention over an input history or a functional append.
+//! Single-lane attention over an input history or a functional append.
 mod group;
 mod schedule;
 pub use schedule::KvRowWave;
@@ -6,7 +6,7 @@ mod stage;
 mod wiring;
 use super::*;
 pub use stage::KvTensorStage;
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc};
 pub use wiring::{KvRowField, KvRowOperand, KvRowPartition, KvRowWiring};
 
 /// Named, contiguous inputs for a row program. Masks use canonical Boolean bytes
@@ -55,6 +55,7 @@ pub struct KvRowRegion {
     heads: usize,
     fields: Vec<KvRowField>,
     dynamic: bool,
+    required_rows: Option<NonZeroUsize>,
 }
 
 impl KvRowRegion {
@@ -87,6 +88,9 @@ impl KvRowRegion {
             g.topological_order().ok()?,
             Vec::new(),
         )
+        // Standalone step callers have no store negotiation. Fixed chunks
+        // are offered through the invocation partition only.
+        .filter(|r| r.required_rows.is_none_or(|n| n.get() == 1))
     }
 
     fn prove(
@@ -98,6 +102,7 @@ impl KvRowRegion {
         fields: Vec<KvRowField>,
     ) -> Option<Self> {
         let mut dynamic = false;
+        let mut required_rows = None;
         let [KvOp::Import { state: root, .. }, tail @ ..] = plan.operations() else {
             return None;
         };
@@ -134,11 +139,16 @@ impl KvRowRegion {
                 continue;
             }
             let dims = g.value(input).tensor_shape()?;
-            if dims.len() != 4
-                || dims[0].as_static().is_some_and(|n| n != 1)
-                || (!past.contains(&input) && dims[2].as_static().is_some_and(|n| n != 1))
-            {
+            if dims.len() != 4 || dims[0].as_static().is_some_and(|n| n != 1) {
                 return None;
+            }
+            if !past.contains(&input)
+                && let Some(n) = dims[2].as_static()
+            {
+                let n = NonZeroUsize::new(n)?;
+                if *required_rows.get_or_insert(n) != n {
+                    return None;
+                }
             }
             dynamic |= !dims[0].is_static() || (!past.contains(&input) && !dims[2].is_static());
             // Boolean inputs are proven mask ports below. Their final
@@ -228,6 +238,7 @@ impl KvRowRegion {
             nodes,
             fields,
             dynamic,
+            required_rows,
             plan,
             past,
             step,
@@ -243,7 +254,13 @@ impl KvRowRegion {
         &self.fields
     }
 
-    /// A larger batch or more than one step may require a tensor projection.
+    /// A static query or update constrains the direct path even if the other
+    /// row operands are dynamic. Never impose this on a tensor fallback.
+    pub fn required_rows(&self) -> Option<NonZeroUsize> {
+        self.required_rows
+    }
+
+    /// A larger batch or nonuniform step may require a tensor projection.
     pub fn dynamic_rows(&self) -> bool {
         self.dynamic
     }
@@ -272,20 +289,20 @@ impl KvRowRegion {
         self.mask_inputs
     }
 
-    fn row_shapes(
-        &self,
-        kv_heads: usize,
-        key_width: usize,
-        value_width: usize,
-    ) -> ([[usize; 4]; 2], [usize; 4]) {
-        let step = [key_width, value_width].map(|width| [1, kv_heads, 1, width]);
-        (step, [1, self.heads, 1, key_width])
+    fn row_shapes(&self, h: KvHistory, count: usize) -> ([[usize; 4]; 2], [usize; 4]) {
+        let step = [h.key_width, h.value_width].map(|w| [1, h.heads, count, w]);
+        (step, [1, self.heads, count, h.key_width])
     }
 
     /// Verify full axes before flattening an internal tensor. Equal element
     /// counts cannot distinguish a transposed head and feature dimension.
-    pub fn operand_shape(&self, name: &str, history: KvHistory) -> Option<[usize; 4]> {
-        let (step, query) = self.row_shapes(history.heads, history.key_width, history.value_width);
+    pub fn operand_shape(
+        &self,
+        name: &str,
+        history: KvHistory,
+        count: NonZeroUsize,
+    ) -> Option<[usize; 4]> {
+        let (step, query) = self.row_shapes(history, count.get());
         if let Some(i) = self.step.iter().flatten().position(|n| n == name) {
             Some(step[i])
         } else {
@@ -305,11 +322,46 @@ impl KvRowRegion {
         value_width: usize,
         inputs: KvRowInputs<'a>,
     ) -> Result<BoundKvRows<'a>, String> {
+        self.bind_chunk(
+            KvHistory {
+                batch: 1,
+                heads: kv_heads,
+                length: prefix,
+                key_width,
+                value_width,
+            },
+            NonZeroUsize::MIN,
+            inputs,
+        )
+    }
+
+    /// Bind one batch lane. The whole append precedes every read, including
+    /// the first query. Visibility comes only from the graph's mask rows.
+    pub fn bind_chunk<'a>(
+        &'a self,
+        history: KvHistory,
+        count: NonZeroUsize,
+        inputs: KvRowInputs<'a>,
+    ) -> Result<BoundKvRows<'a>, String> {
+        let KvHistory {
+            batch,
+            heads: kv_heads,
+            length: prefix,
+            key_width,
+            value_width,
+        } = history;
+        if batch != 1 {
+            return Err(error(
+                "KV row dispatch needs one batch lane, use tensor execution for larger batches",
+            ));
+        }
+        let count = count.get();
         let past = [key_width, value_width].map(|width| [1, kv_heads, prefix, width]);
-        let (step, query) = self.row_shapes(kv_heads, key_width, value_width);
+        let (step, query) = self.row_shapes(history, count);
         let context_len = self
             .heads
             .checked_mul(value_width)
+            .and_then(|n| n.checked_mul(count))
             .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
             .ok_or_else(|| {
                 error("FP32 context row exceeds addressable size, reduce head count or value width")
@@ -326,9 +378,9 @@ impl KvRowRegion {
             )));
         }
         let read_len = prefix
-            .checked_add(usize::from(self.appends()))
+            .checked_add(if self.appends() { count } else { 0 })
             .ok_or_else(|| error("KV row length overflow, reduce prefix"))?;
-        let mask_shape = [1, 1, 1, read_len];
+        let mask_shape = [1, 1, count, read_len];
         let get = |name: &str| {
             inputs
                 .rows
@@ -360,7 +412,7 @@ impl KvRowRegion {
                 } else {
                     &query
                 };
-                if get(name)?.len() != shape[1].checked_mul(shape[3])? {
+                if get(name)?.len() != shape[1].checked_mul(shape[3])?.checked_mul(count)? {
                     return None;
                 }
                 shape
@@ -400,6 +452,7 @@ impl KvRowRegion {
             key_width,
             value_width,
             context_len,
+            count,
             kv_heads,
             read_len,
             step: match &self.step {
@@ -436,6 +489,7 @@ pub struct BoundKvRows<'a> {
     key_width: usize,
     value_width: usize,
     context_len: usize,
+    count: usize,
     read_len: usize,
     step: Option<[&'a [f32]; 2]>,
     queries: Vec<KvQueryRow<'a>>,
@@ -445,7 +499,11 @@ impl<'a> BoundKvRows<'a> {
         self.region
     }
     pub fn prefix(&self) -> usize {
-        self.read_len - usize::from(self.step.is_some())
+        self.read_len - if self.step.is_some() { self.count } else { 0 }
+    }
+    /// Tokens per query head and per appended head, in head-major order.
+    pub fn row_count(&self) -> usize {
+        self.count
     }
     pub fn kv_heads(&self) -> usize {
         self.kv_heads
@@ -464,7 +522,7 @@ impl<'a> BoundKvRows<'a> {
     pub fn read_len(&self) -> usize {
         self.read_len
     }
-    /// The single checked K/V pair for an append, absent on a borrow.
+    /// The checked head-major K/V block for an append, absent on a borrow.
     pub fn step(&self) -> Option<[&'a [f32]; 2]> {
         self.step
     }

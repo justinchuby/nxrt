@@ -307,12 +307,18 @@ fn readers_constrain_initialization_across_sessions() -> anyhow::Result<()> {
 }
 
 fn dynamic() -> anyhow::Result<Graph> {
+    row_graph(None)
+}
+fn row_graph(count: Option<usize>) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 2,
         max_inline_bytes: 0,
     });
     let history = g.kv_state_input("kv_tensor_0")?;
-    let t = g.symbol("tokens")?;
+    let t = match count {
+        Some(n) => n.into(),
+        None => g.symbol("tokens")?,
+    };
     let mut input = |name, width: usize| {
         g.input(
             name,
@@ -371,7 +377,7 @@ fn one_graph_alternates_chunks_and_rows_and_keeps_each_version() -> anyhow::Resu
     for (i, t) in [1, 2, 1, 3, 1].into_iter().enumerate() {
         let result = chunk(&mut s, &past, t, 10. * i as f32)?;
         let control = chunk(&mut dense, &oracle, t, 10. * i as f32)?;
-        assert_eq!(s.has_tensor_projection(), i > 0);
+        assert!(!s.has_tensor_projection());
         assert_eq!(result.tensor("y")?.shape, [1, 2, t, 3]);
         for (actual, expected) in result
             .tensor("y")?
@@ -399,6 +405,79 @@ fn one_graph_alternates_chunks_and_rows_and_keeps_each_version() -> anyhow::Resu
 }
 
 #[test]
+fn fixed_prefill_hands_shared_pages_to_a_one_row_session() -> anyhow::Result<()> {
+    let store = limited_pool(4, nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3))?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(store.clone()));
+    let mut prefill = session(row_graph(Some(3))?, cpu()?, &owner)?;
+    let mut decode = session(row_graph(Some(1))?, cpu()?, &owner)?;
+    let initial = prefill.empty("kv_tensor_0")?;
+    let prefix = chunk(&mut prefill, &initial, 3, 0.)?.state("next")?.clone();
+    assert!(!prefill.has_tensor_projection());
+    drop(prefill);
+    let left = chunk(&mut decode, &prefix, 1, 18.)?;
+    let right = chunk(&mut decode, &prefix, 1, 42.)?;
+    assert_eq!(counts.calls(), (1, 0, 3));
+    assert_eq!(store.live_page_counts()?, (4, 1));
+    // Uniform scores. Head zero sees [0,3,6,18] or [0,3,6,42].
+    assert_eq!(left.tensor("y")?.to_vec_f32()[0], 6.75);
+    assert_eq!(right.tensor("y")?.to_vec_f32()[0], 12.75);
+    assert_eq!(prefix.history()?.length, 3);
+    drop((left, right, prefix));
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn a_singleton_provider_does_not_inherit_chunk_support_from_the_store() -> anyhow::Result<()> {
+    let counts = StoreCounts::chunks();
+    let store = limited_pool(5, nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3))?;
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(store));
+    // The wrapper delegates the row compiler but makes no chunk claim.
+    let mut dynamic = session(dynamic()?, negotiation::rewriting(|_| {})?, &owner)?;
+    assert!(dynamic.row_provider().is_some());
+    let empty = dynamic.empty("kv_tensor_0")?;
+    let prefix = chunk(&mut dynamic, &empty, 2, 1.)?;
+    assert!(dynamic.has_tensor_projection());
+    assert_eq!(counts.calls(), (2, 1, 0));
+    chunk(&mut dynamic, prefix.state("next")?, 1, 4.)?;
+    assert_eq!(counts.calls(), (2, 1, 1));
+    let fixed = session(row_graph(Some(2))?, negotiation::rewriting(|_| {})?, &owner)?;
+    assert!(fixed.row_provider().is_none());
+    assert!(fixed.has_tensor_projection());
+    Ok(())
+}
+
+#[test]
+fn exhausted_chunk_discards_the_private_tail_before_retry() -> anyhow::Result<()> {
+    let store = limited_pool(2, nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3))?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(store.clone()));
+    let mut prefill = session(dynamic()?, cpu()?, &owner)?;
+    let mut decode = session(dynamic()?, cpu()?, &owner)?;
+    let empty = prefill.empty("kv_tensor_0")?;
+    let prefix = chunk(&mut prefill, &empty, 2, 1.)?.state("next")?.clone();
+    drop(prefill);
+    // One full shared page. A three-token write runs out of space after
+    // staging two tokens. Releasing it must leave room for an exact retry.
+    assert_eq!(store.live_page_counts()?, (1, 0));
+    let error = chunk(&mut decode, &prefix, 3, 20.)
+        .err()
+        .expect("pool pressure");
+    assert!(format!("{error:#}").contains("page"), "{error:#}");
+    assert_eq!(store.live_page_counts()?, (1, 0));
+    let next = chunk(&mut decode, &prefix, 2, 10.)?;
+    assert_eq!(prefix.history()?.length, 2);
+    assert_eq!(next.state("next")?.history()?.length, 4);
+    assert_eq!(counts.calls(), (1, 0, 3));
+    assert!(!decode.has_tensor_projection());
+    assert_eq!(store.live_page_counts()?, (2, 1));
+    drop((next, prefix));
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn row_selection_checks_each_query_and_write_length_separately() -> anyhow::Result<()> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 2,
@@ -415,7 +494,7 @@ fn row_selection_checks_each_query_and_write_length_separately() -> anyhow::Resu
     let context = next.attention(&mut g.ops(), &q, None)?;
     g.kv_state_output("next", &next)?;
     g.output("context", &context)?;
-    let counts = Arc::new(StoreCounts::default());
+    let counts = StoreCounts::chunks();
     let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?));
     let mut s = session(g.finish()?, cpu()?, &owner)?;
     assert!(s.row_provider().is_some());
@@ -447,18 +526,22 @@ fn row_selection_checks_each_query_and_write_length_separately() -> anyhow::Resu
 }
 
 fn one_page() -> anyhow::Result<PagedKvStore> {
-    use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
+    limited_pool(1, nxrt_kv::LayerTensorConfig::new(1, 2))
+}
+
+fn limited_pool(pages: usize, layer: nxrt_kv::LayerTensorConfig) -> anyhow::Result<PagedKvStore> {
+    use nxrt_kv::{KvQuantConfig, PageTable};
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
-    let layers = vec![LayerTensorConfig::new(1, 2)];
+    let layers = vec![layer];
     let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
-    let bytes = PageTable::planned_pool_bytes(2, 1, &layers, Some(&quant));
+    let bytes = PageTable::planned_pool_bytes(2, pages, &layers, Some(&quant));
     let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
     let cache = PagedKvCache::new_leased(
         2,
         KvDType::F32,
         layers,
-        1,
+        pages,
         &governor,
         Tier::Host,
         HolderId::new(1),
