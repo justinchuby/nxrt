@@ -45,12 +45,13 @@ leaves the graph as received after ingress. External plugins need no ABI change.
   check uses only eligible providers. An eligible exclusive primary still
   supplies the evidence alone. See [conversion semantics](ONNX_RS.md).
 
-With `auto` or `none`, a flat Host graph consisting of standard operators
-and model-local calls can use a compiler fork if an exact source-node pin
-assigns a live call to a compile-only owner. The cumulative portable
-expansion audit charges every call, and all nodes need eligible region
-offers. If the compiled cover declines, ordinary function legalization
-still provides the fallback diagnostics.
+With `auto` or `none`, an eligible flat Host graph can use a compiler fork
+from a standalone peer if an exact source-node pin assigns a live call to
+a compile-only owner.
+The cumulative portable expansion audit charges every call. All nodes,
+including other custom-domain operators, still need eligible region offers.
+If the compiled cover declines, ordinary function legalization still
+provides the fallback diagnostics.
 
 All levels retain structural validation, required partition handling and
 provider-specific compilation. Ahead-of-time folding remains compatible with
