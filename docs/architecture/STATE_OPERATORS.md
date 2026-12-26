@@ -86,13 +86,13 @@ parent still see the original values. A write alone never selects feedback.
 
 [Mobius](MOBIUS_MODELING.md#authoring-a-fixed-bundle) checks declarations
 and cross-component slot compatibility. A shared bundle requires an
-explicit seed. `NativeBundleGraph::new` retains the source and validated
+explicit seed. `NativeStateGraph::new` retains the source and validated
 plan. Calling `lower()` explicitly expands each opaque port in place into
 ordered tensor ports and returns their IDs keyed by source version.
 For named calls, pass the original graph to `InvocationSession`. It checks
 the original ports and prepares the tensor projection for the configured
-providers. This implementation keeps fixed state in Host memory. Opaque
-KV and bundle operations still require separate graphs.
+providers. This implementation keeps fixed state in Host memory. A graph can
+also [combine fixed fields with KV](#mixed-state-in-one-graph).
 
 ```rust
 let owner = BundleOwner::new();
@@ -123,6 +123,57 @@ For an earlier cut, retain each overwritten fixed value. A row prefix
 cannot restore it. A snapshot limit failure aborts the entire attempt.
 The [Native tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 cover mixed rollback, a moved archive, branch isolation and owner rejection.
+
+## Mixed state in one graph
+
+State edges identify immutable versions. Ordinary tensor edges carry
+data between operations. A single logical step can depend on both.
+
+```text
+prior ── StateRead ── last ──────┐
+                └──── context ───┼─────────────────┐
+history ──────────────────── KVAppend ── extended ── KVAttention ── y
+x ───────────────────────────────┘                                 │
+prior, x ─────────────────────────────────────────── StateReplace ◄─┘
+                                                           └───── next
+```
+
+Bind one owner per opaque port. Only KV inputs have capacity limits.
+The application decides whether to retain, publish or discard a result.
+Bind both outputs to slots under one ticket for atomic publication.
+
+```rust
+let owners: [(&str, StateOwner); 2] = [
+    ("history", KvOwner::dense(4096.try_into()?).into()),
+    ("prior", BundleOwner::new().into()),
+];
+let raw = InvocationSession::new(graph, weights, providers, &owners)?;
+let history = raw.empty("history")?;
+let carry = raw.initial_fields("prior", vec![("context", context), ("last", last)])?;
+let head = StateSlots::start(&[("history", history), ("carry", carry)])?;
+let mut step = raw.bind_slots(&[
+    SlotBinding { slot: "history", input: "history", successor: Some("extended") },
+    SlotBinding { slot: "carry", input: "prior", successor: Some("next") },
+])?;
+let committed = step.run(head.reserve(&head.version()?)?, &feeds)?;
+```
+
+`NativeStateGraph` checks both families against the same dependency order.
+Direct reads of incoming fixed fields can supply Q, K or V because the
+session verifies the complete input tuple. This proof does not extend to
+an arbitrary internal tensor or a read after a computed replacement.
+The latter still needs a proof of its actual dimensions.
+
+A whole-graph KV row provider must decline a graph with additional
+bundle effects. The current fallback prepares one tensor graph, preserving
+the original port order. A paged store exports and imports KV on this
+path. For eligible KV-only graphs, the row probe shares the validated
+KV plan with the fallback and can avoid tensor lowering altogether.
+
+A row cut cannot reconstruct a replaced tuple. Even when all K and V
+rows come from public feeds, use whole-call recovery for a coupled
+replacement. See the [mixed graph tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+for cancellation, capacity errors, explicit handoff and archive replay.
 
 ## Named invocation without a manifest
 
@@ -1237,9 +1288,9 @@ a provider permission to mutate or publish any of these results.
 
 ## Two graph entry points
 
-- For native KV, load the graph once. Supply a positive logical capacity
-  per opaque input via `NativeKvInput`. Call `inspect_kv` to validate the
-  graph without changing it. `KvPlan::bind_with_states` checks the actual
+- For native state, load the graph once. Supply a positive logical capacity
+  per KV input via `NativeKvInput`. Call `inspect_native` to validate all
+  state families together. `inspect_kv` accepts only KV graphs. `KvPlan::bind_with_states` checks the actual
   history dimensions, lengths and tensor operands before use. A read of
   the parent still observes the old length, even after another consumer
   appends. A read-only graph needs no successor.
@@ -1267,8 +1318,9 @@ a provider permission to mutate or publish any of these results.
   session requires compatible model semantics and an explicit caller choice.
   This tensor path offers no implicit publication, in-place mutation,
   paged storage or physical sharing guarantee.
-- For fallback, reference or export, call `nxrt_ir::state::lower_kv`.
-  The returned map projects each source state ID onto two tensor IDs.
+- For fallback, reference or export, call `NativeStateGraph::lower`.
+  Its `kv_ports` maps each KV version to two tensor IDs and `bundle_ports`
+  maps each fixed version to its ordered fields. `lower_kv` is KV-only.
   Bind by this map. Names are generated to avoid collisions. The result
   carries the native plan because ordinary Concat cannot enforce a logical
   capacity or guarantee nonempty visibility. Keep the guards on invocation.

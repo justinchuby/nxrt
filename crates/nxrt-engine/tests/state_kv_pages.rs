@@ -121,9 +121,11 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
     let (g, binding) = native::reload()?;
     let cpu = CpuExecutionProvider::new()?;
     let tensor_only = CpuExecutionProvider::for_ort_plugin()?;
-    let region = KvRowRegion::native(&g, binding)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let admitted =
+        nxrt_ir::state::NativeStateGraph::new(g, &[binding]).map_err(anyhow::Error::msg)?;
+    let g = admitted.graph();
+    let region = admitted.kv_row_region().unwrap();
+    assert!(std::ptr::eq(region.plan(), admitted.plan().kv().unwrap()));
     assert_eq!(g.num_nodes(), 3);
     assert!(
         g.nodes()
@@ -137,27 +139,29 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
     assert_eq!(program.device(), nxrt_ir::DeviceId::cpu());
     let direct = PagedKvStep::new(program);
     // The tensor-only backend declines the same graph before any rewrite.
-    let fallback = KvRowRegion::native(&g, binding)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let fallback = admitted.kv_row_region().unwrap();
+    assert!(std::ptr::eq(fallback.plan(), admitted.plan().kv().unwrap()));
     assert!(
         StateProgram::select(fallback, &[&tensor_only])?
             .program
             .is_none()
     );
     let next = g.outputs()[2];
-    let lowered = nxrt_ir::state::lower_kv(g, &[binding]).map_err(anyhow::Error::msg)?;
+    let lowered = admitted.lower().map_err(anyhow::Error::msg)?;
     let g = lowered.graph;
     let feedback = nxrt_ir::state::KvBinding {
-        past: lowered.ports[&binding.input],
-        present: Some(lowered.ports[&next]),
+        past: lowered.kv_ports[&binding.input],
+        present: Some(lowered.kv_ports[&next]),
         capacity: binding.capacity,
     };
     let [pk_name, pv_name] = feedback.past.map(|id| g.value(id).name.clone().unwrap());
     assert!(g.opset_import(nxrt_ir::state::DOMAIN).is_none());
     assert!(g.nodes().values().all(|n| n.is_default_domain()));
     let recognized = KvRowRegion::probe(&g, feedback).unwrap();
-    assert_eq!(recognized.plan().operations(), lowered.plan.operations());
+    assert_eq!(
+        recognized.plan().operations(),
+        lowered.plan.kv().unwrap().operations()
+    );
     let recognized = PagedKvStep::new(StateProgram::select(recognized, &[&cpu])?.program.unwrap());
     let mut oracle = InferenceSession::builder()
         .execution_provider(Arc::new(tensor_only))

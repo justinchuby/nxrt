@@ -20,6 +20,9 @@ struct Port {
 enum Source {
     Feed(String, DataType),
     Projected(projection::Projection),
+    // Exact static geometry from a validated read of an incoming bundle.
+    // The session binds this state separately from ordinary public feeds.
+    FixedField,
     Produced(Option<String>),
 }
 
@@ -81,7 +84,11 @@ impl KvPlan {
         self.effects.source(id)
     }
 
-    pub(super) fn new(g: &Graph, ops: Vec<KvOp<KvSource>>) -> Result<Self, String> {
+    pub(super) fn new(
+        g: &Graph,
+        ops: Vec<KvOp<KvSource>>,
+        field_reads: &HashSet<ValueId>,
+    ) -> Result<Self, String> {
         let mut ports = HashMap::new();
         let mut offsets = HashMap::new();
         let mut names = HashSet::new();
@@ -108,13 +115,29 @@ impl KvPlan {
                 .tensor_shape()
                 .and_then(|s| s.as_slice().try_into().ok())
                 .ok_or_else(|| error(format!("{id:?} requires known rank 4")))?;
-            let source = match (role,v.is_graph_input()) {
-                (Role::Input | Role::Row, true) => Source::Feed(v.name.clone().ok_or_else(||error(format!("unnamed operand {id:?}")))?,dtype),
-                (Role::Output,false) => Source::Produced(v.name.clone().filter(|_| v.is_graph_output())),
-                (Role::Row,false) => Source::Projected(projection::prove(g,id,shape).ok_or_else(||error(format!(
-                    "{id:?} needs a graph input, an axis-preserving FP32 bias Add, or a proven FP32 Gemm projection with head split and transpose"
-                )))?),
-                _ => return Err(error(format!("{id:?} has the wrong graph boundary for its KV role"))),
+            let source = match (role, v.is_graph_input()) {
+                (Role::Input | Role::Row, true) => {
+                    let name = v
+                        .name
+                        .clone()
+                        .ok_or_else(|| error(format!("unnamed operand {id:?}")))?;
+                    Source::Feed(name, dtype)
+                }
+                (Role::Output, false) => {
+                    Source::Produced(v.name.clone().filter(|_| v.is_graph_output()))
+                }
+                (Role::Row, false) if field_reads.contains(&id) => Source::FixedField,
+                (Role::Row, false) => {
+                    let proof = projection::prove(g, id, shape).ok_or_else(|| error(format!(
+                        "{id:?} needs a graph input, a fixed input field, an axis-preserving FP32 bias Add, or a proven FP32 Gemm projection with head split and transpose"
+                    )))?;
+                    Source::Projected(proof)
+                }
+                _ => {
+                    return Err(error(format!(
+                        "{id:?} has the wrong graph boundary for its KV role"
+                    )));
+                }
             };
             ports.insert(id, Port { shape, source });
             Ok(())
@@ -331,7 +354,7 @@ impl KvPlan {
                     Source::Projected(projection::Projection::Linear { input, shape }) => {
                         (input, DataType::Float32, shape.as_slice())
                     }
-                    Source::Produced(_) => {
+                    Source::FixedField | Source::Produced(_) => {
                         facts.insert(id, shape);
                         continue;
                     }

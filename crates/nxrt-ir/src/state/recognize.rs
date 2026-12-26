@@ -125,7 +125,7 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             return None;
         }
     }
-    KvPlan::new(g, versions.ops).ok()
+    KvPlan::new(g, versions.ops, &HashSet::new()).ok()
 }
 
 #[derive(Default)]
