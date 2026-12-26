@@ -832,6 +832,9 @@ using the prior occlusion times. Replace suppressed masks with logits of
 reconditioning, lifecycle, and occlusion for one frame. Start with a
 default `Sam3VideoFrameState`; publish its successor together with the
 matching frame-bank versions after running the planned updates.
+After applying reconditioning and memory suppression, use
+`prepare_sam3_video_memory_masks` to apply the parent's per-prompt area
+rule and derive object score logits for the memory encoder.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
