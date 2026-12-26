@@ -2176,17 +2176,37 @@ fn check_step3p7_decoder_stack(
         "past_key_values.1.key",
         "past_key_values.1.value",
     ];
-    for step in 0..3 {
-        let x = [0.5 + step as f32, -2.25];
-        let pos = Tensor::from_i64(&[1, 1], &[step]).unwrap();
-        let x_f32 = Tensor::from_f32(&[1, 1, 2], &x).unwrap();
+    let all_hidden: Vec<_> = (0..6)
+        .flat_map(|step| [0.5 + step as f32, -2.25 + 0.5 * step as f32])
+        .collect();
+    let all_hidden = Tensor::from_f32(&[1, 6, 2], &all_hidden).unwrap();
+    let all_positions = Tensor::from_i64(&[1, 6], &[0, 1, 2, 3, 4, 5]).unwrap();
+    let one_shot_inputs: Vec<_> = [
+        ("inputs_embeds", &all_hidden),
+        ("position_ids", &all_positions),
+    ]
+    .into_iter()
+    .chain(names.iter().copied().zip(&cache))
+    .collect();
+    let one_shot = stack.run(&one_shot_inputs).unwrap();
+    assert_eq!(one_shot[0].shape, [1, 6, 4]);
+    let mut replay_logits = Vec::new();
+    for (start, end) in [(0, 3), (3, 4), (4, 6)] {
+        let tokens = end - start;
+        let x: Vec<_> = (start..end)
+            .flat_map(|step| [0.5 + step as f32, -2.25 + 0.5 * step as f32])
+            .collect();
+        let positions: Vec<_> = (start as i64..end as i64).collect();
+        let pos = Tensor::from_i64(&[1, tokens], &positions).unwrap();
+        let x_f32 = Tensor::from_f32(&[1, tokens, 2], &x).unwrap();
         let kv = names.iter().copied().zip(&cache);
         let inputs: Vec<_> = [("inputs_embeds", &x_f32), ("position_ids", &pos)]
             .into_iter()
             .chain(kv)
             .collect();
         let actual = stack.run(&inputs).unwrap();
-        let mut hidden = Tensor::from_raw(DataType::BFloat16, vec![1, 1, 2], &enc(&x)).unwrap();
+        let mut hidden =
+            Tensor::from_raw(DataType::BFloat16, vec![1, tokens, 2], &enc(&x)).unwrap();
         for (i, stage) in stages.iter_mut().enumerate() {
             let j = i * 2;
             let out = stage
@@ -2198,13 +2218,20 @@ fn check_step3p7_decoder_stack(
                 ])
                 .unwrap();
             hidden = out[0].clone();
+            assert_eq!(actual[j + 1].shape, [1, 1, end, 2]);
+            assert_eq!(actual[j + 2].shape, [1, 1, end, 2]);
             assert_eq!(actual[j + 1].as_bytes(), out[1].as_bytes());
             assert_eq!(actual[j + 2].as_bytes(), out[2].as_bytes());
         }
         let expected = head.run(&[("hidden_states", &hidden)]).unwrap();
-        assert_eq!(actual[0].shape, [1, 1, 4]);
+        assert_eq!(actual[0].shape, [1, tokens, 4]);
         assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+        replay_logits.extend_from_slice(actual[0].as_bytes());
         cache.clone_from_slice(&actual[1..]);
+    }
+    assert_eq!(replay_logits, one_shot[0].as_bytes());
+    for (actual, expected) in cache.iter().zip(&one_shot[1..]) {
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
     }
 }
 
