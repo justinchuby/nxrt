@@ -6,8 +6,8 @@ use nxrt_ep_api::attention_window::AttentionWindow;
 use nxrt_ir::{
     DataType,
     state::{
-        KvAttentionOptions, KvPositionRule, KvQueryRow, KvRowMask, KvRowRegion, KvScore,
-        KvScoreKind, KvVisibility,
+        KvAttentionOptions, KvMaskKeys, KvPositionRule, KvQueryRow, KvRowMask, KvRowRegion,
+        KvScore, KvScoreKind, KvVisibility,
     },
 };
 use std::{num::NonZeroUsize, ops::Range};
@@ -24,6 +24,9 @@ pub(super) struct Policy {
 pub(super) enum ScorePort {
     Lengths,
     Rows(DataType, usize),
+    // The graph broadcasts one column. Live lengths and windows remain
+    // Attention operands because staging has no per-key storage.
+    Repeated(DataType, usize),
     // Keep reader identity in the policy. Two equally shaped slope
     // vectors can have different values and must never share storage.
     Linear { index: usize, heads: usize },
@@ -105,6 +108,14 @@ impl Policy {
             let heads = |shared| if shared { 1 } else { region.query_heads() };
             let score = match rule.score {
                 None => ScorePort::Lengths,
+                Some(KvScoreKind::Visibility {
+                    shared_heads,
+                    keys: KvMaskKeys::Singleton,
+                }) => ScorePort::Repeated(DataType::Bool, heads(shared_heads)),
+                Some(KvScoreKind::Additive {
+                    shared_heads,
+                    keys: KvMaskKeys::Singleton,
+                }) => ScorePort::Repeated(DataType::Float32, heads(shared_heads)),
                 Some(KvScoreKind::SameChunk { size }) if Some(size) == common_chunk => {
                     ScorePort::Lengths
                 }
@@ -218,6 +229,37 @@ impl Policy {
             }
         }
     }
+}
+
+/// A row with one stored key still has independent head and query
+/// strides. Symbolic leading axes may supply singleton inputs at run time.
+pub(super) fn fill_repeated(
+    dst: &mut [u8],
+    heads: usize,
+    rows: usize,
+    score: KvScore<'_>,
+) -> Result<()> {
+    let offset = |i: usize, h, u| {
+        let head = if h == 1 { 0 } else { i / rows };
+        let row = if u == 1 { 0 } else { i % rows };
+        head * u + row
+    };
+    match score {
+        KvScore::Mask(KvRowMask::Boolean([_, h, u, 1], keep)) if dst.len() == heads * rows => {
+            for (i, value) in dst.iter_mut().enumerate() {
+                *value = keep[offset(i, h, u)];
+            }
+        }
+        KvScore::Mask(KvRowMask::Additive([_, h, u, 1], bias)) if dst.len() == heads * rows * 4 => {
+            for (i, value) in dst.chunks_exact_mut(4).enumerate() {
+                value.copy_from_slice(&bias[offset(i, h, u)].to_le_bytes());
+            }
+        }
+        _ => anyhow::bail!(
+            "expected a single stored score per head and query, rebuild the paged reader for this mask"
+        ),
+    }
+    Ok(())
 }
 
 /// The query and head axes broadcast independently. For groups the

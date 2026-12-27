@@ -1926,7 +1926,7 @@ impl ExecutionProvider for DriftProvider {
         } else if is_expand(node, opset) || is_tile(node, opset) {
             Some((
                 repeat::supports(is_tile(node, opset), shapes, dtypes),
-                "ML Drift Expand or Tile needs compatible floating-point or INT64 data and a rank-one INT64 shape",
+                "ML Drift Expand or Tile needs FP32 or INT64 data and a rank-one INT64 shape. Expand also accepts Boolean data",
             ))
         } else if constant_fill(node, opset).is_some() {
             Some((

@@ -127,7 +127,10 @@ pub(super) fn plan_readers(
         }
         if matches!(
             first.score,
-            ScorePort::Lengths | ScorePort::Rows(_, 1) | ScorePort::Linear { heads: 1, .. }
+            ScorePort::Lengths
+                | ScorePort::Rows(_, 1)
+                | ScorePort::Repeated(_, 1)
+                | ScorePort::Linear { heads: 1, .. }
         ) {
             // Check the larger Q, context and possible dense score shape
             // before constructing the graph. The ordinary shape is already

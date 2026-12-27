@@ -58,12 +58,12 @@ fn private_broadcasts_read_only_the_original_score_row() -> anyhow::Result<()> {
                 let kind = if dtype == DataType::Float32 {
                     KvScoreKind::Additive {
                         shared_heads: true,
-                        broadcast_keys: false,
+                        keys: nxrt_ir::state::KvMaskKeys::Full,
                     }
                 } else {
                     KvScoreKind::Visibility {
                         shared_heads: true,
-                        broadcast_keys: false,
+                        keys: nxrt_ir::state::KvMaskKeys::Full,
                     }
                 };
                 assert_eq!(reader.score, Some(kind));
@@ -112,6 +112,23 @@ fn check_long_history(live: bool) -> anyhow::Result<()> {
     let context = history.attention(&mut g.ops(), &q, Some(&bias))?;
     g.output("context", &context)?;
     let graph = g.finish()?;
+    // A symbolic width must keep space for both the singleton below
+    // and the full binding on the same admitted graph.
+    {
+        use nxrt_ir::state::{KvMaskKeys, KvScoreKind, NativeKvInput, NativeStateGraph};
+        let input = NativeKvInput {
+            input: graph.inputs()[0],
+            capacity: L.try_into()?,
+        };
+        let admitted =
+            NativeStateGraph::new(graph.clone(), &[input]).map_err(anyhow::Error::msg)?;
+        let part = admitted.partition_kv_rows().expect("private score region");
+        let score = part.regions[0].0.reader_options().next().unwrap().score;
+        assert!(
+            matches!(score, Some(KvScoreKind::Visibility { keys, .. }) if keys ==
+            if live { KvMaskKeys::FullOrSingleton } else { KvMaskKeys::Full })
+        );
+    }
     let q = Tensor::zeros(DataType::Float32, vec![1, H, U, 2])?;
     let mut keep = vec![0; L];
     keep[L - 1] = 1;

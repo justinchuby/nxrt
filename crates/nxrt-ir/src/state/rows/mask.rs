@@ -69,18 +69,27 @@ impl<'a> KvRowMask<'a> {
     }
 }
 
+/// Physical key extent of an explicit operand. A provider can reserve
+/// one column only when the same proof holds for every future binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvMaskKeys {
+    Full,
+    Singleton,
+    FullOrSingleton,
+}
+
 /// Required score capabilities in addition to scale, softcap and visibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvScoreKind {
     /// The head axis is shared only when the graph proves it is one.
     Visibility {
         shared_heads: bool,
-        broadcast_keys: bool,
+        keys: KvMaskKeys,
     },
     /// FP32 terms after capping, with the same head broadcast contract.
     Additive {
         shared_heads: bool,
-        broadcast_keys: bool,
+        keys: KvMaskKeys,
     },
     /// Chronological key index times the query head's slope after capping.
     Linear { masked: bool, shared_heads: bool },
@@ -232,16 +241,16 @@ impl ScoreSource {
                 return None;
             }
             let operand = g.value(id);
-            let shared_heads = plan.operand_axes(id)?[1].as_static() == Some(1);
+            let axes = plan.operand_axes(id)?;
+            let shared_heads = axes[1].as_static() == Some(1);
+            let keys = match (broadcast_keys, axes[3].as_static()) {
+                (true, Some(1)) => KvMaskKeys::Singleton,
+                (true, None) => KvMaskKeys::FullOrSingleton,
+                _ => KvMaskKeys::Full,
+            };
             let kind = match operand.tensor_dtype()? {
-                DataType::Bool => KvScoreKind::Visibility {
-                    shared_heads,
-                    broadcast_keys,
-                },
-                DataType::Float32 => KvScoreKind::Additive {
-                    shared_heads,
-                    broadcast_keys,
-                },
+                DataType::Bool => KvScoreKind::Visibility { shared_heads, keys },
+                DataType::Float32 => KvScoreKind::Additive { shared_heads, keys },
                 _ => return None,
             };
             Some(Self::Mask {

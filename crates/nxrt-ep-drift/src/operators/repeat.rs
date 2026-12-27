@@ -18,13 +18,17 @@ pub(super) fn is_tile(node: &Node, opset: u64) -> bool {
         && node.attributes.is_empty()
 }
 
+fn supports_data(tile: bool, dtype: DataType) -> bool {
+    matches!(dtype, DataType::Float32 | DataType::Int64) || (!tile && dtype == DataType::Bool)
+}
+
 pub(super) fn supports(tile: bool, shapes: &[Shape], dtypes: &[DataType]) -> bool {
     let ([input, parameter], [dtype, DataType::Int64]) = (shapes, dtypes) else {
         return false;
     };
     input.len() <= 5
         && (input.len() != 5 || input[0].as_static().is_none_or(|extent| extent == 1))
-        && matches!(dtype, DataType::Float32 | DataType::Int64)
+        && supports_data(tile, *dtype)
         && (cfg!(target_endian = "little") || *dtype == DataType::Float32)
         && parameter.len() == 1
         && parameter[0]
@@ -107,7 +111,7 @@ impl Kernel for RepeatKernel {
             || !dense(target)
             || target.dtype != DataType::Int64
             || rank > 5
-            || !matches!(input.dtype, DataType::Float32 | DataType::Int64)
+            || !supports_data(tile, input.dtype)
             || output.dtype != input.dtype
             || !output.is_contiguous()
             || !output.device.is_host_accessible()
@@ -170,11 +174,12 @@ impl Kernel for RepeatKernel {
         if expected.contains(&0) {
             return Ok(());
         }
-        // Both supported dtypes are byte copies. Keep small shape and index
-        // broadcasts on their existing host-accessible storage.
-        if output
-            .checked_byte_size()
-            .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)
+        // Unfused Boolean Expand has byte-addressed storage. Use the
+        // same host copy as small index broadcasts, avoiding word staging.
+        if input.dtype == DataType::Bool
+            || output
+                .checked_byte_size()
+                .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)
         {
             // SAFETY: The kernel caller supplies live backing for both
             // views, with readable input and writable output for this run.

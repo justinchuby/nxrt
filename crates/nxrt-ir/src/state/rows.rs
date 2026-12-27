@@ -1,7 +1,7 @@
 //! Single-lane attention over an input history or a functional append.
 mod group;
 mod mask;
-pub use mask::{KvPositionRule, KvRowMask, KvScore, KvScoreKind};
+pub use mask::{KvMaskKeys, KvPositionRule, KvRowMask, KvScore, KvScoreKind};
 use mask::{RowTerm, ScoreSource};
 mod schedule;
 pub use schedule::KvRowWave;
@@ -515,10 +515,10 @@ impl KvRowRegion {
                         r.score.kind(),
                         Some(
                             KvScoreKind::Visibility {
-                                broadcast_keys: true,
+                                keys: KvMaskKeys::Singleton | KvMaskKeys::FullOrSingleton,
                                 ..
                             } | KvScoreKind::Additive {
-                                broadcast_keys: true,
+                                keys: KvMaskKeys::Singleton | KvMaskKeys::FullOrSingleton,
                                 ..
                             }
                         )
