@@ -394,3 +394,67 @@ impl Kandinsky6 {
         b.finish(graph, inspected, admission)
     }
 }
+
+/// Fixed latent tile with channel-last noisy, anchor and mask inputs.
+pub struct Kandinsky6Sr {
+    pub batch: usize,
+    pub extent: [usize; 3],
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SrConfig {
+    #[serde(flatten)]
+    common: Common,
+    nabla_threshold: f32,
+    nabla_window: [usize; 3],
+    // Pipeline tiling policy, independent of the latent tensor extent.
+    #[serde(rename = "tile_sizes")]
+    _tiles: Vec<[usize; 2]>,
+}
+impl SourceProfile for SrConfig {
+    fn compute_dtype(&self, _: DataType) -> DataType {
+        DataType::Float32
+    }
+}
+impl Kandinsky6Sr {
+    pub fn import(
+        self,
+        dir: &Path,
+        config: Limits,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<ComponentGraph> {
+        use nxrt_mobius::models::diffusion::flow::fused::tiles::TileRefiner;
+        let source = Component::read(
+            dir.into(),
+            Role::Denoiser,
+            "Kandinsky6SRTransformer3DModel".into(),
+            config,
+        )?;
+        let c: SrConfig =
+            serde_json::from_value(source.config.clone()).context("Kandinsky 6 SR config")?;
+        let base = &c.common;
+        let width = base.width()?;
+        let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
+        let b = Bindings::new(&c, &inspected)?;
+        let graph = TileRefiner {
+            raster: base.raster(&b, self.batch, self.extent, true)?,
+            time: embedding_projection(
+                &b,
+                "time_embeddings.timestep_embedder",
+                width.d,
+                width.time,
+                Activation::Silu,
+            )?,
+            bias: b.parameter("pooled_bias".into(), &[width.time])?,
+            layers: (0..base.num_visual_blocks)
+                .map(|i| width.block(&b, &format!("visual_transformer_blocks.{i}"), false, 6))
+                .collect::<Result<_>>()?,
+            threshold: c.nabla_threshold,
+            window: c.nabla_window,
+        }
+        .build(budget)?;
+        b.finish(graph, inspected, admission)
+    }
+}
