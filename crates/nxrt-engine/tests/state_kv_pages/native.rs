@@ -253,6 +253,132 @@ pub(super) fn write_package(
     Ok((dir, archive))
 }
 
+fn prepared_target(capacity: String) -> onnx_model_package::PreparedTarget {
+    onnx_model_package::PreparedTarget {
+        graph: "two-readers-v1".into(),
+        weights: "none-v1".into(),
+        semantics: format!("kv-{VERSION}"),
+        provider_abi: "cpu-v1".into(),
+        compiler_abi: "lower-kv-v1".into(),
+        runtime_abi: "tensor-v1".into(),
+        device: "cpu".into(),
+        precision: "fp32".into(),
+        shape: "one-row".into(),
+        capacity,
+        options: "default".into(),
+    }
+}
+
+#[test]
+fn prepared_file_admission_is_lazy_bounded_and_reentrant() -> anyhow::Result<()> {
+    use nxrt_loader::{Model, encode_model};
+    use onnx_model_package::{
+        PreparedSelection, PreparedTarget, SelectionRequest, archive::PackageArchive,
+    };
+    use std::{
+        fs::File,
+        io::{Read, Seek, SeekFrom, Write},
+    };
+
+    let (source, binding) = reload()?;
+    let target = prepared_target(binding.capacity.to_string());
+    let wrong = PreparedTarget {
+        device: "other".into(),
+        ..target.clone()
+    };
+    let plan = b"approved payload".repeat(16384);
+    let limit = plan.len() as u64;
+    let (dir, archive) = write_package(&encode_model(&Model::new(&source))?, &plan, &target)?;
+    let open = |path: &std::path::Path| {
+        nxrt_model_io::open_package_graph_with_artifacts(
+            path,
+            None,
+            &SelectionRequest::named("cpu"),
+            &Default::default(),
+            None,
+        )
+    };
+    for path in [dir.path(), archive.as_path()] {
+        let (_, _, artifacts) = open(path)?;
+        assert!(matches!(
+            artifacts.stage_prepared(
+                &wrong,
+                limit,
+                || panic!("created on miss"),
+                |_, _| panic!("approved on miss")
+            )?,
+            PreparedSelection::Incompatible
+        ));
+        let tmp = tempfile::NamedTempFile::new()?;
+        let error = artifacts
+            .stage_prepared(
+                &target,
+                limit - 1,
+                || tmp.reopen(),
+                |_, _| panic!("approved oversized file"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+        assert_eq!(tmp.as_file().metadata()?.len(), 0);
+        tmp.as_file().write_all(b"keep")?;
+        let error = artifacts
+            .stage_prepared(
+                &target,
+                limit,
+                || tmp.reopen(),
+                |_, _| panic!("approved nonempty file"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("empty staging"), "{error}");
+        assert_eq!(std::fs::read(tmp.path())?, b"keep");
+        let error = artifacts
+            .stage_prepared(&target, limit, tempfile::tempfile, |_, _| Ok(false))
+            .unwrap_err();
+        assert!(error.to_string().contains("host rejected"), "{error}");
+        let error = artifacts
+            .stage_prepared(&target, limit, tempfile::tempfile, |_, _| {
+                Err(std::io::Error::other("verifier offline"))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("verifier offline"), "{error}");
+
+        let PreparedSelection::Admitted(mut staged) =
+            artifacts.stage_prepared(&target, limit, tempfile::tempfile, |actual, reader| {
+                assert_eq!(actual, &target);
+                // Re-enter the exact same archive to ensure approval runs outside its lock.
+                assert!(matches!(
+                    artifacts
+                        .load_prepared(actual, limit, |_, bytes| bytes == plan)
+                        .unwrap(),
+                    PreparedSelection::Admitted(_)
+                ));
+                Ok(std::io::copy(reader, &mut std::io::sink())? == limit)
+            })?
+        else {
+            anyhow::bail!("expected an admitted file")
+        };
+        let mut actual = Vec::new();
+        staged.read_to_end(&mut actual)?;
+        assert_eq!(actual, plan);
+    }
+
+    // Corrupt the matched member without modifying the graph or its index.
+    let span = PackageArchive::open(File::open(&archive)?, Default::default())?
+        .stored_range_unverified_full("v/tensor.onnx")?;
+    let mut file = File::options().write(true).open(&archive)?;
+    file.seek(SeekFrom::Start(span.end - 1))?;
+    file.write_all(&[0])?;
+    drop(file);
+    let (_, _, artifacts) = open(&archive)?;
+    let error = artifacts
+        .stage_prepared(&target, limit, tempfile::tempfile, |_, _| {
+            panic!("approved corrupted ZIP")
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("v/tensor.onnx"), "{error}");
+    Ok(())
+}
+
 #[test]
 fn prepared_kv_and_runtime_lowering_share_history_from_one_archive() -> anyhow::Result<()> {
     use nxrt_ir::state::{lower_kv, uses_state_domain};
@@ -265,19 +391,7 @@ fn prepared_kv_and_runtime_lowering_share_history_from_one_archive() -> anyhow::
     let original = encode_model(&Model::new(&source))?;
     let export = lower_kv(source, &[binding]).map_err(anyhow::Error::msg)?;
     let prepared = encode_model(&Model::new(&export.graph))?;
-    let target = PreparedTarget {
-        graph: "two-readers-v1".into(),
-        weights: "none-v1".into(),
-        semantics: format!("kv-{VERSION}"),
-        provider_abi: "cpu-v1".into(),
-        compiler_abi: "lower-kv-v1".into(),
-        runtime_abi: "tensor-v1".into(),
-        device: "cpu".into(),
-        precision: "fp32".into(),
-        shape: "one-row".into(),
-        capacity: binding.capacity.to_string(),
-        options: "default".into(),
-    };
+    let target = prepared_target(binding.capacity.to_string());
     let (dir, archive) = write_package(&original, &prepared, &target)?;
     let limits = nxrt_loader::OnnxLoadLimits::default();
     let request = SelectionRequest::named("cpu");

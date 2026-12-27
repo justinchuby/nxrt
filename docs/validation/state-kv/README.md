@@ -284,6 +284,12 @@ source loading and artifact selection. Both reads use the original file.
 This exercises portable graph preparation. Hardware binary reload remains
 a separate check.
 
+The same suite runs `prepared_file_admission_is_lazy_bounded_and_reentrant`
+with a 256 KiB payload in both layouts. Verify that a miss skips file creation,
+an oversized member leaves the file empty, and approval can read the same
+archive again. Reject a nonempty destination, a negative host verdict, a
+verifier error and a ZIP with a corrupted last byte.
+
 #### Compiled feedback reuse
 
 When a cached wrapper includes a compatibility sidecar, a Device plugin
@@ -561,8 +567,9 @@ bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
 Run three processes with independent cache directories. Start cold from
 a portable graph, then stream the Metal archive from its file into a new
 `.nxrtpackage`. Request a deliberately mismatched device identity and
-run the same package from source. Finally admit the exact locally produced
-bytes and stage them under the host's cache filename in a private directory.
+run the same package from source. Finally stream the matched archive into a
+private temporary file, verify its SHA-256 against the local cold run and
+publish that file under the host's cache filename without overwriting.
 Each child rebuilds the graph and runs four FP32 forks from a shared
 19-row prefix. Check both attention readers against the scalar oracle,
 all K/V values and the unchanged parent. Require one Metal dispatch per

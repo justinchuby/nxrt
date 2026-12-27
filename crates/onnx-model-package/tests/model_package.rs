@@ -568,6 +568,7 @@ fn zip64_large_payload_and_offset_interoperate() {
     pkg.read_range_unverified("a.bin", LEN - 3, &mut end)
         .unwrap();
     assert_eq!(&end, b"end");
+    assert_eq!(pkg.copy("a.bin", LEN, io::sink()).unwrap(), LEN);
     assert!(pkg.stored_range_unverified("b.bin", 0..4).unwrap().start > LEN);
     assert_eq!(pkg.read("b.bin", 4).unwrap(), b"next");
     drop(pkg);

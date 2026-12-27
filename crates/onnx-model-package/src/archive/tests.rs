@@ -122,6 +122,36 @@ fn bounded_store_reads_skip_unselected_weights() {
 }
 
 #[test]
+fn copy_never_forwards_extra_decoded_bytes_to_the_sink() {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file(
+        "plan",
+        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+    )
+    .unwrap();
+    zip.write_all(&[7; 256]).unwrap();
+    let mut bytes = zip.finish().unwrap().into_inner();
+    let mut source = open(bytes.clone()).unwrap();
+    let mut sink = Vec::new();
+    assert!(source.copy("plan", 255, &mut sink).is_err());
+    assert!(sink.is_empty());
+    assert_eq!(source.copy("plan", 256, &mut sink).unwrap(), 256);
+    assert_eq!(sink, [7; 256]);
+    // Both headers declare fewer bytes than the compressed stream emits.
+    let cd = source.zip.central_directory_start() as usize;
+    for start in [22, cd + 24] {
+        bytes[start..start + 4].copy_from_slice(&255u32.to_le_bytes());
+    }
+    sink.clear();
+    let error = open(bytes)
+        .unwrap()
+        .copy("plan", 255, &mut sink)
+        .unwrap_err();
+    assert!(error.to_string().contains("plan"), "{error}");
+    assert!(sink.len() <= 255);
+}
+
+#[test]
 fn deterministic_aligned_writer_and_selected_verification() {
     let mut bytes = archive();
     assert_eq!(bytes, archive());

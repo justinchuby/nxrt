@@ -747,6 +747,30 @@ or incompatible target leaves runtime planning available without reading
 any prepared member. Propagate a selected member's read or approval error.
 The application owns authorization and the provider owns executable loading.
 
+For providers that consume a file, `stage_prepared` streams a directory or
+ZIP member into private storage. It checks the length and ZIP CRC before
+calling the host verifier on the staged bytes. A target miss skips file
+creation. A matched file that fails verification is an error.
+
+```rust,ignore
+let selection = artifacts.stage_prepared(
+    &target, max_bytes,
+    || tempfile::tempfile_in(&private_cache),
+    |profile, reader| host.verify_stream(profile, reader),
+)?;
+match selection {
+    PreparedSelection::Absent | PreparedSelection::Incompatible => host.plan_from_source()?,
+    PreparedSelection::Admitted(file) => host.consume_verified_file(file)?,
+}
+```
+
+Supply a new empty read/write file. The returned handle is rewound. Keep it
+private and immutable once staged. If a provider requires a pathname, keep a
+named temporary file in a private directory, supply a handle to that file,
+and publish it under a host-chosen name only after admission. Discard the
+temporary file on failure. Budget for one file on disk and a verification
+read. Neither host callback holds the archive lock.
+
 For a tensor graph whose approved member is an ONNX wrapper with embedded
 EPContext data, reuse the configured source builder. The host authenticates
 the graph, weights, semantics, target and any plugin compatibility string
