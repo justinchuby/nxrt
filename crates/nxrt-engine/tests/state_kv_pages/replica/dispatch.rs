@@ -1,3 +1,5 @@
+#[path = "dispatch/borrow.rs"]
+mod borrow;
 #[path = "dispatch/chunks.rs"]
 mod chunks;
 #[path = "dispatch/lengths.rs"]
@@ -591,6 +593,8 @@ fn reject_foreign_or_invalid_rows_and_rollback_replica_pressure() -> anyhow::Res
     ];
     let feed = KvRowInputs::unmasked(&rows);
     let before = [a.version()?, b.version()?];
+    let err = reader.read(&[]).unwrap_err();
+    assert!(err.to_string().contains("use stage"), "{err:#}");
     let err = reader
         .stage(vec![(reserve(&a), feed), (reserve(&foreign), feed)])
         .err()
