@@ -7,11 +7,11 @@ fn values(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i % 11) as f32 - 5.) / 16.).collect()
 }
 
-fn decoder_fixture(pipeline: Pipeline) -> TempDir {
+pub(super) fn decoder_fixture(pipeline: Pipeline, channels: usize) -> TempDir {
     let (root, _) = fixture(pipeline);
     let post = pipeline != Pipeline::FluxPipeline;
     let mut config = json!({
-    "_class_name":"AutoencoderKL","in_channels":3,"out_channels":3,"latent_channels":2,
+    "_class_name":"AutoencoderKL","in_channels":3,"out_channels":3,"latent_channels":channels,
     "act_fn":"silu","norm_num_groups":1,"block_out_channels":[2,4],"layers_per_block":1,
     "up_block_types":["UpDecoderBlock2D","UpDecoderBlock2D"],"down_block_types":["DownEncoderBlock2D","DownEncoderBlock2D"]
     });
@@ -25,7 +25,7 @@ fn decoder_fixture(pipeline: Pipeline) -> TempDir {
         write(
             root.path(),
             "unet/config.json",
-            json!({"_class_name":"UNet2DConditionModel","in_channels":2,"cross_attention_dim":cross}),
+            json!({"_class_name":"UNet2DConditionModel","in_channels":channels,"cross_attention_dim":cross}),
         );
     } else {
         config["scaling_factor"] = json!(1.5035);
@@ -46,9 +46,9 @@ fn decoder_fixture(pipeline: Pipeline) -> TempDir {
             let mut add = |n: &str, dims: &[usize]| pair(n, dims, true);
             add("encoder.conv_in", &[2, 3, 3, 3]);
             if post {
-                add("post_quant_conv", &[2, 2, 1, 1]);
+                add("post_quant_conv", &[channels, channels, 1, 1]);
             }
-            add("decoder.conv_in", &[4, 2, 3, 3]);
+            add("decoder.conv_in", &[4, channels, 3, 3]);
             for (block, i, o) in [
                 ("mid_block", 4, 4),
                 ("up_blocks.0", 4, 4),
@@ -123,7 +123,7 @@ fn decode_only_profiles_preserve_latent_contracts() {
         (StableDiffusionXLPipeline, 0.13025, 0., 0),
         (FluxPipeline, 1.5035, 0.0609, 1),
     ] {
-        let root = decoder_fixture(pipeline);
+        let root = decoder_fixture(pipeline, 2);
         let mut i = inspect_diffusers(root.path(), Limits::default()).unwrap();
         let decoder = import(&i).unwrap();
         assert_eq!(

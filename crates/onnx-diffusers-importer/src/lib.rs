@@ -15,7 +15,6 @@ pub use recipe::{Pipeline, Role};
 pub use schedule::Schedule;
 pub use weights::WeightLimits;
 
-
 /// Bounds each JSON document. The recipe limits the number of documents.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -138,3 +137,6 @@ mod spatial;
 pub use spatial::ComponentGraph;
 mod vae;
 pub use vae::DecoderGraph;
+
+mod workflow;
+pub use workflow::{TokenPipelineOptions, import_token_pipeline};

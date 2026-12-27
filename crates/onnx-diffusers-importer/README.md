@@ -61,3 +61,26 @@ while retaining FP16 source storage.
 The importer skips the encoder namespace and enabled encoder-side quantization
 projection. Every other weight must be used. Supported attention keys are
 `to_q`, `to_k`, `to_v` and `to_out.0`. Legacy aliases are not inferred.
+
+## Token-conditioned reference workflow
+
+`import_token_pipeline(root, admission, options)` assembles a portable model
+with a CLIP text encoder, conditional UNet, deterministic scheduler, decode-only
+VAE and RGB normalization. This initial reference profile accepts an SD
+pipeline with an unclipped epsilon DDIM scheduler, FP32 model inputs and no
+required output processing. A declared safety checker prevents import.
+All components use the unsuffixed checkpoint. The model does not tokenize
+prompts or generate random noise.
+
+- Provide `input_ids` as fully padded int64 CLIP rows at the encoder context
+  length. The mask is all ones. For guidance, provide all negative rows
+  followed by all positive rows. Use `guidance_scale: None` for positive only.
+- Provide `noise` as FP32 NCHW for the original batch at latent resolution.
+  The workflow initializes it once, reads actual timesteps from the schedule
+  and carries only the original batch between iterations.
+- Read `image` as FP32 NCHW RGB in [0, 1]. Set `max_output_pixels` for the
+  whole decoded batch. Image geometry and the step count are import options.
+
+The offline Native Engine regression serializes the assembled components,
+references original SafeTensors through hard links, loads a temporary package
+and checks every pixel against a two-step synthetic reference.
