@@ -850,7 +850,9 @@ class and presence probabilities, applies the checkpoint's strict score
 threshold, and suppresses overlapping positive-logit masks when enabled.
 `select_for_prompt` preserves accepted query indices for box lookup and
 returns prompt-tagged, borrowed mask rows for association. Apply suppression
-on the detector raster before aligning selected masks to the association raster.
+on the detector raster. For the published Video profile, validate both the
+detector and selected low-resolution tracker masks with the planner's
+`association_pixels`; do not substitute upscaled tracker masks.
 Use `import_sam3_video_associator` to compare accepted detections with
 existing tracks on a common mask raster. It keeps prompt groups separate
 and returns new detections, unmatched and empty tracks, and candidates

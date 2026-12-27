@@ -14,7 +14,6 @@ use onnx_transformers_importer::{
     import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_checkpoint,
     import_sam3_tracker_video_external_mask_components, import_sam3_video_frame_planner,
 };
-use std::num::NonZeroUsize;
 
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
     let path = root.join("video_replay");
@@ -186,6 +185,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let config = json!({
         "model_type": "sam3_video",
         "architectures": ["Sam3VideoModel"],
+        "low_res_mask_size": 8,
         "detector_config": {"model_type": "sam3", "vision_config": config["vision_config"]},
         "tracker_config": config,
     });
@@ -516,8 +516,13 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             assert_eq!(empty[4].as_bytes(), absent[0].as_bytes());
             selected = vec![present[0].clone(), present[1].clone(), present[4].clone()];
         }
+        let memory_mask = if frame == 0 {
+            &selected[1]
+        } else {
+            &selected[0]
+        };
         let encoded = entry
-            .run(&[("vision_features", vision), ("mask_logits", &selected[1])])
+            .run(&[("vision_features", vision), ("mask_logits", memory_mask)])
             .unwrap();
         assert_eq!(encoded[0].shape, [4, 1, 4]);
         assert!(decoded[3].to_vec_f32()[0] > 0.);
@@ -527,7 +532,8 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             slot: frame as i64,
         };
         let result = if frame == 0 {
-            let detection_mask = [1.; 16];
+            let detection_mask = [1.; 64];
+            let pixels = policy.association_pixels([8, 8]).unwrap();
             let detections = [Sam3VideoAssociationDetection {
                 prompt_id: 7,
                 score: 0.95,
@@ -535,7 +541,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             }];
             let external = [ExternalMaskFrame {
                 slot: 0,
-                mask: &Tensor::from_f32(&[1, 1, 4, 4], &detection_mask).unwrap(),
+                mask: &Tensor::from_f32(&[1, 1, 8, 8], &detection_mask).unwrap(),
                 image_embeddings: coarse,
                 vision_features: vision,
                 fine_features: fine,
@@ -551,7 +557,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                             index: frame,
                             reverse: false,
                             streaming: false,
-                            pixels: NonZeroUsize::new(detection_mask.len()).unwrap(),
+                            pixels,
                             detections: &detections,
                             tracks: &[],
                             tracker_scores: &Default::default(),
@@ -593,8 +599,12 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             };
             let plan = |slot, metadata: &History, predictions: &[nxrt_engine::pipeline::frame_bank::PropagatedFrame]| {
                 let raw = &predictions[0];
-                let mask_logits = raw.high_res_mask_logits.to_vec_f32();
-                let pixels = NonZeroUsize::new(mask_logits.len()).unwrap();
+                let raw_mask = &raw.selected_mask_logits;
+                let [1, 1, height, width] = raw_mask.shape.as_slice() else {
+                    panic!("expected a single selected tracker mask");
+                };
+                let mask_logits = raw_mask.to_vec_f32();
+                let pixels = policy.association_pixels([*height, *width])?;
                 let tracks = [Sam3VideoAssociationTrack {
                     object_id: 0,
                     prompt_id: 7,
@@ -624,7 +634,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     propagated: vec![PropagatedFrameUpdate {
                         prediction_index: 0,
                         slot,
-                        mask_logits: Tensor::from_f32(&raw.high_res_mask_logits.shape, &memory.mask_logits)?,
+                        mask_logits: Tensor::from_f32(&raw_mask.shape, &memory.mask_logits)?,
                         object_score_logits: Tensor::from_f32(&[1, 1], &memory.object_score_logits)?,
                     }],
                     external_masks: &[],
