@@ -3757,13 +3757,45 @@ captures and counts both arms against construction limits. Both arms
 must return the same nonempty list of fixed tensor shapes and dtypes.
 Only the selected arm runs. Admission checks both arms for hidden state,
 even when the caller always selects the other one. Keep opaque operations
-outside the branches. Nested control flow and `Scan` remain unsupported
-in native state graphs.
+outside the branches. Tensor branches and closed loops can nest within
+one another. The ONNX `Scan` operator remains unsupported in this profile.
 
 The [Native CPU test](../../crates/nxrt-mobius/src/state/tests/conformance/native_if.rs)
 round-trips the graph through ONNX. An invalid index is harmless when
 skipping and fails when advancing. After cancellation, a fresh session
 reproduces the first draw from the same checkpoint as a sibling fork.
+
+### Compose tensor scopes under one publication
+
+A stochastic solver might refine only certain steps. Moving the choice
+outside the graph would require a return to the caller at every step.
+Keep the decision near its inputs and pass only tensors across it.
+
+```text
+StateRead ─► Loop (latent, stream, order) ─► StateReplace ─► one candidate
+               │                      ▲
+               └─► If (refine) ───────┤
+                    true   gather, draw, update
+                    false  keep both fields
+```
+
+A branch can capture a tensor used only in a deeper arm. Look up its
+definition through enclosing branches, stopping at the nearest loop.
+A tensor from outside that loop must first enter as a positional carry.
+Symbol IDs are local to each graph. Mobius gives definitions and all
+their lexical uses the same new name when attaching a subtree. The
+parent pays for every descendant node and inline constant, including
+unselected arms. Native admission limits nesting to 16 levels before
+recursive validation. Loader limits apply independently.
+
+The [conditional loop](../../crates/nxrt-mobius/src/state/tests/conformance/native_if.rs)
+runs three iterations on Native CPU. Only the middle step advances
+the Philox counter. Its trace contains the initial latent followed by
+two copies of the updated latent. An error in that middle step leaves
+the original checkpoint intact. Cancelling after staging also discards
+the entire candidate. Retrying on a fresh session reproduces the trace.
+An implicit generator in either arm prevents replayable execution even
+if that arm would be skipped.
 
 ### Cancel and replay a graph loop
 
@@ -3801,8 +3833,8 @@ dtypes, then optional fixed-shape rows. All stacked scans share one symbolic
 leading dimension for the number of iterations actually executed.
 Mobius accepts inline constants and accounts for body nodes and bytes in
 the parent limits. Keep parameters and model metadata outside the body.
-Native admission excludes captures, nested graphs and opaque operations
-inside the loop body.
+A loop body can contain tensor control flow. It cannot read through the
+loop boundary by name or operate on opaque values.
 
 An ONNX `Loop` can carry the latent and the six stream words together.
 The [denoising fixture](../../crates/nxrt-mobius/src/state/tests/conformance/denoising.rs)

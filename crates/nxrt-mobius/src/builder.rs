@@ -505,6 +505,65 @@ pub struct OpBuilder<'a> {
     pub(crate) builder: &'a mut GraphBuilder,
 }
 
+// Bodies have been checked by nxrt-ir before either traversal. Charge the
+// complete subtree even when its builder had a larger independent limit.
+fn body_nodes(g: &Graph) -> usize {
+    g.subgraphs().values().fold(g.num_nodes(), |n, child| {
+        n.saturating_add(body_nodes(child))
+    })
+}
+
+impl GraphBuilder {
+    // Each attached subtree already has unique local names. Rename the
+    // definitions and their lexical uses together when changing parent.
+    fn rename_body(&mut self, body: &mut Graph, bindings: &HashMap<ValueId, ValueId>) {
+        fn rename(
+            parent: &mut GraphBuilder,
+            body: &mut Graph,
+            names: &mut HashMap<String, String>,
+        ) {
+            let nested = !body.subgraphs().is_empty();
+            for mut v in body.values_mut() {
+                let name = match v.name.as_ref() {
+                    Some(old) if nested => names
+                        .entry(old.clone())
+                        .or_insert_with(|| parent.fresh_name())
+                        .clone(),
+                    old => old
+                        .and_then(|n| names.get(n))
+                        .cloned()
+                        .unwrap_or_else(|| parent.fresh_name()),
+                };
+                v.set_name(Some(name));
+            }
+            // Hash iteration must not choose the serialized names.
+            let mut children = body.subgraphs_mut().collect::<Vec<_>>();
+            children.sort_unstable_by_key(|(key, _)| *key);
+            for (_, child) in children {
+                rename(parent, child, names);
+            }
+        }
+        let mut names = HashMap::new();
+        for (&local, &actual) in bindings {
+            self.captured.insert(actual);
+            let name = body
+                .value(local)
+                .name
+                .clone()
+                .expect("named builder formal");
+            names.insert(
+                name,
+                self.graph
+                    .value(actual)
+                    .name
+                    .clone()
+                    .expect("named builder capture"),
+            );
+        }
+        rename(self, body, &mut names);
+    }
+}
+
 impl crate::functional::EmbeddingOps for OpBuilder<'_> {
     type Value = Value;
 

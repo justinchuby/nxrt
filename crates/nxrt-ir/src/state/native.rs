@@ -213,8 +213,9 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
             graph.ir_version
         ));
     }
-    tensor_control::check_scopes(graph)?;
+    tensor_control::preflight(graph, 0)?;
     require_revisions(graph)?;
+    tensor_control::check_scopes(graph)?;
     let mut bounds = HashMap::new();
     for input in inputs {
         if input.capacity.get() > i64::MAX as usize {
