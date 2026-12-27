@@ -306,3 +306,61 @@ fn reject_conflicting_entries_links_descriptors_and_expansion() {
     };
     assert!(PackageArchive::open(source, limits).is_err());
 }
+
+#[test]
+fn graph_selection_reads_only_selected_descriptors_and_excludes_host_paths() {
+    let digest = "a".repeat(64);
+    let manifest = serde_json::json!({
+        "schema_version":"1.0", "layout":"installed",
+        "components":{"image":"descriptors","other":"absent"},
+        "shared_assets":{(digest.clone()):"assets"}
+    })
+    .to_string();
+    let component = serde_json::json!({
+        "component_name":"image",
+        "variants":{
+            "cpu":{"variant_directory":"v","executor_info":{"ort":"executor.json"}},
+            "escape":{"variant_directory":"v","executor_info":{"nxrt":{"model_file":"../assets/model.onnx"}}},
+            "wrong":{"variant_directory":".","executor_info":{"nxrt":{"schema_version":"2.0","model_file":"assets/model.onnx"}}}
+        }
+    }).to_string();
+    let executor = serde_json::json!({
+        "model_file":format!("sha256:{digest}/model.onnx"),
+        "tokenizer":"not-installed","inference_metadata":"not-installed"
+    })
+    .to_string();
+    let mut writer = PackageWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in [
+        ("assets/model.onnx", "graph"),
+        ("descriptors/component.json", component.as_str()),
+        ("manifest.json", manifest.as_str()),
+        ("v/executor.json", executor.as_str()),
+    ] {
+        writer = writer
+            .add_file(name, data.len() as u64, data.as_bytes())
+            .unwrap();
+    }
+    let mut archive = open(writer.finish().unwrap().into_inner()).unwrap();
+    let mut select = |name: &str, limit| {
+        archive.select_graph(Some("image"), &crate::SelectionRequest::named(name), limit)
+    };
+    assert_eq!(select("cpu", 4096).unwrap(), "assets/model.onnx");
+    assert!(
+        select("cpu", manifest.len() as u64)
+            .unwrap_err()
+            .to_string()
+            .contains("component.json")
+    );
+    assert!(
+        select("escape", 4096)
+            .unwrap_err()
+            .to_string()
+            .contains("escapes")
+    );
+    assert!(
+        select("wrong", 4096)
+            .unwrap_err()
+            .to_string()
+            .contains("executor schema")
+    );
+}

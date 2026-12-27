@@ -588,3 +588,18 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     fs::remove_file(path).unwrap();
     assert!(status.unwrap().success());
 }
+
+#[cfg(unix)]
+#[test]
+fn confines_root_manifest_before_parsing() {
+    let root = scratch("manifest-symlink");
+    let package = root.join("package");
+    fs::create_dir(&package).unwrap();
+    write(&root.join("outside.json"), "this should never be parsed");
+    std::os::unix::fs::symlink("../outside.json", package.join("manifest.json")).unwrap();
+    let error = ModelPackage::open(package).unwrap_err();
+    assert!(
+        error.to_string().contains("outside package root"),
+        "{error}"
+    );
+}

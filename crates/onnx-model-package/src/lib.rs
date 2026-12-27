@@ -2,6 +2,7 @@
 
 pub mod archive;
 
+mod graph;
 mod prepared;
 pub use prepared::{PreparedArtifact, PreparedSelection, PreparedTarget};
 
@@ -289,6 +290,61 @@ pub struct ExecutorInfo {
     pub unknown_fields: Map<String, Value>,
 }
 
+impl Manifest {
+    fn component(
+        &self,
+        name: &str,
+        read: impl FnOnce(&str) -> Result<Component, PackageError>,
+    ) -> Result<Component, PackageError> {
+        let reference = self
+            .components
+            .get(name)
+            .ok_or_else(|| PackageError::UnknownComponent(name.to_string()))?;
+        let component: Component = match reference {
+            ComponentReference::Inline(component) => Ok(component.as_ref().clone()),
+            ComponentReference::External(reference) => read(reference),
+        }?;
+        component.validate_index(name)?;
+        Ok(component)
+    }
+}
+
+impl Variant {
+    fn executor(
+        &self,
+        variant_name: &str,
+        read: impl FnOnce(&str) -> Result<ExecutorInfo, PackageError>,
+    ) -> Result<ExecutorInfo, PackageError> {
+        let (namespace, value) = self
+            .executor_info
+            .get_key_value("nxrt")
+            .or_else(|| self.executor_info.get_key_value("ort"))
+            .ok_or_else(|| {
+                PackageError::Invalid(format!(
+                    "variant '{variant_name}' has no executor_info.nxrt or executor_info.ort"
+                ))
+            })?;
+        let executor_info = match value {
+            Value::String(reference) => read(reference),
+            Value::Object(_) => serde_json::from_value(value.clone()).map_err(|source| {
+                PackageError::Json {
+                    path: PathBuf::from(format!(
+                        "{MANIFEST_FILE}:components.*.variants.{variant_name}.executor_info.{namespace}"
+                    )),
+                    source,
+                }
+            }),
+            _ => Err(PackageError::Invalid(format!(
+                "executor_info.{namespace} for variant '{variant_name}' must be an object or path"
+            ))),
+        }?;
+        if let Some(version) = &executor_info.schema_version {
+            validate_version(version, "executor")?;
+        }
+        Ok(executor_info)
+    }
+}
+
 /// Requested package variant attributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SelectionRequest {
@@ -411,14 +467,20 @@ impl SelectedVariantIndex<'_> {
         Ok(path)
     }
 
-    /// Validate and resolve all selected executable payloads after admission.
-    pub fn resolve(&self) -> Result<SelectedVariant, PackageError> {
+    /// Resolve just the graph. Programmatic callers supply their own inputs.
+    pub fn model_path(&self) -> Result<PathBuf, PackageError> {
         let model_path = self.package.resolve_path(
             &self.variant_directory,
             &self.executor_info.model_file,
             true,
         )?;
         ensure_file(&model_path, "model_file")?;
+        Ok(model_path)
+    }
+
+    /// Validate and resolve all selected executable payloads after admission.
+    pub fn resolve(&self) -> Result<SelectedVariant, PackageError> {
+        let model_path = self.model_path()?;
         let inference_metadata_path = self.inference_metadata_path()?;
         let tokenizer_directory = self.tokenizer_directory()?;
         for (key, reference) in &self.executor_info.session_options {
@@ -447,6 +509,7 @@ pub struct ModelPackage {
     root: PathBuf,
     manifest: Manifest,
     trust: HostTrust,
+    json_limit: u64,
 }
 
 impl ModelPackage {
@@ -466,24 +529,33 @@ impl ModelPackage {
     /// [`HostTrust::Confined`] (used by [`ModelPackage::open`]) never permits
     /// such escapes, even when the manifest declares `"layout": "installed"`.
     pub fn open_with_trust(root: impl AsRef<Path>, trust: HostTrust) -> Result<Self, PackageError> {
-        let root = root.as_ref();
+        Self::open_index(root.as_ref(), trust, MAX_JSON_BYTES)
+    }
+
+    /// Open a confined directory with a lower per-document JSON budget.
+    pub fn open_bounded(root: &Path, limit: u64) -> Result<Self, PackageError> {
+        Self::open_index(root, HostTrust::Confined, limit.min(MAX_JSON_BYTES))
+    }
+
+    fn open_index(root: &Path, trust: HostTrust, json_limit: u64) -> Result<Self, PackageError> {
         if !root.is_dir() {
             return Err(PackageError::Invalid(format!(
                 "package directory does not exist: {}",
                 root.display()
             )));
         }
-        let manifest_path = root.join(MANIFEST_FILE);
-        let manifest: Manifest = read_json(&manifest_path)?;
-        manifest.validate_index()?;
         let root = root.canonicalize().map_err(|source| PackageError::Io {
             path: root.to_path_buf(),
             source,
         })?;
+        let manifest_path = canonicalize_reference(&root, &root.join(MANIFEST_FILE), true)?;
+        let manifest: Manifest = read_json(&manifest_path, json_limit)?;
+        manifest.validate_index()?;
         Ok(Self {
             root,
             manifest,
             trust,
+            json_limit,
         })
     }
 
@@ -529,27 +601,17 @@ impl ModelPackage {
     }
 
     fn load_component(&self, name: &str) -> Result<Component, PackageError> {
-        let reference = self
-            .manifest
-            .components
-            .get(name)
-            .ok_or_else(|| PackageError::UnknownComponent(name.to_string()))?;
-        let component: Component = match reference {
-            ComponentReference::Inline(component) => Ok(component.as_ref().clone()),
-            ComponentReference::External(reference) => {
-                let mut path = self.resolve_path(&self.root, reference, true)?;
-                if path.is_dir() {
-                    // The implicit `component.json` under an external component
-                    // directory must pass the same confinement check as any
-                    // other reference; a symlinked component.json could
-                    // otherwise escape the package root.
-                    path = self.canonicalize_confined(&path.join(COMPONENT_FILE))?;
-                }
-                read_json(&path)
+        self.manifest.component(name, |reference| {
+            let mut path = self.resolve_path(&self.root, reference, true)?;
+            if path.is_dir() {
+                // The implicit `component.json` under an external component
+                // directory must pass the same confinement check as any
+                // other reference; a symlinked component.json could
+                // otherwise escape the package root.
+                path = self.canonicalize_confined(&path.join(COMPONENT_FILE))?;
             }
-        }?;
-        component.validate_index(name)?;
-        Ok(component)
+            read_json(&path, self.json_limit)
+        })
     }
 
     fn describe_selected(
@@ -565,10 +627,10 @@ impl ModelPackage {
                 variant_directory.display()
             )));
         }
-        let executor_info = self.load_executor_info(variant_name, variant, &variant_directory)?;
-        if let Some(version) = &executor_info.schema_version {
-            validate_version(version, "executor")?;
-        }
+        let executor_info = variant.executor(variant_name, |reference| {
+            let path = self.resolve_path(&variant_directory, reference, true)?;
+            read_json(&path, self.json_limit)
+        })?;
         Ok(SelectedVariantIndex {
             package: self,
             component_name: component_name.to_owned(),
@@ -576,40 +638,6 @@ impl ModelPackage {
             variant_directory,
             executor_info,
         })
-    }
-
-    fn load_executor_info(
-        &self,
-        variant_name: &str,
-        variant: &Variant,
-        variant_directory: &Path,
-    ) -> Result<ExecutorInfo, PackageError> {
-        let (namespace, value) = variant
-            .executor_info
-            .get_key_value("nxrt")
-            .or_else(|| variant.executor_info.get_key_value("ort"))
-            .ok_or_else(|| {
-                PackageError::Invalid(format!(
-                    "variant '{variant_name}' has no executor_info.nxrt or executor_info.ort"
-                ))
-            })?;
-        match value {
-            Value::String(reference) => {
-                let path = self.resolve_path(variant_directory, reference, true)?;
-                read_json(&path)
-            }
-            Value::Object(_) => serde_json::from_value(value.clone()).map_err(|source| {
-                PackageError::Json {
-                    path: PathBuf::from(format!(
-                        "{MANIFEST_FILE}:components.*.variants.{variant_name}.executor_info.{namespace}"
-                    )),
-                    source,
-                }
-            }),
-            _ => Err(PackageError::Invalid(format!(
-                "executor_info.{namespace} for variant '{variant_name}' must be an object or path"
-            ))),
-        }
     }
 
     fn resolve_optional_file(
@@ -638,23 +666,7 @@ impl ModelPackage {
     /// Canonicalize an existing path (resolving symlinks) and, when confinement
     /// is enforced, reject it if the real path escapes the package root.
     fn canonicalize_confined(&self, path: &Path) -> Result<PathBuf, PackageError> {
-        if !path.exists() {
-            return Err(PackageError::Invalid(format!(
-                "referenced path does not exist: {}",
-                path.display()
-            )));
-        }
-        let canonical = path.canonicalize().map_err(|source| PackageError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        if self.confinement_enforced() && !canonical.starts_with(&self.root) {
-            return Err(PackageError::Invalid(format!(
-                "package reference resolves outside package root: {}",
-                path.display()
-            )));
-        }
-        Ok(canonical)
+        canonicalize_reference(&self.root, path, self.confinement_enforced())
     }
 
     fn resolve_path(
@@ -716,21 +728,52 @@ fn has_package_suffix(path: &Path) -> bool {
     })
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, PackageError> {
-    let metadata = fs::metadata(path).map_err(|source| PackageError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if metadata.len() > MAX_JSON_BYTES {
+fn canonicalize_reference(
+    root: &Path,
+    path: &Path,
+    confined: bool,
+) -> Result<PathBuf, PackageError> {
+    if !path.exists() {
         return Err(PackageError::Invalid(format!(
-            "JSON file exceeds {MAX_JSON_BYTES} bytes: {}",
+            "referenced path does not exist: {}",
             path.display()
         )));
     }
-    let bytes = fs::read(path).map_err(|source| PackageError::Io {
+    let canonical = path.canonicalize().map_err(|source| PackageError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    if confined && !canonical.starts_with(root) {
+        return Err(PackageError::Invalid(format!(
+            "package reference resolves outside package root: {}",
+            path.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path, limit: u64) -> Result<T, PackageError> {
+    use std::io::Read;
+    let io = |source| PackageError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    ensure_file(path, "JSON document")?;
+    let file = fs::File::open(path).map_err(io)?;
+    let oversized = || {
+        PackageError::Invalid(format!(
+            "JSON file exceeds {limit} bytes: {}",
+            path.display()
+        ))
+    };
+    if file.metadata().map_err(io)?.len() > limit {
+        return Err(oversized());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(io)?;
+    if bytes.len() as u64 > limit {
+        return Err(oversized());
+    }
     serde_json::from_slice(&bytes).map_err(|source| PackageError::Json {
         path: path.to_path_buf(),
         source,
