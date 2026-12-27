@@ -230,10 +230,7 @@ fn cuda_resident_handoff_shares_and_bridges() {
     siblings(cuda_plugin(), cuda_plugin());
 }
 
-#[test]
-fn quarantined_after_staging_cannot_displace_a_healthy_source() {
-    let (_a, a) = crate::plugin_provider::domain_tests::device_fixture("handoff-live");
-    let (_b, b) = crate::plugin_provider::domain_tests::device_fixture("handoff-lost");
+fn history_plans(a: &Path, b: &Path) -> ([ResidentFeedbackSession; 2], TensorStateSpec) {
     let group = SharedWeightGroup::new("filter");
     let spec = schema(&group);
     let bind = |path: &Path| {
@@ -242,8 +239,76 @@ fn quarantined_after_staging_cannot_displace_a_healthy_source() {
             .prepare_resident_feedback(&session, &spec, &[PORT])
             .unwrap()
     };
-    let from = bind(&a);
-    let to = bind(&b);
+    ([bind(a), bind(b)], spec)
+}
+
+#[test]
+fn fenced_standby_recovers_after_lost_submission_without_another_host_bridge() {
+    let (_a, a) = crate::plugin_provider::domain_tests::device_fixture("primary");
+    let (_b, b) = crate::plugin_provider::domain_tests::device_fixture("standby");
+    let ([primary, standby], spec) = history_plans(&a, &b);
+    let head = primary.start(&seed(&spec)).unwrap();
+    let pin = submit(&primary, reserve(&head), 7)
+        .finish()
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    let backup = standby
+        .plan_handoff(&pin)
+        .unwrap()
+        .stage(&head, BRIDGE)
+        .unwrap()
+        .into_pin()
+        .unwrap();
+    let late = primary
+        .plan_handoff(&pin)
+        .unwrap()
+        .stage(&head, SHARE)
+        .unwrap();
+    let ticket = reserve(&head);
+    let receipt = ticket.receipt();
+    assert!(submit(&primary, ticket, 14).finish().is_err());
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert!(
+        late.into_pin()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Quarantined")
+    );
+    assert!(
+        standby
+            .plan_handoff(&pin)
+            .unwrap()
+            .stage(&head, BRIDGE)
+            .is_err()
+    );
+    let repair = standby
+        .plan_handoff(&pin)
+        .unwrap()
+        .with_replica(&backup)
+        .unwrap();
+    assert_eq!(repair.transfer(), ResidentTransfer::Shared { bytes: 4 });
+    repair.stage(&head, SHARE).unwrap().install(&head).unwrap();
+    assert_eq!(&head.version().unwrap(), pin.version());
+    drop((backup, primary, pin));
+    // The fixture checks the input history before advancing it.
+    let next = submit(&standby, reserve(&head), 8)
+        .finish()
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    assert_eq!(next.version().epoch(), 2);
+    check(&next, 9.);
+}
+
+#[test]
+fn quarantined_after_staging_cannot_displace_a_healthy_source() {
+    let (_a, a) = crate::plugin_provider::domain_tests::device_fixture("handoff-live");
+    let (_b, b) = crate::plugin_provider::domain_tests::device_fixture("handoff-lost");
+    let ([from, to], spec) = history_plans(&a, &b);
     let head = from.start(&seed(&spec)).unwrap();
     let old = head.pin().unwrap();
     let checkpoint = old

@@ -143,17 +143,25 @@ impl ReadyResidentStep {
 /// Preflight tied to an immutable source and an exact destination plan.
 /// Planning makes no device calls and allocates no buffers.
 pub struct ResidentHandoff<'a> {
-    source: &'a ResidentPin,
+    // The expected representation controls installation. Only the selected
+    // input supplies bytes. They can live on independent runtimes.
+    expected: &'a ResidentPin,
     target: &'a ResidentFeedbackSession,
     payload: Payload,
-    checkpoint: Option<&'a VersionPin<TensorState>>,
+    input: HandoffInput<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum HandoffInput<'a> {
+    Device(&'a ResidentState),
+    Host(&'a VersionPin<TensorState>),
 }
 
 /// A complete, fenced representation of the original logical version.
 /// Drop to discard it. Installation verifies the exact source again.
-#[must_use = "install the replica or discard the transfer"]
+#[must_use = "install the replica, keep a read pin or discard the transfer"]
 pub struct ResidentReplica {
-    source: ResidentPin,
+    expected: ResidentPin,
     state: ResidentState,
 }
 
@@ -209,7 +217,16 @@ impl ResidentFeedbackSession {
     /// Match slots by their shared schema, independently of the two graphs'
     /// port orders. Equal labels or a common device ordinal grant no access.
     pub fn plan_handoff<'a>(&'a self, source: &'a ResidentPin) -> Result<ResidentHandoff<'a>> {
-        let base = source.get();
+        let payload = self.handoff_payload(source.get())?;
+        Ok(ResidentHandoff {
+            expected: source,
+            target: self,
+            payload,
+            input: HandoffInput::Device(source.get()),
+        })
+    }
+
+    fn handoff_payload(&self, base: &ResidentState) -> Result<Payload> {
         if !Arc::ptr_eq(&base.layout.spec.0, &self.layout.spec.0) {
             return Err(rejected("foreign resident handoff spec. Bind both plans with the same TensorStateSpec and weight group".into()));
         }
@@ -224,12 +241,7 @@ impl ResidentFeedbackSession {
             }
             payload.add(base.values[i].byte_len())?;
         }
-        Ok(ResidentHandoff {
-            source,
-            target: self,
-            payload,
-            checkpoint: None,
-        })
+        Ok(payload)
     }
 }
 
@@ -244,33 +256,44 @@ pub struct ResidentPrefetch<'a> {
 }
 
 impl<'a> ResidentHandoff<'a> {
+    /// Select an immutable Device copy of the very same logical version
+    /// instead of reading the current head. Share its backing if possible.
+    /// The original head representation remains the installation condition.
+    pub fn with_replica(mut self, pin: &'a ResidentPin) -> Result<Self> {
+        pin.version().check(self.expected.version())?;
+        self.payload = self.target.handoff_payload(pin.get())?;
+        self.input = HandoffInput::Device(pin.get());
+        Ok(self)
+    }
+
     /// Read every slot from a verified Host copy of this exact version.
     /// The Device pin identifies the representation to replace and need
     /// not be readable. Only the destination receives provider calls.
     pub fn with_checkpoint(mut self, checkpoint: &'a VersionPin<TensorState>) -> Result<Self> {
-        checkpoint.version().check(self.source.version())?;
+        checkpoint.version().check(self.expected.version())?;
         self.target.check_seed(checkpoint.get())?;
-        self.checkpoint = Some(checkpoint);
+        self.input = HandoffInput::Host(checkpoint);
         Ok(self)
     }
 
     pub fn transfer(&self) -> ResidentTransfer {
         let Payload { bytes, peak } = self.payload;
-        if self.checkpoint.is_some() {
-            ResidentTransfer::Checkpoint {
+        match self.input {
+            HandoffInput::Host(_) => ResidentTransfer::Checkpoint {
                 upload_bytes: bytes,
+            },
+            HandoffInput::Device(state)
+                if self
+                    .target
+                    .stream()
+                    .shares_runtime_with(&state.layout.stream) =>
+            {
+                ResidentTransfer::Shared { bytes }
             }
-        } else if self
-            .target
-            .stream()
-            .shares_runtime_with(&self.source.get().layout.stream)
-        {
-            ResidentTransfer::Shared { bytes }
-        } else {
-            ResidentTransfer::ViaHost {
+            HandoffInput::Device(_) => ResidentTransfer::ViaHost {
                 bytes_per_direction: bytes,
                 peak_staging_bytes: peak,
-            }
+            },
         }
     }
 
@@ -281,7 +304,7 @@ impl<'a> ResidentHandoff<'a> {
         head: &'a ResidentHandle,
         limits: ResidentTransferLimits,
     ) -> Result<ResidentPrefetch<'a>> {
-        head.check_replica_source(self.source)?;
+        head.check_replica_source(self.expected)?;
         match self.transfer() {
             ResidentTransfer::Shared { .. } => {}
             ResidentTransfer::ViaHost {
@@ -297,7 +320,7 @@ impl<'a> ResidentHandoff<'a> {
         Ok(ResidentPrefetch {
             head,
             host_staging: limits.host_staging,
-            values: Vec::with_capacity(self.source.get().values.len()),
+            values: Vec::with_capacity(self.target.layout.slots.len()),
             route: self,
         })
     }
@@ -324,7 +347,7 @@ impl ResidentPrefetch<'_> {
     /// reuses the entire payload without copying it.
     pub fn next_slot(&self) -> (&str, usize) {
         let i = self.values.len();
-        let base = self.route.source.get();
+        let base = self.route.expected.get();
         (&base.layout.spec.0.slots[i].name, base.values[i].byte_len())
     }
 
@@ -332,32 +355,31 @@ impl ResidentPrefetch<'_> {
     /// slots. Only a complete replica has installation authority. A failure
     /// consumes the partial destination, including previously imported slots.
     pub fn advance(mut self) -> Result<ControlFlow<ResidentReplica, Self>> {
-        let source = self.route.source;
-        self.head.check_replica_source(source)?;
-        let base = source.get();
+        let expected = self.route.expected;
+        self.head.check_replica_source(expected)?;
         let i = self.values.len();
         let target = self.route.target;
-        let tensor = match self.route.checkpoint {
-            Some(pin) => target.upload_pinned_slot(pin, i),
-            None => target.stream().import_resident(
+        let tensor = match self.route.input {
+            HandoffInput::Host(pin) => target.upload_pinned_slot(pin, i),
+            HandoffInput::Device(base) => target.stream().import_resident(
                 &base.layout.stream,
                 &base.values[i],
                 self.host_staging,
             ),
         }
         .map_err(|source| crate::SessionError::ResidentHandoff {
-            slot: base.layout.spec.0.slots[i].name.clone(),
+            slot: target.layout.spec.0.slots[i].name.clone(),
             source,
         })?;
         self.values.push(tensor);
-        if self.values.len() < base.values.len() {
+        if self.values.len() < target.layout.slots.len() {
             return Ok(ControlFlow::Continue(self));
         }
-        if self.route.checkpoint.is_some() {
+        if matches!(self.route.input, HandoffInput::Host(_)) {
             target.stream().ensure_idle()?;
         }
         Ok(ControlFlow::Break(ResidentReplica {
-            source: source.clone(),
+            expected: expected.clone(),
             state: ResidentState {
                 layout: target.layout.clone(),
                 values: self.values,
@@ -367,11 +389,19 @@ impl ResidentPrefetch<'_> {
 }
 
 impl ResidentReplica {
+    /// Retain the fenced destination independently, without changing the
+    /// head or keeping the old representation alive. A later handoff must
+    /// recheck this pin against the then-current version.
+    pub fn into_pin(self) -> Result<ResidentPin> {
+        self.state.layout.stream.ensure_not_quarantined()?;
+        Ok(self.expected.verified_replica(self.state))
+    }
+
     /// Keep the semantic epoch and existing readers. A writer that already
     /// reserved this version retains its base and may still commit.
     pub fn install(self, head: &ResidentHandle) -> Result<()> {
         // A later, independent submission may have lost its fence after staging.
         self.state.layout.stream.ensure_idle()?;
-        Ok(head.install_verified_replica(&self.source, self.state)?)
+        Ok(head.install_verified_replica(&self.expected, self.state)?)
     }
 }
