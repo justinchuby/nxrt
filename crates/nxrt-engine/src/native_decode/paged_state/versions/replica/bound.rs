@@ -111,7 +111,7 @@ impl BoundPools {
         let cache = loan.cache();
         let rows = index_rows(store, cache, layout, inputs, super::Indices::Table)?;
         let placement = &mut self.placement;
-        placement.build(cache, &rows, inputs, layout, self.resident.as_deref())?;
+        placement.build(cache, &rows, layout, self.resident.as_deref())?;
         // A ranged write may fail after changing memory. Trust no cached bytes
         // again until a complete refresh (including all padding) succeeds.
         let old = self.resident.take();
@@ -132,10 +132,7 @@ impl BoundPools {
         }
         let bytes = self.table.unique_host_bytes_mut()?;
         let mut start = None;
-        for (i, value) in placement
-            .table(&rows, inputs, layout.blocks_per_sequence)
-            .enumerate()
-        {
+        for (i, value) in placement.table(&rows).enumerate() {
             let offset = i * 4;
             let word = value.to_ne_bytes();
             if old.is_none() || bytes[offset..offset + 4] != word {
