@@ -302,20 +302,30 @@ fn valid_compatibility(info: &str) -> bool {
     !info.trim().is_empty() && !info.contains('\0')
 }
 
+/// Unlock at the end of this lease. Closing one descriptor can leave
+/// the lock live while a subprocess still holds a duplicate.
+pub(super) struct CacheLock(std::fs::File);
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct CacheReader<'a> {
     entry: &'a EpContextCacheEntry,
-    file: std::fs::File,
+    lock: CacheLock,
 }
 
 impl CacheReader<'_> {
     /// Only a reader that actually probed this entry can attempt replacement.
     /// Withdraw the wrapper before the EP can replace any external blobs.
     /// Keep the exclusive file open through compilation and publication.
-    pub(super) fn try_replace(self) -> Option<std::fs::File> {
-        self.file.unlock().ok()?;
-        self.file.try_lock().ok()?;
+    pub(super) fn try_replace(self) -> Option<CacheLock> {
+        self.lock.0.unlock().ok()?;
+        self.lock.0.try_lock().ok()?;
         remove_optional(&self.entry.ctx_onnx_path).ok()?;
-        Some(self.file)
+        Some(self.lock)
     }
 }
 
@@ -335,7 +345,10 @@ impl EpContextCacheEntry {
             .or_else(|_| std::fs::File::open(path))
             .ok()?;
         file.try_lock_shared().ok()?;
-        Some(CacheReader { entry: self, file })
+        Some(CacheReader {
+            entry: self,
+            lock: CacheLock(file),
+        })
     }
 
     fn compatible(&self, validate: impl FnOnce(&str) -> Option<PluginModelCompatibility>) -> bool {
@@ -504,6 +517,7 @@ impl EpContextDiskCache {
             ))
         })?;
 
+        let _lock = CacheLock(lock_file);
         let mut manifest = self
             .load_group_manifest(group_id)?
             .unwrap_or_else(|| EpContextGroupManifest::new(group_id));
@@ -516,9 +530,7 @@ impl EpContextDiskCache {
                 "failed to serialize EPContext group manifest for '{group_id}': {e}"
             ))
         })?;
-        let commit_res = atomic_write(&manifest_path, json.as_bytes());
-        let _ = lock_file.unlock();
-        commit_res?;
+        atomic_write(&manifest_path, json.as_bytes())?;
         Ok(manifest)
     }
 
@@ -1311,6 +1323,36 @@ mod tests {
         }
         assert!(!probe("validate-explicit", explicit(8), " gpu:7 "));
         assert!(!probe("validate-future-abi", automatic, " gpu:7 "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_leases_end_even_with_a_duplicated_file_descriptor() {
+        let dir = std::env::temp_dir().join(format!("nxrt-context-lock-{}", std::process::id()));
+        let cache = EpContextDiskCache::new(&dir);
+        let key =
+            compute_model_fingerprint(&make_graph(1, 1.0), &WeightStore::new(), &make_spec(&[]))
+                .unwrap();
+        let entry = cache.entry(&key);
+
+        // A child process can hold a duplicate between fork and exec.
+        let writer = entry.try_read().unwrap().try_replace().unwrap();
+        let inherited_writer = writer.0.try_clone().unwrap();
+        assert!(entry.try_read().is_none());
+        drop(writer);
+        let reader = entry
+            .try_read()
+            .expect("dropping the writer must allow a new reader");
+        let inherited_reader = reader.lock.0.try_clone().unwrap();
+        assert!(entry.try_read().unwrap().try_replace().is_none());
+        drop(reader);
+        let retry = entry
+            .try_read()
+            .unwrap()
+            .try_replace()
+            .expect("dropping the reader must allow replacement");
+        drop((retry, inherited_reader, inherited_writer));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
