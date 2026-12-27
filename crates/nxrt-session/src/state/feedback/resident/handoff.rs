@@ -1,8 +1,9 @@
 //! Transfer immutable fixed Device feedback independently of a graph step.
+use super::transfer::{ResidentTransferStep, Transfers};
 use super::{
-    PluginDeviceTensor, PublishedResidentStep, Readback, ReadyResidentStep, ResidentCandidate,
-    ResidentFeedbackSession, ResidentHandle, ResidentPin, ResidentPublication, ResidentState,
-    ResidentTransferLimits, Result, StateDecision, VersionPin, rejected,
+    PublishedResidentStep, Readback, ReadyResidentStep, ResidentCandidate, ResidentFeedbackSession,
+    ResidentHandle, ResidentPin, ResidentPublication, ResidentState, ResidentTransferLimits,
+    Result, StateDecision, VersionPin, rejected,
 };
 use crate::{
     HostTensorAllocator,
@@ -213,6 +214,25 @@ impl ReadyResidentStep {
         Ok(transfer)
     }
 
+    /// Decide once and admit the complete standby before copying. The
+    /// candidate and its writer stay private until explicit publication.
+    pub fn prefetch_standby(
+        self,
+        standby: &ResidentFeedbackSession,
+        limits: ResidentTransferLimits,
+        decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
+    ) -> Result<Option<PendingResidentStandby<'_>>> {
+        let Some(ready) = self.accepted(decide)? else {
+            return Ok(None);
+        };
+        ready.ticket.ensure_active()?;
+        ready.standby_transfer(standby)?.admit(limits)?;
+        Ok(Some(PendingResidentStandby {
+            ready,
+            copies: Transfers::new(standby),
+        }))
+    }
+
     /// Publish only after a full, fenced copy exists on the standby.
     /// A veto skips all state copies. Keep the previous recovery pin until
     /// success in case the primary loses its fence during readback.
@@ -222,17 +242,15 @@ impl ReadyResidentStep {
         limits: ResidentTransferLimits,
         decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
     ) -> Result<Option<(PublishedResidentStep, ResidentPin)>> {
-        let Some(ready) = self.accepted(decide)? else {
+        let Some(mut pending) = self.prefetch_standby(standby, limits, decide)? else {
             return Ok(None);
         };
-        ready.ticket.ensure_active()?;
-        ready.standby_transfer(standby)?.admit(limits)?;
-        let backup =
-            HandoffInput::Device(&ready.state).replicate(standby, limits.host_staging, || {
-                ready.ticket.ensure_active()?;
-                Ok(())
-            })?;
-        ready.publish_backed(backup).map(Some)
+        loop {
+            match pending.advance()? {
+                ControlFlow::Continue(next) => pending = next,
+                ControlFlow::Break(staged) => return staged.publish().map(Some),
+            }
+        }
     }
 
     /// Require an independent Host checkpoint for this commit. Decide first
@@ -269,6 +287,53 @@ impl ReadyResidentStep {
     }
 }
 
+/// Holds the candidate's write ticket, but no stream transaction between calls.
+#[must_use = "advance the standby or drop it to abort the candidate"]
+pub struct PendingResidentStandby<'a> {
+    ready: ReadyResidentStep,
+    copies: Transfers<'a>,
+}
+
+impl PendingResidentStandby<'_> {
+    pub fn next_transfer(&self) -> (&str, ResidentTransferStep) {
+        self.copies
+            .next(HandoffInput::Device(&self.ready.state), None)
+    }
+
+    /// Finish one copy. Even the last upload leaves publication to the caller.
+    pub fn advance(self) -> Result<ControlFlow<StagedResidentStandby, Self>> {
+        let Self { ready, copies } = self;
+        let next = copies.advance(HandoffInput::Device(&ready.state), None, || {
+            ready.ticket.ensure_active()?;
+            ready.state.layout.stream.ensure_not_quarantined()?;
+            Ok(())
+        })?;
+        Ok(match next {
+            ControlFlow::Continue(copies) => ControlFlow::Continue(Self { ready, copies }),
+            ControlFlow::Break(backup) => {
+                ControlFlow::Break(StagedResidentStandby { ready, backup })
+            }
+        })
+    }
+}
+
+/// Fully copied, still unpublished. Neither representation may escape alone.
+#[must_use = "publish the backed candidate or drop it to abort"]
+pub struct StagedResidentStandby {
+    ready: ReadyResidentStep,
+    backup: ResidentState,
+}
+
+impl StagedResidentStandby {
+    /// A sibling submission may have lost a fence on either runtime since
+    /// the final upload. Recheck both before assigning the shared version.
+    pub fn publish(self) -> Result<(PublishedResidentStep, ResidentPin)> {
+        self.ready.ticket.ensure_active()?;
+        self.backup.layout.stream.ensure_idle()?;
+        self.ready.publish_backed(self.backup)
+    }
+}
+
 /// Preflight tied to an immutable source and an exact destination plan.
 /// Planning makes no device calls and allocates no buffers. The source
 /// type and guard follow the writer, even if a backup supplies the bytes.
@@ -302,62 +367,26 @@ impl HandoffInput<'_> {
         }
     }
 
-    // A synchronous transfer still crosses one provider boundary per slot.
-    // Recheck the caller's authority before each import. Even a shared
-    // transfer needs a new representation identity for installation.
     fn replicate(
         self,
         target: &ResidentFeedbackSession,
-        host_staging: usize,
         check: impl Fn() -> Result<()>,
     ) -> Result<ResidentState> {
-        let mut values = Vec::with_capacity(target.layout.slots.len());
-        for i in 0..target.layout.slots.len() {
-            check()?;
-            values.push(self.copy_slot(target, i, host_staging)?);
-        }
-        target.stream().ensure_idle()?;
-        Ok(ResidentState {
-            layout: target.layout.clone(),
-            values,
-        })
-    }
-
-    fn copy_slot(
-        self,
-        target: &ResidentFeedbackSession,
-        i: usize,
-        host_staging: usize,
-    ) -> Result<PluginDeviceTensor> {
-        self.import(target, i, host_staging).map_err(|source| {
-            crate::SessionError::ResidentHandoff {
-                slot: target.layout.spec.0.slots[i].name.clone(),
-                source,
+        let mut copies = Transfers::new(target);
+        loop {
+            match copies.advance(self, None, &check)? {
+                ControlFlow::Continue(next) => copies = next,
+                ControlFlow::Break(state) => {
+                    target.stream().ensure_idle()?;
+                    return Ok(state);
+                }
             }
-        })
+        }
     }
 
     pub(super) fn shares_with(self, target: &ResidentFeedbackSession) -> bool {
         matches!(self, Self::Device(state)
             if target.stream().shares_runtime_with(&state.layout.stream))
-    }
-
-    // Growth and equal-profile transfers must import unchanged slots
-    // from the same selected representation, with identical ownership.
-    pub(super) fn import(
-        self,
-        target: &ResidentFeedbackSession,
-        i: usize,
-        host_staging: usize,
-    ) -> nxrt_ep_api::Result<PluginDeviceTensor> {
-        match self {
-            Self::Host(pin) => target.upload_pinned_slot(pin, i),
-            Self::Device(base) => {
-                target
-                    .stream()
-                    .import_resident(&base.layout.stream, &base.values[i], host_staging)
-            }
-        }
     }
 }
 
@@ -400,7 +429,7 @@ impl ResidentFeedbackSession {
                 "resident replica belongs to a different runtime. Use a plan on its runtime or take_over_host with an upload budget".into(),
             ));
         }
-        let state = route.input.replicate(self, 0, || {
+        let state = route.input.replicate(self, || {
             head.check_transfer(&source)?;
             Ok(())
         })?;
@@ -419,7 +448,7 @@ impl ResidentFeedbackSession {
     ) -> Result<ResidentPin> {
         let route = self.plan_upload(checkpoint)?;
         route.transfer().admit(limits)?;
-        let replica = route.input.replicate(self, 0, || Ok(()))?;
+        let replica = route.input.replicate(self, || Ok(()))?;
         Ok(checkpoint.verified_replica(replica))
     }
 
@@ -507,10 +536,10 @@ impl ResidentFeedbackSession {
 /// is outstanding. Drop to cancel without disturbing readers or writers.
 #[must_use = "advance the prefetch or drop it to discard completed slots"]
 pub struct ResidentPrefetch<'a, T = ResidentState, G = ResidentPublication> {
-    route: ResidentHandoff<'a, T, G>,
+    expected: &'a VersionPin<T, G>,
     head: &'a StateHandle<T, G>,
-    host_staging: usize,
-    values: Vec<PluginDeviceTensor>,
+    input: HandoffInput<'a>,
+    copies: Transfers<'a>,
 }
 
 impl<'a> ResidentHandoff<'a> {
@@ -551,14 +580,14 @@ impl<'a, T, G> ResidentHandoff<'a, T, G> {
         self.transfer().admit(limits)?;
         Ok(ResidentPrefetch {
             head,
-            host_staging: limits.host_staging,
-            values: Vec::with_capacity(self.target.layout.slots.len()),
-            route: self,
+            expected: self.expected,
+            input: self.input,
+            copies: Transfers::new(self.target),
         })
     }
 
     /// Stage all slots synchronously. Use [Self::prefetch] to schedule the
-    /// same transfers one slot at a time.
+    /// same work one copy or share at a time.
     pub fn stage(
         self,
         head: &'a StateHandle<T, G>,
@@ -575,40 +604,41 @@ impl<'a, T, G> ResidentHandoff<'a, T, G> {
 }
 
 impl<T, G> ResidentPrefetch<'_, T, G> {
-    /// Next schema slot and logical payload size in bytes. A shared route
-    /// reuses the entire payload without copying it.
-    pub fn next_slot(&self) -> (&str, usize) {
-        let i = self.values.len();
-        let bytes = match self.route.input {
-            HandoffInput::Device(base) => base.values[i].byte_len(),
-            HandoffInput::Host(pin) => pin.get().values[i].as_bytes().len(),
-        };
-        (&self.route.target.layout.spec.0.slots[i].name, bytes)
+    /// Next schema slot, direction and payload. A bridge reads before uploading.
+    pub fn next_transfer(&self) -> (&str, ResidentTransferStep) {
+        self.copies.next(self.input, None)
     }
 
-    /// Import exactly one slot synchronously. The caller may yield between
-    /// slots. Only a complete replica has installation authority. A failure
-    /// consumes the partial destination, including previously imported slots.
-    pub fn advance(mut self) -> Result<ControlFlow<ResidentReplica<T, G>, Self>> {
-        let expected = self.route.expected;
-        self.head.check_replica_source(expected)?;
-        let i = self.values.len();
-        let target = self.route.target;
-        let tensor = self.route.input.copy_slot(target, i, self.host_staging)?;
-        self.values.push(tensor);
-        if self.values.len() < target.layout.slots.len() {
-            return Ok(ControlFlow::Continue(self));
-        }
-        if matches!(self.route.input, HandoffInput::Host(_)) {
-            target.stream().ensure_idle()?;
-        }
-        Ok(ControlFlow::Break(ResidentReplica {
-            expected: expected.clone(),
-            state: ResidentState {
-                layout: target.layout.clone(),
-                values: self.values,
-            },
-        }))
+    /// Complete one synchronous copy or share. Check the exact source
+    /// representation on both sides of each transfer, including the final one.
+    pub fn advance(self) -> Result<ControlFlow<ResidentReplica<T, G>, Self>> {
+        let Self {
+            head,
+            expected,
+            input,
+            copies,
+        } = self;
+        let next = copies.advance(input, None, || {
+            head.check_replica_source(expected)?;
+            Ok(())
+        })?;
+        Ok(match next {
+            ControlFlow::Continue(copies) => ControlFlow::Continue(Self {
+                head,
+                expected,
+                input,
+                copies,
+            }),
+            ControlFlow::Break(state) => {
+                if matches!(input, HandoffInput::Host(_)) {
+                    state.layout.stream.ensure_idle()?;
+                }
+                ControlFlow::Break(ResidentReplica {
+                    expected: expected.clone(),
+                    state,
+                })
+            }
+        })
     }
 }
 
