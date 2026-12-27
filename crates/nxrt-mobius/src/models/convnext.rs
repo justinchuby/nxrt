@@ -151,14 +151,7 @@ impl ConvNext {
             )?;
             let bias =
                 read_parameter(op, &self.shaped_parameter(bias, &shape)?, DataType::Float32)?;
-            let spatial = op.onnx("ReduceL2", &[(&y).into(), Input::Ints(&[1, 2])], &[])?;
-            let mean = op.onnx("ReduceMean", &[(&spatial).into(), Input::Ints(&[-1])], &[])?;
-            let denom = op.onnx("Add", &[(&mean).into(), Input::F32(1e-6)], &[])?;
-            let response = op.div(&spatial, &denom)?;
-            let scaled = op.mul(&y, &response)?;
-            let weighted = op.mul(&scale, &scaled)?;
-            let shifted = op.add(&weighted, &bias)?;
-            y = op.add(&shifted, &y)?;
+            y = global_response(op, y, scale, bias, &[1, 2])?;
         }
         y = contract.forward(op, y)?;
         if let Response::LayerScale(scale) = &block.response {
@@ -241,4 +234,22 @@ impl ConvNext {
         )?;
         Ok((graph.finish()?, width))
     }
+}
+
+/// Channel-last ConvNeXt V2 response across spatial or temporal dimensions.
+pub(super) fn global_response(
+    op: &mut OpBuilder<'_>,
+    y: Value,
+    scale: Value,
+    bias: Value,
+    axes: &[i64],
+) -> Result<Value> {
+    let spatial = op.onnx("ReduceL2", &[(&y).into(), Input::Ints(axes)], &[])?;
+    let mean = op.onnx("ReduceMean", &[(&spatial).into(), Input::Ints(&[-1])], &[])?;
+    let denom = op.onnx("Add", &[(&mean).into(), Input::F32(1e-6)], &[])?;
+    let response = op.div(&spatial, &denom)?;
+    let scaled = op.mul(&y, &response)?;
+    let weighted = op.mul(&scale, &scaled)?;
+    let shifted = op.add(&weighted, &bias)?;
+    op.add(&shifted, &y)
 }
