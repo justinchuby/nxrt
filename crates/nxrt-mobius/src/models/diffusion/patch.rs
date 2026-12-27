@@ -617,7 +617,7 @@ fn patch_time(
     embedding: &Mlp,
     modulation: &Linear,
     output_table: &Parameter,
-) -> Result<([Value; 2], Value)> {
+) -> Result<([Value; 2], Value, Value)> {
     let d = modulation.input_width();
     let per_patch = patch_batch.is_some();
     let b = patch_batch.unwrap_or(1);
@@ -636,7 +636,7 @@ fn patch_time(
         features.forward(op, input)
     };
     let t = encode(op, time)?;
-    let mut emb = embedding.forward(op, t)?;
+    let mut emb = embedding.forward(op, t.clone())?;
     if let Some((m, input)) = guidance {
         let f = encode(op, input)?;
         let y = m.forward(op, f)?;
@@ -655,5 +655,5 @@ fn patch_time(
     } else {
         op.reshape_to(&params, &[0, 6, d as i64])?
     };
-    Ok(([shift, scale], params))
+    Ok(([shift, scale], params, t))
 }
