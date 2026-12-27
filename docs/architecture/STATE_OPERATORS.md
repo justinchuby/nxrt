@@ -2670,13 +2670,25 @@ tentative rows. Keep this commit cursor separate from the attention length.
 For a single sequence, `lower_fixed_attention_prefix` verifies the
 length comes from the same positions as the linear writes, then reuses it
 as the slice end for K/V before any storage casts. Full scatter outputs
-stay available to the next call. Each reader may also supply a rank-four
-Boolean mask or FP32 bias whose last dimension equals capacity. Slice
-only that axis, preserving broadcast axes and the reader's window. Readers
-of the same value share its slice. A key mask stays [1,1,1,L] for written
-length L even when several queries read the bank. The pass also accepts
-a proved explicit causal slot mask in place of lengths. It checks all
-readers before modifying the graph.
+stay available to the next call. A reader can supply a Boolean mask or
+FP32 bias. Keep scalars intact. For ranks one through four, slice only
+the final capacity axis, preserving broadcast axes and the reader's window.
+Readers of the same value share its slice. A key mask stays [1,1,1,L] for
+written length L even when several queries read the bank.
+
+The same opt-in pass accepts a canonical slot comparison in place of
+lengths. Supply consecutive, increasing in-bank positions in query order.
+For U writes and exclusive end L, position i equals L − U + i. With
+one position per query and no pre-existing window, Attention from opset
+24 onward can express this comparison with `is_causal` and the shared
+length L. No [U,C] comparison or [U,L] mask slice is needed.
+
+A single position broadcast to several queries has different semantics.
+Such readers, older schemas and independently anchored windows keep
+explicit visibility. For a private comparison, slice the slot vector
+before the comparison so only [U,L] is computed. Preserve the original
+capacity when another consumer, graph output or nested graph observes
+the comparison. Check all readers before modifying the graph.
 
 ```text
 C = 5, start = 4, T = 2, oldest = 3, valid = 3
