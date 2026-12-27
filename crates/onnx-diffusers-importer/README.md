@@ -368,3 +368,19 @@ The layers must increase from zero. Supply ones for the upstream default.
 Control frames may cover a shorter clip in whole temporal patches. The graph
 pads the projected sequence to the sample length. Changing scales between
 requests reuses the same package.
+
+### Stable Diffusion 3 and 3.5
+
+Call `import_sd3` on an SD3 transformer directory, then `into_transformer()`.
+Set `FlowGeometry.rows` and `columns` to the patch counts after dividing
+latent height and width by the configured patch size. The grid must fit the
+stored square position table. Rectangular crops are centered independently
+on each axis.
+
+Supply FP32 NCHW `sample`, `encoder_hidden_states` [batch, text_tokens,
+joint_attention_dim], `pooled_projections` [batch, pooled_projection_dim]
+and raw scheduler `timestep` [batch]. The NCHW `noise_pred` uses the original
+spatial extent and configured output channels. The graph supports ordinary
+and RMS-normalized queries and keys, plus the optional second image attention
+on selected layers. This workflow makes one prediction. Prompt encoding,
+scheduler updates, ControlNet inputs and VAE decoding remain external.

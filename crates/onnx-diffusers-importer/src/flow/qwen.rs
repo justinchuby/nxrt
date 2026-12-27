@@ -123,8 +123,16 @@ impl Component {
         let inspected = self.inspect_weights(Role::Denoiser, None, limits)?;
         let b = Bindings::new(&c, &inspected)?;
         let linear = |key: &str, i, o| b.linear(key, i, o, !prefix);
-        let stream =
-            |name: &str, text| b.flow_stream(name, text, d, c.attention_head_dim, eps, !prefix);
+        let stream = |name: &str, text| {
+            b.flow_stream(
+                &format!("{name}.attn"),
+                text,
+                d,
+                c.attention_head_dim,
+                Some(eps),
+                !prefix,
+            )
+        };
         let image = linear("img_in", input, d)?;
         let time = b.flow_time("time_text_embed.timestep_embedder", d, 10000., !prefix)?;
         let key = if prefix {

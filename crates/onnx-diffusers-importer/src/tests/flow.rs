@@ -257,7 +257,6 @@ fn reject_mismatched_axes_and_embedding_declarations() {
 }
 
 fn qwen_checkpoint(prefix: bool) -> TempDir {
-    use super::workflow::weight_values;
     let root = tempdir().unwrap();
     let mut cfg = json!({"num_layers":2,"attention_head_dim":8,"num_attention_heads":2,"axes_dims_rope":[2,2,4],"patch_size":2,"out_channels":1});
     let extra = if prefix {
@@ -274,12 +273,7 @@ fn qwen_checkpoint(prefix: bool) -> TempDir {
             .path()
             .join("transformer/diffusion_pytorch_model.safetensors"),
         "F32",
-        |key, n| {
-            // Distinguish same-shaped projections, including SwiGLU gate and value.
-            let mut data = weight_values(key, n);
-            data.rotate_right((key.bytes().map(usize::from).sum::<usize>() % 13) % n);
-            data
-        },
+        super::workflow::distinct_weights,
         |tensor| {
             tensor(
                 if prefix {

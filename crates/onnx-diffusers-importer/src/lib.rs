@@ -146,7 +146,7 @@ mod workflow;
 pub use nxrt_mobius::state::PhiloxSeed;
 pub use workflow::{NoiseInput, TokenPipelineOptions, import_diffusers, import_token_pipeline};
 mod flow;
-pub use flow::{FlowGeometry, PackedImageModel};
+pub use flow::{FlowGeometry, PackedImageModel, sd3::import_sd3};
 mod checker;
 
 mod dance;

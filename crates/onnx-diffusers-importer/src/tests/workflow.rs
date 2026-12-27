@@ -1262,3 +1262,11 @@ pub(super) fn weight_values(name: &str, n: usize) -> Vec<f32> {
     v
 }
 mod qwen;
+
+mod sd3;
+pub(super) fn distinct_weights(key: &str, n: usize) -> Vec<f32> {
+    // Distinguish same-shaped projections, including SwiGLU gate and value.
+    let mut data = weight_values(key, n);
+    data.rotate_right((key.bytes().map(usize::from).sum::<usize>() % 13) % n);
+    data
+}
