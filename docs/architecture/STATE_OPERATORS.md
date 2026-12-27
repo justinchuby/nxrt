@@ -2932,8 +2932,23 @@ CPU `FusedAttention` also collapses repeated axes before reading an
 additive bias. Its fused `Add` follows ordinary broadcasting, so a singleton
 key covers every key. For the same grid, a contiguous FP32 bias row
 requires 128 KiB of borrowed storage. Widening a strided FP16 row produces
-32,768 FP32 values instead of 67,108,864. This does not reduce the fused
-kernel's separate score workspace.
+32,768 FP32 values instead of 67,108,864.
+
+This fusion returns only the final product. Each query row can therefore
+finish both matrix products before the next block reuses its scores.
+For grids above 2 MiB the CPU plan keeps as many complete FP32 score rows
+from one matrix as fit in 2 MiB, with a minimum of one row. The example
+above needs 16 rows at a time, reducing the score workspace from 256 MiB
+to 2 MiB. The [workspace tests](../../crates/nxrt-ep-cpu/src/kernels/fused_attention/workspace_tests.rs)
+check that plan and execute a 33-query case over 32,768 keys.
+
+Mask indexing uses the original batch, head and query coordinates.
+When V broadcasts the same probabilities into multiple outputs, all
+consumers finish before the tile is reused. The full result stays private
+until the last input read so an overlapping output is safe. Allow separate
+space for that result, GEMM packing and any input conversions. Widened
+operands can now be live together across blocks. The score bound says
+nothing about total process memory or latency.
 
 CPU also moves an eligible floating-point `Cast` or a `Where` with two
 scalar alternatives before a private `Expand`. For example, an exported
