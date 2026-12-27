@@ -123,6 +123,32 @@ fn import_standalone_encoder(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedOvis25VisionEncoder> {
+    let namespaces = standalone_namespaces(cfg, options)?;
+    let names = standalone_keys(&namespaces);
+    let keys = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let source = open_component_weights(directory, "layers.", &keys, admission.clone())?;
+    let (model, layout, dtype) = bind_standalone_encoder(cfg, &source, &namespaces)?;
+    let graph = model
+        .build(options.graph_limits)
+        .context("build the standalone Ovis2.5 packed vision encoder")?;
+    let (graph, weights) = bind_graph(
+        "ovis25_standalone_vision_encoder",
+        graph,
+        &source,
+        admission,
+    )?;
+    Ok(ImportedOvis25VisionEncoder {
+        graph,
+        weights,
+        dtype,
+        layout,
+    })
+}
+
+pub(super) fn standalone_namespaces(
+    cfg: &StandaloneVision,
+    options: ImportOptions,
+) -> Result<Vec<String>> {
     let depth = cfg.num_hidden_layers.map_or(27, NonZeroUsize::get);
     ensure!(
         depth <= 512 && depth <= options.graph_limits.max_nodes,
@@ -141,6 +167,22 @@ fn import_standalone_encoder(
             && cfg.output_hidden_states != Some(true),
         "standalone Ovis2.5 vision encoder requires full attention, gelu_pytorch_tanh, and no optional output traces"
     );
+    Ok((0..depth).map(|i| format!("layers.{i}.")).collect())
+}
+
+pub(super) fn standalone_keys(namespaces: &[String]) -> Vec<String> {
+    ["post_layernorm.weight", "post_layernorm.bias"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(namespaces.iter().flat_map(|ns| block::keys(ns)))
+        .collect()
+}
+
+pub(super) fn bind_standalone_encoder(
+    cfg: &StandaloneVision,
+    source: &AdmittedSafeTensors,
+    namespaces: &[String],
+) -> Result<(AffineFrameEncoder, GridRotaryLayout, DataType)> {
     let theta = cfg
         .rope_parameters
         .as_ref()
@@ -155,23 +197,12 @@ fn import_standalone_encoder(
         "standalone Ovis2.5 vision encoder requires axial RoPE with finite positive rope_theta"
     );
     let geometry = block::BlockGeometry {
-        width: cfg.hidden_size.map_or(1152, NonZeroUsize::get),
+        width: cfg.width(),
         heads: cfg.num_attention_heads.map_or(16, NonZeroUsize::get),
         mlp: cfg.intermediate_size.map_or(4304, NonZeroUsize::get),
         eps: cfg.layer_norm_eps.unwrap_or(1e-6),
     };
-    let namespaces = (0..depth)
-        .map(|i| format!("layers.{i}."))
-        .collect::<Vec<_>>();
-    let names = namespaces
-        .iter()
-        .flat_map(|ns| block::keys(ns))
-        .collect::<Vec<_>>();
-    let keys = ["post_layernorm.weight", "post_layernorm.bias"]
-        .into_iter()
-        .chain(names.iter().map(String::as_str))
-        .collect::<Vec<_>>();
-    let source = open_component_weights(directory, "layers.", &keys, admission.clone())?;
+    let depth = namespaces.len();
     ensure!(
         source
             .tensors()
@@ -180,7 +211,7 @@ fn import_standalone_encoder(
             == depth * block::ROLE_COUNT,
         "standalone Ovis2.5 layer tensors do not match depth {depth}; restore the original tensor roles"
     );
-    let mut roles = Roles::in_namespace(&source, "post_layernorm.", "weight", cfg.dtype()?)?;
+    let mut roles = Roles::in_namespace(source, "post_layernorm.", "weight", cfg.dtype()?)?;
     let dtype = roles.dtype;
     let post_norm = LayerNorm::new(
         roles.take_parameter("weight", &[geometry.width])?,
@@ -194,7 +225,7 @@ fn import_standalone_encoder(
     );
     let blocks = namespaces
         .iter()
-        .map(|ns| geometry.bind(&source, ns, Some(dtype), PackedAttentionPrecision::Source))
+        .map(|ns| geometry.bind(source, ns, Some(dtype), PackedAttentionPrecision::Source))
         .collect::<Result<_>>()?;
     let model = AffineFrameEncoder {
         blocks,
@@ -202,27 +233,17 @@ fn import_standalone_encoder(
         theta,
         round_rotary_factors: true,
     };
-    let graph = model
-        .build(options.graph_limits)
-        .context("build the standalone Ovis2.5 packed vision encoder")?;
-    let (graph, weights) = bind_graph(
-        "ovis25_standalone_vision_encoder",
-        graph,
-        &source,
-        admission,
-    )?;
-    Ok(ImportedOvis25VisionEncoder {
-        graph,
-        weights,
-        dtype,
-        layout: GridRotaryLayout {
+    Ok((
+        model,
+        GridRotaryLayout {
             patch_width: geometry.width,
             hidden_width: geometry.width,
             output_width: geometry.width,
             heads: geometry.heads,
-            spatial_merge: cfg.spatial_merge_size.map_or(2, NonZeroUsize::get),
+            spatial_merge: cfg.merge(),
         },
-    })
+        dtype,
+    ))
 }
 
 pub(super) fn checked_depth(cfg: &Parent, options: ImportOptions) -> Result<usize> {
