@@ -147,16 +147,23 @@ the draw. Use distinct seeds or split labels for independent requests.
 Transcendental rounding can vary by provider. Use identical supplied noise
 when comparing implementations with different RNG algorithms.
 
-## Editing an existing latent
+## Editing RGB or an existing latent
 
-Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, leading Euler or flow
+Use `NoiseInput::ImageEdit { strength: 0.6 }` for an FP32 `source_image`
+in [0,1] with shape [batch,3,height,width] at the decoded resolution.
+Supply independent `noise` at latent resolution. The workflow normalizes
+the input and uses the deterministic VAE posterior mean. Both directions
+share the admitted original VAE files. Text-only generation omits the encoder.
+
+
+Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, skipped-PRK PNDM, leading Euler or flow
 matching. Supply FP32 `source_latent` and independent standard normal `noise`,
 both NCHW at latent resolution. The source is already in scheduler coordinates
 after applying the VAE shift and scale. The workflow keeps the final
 `floor(steps * strength)` evaluations and adds noise at the first retained
 coordinate before any packing. The strength must be at most one and retain
-at least one step. A partial PNDM history is unsupported. This entry point
-does not encode RGB or consume a mask.
+at least one step. PNDM retains one additional startup
+evaluation and starts with fresh history. Neither mode needs a mask.
 
 ## Video frame walks
 

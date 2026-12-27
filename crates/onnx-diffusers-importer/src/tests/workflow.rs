@@ -218,6 +218,34 @@ fn native_token_pipeline() -> Result<()> {
                 [801., 601., 601., 401., 201., 1.]
             );
             assert_eq!(schedule.rows[0][2..], schedule.rows[1][2..]);
+            // Diffusers 0.35.2 PNDM add_noise and step, constant prediction 0.2.
+            for (strength, expected) in [
+                (
+                    0.8,
+                    &[
+                        -0.3583651, -0.7292095, -0.9765952, -1.4054929, -1.7256846, -1.728851,
+                    ][..],
+                ),
+                (
+                    0.6,
+                    &[-0.3583651, -0.7292095, -0.7292095, -0.946558, -0.9493911][..],
+                ),
+                (0.2, &[-0.0321107, -0.1434502, -0.1434502][..]),
+            ] {
+                let mut edit = inventory.schedule(steps, None)?;
+                let [a, b] = edit.start_from_source(strength)?;
+                let initial = 0.25 * a - 0.5 * b;
+                assert!((initial - expected[0]).abs() < 2e-5);
+                assert_eq!(edit.rows.len() + 1, expected.len());
+                let mut x = initial;
+                for (index, row) in edit.rows.iter().enumerate() {
+                    x = row[2] * (if index == 1 { initial } else { x }) + row[3] * 0.2;
+                    assert!(
+                        (x - expected[index + 1]).abs() < 2e-5,
+                        "strength {strength} row {index}: {x}"
+                    );
+                }
+            }
         }
         let model = import_token_pipeline(
             path,
@@ -913,6 +941,111 @@ fn native_audio_replays_five_ipndm_steps() -> Result<()> {
         for (i, (x, y)) in actual.iter().zip(expected).enumerate() {
             assert!((x - y).abs() < 2e-5, "audio sample {i}: {x} vs {y}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn rgb_edit_matches_diffusers_posterior_mode() -> Result<()> {
+    // Diffusers 0.35.2 AutoencoderKL.encode(2*image-1).latent_dist.mode()*0.18215
+    let reference: [f32; 60] = [
+        -0.01233921,
+        -0.01511691,
+        -0.01070002,
+        -0.01101501,
+        -0.01501396,
+        -0.00815925,
+        -0.01435363,
+        -0.0202,
+        -0.02202366,
+        -0.02522887,
+        -0.01799776,
+        -0.02120723,
+        -0.02384343,
+        -0.02131775,
+        -0.01973352,
+        -0.07081194,
+        -0.06760641,
+        -0.07762854,
+        -0.0802334,
+        -0.07085904,
+        -0.07675079,
+        -0.08623834,
+        -0.08214762,
+        -0.0761519,
+        -0.061025,
+        -0.07540867,
+        -0.06668322,
+        -0.05616811,
+        -0.05429817,
+        -0.05441456,
+        -0.05731061,
+        -0.05805185,
+        -0.0692353,
+        -0.06902501,
+        -0.06544841,
+        -0.06787669,
+        -0.07261191,
+        -0.0662365,
+        -0.0572095,
+        -0.0575086,
+        -0.0526754,
+        -0.039823,
+        -0.03314342,
+        -0.03763912,
+        -0.04919083,
+        0.00426452,
+        0.00297351,
+        0.00760531,
+        0.00749228,
+        0.00255523,
+        0.00879285,
+        0.00472972,
+        0.00124387,
+        -0.00196172,
+        -0.00641054,
+        0.00025972,
+        -0.00372815,
+        -0.00838248,
+        -0.00568806,
+        -0.00266751,
+    ];
+    let render = |rgb: bool| -> Result<Vec<f32>> {
+        let root = snapshot(false);
+        let mode = if rgb {
+            NoiseInput::ImageEdit { strength: 0.5 }
+        } else {
+            NoiseInput::Edit { strength: 0.5 }
+        };
+        let model =
+            import_token_pipeline(root.path(), Arc::new(Admission), media_options(mode, 1, 4))?;
+        assert_eq!(model.components().any(|(n, _)| n == "encoder"), rgb);
+        let mut engine = package(root.path(), model)?;
+        let req = media_request(1)?
+            .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+        let req = if rgb {
+            let pixels: Vec<_> = (0..180).map(|i| (i % 17) as f32 / 16.).collect();
+            req.with_input(
+                "source_image",
+                Tensor::from_slice_f32(&pixels, &[1, 3, 6, 10])?,
+            )
+        } else {
+            req.with_input(
+                "source_latent",
+                Tensor::from_slice_f32(&reference, &[1, 4, 3, 5])?,
+            )
+        };
+        Ok(engine
+            .run_pipeline_outputs(req)?
+            .aggregate("image")
+            .unwrap()
+            .to_vec_f32()?)
+    };
+    let actual = render(true)?;
+    let expected = render(false)?;
+    assert_eq!(actual.len(), 180);
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < 2e-5, "pixel {i}: {a} vs {b}");
     }
     Ok(())
 }
