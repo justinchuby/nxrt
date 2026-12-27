@@ -194,13 +194,15 @@ pub enum QkCaptureStage {
     /// After the softmax normalization — i.e. the probabilities (Attention
     /// mode `3`).
     PostSoftmax,
+    /// Private reduction of masked scores. Only one scalar per row.
+    LogNormalizer,
 }
 
 /// Optional QK score capture target for ops that emit `qk_matmul_output`.
 ///
 /// Holds the logits (or, for [`QkCaptureStage::PostSoftmax`], the
 /// probabilities) in `[batch, num_heads, q_seq, kv_seq]` order, recorded at the
-/// pipeline point named by `stage`.
+/// pipeline point named by `stage`. LogNormalizer uses a final extent of 1.
 pub struct QkCapture<'a> {
     pub scores: &'a mut [f32],
     pub stage: QkCaptureStage,
@@ -1648,10 +1650,23 @@ pub fn sdpa_f32_scalar(
                     *sc = s;
                 }
 
-                if let Some(cap) = qk.as_mut()
-                    && cap.stage == QkCaptureStage::PreSoftmax
-                {
-                    cap.scores[cap_base..cap_base + kv_seq].copy_from_slice(&scores);
+                if let Some(cap) = qk.as_mut() {
+                    match cap.stage {
+                        QkCaptureStage::PreSoftmax => {
+                            cap.scores[cap_base..cap_base + kv_seq].copy_from_slice(&scores);
+                        }
+                        QkCaptureStage::LogNormalizer => {
+                            // Use the exact reduction of the ordinary tensor path,
+                            // including its NaN, infinity and accumulation rules.
+                            use super::reduce_ops::{ContiguousReduceOp, reduce_last_axis_slice};
+                            cap.scores[(b * num_heads + n) * q_seq + i] = if scores.is_empty() {
+                                f32::NEG_INFINITY
+                            } else {
+                                reduce_last_axis_slice(ContiguousReduceOp::LogSumExp, &scores)
+                            };
+                        }
+                        _ => {}
+                    }
                 }
 
                 // Numerically-stable softmax (subtract row max, matching ORT's

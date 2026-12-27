@@ -11298,6 +11298,9 @@ mod weight_cache_accounting {
             nxrt_ir::storage_attention::OP => NoWeightCache(
                 "retains only attention metadata; uses execution-local tiles and explicit KV inputs/outputs",
             ),
+            nxrt_ir::storage_attention::WITH_LOG_NORMALIZER => {
+                NoWeightCache("reduces execution-local score rows and retains no weights")
+            }
             "CompactGroupQueryAttention" => NoWeightCache(
                 "retains only parsed attention attributes; SDPA and candidate KV buffers are execution-local",
             ),

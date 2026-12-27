@@ -1530,7 +1530,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         if self.expert_target.is_none() {
             passes.extend(self.expert_boundary_passes());
         }
-        passes.extend(cpu_compute_optimization_passes());
+        passes.extend(cpu_compute_optimization_passes(self.standalone));
         // Any remaining `pkg.gguf::MulMat` declined by `AffineMatMulFusion`
         // (e.g. dynamic non-initializer weights) specializes to `PackedMatMul`.
         passes.push(Box::new(

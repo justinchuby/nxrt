@@ -816,7 +816,7 @@ fn prod_slice(src: &[f32]) -> f32 {
 }
 
 #[inline]
-fn reduce_last_axis_slice(op: ContiguousReduceOp, src: &[f32]) -> f32 {
+pub(super) fn reduce_last_axis_slice(op: ContiguousReduceOp, src: &[f32]) -> f32 {
     debug_assert!(!src.is_empty());
     match op {
         ContiguousReduceOp::Sum => {

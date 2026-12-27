@@ -8,6 +8,9 @@ use crate::pattern::{Input, MatchOptions, MatchSession, Pattern, PatternError};
 use crate::{Attribute, DataType, Graph, Node, NodeId, ValueId};
 
 pub const OP: &str = "StorageAttention";
+/// Private FP32 Attention-25 with standard inputs, Y and the key-axis
+/// log-sum-exp of the masked scores [B,H,Q,1]. No present K/V outputs.
+pub const WITH_LOG_NORMALIZER: &str = "AttentionWithLogNormalizer";
 pub const SOURCE_OPSET: &str = "source_opset";
 pub const KV_COMPUTE_DTYPE: &str = "kv_compute_dtype";
 pub const SOURCE_VERSIONS: [u32; 3] = [23, 24, 25];

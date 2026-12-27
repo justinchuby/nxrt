@@ -1,3 +1,5 @@
+mod normalizer;
+
 use nxrt_ir::graph_rewrite::Result as OptimizerResult;
 use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
 use nxrt_ir::{
@@ -98,7 +100,7 @@ impl Default for ProjectionFusion {
 pub fn cpu_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
     let mut passes = cpu_routed_preparation_passes();
     passes.extend(cpu_sparse_preparation_passes());
-    passes.extend(cpu_compute_optimization_passes());
+    passes.extend(cpu_compute_optimization_passes(true));
     passes
 }
 
@@ -121,12 +123,15 @@ pub(crate) fn cpu_sparse_preparation_passes() -> Vec<Box<dyn OptimizationPass>> 
     ]
 }
 
-pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
+pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
         Box::new(nxrt_optimizer::ConvFilterFolding),
         Box::new(CpuSiluFusion),
         Box::new(crate::storage_attention_fusion::StorageAttentionFusion::new()),
     ];
+    if standalone {
+        passes.push(Box::new(normalizer::Fusion));
+    }
     let projection_fusion = ProjectionFusion::new();
     if projection_fusion.enabled() {
         passes.push(Box::new(projection_fusion));
