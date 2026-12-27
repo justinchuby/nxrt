@@ -3,6 +3,7 @@ use super::{
         Sam3VideoAssociationDetection, Sam3VideoAssociationTrack, Sam3VideoAssociator,
         import_sam3_video_associator,
     },
+    video_detections::read_video_policy,
     video_lifecycle::{Sam3VideoLifecycle, Sam3VideoLifecycleState, import_sam3_video_lifecycle},
     video_memory_masks::prepare_sam3_video_memory_masks,
     video_occlusion::{Sam3VideoOcclusionPolicy, import_sam3_video_occlusion_policy},
@@ -13,6 +14,7 @@ use super::{
 };
 use crate::ImportOptions;
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
@@ -24,6 +26,8 @@ pub struct Sam3VideoFramePlanner {
     update: Sam3VideoUpdatePlanner,
     lifecycle: Sam3VideoLifecycle,
     occlusion: Sam3VideoOcclusionPolicy,
+    mask_side: NonZeroUsize,
+    mask_pixels: NonZeroUsize,
 }
 
 /// Host metadata for one committed trajectory. Keep this alongside the
@@ -154,15 +158,39 @@ pub fn import_sam3_video_frame_planner(
     directory: &Path,
     options: ImportOptions,
 ) -> Result<Sam3VideoFramePlanner> {
+    #[derive(Deserialize)]
+    struct MaskGeometry {
+        low_res_mask_size: Option<NonZeroUsize>,
+    }
+    let geometry: MaskGeometry = read_video_policy(directory, options)?;
+    let mask_side = geometry
+        .low_res_mask_size
+        .unwrap_or(NonZeroUsize::new(288).unwrap());
+    let mask_pixels = mask_side
+        .checked_mul(mask_side)
+        .with_context(|| format!("SAM3 Video low_res_mask_size={mask_side} overflows the mask area; use the original checkpoint geometry"))?;
     Ok(Sam3VideoFramePlanner {
         association: import_sam3_video_associator(directory, options)?,
         update: import_sam3_video_update_planner(directory, options)?,
         lifecycle: import_sam3_video_lifecycle(directory, options)?,
         occlusion: import_sam3_video_occlusion_policy(directory, options)?,
+        mask_side,
+        mask_pixels,
     })
 }
 
 impl Sam3VideoFramePlanner {
+    /// Validate the common low-resolution detector/selected-tracker raster.
+    /// Association uses native low-resolution logits, not upscaled masks.
+    pub fn association_pixels(&self, [height, width]: [usize; 2]) -> Result<NonZeroUsize> {
+        let side = self.mask_side.get();
+        ensure!(
+            [height, width] == [side, side],
+            "SAM3 Video association expects {side}x{side} low-resolution masks from low_res_mask_size, got {height}x{width}; bind detector masks or selected tracker logits from the matching checkpoint, not resized output masks"
+        );
+        Ok(self.mask_pixels)
+    }
+
     /// Plan one frame from filtered detections and propagated tracker masks.
     /// Does not run graphs, buffer frames, or write memory.
     pub fn plan(
@@ -242,13 +270,19 @@ mod tests {
         std::fs::write(
             dir.path().join("config.json"),
             r#"{
-                "model_type":"sam3_video","hotstart_delay":0,"init_trk_keep_alive":1,
+                "model_type":"sam3_video","low_res_mask_size":2,"hotstart_delay":0,"init_trk_keep_alive":1,
                 "suppress_unmatched_only_within_hotstart":false,"recondition_every_nth_frame":1
             }"#,
         )
         .unwrap();
         let planner =
             import_sam3_video_frame_planner(dir.path(), ImportOptions::default()).unwrap();
+        assert_eq!(planner.association_pixels([2, 2]).unwrap().get(), 4);
+        let error = planner.association_pixels([1, 4]).unwrap_err().to_string();
+        assert!(
+            error.contains("expects 2x2") && error.contains("got 1x4"),
+            "{error}"
+        );
         let zero = Sam3VideoFrameState::default();
         let detections = [Sam3VideoAssociationDetection {
             prompt_id: 7,
