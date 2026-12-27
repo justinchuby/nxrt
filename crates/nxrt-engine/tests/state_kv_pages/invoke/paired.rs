@@ -153,10 +153,10 @@ fn paired_slots_fork_and_publish_only_an_accepted_prefix() -> anyhow::Result<()>
     let v = Tensor::from_f32(&q.shape, &[5., 6., 7., 8.])?;
     let feeds = [("q", &q), ("k", &k), ("v", &v)];
     let version = branch.version()?;
-    drop(bound.stage_kv_chunk(branch.reserve(&version)?, &feeds)?);
+    drop(bound.stage_append_chunk(branch.reserve(&version)?, &feeds)?);
     assert_eq!(branch.version()?, version);
     let committed = bound
-        .stage_kv_chunk(branch.reserve(&version)?, &feeds)?
+        .stage_append_chunk(branch.reserve(&version)?, &feeds)?
         .publish(1.try_into()?)?;
     let [keys, values] = committed.get().get("shared")?.export()?;
     assert_eq!(keys.to_vec_f32(), [1., 2.]);

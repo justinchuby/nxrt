@@ -235,8 +235,9 @@ keeps the tensor graph and its Concat. A paged reader can borrow its
 result before publication. Once all readers finish, a private result with
 one destination can move into the retained bundle. Shared and public
 results require independent storage. In either path, whole-invocation
-recovery pins the previous version. Append alone grants no interior cut,
-bounded retention or right to evict.
+recovery pins the previous version. An [interior cut](#selecting-rows-inside-one-invocation)
+requires a synchronized row decision across every writer. Append alone
+grants no bounded retention or right to evict.
 
 See [Mobius construction](MOBIUS_MODELING.md#appending-observations),
 [segment and allocation tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/segments.rs)
@@ -981,14 +982,36 @@ resume at and between page boundaries and check the next write. The
 removes a required page in the second slot after planning and checks that
 both private histories are released.
 
-#### Selecting rows inside one KV append
+#### Selecting rows inside one invocation
 
-When the choice is inside a single invocation, use `stage_kv_chunk` on
+When the choice is inside a single invocation, use `stage_append_chunk` on
 `BoundInvocation` or `ManagedComponents`. Each selected successor must append
 once to its bound input. The caller asserts that each row denotes the
 same decision across slots and batch lanes. The runtime checks one common
 positive width and keeps each slot's own starting length. Only the selected
 writes advance. Read-only slots keep their original pins.
+
+A single decision can include KV, a growing `TensorBundle` field, or both.
+For example, accepting two tokens must retain their keys, values and
+position IDs together. Position IDs can be discontinuous. A cut counts
+rows in append order and never compares position values.
+
+```text
+                      proposed       accept two
+K/V [a b]          + [c d e]    →   [a b c d]   ┐
+IDs [3 1]          + [5 9 2]    →   [3 1 5 9]   ┴─ one epoch
+query at 5 can see the rejected position 2 → discard full-call outputs
+```
+
+For a bundle the selected output must prove `Concat(StateRead(input), step)`
+on the declared axis. The public step supplies its own row count. A
+replacement of an entire hidden matrix, a computed step or a sibling's
+append proof cannot authorize that cut. Use whole invocations or replay
+for such a graph. A partial acceptance detaches just the selected part of
+the step for each outer lane and shares the prior field. Changing the
+append axis of a segmented history creates a new contiguous accepted
+rectangle. See the [two-axis tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/segments.rs)
+and [position tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/coordinates.rs).
 
 `KvPlan::prefix_appends` proves that later feed rows cannot influence earlier
 K/V rows. A direct K/V feed or a row plus immutable bias uses axis 2 of
@@ -1005,7 +1028,7 @@ and [stack](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs) tests
 
 ```rust,ignore
 let base = state.version()?;
-let chunk = components.stage_kv_chunk("verify", &state, &base, &inputs)?;
+let chunk = components.stage_append_chunk("verify", &state, &base, &inputs)?;
 let accepted = decide(chunk.inspect()?)?;
 if let Some(rows) = std::num::NonZeroUsize::new(accepted) {
     let committed = chunk.publish(rows)?;
@@ -1026,7 +1049,7 @@ Use a proven causal reader or compute the required read from the chosen state.
 For coupled tensor carries, sampler decisions or other effects use
 [complete workflow turns](../genai/AUTHORING_GUIDE.md#selecting-a-prefix-of-whole-turns).
 
-An interior cut copies the accepted dense history per batch and head, or
+For KV an interior cut copies the accepted dense history per batch and head, or
 forks a checked exact prefix from a pinned FP32 page store. A multi-row
 invocation can still require tensor lowering and reimport. The store must
 opt into exact imported prefixes. This proof applies within that result

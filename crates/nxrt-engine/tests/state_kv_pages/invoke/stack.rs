@@ -535,7 +535,7 @@ fn last_store_failure_releases_all_private_layers_without_retry() -> anyhow::Res
     let base = head.version()?;
     let before = counts.calls();
     let error = bound
-        .stage_kv_chunk(
+        .stage_append_chunk(
             head.reserve(&base)?,
             &[("hidden", &chunk), ("visible", &all)],
         )

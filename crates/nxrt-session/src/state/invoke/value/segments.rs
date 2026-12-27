@@ -105,6 +105,79 @@ impl StateValue {
         ))
     }
 
+    fn field_shape(&self) -> Result<&[usize]> {
+        match self.0.as_ref() {
+            Snapshot::Segments(s) => Ok(&s.shape),
+            Snapshot::Bundle(_, fields) if fields.len() == 1 => Ok(&fields[0].shape),
+            _ => Err(rejected(
+                "expected a single-field TensorBundle, bind the append input to its matching slot"
+                    .into(),
+            )),
+        }
+    }
+
+    pub(in super::super) fn field_rows(&self, axis: usize) -> Result<usize> {
+        self.field_shape()?.get(axis).copied().ok_or_else(|| {
+            rejected(format!(
+                "missing append axis {axis}, supply a matching TensorBundle"
+            ))
+        })
+    }
+
+    /// The selected graph output proves a direct Concat of this input and
+    /// one public step. Retain no bytes from the rejected end of that step.
+    pub(in super::super) fn accept_field_rows(
+        &self,
+        prior: &Self,
+        axis: usize,
+        start: usize,
+        accepted: NonZeroUsize,
+    ) -> Result<Self> {
+        // A projected result contains old and new rows. A storage-only
+        // writer has already separated the step from its immutable base.
+        let (source, offset) = match self.0.as_ref() {
+            Snapshot::Segments(s) => (&s.tail.step, 0),
+            Snapshot::Bundle(_, fields) => (&fields[0], start),
+            Snapshot::Kv(_) => unreachable!("validated field append"),
+        };
+        // A different growing axis requires a new contiguous anchor.
+        let rebase = matches!(prior.0.as_ref(), Snapshot::Segments(s) if s.axis != axis);
+        let (offset, keep) = if rebase {
+            (0, start + accepted.get())
+        } else {
+            (offset, accepted.get())
+        };
+        let mut shape = source.shape.clone();
+        let rows = shape[axis];
+        shape[axis] = keep;
+        let bytes = source.try_as_host_bytes()?;
+        let block = source
+            .host_tensor_allocator()?
+            .fill(source.dtype, shape, |dst| {
+                if !dst.is_empty() {
+                    let lanes = source.shape[..axis].iter().product::<usize>();
+                    let stride = bytes.len() / lanes;
+                    let begin = offset * (stride / rows);
+                    let width = dst.len() / lanes;
+                    for (src, out) in bytes.chunks_exact(stride).zip(dst.chunks_exact_mut(width)) {
+                        out.copy_from_slice(&src[begin..begin + width]);
+                    }
+                }
+                Ok(())
+            })?;
+        if rebase {
+            return Ok(Self::from_bundle(
+                prior.bundle().expect("validated field").clone(),
+                Box::new([block]),
+            ));
+        }
+        let mut shape = prior.field_shape()?.to_vec();
+        shape[axis] += accepted.get();
+        // Both sums are bounded by the checked full candidate.
+        let payload = prior.export_bytes()? + block.try_as_host_bytes()?.len();
+        Ok(prior.attach(axis, shape, payload, block))
+    }
+
     /// Called after checking owner, schema and all public dimensions. The
     /// admitted step shares every non-append dimension with the input field.
     pub(in super::super) fn append_field(
@@ -114,14 +187,7 @@ impl StateValue {
         allocator: &HostTensorAllocator,
         retain: bool,
     ) -> Result<Option<Self>> {
-        let (base, previous, mut shape) = match self.0.as_ref() {
-            Snapshot::Segments(s) => {
-                debug_assert_eq!(s.axis, axis);
-                (&s.base, Some(&s.tail), s.shape.clone())
-            }
-            Snapshot::Bundle(_, fields) => (self, None, fields[0].shape.clone()),
-            Snapshot::Kv(_) => unreachable!("proven bundle append"),
-        };
+        let mut shape = self.field_shape()?.to_vec();
         let data = step.bytes()?;
         let overflow = || {
             rejected(format!(
@@ -145,11 +211,23 @@ impl StateValue {
             return Ok(Some(self.clone()));
         }
         let step = allocator.from_raw(step.dtype(), step.shape().to_vec(), data)?;
+        Ok(Some(self.attach(axis, shape, bytes, step)))
+    }
+
+    fn attach(&self, axis: usize, shape: Vec<usize>, bytes: usize, step: Tensor) -> Self {
+        let (base, previous) = match self.0.as_ref() {
+            Snapshot::Segments(s) => {
+                debug_assert_eq!(s.axis, axis);
+                (&s.base, Some(&s.tail))
+            }
+            Snapshot::Bundle(..) => (self, None),
+            Snapshot::Kv(_) => unreachable!("proven bundle append"),
+        };
         // The first block is already the entire contiguous field. A reader
         // can borrow it directly until a later append introduces a seam.
         if shape == step.shape {
             let binding = base.bundle().expect("proven bundle").clone();
-            return Ok(Some(Self::from_bundle(binding, Box::new([step]))));
+            return Self::from_bundle(binding, Box::new([step]));
         }
         let parts = Segments {
             base: base.clone(),
@@ -161,6 +239,6 @@ impl StateValue {
                 previous: previous.cloned(),
             }),
         };
-        Ok(Some(Self(Arc::new(Snapshot::Segments(Box::new(parts))))))
+        Self(Arc::new(Snapshot::Segments(Box::new(parts))))
     }
 }

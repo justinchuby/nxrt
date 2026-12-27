@@ -374,7 +374,7 @@ mod tests {
         let base = head.version()?;
         let x = Tensor::from_f32(&[1, 1, 3, 2], &[1., 2., 3., 4., 5., 6.])?;
         let feeds = [("k", &x), ("v", &x), ("q", &x)];
-        let chunk = program.stage_kv_chunk(head.reserve(&base)?, &feeds)?;
+        let chunk = program.stage_append_chunk(head.reserve(&base)?, &feeds)?;
         evict_private_page(&store)?;
         let error = chunk.publish(2.try_into()?).err().unwrap();
         assert!(
@@ -384,7 +384,7 @@ mod tests {
         assert_eq!(head.version()?, base);
         assert_eq!(store.live_page_counts()?, (0, 0));
         let cut = program
-            .stage_kv_chunk(head.reserve(&base)?, &feeds)?
+            .stage_append_chunk(head.reserve(&base)?, &feeds)?
             .publish(2.try_into()?)?;
         assert_eq!(
             cut.get().get("history")?.export()?[0].to_vec_f32(),
