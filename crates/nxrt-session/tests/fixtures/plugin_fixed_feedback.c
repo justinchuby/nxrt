@@ -8,6 +8,7 @@ void fixture_feedback_stats(uintptr_t *stats) {
     stats[1] = feedback_allocations;
     stats[2] = feedback_from;
     stats[3] = feedback_to;
+    stats[4] = feedback_local_copies;
 }
 
 static uint8_t ordered_pair(const OrtNodeComputeInfo *info, uintptr_t stream) {

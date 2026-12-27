@@ -279,6 +279,16 @@ reader still owns it. A completed input can likewise be reclaimed and
 refilled on the exact runtime without changing its Device address. Refill
 is a synchronous Host upload outside capture.
 
+`FixedDeviceFeedback::try_refill_from_device` copies a completed resident to
+an exclusive ordinary feed on the same live runtime. Both allocations must
+be distinct and match the registered memory descriptor and compiled port.
+Preflight the Device pair with `CanCopy` before first use. A successful
+`CopyTensors` with no streams must complete the copy before returning so
+the producer can reuse its output immediately. Cache the transfer separately
+from uploads and readbacks. A different runtime or a declined pair returns
+`false` before writing. Errors propagate. Uncertain completion quarantines
+the runtime with both allocations, the transfer and the captured binding.
+
 `FixedDeviceFeedback::stage_refill_via_host` explicitly bridges a completed
 Device tensor into an existing ordinary feed. Check both directions for
 external readers and verify source identity, port geometry and the Host

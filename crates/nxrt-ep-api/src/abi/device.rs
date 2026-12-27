@@ -1146,6 +1146,22 @@ impl Transfer {
         src: *const ort::OrtMemoryDevice,
         dst: *const ort::OrtMemoryDevice,
     ) -> Result<()> {
+        if !self.supports_pair(action, src, dst)? {
+            return Err(kernel_error(format!(
+                "{action} was rejected by CanCopy for {:?} -> {:?}; use a plugin supporting this device/Host pair",
+                memory_info::memory_device(src),
+                memory_info::memory_device(dst)
+            )));
+        }
+        Ok(())
+    }
+
+    fn supports_pair(
+        &self,
+        action: &str,
+        src: *const ort::OrtMemoryDevice,
+        dst: *const ort::OrtMemoryDevice,
+    ) -> Result<bool> {
         let table = unsafe { &*self.raw };
         if !(23..=ort::ORT_API_VERSION).contains(&table.ort_version_supported) {
             return Err(kernel_error(format!(
@@ -1161,14 +1177,7 @@ impl Transfer {
                 "transfer has no CopyTensors; use a complete device plugin",
             ));
         }
-        if !unsafe { can_copy(self.raw, src, dst) } {
-            return Err(kernel_error(format!(
-                "{action} was rejected by CanCopy for {:?} -> {:?}; use a plugin supporting this device/Host pair",
-                memory_info::memory_device(src),
-                memory_info::memory_device(dst)
-            )));
-        }
-        Ok(())
+        Ok(unsafe { can_copy(self.raw, src, dst) })
     }
 
     fn copy(
@@ -1207,8 +1216,45 @@ impl Transfer {
             (Some(a), Some(b)) => (a == host && Some(b) == desc) || (Some(a) == desc && b == host),
             _ => false,
         };
-        if !matched
-            || src.tensor.dtype != dst.tensor.dtype
+        if !matched {
+            return Err(kernel_error(format!(
+                "{action} descriptor mismatch; use one Host tensor and one tensor from the registered allocator"
+            )));
+        }
+        self.submit(index, action, src, dst, stream)
+    }
+
+    fn copy_local(
+        &self,
+        index: usize,
+        action: &str,
+        src: &HostOrtValue,
+        dst: &mut HostOrtValue,
+    ) -> Result<()> {
+        let info = self.runtime.device.as_ref().expect("Device runtime").info;
+        let owned = |buffer: &DeviceBuffer| {
+            buffer.info == info && Arc::ptr_eq(&buffer.allocator.runtime, &self.runtime)
+        };
+        if !matches!((&src.storage, &dst.storage),
+            (HostOrtValueStorage::Resident(a), HostOrtValueStorage::BoundDeviceOutput(b))
+                if owned(a) && owned(b) && a.token != b.token)
+        {
+            return Err(kernel_error(format!(
+                "{action} requires distinct allocations on this exact runtime. Check the source stream and fixed input binding"
+            )));
+        }
+        self.submit(index, action, src, dst, None)
+    }
+
+    fn submit(
+        &self,
+        index: usize,
+        action: &str,
+        src: &HostOrtValue,
+        dst: &mut HostOrtValue,
+        stream: Option<&InvocationStream>,
+    ) -> Result<()> {
+        if src.tensor.dtype != dst.tensor.dtype
             || src.tensor.dims != dst.tensor.dims
             || src.byte_len() != dst.byte_len()
         {
@@ -1216,8 +1262,7 @@ impl Transfer {
                 "{action} descriptor, shape, dtype or byte extent mismatch; use matching tensors from the registered allocator"
             )));
         }
-        let copy =
-            unsafe { (*self.raw).CopyTensors }.expect("both copy directions were preflighted");
+        let copy = unsafe { (*self.raw).CopyTensors }.expect("copy direction was preflighted");
         let mut source = ptr::from_ref(src).cast();
         let mut destination = ptr::from_mut(dst).cast();
         let mut stream_handle = stream.map(|stream| stream.raw.cast());
@@ -2076,10 +2121,22 @@ fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
 struct SyncTransfers {
     upload: std::cell::Cell<Option<Transfer>>,
     readback: std::cell::Cell<Option<Transfer>>,
+    local: std::cell::Cell<Option<Transfer>>,
     staging: std::cell::Cell<Option<HostStaging>>,
 }
 
 impl SyncTransfers {
+    fn take_local(&self, runtime: &Arc<PluginRuntime>, action: &str) -> Result<Option<Transfer>> {
+        if let Some(transfer) = self.local.take() {
+            return Ok(Some(transfer));
+        }
+        let device = runtime.device.as_ref().expect("Device stream").info.cast();
+        let transfer = Transfer::create(runtime)?;
+        Ok(transfer
+            .supports_pair(action, device, device)?
+            .then_some(transfer))
+    }
+
     fn take_upload(&self, runtime: &Arc<PluginRuntime>, action: &str) -> Result<Transfer> {
         match self.upload.take() {
             Some(transfer) => Ok(transfer),

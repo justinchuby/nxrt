@@ -323,6 +323,9 @@ impl PluginLibrary {
     /// upload needed initializer data into its own storage during Compile.
     /// A stream-aware plugin must submit invocation work to the supplied stream
     /// (or order it before that stream's `Flush` completes).
+    /// For every pair accepted by `CanCopy`, a successful `CopyTensors` with
+    /// null streams must have finished accessing both endpoints on return.
+    /// This includes same-device copies between distinct resident allocations.
     /// An `ORT_INVALID_ARGUMENT` Compute error is recoverable only after this
     /// same stream's `Flush` proves that every use of invocation buffers ended.
     /// A single-output plugin without stream support must order its synchronous

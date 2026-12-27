@@ -520,6 +520,19 @@ impl ResidentFeedbackCycle {
         Ok(self.cycle.refill_input(input, bytes)?)
     }
 
+    /// Synchronously copy into a fixed ordinary input on the same runtime.
+    /// False leaves the old feed intact and permits explicit Host staging.
+    /// A transfer error must propagate without retrying via another route.
+    #[must_use = "check for a declined copy before replaying the cycle"]
+    pub fn try_refill_from_device(
+        &mut self,
+        input: usize,
+        source: &PluginDeviceStream,
+        value: &PluginDeviceTensor,
+    ) -> Result<bool> {
+        Ok(self.cycle.try_refill_from_device(input, source, value)?)
+    }
+
     /// Copy a completed Device value to an ordinary, fixed-address input
     /// through a bounded Host workspace. Drop before finish to cancel.
     /// This borrows the cycle exclusively without reserving a state writer.
