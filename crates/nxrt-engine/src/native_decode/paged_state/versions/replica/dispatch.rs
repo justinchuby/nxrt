@@ -655,7 +655,7 @@ impl ReplicaRowSession {
 // Flatten query rows without copying contexts or manufacturing tickets
 // for immutable histories. Both paths validate the same output contract.
 trait QueryBatch {
-    fn histories(&self) -> impl Iterator<Item = &PagedHistory>;
+    fn inputs(&self) -> impl Iterator<Item = ReplicaInput<'_>>;
     fn groups(&mut self) -> impl Iterator<Item = &mut PagedBatchOutputs>;
     fn ensure_active(&self) -> Result<()>;
 }
@@ -666,8 +666,10 @@ struct Borrowed<'a> {
 }
 
 impl QueryBatch for Borrowed<'_> {
-    fn histories(&self) -> impl Iterator<Item = &PagedHistory> {
-        self.batch.iter().map(|(history, _)| *history)
+    fn inputs(&self) -> impl Iterator<Item = ReplicaInput<'_>> {
+        self.batch
+            .iter()
+            .map(|(history, _)| history.replica_input(NonZeroUsize::MIN))
     }
     fn groups(&mut self) -> impl Iterator<Item = &mut PagedBatchOutputs> {
         std::iter::once(&mut self.outputs)
@@ -678,9 +680,16 @@ impl QueryBatch for Borrowed<'_> {
 }
 
 impl QueryBatch for [PendingPagedChunk] {
-    fn histories(&self) -> impl Iterator<Item = &PagedHistory> {
-        self.iter()
-            .flat_map(|p| std::iter::repeat_n(&p.next, p.outputs.contexts.len()))
+    fn inputs(&self) -> impl Iterator<Item = ReplicaInput<'_>> {
+        self.iter().flat_map(|p| {
+            std::iter::repeat_n(
+                ReplicaInput {
+                    append_base: Some(p.ticket.base().get()),
+                    ..p.next.replica_input(NonZeroUsize::MIN)
+                },
+                p.outputs.contexts.len(),
+            )
+        })
     }
     fn groups(&mut self) -> impl Iterator<Item = &mut PagedBatchOutputs> {
         self.iter_mut().map(|chunk| &mut chunk.outputs)
@@ -734,13 +743,12 @@ impl RowReader {
         // deduplicates shared pages across queries and independent lineages.
         // The read graph never consumes write slots or sequence cursors.
         let inputs = batch
-            .histories()
+            .inputs()
             .zip(ranges)
-            .map(|(history, range)| ReplicaInput {
-                history,
-                queries: NonZeroUsize::MIN,
+            .map(|(input, range)| ReplicaInput {
                 start: range.start,
                 end: range.end,
+                ..input
             })
             .collect::<Vec<_>>();
         enum Reader<'a> {

@@ -586,7 +586,11 @@ all contexts with direct CPU row dispatch to absolute tolerance 0.00003
 for standard ONNX with feedback. Check exported tail
 rows per head after all sessions and handles have gone away.
 
-On the M5 Ultra setup above there were eight reads per setting across
+The current second batch writes 80 live bytes. A retains the committed
+row in its replica slot across a private page copy and B starts again
+from a page boundary.
+
+In the earlier M5 Ultra control before tail reuse, there were eight reads per setting across
 both source encodings. Each default or strict Metal read ran one
 five-input graph with three shader nodes and 320 repacked bytes. The
 disabled-partition control ran three graphs with 2,912 repacked bytes
@@ -621,7 +625,15 @@ the rejected suffix and verifies two tokens per branch in reverse order.
 |Batch|Physical pages refreshed|Live K/V bytes written into the replica|
 |---|---:|---:|
 |A × 3, B × 1|3|800|
-|B × 2, A × 2|2|240|
+|B × 2, A × 2|2|160|
+
+The second batch reuses A's two committed rows, replacing its rejected
+third row even though the replica still contains that value. A second
+case accepts just the first row of each two-row proposal for 15 rounds.
+Each round writes 80 live bytes. Two siblings then append independently
+to the same 15-row prefix. One inherits its slot and writes one row,
+the other writes all 16, for 680 bytes total. Both readers check their
+contexts against the expected means before either branch can publish.
 
 The assertions cover both Host tensors and persistent bindings on Native
 CPU. Counts describe one projection shared by both readers. They exclude
@@ -703,11 +715,11 @@ copies.
 |Batch|Live K/V|Zero fill|Q + mask + lengths uploads|Context downloads|
 |---|---:|---:|---:|---:|
 |First|720|1,200|128 + 64 + 16|192|
-|Reversed, after one branch commits|120|0|128 + 64 + 16|192|
+|Reversed, after one branch commits|80|0|128 + 64 + 16|192|
 
 The initial INT32 block table costs 16 more bytes. Subsequent writes cover
-changed words. The second batch keeps the common 16 rows in place. It
-rewrites one row for the cancelled branch and two for the extended branch.
+changed words. The second batch keeps the common 16 rows in place plus
+the committed branch's first tail row. It writes one new row per branch.
 Both readers share each update.
 
 The mock provider fails after a ranged write has modified its destination.
