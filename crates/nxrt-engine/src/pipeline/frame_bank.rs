@@ -15,7 +15,9 @@ pub use external_masks::{
     ExternalMaskFrame, ExternalMaskFrameInitializer, ExternalMaskPrediction,
     InitializedExternalMaskBatch,
 };
+mod mask_projection;
 mod memory;
+pub use mask_projection::FrameMaskProjector;
 pub use memory::{EncodedFrameMemory, FrameMemoryEncoder, PlannedFrameMemory};
 mod propagation;
 pub use propagation::{FrameHistory, FramePropagation, FramePropagationInput, PropagatedFrame};

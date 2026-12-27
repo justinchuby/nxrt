@@ -1,4 +1,5 @@
 use super::*;
+use nxrt_engine::pipeline::frame_bank::FrameMaskProjector;
 use nxrt_engine::pipeline::frame_bank::{
     ExternalFrameUpdate, ExternalMaskFrameInitializer, FrameBankRuntime, FrameDetector,
     FrameHistory, FrameMemoryEncoder, FramePredictionRequest, FramePromptEncoder, FramePropagation,
@@ -17,7 +18,8 @@ use onnx_transformers_importer::{
     import_sam3_tracker_video_external_mask_components, import_sam3_video_detection_filter,
     import_sam3_video_detector_vision_checkpoint, import_sam3_video_frame_planner,
 };
-use std::collections::BTreeMap;
+use onnx_transformers_importer::{Sam3VideoFramePlan, finish_sam3_video_results};
+use std::{borrow::Cow, collections::BTreeMap, num::NonZeroUsize};
 
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
     let path = root.join("video_replay");
@@ -218,6 +220,51 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     });
     write_checkpoint(&path, &config, &tensors, true);
     let policy = import_sam3_video_frame_planner(&path, options).unwrap();
+    let projection = policy
+        .build_output_mask_projection(options.graph_limits)
+        .unwrap();
+    let mut projector = FrameMaskProjector::new(
+        session(projection, Arc::new(WeightStore::new()), "none"),
+        NonZeroUsize::new(35).unwrap(),
+    )
+    .unwrap();
+    let size = [NonZeroUsize::new(5).unwrap(), NonZeroUsize::new(7).unwrap()];
+    let empty = Tensor::zeros(DataType::Float32, vec![0, 1, 8, 8]).unwrap();
+    let empty = projector.project(&empty, size).unwrap();
+    assert_eq!(empty.shape, [0, 1, 5, 7]);
+    assert_eq!(empty.dtype, DataType::Bool);
+    let oversized = Tensor::zeros(DataType::Float32, vec![2, 1, 8, 8]).unwrap();
+    let error = projector
+        .project(&oversized, size)
+        .err()
+        .expect("combined output budget must reject two masks");
+    assert!(error.to_string().contains("35-pixel output budget"));
+    let mut complete_output =
+        |plan: &Sam3VideoFramePlan, visible: BTreeMap<usize, Cow<'_, [f32]>>| {
+            let scores = plan.output_scores().collect::<Vec<_>>();
+            assert!(
+                visible
+                    .keys()
+                    .copied()
+                    .eq(scores.iter().map(|row| row.object_id))
+            );
+            let logits = visible
+                .values()
+                .flat_map(|row| row.iter().copied())
+                .collect::<Vec<_>>();
+            let logits = Tensor::from_f32(&[scores.len(), 1, 8, 8], &logits)?;
+            let binary = projector.project(&logits, size)?;
+            let mut bytes = binary.try_as_host_bytes()?.to_vec();
+            let regions = finish_sam3_video_results(size, &mut bytes, &scores)?;
+            Ok::<_, anyhow::Error>((
+                visible
+                    .into_iter()
+                    .map(|(id, row)| (id, row.into_owned()))
+                    .collect::<BTreeMap<_, _>>(),
+                regions,
+                bytes,
+            ))
+        };
     let filter = import_sam3_video_detection_filter(&path, options).unwrap();
     let detector = import_sam3_image_head_checkpoint(&path, admission.clone(), options).unwrap();
     let skip_levels = detector.skip_levels;
@@ -597,7 +644,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             frame,
             slot: frame as i64,
         };
-        let (result, visible) = if frame == 0 {
+        let (result, (visible, regions, binary)) = if frame == 0 {
             let error = detector
                 .detect_frame(&pixels, &[prompt.as_prompt(), prompt.as_prompt()])
                 .err()
@@ -659,11 +706,8 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                             })
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
-                    let visible = policy
-                        .output_masks(&first, &[], detections)?
-                        .into_iter()
-                        .map(|(id, mask)| (id, mask.into_owned()))
-                        .collect::<BTreeMap<_, _>>();
+                    let visible =
+                        complete_output(&first, policy.output_masks(&first, &[], detections)?)?;
                     Ok((
                         FrameUpdatePlan {
                             propagated: vec![],
@@ -699,7 +743,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     },
                 }]
             };
-            let plan = |slot, metadata: &History, predictions: &[nxrt_engine::pipeline::frame_bank::PropagatedFrame]| {
+            let mut plan = |slot, metadata: &History, predictions: &[nxrt_engine::pipeline::frame_bank::PropagatedFrame]| {
                 let raw = &predictions[0];
                 let raw_mask = &raw.selected_mask_logits;
                 let [1, 1, height, width] = raw_mask.shape.as_slice() else {
@@ -728,9 +772,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 assert!(policy_frame.update.new_objects.is_empty());
                 assert!(policy_frame.removed.is_empty());
                 let memory = policy_frame.prepare_memory(&tracks, &[], pixels)?;
-                let visible = policy.output_masks(&policy_frame, &tracks, &[])?
-                    .into_iter().map(|(id, mask)| (id, mask.into_owned()))
-                    .collect::<BTreeMap<_, _>>();
+                let visible = complete_output(&policy_frame, policy.output_masks(&policy_frame, &tracks, &[])?)?;
                 assert_eq!(memory.object_ids, [0]);
                 assert!(memory.reconditioned.is_empty());
                 let mut next = metadata.clone();
@@ -779,6 +821,22 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             selected[0].to_vec_f32()
         };
         assert_eq!(visible[&0], expected_visible);
+        assert_eq!(binary.len(), 35);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(
+            (
+                regions[0].object_id,
+                regions[0].prompt_id,
+                regions[0].mask_row
+            ),
+            (0, 7, 0)
+        );
+        let admitted = (1. / (1. + (-8f32.sqrt()).exp())) * (1. / (1. + (-2f32).exp()));
+        assert!((regions[0].score - admitted).abs() < 1e-6);
+        if frame == 0 {
+            assert_eq!(binary, [1; 35]);
+            assert_eq!(regions[0].box_xyxy, [0, 0, 6, 4]);
+        }
         let (mask, object_pointer) = if frame == 0 {
             let prediction = &result.initialized.predictions[0];
             (&prediction.high_res_mask_logits, &prediction.object_pointer)
