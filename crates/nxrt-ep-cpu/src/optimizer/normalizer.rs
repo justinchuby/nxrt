@@ -33,6 +33,7 @@ fn replacements(g: &Graph) -> Vec<(Vec<NodeId>, Node)> {
         if !node.is_default_domain()
             || node.op_type != "Attention"
             || !matches!(g.effective_opset(node), Some(25..=29))
+            || nxrt_ir::storage_attention::validate_f32_softmax(node).is_err()
             || node
                 .attr("qk_matmul_output_mode")
                 .and_then(Attribute::as_int)
@@ -140,6 +141,14 @@ mod tests {
             node.attributes.insert(mode.into(), Attribute::Int(stage));
             other.replace_node(attention, node);
             assert!(replacements(&other).is_empty());
+        }
+        for precision in [1, 10] {
+            let mut explicit = g.clone();
+            explicit
+                .node_mut(attention)
+                .attributes_mut()
+                .insert("softmax_precision".into(), Attribute::Int(precision));
+            assert_eq!(replacements(&explicit).len(), usize::from(precision == 1));
         }
         let mut narrow = g.clone();
         narrow.value_mut(v).set_dtype(DataType::Float16);

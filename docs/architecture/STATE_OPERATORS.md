@@ -611,6 +611,14 @@ Both paths validate concrete lengths, masks, symbols and capacity before a
 write. Recognition carries scale, softcap, Boolean masks, additive bias and
 optional score outputs. Causal and windowed reads require a proven alignment.
 
+An explicit [ONNX softmax precision](https://onnx.ai/onnx/operators/onnx__Attention.html)
+is a computation requirement independent of K/V storage. For FP32 rows,
+`softmax_precision=1` requests FLOAT and leaves the logical plan unchanged.
+Native `KVAttention` can omit that redundant cast on export. A different
+requested precision blocks FP32 row recognition and CPU log-normalizer
+fusion. Keep the original standard graph for a capable provider. The native
+FP32 schema rejects the unsupported request before dispatch.
+
 For standard ONNX Attention, omitted trailing slots and explicit empty
 slots have identical meaning. Match by position within seven inputs and
 four outputs. Never compact holes or rewrite the source graph. Validate

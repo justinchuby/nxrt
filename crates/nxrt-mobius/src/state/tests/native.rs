@@ -130,6 +130,16 @@ fn read_only_attention_needs_no_writer_or_feedback() -> Result<()> {
     let capacity = NonZeroUsize::new(2).unwrap();
     let inputs = [NativeKvInput { input, capacity }];
     let native = inspect_kv(&graph, &inputs).unwrap();
+    let mut graph = graph;
+    let reader = graph.value(graph.outputs()[0]).producer().unwrap();
+    graph
+        .node_mut(reader)
+        .attributes_mut()
+        .insert("softmax_precision".into(), Attribute::Int(1));
+    assert_eq!(
+        inspect_kv(&graph, &inputs).unwrap().operations(),
+        native.operations()
+    );
     let export = lower_kv(graph, &inputs).unwrap();
     let feeds = export.ports[&input].map(|id| export.graph.value(id).name.clone().unwrap());
     let k = Tensor::from_f32(&[1, 1, 2, 2], &[1., 2., 3., 4.]).unwrap();
@@ -336,6 +346,8 @@ fn kv_visibility_rejects_unknown_and_malformed_rules() -> Result<()> {
         ("scale", Attribute::Float(0.)),
         ("softcap", Attribute::Float(-1.)),
         ("softcap", Attribute::Float(f32::INFINITY)),
+        ("softmax_precision", Attribute::Int(10)),
+        ("softmax_precision", Attribute::Float(1.)),
         ("unrecognized", Attribute::Int(1)),
     ] {
         let mut bad = graph.clone();
