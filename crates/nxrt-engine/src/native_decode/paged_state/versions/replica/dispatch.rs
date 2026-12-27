@@ -172,15 +172,7 @@ impl Staged {
                         query.options.visibility = Default::default();
                         query.valid_keys = range.end;
                     }
-                    fill_mask(
-                        dst,
-                        heads,
-                        mask_rows,
-                        range,
-                        row.row_count(),
-                        row.read_len(),
-                        query,
-                    )?;
+                    fill_mask(dst, heads, mask_rows, range, row.read_len(), query)?;
                 }
             }
         }
@@ -218,10 +210,10 @@ impl ReplicaLayout {
             !region.appends() || width.get() == 1,
             "paged appends need one table row per query, set batch and queries to the total token count"
         );
-        if let Some(required) = region.required_rows() {
+        for required in region.fixed_rows() {
             ensure!(
                 width == required,
-                "paged region requires {required} queries per history, got {width}, adjust queries or batch"
+                "paged reader requires query width {required}, got {width}, adjust queries or batch or use InvocationSession for independent widths"
             );
         }
         Ok(width)
@@ -613,7 +605,7 @@ impl RowReader {
         let mut first = row.read_len();
         let mut end = 0;
         for query in row.queries().iter().filter(|q| q.valid_keys > 0) {
-            let (start, _) = AttentionWindow::reader_range(query, row.read_len(), row.row_count());
+            let (start, _) = AttentionWindow::reader_range(query, row.read_len(), query.count);
             first = first.min(start.min(query.valid_keys));
             end = end.max(query.valid_keys);
         }

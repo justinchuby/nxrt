@@ -31,7 +31,13 @@ enum History {
     Tensors([String; 2]),
 }
 
+struct Append {
+    ids: [ValueId; 2],
+    names: [String; 2],
+}
+
 struct Reader {
+    id: ValueId,
     query: String,
     valid_lengths: Option<String>,
     score_source: Option<ValueId>,
@@ -59,6 +65,10 @@ pub struct KvReaderOptions {
 #[derive(Clone, Copy)]
 pub struct KvQueryRow<'a> {
     pub values: &'a [f32],
+    /// Query rows per head, independent of the append and other readers.
+    pub count: usize,
+    /// Checked number of FP32 elements in this reader's context.
+    pub context_len: usize,
     /// Valid chronological prefix for this reader. Keep score strides and
     /// the store extent physical even when this prefix is shorter or empty.
     pub valid_keys: usize,
@@ -74,14 +84,13 @@ pub struct KvRowRegion {
     plan: Arc<KvPlan>,
     nodes: Vec<NodeId>,
     past: History,
-    step: Option<[String; 2]>,
+    step: Option<Append>,
     queries: Vec<Reader>,
     row_inputs: usize,
     mask_inputs: usize,
     heads: usize,
     fields: Vec<KvRowField>,
     dynamic: bool,
-    required_rows: Option<NonZeroUsize>,
 }
 
 /// Only tensor readers proven by recognition can own the extent nodes.
@@ -146,7 +155,7 @@ impl KvRowRegion {
         )
         // Standalone step callers have no store negotiation. Fixed chunks
         // are offered through the invocation partition only.
-        .filter(|r| r.required_rows.is_none_or(|n| n.get() == 1))
+        .filter(|r| r.fixed_rows().all(|n| n.get() == 1))
     }
 
     fn prove(
@@ -159,7 +168,6 @@ impl KvRowRegion {
         rule_nodes: usize,
     ) -> Option<Self> {
         let mut dynamic = false;
-        let mut required_rows = None;
         let [KvOp::Import { state: root, .. }, tail @ ..] = plan.operations() else {
             return None;
         };
@@ -238,10 +246,7 @@ impl KvRowRegion {
             if !past.contains(&input)
                 && let Some(n) = dims[2].as_static()
             {
-                let n = NonZeroUsize::new(n)?;
-                if *required_rows.get_or_insert(n) != n {
-                    return None;
-                }
+                NonZeroUsize::new(n)?;
             }
             dynamic |= !dims[0].is_static() || (!past.contains(&input) && !dims[2].is_static());
             // Check every role of an aliased row. A query or key that is
@@ -294,6 +299,7 @@ impl KvRowRegion {
                 return None;
             }
             queries.push(Reader {
+                id: query,
                 query: name(query)?,
                 valid_lengths: match valid_lengths {
                     Some(id) => Some(name(id)?),
@@ -344,7 +350,10 @@ impl KvRowRegion {
             return None;
         }
         let step = match step {
-            Some([k, v]) => Some([name(*k)?, name(*v)?]),
+            Some([k, v]) => Some(Append {
+                ids: [*k, *v],
+                names: [name(*k)?, name(*v)?],
+            }),
             None => None,
         };
         let past = match source {
@@ -355,7 +364,6 @@ impl KvRowRegion {
             nodes,
             fields,
             dynamic,
-            required_rows,
             plan,
             past,
             step,
@@ -371,13 +379,15 @@ impl KvRowRegion {
         &self.fields
     }
 
-    /// A static query or update constrains the direct path even if the other
-    /// row operands are dynamic. Never impose this on a tensor fallback.
-    pub fn required_rows(&self) -> Option<NonZeroUsize> {
-        self.required_rows
+    /// Fixed extents constrain the corresponding operand only. A kernel
+    /// with a single shared width must check every one before compilation.
+    pub fn fixed_rows(&self) -> impl Iterator<Item = NonZeroUsize> + '_ {
+        self.plan
+            .row_operands()
+            .filter_map(|id| NonZeroUsize::new(self.plan.operand_axes(id)?[2].as_static()?))
     }
 
-    /// A larger batch or nonuniform step may require a tensor projection.
+    /// A larger batch or an unsupported chunk may require a tensor projection.
     pub fn dynamic_rows(&self) -> bool {
         self.dynamic
     }
@@ -443,9 +453,11 @@ impl KvRowRegion {
         self.mask_inputs
     }
 
-    fn row_shapes(&self, h: KvHistory, count: usize) -> ([[usize; 4]; 2], [usize; 4]) {
-        let step = [h.key_width, h.value_width].map(|w| [1, h.heads, count, w]);
-        (step, [1, self.heads, count, h.key_width])
+    /// Check every operand before dispatching the first region.
+    pub fn accepts_counts(&self, counts: &KvRowCounts, chunks: bool) -> bool {
+        self.plan
+            .row_operands()
+            .all(|id| counts.rows(id).is_some_and(|n| chunks || n == 1))
     }
 
     /// Verify full axes before flattening an internal tensor. Equal element
@@ -454,17 +466,20 @@ impl KvRowRegion {
         &self,
         name: &str,
         history: KvHistory,
-        count: NonZeroUsize,
+        counts: &KvRowCounts,
     ) -> Option<[usize; 4]> {
-        let (step, query) = self.row_shapes(history, count.get());
-        if let Some(i) = self.step.iter().flatten().position(|n| n == name) {
-            Some(step[i])
-        } else {
-            self.queries
-                .iter()
-                .any(|reader| reader.query == name)
-                .then_some(query)
+        if let Some(Append { ids, names }) = &self.step
+            && let Some(i) = names.iter().position(|n| n == name)
+        {
+            return Some([
+                1,
+                history.heads,
+                counts.rows(ids[i])?,
+                [history.key_width, history.value_width][i],
+            ]);
         }
+        let reader = self.queries.iter().find(|r| r.query == name)?;
+        Some([1, self.heads, counts.rows(reader.id)?, history.key_width])
     }
 
     /// Resolve the row ABI once before staging. Queries follow output order.
@@ -502,6 +517,20 @@ impl KvRowRegion {
         count: NonZeroUsize,
         inputs: KvRowInputs<'a>,
     ) -> Result<BoundKvRows<'a>, String> {
+        self.bind_rows(
+            history,
+            &KvRowCounts(plan::RowGeometry::Uniform(count)),
+            inputs,
+        )
+    }
+
+    /// Resolve each reader at its own query length over the complete history.
+    pub fn bind_rows<'a>(
+        &'a self,
+        history: KvHistory,
+        counts: &KvRowCounts,
+        inputs: KvRowInputs<'a>,
+    ) -> Result<BoundKvRows<'a>, String> {
         let KvHistory {
             batch,
             heads: kv_heads,
@@ -514,17 +543,37 @@ impl KvRowRegion {
                 "KV row dispatch needs one batch lane, use tensor execution for larger batches",
             ));
         }
-        let count = count.get();
+        let appended = match &self.step {
+            None => 0,
+            Some(step) => match step.ids.map(|id| counts.rows(id)) {
+                [Some(k), Some(v)] if k == v => k,
+                got => {
+                    return Err(error(format!(
+                        "KV append {:?} needs matching row counts, got {got:?}, bind rows from this plan",
+                        step.names
+                    )));
+                }
+            },
+        };
         let past = [key_width, value_width].map(|width| [1, kv_heads, prefix, width]);
-        let (step, query) = self.row_shapes(history, count);
-        let context_len = self
-            .heads
-            .checked_mul(value_width)
-            .and_then(|n| n.checked_mul(count))
-            .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
-            .ok_or_else(|| {
-                error("FP32 context row exceeds addressable size, reduce head count or value width")
-            })?;
+        let step = [key_width, value_width].map(|width| [1, kv_heads, appended, width]);
+        let common = counts
+            .uniform()
+            .map(|n| [1, self.heads, n.get(), key_width]);
+        let query = |r: &Reader| match &counts.0 {
+            plan::RowGeometry::Uniform(_) => common.as_ref(),
+            plan::RowGeometry::ByOperand(axes) => axes
+                .get(&r.id)
+                .filter(|&&[b, h, n, d]| b == 1 && h == self.heads && n > 0 && d == key_width),
+        };
+        let query_count = |r: &Reader| {
+            query(r).map(|axes| axes[2]).ok_or_else(|| {
+                error(format!(
+                    "missing query geometry for {:?}, bind rows from this plan",
+                    r.query
+                ))
+            })
+        };
         if inputs.rows.len() != self.row_inputs || inputs.masks.len() != self.mask_inputs {
             return Err(error(format!(
                 "supply {} distinct FP32 row inputs and {} score masks, received {} FP32 rows and {} masks",
@@ -535,7 +584,7 @@ impl KvRowRegion {
             )));
         }
         let read_len = prefix
-            .checked_add(if self.appends() { count } else { 0 })
+            .checked_add(appended)
             .ok_or_else(|| error("KV row length overflow, reduce prefix"))?;
         for &(name, mask) in inputs.masks {
             if !self.is_mask(name) {
@@ -543,8 +592,9 @@ impl KvRowRegion {
                     "unexpected mask {name:?}, supply each declared score input once"
                 )));
             }
-            mask.check(name, self.heads, count, read_len, || {
-                self.queries.iter().filter(|r| r.score.uses(name)).all(|r| {
+            for r in self.queries.iter().filter(|r| r.score.uses(name)) {
+                let count = query_count(r)?;
+                mask.check(name, self.heads, count, read_len, || {
                     matches!(
                         r.score.kind(),
                         Some(
@@ -557,8 +607,8 @@ impl KvRowRegion {
                             }
                         )
                     )
-                })
-            })?;
+                })?;
+            }
         }
         let get = |name: &str| {
             inputs
@@ -582,12 +632,16 @@ impl KvRowRegion {
             } {
                 &past[i]
             } else {
-                let shape = if let Some(i) = self.step.iter().flatten().position(|n| n == name) {
+                let shape = if let Some(Append { names, .. }) = &self.step
+                    && let Some(i) = names.iter().position(|n| n == name)
+                {
                     &step[i]
                 } else {
-                    &query
+                    common
+                        .as_ref()
+                        .or_else(|| query(self.queries.iter().find(|r| r.query == name)?))?
                 };
-                if get(name)?.len() != shape[1].checked_mul(shape[3])?.checked_mul(count)? {
+                if get(name)?.len() != shape[1].checked_mul(shape[3])?.checked_mul(shape[2])? {
                     return None;
                 }
                 shape
@@ -626,12 +680,11 @@ impl KvRowRegion {
             region: self,
             key_width,
             value_width,
-            context_len,
-            count,
+            appended,
             kv_heads,
             read_len,
             step: match &self.step {
-                Some([k, v]) => Some([row(k)?, row(v)?]),
+                Some(Append { names: [k, v], .. }) => Some([row(k)?, row(v)?]),
                 None => None,
             },
             queries: self
@@ -691,7 +744,14 @@ impl KvRowRegion {
                             i64::from_le_bytes(**raw) as usize
                         }
                     };
+                    let count = query_count(reader)?;
+                    let context_len = self.heads.checked_mul(value_width)
+                        .and_then(|n| n.checked_mul(count))
+                        .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
+                        .ok_or_else(|| error("FP32 context row exceeds addressable size, reduce head count or value width"))?;
                     Ok(KvQueryRow {
+                        count,
+                        context_len,
                         valid_keys,
                         values: row(&reader.query)?,
                         options: reader.options,
@@ -711,8 +771,7 @@ pub struct BoundKvRows<'a> {
     kv_heads: usize,
     key_width: usize,
     value_width: usize,
-    context_len: usize,
-    count: usize,
+    appended: usize,
     read_len: usize,
     step: Option<[&'a [f32]; 2]>,
     queries: Vec<KvQueryRow<'a>>,
@@ -722,11 +781,11 @@ impl<'a> BoundKvRows<'a> {
         self.region
     }
     pub fn prefix(&self) -> usize {
-        self.read_len - if self.step.is_some() { self.count } else { 0 }
+        self.read_len - self.appended
     }
-    /// Tokens per query head and per appended head, in head-major order.
-    pub fn row_count(&self) -> usize {
-        self.count
+    /// Rows written per KV head. A pure borrow writes zero rows.
+    pub fn appended(&self) -> usize {
+        self.appended
     }
     pub fn kv_heads(&self) -> usize {
         self.kv_heads
@@ -737,17 +796,13 @@ impl<'a> BoundKvRows<'a> {
     pub fn value_width(&self) -> usize {
         self.value_width
     }
-    /// Number of FP32 elements in one reader's output.
-    pub fn context_len(&self) -> usize {
-        self.context_len
-    }
     /// FP32 result order shared by the kernel, completion validator and
     /// tensor wiring. The checked context extent bounds both products.
     pub fn output_shapes(&self) -> impl Iterator<Item = [usize; 4]> + '_ {
         let heads = self.region.query_heads();
         self.queries.iter().flat_map(move |reader| {
-            std::iter::once([1, heads, self.count, self.value_width])
-                .chain(reader.log_normalizer.then_some([1, heads, self.count, 1]))
+            std::iter::once([1, heads, reader.count, self.value_width])
+                .chain(reader.log_normalizer.then_some([1, heads, reader.count, 1]))
         })
     }
 

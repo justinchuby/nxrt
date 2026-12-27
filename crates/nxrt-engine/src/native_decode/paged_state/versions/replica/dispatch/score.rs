@@ -275,7 +275,6 @@ pub(super) fn fill_mask(
     heads: usize,
     mask_rows: usize,
     range: &Range<usize>,
-    width: usize,
     length: usize,
     query: KvQueryRow<'_>,
 ) -> Result<()> {
@@ -285,7 +284,7 @@ pub(super) fn fill_mask(
     {
         let head = index / mask_rows;
         let row = index % mask_rows;
-        let remaining = width - row;
+        let remaining = query.count - row;
         let (start, end) = AttentionWindow::reader_range(&query, length, remaining);
         let start = start.clamp(range.start, range.end);
         let end = end.clamp(start, range.end);

@@ -136,7 +136,7 @@ impl StateRegion for KvRowRegion {
                 .map(|s| s.into_iter().product::<usize>()))
         {
             return Err(EpError::KernelFailed(format!(
-                "{} requires {} and {} complete context rows of {} elements with requested log normalizers in output order, expected shapes {:?}, discard this candidate",
+                "{} requires {} and {} complete context tensors with requested log normalizers in output order, expected shapes {:?}, discard this candidate",
                 Self::PROFILE,
                 if invocation.rows.region().appends() {
                     "one successful append"
@@ -144,7 +144,6 @@ impl StateRegion for KvRowRegion {
                     "one history borrow"
                 },
                 queries.len(),
-                invocation.rows.context_len(),
                 invocation.rows.output_shapes().collect::<Vec<_>>()
             )));
         }

@@ -96,7 +96,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     // The first query has the earliest window start and
                     // the last query aligns with the final key. Older holes
                     // cannot force per-key filtering inside this chunk.
-                    let (lo, _) = key_range(rows.row_count());
+                    let (lo, _) = key_range(reader.count);
                     crate::kernels::attention::boolean_span(
                         visible,
                         lo.min(reader.valid_keys),
@@ -106,10 +106,10 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 _ => None,
             };
             let (first, last) = span.unwrap_or((0, end));
-            let mut output = vec![0.; rows.context_len()];
+            let mut output = vec![0.; reader.context_len];
             let mut normalizers = reader
                 .log_normalizer
-                .then(|| vec![0.; self.heads * rows.row_count()]);
+                .then(|| vec![0.; self.heads * reader.count]);
             for (index, (q, out)) in reader
                 .values
                 .chunks_exact(key_width)
@@ -117,10 +117,10 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 .enumerate()
             {
                 // Broadcast on the query head before mapping it to a KV head.
-                let head = index / rows.row_count();
+                let head = index / reader.count;
                 let kv_head = head / group;
-                let token = index % rows.row_count();
-                let (lo, hi) = key_range(rows.row_count() - token);
+                let token = index % reader.count;
+                let (lo, hi) = key_range(reader.count - token);
                 let (lo, hi) = (lo.max(first), hi.min(last));
                 let range = |[_, h, u, width]: [usize; 4]| {
                     let start = ((if h == 1 { 0 } else { head * u })
@@ -146,7 +146,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     } => {
                         // The plan proved that the queries are the final U
                         // coordinates. Their numerical order is unconstrained.
-                        let query = i32::from_le_bytes(positions[end - rows.row_count() + token]);
+                        let query = i32::from_le_bytes(positions[end - reader.count + token]);
                         let bias = if let KvPositionRule::Distance(slopes) = rule {
                             Some(ScoreBias::Distance {
                                 keys: positions,

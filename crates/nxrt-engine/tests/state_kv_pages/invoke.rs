@@ -648,33 +648,51 @@ fn row_selection_checks_each_query_and_write_length_separately() -> anyhow::Resu
     let context = next.attention(&mut g.ops(), &q, None)?;
     g.kv_state_output("next", &next)?;
     g.output("context", &context)?;
-    let counts = StoreCounts::chunks();
-    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?));
-    let mut s = session(g.finish()?, cpu()?, &owner)?;
-    assert!(s.row_provider().is_some());
-    let mut past = s.empty("kv_tensor_0")?;
-    for (writes, queries) in [(1, 2), (2, 1), (1, 1)] {
-        let q = Tensor::zeros(DataType::Float32, vec![1, 1, queries, 2])?;
-        let x = Tensor::zeros(DataType::Float32, vec![1, 1, writes, 2])?;
-        let (imports, exports, appends) = counts.calls();
-        let result = s.invoke(
-            &[("k", &x), ("v", &x), ("q", &q)],
-            &[("kv_tensor_0", &past)],
-        )?;
-        assert_eq!(result.tensor("context")?.shape, [1, 1, queries, 2]);
-        assert_eq!(
-            result.state("next")?.history()?.length,
-            past.history()?.length + writes
-        );
-        assert_eq!(
-            counts.calls(),
-            if writes == 1 && queries == 1 {
-                (imports, exports, appends + 1)
-            } else {
-                (imports + 1, exports + 1, appends)
+    let graph = g.finish()?;
+    for chunks in [true, false] {
+        let counts = if chunks {
+            StoreCounts::chunks()
+        } else {
+            Arc::new(StoreCounts::default())
+        };
+        let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?));
+        let mut s = session(graph.clone(), cpu()?, &owner)?;
+        assert!(s.row_provider().is_some());
+        let mut past = s.empty("kv_tensor_0")?;
+        for (writes, queries) in [(1, 2), (2, 1), (1, 1)] {
+            let q = Tensor::zeros(DataType::Float32, vec![1, 1, queries, 2])?;
+            let k = Tensor::zeros(DataType::Float32, vec![1, 1, writes, 2])?;
+            let start = past.history()?.length;
+            let end = start + writes;
+            let values = (start + 1..=end)
+                .flat_map(|i| [i as f32, -(i as f32)])
+                .collect::<Vec<_>>();
+            let v = Tensor::from_f32(&[1, 1, writes, 2], &values)?;
+            let (imports, exports, appends) = counts.calls();
+            let result = s.invoke(
+                &[("k", &k), ("v", &v), ("q", &q)],
+                &[("kv_tensor_0", &past)],
+            )?;
+            let context = result.tensor("context")?;
+            assert_eq!(context.shape, [1, 1, queries, 2]);
+            let mean = (end + 1) as f32 / 2.;
+            for (actual, expected) in context
+                .to_vec_f32()
+                .into_iter()
+                .zip([mean, -mean].repeat(queries))
+            {
+                assert!((actual - expected).abs() < 2e-5);
             }
-        );
-        past = result.state("next")?.clone();
+            assert_eq!(result.state("next")?.history()?.length, end);
+            if chunks || (writes == 1 && queries == 1) {
+                assert_eq!(counts.calls(), (imports, exports, appends + 1));
+            } else {
+                // Check both directions before handing the store a writer.
+                assert_eq!(counts.calls(), (imports + 1, exports + 1, appends));
+            }
+            assert_eq!(s.has_tensor_projection(), !chunks);
+            past = result.state("next")?.clone();
+        }
     }
     Ok(())
 }
