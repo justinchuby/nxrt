@@ -1,6 +1,6 @@
 use super::VoxtralRealtimeInputProfile;
 use anyhow::{Context, Result, ensure};
-use std::ops::Range;
+use std::{num::NonZeroUsize, ops::Range};
 
 /// Sample windows for one stream of mono PCM at the admitted processor rate.
 /// Offsets are relative to the real waveform, excluding prepended silence.
@@ -15,6 +15,17 @@ pub struct VoxtralRealtimeStreamingPlan {
     first_continuation_start: usize,
     continuation_samples: usize,
     samples_per_token: usize,
+}
+
+/// Final bounds for a nonempty live utterance with an offline-equivalent
+/// generation budget. Does not change the live PCM analysis recipe.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VoxtralRealtimeStreamEnd {
+    /// Total continuation windows after prefill, including already processed windows.
+    pub continuation_count: usize,
+    /// Minimum silence to append after the last real sample so every planned
+    /// window is available. Does not include the left prefill silence.
+    pub right_samples: usize,
 }
 
 impl VoxtralRealtimeStreamingPlan {
@@ -33,6 +44,28 @@ impl VoxtralRealtimeStreamingPlan {
 }
 
 impl VoxtralRealtimeInputProfile {
+    /// Close a live stream using the offline plan's generation budget.
+    /// A stream that closes before prefill is ready may complete it with silence.
+    pub fn streaming_end(&self, samples: NonZeroUsize) -> Result<VoxtralRealtimeStreamEnd> {
+        let live = self.streaming_plan()?;
+        let offline = self.padding.offline_plan(samples)?;
+        let audio_tokens = offline.padded_samples / live.samples_per_token;
+        let prefill_tokens = live.first_mel_frames / self.mel_frames_per_token;
+        // Prefill itself produces one token; the final prediction needs no next audio row.
+        let continuation_count = audio_tokens
+            .checked_sub(prefill_tokens)
+            .and_then(|tokens| tokens.checked_sub(1))
+            .context("Voxtral Realtime stream has no generation room after prefill; check padding geometry")?;
+        let end = match continuation_count.checked_sub(1) {
+            Some(last) => live.continuation_range(last)?.end.max(live.first_samples),
+            None => live.first_samples,
+        };
+        Ok(VoxtralRealtimeStreamEnd {
+            continuation_count,
+            right_samples: end.saturating_sub(samples.get()),
+        })
+    }
+
     /// Resolve the reference live PCM overlap and the centered prefill window.
     /// The live path does not quantize PCM through the offline WAV conversion.
     pub fn streaming_plan(&self) -> Result<VoxtralRealtimeStreamingPlan> {
@@ -133,6 +166,29 @@ mod tests {
                 .to_string()
                 .contains("between one and two hops")
         );
+    }
+
+    #[test]
+    fn voxtral_realtime_stream_end_supplies_the_last_window_without_an_extra_prediction() {
+        let profile = release_profile();
+        let live = profile.streaming_plan().unwrap();
+        for (samples, count, right) in [(1, 10, 21959), (1280, 10, 20680), (1281, 11, 21959)] {
+            let samples = NonZeroUsize::new(samples).unwrap();
+            let end = profile.streaming_end(samples).unwrap();
+            assert_eq!(
+                end,
+                VoxtralRealtimeStreamEnd {
+                    continuation_count: count,
+                    right_samples: right,
+                }
+            );
+            assert!(samples.get() < live.first_samples);
+            let available = samples.get() + end.right_samples;
+            assert!(available >= live.first_samples);
+            assert_eq!(available, live.continuation_range(count - 1).unwrap().end);
+            assert!(available < live.continuation_range(count).unwrap().end);
+        }
+        assert!(profile.streaming_end(NonZeroUsize::MAX).is_err());
     }
 
     #[test]

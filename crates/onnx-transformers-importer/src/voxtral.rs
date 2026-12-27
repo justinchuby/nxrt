@@ -3,10 +3,11 @@ mod text;
 
 pub use realtime::{
     ImportedVoxtralRealtimeProjector, VoxtralRealtimeInputProfile, VoxtralRealtimeOfflinePlan,
-    VoxtralRealtimePadding, VoxtralRealtimeStreamingPlan, import_voxtral_realtime_audio_checkpoint,
-    import_voxtral_realtime_encoder_checkpoint, import_voxtral_realtime_input_profile,
-    import_voxtral_realtime_padding, import_voxtral_realtime_projector_checkpoint,
-    import_voxtral_realtime_stem_checkpoint, import_voxtral_realtime_text_checkpoint,
+    VoxtralRealtimePadding, VoxtralRealtimeStreamEnd, VoxtralRealtimeStreamingPlan,
+    import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
+    import_voxtral_realtime_input_profile, import_voxtral_realtime_padding,
+    import_voxtral_realtime_projector_checkpoint, import_voxtral_realtime_stem_checkpoint,
+    import_voxtral_realtime_text_checkpoint,
 };
 pub use text::{ImportedVoxtralText, import_voxtral_text_checkpoint};
 
