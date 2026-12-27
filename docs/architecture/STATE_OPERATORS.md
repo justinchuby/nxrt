@@ -1608,6 +1608,15 @@ Reusing the same application slot for another handle creates a fresh
 identity. A write ticket reserves one attempt. Its cancellation observer
 can only abort that attempt, and returns its original result if publication
 won the race. An aborted write releases its reservation immediately.
+
+**Cancellation revokes the right to publish. Execution may finish.**
+An admitted forward can finish in private, including a fused or captured
+graph. The runtime checks cancellation at invocation boundaries and
+arbitrates cancellation against publication atomically. For example,
+a paged chunk checks between tokens, even during sparse replay. It needs
+no layer boundaries or provider interrupts. A provider can stop early
+when safe. Releasing a reservation never makes in-flight storage reusable.
+
 An exact replica install checks the logical version and the precise
 source backing again after comparison. Existing pins keep their original
 allocation. Restore and reset advance the epoch even for identical data.
@@ -5660,6 +5669,35 @@ Contexts follow ticket, token and graph output order. The same
 without replay. Drop the candidate to accept zero. See the
 [ragged and page-boundary tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/chunks.rs).
 
+#### Sharing a projection between sessions
+
+Two sessions that alternate can share one K/V allocation and its page
+placement. Each still compiles its own graph, schedule, staging and scratch.
+Start with a Host or plugin-shared replica sized for the widest batch.
+
+```rust
+let group = replica.into_reader_group();
+let mut wide = group.compile_rows(8, 8, wide_region, first_builder)?;
+let mut single = group.compile_rows(1, 1, single_region, second_builder)?;
+drop(group); // Both sessions retain the projection.
+```
+
+The counts are batch rows and total queries. Appending a chunk uses one
+table row per query. Smaller batches need an exact INT32 table allocated
+under the original budget. Reserve an additional
+`batch * blocks_per_sequence * 4` bytes per smaller session. An allocator
+may require a buffer matching the full compiled port. Equal batch sizes
+reuse the original table. Every dispatch updates its table against the
+current placement, including after another session moved or evicted pages.
+
+Keep the source store and history alive separately. Feed each session the
+appropriate pin or ticket. The projection confers no publication rights.
+A dispatch holds the projection through its last synchronous reader.
+Conflicting access returns `PagedStoreBusy`. Use independent replicas for
+overlapping execution. Failed staging discards the private candidate.
+Executor-owned persistent bindings and captured addresses stay local to
+one executor. See the [32K handoff](../validation/state-kv/fork.md#alternating-sessions).
+
 #### Reusing bindings across batches
 
 When the executor accepts persistent I/O and synchronous ranged writes,
@@ -5688,8 +5726,12 @@ invalidates the whole projection. Retrying then refreshes all slots even
 if an address or page number was recycled.
 
 Optional recording follows one successful eager read. A pre-submit decline
-allows eager execution. A replay that retires its graph already produced
-the current context. A failed execution or download discards every private
+allows eager execution. On replay, only `DeviceGraphReplayResult::NotExecuted`
+permits an eager invocation. The old output bindings are stale in that case.
+`Replayed` and `ExecutedAndRetired` both produced the current context.
+The latter requires a fresh warmup on the next call. Never retry a replay
+error automatically, since a device may already have executed part of
+the graph. A failed execution or download discards every private
 fork and requires rebuilding the reader. The caller retains the original
 committed versions. Inspect `binding_transfers()`, `capture_decline()` and
 `captured_segments()` separately. A provider may still gather dense KV

@@ -1,0 +1,344 @@
+use super::*;
+use nxrt_engine::{
+    Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
+    PipelineGenerateRequest,
+};
+use nxrt_loader::{Model, encoder::encode_model_with_external_data};
+use nxrt_model_io::Value as Tensor;
+use std::sync::Arc;
+
+fn data(n: usize) -> Vec<f32> {
+    (0..n).map(|i| ((i % 17) as f32 - 8.) / 32.).collect()
+}
+
+fn snapshot(xl: bool) -> TempDir {
+    let root = unet::checkpoint(xl, "F32");
+    let p = root.path();
+    let decoder = vae::decoder_fixture(
+        if xl {
+            Pipeline::StableDiffusionXLPipeline
+        } else {
+            Pipeline::StableDiffusionPipeline
+        },
+        4,
+    );
+    for name in ["config.json", "diffusion_pytorch_model.safetensors"] {
+        let relative = Path::new("vae").join(name);
+        fs::rename(decoder.path().join(&relative), p.join(&relative)).unwrap();
+    }
+    let scheduler = if xl {
+        "EulerDiscreteScheduler"
+    } else {
+        "DDIMScheduler"
+    };
+    let mut index: Value = read_json(&p.join("model_index.json"), Limits::default()).unwrap();
+    index["scheduler"] = json!(["diffusers", scheduler]);
+    write(p, "model_index.json", index);
+    write(
+        p,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":scheduler,"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"timestep_spacing":"leading"}),
+    );
+    let layers = if xl { 2 } else { 1 };
+    for (folder, width, projected) in [("text_encoder", 8, false), ("text_encoder_2", 16, true)]
+        .into_iter()
+        .take(if xl { 2 } else { 1 })
+    {
+        let class = if projected {
+            "CLIPTextModelWithProjection"
+        } else {
+            "CLIPTextModel"
+        };
+        write(
+            p,
+            &format!("{folder}/config.json"),
+            json!({"model_type":"clip_text_model","architectures":[class],"dtype":"float32","vocab_size":16,"max_position_embeddings":3,"hidden_size":width,"num_attention_heads":2,"intermediate_size":width*2,"num_hidden_layers":layers,"projection_dim":width,"eos_token_id":2,"hidden_act":if projected{"gelu"}else{"quick_gelu"}}),
+        );
+        component_weights(
+            &p.join(folder).join("model.safetensors"),
+            "F32",
+            data,
+            |pair| {
+                pair("text_model.embeddings.token_embedding", &[16, width], false);
+                pair(
+                    "text_model.embeddings.position_embedding",
+                    &[3, width],
+                    false,
+                );
+                pair("text_model.final_layer_norm", &[width], true);
+                for j in 0..layers {
+                    let n = format!("text_model.encoder.layers.{j}");
+                    for key in ["layer_norm1", "layer_norm2"] {
+                        pair(&format!("{n}.{key}"), &[width], true);
+                    }
+                    for key in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                        pair(&format!("{n}.self_attn.{key}"), &[width, width], true);
+                    }
+                    pair(&format!("{n}.mlp.fc1"), &[width * 2, width], true);
+                    pair(&format!("{n}.mlp.fc2"), &[width, width * 2], true);
+                }
+                if projected {
+                    pair("text_projection", &[width, width], false);
+                }
+            },
+        );
+    }
+    root
+}
+
+#[test]
+fn native_token_pipeline() -> Result<()> {
+    // Diffusers 0.35.2 DDIM eta=0 and Transformers 4.56.2 CLIPTextModel,
+    // identical synthetic parameters and noise, two DDIM steps or five PNDM steps with six evaluations.
+    let references: [[f32; 180]; 4] = [
+        [
+            0.38386, 0.401976, 0.378911, 0.376963, 0.388933, 0.389135, 0.387089, 0.392742,
+            0.386293, 0.382908, 0.363457, 0.375241, 0.375651, 0.386602, 0.399986, 0.399231,
+            0.390462, 0.386593, 0.367839, 0.337521, 0.272336, 0.255865, 0.332616, 0.387646,
+            0.377243, 0.350823, 0.338882, 0.336283, 0.336966, 0.35888, 0.352385, 0.442314,
+            0.451592, 0.409198, 0.382029, 0.389891, 0.412517, 0.413738, 0.399818, 0.395281,
+            0.395649, 0.417334, 0.378224, 0.37862, 0.393803, 0.415756, 0.440946, 0.451339,
+            0.445211, 0.404895, 0.39382, 0.378423, 0.305052, 0.288493, 0.333557, 0.36342, 0.362535,
+            0.349578, 0.357559, 0.32985, 0.403828, 0.391333, 0.389965, 0.41238, 0.424055, 0.414312,
+            0.411653, 0.397332, 0.38191, 0.384678, 0.247369, 0.307824, 0.356045, 0.365492,
+            0.320651, 0.311812, 0.337369, 0.338743, 0.36876, 0.400822, 0.479317, 0.493114,
+            0.406708, 0.340315, 0.338377, 0.38021, 0.399203, 0.391188, 0.385787, 0.383518,
+            0.407177, 0.383086, 0.383661, 0.390025, 0.419958, 0.431094, 0.430414, 0.427234,
+            0.412678, 0.397601, 0.34116, 0.262918, 0.229741, 0.266939, 0.287522, 0.261618,
+            0.247183, 0.241203, 0.249012, 0.294263, 0.354768, 0.388974, 0.462495, 0.470793,
+            0.424061, 0.398748, 0.404602, 0.422398, 0.415236, 0.387371, 0.352989, 0.386125,
+            0.377021, 0.32705, 0.297137, 0.322751, 0.32319, 0.327363, 0.368062, 0.361505, 0.46785,
+            0.454196, 0.402077, 0.382077, 0.404384, 0.416572, 0.40546, 0.401054, 0.397986,
+            0.383742, 0.37365, 0.350274, 0.364921, 0.418513, 0.437399, 0.408238, 0.391122,
+            0.387974, 0.364552, 0.356101, 0.340262, 0.302604, 0.347408, 0.40848, 0.38302, 0.340157,
+            0.329371, 0.339518, 0.349899, 0.340158, 0.409077, 0.464111, 0.482537, 0.442808,
+            0.40209, 0.406855, 0.421028, 0.43038, 0.428635, 0.381025, 0.426316, 0.455136, 0.436216,
+            0.414054, 0.405898, 0.41745, 0.431243, 0.429915, 0.418537, 0.425162,
+        ],
+        [
+            0.383812, 0.401925, 0.378875, 0.376933, 0.388902, 0.389104, 0.387062, 0.392722,
+            0.386281, 0.382898, 0.363441, 0.375239, 0.375645, 0.386586, 0.399961, 0.399209,
+            0.390446, 0.386582, 0.367827, 0.337516, 0.272429, 0.256005, 0.332725, 0.387714,
+            0.377295, 0.350878, 0.338933, 0.336319, 0.336986, 0.358892, 0.352426, 0.442327,
+            0.451575, 0.40918, 0.382021, 0.389884, 0.412503, 0.413726, 0.399806, 0.395262,
+            0.395629, 0.417312, 0.37822, 0.378617, 0.393797, 0.415753, 0.440948, 0.451341, 0.4452,
+            0.404889, 0.393798, 0.37837, 0.304997, 0.288451, 0.333551, 0.363435, 0.362536,
+            0.349566, 0.357537, 0.329839, 0.403847, 0.391373, 0.390004, 0.412403, 0.424065,
+            0.414324, 0.411672, 0.397346, 0.381918, 0.384684, 0.247486, 0.3079, 0.356105, 0.36553,
+            0.320705, 0.311865, 0.337406, 0.338765, 0.368776, 0.400825, 0.47924, 0.492972, 0.40658,
+            0.340227, 0.338311, 0.380147, 0.399147, 0.39114, 0.385747, 0.383492, 0.407157, 0.38309,
+            0.383678, 0.390036, 0.419969, 0.431107, 0.430432, 0.427249, 0.412687, 0.397608,
+            0.341137, 0.262898, 0.229731, 0.266948, 0.287544, 0.261636, 0.247192, 0.241209,
+            0.24903, 0.294282, 0.354802, 0.389056, 0.462555, 0.470807, 0.424057, 0.398732,
+            0.404601, 0.422404, 0.415246, 0.387372, 0.352988, 0.386081, 0.376981, 0.327039,
+            0.297143, 0.322751, 0.323182, 0.327359, 0.36806, 0.361508, 0.46778, 0.454101, 0.40201,
+            0.382036, 0.404342, 0.416527, 0.405423, 0.401028, 0.39797, 0.383737, 0.37366, 0.350328,
+            0.364979, 0.418554, 0.437423, 0.408259, 0.391145, 0.387996, 0.364573, 0.356126,
+            0.340272, 0.302642, 0.347456, 0.408514, 0.383032, 0.340162, 0.329376, 0.339525,
+            0.349917, 0.340173, 0.409098, 0.464128, 0.482515, 0.442775, 0.402056, 0.406827,
+            0.421009, 0.430365, 0.428617, 0.381008, 0.426313, 0.455125, 0.436202, 0.414036,
+            0.405889, 0.417449, 0.431245, 0.429916, 0.418535, 0.42516,
+        ],
+        [
+            0.39844, 0.425101, 0.398235, 0.377027, 0.374094, 0.366188, 0.360619, 0.363241,
+            0.365113, 0.369716, 0.364736, 0.341475, 0.332714, 0.335054, 0.358796, 0.363605,
+            0.366655, 0.380172, 0.37522, 0.358568, 0.244391, 0.213264, 0.263194, 0.323836,
+            0.372253, 0.381441, 0.394977, 0.404438, 0.38669, 0.381841, 0.315643, 0.363541,
+            0.407795, 0.429923, 0.434268, 0.439265, 0.445845, 0.450464, 0.408512, 0.395673,
+            0.434547, 0.50981, 0.518678, 0.519631, 0.525394, 0.531314, 0.513759, 0.510928,
+            0.455128, 0.38869, 0.428768, 0.455979, 0.411213, 0.399158, 0.395819, 0.383894,
+            0.352339, 0.34292, 0.353844, 0.323842, 0.358873, 0.321032, 0.30122, 0.337619, 0.372535,
+            0.381551, 0.401831, 0.395808, 0.397153, 0.392176, 0.280559, 0.310817, 0.37155,
+            0.421883, 0.394907, 0.396447, 0.416173, 0.404033, 0.39762, 0.39203, 0.461667, 0.536986,
+            0.536841, 0.473602, 0.434372, 0.424197, 0.425214, 0.400075, 0.398042, 0.405171,
+            0.467785, 0.460453, 0.429917, 0.403518, 0.392856, 0.382012, 0.37821, 0.368319,
+            0.366126, 0.366791, 0.363435, 0.290425, 0.240051, 0.234333, 0.229684, 0.202507,
+            0.19707, 0.196581, 0.222719, 0.291459, 0.289607, 0.198637, 0.257682, 0.277615,
+            0.262081, 0.264537, 0.319032, 0.357266, 0.357715, 0.409881, 0.374303, 0.419874,
+            0.453569, 0.406554, 0.359194, 0.360697, 0.34593, 0.334139, 0.350619, 0.357288,
+            0.460003, 0.509405, 0.458411, 0.406323, 0.386495, 0.383019, 0.361737, 0.345431,
+            0.364206, 0.386761, 0.387119, 0.313715, 0.274274, 0.287558, 0.311944, 0.313777,
+            0.319328, 0.329427, 0.33048, 0.348607, 0.32883, 0.268494, 0.273696, 0.310239, 0.320744,
+            0.320309, 0.337733, 0.351463, 0.370305, 0.363561, 0.325697, 0.366679, 0.438911,
+            0.437221, 0.43283, 0.45864, 0.508102, 0.491076, 0.522459, 0.45368, 0.435143, 0.491487,
+            0.503507, 0.502677, 0.504675, 0.512426, 0.503739, 0.495213, 0.451811, 0.438751,
+        ],
+        [
+            0.407193, 0.427313, 0.392436, 0.377349, 0.384538, 0.383274, 0.379948, 0.386421,
+            0.383057, 0.380447, 0.360675, 0.347519, 0.344776, 0.357062, 0.379129, 0.382248,
+            0.375313, 0.377533, 0.362438, 0.336858, 0.22586, 0.187252, 0.277058, 0.359425,
+            0.384842, 0.375044, 0.375197, 0.373483, 0.356644, 0.368401, 0.333775, 0.416997,
+            0.453401, 0.434417, 0.410813, 0.411441, 0.424963, 0.424821, 0.392466, 0.39849,
+            0.431242, 0.4867, 0.460264, 0.459108, 0.463248, 0.475255, 0.483127, 0.494624, 0.467014,
+            0.408075, 0.417288, 0.428918, 0.348841, 0.324356, 0.350652, 0.366169, 0.352157,
+            0.334348, 0.341845, 0.312189, 0.374338, 0.346224, 0.337545, 0.377216, 0.404932,
+            0.396981, 0.40308, 0.388682, 0.379056, 0.384341, 0.223352, 0.300246, 0.378395, 0.40805,
+            0.360046, 0.354225, 0.378861, 0.370194, 0.381028, 0.397183, 0.500851, 0.554109,
+            0.476817, 0.385587, 0.354071, 0.372575, 0.382954, 0.371418, 0.379149, 0.390567,
+            0.438301, 0.417716, 0.404078, 0.392669, 0.404455, 0.41289, 0.420685, 0.41617, 0.405779,
+            0.388631, 0.356512, 0.26305, 0.206177, 0.232754, 0.266669, 0.236688, 0.222564,
+            0.210317, 0.219315, 0.280173, 0.294206, 0.262237, 0.379601, 0.426659, 0.366689,
+            0.346778, 0.378072, 0.417988, 0.418567, 0.409682, 0.359918, 0.421809, 0.42963,
+            0.361134, 0.313588, 0.331478, 0.325881, 0.323027, 0.360808, 0.360235, 0.491325,
+            0.498922, 0.426668, 0.383596, 0.390414, 0.398627, 0.38498, 0.378592, 0.39043, 0.389191,
+            0.381471, 0.325496, 0.31414, 0.362091, 0.392058, 0.380485, 0.37511, 0.376436, 0.356249,
+            0.348324, 0.334107, 0.27375, 0.301566, 0.373515, 0.370314, 0.338811, 0.336022,
+            0.345924, 0.358996, 0.344884, 0.351947, 0.421239, 0.505321, 0.457382, 0.405005,
+            0.418773, 0.45123, 0.459866, 0.471327, 0.409598, 0.439819, 0.485217, 0.469237,
+            0.446523, 0.435031, 0.448651, 0.458056, 0.453487, 0.427068, 0.425996,
+        ],
+    ];
+    for ((xl, guided, steps, count), expected) in [
+        (false, true, 2, 13),
+        (false, false, 2, 11),
+        (false, true, 5, 35),
+        (true, true, 2, 15),
+    ]
+    .into_iter()
+    .zip(references)
+    {
+        let root = snapshot(xl);
+        let path = root.path();
+        if steps == 5 {
+            let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
+            index["scheduler"] = json!(["diffusers", "PNDMScheduler"]);
+            write(path, "model_index.json", index);
+            write(
+                path,
+                "scheduler/scheduler_config.json",
+                json!({"_class_name":"PNDMScheduler","num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"skip_prk_steps":true}),
+            );
+            let inventory = inspect_diffusers(path, Limits::default())?;
+            let schedule = inventory.schedule(steps, None)?;
+            assert_eq!(
+                schedule.rows.iter().map(|r| r[0]).collect::<Vec<_>>(),
+                [801., 601., 601., 401., 201., 1.]
+            );
+            assert_eq!(schedule.rows[0][2..], schedule.rows[1][2..]);
+        }
+        let model = import_token_pipeline(
+            path,
+            Arc::new(Admission),
+            TokenPipelineOptions {
+                config_limits: Limits::default(),
+                weight_limits: WeightLimits::default(),
+                graph_limits: nxrt_mobius::builder::Limits {
+                    max_nodes: 2048,
+                    max_inline_bytes: 65536,
+                },
+                max_output_pixels: 60,
+                batch: 1,
+                latent_height: 3,
+                latent_width: 5,
+                steps,
+                guidance_scale: guided.then_some(2.),
+            },
+        )?;
+        let variant = path.join("portable");
+        fs::create_dir(&variant)?;
+        let mut locations = BTreeMap::new();
+        for (name, file) in [
+            ("clip", "text_encoder/model.safetensors"),
+            ("unet", "unet/diffusion_pytorch_model.safetensors"),
+            ("vae", "vae/diffusion_pytorch_model.safetensors"),
+        ]
+        .into_iter()
+        .chain(xl.then_some(("clip2", "text_encoder_2/model.safetensors")))
+        {
+            let source = path.join(file).canonicalize()?;
+            let target = format!("{name}.safetensors");
+            fs::hard_link(&source, variant.join(&target))?;
+            locations.insert(source, target);
+        }
+        for (name, component) in model.components() {
+            let graph = Model::new(component.component().graph()).with_weights(component.weights());
+            fs::write(
+                variant.join(format!("{name}.onnx")),
+                encode_model_with_external_data(&graph, &locations)?,
+            )?;
+        }
+        fs::write(
+            variant.join("assembly.json"),
+            serde_json::to_vec(model.metadata().unwrap())?,
+        )?;
+        write(
+            &variant,
+            "tokenizer.json",
+            json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}}),
+        );
+        write(
+            path,
+            "manifest.json",
+            json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":"clip.onnx","inference_metadata":"assembly.json"}}}}}}}),
+        );
+        let mut engine = Engine::from_dir(
+            path,
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                package_variant: Some("portable".into()),
+                ..Default::default()
+            },
+        )?;
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(Vec::new()),
+            options: Default::default(),
+        })
+        .with_input(
+            "input_ids",
+            if guided {
+                Tensor::from_slice_i64(&[1, 2, 2, 1, 7, 2], &[2, 3])?
+            } else {
+                Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?
+            },
+        )
+        .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+        let request = if xl {
+            request.with_input(
+                "input_ids_2",
+                Tensor::from_slice_i64(&[1, 3, 2, 1, 8, 2], &[2, 3])?,
+            )
+        } else {
+            request
+        };
+        let outputs = engine.run_pipeline_outputs(request)?;
+        let image = outputs.aggregate("image").unwrap();
+        assert_eq!(image.shape(), [1, 3, 6, 10]);
+        assert_eq!(engine.native_component_run_count(), Some(count));
+        assert!(image.to_vec_f32()?.iter().all(|v| (0.0..=1.).contains(v)));
+        for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
+            assert!(
+                (a - b).abs() < 2e-5,
+                "guided={guided} pixel {j}: {a} vs {b}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn over_budget_requests_fail_before_mapping() {
+    let root = snapshot(false);
+    fs::remove_file(root.path().join("text_encoder/model.safetensors")).unwrap();
+    let err = import_token_pipeline(
+        root.path(),
+        Arc::new(Admission),
+        TokenPipelineOptions {
+            config_limits: Limits::default(),
+            weight_limits: WeightLimits::default(),
+            graph_limits: nxrt_mobius::builder::Limits {
+                max_nodes: 2048,
+                max_inline_bytes: 65536,
+            },
+            max_output_pixels: 59,
+            batch: 1,
+            latent_height: 3,
+            latent_width: 5,
+            steps: 2,
+            guidance_scale: None,
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("60 output pixels"), "{err:#}");
+}

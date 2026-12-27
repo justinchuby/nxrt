@@ -93,7 +93,7 @@ pub(super) fn emit(
         queries,
         keys,
         _,
-        _,
+        depth,
         width,
         flags,
         scale,
@@ -194,9 +194,9 @@ pub(super) fn emit(
         )
         .replace(
             "args.key.Read(kpos, key_head, d, 0)",
-            &indexed_read(pages, kh, "key", "kpos", "key_head", "d"),
+            &indexed_read(pages, kh, depth, ["key", "kpos", "key_head", "d"]),
         );
-    let read_value = indexed_read(pages, kh, "value", "token", "key_head", "lane");
+    let read_value = indexed_read(pages, kh, width, ["value", "token", "key_head", "lane"]);
     let neg = literal(f32::NEG_INFINITY);
     let slices = (width + 3) / 4;
     let groups = subgroups(

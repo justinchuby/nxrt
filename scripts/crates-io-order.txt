@@ -58,6 +58,7 @@ nxrt-decode
 nxrt-ort
 nxrt-engine
 onnx-transformers-importer
+onnx-diffusers-importer
 nxrt-serving
 nxrt
 nxrt-ane-bindings

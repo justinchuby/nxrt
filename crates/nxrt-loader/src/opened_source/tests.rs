@@ -911,3 +911,34 @@ fn positioned_digest_read_requires_the_complete_requested_block() {
     let truncated = super::read_source_block(&file, &mut block, 6).unwrap_err();
     assert_eq!(truncated.kind(), std::io::ErrorKind::UnexpectedEof);
 }
+
+#[test]
+fn inspected_safetensors_enforce_budget_pin_original_and_refuse_mutation() {
+    use crate::{InspectedSafeTensors, SafeTensorsLayout};
+    let dir = Directory::new();
+    let name = "model.safetensors";
+    let path = dir.0.join(name);
+    let header = br#"{"w":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header);
+    bytes.extend([0, 60]);
+    std::fs::write(&path, &bytes).unwrap();
+    let inspect =
+        |budget| InspectedSafeTensors::inspect(&dir.0, SafeTensorsLayout::Single(name), 1, budget);
+    let budget = header.len() + 8;
+    assert!(inspect(budget - 1).is_err());
+    let inventory = inspect(budget).unwrap();
+    let policy = policy(bytes.len());
+    assert_eq!(inventory.tensors().next().unwrap().1.bytes, 2);
+    std::fs::rename(&path, dir.0.join("saved.safetensors")).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let changed = inspect(budget).unwrap();
+    std::fs::write(&path, b"truncated").unwrap();
+    assert!(changed.admit(policy.clone()).is_err());
+    assert_eq!(policy.calls.load(Ordering::SeqCst), 0);
+    let mapped = inventory.admit(policy.clone()).unwrap();
+    assert_eq!(mapped.tensor_bytes("w").unwrap(), &[0, 60]);
+    assert_eq!(policy.calls.load(Ordering::SeqCst), 1);
+    drop(mapped);
+    assert_eq!(policy.active.load(Ordering::SeqCst), 0);
+}

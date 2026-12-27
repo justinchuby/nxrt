@@ -1,4 +1,4 @@
-//! Portable FP32 tensor policies for first-order denoising.
+//! Portable FP32 tensor policies for denoising.
 //! The frontend supplies schedule rows [model_time, input_scale, state_gain,
 //! estimate_gain]. Each step reads the unscaled state. No sampler runs in the host.
 use super::invalid;
@@ -212,6 +212,63 @@ impl LatentShape {
         g.output("next_state", &next)?;
         g.finish()
     }
+    /// Adams-Bashforth prediction with a second evaluation for the initial
+    /// trapezoidal correction. The caller carries the three prior estimates.
+    pub fn linear_multistep(self, limits: Limits) -> Result<Graph> {
+        use nxrt_ir::TensorData;
+        let mut g = GraphBuilder::new(limits);
+        let dims = self.dims(false)?;
+        let step = g.input("step", DataType::Int64, vec![])?;
+        let state = g.input("state", F, dims.clone())?;
+        let initial = g.input("initial", F, dims.clone())?;
+        let estimate = g.input("estimate", F, dims.clone())?;
+        let h1 = g.input("previous", F, dims.clone())?;
+        let h2 = g.input("older", F, dims.clone())?;
+        let h3 = g.input("oldest", F, dims)?;
+        let mut op = g.ops();
+        let coefficients: [[f32; 4]; 5] = [
+            [1., 0., 0., 0.],
+            [0.5, 0.5, 0., 0.],
+            [1.5, -0.5, 0., 0.],
+            [23. / 12., -16. / 12., 5. / 12., 0.],
+            [55. / 24., -59. / 24., 37. / 24., -9. / 24.],
+        ];
+        let table = op.constant(&TensorData::from_raw(
+            F,
+            vec![5, 4],
+            coefficients
+                .into_iter()
+                .flatten()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        ))?;
+        let phase = op.onnx("Min", &[(&step).into(), Input::I64(4)], &[])?;
+        let row = op.onnx("Gather", &[(&table).into(), (&phase).into()], &[])?;
+        let gain = column(&mut op, &row, 0)?;
+        let mut corrected = op.mul(&estimate, &gain)?;
+        for (idx, prior) in [(1, &h1), (2, &h2), (3, &h3)] {
+            let gain = column(&mut op, &row, idx)?;
+            let term = op.mul(prior, &gain)?;
+            corrected = op.add(&corrected, &term)?;
+        }
+        let retry = op.onnx("Equal", &[(&step).into(), Input::I64(1)], &[])?;
+        let base = op.onnx(
+            "Where",
+            &[(&retry).into(), (&initial).into(), (&state).into()],
+            &[],
+        )?;
+        // The correction is not an independent history entry. At this point
+        // older slots are still masked by zero coefficients.
+        let newest = op.onnx(
+            "Where",
+            &[(&retry).into(), (&h1).into(), (&estimate).into()],
+            &[],
+        )?;
+        g.output("base", &base)?;
+        g.output("corrected", &corrected)?;
+        g.output("newest", &newest)?;
+        g.finish()
+    }
 }
 
 fn check_dtype(dtype: DataType) -> Result<DataType> {
@@ -324,6 +381,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn correction_reuses_initial_state_and_does_not_displace_first_estimate() {
+        let shape = LatentShape::Spatial {
+            batch: 1,
+            channels: 1,
+            height: 1,
+            width: 1,
+        };
+        let mut policy = session(shape.linear_multistep(LIMITS).unwrap());
+        let scalar = |v| Tensor::from_f32(&[1, 1, 1, 1], &[v]).unwrap();
+        let state = scalar(9.);
+        let initial = scalar(7.);
+        let mut history = [0., 0., 0.];
+        // At evaluation one, 100 participates in the average but never enters
+        // the subsequent second, third or fourth order estimate.
+        for (step, (x, target)) in [
+            (2., 2.),
+            (100., 51.),
+            (4., 5.),
+            (8., (184. - 64. + 10.) / 12.),
+            (16., (880. - 472. + 148. - 18.) / 24.),
+            (32., (1760. - 944. + 296. - 36.) / 24.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let [a, b, c] = history.map(scalar);
+            let t = Tensor::from_i64(&[], &[i64::try_from(step).unwrap()]).unwrap();
+            let pred = scalar(x);
+            let y = policy
+                .run(&[
+                    ("step", &t),
+                    ("state", &state),
+                    ("initial", &initial),
+                    ("estimate", &pred),
+                    ("previous", &a),
+                    ("older", &b),
+                    ("oldest", &c),
+                ])
+                .unwrap();
+            assert_eq!(y[0].to_vec_f32(), [if step == 1 { 7. } else { 9. }]);
+            assert!(
+                (y[1].to_vec_f32()[0] - target).abs() < 1e-5,
+                "evaluation {step}"
+            );
+            history = [y[2].to_vec_f32()[0], history[0], history[1]];
+        }
+    }
     #[test]
     fn patches_preserve_batch_channel_and_scan_order() {
         let shape = |height, width| LatentShape::Spatial {

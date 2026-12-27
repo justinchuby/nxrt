@@ -1,0 +1,99 @@
+# onnx-diffusers-importer
+
+Inspect an immutable local Diffusers snapshot in Rust. This first interface
+reads configuration files only. It never downloads models, runs Python or
+maps weights. A successful inventory does not prove inference support.
+
+```rust,no_run
+use onnx_diffusers_importer::{inspect_diffusers, Limits, Role};
+use std::path::Path;
+
+let model = inspect_diffusers(Path::new("snapshot"), Limits::default())?;
+println!("{:?} {}", model.pipeline, model.components[&Role::Denoiser].class);
+# Ok::<(), anyhow::Error>(())
+```
+
+| Pipeline | Denoiser | Sequence conditioning | Latent input |
+| --- | --- | --- | --- |
+| Stable Diffusion | Conditional UNet | CLIP hidden states | VAE channels |
+| Stable Diffusion XL | Conditional UNet | Concatenated CLIP hidden states | VAE channels |
+| FLUX | Transformer | T5 hidden states plus separate CLIP pooled input | Four times VAE channels |
+
+Supply materialized component directories and regular JSON files. The caller
+must keep the snapshot immutable. Symlinked members, custom code and unknown
+pipeline declarations are rejected. The inspector records declared safety
+and watermark requirements. It does not execute them.
+
+Use `model.inspect_weights(Role::Denoiser, Some("fp16"), WeightLimits::default())`
+to pin the exact component files and inspect bounded tensor headers. Passing
+`None` selects the unsuffixed checkpoint. An ambiguous single-file and indexed
+layout fails. Variant names select files and never control arithmetic or rewrite
+storage. Call `admit` with the application mapping authority on the returned
+inventory to map its original handles. Tensor bytes borrow those mappings.
+
+## Conditional UNet component
+
+Call `model.import_unet(variant, weight_limits, graph_limits, admission)` for a
+validated SD or SDXL denoiser. Supply a mapping authority and explicit Mobius
+graph budgets. Pass the result's `graph` and `weights.keyed_files()` together
+to the session builder. Storage must have one floating dtype across the UNet
+(F16, BF16 or F32). The importer keeps original layouts and rejects unused
+parameters before requesting bulk mappings.
+
+The component predicts `noise_pred` for a single model evaluation. Supply
+`sample` in NCHW, `encoder_hidden_states` in batch, sequence, channel order,
+and an F32 `timestep` vector with one coordinate per batch row. SDXL also
+takes projected `text_embeds` and six F32 `time_ids` per row (original height
+and width, crop top and left, target height and width). Supply samples and
+text in the checkpoint dtype. Scheduling, classifier-free guidance, text
+encoding, decoding and safety checks belong to the enclosing workflow.
+
+## Decode-only AutoencoderKL
+
+`model.import_decoder(variant, weight_limits, graph_limits, admission)` returns
+a component and its latent contract. Supply NCHW `latent` values after applying
+`latents / scaling_factor + shift_factor` in the workflow. The `image` output
+is raw NCHW decoder output. The workflow applies final image normalization.
+Only SD 1.x can omit the scaling factor in this profile. FLUX requires an
+explicit shift. FP16 checkpoints requesting upcast use FP32 graph arithmetic
+while retaining FP16 source storage.
+
+The importer skips the encoder namespace and enabled encoder-side quantization
+projection. Every other weight must be used. Supported attention keys are
+`to_q`, `to_k`, `to_v` and `to_out.0`. Legacy aliases are not inferred.
+
+## Token-conditioned reference workflow
+
+`import_token_pipeline(root, admission, options)` assembles a portable model
+with a CLIP text encoder, conditional UNet, deterministic scheduler, decode-only
+VAE and RGB normalization. This initial reference profile accepts an SD
+pipeline with an unclipped epsilon DDIM or skipped-PRK PNDM scheduler, FP32 model inputs and no
+required output processing. A declared safety checker prevents import.
+All components use the unsuffixed checkpoint. The model does not tokenize
+prompts or generate random noise.
+
+- Provide `input_ids` as fully padded int64 CLIP rows at the encoder context
+  length. The mask is all ones. For guidance, provide all negative rows
+  followed by all positive rows. Use `guidance_scale: None` for positive only.
+- Provide `noise` as FP32 NCHW for the original batch at latent resolution.
+  The workflow initializes it once, reads actual timesteps from the schedule
+  and carries only the original batch between iterations.
+- Read `image` as FP32 NCHW RGB in [0, 1]. Set `max_output_pixels` for the
+  whole decoded batch. Image geometry and the step count are import options.
+
+The offline Native Engine regression serializes the assembled components,
+references original SafeTensors through hard links, loads a temporary package
+and checks every pixel against a two-step synthetic reference.
+
+With skipped-PRK PNDM, N requested steps require N+1 denoiser evaluations.
+The correction uses the initial sample, preserves the first prediction and
+repeats the second model timestep. Three invocation-local history cells feed
+the subsequent multistep estimates. The pipeline still rejects a declared
+safety checker until its processing is supported.
+
+For SDXL, supply a second padded batch in `input_ids_2` with the same row
+ordering and sequence length. Both towers contribute their penultimate
+hidden states. The second also supplies the projected pooled embedding.
+Original and target sizes both equal the decoded size, with zero crop.
+Guided calls require explicit negative tokens for both towers. Omitting a
+negative prompt to request zero embeddings is outside this interface.

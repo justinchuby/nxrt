@@ -3,8 +3,9 @@ use crate::executor::RegionOutputs;
 use crate::executor::{Executor, bind_kv_tails};
 use crate::hetero::{DeviceLane, RegionRouting, RegionStateAccess};
 use crate::{
-    CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding,
-    HostTensorRef, Result, SessionError, SessionOutput, Tensor,
+    CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult,
+    DeviceGraphReplayResult, DeviceIoBinding, HostTensorRef, Result, SessionError, SessionOutput,
+    Tensor,
 };
 
 use nxrt_ep_api::{ExecutionProvider, executor_artifacts::ExecutorInstanceId};
@@ -504,7 +505,10 @@ impl SessionPlan {
         Ok(self.native[0].try_capture_with_device_bindings(inputs, bindings)?)
     }
 
-    pub(crate) fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
+    pub(crate) fn replay_device_graph(
+        &mut self,
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<DeviceGraphReplayResult> {
         let exec = self.require_selected_mut(|| SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: "No session graph is installed for this routed plan. Run with current feeds and bindings on its execution lane or execute eagerly".into(),
         })?;

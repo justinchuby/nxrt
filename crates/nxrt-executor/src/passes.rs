@@ -61,7 +61,12 @@ pub fn run_ep_scoped_passes(
     let opset_imports = graph.opset_imports().clone();
     let mut refreshed = graph.clone();
     if registry
-        .infer_graph(&mut refreshed, &opset_imports, MergePolicy::Permissive)
+        .infer_graph_with_initializers(
+            &mut refreshed,
+            &opset_imports,
+            MergePolicy::Permissive,
+            Some(weights.as_ref()),
+        )
         .is_ok()
     {
         *graph = refreshed;

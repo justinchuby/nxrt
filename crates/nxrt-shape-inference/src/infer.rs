@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nxrt_ir::graph_rewrite::InitializerResolver;
 use nxrt_ir::{
     Attribute, DataType, Dim, Graph, GraphAttribute, Node, SymbolConstraints, SymbolId, ValueId,
     WeightRef,
@@ -49,10 +50,25 @@ impl InferenceRegistry {
         opset_imports: &HashMap<String, u64>,
         policy: MergePolicy,
     ) -> Result<InferenceReport, ShapeInferError> {
+        self.infer_graph_with_initializers(graph, opset_imports, policy, None)
+    }
+
+    /// Use already admitted external INT32/INT64 scalars and short vectors
+    /// as shape data, including in nested graphs.
+    /// Missing storage leaves their values unknown. Never open files here
+    /// or treat overridable initializer defaults as facts.
+    pub fn infer_graph_with_initializers(
+        &self,
+        graph: &mut Graph,
+        opset_imports: &HashMap<String, u64>,
+        policy: MergePolicy,
+        resolver: Option<&dyn InitializerResolver>,
+    ) -> Result<InferenceReport, ShapeInferError> {
         self.infer_graph_scoped(
             graph,
             opset_imports,
             policy,
+            resolver,
             &HashMap::new(),
             &HashMap::new(),
         )
@@ -64,6 +80,7 @@ impl InferenceRegistry {
         graph: &mut Graph,
         opset_imports: &HashMap<String, u64>,
         policy: MergePolicy,
+        resolver: Option<&dyn InitializerResolver>,
         outer_scope: &ScopeBindings,
         seed_containers: &HashMap<ValueId, ValueType>,
     ) -> Result<ScopedInference, ShapeInferError> {
@@ -87,7 +104,7 @@ impl InferenceRegistry {
         // control-flow node's container operands (empty at the top level).
         let mut containers: HashMap<ValueId, ValueType> = seed_containers.clone();
 
-        seed_sources(graph, &mut types, &mut shape_data);
+        seed_sources(graph, resolver, &mut types, &mut shape_data);
         bind_captures(
             graph,
             &imported_scope,
@@ -126,6 +143,7 @@ impl InferenceRegistry {
                 &node,
                 opset_imports,
                 policy,
+                resolver,
                 &imported_scope,
                 &types,
                 &shape_data,
@@ -220,6 +238,7 @@ impl InferenceRegistry {
         node: &Node,
         opset_imports: &HashMap<String, u64>,
         policy: MergePolicy,
+        resolver: Option<&dyn InitializerResolver>,
         imported_scope: &ScopeBindings,
         types: &HashMap<ValueId, TypeInfo>,
         shape_data: &HashMap<ValueId, ShapeData>,
@@ -302,8 +321,14 @@ impl InferenceRegistry {
                 containers,
                 effective_version(node, opset_imports),
             );
-            let result =
-                self.infer_graph_scoped(subgraph, opset_imports, policy, scope, &seed_containers)?;
+            let result = self.infer_graph_scoped(
+                subgraph,
+                opset_imports,
+                policy,
+                resolver,
+                scope,
+                &seed_containers,
+            )?;
             subgraph_results.insert(key.1, result);
         }
         *remaining_subgraph_nodes -= 1;
@@ -1529,6 +1554,7 @@ fn infer_sequence_map_outputs(
 /// downstream consumers instead of being silently discarded.
 fn seed_sources(
     graph: &Graph,
+    resolver: Option<&dyn InitializerResolver>,
     types: &mut HashMap<ValueId, TypeInfo>,
     shape_data: &mut HashMap<ValueId, ShapeData>,
 ) {
@@ -1544,12 +1570,82 @@ fn seed_sources(
         if graph.inputs().contains(&vid) {
             continue;
         }
-        if let WeightRef::Inline(t) = weight
-            && let Some(sd) = ShapeData::from_tensor(t.dtype, &t.dims, &t.data)
-        {
+        let bytes = match weight {
+            WeightRef::Inline(t) => &t.data[..],
+            // Bound the read before consulting the owner. A mapped model
+            // can have large rank-one banks and many floating-point scales.
+            WeightRef::External {
+                dtype: DataType::Int64 | DataType::Int32,
+                dims,
+                length,
+                ..
+            } if matches!(dims.as_slice(), [] | [0..=crate::MAX_SHAPE_DATA_ELEMS])
+                && nxrt_ir::checked_expected_bytes(weight.dtype(), dims) == Some(*length) =>
+            {
+                let Some(bytes) = resolver.and_then(|r| r.bytes(weight)) else {
+                    continue;
+                };
+                if bytes.len() != *length {
+                    continue;
+                }
+                bytes
+            }
+            _ => continue,
+        };
+        if let Some(sd) = ShapeData::from_tensor(weight.dtype(), weight.dims(), bytes) {
             shape_data.insert(vid, sd);
         }
     }
+}
+
+#[test]
+fn mapped_shape_data_requires_an_immutable_bounded_integer_and_exact_bytes() {
+    use nxrt_ir::{WeightRef::External, static_shape};
+    struct Shapes;
+    impl InitializerResolver for Shapes {
+        fn bytes<'a>(&'a self, weight: &'a WeightRef) -> Option<&'a [u8]> {
+            let External { offset, .. } = weight else {
+                unreachable!()
+            };
+            match offset {
+                0 => Some(&[3, 0, 0, 0]),
+                4 => None,
+                8 => Some(&[1]),
+                _ => panic!("unexpected shape read at offset {offset}"),
+            }
+        }
+    }
+    let mut graph = Graph::new();
+    let mut add = |dtype, dims: &[usize], offset, length| {
+        let id = graph.create_value(dtype, static_shape(dims.iter().copied()));
+        graph.set_initializer(
+            id,
+            External {
+                path: "weights.bin".into(),
+                offset,
+                length,
+                dtype,
+                dims: dims.to_vec(),
+            },
+        );
+        id
+    };
+    let valid = add(DataType::Int32, &[], 0, 4);
+    add(DataType::Int32, &[1], 4, 4);
+    add(DataType::Int32, &[1], 8, 4);
+    add(DataType::Float32, &[1], 12, 4);
+    add(DataType::Int64, &[1, 1], 16, 8);
+    let large = crate::MAX_SHAPE_DATA_ELEMS + 1;
+    add(DataType::Int64, &[large], 24, large * 8);
+    add(DataType::Int64, &[1], 32, 4);
+    let feed = add(DataType::Int64, &[1], 40, 8);
+    graph.add_input(feed);
+    let mut data = HashMap::new();
+    seed_sources(&graph, None, &mut HashMap::new(), &mut data);
+    assert!(data.is_empty());
+    seed_sources(&graph, Some(&Shapes), &mut HashMap::new(), &mut data);
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[&valid].elems, [DimExpr::constant(3)]);
 }
 
 fn record_tensor_dtype(
