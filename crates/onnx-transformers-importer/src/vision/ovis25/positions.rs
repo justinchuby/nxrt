@@ -62,27 +62,44 @@ pub(super) fn prepare_taps(
     grid_thw: [usize; 3],
     max_elements: usize,
 ) -> Result<Ovis25PositionTaps> {
+    check_tap_budget(patch_shape[0], hidden, max_elements)?;
+    let order = prepare_inputs(patch_shape, grid_thw, hidden, merge, usize::MAX)?;
+    let [_, h, w] = grid_thw;
+    let mut taps = Ovis25PositionTaps::with_capacity(order.position_order.len());
+    for raster in order.position_order {
+        let raster = raster as usize;
+        taps.push(side, [h, w], [raster / w, raster % w]);
+    }
+    Ok(taps)
+}
+
+pub(super) fn check_tap_budget(rows: usize, hidden: usize, max_elements: usize) -> Result<()> {
     ensure!(
-        patch_shape[0]
-            .checked_mul(hidden)
+        rows.checked_mul(hidden)
             .and_then(|n| n.checked_mul(16))
             .is_some_and(|n| n <= max_elements),
         "Ovis2.5 gathered position taps exceed the {max_elements}-element budget; split the input or reduce its grid"
     );
-    let order = prepare_inputs(patch_shape, grid_thw, hidden, merge, usize::MAX)?;
-    let [_, h, w] = grid_thw;
-    let mut indices = Vec::with_capacity(order.position_order.len());
-    let mut weights = Vec::with_capacity(order.position_order.len());
-    for raster in order.position_order {
-        let raster = raster as usize;
-        let y = axis_taps(side, h, raster / w);
-        let x = axis_taps(side, w, raster % w);
-        indices.push(std::array::from_fn(|i| {
+    Ok(())
+}
+
+impl Ovis25PositionTaps {
+    pub(super) fn with_capacity(rows: usize) -> Self {
+        Self {
+            indices: Vec::with_capacity(rows),
+            weights: Vec::with_capacity(rows),
+        }
+    }
+
+    pub(super) fn push(&mut self, side: usize, [h, w]: [usize; 2], [row, col]: [usize; 2]) {
+        let y = axis_taps(side, h, row);
+        let x = axis_taps(side, w, col);
+        self.indices.push(std::array::from_fn(|i| {
             (y[i / 4].0 * side + x[i % 4].0) as i64
         }));
-        weights.push(std::array::from_fn(|i| y[i / 4].1 * x[i % 4].1));
+        self.weights
+            .push(std::array::from_fn(|i| y[i / 4].1 * x[i % 4].1));
     }
-    Ok(Ovis25PositionTaps { indices, weights })
 }
 
 fn axis_taps(side: usize, target: usize, position: usize) -> [(usize, f32); 4] {
