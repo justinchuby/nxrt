@@ -825,3 +825,51 @@ fn invalid_edit_strength_fails_before_admission() {
         assert!(err.to_string().contains("edit strength"), "{err}");
     }
 }
+
+#[test]
+fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Result<()> {
+    let start = data(60);
+    let end: Vec<_> = start.iter().rev().copied().collect();
+    let tensor = |v: &[f32]| Tensor::from_slice_f32(v, &[1, 4, 3, 5]);
+    let build = |noise, frames| {
+        let root = snapshot(false);
+        let model = import_token_pipeline(
+            root.path(),
+            Arc::new(Admission),
+            media_options(noise, frames, 2),
+        )?;
+        package(root.path(), model)
+    };
+    assert!(build(NoiseInput::FrameWalk, 1).is_err());
+    let mut clip = build(NoiseInput::FrameWalk, 3)?;
+    let request = media_request(3)?
+        .with_input("start_noise", tensor(&start)?)
+        .with_input("end_noise", tensor(&end)?);
+    let frames = clip
+        .run_pipeline_outputs(request)?
+        .aggregate("image")
+        .unwrap()
+        .to_vec_f32()?;
+    assert_eq!(frames.len(), 3 * 180);
+    let mut single = build(NoiseInput::Supplied, 1)?;
+    let mid: Vec<_> = start
+        .iter()
+        .zip(&end)
+        .map(|(a, b)| (a + b) / 2f32.sqrt())
+        .collect();
+    for (actual, z) in frames.chunks_exact(180).zip([start, mid, end]) {
+        let req = media_request(1)?.with_input("noise", tensor(&z)?);
+        let expected = single
+            .run_pipeline_outputs(req)?
+            .aggregate("image")
+            .unwrap()
+            .to_vec_f32()?;
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 2e-5)
+        );
+    }
+    Ok(())
+}

@@ -157,3 +157,15 @@ after applying the VAE shift and scale. The workflow keeps the final
 coordinate before any packing. The strength must be at most one and retain
 at least one step. A partial PNDM history is unsupported. This entry point
 does not encode RGB or consume a mask.
+
+## Video frame walks
+
+Set `NoiseInput::FrameWalk` and use the batch as the ordered frame count
+(2 to 4096, within the total pixel budget). Supply independent standard
+normal `start_noise` and `end_noise` tensors of shape [1,C,H,W] and one
+prompt row per frame, repeated for a fixed prompt. CFG still groups all
+negative rows first. An ONNX stage mixes the endpoints with cosine and
+sine gains over a quarter turn, preserving unit variance for independent
+inputs. Read `image` as [frames,3,height,width] at an application-selected
+frame rate. This is an image model animation technique. It adds no temporal
+attention, optical flow or container encoding.
