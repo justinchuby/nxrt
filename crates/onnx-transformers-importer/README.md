@@ -1560,6 +1560,18 @@ The example uses the checkpoint tokenizer and greedy CTC collapse. It needs
 neither ONNX Runtime nor a separate feature-generation step, and does not
 support RNN-T or TDT checkpoints.
 
+For the transducer checkpoints, use:
+
+```text
+cargo run -p onnx-transformers-importer --example parakeet_transducer -- rnnt CHECKPOINT_DIRECTORY AUDIO_FILE
+cargo run -p onnx-transformers-importer --example parakeet_transducer -- tdt CHECKPOINT_DIRECTORY AUDIO_FILE
+```
+
+The transducer example uses Native `InvocationSession` to carry the original
+predictor and LSTM bundles. It runs greedy decoding for one short clip:
+RNN-T uses the checkpoint's symbol limit and TDT has a total budget of ten
+steps per valid encoder frame.
+
 The released `nvidia/parakeet-tdt-0.6b-v3` checkpoint at revision
 `541d1f99c6b0c3cd0b11a95167540bb8edefd82b` uses the nested processor file.
 On the same speech clip, the Native CPU encoder and lowered predictor
