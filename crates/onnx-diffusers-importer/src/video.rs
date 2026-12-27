@@ -13,6 +13,13 @@ use std::sync::Arc;
 /// Fixed latent extent in frames, height, width order before patching.
 #[derive(Clone, Copy)]
 pub enum VideoDenoiser {
+    AnyFlow {
+        extent: [usize; 3],
+    },
+    AnyFlowFar {
+        extent: [usize; 3],
+        last_only: bool,
+    },
     ChronoEdit {
         extent: [usize; 3],
     },
@@ -44,7 +51,12 @@ struct Config {
     ffn_dim: usize,
     num_layers: usize,
     cross_attn_norm: bool,
-    qk_norm: String,
+    qk_norm: Option<String>,
+    gate_value: Option<f32>,
+    deltatime_type: Option<String>,
+    compressed_patch_size: Option<[usize; 3]>,
+    full_chunk_limit: Option<usize>,
+    chunk_partition: Option<Vec<usize>>,
     eps: f32,
     image_dim: Option<usize>,
     added_kv_proj_dim: Option<usize>,
@@ -57,12 +69,22 @@ struct Config {
     vace_in_channels: Option<usize>,
 }
 impl SourceProfile for Config {
+    fn skip(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "far_patch_embedding.weight" | "far_patch_embedding.bias"
+        ) && self
+            .full_chunk_limit
+            .zip(self.chunk_partition.as_ref())
+            .is_some_and(|(limit, chunks)| chunks.len() <= limit)
+    }
+
     fn compute_dtype(&self, _: DataType) -> DataType {
         DataType::Float32
     }
 }
 impl VideoDenoiser {
-    /// Bind one scalar timestep per batch element and an external caption sequence.
+    /// Bind an external caption and either scalar or dual per-frame timesteps.
     pub fn import(
         self,
         dir: &Path,
@@ -72,7 +94,11 @@ impl VideoDenoiser {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ComponentGraph> {
+        let dual = matches!(self, Self::AnyFlow { .. } | Self::AnyFlowFar { .. });
+        let far = matches!(self, Self::AnyFlowFar { .. });
         let (name, extent) = match self {
+            Self::AnyFlow { extent } => ("AnyFlowTransformer3DModel", extent),
+            Self::AnyFlowFar { extent, .. } => ("AnyFlowFARTransformer3DModel", extent),
             Self::ChronoEdit { extent } => ("ChronoEditTransformer3DModel", extent),
             Self::Wan { extent } => ("WanTransformer3DModel", extent),
             Self::WanVace { extent, .. } => ("WanVACETransformer3DModel", extent),
@@ -93,7 +119,12 @@ impl VideoDenoiser {
             (1..=65536).contains(&d)
                 && c.attention_head_dim >= 6
                 && c.attention_head_dim.is_multiple_of(2)
-                && c.qk_norm == "rms_norm_across_heads"
+                && c.qk_norm.as_deref()
+                    == if dual {
+                        None
+                    } else {
+                        Some("rms_norm_across_heads")
+                    }
                 && (1..=256).contains(&c.num_layers)
                 && c.eps.is_finite()
                 && c.eps > 0.,
@@ -116,6 +147,47 @@ impl VideoDenoiser {
             "expected complete patches within the rotary grid"
         );
         let [t, h, w] = c.patch_size;
+        if dual {
+            ensure!(
+                t == 1
+                    && h == w
+                    && c.gate_value.is_some_and(f32::is_finite)
+                    && matches!(c.deltatime_type.as_deref(), Some("r" | "t-r"))
+                    && c.pos_embed_seq_len.is_none()
+                    && c.added_kv_proj_dim.is_none(),
+                "unsupported dual-timestep video settings"
+            );
+        } else {
+            ensure!(
+                c.gate_value.is_none() && c.deltatime_type.is_none(),
+                "unexpected dual time settings"
+            );
+        }
+        if far {
+            let chunks = c
+                .chunk_partition
+                .as_deref()
+                .context("missing FAR chunk partition")?;
+            ensure!(
+                c.full_chunk_limit.is_some_and(|v| v > 0)
+                    && !chunks.contains(&0)
+                    && chunks.iter().try_fold(0usize, |s, &n| s.checked_add(n)) == Some(extent[0])
+                    && c.compressed_patch_size
+                        == Some([
+                            1,
+                            h.checked_mul(2).context("patch overflow")?,
+                            w.checked_mul(2).context("patch overflow")?
+                        ]),
+                "invalid FAR chunk partition or compression"
+            );
+        } else {
+            ensure!(
+                c.chunk_partition.is_none()
+                    && c.compressed_patch_size.is_none()
+                    && c.full_chunk_limit.is_none(),
+                "unexpected FAR settings"
+            );
+        }
         let width = c
             .patch_size
             .into_iter()
@@ -152,7 +224,7 @@ impl VideoDenoiser {
         match c.image_dim {
             Some(n) => ensure!(
                 (1..=65536).contains(&n)
-                    && c.added_kv_proj_dim == Some(d)
+                    && (dual || c.added_kv_proj_dim == Some(d))
                     && c.pos_embed_seq_len
                         .is_none_or(|len| (2..=65536).contains(&len) && len.is_multiple_of(2)),
                 "expected image K/V width matching the backbone and even paired positions"
@@ -163,7 +235,11 @@ impl VideoDenoiser {
             ),
         }
         let frame_group = match self {
-            Self::Wan { .. } | Self::WanVace { .. } | Self::ChronoEdit { .. } => {
+            Self::AnyFlow { .. }
+            | Self::AnyFlowFar { .. }
+            | Self::Wan { .. }
+            | Self::WanVace { .. }
+            | Self::ChronoEdit { .. } => {
                 ensure!(
                     c.num_frame_per_block.is_none() && c.inject_sample_info.is_none(),
                     "unexpected SkyReels configuration for Wan"
@@ -249,7 +325,7 @@ impl VideoDenoiser {
                 )
             };
             Ok(VideoBlock {
-                image: if image.is_some() {
+                image: if !dual && image.is_some() {
                     Some(ImageMemory {
                         key: linear(&format!("{n}.attn2.add_k_proj"), d, d)?,
                         value: linear(&format!("{n}.attn2.add_v_proj"), d, d)?,
@@ -309,7 +385,28 @@ impl VideoDenoiser {
         } else {
             None
         };
-        let graph = VideoTransformer {
+        let embedding = |name: &str| -> Result<TimeEmbedding> {
+            Ok(TimeEmbedding {
+                features: TimeFeatures {
+                    width: c.freq_dim,
+                    frequency_shift: 0.,
+                    max_period: 10000.,
+                    cosine_first: true,
+                },
+                input: linear(
+                    &format!("condition_embedder.{name}_embedder.linear_1"),
+                    c.freq_dim,
+                    d,
+                )?,
+                output: linear(
+                    &format!("condition_embedder.{name}_embedder.linear_2"),
+                    d,
+                    d,
+                )?,
+                dtype: b.dtype,
+            })
+        };
+        let model = VideoTransformer {
             image,
             temporal_stride,
             control,
@@ -323,17 +420,7 @@ impl VideoDenoiser {
             epsilon: c.eps,
             frame_group,
             projection: projection("patch_embedding", c.in_channels)?,
-            time: TimeEmbedding {
-                features: TimeFeatures {
-                    width: c.freq_dim,
-                    frequency_shift: 0.,
-                    max_period: 10000.,
-                    cosine_first: true,
-                },
-                input: linear("condition_embedder.time_embedder.linear_1", c.freq_dim, d)?,
-                output: linear("condition_embedder.time_embedder.linear_2", d, d)?,
-                dtype: b.dtype,
-            },
+            time: embedding("time")?,
             modulation: linear("condition_embedder.time_proj", d, 6 * d)?,
             text: Mlp::new(
                 linear("condition_embedder.text_embedder.linear_1", c.text_dim, d)?,
@@ -343,8 +430,41 @@ impl VideoDenoiser {
             blocks,
             table: b.parameter("scale_shift_table".into(), &[1, 2, d])?,
             output: linear("proj_out", d, width)?,
-        }
-        .build(budget)?;
+        };
+        let graph = if dual {
+            let history = if let Self::AnyFlowFar { last_only, .. } = self {
+                let chunks = c.chunk_partition.clone().context("missing chunks")?;
+                let full_limit = c.full_chunk_limit.context("missing full chunk limit")?;
+                let projection = if chunks.len() > full_limit {
+                    Some([
+                        b.parameter(
+                            "far_patch_embedding.weight".into(),
+                            &[d, c.in_channels, 1, h * 2, w * 2],
+                        )?,
+                        b.parameter("far_patch_embedding.bias".into(), &[d])?,
+                    ])
+                } else {
+                    None
+                };
+                Some(History {
+                    chunks,
+                    full_limit,
+                    projection,
+                    last_only,
+                })
+            } else {
+                None
+            };
+            let dual = DualTime {
+                delta: embedding("delta")?,
+                difference: c.deltatime_type.as_deref() == Some("t-r"),
+                gate: c.gate_value.context("missing time gate")?,
+                history,
+            };
+            model.build_dual(budget, &dual)?
+        } else {
+            model.build(budget)?
+        };
         b.finish(graph, inspected, admission)
     }
 }

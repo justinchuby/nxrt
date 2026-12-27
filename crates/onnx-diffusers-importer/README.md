@@ -696,3 +696,23 @@ window. Each 8×8 query tile shares a visibility row through grouped-query
 Attention. A window covering the whole grid or threshold 1 skips the
 selector. This represents the mask with standard ONNX operators. Skipping
 masked dot products depends on the execution provider.
+
+### AnyFlow and AnyFlow FAR
+
+Use `VideoDenoiser::AnyFlow { extent }` or
+`VideoDenoiser::AnyFlowFar { extent, last_only }` with
+`extent = [frames, height, width]` and `into_transformer()`.
+Supply FP32 `sample` in [batch, frames, channels, height, width] order,
+`timestep` and `r_timestep` in [batch, frames] order, and
+`encoder_hidden_states` plus optional `encoder_hidden_states_image` as
+[batch, sequence, features]. The config selects r or t-r for the second
+embedding. Spatial patches share each frame's modulation.
+
+FAR requires a fixed positive `chunk_partition` covering all frames.
+History before the last `full_chunk_limit` chunks uses double-sized
+spatial patches. Each chunk attends through its own end. Read
+`noise_pred` in sample order for the full-resolution suffix or, with
+`last_only`, just the final chunk. The latter combines prefix prefill
+and one prediction, including the upstream attention padding. It
+recomputes history on each call and has no persistent KV cache.
+These profiles cover inference without a separate clean training clip.
