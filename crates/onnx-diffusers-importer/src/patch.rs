@@ -1,5 +1,6 @@
 //! Fixed-grid patch transformers with external labels or caption states.
 use super::*;
+mod sana;
 use crate::spatial::{Bindings, SourceProfile};
 use nxrt_ir::DataType;
 use nxrt_loader::ExternalMappingAdmission;
@@ -8,6 +9,7 @@ use nxrt_mobius::{
     models::diffusion::patch::*,
     nn::{Activation, Mlp},
 };
+pub use sana::SanaImage;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -226,13 +228,7 @@ impl PatchImageModel {
             bias: bind.parameter("pos_embed.proj.bias".into(), &[d])?,
         };
         let linear = |n: &str, i, o| bind.linear(n, i, o, true);
-        let projection = |n: &str, i, act| -> Result<Mlp> {
-            Ok(Mlp::new(
-                linear(&format!("{n}.linear_1"), i, d)?,
-                linear(&format!("{n}.linear_2"), d, d)?,
-                act,
-            )?)
-        };
+        let projection = |n: &str, i, act| embedding_projection(&bind, n, i, d, act);
         let time =
             |n: &str| projection(&format!("{n}.emb.timestep_embedder"), 256, Activation::Silu);
         let modulation = |n: &str| linear(&format!("{n}.linear"), d, 6 * d);
@@ -348,4 +344,18 @@ impl PatchImageModel {
         .build(budget)?;
         bind.finish(graph, inspected, admission)
     }
+}
+
+fn embedding_projection<C: SourceProfile>(
+    b: &Bindings<'_, C>,
+    n: &str,
+    i: usize,
+    d: usize,
+    act: Activation,
+) -> Result<Mlp> {
+    Ok(Mlp::new(
+        b.linear(&format!("{n}.linear_1"), i, d, true)?,
+        b.linear(&format!("{n}.linear_2"), d, d, true)?,
+        act,
+    )?)
 }
