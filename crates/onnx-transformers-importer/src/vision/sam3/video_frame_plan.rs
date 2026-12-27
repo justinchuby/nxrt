@@ -1,4 +1,7 @@
 use super::{
+    tracker_frame_selection::{
+        Sam3TrackerFrameSelection, Sam3TrackerFrameSelector, Sam3TrackerStoredFrame,
+    },
     video_association::{
         Sam3VideoAssociationDetection, Sam3VideoAssociationTrack, Sam3VideoAssociator,
         import_sam3_video_associator,
@@ -56,6 +59,41 @@ impl Sam3VideoFrameState {
         self.detections
             .iter()
             .map(|(&id, score)| (id, score.prompt_id))
+    }
+
+    /// Select one history per active object, in prediction order. The caller
+    /// supplies the conditioning and tracked placements from the same pinned
+    /// version as this state. Shared-bank slots must not cross object boundaries.
+    pub fn select_histories(
+        &self,
+        selector: &Sam3TrackerFrameSelector,
+        frame: usize,
+        reverse: bool,
+        total_frames: Option<NonZeroUsize>,
+        mut history: impl FnMut(
+            usize,
+        )
+            -> Result<(Vec<Sam3TrackerStoredFrame>, Vec<Sam3TrackerStoredFrame>)>,
+    ) -> Result<Vec<(usize, Sam3TrackerFrameSelection)>> {
+        let mut owners = BTreeMap::new();
+        self.active_objects()
+            .map(|(object, _)| {
+                let (conditioning, tracked) = history(object)
+                    .with_context(|| format!("read pinned history for SAM3 Video object {object}"))?;
+                for entry in conditioning.iter().chain(&tracked) {
+                    if let Some(other) = owners.insert(entry.slot, object) {
+                        ensure!(
+                            other == object,
+                            "SAM3 Video objects {other} and {object} share frame-bank slot {}; use distinct committed placements",
+                            entry.slot
+                        );
+                    }
+                }
+                let selection = selector.select(frame, reverse, total_frames, &conditioning, &tracked)
+                    .with_context(|| format!("select history for SAM3 Video object {object} at frame {frame}"))?;
+                Ok((object, selection))
+            })
+            .collect()
     }
 }
 
