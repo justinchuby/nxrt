@@ -76,10 +76,12 @@ For FP32 ports, initialize the provider with `allow_fp16_compute=1` in its
 `EpConfig`. The usual FP16 compute and local compiler cache policies apply.
 
 ```rust,ignore
+use nxrt_ep_ane::FeedbackCapacity;
 use nxrt_session::state::StateHandle;
 
 // Graph (x, prior) -> (y, next). Link input 1 to output 1.
-let mut plan = provider.compile_feedback(&graph, &[(1, 1)], 3, surface_limit)?;
+let capacity = FeedbackCapacity { banks: 3, lanes: 2, max_surface_bytes: surface_limit };
+let mut plan = provider.compile_feedback(&graph, &[(1, 1)], capacity)?;
 let head = StateHandle::new(plan.seed(&[initial_history])?);
 let ticket = head.reserve(&head.version()?)?;
 let candidate = plan.stage(ticket.base().get(), &[x], &mut [y])?;
@@ -93,6 +95,26 @@ linear sequence and enough extra banks for retained versions. A fork can
 share an immutable bank until its first write. The plan returns an error
 when all banks are pinned. Keep ordinary outputs private until publication
 succeeds. Dropping an unpublished candidate releases its pin.
+
+For asynchronous execution, replace the `stage` call with two operations.
+
+```rust,ignore
+let pending = plan.submit(ticket.base().get(), &[x])?;
+// The caller can now reuse x. Keep y private until ticket.publish succeeds.
+let candidate = pending.finish(&mut [y])?;
+```
+
+One lane holds ordinary I/O for one outstanding call. Start with one lane
+and two banks for serial use. The example reserves two lanes and three
+banks so a replacement can start from the same base while a cancelled
+request drains. A full pool rejects work immediately.
+
+Cancel the write ticket to revoke publication. The device can finish the
+whole forward pass. Use `pending.discard()?` outside coordinator locks to
+wait without reading outputs. Dropping a pending request also waits and
+ignores completion errors. A timeout on `wait_timeout` leaves the request
+intact. Even after completion, the request holds its input version, private
+bank and lane until consumed.
 
 `storage()` separates logical state bytes from allocated bank and staging
 bytes. The limit covers these IOSurfaces. Model, driver and caller memory
