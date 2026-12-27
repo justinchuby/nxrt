@@ -428,6 +428,72 @@ fn lost_second_readback_quarantines_source_and_allows_independent_target_recover
     assert_pair(&recovered.pin().unwrap(), 4., 3.);
 }
 
+fn standby_across_replay(primary: StrictDevicePluginSpec, standby: StrictDevicePluginSpec) {
+    let (group, spec) = paired_schema(true);
+    let (provider, session) = paired_session(primary, &group);
+    let plan = bind_pair(&provider, &session, &spec, true);
+    let sibling = bind_pair(&provider, &session, &spec, true);
+    let (backup_provider, backup_session) = paired_session(standby, &group);
+    let target = bind_pair(&backup_provider, &backup_session, &spec, true);
+    let seed = spec
+        .initial(vec![("x", Tensor::from_f32(&[1], &[1.]).unwrap())])
+        .unwrap();
+    let head = plan.start(&seed).unwrap();
+    let feed = plan.upload_input(1, &2f32.to_ne_bytes()).unwrap();
+    let mut cycle = plan
+        .prepare_cycle(head.pin().unwrap().get(), &[&feed], &mut loans(&plan), true)
+        .unwrap();
+    let limits = ResidentTransferLimits {
+        host_staging: 4,
+        device_inputs: 4,
+    };
+    let mut snapshots = vec![];
+    for output in [3f32, 6., 12., 24.] {
+        let before = head.version().unwrap();
+        let ready = cycle.run(reserve(&head)).unwrap();
+        assert!(ready.standby_transfer(&sibling).is_err());
+        let (step, saved) = ready
+            .publish_with_standby(&target, limits, |candidate| {
+                assert_eq!(candidate.output_count(), 1);
+                candidate.with_readback(0, 4, |v| assert_eq!(v, output.to_ne_bytes()))?;
+                assert_eq!(head.version().unwrap(), before);
+                Ok(StateDecision::Publish)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.version(), step.state.version());
+        assert_eq!(
+            plan.stream().readback(&step.outputs[0]).unwrap(),
+            output.to_ne_bytes()
+        );
+        snapshots.push(saved);
+    }
+    assert_eq!(cycle.captured_count(), 2);
+    // Both primary banks have been overwritten. No backup may retain
+    // either bank or borrow the ordinary output that shares its lifetime.
+    drop((cycle, head, feed, plan, sibling, session, provider));
+    for (saved, x) in snapshots.iter().zip([4f32, 10., 22., 46.]) {
+        let bytes = target
+            .stream()
+            .readback(saved.get().get("x").unwrap())
+            .unwrap();
+        assert_eq!(bytes, x.to_ne_bytes());
+    }
+}
+
+#[test]
+fn captured_standby_preserves_old_versions_after_both_banks_are_reused() {
+    let (_a, primary) = pair_fixture("captured-primary", "feedback-feed");
+    let (_b, standby) = pair_fixture("captured-spare", "feedback-feed");
+    standby_across_replay(primary, standby);
+}
+
+#[test]
+#[ignore = "requires NVIDIA hardware and a matching trusted NXRT_CUDA_PLUGIN_PATH"]
+fn cuda_captured_standby_preserves_old_versions() {
+    standby_across_replay(cuda_plugin(), cuda_plugin());
+}
+
 // With v supplied as an ordinary feed, the two Adds compute
 // y = x + v, x' = x + y. Only x crosses the recovery boundary.
 fn recapture_after_lost_replay(target: StrictDevicePluginSpec) {

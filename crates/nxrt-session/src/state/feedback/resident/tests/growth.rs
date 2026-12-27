@@ -3,6 +3,8 @@ use crate::state::PrefixGrowth;
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::MemoryGovernor;
 
+mod standby;
+
 const LIMITS: ResidentTransferLimits = ResidentTransferLimits {
     host_staging: 32,
     device_inputs: 36,
