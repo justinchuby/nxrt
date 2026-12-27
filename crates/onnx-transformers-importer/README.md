@@ -861,12 +861,18 @@ The Cargo example runs this composition on Native CPU over ordered PNG or
 JPEG frames and prints each frame's visible objects, scores, and pixel boxes.
 Pass `--text "prompt"` to use the checkpoint's `tokenizer.json`, including
 its special tokens and attention mask, or supply comma-separated token IDs
-directly (without padding). The example
-uses one fixed prompt and forward-only history; it does not open video containers.
+directly (without padding). The example uses one fixed prompt and
+forward-only history.
 
 ```text
 cargo run -p onnx-transformers-importer --example sam3_video -- CHECKPOINT MAPPING_BYTES BANK_SLOTS SEED_BYTES OUTPUT_PIXELS --text "prompt" FRAME...
 ```
+
+Replace `FRAME...` with `--video FFMPEG_BIN SAMPLE_COUNT CLIP` to decode a
+local container with explicitly configured `ffmpeg` and `ffprobe`. The example
+selects exactly `SAMPLE_COUNT` evenly spaced frames (rejecting shorter clips)
+and tracks those samples in order. This is an explicit example sampling
+policy, not an import of the checkpoint's video-processor settings.
 
 The limits bound retained checkpoint mappings, frame-bank slots and seed bytes,
 and total projected mask pixels per frame. Conditioning frames are retained;

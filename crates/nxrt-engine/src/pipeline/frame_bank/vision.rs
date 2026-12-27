@@ -5,7 +5,7 @@ use super::{
     output_indices,
 };
 use anyhow::{Context, Result, ensure};
-use nxrt_preprocess::image::{ImagePreprocessor, ImageTensorData};
+use nxrt_preprocess::image::{ImagePreprocessor, ImageTensorBundle, ImageTensorData};
 use nxrt_session::{
     InferenceSession, Tensor,
     state::{StateVersion, VersionPin},
@@ -98,6 +98,14 @@ pub struct EncodedTrackingFrameRequest<'a> {
     pub histories: Vec<FrameHistory<'a>>,
 }
 
+/// One preprocessed frame whose bundle includes `pixel_values` and `original_sizes`.
+pub struct PreprocessedTrackingFrameRequest<'a> {
+    pub expected_version: &'a StateVersion,
+    pub bundle: &'a ImageTensorBundle,
+    pub prompts: &'a [FrameDetectorPrompt<'a>],
+    pub histories: Vec<FrameHistory<'a>>,
+}
+
 /// Run prepared frame vision, tracking and atomic publication without making
 /// model-specific association or history-placement decisions.
 pub struct TrackingFrameRuntime {
@@ -129,6 +137,49 @@ impl TrackingFrameRuntime {
         let bundle = preprocessor
             .preprocess_encoded([request.image])
             .context("preprocess the encoded tracking frame")?;
+        self.run_preprocessed_pinned(
+            bank,
+            &prior,
+            PreprocessedTrackingFrameRequest {
+                expected_version: request.expected_version,
+                bundle: &bundle,
+                prompts: request.prompts,
+                histories: request.histories,
+            },
+            plan,
+        )
+    }
+
+    /// Validate and run one frame from a compiled image program, regardless of
+    /// whether it originated from a still image or a decoded video frame.
+    pub fn run_preprocessed<M, O>(
+        &mut self,
+        bank: &mut FrameBankRuntime<M>,
+        request: PreprocessedTrackingFrameRequest<'_>,
+        plan: impl for<'frame> FnOnce(
+            &M,
+            &'frame PreparedTrackingFrame,
+            &[PropagatedFrame],
+            [NonZeroUsize; 2],
+        ) -> Result<(FrameUpdatePlan<'frame, M>, O)>,
+    ) -> Result<(FrameUpdateResult<M>, O)> {
+        let prior = pin_history_version(bank, request.expected_version)?;
+        self.run_preprocessed_pinned(bank, &prior, request, plan)
+    }
+
+    fn run_preprocessed_pinned<M, O>(
+        &mut self,
+        bank: &mut FrameBankRuntime<M>,
+        prior: &VersionPin<FrameBankSnapshot<M>>,
+        request: PreprocessedTrackingFrameRequest<'_>,
+        plan: impl for<'frame> FnOnce(
+            &M,
+            &'frame PreparedTrackingFrame,
+            &[PropagatedFrame],
+            [NonZeroUsize; 2],
+        ) -> Result<(FrameUpdatePlan<'frame, M>, O)>,
+    ) -> Result<(FrameUpdateResult<M>, O)> {
+        let bundle = request.bundle;
         let original = bundle.tensor("original_sizes").context(
             "tracking frame preprocessing must emit Int64 original_sizes in height-width order",
         )?;
@@ -167,7 +218,7 @@ impl TrackingFrameRuntime {
         let pixels = Tensor::from_f32(&[1, 3, h.get(), w.get()], data)?;
         self.run_pinned(
             bank,
-            &prior,
+            prior,
             TrackingFrameRequest {
                 expected_version: request.expected_version,
                 pixels: &pixels,

@@ -1,14 +1,17 @@
 //! Forward-only SAM3 Video over an ordered list of encoded images.
 use anyhow::{Context, Result, anyhow, ensure};
 use nxrt_engine::pipeline::frame_bank::{
-    EncodedTrackingFrameRequest, ExternalMaskFrameInitializer, FrameBankRuntime, FrameBankSlots,
-    FrameDetector, FrameHistory, FrameHistoryKind, FrameMaskProjector, FrameMemoryEncoder,
-    FramePromptEncoder, FramePropagation, FrameUpdatePlan, FrameUpdateRuntime,
-    PropagatedFrameUpdate, PyramidFrameDetector, TrackingFrameRuntime, TrackingFrameVision,
+    ExternalMaskFrameInitializer, FrameBankRuntime, FrameBankSlots, FrameDetector, FrameHistory,
+    FrameHistoryKind, FrameMaskProjector, FrameMemoryEncoder, FramePromptEncoder, FramePropagation,
+    FrameUpdatePlan, FrameUpdateRuntime, PreprocessedTrackingFrameRequest, PropagatedFrameUpdate,
+    PyramidFrameDetector, TrackingFrameRuntime, TrackingFrameVision,
 };
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_model_io::Tokenizer;
-use nxrt_preprocess::image::ImagePreprocessor;
+use nxrt_preprocess::{
+    image::{ImagePreprocessor, ImageTensorBundle},
+    video_input::{FfmpegVideoDecoder, SampledVideo, VideoDecodeLimits},
+};
 use nxrt_session::{
     ExecutionProviderOrder, InferenceSession, Tensor, cpu_allocator,
     state::{BundleOwner, InvocationSession},
@@ -22,7 +25,7 @@ use onnx_transformers_importer::{
 use std::{
     fs::File,
     io::Read,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     path::Path,
     sync::{
         Arc,
@@ -141,10 +144,25 @@ fn encode_prompt(checkpoint: &Path, text: &str) -> Result<(Vec<i64>, Vec<bool>)>
     Ok((tokens, mask.into_iter().map(|value| value != 0).collect()))
 }
 
+fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .with_context(|| format!("open input {}", path.display()))?
+        .take(u64::try_from(max_bytes)?.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read input {}", path.display()))?;
+    ensure!(
+        bytes.len() <= max_bytes,
+        "input {} exceeds {max_bytes} encoded bytes; use a smaller file",
+        path.display()
+    );
+    Ok(bytes)
+}
+
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let checkpoint = args.next().context(
-        "usage: sam3_video CHECKPOINT MAPPING_BYTES BANK_SLOTS SEED_BYTES OUTPUT_PIXELS (TOKEN_IDS | --text PROMPT) FRAME...",
+        "usage: sam3_video CHECKPOINT MAPPING_BYTES BANK_SLOTS SEED_BYTES OUTPUT_PIXELS (TOKEN_IDS | --text PROMPT) (FRAME... | --video FFMPEG_BIN SAMPLE_COUNT CLIP)",
     )?;
     let mut next = |name: &str| -> Result<String> {
         args.next()
@@ -177,10 +195,31 @@ fn run() -> Result<()> {
         (tokens, keep)
     };
     let mut frames = args.peekable();
-    ensure!(
-        frames.peek().is_some(),
-        "supply at least one encoded frame after the prompt"
-    );
+    let clip = if frames.peek().is_some_and(|arg| arg == "--video") {
+        frames.next();
+        let directory = frames
+            .next()
+            .context("--video needs an FFmpeg bin directory")?;
+        let count = frames
+            .next()
+            .context("--video needs a fixed sample count")?;
+        let count = count
+            .to_str()
+            .context("SAMPLE_COUNT must be UTF-8")?
+            .parse::<NonZeroU32>()
+            .context("SAMPLE_COUNT must be a positive integer")?;
+        let path = frames
+            .next()
+            .context("--video needs one encoded clip path")?;
+        ensure!(frames.next().is_none(), "--video accepts only one clip");
+        Some((directory, count, path))
+    } else {
+        ensure!(
+            frames.peek().is_some(),
+            "supply at least one encoded frame after the prompt"
+        );
+        None
+    };
 
     let options = ImportOptions::default();
     let ImportedSam3VideoParent {
@@ -286,19 +325,47 @@ fn run() -> Result<()> {
         output_pixels,
     )?;
     let prompts = [prompt.as_prompt()];
-    for (frame, path) in frames.enumerate() {
-        let path = Path::new(&path);
-        const MAX_FRAME_BYTES: u64 = 64 * 1024 * 1024;
-        let mut image = Vec::new();
-        File::open(path)
-            .with_context(|| format!("open frame {}", path.display()))?
-            .take(MAX_FRAME_BYTES + 1)
-            .read_to_end(&mut image)?;
-        ensure!(
-            image.len() as u64 <= MAX_FRAME_BYTES,
-            "frame {} exceeds {MAX_FRAME_BYTES} encoded bytes",
-            path.display()
-        );
+    let inputs: Box<dyn Iterator<Item = Result<(String, ImageTensorBundle)>>> =
+        if let Some((directory, count, path)) = clip {
+            let limits = VideoDecodeLimits::default();
+            let decoder = FfmpegVideoDecoder::from_directory(Path::new(&directory), limits)?;
+            let bytes = read_bounded(Path::new(&path), limits.max_encoded_bytes)?;
+            let video = decoder
+                .decode_uniform_frame_count(&bytes, count)
+                .with_context(|| format!("sample clip {}", Path::new(&path).display()))?;
+            let info = video.info;
+            let preprocessor = &preprocessor;
+            Box::new(
+                video
+                    .indices
+                    .into_iter()
+                    .zip(video.frames)
+                    .map(move |(index, rgb)| {
+                        let source = format!("{} source frame {index}", Path::new(&path).display());
+                        let bundle = preprocessor
+                            .preprocess_sampled_video_frames(SampledVideo {
+                                info,
+                                indices: vec![index],
+                                frames: vec![rgb],
+                            })
+                            .with_context(|| format!("preprocess {source}"))?;
+                        Ok((source, bundle))
+                    }),
+            )
+        } else {
+            let preprocessor = &preprocessor;
+            Box::new(frames.map(move |path| {
+                let path = Path::new(&path);
+                let image = read_bounded(path, 64 * 1024 * 1024)?;
+                let source = path.display().to_string();
+                let bundle = preprocessor
+                    .preprocess_encoded([image])
+                    .with_context(|| format!("preprocess {source}"))?;
+                Ok((source, bundle))
+            }))
+        };
+    for (frame, item) in inputs.enumerate() {
+        let (source, bundle) = item?;
         let pin = bank.pin()?;
         let prior = pin.get().metadata();
         let selections = prior
@@ -313,9 +380,9 @@ fn run() -> Result<()> {
                 normalized_pointer_offsets: selection.normalized_temporal_offsets.as_deref(),
             })
             .collect();
-        let (_, objects) = runtime.run_encoded(
-            &mut bank, &preprocessor,
-            EncodedTrackingFrameRequest { expected_version: pin.version(), image: &image, prompts: &prompts, histories },
+        let (_, objects) = runtime.run_preprocessed(
+            &mut bank,
+            PreprocessedTrackingFrameRequest { expected_version: pin.version(), bundle: &bundle, prompts: &prompts, histories },
             |prior, prepared, predictions, size| {
                 let [(prompt_id, detected)] = prepared.detections.as_slice() else {
                     anyhow::bail!("SAM3 sample expects one detector prompt per frame");
@@ -375,7 +442,7 @@ fn run() -> Result<()> {
                 let results = finish_sam3_video_results(size, &mut binary, &scores)?;
                 Ok((FrameUpdatePlan { propagated, external_masks, metadata: History { policy: work.plan.next, slots } }, results))
             },
-        ).with_context(|| format!("track frame {frame} ({})", path.display()))?;
+        ).with_context(|| format!("track frame {frame} ({source})"))?;
         println!("frame {frame}: {objects:?}");
     }
     Ok(())
