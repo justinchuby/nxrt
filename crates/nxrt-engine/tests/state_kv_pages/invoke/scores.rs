@@ -1,5 +1,7 @@
 //! One padding row serves every query and head. Float masks carry additive
 //! terms after score capping. Verify both against independent scalar scores.
+#[path = "scores/broadcast.rs"]
+mod broadcast;
 #[path = "scores/chunk.rs"]
 mod chunk;
 #[path = "scores/coordinates.rs"]
@@ -9,6 +11,7 @@ mod normalizer;
 
 use super::*;
 use nxrt_ir::state::{KvAttentionOptions, KvVisibility};
+use nxrt_mobius::builder::Value;
 
 fn graph(dtype: DataType) -> anyhow::Result<Graph> {
     readers(dtype, 3, Some([1, 1]))
@@ -24,9 +27,19 @@ fn ranked_readers(
     axes: Option<[usize; 2]>,
     rank: usize,
 ) -> anyhow::Result<Graph> {
+    with_mask(dtype, queries, axes, rank, |_, mask| Ok(mask))
+}
+
+fn with_mask(
+    dtype: DataType,
+    queries: usize,
+    axes: Option<[usize; 2]>,
+    rank: usize,
+    transform: impl FnOnce(&mut GraphBuilder, Value) -> anyhow::Result<Value>,
+) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
-        max_nodes: 4,
-        max_inline_bytes: 16,
+        max_nodes: 8,
+        max_inline_bytes: 64,
     });
     let past = g.kv_state_input("kv_tensor_0")?;
     let q = g.input(
@@ -48,6 +61,7 @@ fn ranked_readers(
             [1.into(), h, u, 4.into()][4 - rank..].to_vec(),
         )?
     };
+    let mask = transform(&mut g, mask)?;
     let options = KvAttentionOptions {
         visibility: KvVisibility {
             causal: true,
@@ -292,7 +306,10 @@ fn projected(graph: Graph, owner: KvOwner) -> anyhow::Result<InvocationSession> 
 }
 
 fn compare(dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
-    let graph = graph(dtype)?;
+    compare_graph(graph(dtype)?, dtype, keep)
+}
+
+fn compare_graph(graph: Graph, dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
     let compact = dtype != DataType::Float32;
     let counts = StoreCounts::chunks();
     let cap = 8.try_into()?;
@@ -310,7 +327,9 @@ fn compare(dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
     )?;
     let keys = [-8., 2., 3., 7.];
     let owner = KvOwner::with_store(cap, counts.observe(pool(4)?));
+    let (store, _books) = contiguous(8, 128);
     for (paged, mut s) in [
+        (true, session(graph.clone(), cpu()?, &store.owner())?),
         (true, session(graph.clone(), cpu()?, &owner)?),
         (false, session(graph.clone(), cpu()?, &KvOwner::dense(cap))?),
         (true, projected(graph, owner)?),

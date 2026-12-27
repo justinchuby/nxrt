@@ -8,7 +8,8 @@ use super::*;
 use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
 pub(super) use hidden::Origins;
 pub(super) use score::{
-    CoordinateSource, Coordinates, ScoreRule, ScoreTerm, coordinates, per_key, same_chunk,
+    CoordinateSource, Coordinates, ScoreRule, ScoreTerm, broadcast, coordinates, per_key,
+    same_chunk,
 };
 
 #[derive(Debug, Clone)]
@@ -82,6 +83,10 @@ impl Projection {
 /// Cast and Unsqueeze in the tensor stage. Their output size depends only
 /// on the public binding, never on a query or an annotated internal length.
 pub(super) fn padding(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Projection> {
+    let output = g.value(id);
+    if output.tensor_dtype()? != DataType::Bool || output.tensor_shape()?.len() != 4 {
+        return None;
+    }
     let [b, Dim::Static(1), Dim::Static(1), l] = shape else {
         return None;
     };

@@ -217,7 +217,7 @@ impl ScoreSource {
         let Some(id) = mask else {
             return Some(Self::Plain);
         };
-        let Some(rule) = plan.score_rule(id) else {
+        let direct = |id| {
             if !inputs.contains(&id) {
                 return None;
             }
@@ -228,10 +228,13 @@ impl ScoreSource {
                 DataType::Float32 => KvScoreKind::Additive { shared_heads },
                 _ => return None,
             };
-            return Some(Self::Mask {
+            Some(Self::Mask {
                 name: operand.name.clone()?,
                 kind,
-            });
+            })
+        };
+        let Some(rule) = plan.score_rule(id) else {
+            return direct(id);
         };
         let visible = match rule.visible {
             Some(id) if inputs.contains(&id) => Some(g.value(id).name.clone()?),
@@ -239,6 +242,7 @@ impl ScoreSource {
             None => None,
         };
         let term = match rule.term {
+            projection::ScoreTerm::Broadcast(input) => return direct(input),
             projection::ScoreTerm::SameChunk(size) => RowTerm::SameChunk(size.try_into().ok()?),
             projection::ScoreTerm::Positions(keys, rule) => {
                 if !inputs.contains(&keys) {
