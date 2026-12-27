@@ -4,6 +4,7 @@ No fixture bytes are distributed with this repository. Root-level upstream test
 assets retain their original-source licenses; public access is not a new license.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -104,16 +105,26 @@ def open_fixture(opener, url, destination):
             time.sleep(2 ** attempt)
 
 
+@contextmanager
+def staged_fixture(destination, entry):
+    fd, name = tempfile.mkstemp(prefix=".fixture-", dir=destination.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as target:
+            yield target
+        publish(temp, destination, entry)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def download(destination, entry, opener):
     name = entry["name"]
     if name in LLAMA_NAMES:
         url = f"https://raw.githubusercontent.com/ggml-org/llama.cpp/{LLAMA_REVISION}/models/{name}"
     else:
         url = f"https://huggingface.co/datasets/{DATASET}/resolve/{REVISION}/{name}"
-    fd, name = tempfile.mkstemp(prefix=".fixture-", dir=destination.parent)
-    temp = Path(name)
     try:
-        with os.fdopen(fd, "wb") as target:
+        with staged_fixture(destination, entry) as target:
             response = open_fixture(opener, url, destination)
             with response:
                 length = response.headers.get("Content-Length")
@@ -128,13 +139,10 @@ def download(destination, entry, opener):
                     if count > entry["bytes"]:
                         raise ValueError(f"oversized fixture response; expected {entry['bytes']}, received at least {count}")
                     target.write(chunk)
-        publish(temp, destination, entry)
     except (OSError, ValueError) as error:
         raise RuntimeError(f"Fixture download failed; URL {url}; destination {destination}: {error} "
                            "Unpublished temporary bytes are removed; existing destination is preserved. "
                            "Check network/integrity, inspect and move any corrupt cache file aside, then rerun setup.") from error
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 def prepare(files, cache, output, opener=None):
@@ -154,14 +162,8 @@ def prepare(files, cache, output, opener=None):
         if destination.exists() or destination.is_symlink():
             verify(destination, entry)
             continue
-        fd, name = tempfile.mkstemp(prefix=".fixture-", dir=output)
-        temp = Path(name)
-        try:
-            with os.fdopen(fd, "wb") as target, cached.open("rb") as source:
-                shutil.copyfileobj(source, target, 65536)
-            publish(temp, destination, entry)
-        finally:
-            temp.unlink(missing_ok=True)
+        with staged_fixture(destination, entry) as target, cached.open("rb") as source:
+            shutil.copyfileobj(source, target, 65536)
 
 
 def main():
