@@ -3022,6 +3022,28 @@ one position per query and no pre-existing window, Attention from opset
 24 onward can express this comparison with `is_causal` and the shared
 length L. No [U,C] comparison or [U,L] mask slice is needed.
 
+The same proof applies when a reader combines causality with padding
+or an additive bias. Let `causal` denote the verified slot comparison.
+For aligned readers, pass the following operands to causal Attention
+with length L. Slice the final key axis once per distinct operand.
+
+|Original operand|Operand after lowering|
+|---|---|
+|`And(causal, keep)` in either order|Boolean keep|
+|`Where(And(causal, keep), 0, -∞)`|Boolean keep|
+|`Where(causal, bias, -∞)`|FP32 bias, or no operand for constant scalar +0|
+
+For example, a [1,1,1,C] padding vector stays [1,1,1,L] across all U
+rows. The graph need not build a [1,1,U,C] Boolean or FP32 intermediate.
+Retain observable intermediates at full capacity. Independent row symbols
+keep the original broadcast check. A scalar can pass through unchanged.
+A nonscalar operand must cover C keys because a singleton key axis can
+broadcast in a composition yet act as a short mask in Attention. Only
+immutable scalar negative infinity proves exclusion in a selection.
+A finite fill can still contribute when a row has no visible keys.
+The [Native CPU tests](../../crates/nxrt-mobius/src/state/tests/conformance/frontier.rs)
+compare full and bounded executions at the start and end of a 32K bank.
+
 A single position broadcast to several queries has different semantics.
 Such readers, older schemas and independently anchored windows keep
 explicit visibility. If a private comparison is available, slice its slot

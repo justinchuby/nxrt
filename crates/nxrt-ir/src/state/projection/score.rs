@@ -240,7 +240,13 @@ pub(in crate::state) fn same_chunk(
     })
 }
 
-fn restricted(g: &Graph, mask: ValueId) -> Option<(ValueId, ValueId)> {
+pub(in crate::state) fn is_zero(g: &Graph, id: ValueId) -> bool {
+    matches!(immutable(g, id), Some(WeightRef::Inline(value))
+        if value.dtype == DataType::Float32 && value.dims.is_empty()
+            && value.data.as_slice() == 0f32.to_le_bytes())
+}
+
+pub(in crate::state) fn restricted(g: &Graph, mask: ValueId) -> Option<(ValueId, ValueId)> {
     let select = node(g, mask, "Where")?;
     let [Some(keep), Some(bias), Some(hidden)] = select.inputs() else {
         return None;

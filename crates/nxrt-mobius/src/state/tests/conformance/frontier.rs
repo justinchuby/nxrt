@@ -8,9 +8,30 @@ fn causal(tap: bool, independent: bool) -> Result<Graph> {
 
 enum Peer {
     Shared,
+    Additive,
     Separate,
     OtherPositions,
     Length,
+    Combined(Combine),
+}
+
+#[derive(Clone, Copy)]
+enum Combine {
+    Padding { reverse: bool },
+    AdditivePadding,
+    Bias { hidden: f32 },
+}
+
+fn additive(op: &mut OpBuilder<'_>, visible: &Value) -> Result<Value> {
+    op.onnx(
+        "Where",
+        &[
+            visible.into(),
+            Input::F32(0.),
+            Input::F32(f32::NEG_INFINITY),
+        ],
+        &[],
+    )
 }
 
 fn with_peer(tap: bool, independent: bool, peer: Peer, capacity: usize) -> Result<Graph> {
@@ -35,6 +56,19 @@ fn with_peer(tap: bool, independent: bool, peer: Peer, capacity: usize) -> Resul
     let alternate = matches!(peer, Peer::OtherPositions)
         .then(|| g.input("alternate", DataType::Int64, vec![1.into(), t]))
         .transpose()?;
+    let combined = match peer {
+        Peer::Combined(kind) => {
+            let (dtype, shape) = match kind {
+                Combine::Padding { .. } | Combine::AdditivePadding => (
+                    DataType::Bool,
+                    vec![1.into(), 1.into(), 1.into(), capacity.into()],
+                ),
+                Combine::Bias { .. } => (DataType::Float32, vec![capacity.into()]),
+            };
+            Some((kind, g.input("scores", dtype, shape)?))
+        }
+        _ => None,
+    };
     let mut op = g.ops();
     let start = op.onnx(
         "Gather",
@@ -49,6 +83,27 @@ fn with_peer(tap: bool, independent: bool, peer: Peer, capacity: usize) -> Resul
     )?;
     let positions = op.onnx("Unsqueeze", &[(&pos).into(), Input::Ints(&[1, 3])], &[])?;
     let mask = op.onnx("LessOrEqual", &[(&slots).into(), (&positions).into()], &[])?;
+    let mask = match combined {
+        Some((kind @ (Combine::Padding { .. } | Combine::AdditivePadding), keep)) => {
+            let mut inputs = [(&mask).into(), (&keep).into()];
+            if matches!(kind, Combine::Padding { reverse: true }) {
+                inputs.reverse();
+            }
+            let visible = op.onnx("And", &inputs, &[])?;
+            if matches!(kind, Combine::AdditivePadding) {
+                additive(&mut op, &visible)?
+            } else {
+                visible
+            }
+        }
+        Some((Combine::Bias { hidden }, bias)) => op.onnx(
+            "Where",
+            &[(&mask).into(), (&bias).into(), Input::F32(hidden)],
+            &[],
+        )?,
+        None if matches!(peer, Peer::Additive) => additive(&mut op, &mask)?,
+        None => mask,
+    };
     let [keys, values] = next.operands();
     let a = op.onnx(
         "Attention",
@@ -77,8 +132,12 @@ fn with_peer(tap: bool, independent: bool, peer: Peer, capacity: usize) -> Resul
                 &[("is_causal", Attribute::Int(1))],
             )?
         }
-        Peer::Shared | Peer::Separate | Peer::OtherPositions => {
-            let second = if matches!(peer, Peer::Shared) {
+        Peer::Shared
+        | Peer::Separate
+        | Peer::OtherPositions
+        | Peer::Combined(_)
+        | Peer::Additive => {
+            let second = if matches!(peer, Peer::Shared | Peer::Combined(_) | Peer::Additive) {
                 mask.clone()
             } else {
                 let rows = if let Some(alt) = alternate {
@@ -117,17 +176,37 @@ fn run(graph: Graph, positions: &[i64], other: usize) -> Vec<Tensor> {
     let mut values = vec![99.; capacity];
     values[0] = 2.;
     let rows = [1, 1, positions.len(), 1];
-    session(graph)
-        .run(&[
-            ("past_state.0.key", &float(&bank, &vec![0.; capacity])),
-            ("past_state.0.value", &float(&bank, &values)),
-            ("q", &float(&rows, &vec![0.; positions.len()])),
-            ("other", &float(&[1, 1, other, 1], &vec![0.; other])),
-            ("k", &float(&rows, &vec![1.; positions.len()])),
-            ("v", &float(&rows, &[4., 6.][..positions.len()])),
-            ("pos", &int(&[1, positions.len()], positions)),
-        ])
-        .unwrap()
+    let extra = graph
+        .inputs()
+        .iter()
+        .map(|&id| graph.value(id))
+        .find(|v| v.name.as_deref() == Some("scores"))
+        .map(|v| {
+            if v.dtype() == DataType::Bool {
+                let mut bytes = vec![1; capacity];
+                bytes[..2].fill(0);
+                Tensor::from_raw(DataType::Bool, vec![1, 1, 1, capacity], &bytes).unwrap()
+            } else {
+                let mut scores = vec![0.; capacity];
+                scores[..2].fill(f32::NEG_INFINITY);
+                scores[2] = 1.;
+                float(&[capacity], &scores)
+            }
+        });
+    let feeds = [
+        ("past_state.0.key", &float(&bank, &vec![0.; capacity])),
+        ("past_state.0.value", &float(&bank, &values)),
+        ("q", &float(&rows, &vec![0.; positions.len()])),
+        ("other", &float(&[1, 1, other, 1], &vec![0.; other])),
+        ("k", &float(&rows, &vec![1.; positions.len()])),
+        ("v", &float(&rows, &[4., 6.][..positions.len()])),
+        ("pos", &int(&[1, positions.len()], positions)),
+    ];
+    let mut inputs = feeds.to_vec();
+    if let Some(scores) = &extra {
+        inputs.push(("scores", scores));
+    }
+    session(graph).run(&inputs).unwrap()
 }
 
 fn compare(full: Graph, bounded: Graph, positions: &[i64], other: usize) -> Vec<Tensor> {
@@ -144,8 +223,13 @@ fn compare(full: Graph, bounded: Graph, positions: &[i64], other: usize) -> Vec<
 
 #[test]
 fn aligned_queries_share_one_end_and_keep_observable_masks() -> Result<()> {
-    for tap in [false, true] {
-        let full = causal(tap, false)?;
+    for (tap, peer) in [
+        (false, Peer::Shared),
+        (true, Peer::Shared),
+        (false, Peer::Additive),
+        (true, Peer::Additive),
+    ] {
+        let full = with_peer(tap, false, peer, 8)?;
         let mut bounded = full.clone();
         lower_fixed_attention_prefix(&mut bounded, 8).unwrap();
         let nodes = bounded.nodes();
@@ -161,7 +245,7 @@ fn aligned_queries_share_one_end_and_keep_observable_masks() -> Result<()> {
             assert!(
                 !nodes
                     .values()
-                    .any(|n| n.op_type == "Range" || n.op_type == "Unsqueeze")
+                    .any(|n| matches!(n.op_type.as_str(), "Range" | "Unsqueeze" | "Where"))
             );
         }
         let mut ends = Vec::new();
@@ -362,6 +446,125 @@ fn equal_shapes_do_not_prove_a_shared_position_source() -> Result<()> {
     assert!(error.contains("same position tensor"), "{error}");
     assert_eq!(graph.num_nodes(), count);
     assert_eq!(graph.node(first).inputs()[3], Some(mask));
+    graph.validate().unwrap();
+    Ok(())
+}
+
+#[test]
+fn private_compositions_keep_only_one_key_vector_for_both_readers() -> Result<()> {
+    const C: usize = 32_768;
+    for combine in [
+        Combine::Padding { reverse: false },
+        Combine::AdditivePadding,
+        Combine::Padding { reverse: true },
+        Combine::Bias {
+            hidden: f32::NEG_INFINITY,
+        },
+    ] {
+        let full = with_peer(false, false, Peer::Combined(combine), C)?;
+        let mut bounded = full.clone();
+        lower_fixed_attention_prefix(&mut bounded, C).unwrap();
+        let mut scores = Vec::new();
+        for node in bounded.nodes().values() {
+            match node.op_type.as_str() {
+                "Attention" => {
+                    assert_eq!(node.attr("is_causal").and_then(Attribute::as_int), Some(1));
+                    let operand = node.inputs()[3].unwrap();
+                    let slice = bounded.node(bounded.value(operand).producer().unwrap());
+                    assert_eq!(slice.op_type, "Slice");
+                    assert_eq!(slice.inputs()[2], node.inputs()[6]);
+                    let shape = bounded.value(operand).shape();
+                    assert!(matches!(shape.last(), Some(Dim::Symbolic(_))));
+                    assert!(
+                        shape[..shape.len() - 1]
+                            .iter()
+                            .all(|d| *d == Dim::Static(1))
+                    );
+                    scores.push(operand);
+                }
+                "And" | "Where" | "LessOrEqual" | "Range" | "Unsqueeze" => {
+                    panic!("unexpected dense mask path: {node:?}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(scores.len(), 2);
+        assert_eq!(scores[0], scores[1]);
+        let out = compare(full.clone(), bounded.clone(), &[1, 2], 2);
+        assert_eq!(out[0].to_vec_f32(), [0., 6.]);
+        let last = C as i64 - 1;
+        compare(full, bounded, &[last - 1, last], 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn composed_frontier_preserves_observers_and_independent_query_anchors() -> Result<()> {
+    for tap in [false, true] {
+        let full = with_peer(
+            tap,
+            !tap,
+            Peer::Combined(Combine::Padding { reverse: true }),
+            8,
+        )?;
+        let mut bounded = full.clone();
+        lower_fixed_attention_prefix(&mut bounded, 8).unwrap();
+        let and = bounded
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "And")
+            .unwrap();
+        let visible = and.outputs()[0].unwrap();
+        assert_eq!(bounded.value(visible).shape()[3], Dim::Static(8));
+        if tap {
+            assert_eq!(bounded.outputs()[4], visible);
+            compare(full, bounded, &[1, 2], 2);
+        } else {
+            let out = compare(full, bounded, &[2], 2);
+            assert_eq!(out[1].to_vec_f32(), [4., 4.]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_composition_cannot_drop_broadcast_checks_or_repeat_a_short_key_axis() -> Result<()> {
+    let mut full = with_peer(false, false, Peer::Combined(Combine::AdditivePadding), 8)?;
+    let scores = *full
+        .inputs()
+        .iter()
+        .find(|&&id| full.value(id).name.as_deref() == Some("scores"))
+        .unwrap();
+    let mut singleton = full.clone();
+    singleton.value_mut(scores).set_dim(3, 1.into());
+    let count = singleton.num_nodes();
+    let error = lower_fixed_attention_prefix(&mut singleton, 8).unwrap_err();
+    assert!(error.contains("capacity 8"), "{error}");
+    assert_eq!(singleton.num_nodes(), count);
+
+    let rows = full.create_symbol(Some("padding_rows".into()));
+    full.value_mut(scores).set_dim(2, Dim::Symbolic(rows));
+    let mut bounded = full.clone();
+    lower_fixed_attention_prefix(&mut bounded, 8).unwrap();
+    for op in ["Where", "And", "LessOrEqual"] {
+        assert!(bounded.nodes().values().any(|n| n.op_type == op));
+    }
+    compare(full, bounded, &[1, 2], 2);
+    Ok(())
+}
+
+#[test]
+fn finite_negative_bias_cannot_prove_an_excluded_suffix() -> Result<()> {
+    let mut graph = with_peer(
+        false,
+        false,
+        Peer::Combined(Combine::Bias { hidden: -10000. }),
+        8,
+    )?;
+    let count = graph.num_nodes();
+    let err = lower_fixed_attention_prefix(&mut graph, 8).unwrap_err();
+    assert!(err.contains("finite or dynamic fills"), "{err}");
+    assert_eq!(graph.num_nodes(), count);
     graph.validate().unwrap();
     Ok(())
 }

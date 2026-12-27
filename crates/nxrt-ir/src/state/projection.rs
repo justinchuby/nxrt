@@ -9,7 +9,7 @@ use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
 pub(super) use hidden::Origins;
 pub(super) use score::{
     BroadcastTarget, CoordinateSource, Coordinates, ScoreRule, ScoreTerm, broadcast, coordinates,
-    per_key, same_chunk,
+    is_zero, per_key, restricted, same_chunk,
 };
 
 #[derive(Debug, Clone)]
