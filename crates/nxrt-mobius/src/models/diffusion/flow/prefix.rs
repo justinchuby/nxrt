@@ -34,13 +34,12 @@ impl JointAttention {
         let [q, k, v] = self.project(op, stream, x)?;
         let q = self.rotate(op, &q)?;
         let k = self.rotate(op, &k)?;
-        let width = self.heads as i64 * self.width;
         let tq = slice_axis(op, &q, 0, split, 2)?;
         let tk = slice_axis(op, &k, 0, split, 2)?;
         let tv = slice_axis(op, &v, 0, split, 2)?;
-        let text = Self::attend(op, &tq, &tk, &tv, Some(true), width)?;
+        let text = self.attend(op, &tq, &tk, &tv, Some(true))?;
         let iq = slice_axis(op, &q, split, i64::MAX, 2)?;
-        let image = Self::attend(op, &iq, &k, &v, None, width)?;
+        let image = self.attend(op, &iq, &k, &v, None)?;
         op.onnx(
             "Concat",
             &[(&text).into(), (&image).into()],

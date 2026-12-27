@@ -90,38 +90,8 @@ pub(super) fn packed_checkpoint(guided: bool, kind: PackedImageModel) -> TempDir
             pair("x_embedder", &[16, 16], true);
             pair("transformer_blocks.0.norm1.linear", &[96, 16], true);
             pair("transformer_blocks.0.norm1_context.linear", &[96, 16], true);
-            pair("transformer_blocks.0.attn.norm_q", &[8], false);
-            pair("transformer_blocks.0.attn.norm_k", &[8], false);
-            pair("transformer_blocks.0.attn.to_q", &[16, 16], true);
-            pair("transformer_blocks.0.attn.to_k", &[16, 16], true);
-            pair("transformer_blocks.0.attn.to_v", &[16, 16], true);
-            pair("transformer_blocks.0.attn.to_out.0", &[16, 16], true);
-            pair("transformer_blocks.0.attn.norm_added_q", &[8], false);
-            pair("transformer_blocks.0.attn.norm_added_k", &[8], false);
-            pair("transformer_blocks.0.attn.add_q_proj", &[16, 16], true);
-            pair("transformer_blocks.0.attn.add_k_proj", &[16, 16], true);
-            pair("transformer_blocks.0.attn.add_v_proj", &[16, 16], true);
-            pair("transformer_blocks.0.attn.to_add_out", &[16, 16], true);
-            pair("transformer_blocks.0.ff.net.0.proj", &[expanded, 16], true);
-            pair("transformer_blocks.0.ff.net.2", &[16, 64], true);
-            pair(
-                "transformer_blocks.0.ff_context.net.0.proj",
-                &[expanded, 16],
-                true,
-            );
-            pair("transformer_blocks.0.ff_context.net.2", &[16, 64], true);
             pair("single_transformer_blocks.0.norm.linear", &[48, 16], true);
-            pair(
-                "single_transformer_blocks.0.proj_mlp",
-                &[expanded, 16],
-                true,
-            );
-            pair("single_transformer_blocks.0.proj_out", &[16, 80], true);
-            pair("single_transformer_blocks.0.attn.norm_q", &[8], false);
-            pair("single_transformer_blocks.0.attn.norm_k", &[8], false);
-            pair("single_transformer_blocks.0.attn.to_q", &[16, 16], true);
-            pair("single_transformer_blocks.0.attn.to_k", &[16, 16], true);
-            pair("single_transformer_blocks.0.attn.to_v", &[16, 16], true);
+            packed_blocks(pair, 0, expanded);
             pair("norm_out.linear", &[32, 16], true);
             pair("proj_out", &[16, 16], true);
         },
@@ -332,4 +302,38 @@ fn qwen_checkpoint(prefix: bool) -> TempDir {
         },
     );
     root
+}
+
+pub(super) fn packed_blocks(
+    pair: &mut dyn FnMut(&str, &[usize], bool),
+    index: usize,
+    expanded: usize,
+) {
+    let n = format!("transformer_blocks.{index}");
+    for name in [n.clone(), format!("single_{n}")] {
+        for k in ["norm_q", "norm_k"] {
+            pair(&format!("{name}.attn.{k}"), &[8], false);
+        }
+        for k in ["to_q", "to_k", "to_v"] {
+            pair(&format!("{name}.attn.{k}"), &[16, 16], true);
+        }
+    }
+    for k in ["norm_added_q", "norm_added_k"] {
+        pair(&format!("{n}.attn.{k}"), &[8], false);
+    }
+    for k in [
+        "to_out.0",
+        "add_q_proj",
+        "add_k_proj",
+        "add_v_proj",
+        "to_add_out",
+    ] {
+        pair(&format!("{n}.attn.{k}"), &[16, 16], true);
+    }
+    for ff in ["ff", "ff_context"] {
+        pair(&format!("{n}.{ff}.net.0.proj"), &[expanded, 16], true);
+        pair(&format!("{n}.{ff}.net.2"), &[16, 64], true);
+    }
+    pair(&format!("single_{n}.proj_mlp"), &[expanded, 16], true);
+    pair(&format!("single_{n}.proj_out"), &[16, 80], true);
 }

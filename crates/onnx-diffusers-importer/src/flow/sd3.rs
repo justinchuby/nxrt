@@ -114,7 +114,7 @@ pub fn import_sd3(
                     true,
                     d,
                     4 * d,
-                    6,
+                    |k, chunks| linear(k, d, chunks * d),
                     stream("attn", true)?,
                 )?))
             };
@@ -124,7 +124,7 @@ pub fn import_sd3(
                     false,
                     d,
                     4 * d,
-                    if extra { 9 } else { 6 },
+                    |k, chunks| linear(k, d, if extra { 9 * d } else { chunks * d }),
                     stream("attn", false)?,
                 )?,
                 caption,

@@ -1272,4 +1272,5 @@ pub(super) fn distinct_weights(key: &str, n: usize) -> Vec<f32> {
 }
 
 mod aura;
+mod chroma;
 mod flux2;

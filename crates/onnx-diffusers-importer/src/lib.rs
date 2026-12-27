@@ -147,6 +147,7 @@ pub use nxrt_mobius::state::PhiloxSeed;
 pub use workflow::{NoiseInput, TokenPipelineOptions, import_diffusers, import_token_pipeline};
 mod flow;
 pub use flow::aura::import_auraflow;
+pub use flow::chroma::import_chroma;
 pub use flow::{FlowGeometry, PackedImageModel, flux2::import_flux2, sd3::import_sd3};
 mod checker;
 
