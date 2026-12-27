@@ -1438,6 +1438,12 @@ The resulting `pixel_values_videos` are in frame order. Call `clip_grid`
 with the `frame_grid_thw` rows to validate and combine them into one
 `[frames, H, W]` grid for the vision input planner. This path does not stack
 multiple frames into one temporal patch.
+On a lossless 19-frame FFV1 clip, the released video recipe sampled the
+same eight frame indices as Transformers 5.27.1 and matched its
+`[8, 22, 38]` grid and all 5,136,384 Float32 patch values byte-for-byte.
+The reference processor took the original RGB frames; Native decoded
+the encoded clip with FFmpeg 9.1. This compares video preprocessing,
+not the vision tower or video-conditioned generation.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from
