@@ -47,8 +47,8 @@ mod region;
 pub use region::{StateDecline, StateProgram, StateSelection};
 mod publication;
 pub use publication::{
-    StateConflict, StateHandle, StateVersion, VersionPin, WriteCancellation, WriteOutcome,
-    WriteReceipt, WriteTicket,
+    ForkPoint, StateConflict, StateHandle, StateVersion, VersionPin, WriteCancellation,
+    WriteOutcome, WriteReceipt, WriteTicket,
 };
 
 use crate::{HostTensorRef, InferenceSession, Result, SessionBuilder, SessionError, Tensor};

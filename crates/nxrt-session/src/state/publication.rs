@@ -14,6 +14,10 @@ pub enum StateConflict {
     #[error("the state belongs to another lineage or generation, bind a version from this handle")]
     Foreign,
     #[error(
+        "the selected snapshot belongs to another branch, use a committed pin from this fork point’s direct child"
+    )]
+    WrongBranch,
+    #[error(
         "expected state epoch {expected}, found {actual}, reread the committed bundle before retrying"
     )]
     Stale { expected: u64, actual: u64 },
@@ -70,6 +74,21 @@ impl StateVersion {
     }
 }
 
+/// Proof of one direct fork. Retains only lineage identities and the
+/// parent epoch. It cannot keep old payloads or coordinators alive.
+#[derive(Clone, Debug)]
+pub struct ForkPoint {
+    parent: StateVersion,
+    child: Arc<()>,
+}
+
+impl ForkPoint {
+    /// Reserve this exact parent version when the winner is known.
+    pub fn parent(&self) -> &StateVersion {
+        &self.parent
+    }
+}
+
 /// An explicit, repeatable read, including after reset or executor destruction.
 pub struct VersionPin<T> {
     version: StateVersion,
@@ -114,7 +133,18 @@ impl<T> VersionPin<T> {
 
     /// Start an independent lineage at epoch zero without copying the payload.
     pub fn fork(&self) -> StateHandle<T> {
-        StateHandle::from_shared(self.value.clone())
+        StateHandle::from_shared(self.value.clone(), Arc::new(()))
+    }
+
+    /// Like [Self::fork], with the option to publish a complete child
+    /// snapshot back to this exact parent version via [WriteTicket::promote].
+    pub fn fork_for_promotion(&self) -> (StateHandle<T>, ForkPoint) {
+        let point = ForkPoint {
+            parent: self.version.clone(),
+            child: Arc::new(()),
+        };
+        let child = StateHandle::from_shared(self.value.clone(), point.child.clone());
+        (child, point)
     }
 }
 
@@ -181,14 +211,11 @@ impl<T> Clone for StateHandle<T> {
 
 impl<T> StateHandle<T> {
     pub fn new(initial: T) -> Self {
-        Self::from_shared(Arc::new(initial))
+        Self::from_shared(Arc::new(initial), Arc::new(()))
     }
 
-    fn from_shared(value: Arc<T>) -> Self {
-        let version = StateVersion {
-            lineage: Arc::new(()),
-            epoch: 0,
-        };
+    fn from_shared(value: Arc<T>, lineage: Arc<()>) -> Self {
+        let version = StateVersion { lineage, epoch: 0 };
         Self(Arc::new(Mutex::new(Head {
             current: Some(VersionPin { version, value }),
             writer: None,
@@ -380,6 +407,21 @@ impl<T> WriteTicket<T> {
     /// Return exactly this commit even if a sibling immediately advances the head.
     pub fn publish_pinned(self, candidate: T) -> Result<VersionPin<T>, StateConflict> {
         self.commit(Arc::new(candidate))
+    }
+
+    /// Publish a pinned child outcome as a fresh parent epoch, sharing
+    /// its immutable backing. The child may have advanced since the cut.
+    /// A nested choice must be promoted one direct edge at a time.
+    pub fn promote(
+        self,
+        point: &ForkPoint,
+        selected: &VersionPin<T>,
+    ) -> Result<VersionPin<T>, StateConflict> {
+        point.parent.check(self.base.version())?;
+        if !Arc::ptr_eq(&point.child, &selected.version.lineage) {
+            return Err(StateConflict::WrongBranch);
+        }
+        self.commit(selected.value.clone())
     }
 
     /// Restore exact data from this lineage at a fresh epoch.

@@ -8,9 +8,9 @@ use nxrt_metadata::{BranchAccess, SlotInitializer, WorkflowView};
 use nxrt_session::{
     SessionOutput, Tensor,
     state::{
-        BoundInvocation, InvocationSession, InvocationType, PendingKvChunk, SharedStateInput,
-        SlotBinding, SlotTrajectory, StateHandle, StateInputs, StateSlots, StateValue,
-        StateVersion, VersionPin, WriteCancellation,
+        BoundInvocation, ForkPoint, InvocationSession, InvocationType, PendingKvChunk,
+        SharedStateInput, SlotBinding, SlotTrajectory, StateHandle, StateInputs, StateSlots,
+        StateValue, StateVersion, VersionPin, WriteCancellation,
     },
 };
 use std::{
@@ -98,6 +98,24 @@ impl ManagedState {
         Ok(self.head.reserve(expected)?.restore(&snapshot.pin)?)
     }
 
+    /// Publish one complete child snapshot if this parent still matches
+    /// its fork point. No component can select a different boundary.
+    pub fn promote(
+        &self,
+        point: &ForkPoint,
+        selected: &ManagedSnapshot,
+    ) -> Result<ManagedSnapshot> {
+        self.policy.require_branch()?;
+        let pin = self
+            .head
+            .reserve(point.parent())?
+            .promote(point, &selected.pin)?;
+        Ok(ManagedSnapshot {
+            policy: self.policy.clone(),
+            pin,
+        })
+    }
+
     pub fn fork(&self) -> Result<Self> {
         self.snapshot()?.fork()
     }
@@ -113,6 +131,19 @@ pub struct ManagedSnapshot {
 impl ManagedSnapshot {
     pub fn version(&self) -> &StateVersion {
         self.pin.version()
+    }
+
+    /// Keep the direct parent identity for a later [ManagedState::promote].
+    pub fn fork_for_promotion(&self) -> Result<(ManagedState, ForkPoint)> {
+        self.policy.require_branch()?;
+        let (head, point) = self.pin.fork_for_promotion();
+        Ok((
+            ManagedState {
+                policy: self.policy.clone(),
+                head,
+            },
+            point,
+        ))
     }
 
     pub fn fork(&self) -> Result<ManagedState> {
