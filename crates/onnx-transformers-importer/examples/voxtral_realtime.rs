@@ -3,6 +3,7 @@ use half::bf16;
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_metadata::{DecoderStateGroup, ShapeRecurrence};
+use nxrt_model_io::tokenizer::TekkenDecoder;
 use nxrt_preprocess::audio::{
     AnalysisFrameCount, AnalysisWindow, AudioDecodeLimits, CenterPadding, LogMelConfig,
     LogMelExtractor, MelLogarithm, SpectrumProjection, WindowFunction, WindowSampling,
@@ -113,11 +114,30 @@ impl Stage {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [checkpoint, clip] = args.as_slice() else {
-        anyhow::bail!("usage: voxtral_realtime CHECKPOINT_DIRECTORY AUDIO_FILE");
+    let (checkpoint, clip, text) = match args.as_slice() {
+        [checkpoint, clip] => (checkpoint, clip, false),
+        [checkpoint, clip, flag] if flag == "--text" => (checkpoint, clip, true),
+        _ => anyhow::bail!("usage: voxtral_realtime CHECKPOINT_DIRECTORY AUDIO_FILE [--text]"),
     };
     let root = Path::new(checkpoint);
     let profile = import_voxtral_realtime_input_profile(root)?;
+    let tokenizer = if text {
+        let path = root.join("tekken.json");
+        let mut bytes = Vec::new();
+        let limit = 32 * 1024 * 1024;
+        File::open(&path)
+            .with_context(|| format!("open {}; supply the original Tekken asset", path.display()))?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("read {}; check checkpoint access", path.display()))?;
+        ensure!(
+            bytes.len() as u64 <= limit,
+            "Tekken asset exceeds 32 MiB; supply the original v7 tokenizer"
+        );
+        Some(TekkenDecoder::from_json_bytes(&bytes)?)
+    } else {
+        None
+    };
     let mut bytes = Vec::new();
     let limit = 8 * 1024 * 1024;
     File::open(clip)
@@ -274,7 +294,11 @@ fn run() -> Result<()> {
         tokens.clear();
         tokens.push(token);
     }
-    println!("{}", serde_json::to_string(&generated)?);
+    if let Some(tokenizer) = tokenizer {
+        println!("{}", tokenizer.decode(&generated)?);
+    } else {
+        println!("{}", serde_json::to_string(&generated)?);
+    }
     Ok(())
 }
 
