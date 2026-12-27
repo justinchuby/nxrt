@@ -209,14 +209,16 @@ done
 
 The [ONNX feedback discussion draft](onnx-feedback.md) gives a terminal-state
 counterexample, an opset-29 recovery graph and a reproducible comparison
-of 16 models and 133 Native CPU datasets. The draft identifies limitations
+of 17 models and 138 Native CPU datasets. The draft identifies limitations
 of the ONNX reference evaluator for empty scans and padded recurrent inputs.
 The [RNG example](onnx-rng.md) isolates the effects of changing draw boundaries.
 
 For KV specifically, run the [example and vector generator](../../architecture/STATE_OPERATORS.md#reproduce-the-checks).
 Each KV directory contains a model and five datasets ordered by graph input
-and output. Both growing-cache models use the same inputs. Expected outputs
-come from a separate FP64 softmax reference rounded to FP32. All five models,
+and output. The direct control and single-reader projection use the same
+inputs. The [two-reader projection](onnx-feedback.md#two-readers-of-one-successor)
+adds per-lane lengths. Expected outputs come from a separate FP64 softmax
+reference rounded to FP32. All six models,
 including [contiguous](../../architecture/STATE_OPERATORS.md#linear-and-circular-kv-snapshots) and
 [noncontiguous writes](../../architecture/STATE_OPERATORS.md#noncontiguous-kv-rows),
 run with the stock ONNX reference evaluator. Shape checks

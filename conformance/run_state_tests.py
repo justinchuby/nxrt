@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CASES = {
     "kv_portable": 5,
     "kv_direct": 5,
+    "kv_readers": 5,
     "kv_linear": 5,
     "kv_circular": 5,
     "kv_positions": 5,

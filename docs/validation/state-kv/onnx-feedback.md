@@ -103,6 +103,7 @@ rejection run separately in Rust.
 |Graph|Datasets|Reference and check|
 |---|---:|---|
 |KV portable and direct Attention|10|[Independent softmax](../../../scripts/verify_state_kv.py), five successive calls per graph from empty past through length 64|
+|KV with two readers|5|One unrestricted read and one causal two-key window with independent per-lane lengths. Both consume the same successor.|
 |Linear and circular KV|10|[Fixed banks](../../architecture/STATE_OPERATORS.md#linear-and-circular-kv-snapshots), per-row offsets, overwrite, wrap, unequal lengths, chronological masks and exact physical outputs|
 |Noncontiguous KV|5|[Whole-row assignments](../../architecture/STATE_OPERATORS.md#noncontiguous-kv-rows) with negative positions, permutations, unequal K/V widths and exact physical outputs|
 |Philox|3|[Known blocks](../../../scripts/verify_state_rng.py), including counter wraparound|
@@ -114,9 +115,9 @@ rejection run separately in Rust.
 |RNN, GRU and LSTM|15|[NumPy gate equations](../../../scripts/verify_state_stream.py), unequal lengths, reordered lanes, reset and inactive carries|
 |Window with Drop or ZeroPad|22|Absolute slices of the original signal, split and whole pushes, repeated flush and invalid checkpoints|
 
-All 133 datasets passed on Native CPU with ORT unavailable, using Python
+All 138 datasets passed on Native CPU with ORT unavailable, using Python
 3.12, ONNX 1.24.0 and NumPy 2.5.5 on macOS arm64. Stock ONNX
-ReferenceEvaluator exercises all 16 standard graphs with the limitations
+ReferenceEvaluator exercises all 17 standard graphs with the limitations
 below. The recovery check clears exported output
 types and intermediate annotations before strict shape inference. It then
 compares each inferred output type and shape to the declaration.
@@ -136,6 +137,33 @@ computed matrices and trajectory comparisons use absolute and relative
 tolerances of 2e−5. Normal samples use 2e−6. These are small FP32 correctness
 checks. They do not establish a GPU speedup, general reduced-precision
 equivalence or direct support for these models in other runtimes.
+
+### Two readers of one successor
+
+The [Mobius example](../../../crates/nxrt-mobius/examples/state_kv.rs)
+appends once. Only the local reader receives `valid`. Its last query
+aligns with key `valid[b] - 1` in lane `b`. Each query sees at most
+that query's aligned key and its predecessor. Empty rows produce zeros.
+
+```text
+past, chunk → KVAppend → next ──┬── full read
+                                ├── local read ← valid[B]
+                                └── next call
+```
+
+The two lanes grow through 1, 4, 16, 17 and 64 stored rows. The local
+lengths are [0,1], [4,3], [13,16], [17,0] and [48,63]. Lane 1 hides
+all 17 rows on call four. On call five its first query can see rows
+15 and 16 (zero-based). Discarding the suffix would lose that history.
+The oracle slices chronological rows and computes both softmaxes in FP64.
+It also compares every returned K/V row exactly.
+
+The tensor graph uses two Concats and two standard Attention nodes.
+Only the second Attention receives `nonpad_kv_seqlen` at input 6
+(zero-based). No dense mask is supplied. This case needs no new ONNX
+operator. A binding can describe the full K/V feedback pair. The local
+visibility limit belongs to that read and conveys no permission to
+truncate or recycle storage.
 
 ### Stream checkpoints across calls
 
@@ -176,14 +204,14 @@ python conformance/run_state_ort.py target/state-conformance/backend
 ```
 
 On macOS arm64, the default ORT 1.32.0 CPU session rejected all
-16 unchanged standard opset 29 graphs at load time. Its diagnostic
+17 unchanged standard opset 29 graphs at load time. Its diagnostic
 reported support through opset 28. The [independent replay](../../../conformance/run_state_ort.py)
 uses the ONNX version converter on in-memory graphs and the original
 serialized tensors. The same output checks apply to both runners.
 
 |Route to ORT CPU|Datasets passed|What this checks|
 |---|---:|---|
-|ONNX converter alone|105|Five KV graphs, raw and tensor Philox, the five Loop cases including both empty scans, selection at all tested cuts, three recurrent cells and two window policies|
+|ONNX converter alone|110|Six KV graphs, raw and tensor Philox, the five Loop cases including both empty scans, selection at all tested cuts, three recurrent cells and two window policies|
 |Expand the recovery fixture, then convert|28|Two verification cases and 26 one-step continuations including the distinguishing query|
 
 Direct conversion of the recovery graphs rejects dilation 2. The example
@@ -203,7 +231,7 @@ width two and value width three. ORT reported a full 80-byte key copy
 and a 120-byte value copy on each of the ten TensorScatter calls. These ORT
 diagnostics do not cover ScatterElements. Native copy costs require separate measurement.
 
-All 133 converted datasets passed. This demonstrates a decomposition for
+All 138 converted datasets passed. This demonstrates a decomposition for
 these fixed examples. Native receives the original opset 29 graphs with
 ORT disabled. No conversion happens
 in production or during the default conformance check.
