@@ -35,7 +35,8 @@ pub use encoder::{
     ImportedOvis25VisionEncoder, Ovis25VisionEncoderInputs, import_ovis25_vision_encoder_checkpoint,
 };
 pub use positions::{
-    ImportedOvis25Positions, Ovis25PositionInputs, import_ovis25_positions_checkpoint,
+    ImportedOvis25PositionTaps, ImportedOvis25Positions, Ovis25PositionInputs, Ovis25PositionTaps,
+    import_ovis25_position_taps_checkpoint, import_ovis25_positions_checkpoint,
 };
 pub use text::{ImportedOvis25Text, import_ovis25_text_checkpoint};
 pub use tokenizer::import_ovis25_visual_tokenizer_checkpoint;
