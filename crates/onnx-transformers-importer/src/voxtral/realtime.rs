@@ -15,9 +15,13 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 mod encoder;
+mod padding;
 mod text;
 pub use encoder::{
     import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
+};
+pub use padding::{
+    VoxtralRealtimeOfflinePlan, VoxtralRealtimePadding, import_voxtral_realtime_padding,
 };
 pub use text::import_voxtral_realtime_text_checkpoint;
 
