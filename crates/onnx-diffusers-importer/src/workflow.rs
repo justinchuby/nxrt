@@ -24,6 +24,8 @@ pub enum NoiseInput {
     Supplied,
     /// One video clip. Batch is the frame count. Interpolate independent noise endpoints.
     FrameWalk,
+    /// Frame walk with first-frame self-attention within each independent CFG group.
+    AnchoredFrameWalk,
     /// Supplied noise and a clean, scaled NCHW source_latent in scheduler space.
     Edit { strength: f64 },
     /// FP32 source_image in [0,1] and supplied noise. Use the VAE posterior mode.
@@ -269,12 +271,27 @@ fn assemble(
     } else {
         (spatial, latent.to_vec(), None)
     };
-    if matches!(o.noise, NoiseInput::FrameWalk) {
+    if matches!(
+        o.noise,
+        NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk
+    ) {
         ensure!(
             (2..=4096).contains(&b),
             "FrameWalk batch must contain 2 to 4096 frames"
         );
     }
+    let frame_layout = if matches!(o.noise, NoiseInput::AnchoredFrameWalk) {
+        ensure!(
+            !flow,
+            "first-frame attention requires an SD or SDXL UNet. Use FrameWalk for joint flow transformers"
+        );
+        Some([
+            (if guided { 2usize } else { 1usize }).try_into()?,
+            b.try_into()?,
+        ])
+    } else {
+        None
+    };
     let assets = with_assets.then(|| i.tokenizers(&o)).transpose()?;
     let mut schedule = i.schedule(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
     let edit = match o.noise {
@@ -293,7 +310,13 @@ fn assemble(
     } else {
         Stage::learned(
             "unet",
-            i.import_unet(None, o.weight_limits, limits, admission.clone())?,
+            i.unet_with_layout(
+                None,
+                o.weight_limits,
+                limits,
+                admission.clone(),
+                frame_layout,
+            )?,
         )?
     };
     let (decoder, encoder) = i.autoencoder(
@@ -468,7 +491,7 @@ fn assemble(
         NoiseInput::Supplied | NoiseInput::Edit { .. } | NoiseInput::ImageEdit { .. } => {
             workflow.application_input("noise", "noise", contract("float32", &latent)?)
         }
-        NoiseInput::FrameWalk => {
+        NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk => {
             let endpoint = [1, c, h, w];
             let angles = (0..b)
                 .map(|frame| {

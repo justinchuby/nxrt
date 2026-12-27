@@ -177,6 +177,13 @@ inputs. Read `image` as [frames,3,height,width] at an application-selected
 frame rate. This is an image model animation technique. It adds no temporal
 attention, optical flow or container encoding.
 
+For SD and SDXL, `NoiseInput::AnchoredFrameWalk` uses the same input and
+output layout. At each UNet self-attention layer, all frame queries attend
+to keys and values from the first frame of their own guidance group. Text
+cross-attention remains per frame. The first frame therefore influences
+later frames, and changing the last endpoint cannot affect the first frame.
+The joint FLUX transformer requires the ordinary frame walk.
+
 ## Dance Diffusion music and sound
 
 Call `inspect_dance_diffusion(root, limits)` on a local

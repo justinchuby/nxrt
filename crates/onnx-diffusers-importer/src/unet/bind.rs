@@ -25,6 +25,7 @@ impl Bindings<'_, Config> {
             })
         };
         Ok(ContextBlock {
+            frame_layout: self.config.frame_layout,
             heads: heads.try_into()?,
             norms: [norm(1)?, norm(2)?, norm(3)?],
             spatial: attention(1, c)?,

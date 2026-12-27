@@ -1049,3 +1049,43 @@ fn rgb_edit_matches_diffusers_posterior_mode() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn anchored_walk_only_uses_first_frame_as_reference() -> Result<()> {
+    let root = snapshot(false);
+    let mut options = media_options(NoiseInput::AnchoredFrameWalk, 2, 2);
+    options.guidance_scale = Some(2.);
+    let model = import_token_pipeline(root.path(), Arc::new(Admission), options)?;
+    let mut engine = package(root.path(), model)?;
+    let render = |engine: &mut Engine, first: &[f32], last: &[f32]| -> Result<Vec<f32>> {
+        let req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "input_ids",
+            Tensor::from_slice_i64(&[1, 2, 2, 1, 2, 2, 1, 7, 2, 1, 7, 2], &[4, 3])?,
+        )
+        .with_input("start_noise", Tensor::from_slice_f32(first, &[1, 4, 3, 5])?)
+        .with_input("end_noise", Tensor::from_slice_f32(last, &[1, 4, 3, 5])?);
+        Ok(engine
+            .run_pipeline_outputs(req)?
+            .aggregate("image")
+            .unwrap()
+            .to_vec_f32()?)
+    };
+    let a = data(60);
+    let b: Vec<_> = a.iter().map(|x| -x).collect();
+    let ab = render(&mut engine, &a, &b)?;
+    let aa = render(&mut engine, &a, &a)?;
+    let bb = render(&mut engine, &b, &b)?;
+    assert_eq!(ab.len(), 360);
+    assert_eq!(ab[..180], aa[..180]);
+    assert!(
+        ab[180..]
+            .iter()
+            .zip(&bb[180..])
+            .any(|(x, y)| (x - y).abs() > 1e-6)
+    );
+    Ok(())
+}
