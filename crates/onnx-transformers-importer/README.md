@@ -1268,6 +1268,9 @@ standalone `Ovis2_5VisionModel` from prepared Float32 patches through
 Windowed blocks use frame-local windows without
 changing processor row order. The visual tokenizer
 and language model are not part of this graph.
+`import_ovis25_transformers_vision_checkpoint` uses the same tower math
+for the published Transformers parent layout (`vision_config`), binding
+the publisher's original `visual_tokenizer.vit.vision_model.*` weights.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from

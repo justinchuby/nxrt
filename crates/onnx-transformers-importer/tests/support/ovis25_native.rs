@@ -699,6 +699,75 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
     assert_eq!(actual.len(), 1);
     assert_eq!(actual[0].shape, [4, 4]);
     assert_eq!(actual[0].as_bytes(), reference[0].as_bytes());
+    let published = tempfile::tempdir().unwrap();
+    let mut vision_config = bare_config.clone();
+    vision_config["rope_parameters"]["rope_type"] = json!("default");
+    let published_config = json!({
+        "model_type": "ovis2_5", "architectures": ["Ovis2_5ForConditionalGeneration"],
+        "vision_config": vision_config,
+    });
+    let mut published_tensors = bare_tensors
+        .iter()
+        .map(|tensor| {
+            let name = if tensor.name.starts_with("layers.") {
+                format!("visual_tokenizer.vit.vision_model.encoder.{}", tensor.name)
+            } else {
+                format!("visual_tokenizer.vit.vision_model.{}", tensor.name)
+            };
+            SourceTensor {
+                name,
+                shape: tensor.shape.clone(),
+                bytes: tensor.bytes.clone(),
+                dtype: tensor.dtype,
+            }
+        })
+        .collect::<Vec<_>>();
+    published_tensors.push(SourceTensor {
+        name: "llm.model.extra".into(),
+        shape: vec![1],
+        bytes: vec![0; 2],
+        dtype: "BF16",
+    });
+    write_checkpoint(
+        published.path(),
+        &published_config,
+        &published_tensors,
+        false,
+    );
+    let parent = onnx_transformers_importer::import_ovis25_transformers_vision_checkpoint(
+        published.path(),
+        admission.clone(),
+        options,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(
+        parent
+            .weights
+            .named_initializer("llm.model.extra")
+            .is_none()
+    );
+    let bound = parent
+        .weights
+        .named_initializer(
+            "visual_tokenizer.vit.vision_model.encoder.layers.0.self_attn.q_proj.weight",
+        )
+        .unwrap();
+    assert!(
+        parent
+            .weights
+            .external_mmap_provenance(bound.weight())
+            .is_some()
+    );
+    let parent = session(parent.graph, parent.weights, "none")
+        .run(&[
+            ("pixel_values", &pixels),
+            ("interp_indices", &indices),
+            ("interp_weights", &weights),
+            ("position_yx", &coordinates),
+            ("frame_ids", &frames),
+        ])
+        .unwrap();
+    assert_eq!(parent[0].as_bytes(), actual[0].as_bytes());
     let windowed = tempfile::tempdir().unwrap();
     let mut window_config = bare_config.clone();
     window_config["window_size"] = json!(1);
