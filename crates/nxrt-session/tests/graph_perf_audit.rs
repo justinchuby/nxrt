@@ -353,6 +353,7 @@ fn graph_partition_performance_audit() {
                     .map(|nodes| EpContextPartition {
                         source: "audit",
                         ep_sdk_version: "",
+                        hardware_architecture: "",
                         partition_name: "",
                         main_context: true,
                         blob: &[],

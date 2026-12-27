@@ -161,6 +161,7 @@ pub fn dump_session_ep_context(
         .map(|o| EpContextPartition {
             source: &o.source,
             ep_sdk_version: &o.ctx.ep_version,
+            hardware_architecture: &o.ctx.device_fingerprint,
             partition_name: &o.partition_name,
             // The session emits primaries; multi-graph `main_context=0`
             // referencing is an EP-packing concern handled on the load side.

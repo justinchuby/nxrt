@@ -56,6 +56,7 @@ fn embed_dump_replaces_subgraph_and_round_trips() {
     let part = EpContextPartition {
         source: "VendorEP",
         ep_sdk_version: "9.9.9",
+        hardware_architecture: "",
         partition_name: "part0",
         main_context: true,
         blob: &payload,
@@ -111,6 +112,7 @@ fn external_dump_writes_sidecar_and_round_trips() {
     let part = EpContextPartition {
         source: "Vendor/EP",
         ep_sdk_version: "",
+        hardware_architecture: "",
         partition_name: "p1",
         main_context: true,
         blob: &payload,
@@ -162,6 +164,7 @@ fn uncovered_required_artifact_prevents_model_and_sidecar_writes() {
             &[EpContextPartition {
                 source: "TestEP",
                 ep_sdk_version: "",
+                hardware_architecture: "",
                 partition_name: "test",
                 main_context: true,
                 blob: &payload,
@@ -219,6 +222,7 @@ fn multiple_partitions_each_become_one_node() {
         EpContextPartition {
             source: "EpA",
             ep_sdk_version: "1",
+            hardware_architecture: "",
             partition_name: "p0",
             main_context: true,
             blob: b0,
@@ -227,6 +231,7 @@ fn multiple_partitions_each_become_one_node() {
         EpContextPartition {
             source: "EpB",
             ep_sdk_version: "2",
+            hardware_architecture: "",
             partition_name: "p1",
             main_context: true,
             blob: b1,
@@ -288,6 +293,7 @@ fn multiple_partition_boundaries_keep_documented_order_and_attributes() {
         EpContextPartition {
             source: "EpA",
             ep_sdk_version: "1.2",
+            hardware_architecture: "",
             partition_name: "alpha",
             main_context: true,
             blob: b"alpha-blob",
@@ -296,6 +302,7 @@ fn multiple_partition_boundaries_keep_documented_order_and_attributes() {
         EpContextPartition {
             source: "EpB",
             ep_sdk_version: "2.3",
+            hardware_architecture: "",
             partition_name: "beta",
             main_context: false,
             blob: b"beta-blob",
@@ -304,6 +311,7 @@ fn multiple_partition_boundaries_keep_documented_order_and_attributes() {
         EpContextPartition {
             source: "EpC",
             ep_sdk_version: "",
+            hardware_architecture: "",
             partition_name: "",
             main_context: true,
             blob: b"gamma-blob",
@@ -435,6 +443,7 @@ fn external_dump_colliding_sanitised_sources_do_not_alias() {
         EpContextPartition {
             source: "Vendor/EP",
             ep_sdk_version: "",
+            hardware_architecture: "",
             partition_name: "p1",
             main_context: true,
             blob: &b0,
@@ -443,6 +452,7 @@ fn external_dump_colliding_sanitised_sources_do_not_alias() {
         EpContextPartition {
             source: "Vendor_EP",
             ep_sdk_version: "",
+            hardware_architecture: "",
             partition_name: "p1",
             main_context: true,
             blob: &b1,
@@ -508,6 +518,7 @@ fn disabled_config_writes_nothing() {
     let part = EpContextPartition {
         source: "VendorEP",
         ep_sdk_version: "1.0",
+        hardware_architecture: "",
         partition_name: "p0",
         main_context: true,
         blob: &payload,
@@ -555,6 +566,7 @@ fn duplicate_primary_identity_round_trips_external() {
         EpContextPartition {
             source: "EpA",
             ep_sdk_version: "",
+            hardware_architecture: "",
             partition_name: "",
             main_context: true,
             blob: &b0,
@@ -563,6 +575,7 @@ fn duplicate_primary_identity_round_trips_external() {
         EpContextPartition {
             source: "EpA",
             ep_sdk_version: "",
+            hardware_architecture: "",
             partition_name: "",
             main_context: true,
             blob: &b1,
@@ -644,6 +657,7 @@ fn hostile_source_strings_sanitise_to_safe_bare_filename() {
     let part = EpContextPartition {
         source: "a/b\\c..d\0e",
         ep_sdk_version: "",
+        hardware_architecture: "",
         partition_name: "..",
         main_context: true,
         blob: &payload,

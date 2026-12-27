@@ -39,7 +39,7 @@ use nxrt_session::{
 struct MockCompiledEp {
     keys: Vec<String>,
     /// Bytes received by each `load_context` call, in order.
-    loaded: Mutex<Vec<Vec<u8>>>,
+    loaded: Mutex<Vec<EpContext>>,
     /// Compiled blob returned by `save_context` (the dump path).
     save_blob: Vec<u8>,
     /// SDK/toolchain version returned by `save_context`.
@@ -70,7 +70,12 @@ impl MockCompiledEp {
 
     /// Snapshot of the payloads restored so far.
     fn loaded(&self) -> Vec<Vec<u8>> {
-        self.loaded.lock().unwrap().clone()
+        self.loaded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|ctx| ctx.data.clone())
+            .collect()
     }
 }
 
@@ -151,7 +156,7 @@ impl ExecutionProvider for MockCompiledEp {
 
     fn load_context(&self, ctx: &EpContext) -> EpResult<()> {
         // Record the exact bytes we were asked to restore.
-        self.loaded.lock().unwrap().push(ctx.data.clone());
+        self.loaded.lock().unwrap().push(ctx.clone());
         Ok(())
     }
 }
@@ -312,6 +317,45 @@ fn unclaimed_source_surfaces_no_ep_for_context() {
     assert!(mock.loaded().is_empty(), "no context restored on failure");
 }
 
+#[test]
+fn conflicting_or_malformed_context_targets_fail_before_restore() {
+    for key in ["hardware_architecture", "ep_sdk_version"] {
+        for (main, target) in [
+            (1, s_attr("other")),
+            (0, s_attr("other")),
+            (1, Attribute::String(vec![0xff])),
+            (0, i_attr(42)),
+        ] {
+            let (mut g, x) = graph_with_input();
+            for (tag, primary, value) in
+                [("first", 1, s_attr("original")), ("second", main, target)]
+            {
+                add_epctx_node(
+                    &mut g,
+                    x,
+                    tag,
+                    vec![
+                        ("main_context", i_attr(primary)),
+                        ("source", s_attr("MOCK")),
+                        (
+                            "partition_name",
+                            s_attr(if main == 1 { tag } else { "part" }),
+                        ),
+                        ("ep_cache_context", embedded_blob_attr(b"packed")),
+                        (key, value),
+                    ],
+                );
+            }
+            let mock = MockCompiledEp::new();
+            let err = load_ep_context_nodes(&g, Path::new("."), &eps(&mock))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(key), "{err}");
+            assert!(mock.loaded().is_empty());
+        }
+    }
+}
+
 /// `main_context` dedup + reference resolution:
 /// * two primaries with an identical payload → the bytes are loaded once, and
 /// * a `main_context=0` reference resolves against its primary by
@@ -333,6 +377,7 @@ fn main_context_dedup_and_reference_resolution() {
             ("source", s_attr("MOCK")),
             ("partition_name", s_attr("p0")),
             ("ep_cache_context", embedded_blob_attr(&shared)),
+            ("hardware_architecture", s_attr("target")),
         ],
     );
     add_epctx_node(
@@ -345,6 +390,7 @@ fn main_context_dedup_and_reference_resolution() {
             ("source", s_attr("MOCK")),
             ("partition_name", s_attr("p1")),
             ("ep_cache_context", embedded_blob_attr(&shared)),
+            ("hardware_architecture", s_attr("target")),
         ],
     );
     // Reference (main_context=0) into primary "p1" — carries no payload.
@@ -567,6 +613,11 @@ fn dump_embed_round_trip_is_byte_exact() {
     // Consume the reloaded model — the mock records the restored bytes.
     let mock = MockCompiledEp::new();
     let placement = load_ep_context_nodes(&g2, &dir, &eps(&mock)).expect("consume");
+    {
+        let loaded = mock.loaded.lock().unwrap();
+        assert_eq!(loaded[0].ep_version, "7.7.7");
+        assert_eq!(loaded[0].device_fingerprint, "mock-device");
+    }
     assert_eq!(placement.handled.len(), 1);
     assert_eq!(
         mock.loaded(),
@@ -618,6 +669,11 @@ fn dump_external_round_trip_via_sidecar_bin() {
     let g2 = load_model(&out, &nxrt_loader::OnnxLoadLimits::default()).expect("reload ctx model");
     let mock = MockCompiledEp::new();
     let placement = load_ep_context_nodes(&g2, &dir, &eps(&mock)).expect("consume");
+    {
+        let loaded = mock.loaded.lock().unwrap();
+        assert_eq!(loaded[0].ep_version, "3.1.4");
+        assert_eq!(loaded[0].device_fingerprint, "mock-device");
+    }
     assert_eq!(placement.handled.len(), 1);
     assert_eq!(
         mock.loaded(),
