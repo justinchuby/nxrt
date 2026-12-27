@@ -342,12 +342,13 @@ fn prefixes(shared: bool) -> KvRowRegion {
 }
 
 fn paired_readers(shared: bool, customize: impl FnMut(&str, &mut Node)) -> KvRowRegion {
-    paired_bank(48, shared, customize)
+    paired_bank(48, shared, DataType::Bool, customize)
 }
 
 fn paired_bank(
     keys: usize,
     shared: bool,
+    dtype: DataType,
     mut customize: impl FnMut(&str, &mut Node),
 ) -> KvRowRegion {
     let mut g = Graph::new();
@@ -360,7 +361,7 @@ fn paired_bank(
     let [k, v] =
         ["k", "v"].map(|name| input(name, DataType::Float32, static_shape([1, 1, keys, 2])));
     let q = input("q", DataType::Float32, static_shape([1, 2, 2, 2]));
-    let keep = input("keep", DataType::Bool, static_shape([keys]));
+    let keep = input("keep", dtype, static_shape([keys]));
     let a = input("a", DataType::Int64, static_shape([1]));
     let b = if shared {
         a
@@ -702,7 +703,8 @@ fn check_prefixes(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resul
             let spans = if shared {
                 [32, 0, 2, 14, 12, 1, 2, 1, 16, 0, 16]
             } else {
-                [48, 3, 46, 0, 46, 1, 2, 1, 16, 1, 17]
+                // The two distant frontiers drop the middle page.
+                [48, 3, 30, 0, 30, 1, 2, 1, 16, 1, 17]
             };
             assert_eq!(stats["mask"].host_upload_bytes, spans.iter().sum::<u64>());
             assert_eq!(
@@ -776,6 +778,129 @@ fn an_interior_page_can_enter_and_leave_through_another_lane() -> anyhow::Result
     assert_eq!(run([middle, distant])?.kv_bytes, 0);
     assert_eq!(run([distant, distant])?.cleared_bytes, 256);
     assert_eq!(run([middle, distant])?.kv_bytes, 256);
+    assert_eq!(head.version()?, *pin.version());
+    Ok(())
+}
+
+#[test]
+fn compact_append_keeps_the_write_cut_and_reuses_only_the_parent_tail() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=34 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = head.pin()?;
+    let g = build_graph([Some(0); 2], [1.; 2], [None; 2], Scores::Plain)?;
+    let input = NativeKvInput {
+        input: g.inputs()[0],
+        capacity: 64.try_into()?,
+    };
+    let region = with_reader_lengths(
+        nxrt_ir::state::NativeStateGraph::new(g, &[input]).map_err(anyhow::Error::msg)?,
+    )?;
+    let layout = ReplicaLayout {
+        batch: 1,
+        queries: 1,
+        blocks: 2,
+        blocks_per_sequence: 2,
+    };
+    let mut reader =
+        store.compile_bound_rows(layout, region, InferenceSession::builder(), 4096, false)?;
+    for value in [35., 71.] {
+        let masks = [
+            ("a", KvRowMask::ValidLength(&1i64.to_le_bytes())),
+            ("b", KvRowMask::ValidLength(&35i64.to_le_bytes())),
+        ];
+        let rows = [
+            ("q", &[0.; 4][..]),
+            ("k", &[value, 1.]),
+            ("v", &[value, -value]),
+        ];
+        let (mut pending, writes) = reader.stage_chunks([(
+            reserve(&head),
+            [KvRowInputs {
+                rows: &rows,
+                masks: &masks,
+            }],
+        )])?;
+        let step = pending.pop().unwrap();
+        assert_eq!(
+            step.contexts()[0],
+            [[1., -1.].repeat(2), [value, -value].repeat(2)]
+        );
+        assert_eq!(head.version()?, *pin.version());
+        if value == 35. {
+            assert_eq!(writes.kv_bytes, (16 + 3) * 16);
+            drop(step);
+        } else {
+            assert_eq!(writes.kv_bytes, 16);
+            let accepted = step.publish_prefix(1.try_into()?)?;
+            assert_eq!(accepted.get().rows(), 35);
+            let exported = accepted.get().export()?;
+            assert_eq!(exported.layers[0].value[32], 17.);
+            assert_eq!(exported.layers[0].value[68], 71.);
+        }
+    }
+    assert_eq!(pin.get().rows(), 34);
+    Ok(())
+}
+
+#[test]
+fn two_columns_preserve_absolute_bias_across_a_gap_and_an_overflow() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=48 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = head.pin()?;
+    let layout = ReplicaLayout {
+        batch: 1,
+        queries: 2,
+        blocks: 2,
+        blocks_per_sequence: 2,
+    };
+    let mut bias = [0.; 48];
+    bias[0] = f32::NEG_INFINITY;
+    bias[46] = f32::NEG_INFINITY;
+    for bound in [false, true] {
+        let region = paired_bank(48, false, DataType::Float32, |_, _| {});
+        let builder = InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu);
+        let mut reader = if bound {
+            store.compile_bound_rows(layout, region, builder, 4096, false)?
+        } else {
+            store
+                .host_replica(layout, &HostTensorAllocator::standalone())?
+                .compile_rows(region, builder)?
+        };
+        let mut run = |a: i64, b: i64| {
+            let masks = [
+                ("keep", KvRowMask::Additive([1, 1, 1, 48], &bias)),
+                ("a", KvRowMask::ValidLength(&a.to_le_bytes())),
+                ("b", KvRowMask::ValidLength(&b.to_le_bytes())),
+            ];
+            reader.read(&[(
+                pin.get(),
+                KvRowInputs {
+                    rows: &[("q", &[0.; 8])],
+                    masks: &masks,
+                },
+            )])
+        };
+        let first = [2., -2., 2.5, -2.5].repeat(2);
+        let last = [46., -46., 48., -48.].repeat(2);
+        let (out, writes) = run(3, 48)?;
+        assert_eq!(writes.pages, 2);
+        assert_eq!(out.contexts[0], [first.clone(), last.clone()]);
+        // The first window now straddles a boundary. A third page cannot fit.
+        let err = run(18, 48).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("blocks_per_sequence"),
+            "{err:#}"
+        );
+        let (out, writes) = run(48, 3)?;
+        assert_eq!(writes.kv_bytes, 0);
+        assert_eq!(out.contexts[0], [last, first]);
+    }
     assert_eq!(head.version()?, *pin.version());
     Ok(())
 }
@@ -1115,10 +1240,10 @@ fn check_distant_windows(
         blocks: cols,
         blocks_per_sequence: cols,
     };
-    let region = paired_bank(length, false, |_, _| {});
-    // The table and explicit mask keep absolute offsets. Each two-query
-    // window can straddle at most two pages, regardless of separation.
-    let budget = 4 * 256 + cols * 4 + cols * 16 + 32 + 64 + 16;
+    let region = paired_bank(length, false, DataType::Bool, |_, _| {});
+    // Each window can straddle at most two pages. The projected table and
+    // shared Boolean mask only need four pages even at opposite ends.
+    let budget = 4 * 256 + 4 * 4 + 4 * 16 + 32 + 64 + 16;
     let builder = match plugin {
         Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
         None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
@@ -1150,6 +1275,13 @@ fn check_distant_windows(
         let (out, writes) = reader.read(&[(history, feeds)])?;
         if i == 0 {
             assert_eq!((writes.pages, writes.kv_bytes), (2, (16 + 15) * 16));
+            assert_eq!(writes.index_bytes, 16);
+            let mask = reader
+                .binding_transfers()
+                .find(|(name, _)| *name == "mask")
+                .unwrap()
+                .1;
+            assert_eq!(mask.host_upload_bytes, 64);
         } else if i == 1 {
             assert_eq!(writes.kv_bytes, 0);
         }

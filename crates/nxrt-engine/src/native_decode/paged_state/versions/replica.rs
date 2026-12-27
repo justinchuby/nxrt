@@ -14,7 +14,6 @@ use nxrt_session::{HostTensorAllocator, Tensor, state::StateConflict};
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
-    ops::Range,
     sync::{Arc, Mutex, Weak},
 };
 
@@ -66,29 +65,18 @@ pub struct ReplicaInput<'a> {
     // Only the pure append path has a pinned, unchanged parent prefix.
     append_base: Option<&'a PagedHistory>,
     queries: NonZeroUsize,
-    start: usize,
-    end: usize,
-    // Sorted local page intervals for a multi-reader projection. An
-    // empty slice requests every page, including on raw update views.
-    windows: &'a [Range<usize>],
+    // Raw update views bind the entire history. A reader supplies at
+    // least one span, including 0..0 for an empty projection.
+    spans: &'a [PageSpan],
 }
 
-impl ReplicaInput<'_> {
-    // Keep the table in logical order. Both placement and table emission
-    // use this same sweep so a gap stays padding even if another lane
-    // needs the corresponding source page.
-    fn projected(self, pages: &[PageId]) -> impl Iterator<Item = Option<PageId>> {
-        let mut windows = self.windows;
-        pages.iter().enumerate().map(move |(i, &page)| {
-            if self.windows.is_empty() {
-                return Some(page);
-            }
-            while windows.first().is_some_and(|w| w.end <= i) {
-                windows = &windows[1..];
-            }
-            windows.first().filter(|w| w.start <= i).map(|_| page)
-        })
-    }
+/// Page-aligned source and destination in units of keys. Only the last
+/// span in a lane may have a partial final page.
+#[derive(Clone, Copy)]
+struct PageSpan {
+    start: usize,
+    end: usize,
+    offset: usize,
 }
 
 impl PagedHistory {
@@ -98,9 +86,7 @@ impl PagedHistory {
             history: self,
             append_base: None,
             queries,
-            start: 0,
-            end: self.rows(),
-            windows: &[],
+            spans: &[],
         }
     }
 }
@@ -287,7 +273,7 @@ impl PagedReplica {
         let size = cache.page_table.page_size;
         let rows = index_rows(&store, cache, layout, inputs, indices)?;
         let placement = &mut self.placement;
-        placement.build(cache, &rows, inputs, layout, self.resident.as_deref())?;
+        placement.build(cache, &rows, layout, self.resident.as_deref())?;
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
         for (slot, update) in placement.updates(old.as_deref(), size) {
@@ -302,21 +288,18 @@ impl PagedReplica {
             writes.pages += usize::from(update.source.is_some());
         }
         let [table, mapping, past, cumulative] = &mut self.indices;
-        writes.index_bytes += update(
-            table,
-            placement.table(&rows, inputs, layout.blocks_per_sequence),
-        )?;
+        writes.index_bytes += update(table, placement.table(&rows))?;
         if matches!(indices, Indices::Full) {
-            let slots = rows.iter().flat_map(|row| row.slots()).map(|slot| {
+            let slots = rows.iter().flat_map(|span| span.row.slots()).map(|slot| {
                 let slot = slot as usize;
                 let page = (slot / size) as PageId;
                 (placement.local(page) * size + slot % size) as i32
             });
             writes.index_bytes += update(mapping, slots)?;
-            writes.index_bytes += update(past, rows.iter().map(|row| row.past_len()))?;
+            writes.index_bytes += update(past, rows.iter().map(|span| span.row.past_len()))?;
             // Layout validation bounds the total query count by INT32_MAX.
-            let ends = rows.iter().scan(0i32, |sum, row| {
-                *sum += row.context_len() - row.past_len();
+            let ends = rows.iter().scan(0i32, |sum, span| {
+                *sum += span.row.context_len() - span.row.past_len();
                 Some(*sum)
             });
             writes.index_bytes += update(cumulative, std::iter::once(0).chain(ends))?;
@@ -326,13 +309,21 @@ impl PagedReplica {
     }
 }
 
+// One borrow per contiguous run. Gaps require neither a page table
+// walk nor an intermediate list of page IDs.
+struct IndexSpan<'a> {
+    row: PagedIndexRow<'a>,
+    padding: usize,
+    tail: Option<TailCopy>,
+}
+
 fn index_rows<'a>(
     store: &PagedKvStore,
     cache: &'a PagedKvCache,
     layout: ReplicaLayout,
     inputs: &[ReplicaInput<'_>],
     indices: Indices,
-) -> Result<Vec<PagedIndexRow<'a>>> {
+) -> Result<Vec<IndexSpan<'a>>> {
     ensure!(
         inputs.len() == layout.batch,
         "replica expects {} sequences, got {}, select a matching layout",
@@ -347,30 +338,43 @@ fn index_rows<'a>(
         if !Arc::ptr_eq(&store.0, &history.store.0) {
             return Err(StateConflict::Foreign.into());
         }
-        let blocks = (input.start..input.end).len().div_ceil(size);
-        ensure!(
-            blocks <= layout.blocks_per_sequence,
-            "sequence {i} needs {} blocks, increase replica row width beyond {}",
-            blocks,
-            layout.blocks_per_sequence
-        );
         let query_len = input.queries.get();
         total = total
             .checked_add(query_len)
             .context("replica query count overflow, reduce the batch")?;
-        rows.push(PagedIndexRow::bind(
-            &cache.page_table,
-            PagedRequest {
-                seq: history.sequence,
-                // A read-only table has no write slots. In particular a
-                // query can observe an empty prefix of a nonempty bank.
-                query_len: match indices {
-                    Indices::Table => 0,
-                    Indices::Full => query_len,
-                },
+        let full = PageSpan {
+            start: 0,
+            end: history.rows(),
+            offset: 0,
+        };
+        let spans = if input.spans.is_empty() {
+            std::slice::from_ref(&full)
+        } else {
+            input.spans
+        };
+        let request = PagedRequest {
+            seq: history.sequence,
+            query_len: match indices {
+                Indices::Table => 0,
+                Indices::Full => query_len,
             },
-            Some(input.start..input.end),
-        )?);
+        };
+        for (j, span) in spans.iter().enumerate() {
+            let stop = span.offset / size + (span.end - span.start).div_ceil(size);
+            let next = spans
+                .get(j + 1)
+                .map_or(layout.blocks_per_sequence, |s| s.offset / size);
+            ensure!(
+                stop <= next,
+                "sequence {i} needs {stop} blocks, increase replica row width beyond {next}"
+            );
+            let row = PagedIndexRow::bind(&cache.page_table, request, Some(span.start..span.end))?;
+            rows.push(IndexSpan {
+                tail: TailCopy::visible(cache, input, *span, row.pages()),
+                row,
+                padding: next - stop,
+            });
+        }
     }
     ensure!(
         total == layout.queries,
@@ -489,19 +493,24 @@ struct TailCopy {
 }
 
 impl TailCopy {
-    fn visible(cache: &PagedKvCache, input: &ReplicaInput<'_>, blocks: &[PageId]) -> Option<Self> {
+    fn visible(
+        cache: &PagedKvCache,
+        input: &ReplicaInput<'_>,
+        span: PageSpan,
+        blocks: &[PageId],
+    ) -> Option<Self> {
         let base = input.append_base?;
         let table = &cache.page_table;
         let size = table.page_size;
         let rows = base.rows() % size;
         let start = base.rows() - rows;
-        if rows == 0 || !(input.start..input.end).contains(&start) {
+        if rows == 0 || !(span.start..span.end).contains(&start) {
             return None;
         }
         // PagedIndexRow proved a contiguous, page-aligned projection.
         let page = *table.get_sequence(base.sequence)?.get(start / size)?;
         let generation = table.pages.get(&page)?.allocation_generation()?;
-        let child = blocks[(start - input.start) / size];
+        let child = blocks[(start - span.start) / size];
         Some(Self {
             parent: Source {
                 page,
@@ -571,21 +580,13 @@ impl Placement {
     }
 
     // Emit the padded local table directly into the stable destination.
-    fn table<'a>(
-        &'a self,
-        rows: &'a [PagedIndexRow<'_>],
-        inputs: &'a [ReplicaInput<'_>],
-        width: usize,
-    ) -> impl Iterator<Item = i32> + 'a {
-        rows.iter().zip(inputs).flat_map(move |(row, input)| {
-            let pages = row.pages();
-            input
-                .projected(pages)
-                .map(|page| page.map_or(PAGED_BLOCK_TABLE_PAD, |id| self.local(id) as i32))
-                .chain(std::iter::repeat_n(
-                    PAGED_BLOCK_TABLE_PAD,
-                    width - pages.len(),
-                ))
+    fn table<'a>(&'a self, rows: &'a [IndexSpan<'_>]) -> impl Iterator<Item = i32> + 'a {
+        rows.iter().flat_map(move |span| {
+            span.row
+                .pages()
+                .iter()
+                .map(|&id| self.local(id) as i32)
+                .chain(std::iter::repeat_n(PAGED_BLOCK_TABLE_PAD, span.padding))
         })
     }
 
@@ -606,8 +607,7 @@ impl Placement {
     fn build(
         &mut self,
         cache: &PagedKvCache,
-        rows: &[PagedIndexRow<'_>],
-        inputs: &[ReplicaInput<'_>],
+        rows: &[IndexSpan<'_>],
         layout: ReplicaLayout,
         old: Option<&[Option<Source>]>,
     ) -> Result<()> {
@@ -623,10 +623,10 @@ impl Placement {
         tails.first_child.clear();
         required.clear();
         order.clear();
-        for (row, input) in rows.iter().zip(inputs) {
+        for IndexSpan { row, tail, .. } in rows {
             let length = row.context_len() as usize;
             let blocks = row.pages();
-            if let Some(copy) = TailCopy::visible(cache, input, blocks) {
+            if let Some(copy) = tail {
                 // Only one sibling can inherit the resident slot.
                 tails
                     .first_child
@@ -634,8 +634,7 @@ impl Placement {
                     .or_insert(copy.child);
                 tails.next.insert(copy.child, copy.parent);
             }
-            for (block, page) in input.projected(blocks).enumerate() {
-                let Some(page) = page else { continue };
+            for (block, &page) in blocks.iter().enumerate() {
                 let rows = size.min(length - block * size);
                 match required.entry(page) {
                     std::collections::hash_map::Entry::Occupied(mut entry) => {
