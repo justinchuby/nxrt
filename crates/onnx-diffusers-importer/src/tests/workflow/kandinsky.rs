@@ -258,3 +258,5 @@ fn kandinsky_bidirectional_predictions_match_diffusers() -> Result<()> {
     }
     Ok(())
 }
+
+mod sr;

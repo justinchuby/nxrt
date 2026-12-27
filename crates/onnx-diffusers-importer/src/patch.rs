@@ -4,7 +4,7 @@ mod joint;
 mod joy;
 mod kandinsky;
 pub use joy::JoyImage;
-pub use kandinsky::Kandinsky6;
+pub use kandinsky::{Kandinsky6, Kandinsky6Sr};
 mod view;
 pub use view::{CogView, CogViewModel};
 mod ltx;

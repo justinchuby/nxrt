@@ -680,3 +680,19 @@ concatenated along channels. Read `noise_pred` in the same axis order.
   equal head widths. Legacy swapped modulation needs equal time widths.
 
 The caller supplies encoded inputs and runs the scheduler and codecs.
+
+### Kandinsky 6 SR
+
+`Kandinsky6Sr { batch, extent }` imports one super-resolution tile.
+Use `into_transformer()` with FP32 `sample` [batch, frames, height,
+width, channels] containing the noisy latent, anchor latent and mask
+in channel order, plus `timestep` [batch]. Read `noise_pred` in the same
+layout. The caller handles tile overlap, scheduling and decoding.
+
+Each patch grid axis is limited to 128 positions. Spatial grid dimensions
+must be divisible by eight. The graph computes NABLA visibility per head
+and layer, combining cumulative attention mass with an odd-sized sliding
+window. Each 8×8 query tile shares a visibility row through grouped-query
+Attention. A window covering the whole grid or threshold 1 skips the
+selector. This represents the mask with standard ONNX operators. Skipping
+masked dot products depends on the execution provider.
