@@ -512,19 +512,19 @@ impl VideoTransformer {
     }
 }
 
-pub(in crate::models::diffusion) fn project(
+pub(in crate::models::diffusion) fn project<const N: usize>(
     op: &mut OpBuilder<'_>,
     x: Value,
     projection: [&Parameter; 2],
-    patch: [usize; 3],
+    patch: [usize; N],
 ) -> Result<Value> {
-    let [pt, ph, pw] = patch.map(|n| n as i64);
+    let strides = patch.map(|n| n as i64);
     let weight = read_parameter(op, projection[0], F)?;
     // OIHW spatial kernels and flattened OI(T,H,W) projections use the
     // same channel-major order. Reshape the weight instead of the patches.
-    let weight = match projection[0].binding().logical_shape.len() {
-        2 | 4 => op.reshape_to(&weight, &[0, -1, pt, ph, pw])?,
-        5 => weight,
+    let weight = match (N, projection[0].binding().logical_shape.len()) {
+        (3, 2 | 4) => op.reshape_to(&weight, &[0, -1, strides[0], strides[1], strides[2]])?,
+        (2, 4) | (3, 5) => weight,
         _ => {
             return Err(invalid(
                 "expected flattened, spatial or volumetric patch weights",
@@ -535,7 +535,7 @@ pub(in crate::models::diffusion) fn project(
     let y = op.onnx(
         "Conv",
         &[(&x).into(), (&weight).into(), (&bias).into()],
-        &[("strides", Attribute::Ints(vec![pt, ph, pw]))],
+        &[("strides", Attribute::Ints(strides.to_vec()))],
     )?;
     let y = op.reshape_to(&y, &[0, 0, -1])?;
     op.transpose(&y, &[0, 2, 1])

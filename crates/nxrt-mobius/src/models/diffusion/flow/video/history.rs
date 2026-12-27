@@ -20,14 +20,15 @@ impl PackedHistory {
             .checked_mul(h.div_ceil(stride))?
             .checked_mul(w.div_ceil(stride))
     }
-    pub(super) fn count(&self, model: &JointVideo) -> Result<usize> {
+    pub(super) fn count<const N: usize>(&self, model: &JointVideo<N>) -> Result<usize> {
         let JointGrid {
             rows: h,
             columns: w,
             ..
         } = model.grid;
         let bad = || invalid("invalid packed frame geometry");
-        if model.patch != [1, 2, 2]
+        if N != 3
+            || model.patch != [1, 2, 2]
             || self.indices[0].len() != model.frames
             || self.image_tokens == 0
             || self.indices.iter().any(Vec::is_empty)
@@ -38,10 +39,10 @@ impl PackedHistory {
             .try_fold(0usize, |n, i| n.checked_add(self.tokens(i, h, w)?))
             .ok_or_else(bad)
     }
-    pub(super) fn inputs(
+    pub(super) fn inputs<const N: usize>(
         &self,
         g: &mut GraphBuilder,
-        model: &JointVideo,
+        model: &JointVideo<N>,
         text: &mut Value,
     ) -> Result<Vec<Value>> {
         let JointGrid {
@@ -95,10 +96,10 @@ impl PackedHistory {
         }
         Ok(history)
     }
-    pub(super) fn attention(
+    pub(super) fn attention<const N: usize>(
         &self,
         op: &mut OpBuilder<'_>,
-        model: &JointVideo,
+        model: &JointVideo<N>,
         seq: usize,
         text: usize,
     ) -> Result<JointAttention> {

@@ -282,7 +282,7 @@ impl Bindings<'_, Config> {
 mod qwen;
 type FlowBlocks<M> = (Vec<DualBlock<M>>, Vec<SingleBlock<M>>);
 
-fn hidden_width(axes: [usize; 3], head: usize, heads: usize) -> Result<usize> {
+fn hidden_width<const N: usize>(axes: [usize; N], head: usize, heads: usize) -> Result<usize> {
     ensure!(
         axes.iter().all(|&n| n > 0 && n.is_multiple_of(2))
             && axes.iter().try_fold(0usize, |acc, &d| acc.checked_add(d)) == Some(head),

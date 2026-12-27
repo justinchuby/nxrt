@@ -1,4 +1,4 @@
-//! Joint video and prompt streams with a time-conditioned text refiner.
+//! Joint image/video and prompt streams with a time-conditioned text refiner.
 use super::*;
 mod history;
 use crate::{
@@ -59,21 +59,50 @@ impl TokenRefiner {
         Ok(x)
     }
 }
+pub struct TextProjection {
+    pub tokens: usize,
+    pub norm: LayerNorm,
+    pub layers: [Linear; 3],
+}
+impl TextProjection {
+    fn input(&self, g: &mut GraphBuilder, b: usize) -> Result<Value> {
+        let x = g.input(
+            "encoder_hidden_states_2",
+            F,
+            vec![
+                b.into(),
+                self.tokens.into(),
+                self.layers[0].input_width().into(),
+            ],
+        )?;
+        let op = &mut g.ops();
+        let mut x = self.norm.forward(op, x)?;
+        for layer in &self.layers[..2] {
+            x = layer.forward(op, x)?;
+            x = Activation::GeluErf.forward(op, x)?;
+        }
+        self.layers[2].forward(op, x)
+    }
+}
 pub struct ExtraContext {
     pub types: Parameter,
-    pub text_tokens: usize,
-    pub text_norm: LayerNorm,
-    pub text: [Linear; 3],
+    pub text: TextProjection,
     pub image_tokens: usize,
     pub image_norms: [LayerNorm; 2],
     pub image: [Linear; 2],
 }
 pub enum VideoContext {
+    Text(Option<Box<TextProjection>>),
     Pooled([Linear; 2]),
     Multimodal(Box<ExtraContext>),
 }
-pub struct JointVideo {
-    pub grid: JointGrid,
+/// How a second time embedding contributes before any guidance embedding.
+pub enum ReferenceTime {
+    Sum(TimeEmbedding),
+    Mean(TimeEmbedding),
+}
+pub struct JointVideo<const N: usize = 3> {
+    pub grid: JointGrid<N>,
     pub frames: usize,
     pub patch: [usize; 3],
     pub channels: usize,
@@ -81,7 +110,8 @@ pub struct JointVideo {
     pub projection: [Parameter; 2],
     pub theta: f64,
     pub time: TimeEmbedding,
-    pub extra_time: Option<TimeEmbedding>,
+    pub guidance: Option<TimeEmbedding>,
+    pub reference_time: Option<ReferenceTime>,
     pub refiner: TokenRefiner,
     pub context: VideoContext,
     pub history: Option<PackedHistory>,
@@ -131,12 +161,6 @@ impl ExtraContext {
             ],
             &[],
         )?;
-        let mut extra = self.text_norm.forward(op, extra)?;
-        for layer in &self.text[..2] {
-            extra = layer.forward(op, extra)?;
-            extra = Activation::GeluErf.forward(op, extra)?;
-        }
-        let extra = self.text[2].forward(op, extra)?;
         let image = self.image_norms[0].forward(op, image)?;
         let image = mlp(op, &self.image, image, Activation::GeluErf)?;
         let image = self.image_norms[1].forward(op, image)?;
@@ -156,7 +180,7 @@ impl ExtraContext {
         Ok((text, mask))
     }
 }
-impl JointVideo {
+impl<const N: usize> JointVideo<N> {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let JointGrid {
@@ -168,18 +192,24 @@ impl JointVideo {
             ..
         } = self.grid;
         let f = self.frames;
-        let [pt, p, _] = self.patch;
+        let [pt, ph, pw] = self.patch;
         let bad = || invalid("invalid joint video grid");
-        if [b, n, h, w, f, pt, p, heads].contains(&0) || self.patch[2] != p {
+        if [b, n, h, w, f, pt, ph, pw, heads].contains(&0)
+            || !matches!(N, 2 | 3)
+            || N == 2 && (f != 1 || pt != 1)
+        {
             return Err(bad());
         }
         let d = self.output.input_width();
         let mut text_len = n;
         if let VideoContext::Multimodal(c) = &self.context {
             text_len = n
-                .checked_add(c.text_tokens)
+                .checked_add(c.text.tokens)
                 .and_then(|v| v.checked_add(c.image_tokens))
                 .ok_or_else(bad)?;
+        }
+        if let VideoContext::Text(Some(c)) = &self.context {
+            text_len = n.checked_add(c.tokens).ok_or_else(bad)?;
         }
         let history_len = if let Some(pack) = &self.history {
             if !matches!(self.context, VideoContext::Pooled(_)) {
@@ -210,7 +240,7 @@ impl JointVideo {
         }
         for sizes in [
             &[b, seq, d][..],
-            &[b, f, h, w, pt, p, p, self.channels.max(self.out)],
+            &[b, f, h, w, pt, ph, pw, self.channels.max(self.out)],
         ] {
             sizes
                 .iter()
@@ -219,43 +249,50 @@ impl JointVideo {
                 .filter(|&v| v <= isize::MAX as usize)
                 .ok_or_else(bad)?;
         }
-        let sample = g.input(
-            "sample",
-            F,
-            vec![
-                b.into(),
-                self.channels.into(),
-                (f * pt).into(),
-                (h * p).into(),
-                (w * p).into(),
-            ],
-        )?;
+        let extent = [f * pt, h * ph, w * pw];
+        let mut shape = vec![b.into(), self.channels.into()];
+        for &v in &extent[3 - N..] {
+            shape.push(v.into());
+        }
+        let sample = g.input("sample", F, shape)?;
         let text = g.input(
             "encoder_hidden_states",
             F,
             vec![b.into(), n.into(), self.refiner.input.input_width().into()],
         )?;
         let t = g.input("timestep", F, vec![b.into()])?;
-        let extra = self
-            .extra_time
-            .as_ref()
-            .map(|layer| {
-                let key = match self.context {
-                    VideoContext::Pooled(_) => "guidance",
-                    _ => "timestep_r",
-                };
-                g.input(key, F, vec![b.into()]).map(|x| (layer, x))
-            })
-            .transpose()?;
         let mut text = self
             .refiner
             .forward(&mut g.ops(), text, t.clone(), heads, d)?;
         let mut cond = self.time.forward(&mut g.ops(), t)?;
-        if let Some((layer, x)) = extra {
+        if let Some(reference) = &self.reference_time {
+            let (ReferenceTime::Sum(layer) | ReferenceTime::Mean(layer)) = reference;
+            let r = g.input("timestep_r", F, vec![b.into()])?;
+            let y = layer.forward(&mut g.ops(), r)?;
+            cond = g.ops().add(&cond, &y)?;
+            if matches!(reference, ReferenceTime::Mean(_)) {
+                cond = g
+                    .ops()
+                    .onnx("Mul", &[(&cond).into(), Input::F32(0.5)], &[])?;
+            }
+        }
+        if let Some(layer) = &self.guidance {
+            let x = g.input("guidance", F, vec![b.into()])?;
             let y = layer.forward(&mut g.ops(), x)?;
             cond = g.ops().add(&cond, &y)?;
         }
         let mask = match &self.context {
+            VideoContext::Text(projection) => {
+                if let Some(layer) = projection {
+                    let x = layer.input(&mut g, b)?;
+                    text = g.ops().onnx(
+                        "Concat",
+                        &[(&x).into(), (&text).into()],
+                        &[("axis", Attribute::Int(1))],
+                    )?;
+                }
+                None
+            }
             VideoContext::Pooled(layers) => {
                 let x = g.input(
                     "pooled_projections",
@@ -267,15 +304,7 @@ impl JointVideo {
                 None
             }
             VideoContext::Multimodal(c) => {
-                let x = g.input(
-                    "encoder_hidden_states_2",
-                    F,
-                    vec![
-                        b.into(),
-                        c.text_tokens.into(),
-                        c.text[0].input_width().into(),
-                    ],
-                )?;
+                let x = c.text.input(&mut g, b)?;
                 let z = g.input(
                     "image_embeds",
                     F,
@@ -297,12 +326,12 @@ impl JointVideo {
             .transpose()?;
         let op = &mut g.ops();
         let cond = Activation::Silu.forward(op, cond)?;
-        let mut image = project(
-            op,
-            sample,
-            [&self.projection[0], &self.projection[1]],
-            self.patch,
-        )?;
+        let params = [&self.projection[0], &self.projection[1]];
+        let mut image = if N == 2 {
+            project(op, sample, params, [ph, pw])?
+        } else {
+            project(op, sample, params, self.patch)?
+        };
         // A joint permutation puts stationary text first, preserving all
         // attention pairs and letting both stages reuse the image flow blocks.
         let attention = if let (Some(pack), Some(mut parts)) = (&self.history, history) {
@@ -317,7 +346,13 @@ impl JointVideo {
             self.grid
                 .attention_at(op, F, self.theta, seq, |i| {
                     let j = i.saturating_sub(text_len);
-                    [(j / (h * w)) as i64, (j / w % h) as i64, (j % w) as i64, 0]
+                    let row = (j / w % h) as i64;
+                    let col = (j % w) as i64;
+                    if N == 2 {
+                        [row, col, 0, 0]
+                    } else {
+                        [(j / (h * w)) as i64, row, col, 0]
+                    }
                 })?
                 .with_mask(mask)
         };
@@ -347,30 +382,19 @@ impl JointVideo {
         let [scale, shift] = modulate(op, &self.final_modulation, &cond, d)?;
         let y = affine(op, &image, &shift, &scale, 1e-6)?;
         let y = self.output.forward(op, y)?;
-        let y = op.reshape_to(
-            &y,
-            &[
-                0,
-                f as i64,
-                h as i64,
-                w as i64,
-                self.out as i64,
-                pt as i64,
-                p as i64,
-                p as i64,
-            ],
-        )?;
-        let y = op.transpose(&y, &[0, 4, 1, 5, 2, 6, 3, 7])?;
-        let y = op.reshape_to(
-            &y,
-            &[
-                0,
-                self.out as i64,
-                (f * pt) as i64,
-                (h * p) as i64,
-                (w * p) as i64,
-            ],
-        )?;
+        // The projection stores channels before the intra-patch axes.
+        let c = self.out as i64;
+        let [pt, ph, pw] = self.patch.map(|x| x as i64);
+        let [f, h, w] = [f, h, w].map(|x| x as i64);
+        let y = if N == 2 {
+            let y = op.reshape_to(&y, &[0, h, w, c, ph, pw])?;
+            let y = op.transpose(&y, &[0, 3, 1, 4, 2, 5])?;
+            op.reshape_to(&y, &[0, c, h * ph, w * pw])?
+        } else {
+            let y = op.reshape_to(&y, &[0, f, h, w, c, pt, ph, pw])?;
+            let y = op.transpose(&y, &[0, 4, 1, 5, 2, 6, 3, 7])?;
+            op.reshape_to(&y, &[0, c, f * pt, h * ph, w * pw])?
+        };
         g.output("noise_pred", &y)?;
         g.finish()
     }
