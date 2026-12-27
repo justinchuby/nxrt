@@ -190,6 +190,17 @@ pub fn import_sam3_video_frame_planner(
 }
 
 impl Sam3VideoFramePlanner {
+    /// Build the portable mask projection from the tracker raster to source pixels.
+    /// Feed `[objects, 1, H, W]` visible logits and Int64 `[height, width]`
+    /// from the frame's original size, not the detector's resized input size.
+    pub fn build_output_mask_projection(
+        &self,
+        limits: nxrt_mobius::builder::Limits,
+    ) -> Result<nxrt_ir::Graph> {
+        nxrt_mobius::models::spatial_mask_projection::build([self.mask_side; 2], limits)
+            .context("build the SAM3 Video output mask projection")
+    }
+
     /// Prepare the new objects' external mask inputs in admission order.
     /// Threshold the original detector logits at 0.5 before any output cleanup.
     pub fn initialization_masks(
@@ -392,6 +403,45 @@ fn detection_mask_pixel(logit: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sam3_video_output_projection_resizes_logits_before_thresholding() {
+        use nxrt_session::{InferenceSession, Tensor};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"sam3_video","low_res_mask_size":2}"#,
+        )
+        .unwrap();
+        let planner =
+            import_sam3_video_frame_planner(dir.path(), ImportOptions::default()).unwrap();
+        let graph = planner
+            .build_output_mask_projection(ImportOptions::default().graph_limits)
+            .unwrap();
+        let mut session = InferenceSession::from_graph(graph).unwrap();
+        let masks = Tensor::from_f32(&[2, 1, 2, 2], &[-3., 1., 0., 2., 0., 0., 0., 0.]).unwrap();
+        for (shape, expected) in [
+            (
+                [3, 5],
+                &[
+                    0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0,
+                ][..],
+            ),
+            ([1, 3], &[0, 0, 1, 0, 0, 0][..]),
+        ] {
+            let size = Tensor::from_i64(&[2], &shape).unwrap();
+            let output = session
+                .run(&[("mask_logits", &masks), ("output_size", &size)])
+                .unwrap();
+            assert_eq!(
+                output[0].shape,
+                [2, 1, shape[0] as usize, shape[1] as usize]
+            );
+            assert_eq!(output[0].dtype, nxrt_ir::DataType::Bool);
+            assert_eq!(output[0].as_bytes(), expected);
+        }
+    }
 
     #[test]
     fn sam3_video_cleanup_uses_eight_neighbors_and_preserves_tiny_objects() {
