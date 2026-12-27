@@ -218,7 +218,7 @@ pub enum FlowActivation {
     SwiGlu,
 }
 impl FlowActivation {
-    fn apply(&self, op: &mut OpBuilder<'_>, x: Value, width: usize) -> Result<Value> {
+    pub(super) fn apply(&self, op: &mut OpBuilder<'_>, x: Value, width: usize) -> Result<Value> {
         match self {
             Self::GeluTanh => Activation::GeluTanh.forward(op, x),
             Self::SwiGlu => {

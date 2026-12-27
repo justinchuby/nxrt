@@ -137,7 +137,7 @@ pub(crate) fn dimension(op: &mut OpBuilder<'_>, value: &Value, axis: i64) -> Res
     )
 }
 
-fn sequence_positions(op: &mut OpBuilder<'_>, ids: &Value) -> Result<Value> {
+pub(crate) fn sequence_positions(op: &mut OpBuilder<'_>, ids: &Value) -> Result<Value> {
     let length = dimension(op, ids, 1)?;
     op.onnx(
         "Range",
