@@ -1,0 +1,529 @@
+//! Explicit token and noise inputs for a deterministic reference workflow.
+use super::*;
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
+use nxrt_loader::{ExternalMappingAdmission, WeightStore, bind_graph_keyed_weights};
+use nxrt_metadata::{
+    BatchLayout, ComponentPorts, LiteralValue, MetadataBuilder, ScalarValue, TensorContract,
+    TensorDimension, WorkflowBuilder, WorkflowCarry, WorkflowEmitMode, WorkflowLoopIteration,
+    WorkflowOutputRole, WorkflowStep,
+};
+use nxrt_mobius::{
+    assembly::{ModelArtifact, ModelAssembly, tensor_contract},
+    builder::{GraphBuilder, Limits as GraphLimits},
+    component::ComponentArtifact,
+    models::diffusion::policy::LatentShape,
+};
+use onnx_transformers_importer::{
+    ImportOptions, import_clip_text_checkpoint, import_clip_text_conditioning,
+};
+use std::sync::Arc;
+
+pub struct TokenPipelineOptions {
+    pub config_limits: Limits,
+    pub weight_limits: WeightLimits,
+    pub graph_limits: GraphLimits,
+    /// Upper bound across every decoded image in the request.
+    pub max_output_pixels: usize,
+    pub batch: usize,
+    pub latent_height: usize,
+    pub latent_width: usize,
+    pub steps: usize,
+    pub guidance_scale: Option<f32>,
+}
+
+struct Stage {
+    name: &'static str,
+    graph: Graph,
+    weights: Arc<WeightStore>,
+}
+
+impl Stage {
+    fn policy(name: &'static str, graph: Graph) -> Self {
+        Self {
+            name,
+            graph,
+            weights: Arc::new(WeightStore::new()),
+        }
+    }
+    fn learned(name: &'static str, component: ComponentGraph) -> Result<Self> {
+        let (graph, weights) = bind_graph_keyed_weights(
+            component.graph,
+            &component.weights.keyed_files(),
+            None,
+            &Default::default(),
+        )?;
+        Ok(Self {
+            name,
+            graph,
+            weights,
+        })
+    }
+    fn ports(&self) -> Result<ComponentPorts> {
+        let ports = |ids: &[nxrt_ir::ValueId]| -> Result<BTreeMap<String, TensorContract>> {
+            ids.iter()
+                .map(|&id| {
+                    let name = self
+                        .graph
+                        .value(id)
+                        .name
+                        .clone()
+                        .context("missing port name")?;
+                    let mut port = tensor_contract(&self.graph, id, BatchLayout::Shared)?;
+                    // Symbols are graph-local. The invocation links establish cross-graph constraints.
+                    for dim in &mut port.shape {
+                        if matches!(dim, TensorDimension::Symbol(_)) {
+                            *dim = TensorDimension::Any;
+                        }
+                    }
+                    Ok((name, port))
+                })
+                .collect()
+        };
+        Ok(ComponentPorts {
+            inputs: ports(self.graph.inputs())?,
+            outputs: ports(self.graph.outputs())?,
+            ..Default::default()
+        })
+    }
+}
+
+fn invoke<const N: usize, const M: usize>(
+    name: &str,
+    inputs: [(&str, &str); N],
+    outputs: [(&str, &str); M],
+) -> WorkflowStep {
+    WorkflowStep::Invoke {
+        component: name.into(),
+        inputs: inputs.map(|(k, v)| (k.into(), v.into())).into(),
+        outputs: outputs.map(|(k, v)| (k.into(), v.into())).into(),
+        state_groups: Default::default(),
+    }
+}
+
+fn contract(dtype: &str, dims: &[usize]) -> Result<TensorContract> {
+    Ok(TensorContract {
+        dtype: dtype.into(),
+        shape: dims
+            .iter()
+            .map(|&n| Ok(TensorDimension::Fixed(i64::try_from(n)?)))
+            .collect::<Result<Vec<_>>>()?,
+        batch_layout: BatchLayout::Shared,
+        optional: false,
+        padding: vec![],
+    })
+}
+
+fn transform(
+    name: &'static str,
+    limits: GraphLimits,
+    shape: &[usize],
+    scale: f32,
+    shift: f32,
+    clip: bool,
+) -> Result<Stage> {
+    let mut g = GraphBuilder::new(limits);
+    let input = g.input(
+        "x",
+        DataType::Float32,
+        shape.iter().copied().map(Into::into).collect(),
+    )?;
+    let mut op = g.ops();
+    let scalar = |v: f32| TensorData::from_raw(DataType::Float32, vec![], v.to_le_bytes().to_vec());
+    let factor = op.constant(&scalar(scale))?;
+    let mut y = op.mul(&input, &factor)?;
+    if shift != 0. {
+        let offset = op.constant(&scalar(shift))?;
+        y = op.add(&y, &offset)?;
+    }
+    if clip {
+        y = op.onnx("Clip", &[(&y).into(), 0f32.into(), 1f32.into()], &[])?;
+    }
+    g.output("y", &y)?;
+    Ok(Stage::policy(name, g.finish()?))
+}
+
+/// Accept pretokenized rows and supplied noise. In guided mode all negative
+/// rows precede all positive rows. The attention mask is all ones for CLIP.
+pub fn import_token_pipeline(
+    root: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    o: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
+    let i = inspect_diffusers(root, o.config_limits)?;
+    let xl = i.pipeline == Pipeline::StableDiffusionXLPipeline;
+    ensure!(
+        (xl || i.pipeline == Pipeline::StableDiffusionPipeline)
+            && i.requirements.is_empty()
+            && !i.components.contains_key(&Role::SafetyChecker)
+            && i.add_watermarker != Some(true),
+        "unsupported pipeline or required output processing: {:?}",
+        i.requirements
+    );
+    let schedule = i.schedule(o.steps, None)?;
+    let evaluations = schedule.rows.len();
+    let guided = o.guidance_scale.is_some();
+    if let Some(scale) = o.guidance_scale {
+        ensure!(
+            scale.is_finite() && scale > 1.,
+            "use None for unguided generation or a finite scale greater than one"
+        );
+    }
+    let (b, h, w, c) = (
+        o.batch,
+        o.latent_height,
+        o.latent_width,
+        usize::try_from(i.latent_channels)?,
+    );
+    let levels = i.components[&Role::Autoencoder].config["block_out_channels"]
+        .as_array()
+        .context("missing VAE resolutions")?
+        .len();
+    ensure!(
+        (1..=16).contains(&levels),
+        "expected 1 to 16 VAE resolutions"
+    );
+    let expansion = 1usize << (levels - 1);
+    let pixels = [b, h, w, expansion, expansion]
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul)
+        .context("output pixel count overflow")?;
+    ensure!(
+        pixels > 0 && pixels <= o.max_output_pixels && pixels <= isize::MAX as usize / 12,
+        "requested {pixels} output pixels exceeds the image budget or has invalid geometry"
+    );
+    let shape = LatentShape::Spatial {
+        batch: b,
+        channels: c,
+        height: h,
+        width: w,
+    };
+    let limits = o.graph_limits;
+    let f = DataType::Float32;
+    let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);
+    let rows = b
+        .checked_mul(if guided { 2 } else { 1 })
+        .context("batch overflow")?;
+    let text_options = || ImportOptions {
+        graph_limits: limits,
+        context_limit: None,
+    };
+    let tower = |folder: &str| {
+        import_clip_text_conditioning(
+            &root.join(folder),
+            admission.clone(),
+            text_options(),
+            std::num::NonZeroUsize::MIN,
+        )
+    };
+    let encoder = if xl {
+        tower("text_encoder")?
+    } else {
+        import_clip_text_checkpoint(
+            &root.join("text_encoder"),
+            admission.clone(),
+            text_options(),
+        )?
+    };
+    let second = xl.then(|| tower("text_encoder_2")).transpose()?;
+    let seq = encoder.max_sequence_length;
+    ensure!(
+        encoder.projected_width.is_none(),
+        "expected a non-projected CLIP text encoder"
+    );
+
+    let tokens = rows.checked_mul(seq).context("token shape overflow")?;
+    ensure!(
+        tokens <= 1_048_576,
+        "token batch exceeds the reference profile"
+    );
+    let clip = Stage {
+        name: "clip",
+        graph: encoder.graph,
+        weights: encoder.weights,
+    };
+    let unet = Stage::learned(
+        "unet",
+        i.import_unet(None, o.weight_limits, limits, admission.clone())?,
+    )?;
+    let decoder = i.import_decoder(None, o.weight_limits, limits, admission)?;
+    let factor = decoder.spatial_factor;
+    let image = [
+        b,
+        3,
+        h.checked_mul(factor).context("image height overflow")?,
+        w.checked_mul(factor).context("image width overflow")?,
+    ];
+    let latent = [b, c, h, w];
+    let vae = Stage::learned("vae", decoder.component)?;
+    ensure!(
+        unet.graph.value(unet.graph.inputs()[0]).tensor_dtype() == Some(f)
+            && vae.graph.value(vae.graph.inputs()[0]).tensor_dtype() == Some(f),
+        "this reference workflow requires FP32 graph inputs"
+    );
+    let steps = contract("int64", &[])?;
+    let cell = nxrt_metadata::WorkflowStateCell {
+        contract: contract("float32", &latent)?,
+        class: Default::default(),
+        scope: nxrt_metadata::WorkflowStateScope::Invocation,
+        initializer: "initial".into(),
+        recurrence: nxrt_metadata::ShapeRecurrence::Invariant,
+        management: Default::default(),
+        release_boundary: None,
+        service_group: None,
+        session: None,
+    };
+    let mut carried = vec![WorkflowCarry {
+        cell: "state".into(),
+        initial: Some("initial".into()),
+        next: "updated".into(),
+    }];
+    let mut workflow = WorkflowBuilder::new()
+        .state("state", cell.clone())
+        .application_input("input_ids", "input_ids", contract("int64", &[rows, seq])?)
+        .application_input("noise", "noise", contract("float32", &latent)?)
+        .literal_input(
+            "mask",
+            contract("int64", &[rows, seq])?,
+            LiteralValue::Elements(vec![ScalarValue::Integer(1); tokens]),
+        )
+        .literal_input(
+            "schedule",
+            contract("float32", &[evaluations, 4])?,
+            LiteralValue::Elements(
+                schedule
+                    .rows
+                    .into_iter()
+                    .flatten()
+                    .map(|v| ScalarValue::Float(v.into()))
+                    .collect(),
+            ),
+        )
+        .literal_input(
+            "count",
+            steps.clone(),
+            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(evaluations)?)),
+        )
+        .literal_input(
+            "repeat",
+            contract("bool", &[])?,
+            LiteralValue::Scalar(ScalarValue::Bool(true)),
+        )
+        .output(
+            "image",
+            WorkflowOutputRole::Tensor,
+            contract("float32", &image)?,
+        );
+    let mut stages = vec![
+        prep,
+        unet,
+        vae,
+        Stage::policy("solver", shape.solver(limits, f)?),
+        transform(
+            "initialize",
+            limits,
+            &latent,
+            schedule.initial_noise_sigma,
+            0.,
+            false,
+        )?,
+        transform(
+            "normalize",
+            limits,
+            &latent,
+            decoder.scaling_factor.recip(),
+            decoder.shift_factor,
+            false,
+        )?,
+        transform("pixels", limits, &image, 0.5, 0.5, true)?,
+    ];
+    let mut body = vec![invoke(
+        "prepare",
+        [
+            ("state", "state"),
+            ("schedule", "schedule"),
+            ("step", "index"),
+        ],
+        [("sample", "sample"), ("timestep", "time")],
+    )];
+    let first_ids = [("input_ids", "input_ids"), ("attention_mask", "mask")];
+    let noise = [("noise_pred", "prediction")];
+    if let Some(second) = second {
+        ensure!(
+            seq == second.max_sequence_length && second.projected_width.is_some(),
+            "SDXL needs matching CLIP sequence lengths and a projected second tower"
+        );
+        let mut join = GraphBuilder::new(limits);
+        let mut input = |name: &str, role: Role| -> Result<_> {
+            let width = usize::try_from(i.components[&role].dimension("hidden_size")?)?;
+            Ok(join.input(name, f, vec![rows.into(), seq.into(), width.into()])?)
+        };
+        let a = input("first", Role::TextEncoder)?;
+        let b = input("second", Role::SecondTextEncoder)?;
+        let context = join.ops().onnx(
+            "Concat",
+            &[(&a).into(), (&b).into()],
+            &[("axis", Attribute::Int(2))],
+        )?;
+        join.output("context", &context)?;
+        stages.push(Stage {
+            name: "clip2",
+            graph: second.graph,
+            weights: second.weights,
+        });
+        stages.push(Stage::policy("join_text", join.finish()?));
+        let size = [image[2], image[3], 0, 0, image[2], image[3]];
+        workflow = workflow
+            .application_input(
+                "input_ids_2",
+                "input_ids_2",
+                contract("int64", &[rows, seq])?,
+            )
+            .literal_input(
+                "geometry",
+                contract("float32", &[rows, 6])?,
+                LiteralValue::Elements(
+                    (0..rows)
+                        .flat_map(|_| size.map(|n| ScalarValue::Float(n as f64)))
+                        .collect(),
+                ),
+            )
+            .step(invoke("clip", first_ids, [("hidden_states", "first_rows")]))
+            .step(invoke(
+                "clip2",
+                [("input_ids", "input_ids_2"), ("attention_mask", "mask")],
+                [("hidden_states", "second_rows"), ("text_embeds", "pooled")],
+            ))
+            .step(invoke(
+                "join_text",
+                [("first", "first_rows"), ("second", "second_rows")],
+                [("context", "context")],
+            ));
+        body.push(invoke(
+            "unet",
+            [
+                ("sample", "sample"),
+                ("timestep", "time"),
+                ("encoder_hidden_states", "context"),
+                ("text_embeds", "pooled"),
+                ("time_ids", "geometry"),
+            ],
+            noise,
+        ));
+    } else {
+        workflow = workflow.step(invoke(
+            "clip",
+            first_ids,
+            [
+                ("last_hidden_state", "context"),
+                ("pooler_output", "pooled"),
+            ],
+        ));
+        body.push(invoke(
+            "unet",
+            [
+                ("sample", "sample"),
+                ("timestep", "time"),
+                ("encoder_hidden_states", "context"),
+            ],
+            noise,
+        ));
+    }
+    let estimate = if let Some(scale) = o.guidance_scale {
+        workflow = workflow.literal_input(
+            "scale",
+            contract("float32", &[])?,
+            LiteralValue::Scalar(ScalarValue::Float(scale.into())),
+        );
+        stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
+        body.push(invoke(
+            "guidance",
+            [("prediction", "prediction"), ("guidance_scale", "scale")],
+            [("estimate", "guided")],
+        ));
+        "guided"
+    } else {
+        "prediction"
+    };
+    let (base, estimate) = if schedule.linear_multistep {
+        stages.push(Stage::policy("history", shape.linear_multistep(limits)?));
+        for (name, next) in [
+            ("oldest", "older"),
+            ("older", "previous"),
+            ("previous", "newest"),
+        ] {
+            workflow = workflow.state(name, cell.clone());
+            carried.push(WorkflowCarry {
+                cell: name.into(),
+                initial: Some("initial".into()),
+                next: next.into(),
+            });
+        }
+        body.push(invoke(
+            "history",
+            [
+                ("step", "index"),
+                ("state", "state"),
+                ("initial", "initial"),
+                ("estimate", estimate),
+                ("previous", "previous"),
+                ("older", "older"),
+                ("oldest", "oldest"),
+            ],
+            [
+                ("base", "base"),
+                ("corrected", "corrected"),
+                ("newest", "newest"),
+            ],
+        ));
+        ("base", "corrected")
+    } else {
+        ("state", estimate)
+    };
+    body.push(invoke(
+        "solver",
+        [
+            ("state", base),
+            ("estimate", estimate),
+            ("step", "index"),
+            ("schedule", "schedule"),
+        ],
+        [("next_state", "updated")],
+    ));
+    workflow = workflow.onnx_component("clip", "clip.onnx", clip.ports()?);
+    let mut model = ModelAssembly::new(
+        "clip",
+        ComponentArtifact::from_graph(clip.graph),
+        clip.weights,
+    );
+    for stage in stages {
+        workflow =
+            workflow.onnx_component(stage.name, format!("{}.onnx", stage.name), stage.ports()?);
+        model = model.component(
+            stage.name,
+            ComponentArtifact::from_graph(stage.graph),
+            stage.weights,
+        )?;
+    }
+    workflow = workflow
+        .step(invoke("initialize", [("x", "noise")], [("y", "initial")]))
+        .step(WorkflowStep::Loop {
+            setup: vec![],
+            steps: body,
+            continue_when: "repeat".into(),
+            max_iterations: "count".into(),
+            termination: Default::default(),
+            iteration: Some(Box::new(WorkflowLoopIteration {
+                locality_group: None,
+                value: "index".into(),
+                contract: steps,
+            })),
+            carried,
+            carried_groups: vec![],
+        })
+        .step(invoke("normalize", [("x", "state")], [("y", "latent")]))
+        .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))
+        .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]))
+        .emit("image", "rgb", WorkflowEmitMode::Replace);
+    let metadata = MetadataBuilder::new().workflow(workflow.build()?).build()?;
+    Ok(model.metadata(metadata)?.finish()?)
+}

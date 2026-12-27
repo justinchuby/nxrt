@@ -1226,7 +1226,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        355,
+        356,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -1235,7 +1235,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        421,
+        422,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -2785,6 +2785,27 @@ fn attention_gqa_present_uses_kv_heads() {
     assert_eq!(shape_i(0), vec![c(1), c(4), sym(2), c(8)]);
     assert_eq!(shape_i(1), vec![c(1), c(2), sym(2), c(8)]);
     assert_eq!(shape_i(2), vec![c(1), c(2), sym(2), c(8)]);
+}
+
+#[test]
+fn log_normalizer_preserves_query_heads_and_uses_float32() {
+    let n = with_domain(
+        node(nxrt_ir::storage_attention::WITH_LOG_NORMALIZER, 3, 2),
+        nxrt_ir::RUNTIME_DOMAIN,
+    );
+    let outs = run(
+        &n,
+        vec![
+            tin(DataType::Float16, vec![c(2), c(4), sym(0), c(8)]),
+            tin(DataType::Float16, vec![c(2), c(2), c(5), c(8)]),
+            tin(DataType::Float16, vec![c(2), c(2), c(5), c(16)]),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&outs), vec![c(2), c(4), sym(0), c(16)]);
+    assert_eq!(out_dtype(&outs), DataType::Float16);
+    assert_eq!(out_shape(&outs[1..]), vec![c(2), c(4), sym(0), c(1)]);
+    assert_eq!(out_dtype(&outs[1..]), DataType::Float32);
 }
 
 #[test]
@@ -9609,6 +9630,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "AffineQuantizedGroupedMatMul", 1),
     ("pkg.nxrt._private", "ArgMax", 1),
     ("pkg.nxrt._private", "ArgSort", 1),
+    ("pkg.nxrt._private", "AttentionWithLogNormalizer", 1),
     ("pkg.nxrt._private", "BlockQuantizedMatMul", 1),
     ("pkg.nxrt._private", "BlockQuantizedMatMulResidual", 1),
     ("pkg.nxrt._private", "BlockQuantizedMoE", 1),

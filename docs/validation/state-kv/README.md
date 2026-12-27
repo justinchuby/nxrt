@@ -240,19 +240,79 @@ case where bindings and existing operators cannot express the required result.
 
 ## State workload checks
 
-Run the [state architecture](../../architecture/STATE_OPERATORS.md)
-checks from the repository root with Native CPU and local plugin fixtures.
-Each row covers a small workload from [#4186](https://github.com/justinchuby/nxrt/issues/4186).
+Run the [#4186](https://github.com/justinchuby/nxrt/issues/4186)
+acceptance cases on macOS or Linux from the repository root with Python 3
+and Bazelisk. The resident plugin fixtures require one of these hosts.
 
 ```sh
-bazelisk test --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
-  //:nxrt-executor-test //:nxrt-session-test //:nxrt-mobius-test \
-  //:nxrt-engine-test-state_kv_pages //:nxrt-engine-test-ace_music_v1_flash_e2e
+python3 docs/validation/state-kv/workloads.py
 ```
 
-For the coding-agent workload also run the [versioned returns, wait and edit
-traces](delta.md) and [continuous backfill traces](fair-prefill.md). Those
-use the Engine unit test target and the scheduler outside this list.
+The [runner](workloads.py) passes exact Rust test names to Bazel and checks
+each target's log for every expected pass. A renamed or ignored case fails
+the run even if libtest exits successfully. Keep the default
+`bazel-testlogs` link. Set `BAZEL` to select an executable. Extra arguments
+such as `--jobs=4` go to Bazel. The suite uses Native CPU and local plugin
+fixtures with ORT disabled. No weights, live tools or accelerator are required.
+
+The three [agent traces](delta.md) cover a 32K prompt with 100 tool returns,
+a simulated wait with peer traffic and a middle edit. The eight-way fork
+runs against the paged cache. Run [scheduler fairness](fair-prefill.md)
+separately. External tool journaling, compaction policy and end-to-end agent
+latency belong to separate application experiments.
+
+### Execution paths
+
+|Path|What establishes the result|
+|---|---|
+|Native|CPU programs read page rows directly. Classifier admission, ordinary collection outputs and indexed updates exercise independent capabilities.|
+|Converted|Compare managed slots with explicit tensor feedback for attention, convolution, gated delta, RNN, GRU, LSTM, windows and stochastic steps. Unsupported row widths can use tensor lowering before a write.|
+|Device fixture|Check feedback bank ownership, replay eviction, recovery, cross-session staging and a local copy decline followed by explicit Host transfer. Check EPContext port order and plugin table compatibility.|
+|Rejected|Implicit draws in a closed loop, incompatible slot extents and incomplete API tables fail admission. A failed device copy or uncertain submission cannot be retried as a decline.|
+
+#### Compiled feedback reuse
+
+When a cached wrapper includes a compatibility sidecar, a Device plugin
+registers its hardware before validation. The factory can inspect the
+selected device without creating an EP. The [lookup test](../../../crates/nxrt-session/src/epcontext_cache.rs)
+covers both explicit selection and plugin enumeration. Discovery failure,
+an unsupported factory ABI, a negative verdict, an unknown result or a
+callback error causes a miss. Missing validators and an explicit
+`EP_NOT_APPLICABLE` leave the final decision to compilation. A Host
+interface that hides an accelerator supplies no accelerator descriptor.
+
+The [two-slot test](../../../crates/nxrt-session/src/state/feedback/resident/tests.rs)
+seeds an embedded EPContext for one of two additions. A matching sidecar
+keeps the wrapper and registers its profile. A wrong device or callback
+error withdraws the entry and compiles the source. In all three runs the
+stream finishes with the original epoch visible. One publish advances it
+to 1 and returns `v = 3` and `x = 4` from seeds 2 and 1. This C fixture
+exercises Native discovery, cache reload, compilation and state ownership.
+It does not measure a physical GPU or an external compiler.
+
+### Publication failures
+
+The [architecture](../../architecture/STATE_OPERATORS.md) separates a
+completed invocation from the caller's decision to publish it.
+
+|Interruption|Observable check|
+|---|---|
+|Memory wait|A peer commits first. The original version cannot acquire a new writer.|
+|Cancel at layer 20 of 32|Pin and fork during the partial append. Cancel from another thread and admit a new writer. The first forward finishes its remaining 12 layers privately. Its second token never starts. Compare all retried K/V layers with the uninterrupted branch. Late cancellation observes the published version.|
+|Pinned destination|Hold a reader through fixed-bank reuse. Diverge using private storage and leave the pinned version intact.|
+|Lost response|Recover the committed result from an in-memory receipt after another commit and teardown. This provides no process-crash durability.|
+|Delayed tool result|Reject the old version even after slot reuse.|
+|Cancel after sampling|Accept two of four candidates. Retry and compare with uninterrupted generation.|
+|Sibling failure or veto|Retain the published output and state together. A lost transfer quarantines both endpoints.|
+|Random loop|Cancel, replay and compare draws and carried fields. Untaken branches consume no draws.|
+
+The suite also checks 19 rows across a 16-row page boundary, misaligned
+recovery cuts, cancelled prefetch, import cleanup, migration racing a
+writer, growth with a standby and
+[serial and overlapping scratch](scratch.md). Physical device peaks, real
+driver faults and independent runtimes need separate runs.
+
+### Workload evidence
 
 |Workload|What the test checks|Limit of the evidence|
 |---|---|---|
@@ -262,8 +322,9 @@ use the Engine unit test target and the scheduler outside this list.
 |Recurrent stream|[Scan](../../../crates/nxrt-mobius/src/state/tests/conformance/native_scan.rs) carries a hidden vector across sessions and variable chunks. A final-step failure rolls back the whole chunk.|Native CPU with fixed per-step tensor shapes.|
 |Streaming audio|[Window tests](../../../crates/nxrt-mobius/src/state/tests/conformance.rs) check chunk boundaries and flush. [Filter chains](../../../crates/nxrt-mobius/src/state/tests/conformance/stream/chain.rs) advance both histories at the accepted cut.|No real-time latency bound.|
 |Sensors|[Borrowed frames](../../../crates/nxrt-session/src/state/feedback/tests/sensors.rs) can be reused before publication. Late and cancelled updates leave independent streams intact.|Synchronous Host loans only.|
-|Recommendation|[Indexed reads](../../../crates/nxrt-session/src/state/publication/tests/indexed.rs) combine shared weights with pinned row corrections under a buffer budget.|Demand paging of expert weights needs separate evidence.|
-|Transformer|[Projected decode](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs) checks traffic at 32K. [Forks](../../../crates/nxrt-engine/tests/state_kv_pages/batch/agents.rs) exercise tail copies, rewind and eviction.|Host counters exclude device-private allocations.|
+|Recommendation|[Indexed reads](../../../crates/nxrt-session/src/state/publication/tests/indexed.rs) combine shared weights with pinned row corrections under a buffer budget.|The mutable corrections are independent of immutable expert caching.|
+|Mixture of experts|[Cached programs](../../../crates/nxrt-executor/src/selected/expert_dispatch_tests/cache_selection.rs) protect selected experts through eviction, split CPU misses and retry failed cold builds. [Mapped reload](#mapped-expert-weights) preserves placement with external shape constants.|The portable adapter tests the rewrite. The MLX run also checks actual target calls. Neither counts OS page faults.|
+|Transformer|[Projected decode](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs) checks traffic at 32K. [Forks](../../../crates/nxrt-engine/tests/state_kv_pages/batch/agents.rs) exercise tail copies, rewind and eviction. [Eight Metal branches](fork.md#direct-indexed-pool-inputs) compare fixed and shared pool storage. [Alternating sessions](fork.md#alternating-sessions) measure reuse across batch widths.|Device allocation snapshots exclude within-step peaks.|
 |Multi-model pipelines|[Mixed workflows](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs) hand off committed values under budget. [Device tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs) cover sharing, explicit copies and recovery after lost replay.|The default Device tests simulate transfers and completion.|
 |Fixed pipeline inputs|[Two recurrent plans](../../../crates/nxrt-session/src/state/feedback/resident/tests/input/fixed.rs) exchange eight frames at stable addresses. Excluding diagnostic reads, each frame takes one local Device copy or two Host transfers. A declined copy preserves the old feed. Uncertain completion blocks replay.|The C fixture counts plugin calls and allocations. [The CUDA case](../../architecture/STATE_OPERATORS.md#feed-a-running-cycle-from-another-device-plan) needs hardware.|
 
@@ -290,6 +351,36 @@ checks managed slots against explicit tensor feedback. Both paths use NXRT.
 For a second implementation see the [independent ONNX checks](onnx-feedback.md).
 Run [CUDA recovery](../../architecture/STATE_OPERATORS.md#repair-a-lost-device-runtime-from-host)
 separately to check recapture on hardware.
+
+### Mapped expert weights
+
+Moving a Reshape target such as `[-1, 3]` into external data must preserve
+the known expert count. The [reload regression](../../../crates/nxrt-executor/src/selected/expert_dispatch_tests/cache_selection/softmax_first.rs)
+compares two route selections with the unfused graph. It also checks the
+partition because a correct CPU result could hide a lost placement. The
+loader and executor supply their existing weight store to shape inference.
+Only immutable, bounded INT32 and INT64 scalars and vectors are eligible
+for this external read. Without an admitted mapping inference remains
+conservative. The graph keeps the original initializer references.
+
+On M5 Ultra, macOS 27.2.1, all eight optional cache-selection tests passed
+with MLX 0.32.4. These cover dense, affine and packed Q4_K banks, changing
+token counts and ordered Softmax-first routing. The authored graph made
+4, 3 and 4 target calls as routing changed and returned. The separate
+arena test checked release of the physical grant at final scope drop.
+Use the [scoped MLX build](../../../crates/nxrt-ep-mlx/README.md#build-and-verify)
+and the shared host lock. This suite needs the Native arena factory. The
+Drift build used for indexed attention lacks that export.
+
+```sh
+bazelisk test //:nxrt-executor-test //:nxrt-ep-api-test
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+export NXRT_MLX_PLUGIN_PATH="$PWD/target/debug/libnxrt_ep_mlx.dylib"
+export NXRT_HYBRID_MOE_TEST_PLUGIN="$NXRT_MLX_PLUGIN_PATH"
+export NXRT_HYBRID_MOE_TEST_DEVICE=mlx NXRT_HYBRID_MOE_TEST_PROVIDER=mlx
+bazel-bin/_nxrt-executor-test --ignored --test-threads=1 expert_dispatch_fixture::cache_selection::
+bazel-bin/_nxrt-ep-api-test --ignored --exact abi::native_arena::tests::mlx_factory_holds_real_physical_grant_until_final_scope_drop
+```
 
 ## Acceptance record for Mobius and functional state
 
