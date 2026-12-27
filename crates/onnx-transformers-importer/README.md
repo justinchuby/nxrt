@@ -816,6 +816,9 @@ and skip maps. Its outputs are the external low- and high-resolution
 mask logits, IoUs, object scores, and the gated `object_pointer`.
 Encode the high-resolution logits with raw frame features in sigmoid
 mode before committing the new memory entry.
+The engine's `ExternalMaskFrameInitializer` runs the prepared prediction
+and sigmoid memory-entry graphs, commits their slot replacements and
+caller metadata together, and returns predictions only after publication.
 The tracker prompt, decoder, memory, pointer, and frame-bank imports also
 accept the nested `tracker_config` and original `tracker_model.*` weights
 from a built-in `Sam3VideoModel` checkpoint.

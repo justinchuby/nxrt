@@ -6,6 +6,12 @@ use nxrt_session::{
     state::{InvocationSession, StateHandle, StateValue, VersionPin},
 };
 
+mod external_masks;
+pub use external_masks::{
+    ExternalMaskFrame, ExternalMaskFrameInitializer, ExternalMaskPrediction,
+    InitializedExternalMaskBatch,
+};
+
 /// A committed frame bank and its caller-owned frame-to-slot metadata.
 pub struct FrameBankSnapshot<M> {
     bank: StateValue,
@@ -143,18 +149,17 @@ impl<M> FrameBankRuntime<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_ir::{DataType, TensorData, WeightRef};
+    use nxrt_ir::{DataType, Graph, TensorData, WeightRef};
     use nxrt_loader::WeightStore;
     use nxrt_mobius::{
-        builder::{Limits, Parameter},
+        builder::{GraphBuilder, Limits, Parameter},
         component::TensorBinding,
         models::spatial_frame_bank::SpatialFrameBank,
     };
     use nxrt_session::{ExecutionProviderOrder, cpu_allocator, state::BundleOwner};
     use std::{num::NonZeroUsize, sync::Arc};
 
-    #[test]
-    fn frame_bank_runtime_rolls_back_failed_batch_and_rejects_stale_writes() {
+    fn bank_fixture() -> FrameBankRuntime<i32> {
         let model = SpatialFrameBank {
             capacity: NonZeroUsize::new(2).unwrap(),
             pixels: NonZeroUsize::MIN,
@@ -211,7 +216,12 @@ mod tests {
                 Tensor::zeros(DataType::Float32, vec![2, 1, 1]).unwrap(),
             ),
         ];
-        let mut runtime = FrameBankRuntime::new(reader, writer, seed, 0).unwrap();
+        FrameBankRuntime::new(reader, writer, seed, 0).unwrap()
+    }
+
+    #[test]
+    fn frame_bank_runtime_rolls_back_failed_batch_and_rejects_stale_writes() {
+        let mut runtime = bank_fixture();
         let prior = runtime.pin().unwrap();
         let features = Tensor::zeros(DataType::BFloat16, vec![1, 1, 1]).unwrap();
         let positions = Tensor::from_f32(&[1, 1, 1], &[3.]).unwrap();
@@ -239,5 +249,119 @@ mod tests {
         assert_eq!(rows.pointers.to_vec_f32(), [7.]);
         assert!(runtime.commit(&prior, &[entry(1)], 3).is_err());
         assert_eq!(*runtime.pin().unwrap().get().metadata(), 2);
+    }
+
+    #[test]
+    fn frame_bank_runtime_external_mask_batch_publishes_only_after_encoding() {
+        let limits = Limits {
+            max_nodes: 32,
+            max_inline_bytes: 1024,
+        };
+        let tensor_session =
+            |graph: Graph| nxrt_session::InferenceSession::from_graph(graph).unwrap();
+        let dims = || vec![1.into(); 4];
+        let mut prediction = GraphBuilder::new(limits);
+        let mask = prediction
+            .input("input_masks", DataType::Float32, dims())
+            .unwrap();
+        prediction
+            .input("image_embeddings", DataType::Float32, dims())
+            .unwrap();
+        prediction
+            .input("high_res_features.0", DataType::Float32, dims())
+            .unwrap();
+        prediction
+            .input("high_res_features.1", DataType::Float32, dims())
+            .unwrap();
+        let mut op = prediction.ops();
+        let high = op.add(&mask, &mask).unwrap();
+        let pointer = op.reshape_to(&mask, &[1, 1]).unwrap();
+        let score = op.reshape_to(&mask, &[1, 1, 1]).unwrap();
+        for (name, value) in [
+            ("selected_mask_logits", &mask),
+            ("high_res_mask_logits", &high),
+            ("iou_scores", &pointer),
+            ("object_score_logits", &score),
+            ("object_pointer", &pointer),
+        ] {
+            prediction.output(name, value).unwrap();
+        }
+        let mut memory = GraphBuilder::new(limits);
+        let coarse = memory
+            .input("vision_features", DataType::Float32, vec![1.into(); 3])
+            .unwrap();
+        let mask_logits = memory
+            .input("mask_logits", DataType::Float32, dims())
+            .unwrap();
+        let score = memory
+            .input("object_score_logits", DataType::Float32, vec![1.into(); 2])
+            .unwrap();
+        let mut op = memory.ops();
+        let mask_logits = op.reshape_to(&mask_logits, &[1, 1, 1]).unwrap();
+        let score = op.reshape_to(&score, &[1, 1, 1]).unwrap();
+        let encoded = op.add(&coarse, &mask_logits).unwrap();
+        let positions = op.add(&encoded, &score).unwrap();
+        let features = op.cast(&positions, DataType::BFloat16).unwrap();
+        memory.output("memory_features", &features).unwrap();
+        memory.output("memory_positions", &positions).unwrap();
+        let mut initializer = ExternalMaskFrameInitializer::new(
+            tensor_session(prediction.finish().unwrap()),
+            tensor_session(memory.finish().unwrap()),
+        )
+        .unwrap();
+        let mut bank = bank_fixture();
+        let prior = bank.pin().unwrap();
+        let coarse = Tensor::zeros(DataType::Float32, vec![1; 4]).unwrap();
+        let rows = Tensor::from_f32(&[1; 3], &[10.]).unwrap();
+        let a = Tensor::from_f32(&[1; 4], &[2.]).unwrap();
+        let b = Tensor::from_f32(&[1; 4], &[3.]).unwrap();
+        let invalid = Tensor::zeros(DataType::Int64, vec![1; 3]).unwrap();
+        let frame = |slot, mask, vision_features| ExternalMaskFrame {
+            slot,
+            mask,
+            image_embeddings: &coarse,
+            vision_features,
+            fine_features: &coarse,
+            middle_features: &coarse,
+        };
+        let error = initializer
+            .commit_batch(
+                &mut bank,
+                &prior,
+                &[frame(0, &a, &rows), frame(1, &b, &invalid)],
+                1,
+            )
+            .err()
+            .expect("second frame must fail before publication");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("frame-bank slot 1") && error.contains("encode the external prediction")
+        );
+        assert_eq!(bank.pin().unwrap().version(), prior.version());
+        let committed = initializer
+            .commit_batch(
+                &mut bank,
+                &prior,
+                &[frame(1, &b, &rows), frame(0, &a, &rows)],
+                2,
+            )
+            .unwrap();
+        assert_eq!(*committed.version.get().metadata(), 2);
+        assert_eq!(committed.predictions[0].slot, 1);
+        assert_eq!(
+            committed.predictions[0].high_res_mask_logits.to_vec_f32(),
+            [6.]
+        );
+        let rows = bank
+            .read(&committed.version, &[0, 1], &[0, 0], &[1, 0])
+            .unwrap();
+        assert_eq!(rows.positions.to_vec_f32(), [16., 19.]);
+        assert_eq!(rows.features.dtype, DataType::BFloat16);
+        let expected = [16., 19.]
+            .into_iter()
+            .flat_map(|value| half::bf16::from_f32(value).to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.features.try_as_host_bytes().unwrap(), expected);
+        assert_eq!(rows.pointers.to_vec_f32(), [3., 2.]);
     }
 }
