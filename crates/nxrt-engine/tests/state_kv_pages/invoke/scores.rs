@@ -229,7 +229,7 @@ fn additive_rows_borrow_the_declared_slice_and_validate_before_dispatch() -> any
             .map(|rule| rule.score)
             .collect::<Vec<_>>(),
         [Some(KvScoreKind::Additive {
-            broadcast_keys: false,
+            keys: nxrt_ir::state::KvMaskKeys::Full,
             shared_heads: false
         }); 2]
     );

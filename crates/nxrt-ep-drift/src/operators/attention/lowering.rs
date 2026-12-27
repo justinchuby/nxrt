@@ -146,12 +146,12 @@ const MASK_COORDINATES: &str = r#"
 const MASK_PACKED: &str = r#"
   int4 visible = ucl::Init<int4>(0);
   int word = slice / 8;
+  int mb = args.mask_batches == 1 ? 0 : batch;
+  int mh = args.mask_heads == 1 ? 0 : head % args.query_heads;
+  int mq = args.mask.Width() == 1 ? 0 : qpos;
   if (args.scalar_mask != 0) {
-    visible = ucl::Init<int4>(args.mask.Read(0, 0, 0, 0).x);
+    visible = ucl::Init<int4>(args.mask.Read(mq, mb * args.mask_heads + mh, 0, 0).x);
   } else if (word < args.mask.Channels()) {
-    int mb = args.mask_batches == 1 ? 0 : batch;
-    int mh = args.mask_heads == 1 ? 0 : head % args.query_heads;
-    int mq = args.mask.Width() == 1 ? 0 : qpos;
     int4 words = args.mask.Read(mq, mb * args.mask_heads + mh, word / 4, 0);
     uint bits = ucl::Reinterpret<int, uint>(words[word % 4]);
     int flags = ucl::Convert<int>((bits >> ucl::Convert<uint>((slice % 8) * 4)) & 15u);

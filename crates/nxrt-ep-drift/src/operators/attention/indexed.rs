@@ -1,5 +1,5 @@
 //! Read logical K/V through a common Gather table. Only the private
-//! Gather -> Reshape -> optional Transpose edges disappear. The table stays live on every call.
+//! page projections and proven key broadcasts disappear. The table stays live on every call.
 use super::*;
 use nxrt_ir::{
     Graph, NodeId, ValueId, WeightRef, as_static_shape,
@@ -168,7 +168,61 @@ fn read(g: &Graph, output: ValueId) -> Option<Read> {
     })
 }
 
+// Attention zero-extends a short mask. Only an explicit Expand proven
+// to cover the whole logical key axis can turn one column into a repeat.
+// Validate the intermediate without requiring a materializable score grid.
+fn key_broadcast(
+    g: &Graph,
+    mask: ValueId,
+    dtype: DataType,
+    scores: [usize; 4],
+) -> Option<(ValueId, NodeId)> {
+    let n = g.node(g.value(mask).producer()?);
+    let &[Some(source), Some(target)] = n.inputs() else {
+        return None;
+    };
+    if !n.is_default_domain()
+        || n.op_type != "Expand"
+        || g.effective_opset(n)? < 8
+        || !n.overload.is_empty()
+        || !n.attributes.is_empty()
+        || n.has_runtime_artifact()
+        || n.outputs() != [Some(mask)]
+        || g.outputs().contains(&mask)
+        || !g.is_constant_initializer(target)
+    {
+        return None;
+    }
+    let WeightRef::Inline(tensor) = g.initializer(target)? else {
+        return None;
+    };
+    let [rank] = shape(g, target, DataType::Int64)?[..] else {
+        return None;
+    };
+    if !(1..=4).contains(&rank)
+        || tensor.dtype != DataType::Int64
+        || tensor.dims != [rank]
+        || tensor.data.len() != rank * 8
+    {
+        return None;
+    }
+    let target = nxrt_ir::read_vec_le::<i64>(&tensor.data)
+        .ok()?
+        .into_iter()
+        .map(usize::try_from)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()?;
+    let input = shape(g, source, dtype)?;
+    let output = as_static_shape(g.value(mask).shape())?;
+    (input.last() == Some(&1)
+        && output.last() == Some(&scores[3])
+        && nxrt_ir::broadcast_shapes(&input, &target).ok()? == output
+        && nxrt_ir::broadcast_shapes(&output, &scores).ok()? == scores)
+        .then_some((source, n.id()))
+}
+
 struct Candidate {
+    expansion: Option<(ValueId, NodeId)>,
     reads: [(ValueId, Vec<NodeId>); 2],
     fused: Node,
 }
@@ -193,12 +247,14 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     let mut ports = vec![q, k.pool, v.pool];
     // Preserve tiled attention for multi-row queries without live lengths.
     let query = shape(g, q, DataType::Float32)?;
-    let &[_, _, rows, _] = query.as_slice() else {
+    let &[batch, heads, rows, _] = query.as_slice() else {
         return None;
     };
     if rows != 1 && !spec.external_cache {
         return None;
     }
+    let scores = [batch, heads, rows, k.logical[2]];
+    let mut expansion = None;
     let mut inputs = vec![query, k.logical, v.logical];
     let mut boolean_mask = false;
     if let Some(&Some(mask)) = n.inputs().get(3) {
@@ -207,6 +263,12 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
             return None;
         }
         boolean_mask = dtype == DataType::Bool;
+        let mask = if let Some((source, id)) = key_broadcast(g, mask, dtype, scores) {
+            expansion = Some((mask, id));
+            source
+        } else {
+            mask
+        };
         inputs.push(shape(g, mask, dtype)?);
         ports.push(mask);
     }
@@ -232,7 +294,11 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     if attention.outputs[0] != result {
         return None;
     }
-    let (geometry, mask) = (attention.geometry, attention.mask);
+    let (mut geometry, mask) = (attention.geometry, attention.mask);
+    if expansion.is_some() {
+        // The scalar-mask flag selects key zero only. B/H/Q still index the operand.
+        geometry[11] = 1;
+    }
     let table = shape(g, k.table, DataType::Int32)?;
     let pages = Pages {
         count: k.physical[0] as i32,
@@ -264,6 +330,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         external_cache: spec.external_cache,
     }));
     Some(Candidate {
+        expansion,
         reads: [(key, k.nodes), (value, v.nodes)],
         fused,
     })
@@ -284,25 +351,28 @@ impl OptimizationPass for Fuse {
             .filter_map(|n| group(g, n, self.subgroup))
             .collect::<Vec<_>>();
         if !candidates.is_empty() {
-            // A logical pair can serve several differently windowed readers.
-            // Remove each projection once, only if every use of its final
-            // view is a K/V operand replaced in this batch. Other consumers
-            // keep the original view even when a sibling fuses.
-            let selected = candidates
+            // Drop each shared projection exactly once and only when
+            // every consumer bypasses it, including other mask readers.
+            let replaced = candidates
                 .iter()
-                .map(|c| c.fused.id())
+                .flat_map(|c| {
+                    (1..=if c.expansion.is_some() { 3 } else { 2 }).map(|port| (c.fused.id(), port))
+                })
                 .collect::<std::collections::HashSet<_>>();
+            let private = |view| g.uses(view).iter().all(|edge| replaced.contains(edge));
             let mut seen = std::collections::HashSet::new();
             let groups = candidates
                 .into_iter()
                 .map(|candidate| {
                     let mut nodes = vec![candidate.fused.id()];
+                    if let Some((mask, id)) = candidate.expansion
+                        && seen.insert(mask)
+                        && private(mask)
+                    {
+                        nodes.push(id);
+                    }
                     for (view, chain) in candidate.reads {
-                        if seen.insert(view)
-                            && g.uses(view).iter().all(|&(user, port)| {
-                                matches!(port, 1 | 2) && selected.contains(&user)
-                            })
-                        {
+                        if seen.insert(view) && private(view) {
                             nodes.extend(chain);
                         }
                     }
@@ -656,6 +726,52 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_proven_full_key_expansions_repeat_one_column() {
+        for (keys, literal, exposed, dynamic) in [
+            (6, 6, false, false),
+            (1, 1, false, false),
+            (6, 1, false, false),
+            (6, 6, true, false),
+            (6, 6, false, true),
+        ] {
+            let mut g = graph();
+            let source = g.create_value(DataType::Bool, static_shape([2, 2, 1, 1]));
+            g.add_input(source);
+            let target = g.create_value(DataType::Int64, static_shape([4]));
+            g.set_initializer(target, dimensions([2, 2, 1, literal]));
+            if dynamic {
+                g.add_input(target);
+            }
+            let mask = g.create_value(DataType::Bool, static_shape([2, 2, 1, keys]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Expand",
+                vec![Some(source), Some(target)],
+                vec![mask],
+            ));
+            if exposed {
+                g.add_output(mask);
+            }
+            let id = g.value(g.outputs()[0]).producer().unwrap();
+            let mut inputs = g.node(id).inputs().to_vec();
+            inputs.push(Some(mask));
+            g.set_node_inputs(id, inputs.clone());
+            let other = g.create_value(DataType::Float32, static_shape([2, 2, 1, 3]));
+            g.insert_node(Node::new(NodeId(0), "Attention", inputs, vec![other]));
+            g.add_output(other);
+            rewrite(&mut g);
+            let fold = keys == 6 && literal == 6 && !exposed && !dynamic;
+            assert_eq!(g.num_nodes(), if fold { 2 } else { 3 });
+            for node in g.nodes().values().filter(|n| n.op_type == OP) {
+                let plan = Plan::resolve(&g, node).unwrap();
+                assert_eq!(node.inputs()[3], Some(if fold { source } else { mask }));
+                assert_eq!(plan.inputs[3], [2, 2, 1, if fold { 1 } else { keys }]);
+                assert_eq!(plan.geometry[11], i32::from(fold));
+            }
+        }
     }
 
     #[test]
