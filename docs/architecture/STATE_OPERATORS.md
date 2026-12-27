@@ -2038,6 +2038,51 @@ a newer head. A caller that needs every committed version recoverable must
 capture at each such boundary or retain a separate replay path. Recovering
 state does not replay a response or decide whether to retry an operation.
 
+### Continue on Host when no replacement device is available
+
+An application can explicitly move the right to advance a fixed tensor
+bundle between a Device plan and a Host feedback session. Bind both with
+the same `TensorStateSpec` and weight group. The runtime never retries
+the failed step automatically.
+
+```text
+Device A head n ─── failed n+1, ticket settled
+     │
+     └── checkpoint n ──► Host head n ── run ──► Host head n+1
+                                                       │
+                            bounded, complete upload ──┘
+                                       │
+                                       ▼
+                                Device B head n+1
+```
+
+```rust
+let cpu_head = cpu.take_over_checkpoint(&device_head, &saved)?;
+let next = cpu.run(cpu_head.reserve(saved.version())?, inputs)?;
+let device_head = replacement.take_over_host(&cpu_head, &next.state, limits)?;
+assert_eq!(&device_head.version()?, next.state.version());
+```
+
+Host takeover shares the immutable checkpoint without reading the source
+device. Validate the exact version, spec, fixed extents and shared symbols
+among feedback inputs. Ordinary feeds and invocation-specific guards
+remain checks on the next run. Returning to a device requires a compatible
+concrete profile and explicit staging and upload budgets.
+
+Each successful move keeps the lineage and epoch. All clones of the old
+handle become revoked. Pass the returned handle to every future writer.
+Pins retain their backing and independent forks keep their own admission.
+An active writer prevents takeover. The final check requires the same
+physical source pin under the old head lock. Concurrent takeover has one
+winner. Failed preparation leaves the source alone. Use same-type replica
+installation when existing aliases should follow a new Device placement.
+
+The [feedback tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+continue a two-slot recurrence after a lost fence, run the next step on
+Native CPU, reject a partial upload and return to a fresh Device plan.
+The [coordinator tests](../../crates/nxrt-session/src/state/publication/tests.rs)
+race two transfers and reject replaced or stale sources.
+
 ### Change Device capacity with the next step
 
 A larger fixed input has different observable contents. Keep those inputs

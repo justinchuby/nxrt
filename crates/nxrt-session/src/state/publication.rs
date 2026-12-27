@@ -188,6 +188,14 @@ impl<T> Head<T> {
         self.writer.as_ref().filter(|a| a.get().is_none())
     }
 
+    fn check_transfer(&self, source: &VersionPin<T>) -> Result<(), StateConflict> {
+        source.check_representation(self.current()?)?;
+        if self.active_writer().is_some() {
+            return Err(StateConflict::Busy);
+        }
+        Ok(())
+    }
+
     fn abort(&mut self) {
         if let Some(attempt) = self.writer.take() {
             attempt.get_or_init(|| WriteOutcome::Aborted);
@@ -215,7 +223,10 @@ impl<T> StateHandle<T> {
     }
 
     fn from_shared(value: Arc<T>, lineage: Arc<()>) -> Self {
-        let version = StateVersion { lineage, epoch: 0 };
+        Self::from_version(value, StateVersion { lineage, epoch: 0 })
+    }
+
+    fn from_version(value: Arc<T>, version: StateVersion) -> Self {
         Self(Arc::new(Mutex::new(Head {
             current: Some(VersionPin { version, value }),
             writer: None,
@@ -300,6 +311,30 @@ impl<T> StateHandle<T> {
     /// advisory only. Installation repeats the check under the head lock.
     pub(super) fn check_replica_source(&self, source: &VersionPin<T>) -> Result<(), StateConflict> {
         source.check_representation(lock(&self.0).current()?)
+    }
+
+    /// Check before starting a representation change that also moves the
+    /// writer to a differently typed handle. The final check is authoritative.
+    pub(super) fn check_transfer(&self, source: &VersionPin<T>) -> Result<(), StateConflict> {
+        lock(&self.0).check_transfer(source)
+    }
+
+    /// Only for adapters that proved a complete lossless copy of this pin.
+    /// Prepare the destination privately. Closing the old handle (including
+    /// all aliases) is the sole linearization point. Pins survive the move.
+    pub(super) fn transfer_verified<U>(
+        &self,
+        source: &VersionPin<T>,
+        replica: impl Into<Arc<U>>,
+    ) -> Result<StateHandle<U>, StateConflict> {
+        let destination = StateHandle::from_version(replica.into(), source.version.clone());
+        let retired = {
+            let mut head = lock(&self.0);
+            head.check_transfer(source)?;
+            head.current.take()
+        };
+        drop(retired);
+        Ok(destination)
     }
 
     /// Install a ready, lossless copy of the exact source allocation. T's

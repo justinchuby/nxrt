@@ -110,6 +110,16 @@ fn build_plan(
         )
         .unwrap(),
     );
+    let session = InferenceSession::builder()
+        .model_graph(profile_graph(capacity), Default::default())
+        .execution_provider(provider.clone())
+        .weight_sharing_group(group)
+        .build()
+        .unwrap();
+    bind_pair(&provider, &session, spec, false)
+}
+
+fn profile_graph(capacity: usize) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let [x, x1] = ["x", "x1"]
@@ -130,13 +140,44 @@ fn build_plan(
             vec![out],
         ));
     }
-    let session = InferenceSession::builder()
-        .model_graph(g, Default::default())
-        .execution_provider(provider.clone())
+    g
+}
+
+fn host_profile(
+    group: &SharedWeightGroup,
+    spec: &TensorStateSpec,
+    capacity: usize,
+) -> crate::state::FeedbackSession {
+    bind_host(group, spec, profile_graph(capacity))
+}
+
+fn bind_host(
+    group: &SharedWeightGroup,
+    spec: &TensorStateSpec,
+    graph: Graph,
+) -> crate::state::FeedbackSession {
+    InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Cpu)
         .weight_sharing_group(group)
         .build()
-        .unwrap();
-    bind_pair(&provider, &session, spec, false)
+        .unwrap()
+        .bind_state(
+            spec,
+            &[
+                GraphStateBinding {
+                    slot: "x",
+                    input: "x",
+                    output: "x1",
+                },
+                GraphStateBinding {
+                    slot: "v",
+                    input: "v",
+                    output: "v1",
+                },
+            ],
+        )
+        .unwrap()
 }
 
 fn start(a: &ResidentFeedbackSession, spec: &TensorStateSpec) -> StateHandle<ResidentState> {
@@ -882,4 +923,127 @@ fn growth_publishes_only_with_a_complete_recoverable_successor() {
         .state;
     assert_eq!(next.version().epoch(), 2);
     check_values(&next, &[7., 17., 18., 19., 5., 27., 28., 29.], 8.);
+}
+
+#[test]
+fn lost_device_continues_on_cpu_then_returns_without_replay_or_a_second_writer() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("fallback-source", "growth-late-failure", &group, &spec, 2);
+    let source = start(&a.plan, &spec);
+    let alias = source.clone();
+    let host = HostTensorAllocator::standalone();
+    let step = |f: &Fixture, head| f.plan.warmup(reserve(head), &[], &mut f.outputs(), 65536);
+    let (first, checkpoint) = step(&a, &source)
+        .unwrap()
+        .publish_with_checkpoint(&host, 36, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    assert!(step(&a, &source).is_err());
+    assert!(a.plan.stream().ensure_idle().is_err());
+    let bytes = a.bytes();
+    let mut cpu = host_profile(&group, &spec, 2);
+    let pending = reserve(&source);
+    assert!(matches!(
+        cpu.take_over_checkpoint(&source, &checkpoint),
+        Err(SessionError::StateConflict(StateConflict::Busy))
+    ));
+    drop(pending);
+    assert!(matches!(
+        cpu.take_over_checkpoint(&first.state.fork(), &checkpoint),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    for wrong in [
+        host_profile(&group, &schema_for(&group), 2),
+        host_profile(&group, &spec, 4),
+    ] {
+        assert!(wrong.take_over_checkpoint(&source, &checkpoint).is_err());
+        assert_eq!(alias.version().unwrap(), *checkpoint.version());
+    }
+    let recovered = cpu.take_over_checkpoint(&source, &checkpoint).unwrap();
+    assert_eq!(recovered.version().unwrap(), *first.state.version());
+    assert_eq!(alias.version(), Err(StateConflict::Revoked));
+    assert_eq!(a.bytes(), bytes);
+    let fork = recovered.pin().unwrap().fork();
+    let second = cpu
+        .run(recovered.reserve(checkpoint.version()).unwrap(), &[])
+        .unwrap()
+        .state;
+    assert_eq!(second.version().epoch(), 2);
+    assert_eq!(
+        second.get().get("x").unwrap().to_vec_f32(),
+        [7., 97., 5., 98.]
+    );
+    assert_eq!(
+        fork.pin().unwrap().get().get("v").unwrap().to_vec_f32(),
+        [4.]
+    );
+
+    let (_b, b) = fixture("fallback-broken", "growth-upload-failure", &group, &spec, 2);
+    assert!(b.plan.take_over_host(&recovered, &second, LIMITS).is_err());
+    assert!(b.plan.stream().ensure_idle().is_err());
+    assert_eq!(recovered.version().unwrap(), *second.version());
+    let (_c, c) = fixture("fallback-return", "growth-target", &group, &spec, 2);
+    let write = recovered.reserve(second.version()).unwrap();
+    assert!(matches!(
+        c.plan.take_over_host(&recovered, &second, LIMITS),
+        Err(SessionError::StateConflict(StateConflict::Busy))
+    ));
+    drop(write);
+    assert!(
+        c.plan
+            .take_over_host(&recovered, &second, ResidentTransferLimits::default())
+            .is_err()
+    );
+    assert_eq!(c.bytes(), 0);
+    let returned = c.plan.take_over_host(&recovered, &second, LIMITS).unwrap();
+    assert_eq!(c.bytes(), 20);
+    assert_eq!(returned.version().unwrap(), *second.version());
+    assert_eq!(recovered.version(), Err(StateConflict::Revoked));
+    assert_eq!(second.get().get("v").unwrap().to_vec_f32(), [8.]);
+    assert!(matches!(
+        cpu.take_over_checkpoint(&returned, &checkpoint),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    let third = step(&c, &returned).unwrap().publish().unwrap().state;
+    assert_eq!(third.version().epoch(), 3);
+    check_values(&third, &[15., 105., 13., 106.], 16.);
+}
+
+#[test]
+fn takeover_rejects_a_shared_symbol_conflict_before_retiring_device_access() {
+    let (group, spec) = profiles();
+    let (_dir, f) = fixture("fallback-symbol", "growth-source", &group, &spec, 2);
+    let source = start(&f.plan, &spec);
+    let checkpoint = ResidentCheckpoint::capture(
+        &source.pin().unwrap(),
+        &HostTensorAllocator::standalone(),
+        36,
+    )
+    .unwrap();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let shared = graph.intern_symbol("shared");
+    for (name, shape) in [
+        ("x", vec![2.into(), shared.into()]),
+        ("v", vec![shared.into()]),
+    ] {
+        let input = graph.create_named_value(name, DataType::Float32, shape.clone());
+        let output = graph.create_named_value(format!("{name}1"), DataType::Float32, shape);
+        graph.add_input(input);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(input)],
+            vec![output],
+        ));
+        graph.add_output(output);
+    }
+    let target = bind_host(&group, &spec, graph);
+    let error = target
+        .take_over_checkpoint(&source, &checkpoint)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("extent"), "{error}");
+    assert_eq!(source.version().unwrap(), *checkpoint.version());
+    check_values(&source.pin().unwrap(), &[1., 91., -1., 92.], 2.);
 }
