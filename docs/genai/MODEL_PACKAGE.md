@@ -828,7 +828,7 @@ changes the source graph's state effects.
 #### Repacking after warmup
 
 When a host chooses to distribute a warmed artifact, keep the source graph
-available for other targets. Give the host's export a new variant-relative
+available for other targets. Give the host's export a variant-relative
 path and an exact target derived from the live configuration. Include the
 artifact kind and revision in that contract. A Metal pipeline archive and
 an embedded EPContext require different consumers.
@@ -852,10 +852,16 @@ output.sync_all()?;
 
 Each entry in `profiles` pairs a `PreparedArtifact` with its local file path.
 Submit all profiles together, including profiles for other variants or
-components. Use a unique target per variant and a unique resolved member path
-across the package. The writer checks the batch before reading new payloads.
-It inlines only selected documents. The combined external JSON input to inline
-and the resulting manifest each have a 4 MiB limit.
+components. Use a unique target per variant. The writer checks the batch
+before reading new payloads and inlines only selected documents. The combined
+external JSON input to inline and the resulting manifest each have a 4 MiB limit.
+
+To share identical bytes across targets in one variant, give each profile
+the same exact prepared member path, for example a path derived from the
+payload digest. Supply a reader for every export, even when extending an
+existing package. The writer compares the streams byte for byte as it writes
+one member. A mismatch fails the repack. Different variants must use distinct
+paths. Each target still requires independent host approval when loaded.
 
 Write to a fresh staging file. The writer orders new profiles by file name,
 checks each reader against its declared length and streams the original

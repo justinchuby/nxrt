@@ -789,3 +789,104 @@ fn repack_preflights_the_whole_batch_and_checks_stream_lengths() {
         );
     }
 }
+
+#[test]
+fn repack_shares_one_verified_member_across_exact_profiles() {
+    use crate::{PreparedArtifact, PreparedExport, PreparedSelection, SelectionRequest};
+
+    // Exceed two comparison buffers, including a partial final read.
+    const SIZE: usize = 16385;
+    fn profile(device: &str) -> PreparedArtifact {
+        let mut target = prepared_target();
+        target.device = device.into();
+        PreparedArtifact {
+            target,
+            file: "prepared/shared".into(),
+        }
+    }
+    fn export<'a>(
+        artifact: &'a PreparedArtifact,
+        source: &'a [u8],
+    ) -> PreparedExport<'a, &'a [u8]> {
+        PreparedExport {
+            component: "model",
+            variant: "warm",
+            artifact,
+            length: SIZE as u64,
+            source,
+        }
+    }
+    let bytes = vec![7; SIZE];
+    let (a, b) = (profile("a"), profile("b"));
+    let mut source = open(shared_source("xyz", SHARED_EXECUTOR)).unwrap();
+    let sink = || Cursor::new(Vec::new());
+    let pair = source
+        .repack_with_prepared(sink(), [export(&b, &bytes), export(&a, &bytes)])
+        .unwrap();
+    let single = source
+        .repack_with_prepared(sink(), [export(&a, &bytes)])
+        .unwrap();
+    let mut previous = open(single.into_inner()).unwrap();
+    let incremental = previous
+        .repack_with_prepared(sink(), [export(&b, &bytes)])
+        .unwrap();
+    assert_eq!(pair.get_ref(), incremental.get_ref());
+    let mut package = open(pair.into_inner()).unwrap();
+    assert_eq!(
+        package
+            .members()
+            .filter(|(name, _)| name.starts_with("v/prepared/"))
+            .collect::<Vec<_>>(),
+        [("v/prepared/shared", SIZE as u64)]
+    );
+    let index = package
+        .select_graph_index(None, &SelectionRequest::named("warm"), 4096)
+        .unwrap();
+    for artifact in [&a, &b] {
+        let result = index
+            .load_prepared(
+                &artifact.target,
+                SIZE as u64,
+                |name, limit| package.read(name, limit),
+                |target, payload| target == &artifact.target && payload == bytes,
+            )
+            .unwrap();
+        assert!(matches!(result, PreparedSelection::Admitted(_)));
+    }
+
+    let mut changed = bytes.clone();
+    changed[SIZE - 1] ^= 1;
+    let long = vec![7; SIZE + 1];
+    for mismatch in [&changed[..], &bytes[..SIZE - 1], &long[..]] {
+        for error in [
+            source
+                .repack_with_prepared(sink(), [export(&a, &bytes), export(&b, mismatch)])
+                .unwrap_err(),
+            previous
+                .repack_with_prepared(sink(), [export(&b, mismatch)])
+                .unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(
+                message.contains("v/prepared/shared")
+                    && message.contains("different prepared payloads"),
+                "{message}"
+            );
+        }
+    }
+    let mut invalid = export(&b, &bytes);
+    invalid.length -= 1;
+    let mut destination = sink();
+    let error = source
+        .repack_with_prepared(&mut destination, [export(&a, &bytes), invalid])
+        .unwrap_err();
+    assert!(error.to_string().contains("lengths"), "{error}");
+    assert!(destination.get_ref().is_empty());
+    let mut invalid = export(&b, &bytes);
+    invalid.variant = "other";
+    let error = previous
+        .repack_with_prepared(&mut destination, [invalid])
+        .unwrap_err();
+    assert!(error.to_string().contains("colliding"), "{error}");
+    assert!(destination.get_ref().is_empty());
+}

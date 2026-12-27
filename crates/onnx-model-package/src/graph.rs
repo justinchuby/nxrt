@@ -94,7 +94,8 @@ impl<R: Read + Seek> PackageArchive<R> {
     /// sink on error and authenticate the new distribution before release.
     /// The host owns target identity and must exclude runtime handles and state.
     ///
-    /// Targets must be unique per variant and member names across the archive.
+    /// Targets must be unique per variant. Only identical prepared payloads
+    /// within one variant may share an exact member name.
     /// Validate the whole index before reading payloads. Emit new profiles in
     /// file order and stream original members once through CRC verification.
     /// The sum of inlined external JSON inputs and the final manifest each
@@ -109,7 +110,7 @@ impl<R: Read + Seek> PackageArchive<R> {
             export.artifact.target.validate()?;
             if export.length == 0 || export.artifact.file.starts_with("sha256:") {
                 return Err(PackageError::Invalid(format!(
-                    "prepared file {:?} requires a nonempty payload and a new variant-relative path",
+                    "prepared file {:?} requires a nonempty payload and a variant-relative path",
                     export.artifact.file
                 )));
             }
@@ -129,7 +130,7 @@ impl<R: Read + Seek> PackageArchive<R> {
             source,
         };
         let mut manifest: Value = self.document(MANIFEST_FILE, MAX_JSON_BYTES)?;
-        let mut additions = Vec::new();
+        let mut additions = BTreeMap::new();
         let mut remaining = MAX_JSON_BYTES;
         for ((component, variant), mut group) in groups {
             let selected = self.select_graph_index(
@@ -141,7 +142,10 @@ impl<R: Read + Seek> PackageArchive<R> {
             let mut targets: std::collections::HashSet<_> =
                 existing.iter().map(|a| &a.target).collect();
             let index = self.prepared_index(&mut manifest, &selected, component, &mut remaining)?;
-            group.sort_unstable_by_key(|e| &e.artifact.file);
+            let prior_files: std::collections::HashSet<_> =
+                existing.iter().map(|a| a.file.as_str()).collect();
+            let mut members = BTreeMap::new();
+            group.sort_unstable_by_key(|e| (&e.artifact.file, &e.artifact.target));
             for export in group {
                 let artifact = export.artifact;
                 if !targets.insert(&artifact.target) {
@@ -150,9 +154,29 @@ impl<R: Read + Seek> PackageArchive<R> {
                         artifact.file
                     )));
                 }
-                let member = selected.manifest.member(&selected.base, &artifact.file)?;
                 index.push(serde_json::to_value(artifact).map_err(json_error)?);
-                additions.push((member, export.length, export.source));
+                let (length, readers) = members
+                    .entry(artifact.file.as_str())
+                    .or_insert_with(|| (export.length, Vec::new()));
+                if export.length != *length {
+                    return Err(PackageError::Invalid(format!(
+                        "prepared file {:?} has lengths {length} and {}, use distinct paths for different payloads",
+                        artifact.file, export.length
+                    )));
+                }
+                readers.push(export.source);
+            }
+            for (file, payload) in members {
+                let member = selected.manifest.member(&selected.base, file)?;
+                if additions.contains_key(&member)
+                    || member == selected.model_member()
+                    || (self.contains(&member) && !prior_files.contains(file))
+                {
+                    return Err(PackageError::Invalid(format!(
+                        "colliding ZIP member {member:?}, share only prepared files in the same variant"
+                    )));
+                }
+                additions.insert(member, payload);
             }
         }
         let updated = serde_json::to_vec(&manifest).map_err(json_error)?;

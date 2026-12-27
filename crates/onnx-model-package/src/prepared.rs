@@ -11,7 +11,7 @@ use std::{
 /// Construct independently from the selected graph, bound weights and live
 /// provider configuration. Never copy these facts from the untrusted manifest.
 /// Each identity includes its own revision. No wildcard matching is permitted.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedTarget {
     pub graph: String,
@@ -61,7 +61,9 @@ pub struct PreparedArtifact {
 }
 
 /// One immutable product to add to a package. The reader must supply
-/// exactly `length` bytes from its current position through EOF.
+/// exactly `length` bytes from its current position through EOF. Use the
+/// same variant-relative path to share identical payloads within a variant.
+/// Every profile supplies its own reader. The writer checks byte equality.
 pub struct PreparedExport<'a, S> {
     pub component: &'a str,
     pub variant: &'a str,
