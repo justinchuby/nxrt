@@ -167,6 +167,72 @@ fn select(offers: &[Offer]) -> Result<StateSelection<FixedBundleProgram>> {
 }
 
 #[test]
+fn movable_drain_reports_late_failure_and_local_decline_preserves_finish() -> Result<()> {
+    use std::{rc::Rc, sync::mpsc};
+    struct Late(mpsc::Receiver<()>);
+    impl FeedbackDrain for Late {
+        fn wait_timeout(&self, _: Duration) -> bool {
+            // This test polls only before releasing the fence.
+            assert!(matches!(self.0.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            false
+        }
+        fn discard(self: Box<Self>) -> EpResult<()> {
+            self.0.recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(EpError::KernelFailed("late device failure".into()))
+        }
+    }
+    // The complete submission itself cannot move. A provider can separate
+    // its thread-local result machinery from a portable retirement fence.
+    struct Local(Rc<[u8; 16]>, Option<Late>);
+    impl FeedbackDrain for Local {
+        fn wait_timeout(&self, timeout: Duration) -> bool {
+            self.1.as_ref().is_none_or(|f| f.wait_timeout(timeout))
+        }
+        fn discard(self: Box<Self>) -> EpResult<()> {
+            self.1.map_or(Ok(()), |f| Box::new(f).discard())
+        }
+    }
+    impl FeedbackSubmission for Local {
+        fn try_into_drain(
+            mut self: Box<Self>,
+        ) -> std::result::Result<Box<dyn FeedbackDrain + Send>, Box<dyn FeedbackSubmission>>
+        {
+            match self.1.take() {
+                Some(fence) => Ok(Box::new(fence)),
+                None => Err(self),
+            }
+        }
+        fn finish(self: Box<Self>, _: &mut [TensorMut]) -> EpResult<Box<dyn FeedbackSnapshot>> {
+            assert!(self.1.is_none());
+            Ok(Box::new(Snapshot(vec![self.0.to_vec()])))
+        }
+    }
+    let plan = select(&[Offer::Bind(STORAGE)])?.program.unwrap();
+    let make = |fence| PendingFixedBundle {
+        origin: plan.origin.clone(),
+        pending: Box::new(Local(Rc::new([3; 16]), fence)),
+    };
+    let local = make(None).try_into_drain().err().unwrap();
+    assert!(local.wait_timeout(Duration::ZERO));
+    let mut out = [0; 4];
+    local.finish(&mut [])?.read(&mut [output(&mut out)])?;
+    assert_eq!(out, [0x03030303; 4]);
+    let (signal, fence) = mpsc::channel();
+    let drain = make(Some(Late(fence))).try_into_drain().ok().unwrap();
+    let provider = plan.provider().to_owned();
+    drop(plan);
+    assert!(!drain.wait_timeout(Duration::ZERO));
+    let worker = std::thread::spawn(move || drain.wait());
+    signal.send(()).unwrap();
+    let err = worker.join().unwrap().unwrap_err();
+    assert!(
+        matches!(&err, SessionError::StateProvider { provider: name, phase: "discard", .. } if *name == provider)
+    );
+    assert!(err.to_string().contains("late device failure"), "{err}");
+    Ok(())
+}
+
+#[test]
 fn declines_allow_fallback_and_compile_failure_is_terminal() {
     let native = source();
     let cpu = CpuExecutionProvider::new().unwrap();

@@ -71,13 +71,22 @@ pub trait FeedbackSnapshot: Any {
     fn read(&self, fields: &mut [TensorMut]) -> Result<()>;
 }
 
-/// One accepted submission. Own every lease through completion, even when
-/// abandoned. Dropping a pending request may block. Never publish from here.
-pub trait FeedbackSubmission {
+/// Own every lease through completion, even when abandoned. Dropping
+/// the owner may block. Neither timeout nor cancellation proves completion.
+pub trait FeedbackDrain {
     /// A timeout leaves the request intact. Readiness includes failure.
     fn wait_timeout(&self, timeout: Duration) -> bool;
-    fn finish(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<Box<dyn FeedbackSnapshot>>;
     fn discard(self: Box<Self>) -> Result<()>;
+}
+
+/// One accepted submission. Only finish may expose a successor.
+pub trait FeedbackSubmission: FeedbackDrain {
+    fn finish(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<Box<dyn FeedbackSnapshot>>;
+    /// Give up the result and transfer the leases to a movable drain
+    /// without waiting. Thread-affine providers return `Err(self)` intact.
+    fn try_into_drain(
+        self: Box<Self>,
+    ) -> std::result::Result<Box<dyn FeedbackDrain + Send>, Box<dyn FeedbackSubmission>>;
 }
 
 /// A local execution instance. State fields follow the projected links.

@@ -3,8 +3,8 @@
 //! Ordinary tensor dispatch and the plugin ABI do not use this extension.
 mod feedback;
 pub use feedback::{
-    FeedbackCapacity, FeedbackSnapshot, FeedbackStorage, FeedbackSubmission, FixedBundleCompiler,
-    FixedBundleKernel,
+    FeedbackCapacity, FeedbackDrain, FeedbackSnapshot, FeedbackStorage, FeedbackSubmission,
+    FixedBundleCompiler, FixedBundleKernel,
 };
 mod chain;
 mod conv;

@@ -169,6 +169,33 @@ cannot restore it. A snapshot limit failure aborts the entire attempt.
 The [Native tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 cover mixed rollback, a moved archive, branch isolation and owner rejection.
 
+### Cancelling a fixed bundle without blocking the caller
+
+Cancelling revokes the right to publish immediately. A device may still be
+using both state banks and ordinary I/O. When a caller needs to resume from
+a Host standby while that work retires, it can give up the result and
+transfer just the wait to its own worker.
+
+```rust,ignore
+drop(ticket);
+match pending.try_into_drain() {
+    Ok(drain) => worker_queue.push(drain),
+    Err(local) => local_queue.push(local),
+}
+```
+
+Only the drain is guaranteed to be `Send`. It has no way to read outputs
+or publish state. A thread-affine provider can return the original
+submission intact. The caller chooses the queues, bounds outstanding
+work and retains ownership on enqueue failure. NXRT starts no worker.
+
+Poll `drain.wait_timeout(duration)` or `local.wait_timeout(duration)`.
+Readiness includes failure. Consume a ready item with `drain.wait()?`
+or `local.discard()?` to observe the result. Dropping either item can
+block, so do this outside coordinator locks. A timeout leaves ownership
+unchanged. If completion remains unknown, keep the item isolated and
+budget its storage while admitting replacement work.
+
 ### Fixed bundle checkpoints
 
 A program can keep state on device for every step and pay for a Host
