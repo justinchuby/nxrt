@@ -352,6 +352,14 @@ An artifact supplies tensor data only. A required opaque slot still takes
 a live value from the caller. Use `ManagedWorkflow::open_package` to resolve
 assets. The in-memory API has no implicit filesystem access.
 
+Use [`ManagedWorkflow::open_package_group`](../architecture/STATE_OPERATORS.md#handing-a-committed-bundle-to-another-workflow)
+to load related stages from one directory or archive. Only requested programs
+resolve their dependencies. They share external weight mappings, a single
+budget for package input tensors, and one owner for each common slot ID.
+Each program still needs its own initial state or an explicit handoff.
+Open unrelated programs separately when the same slot name has different
+meanings.
+
 #### Inspecting, running and serving the root workflow
 
 For managed text generation, point the CLI or server at the self-contained

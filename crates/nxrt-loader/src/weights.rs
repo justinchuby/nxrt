@@ -53,6 +53,28 @@ fn checked_mapping_capacity(current: u64, added: u64) -> Result<u64, LoaderError
     current.checked_add(added).ok_or_else(||LoaderError::Mmap(format!("external mapping capacity {current}+{added} overflows; reduce backing files before loading")))
 }
 
+/// Temporary package index. Each graph acquires just the mappings it opens.
+/// No initializer names, path aliases or unrelated leases enter its store.
+#[derive(Debug, Default)]
+pub(super) struct PackageMappings(HashMap<PathBuf, Arc<MappedFile>>);
+
+impl PackageMappings {
+    pub(super) fn build<T>(
+        &mut self,
+        store: &mut WeightStore,
+        build: impl FnOnce(&mut WeightStore) -> Result<T, LoaderError>,
+    ) -> Result<T, LoaderError> {
+        store.siblings = Some(Box::new(std::mem::take(self)));
+        let result = build(store);
+        *self = *store.siblings.take().expect("package scope installed");
+        let graph = result?;
+        for (path, file) in &store.mmaps {
+            self.0.entry(path.clone()).or_insert_with(|| file.clone());
+        }
+        Ok(graph)
+    }
+}
+
 /// A resolved set of initializer weights, keyed by the value they populate,
 /// plus the live memory maps backing any external data files.
 #[derive(Debug, Default)]
@@ -64,6 +86,7 @@ pub struct WeightStore {
     /// Live memory maps for external-data files, keyed by absolute path.
     mmaps: HashMap<PathBuf, Arc<MappedFile>>,
     mapping_aliases: HashMap<PathBuf, PathBuf>,
+    siblings: Option<Box<PackageMappings>>,
     // A package can grant a narrower scope than raw file loading.
     pub(crate) package_root: Option<PackageRoot>,
     /// Verified SHA-256 content digests cached per immutable external mmap span
@@ -789,7 +812,8 @@ impl WeightStore {
                 });
         }
         let path = source.source().path();
-        if let Some(existing) = self.mmaps.get(path) {
+        if self.reuse_mapping(path)? {
+            let existing = &self.mmaps[path];
             if existing.id != source.mapping().identity() {
                 return Err(source.source().validation_error(format!("source conflicts with another map at '{}'; bind the same prepared source before loading weights",path.display())));
             }
@@ -880,17 +904,34 @@ impl WeightStore {
         mmap.mmap.get(offset..offset.checked_add(length)?)
     }
 
+    fn reuse_mapping(&mut self, canonical: &Path) -> Result<bool, LoaderError> {
+        if self.mmaps.contains_key(canonical) {
+            return Ok(true);
+        }
+        let Some(mapped) = self.siblings.as_ref().and_then(|s| s.0.get(canonical)) else {
+            return Ok(false);
+        };
+        checked_mapping_capacity(
+            self.checked_mapped_external_bytes()?,
+            mapped.mmap.len() as u64,
+        )?;
+        self.mmaps.insert(canonical.to_owned(), mapped.clone());
+        Ok(true)
+    }
+
     fn mmap_file(&mut self, path: &Path) -> Result<(), LoaderError> {
         let io = |operation, source| LoaderError::ExternalMappingIo {
             path: path.to_path_buf(),
             operation,
             source,
         };
+        if matches!(self.package_root, Some(PackageRoot::Members { .. }))
+            && self.reuse_mapping(path)?
+        {
+            return Ok(());
+        }
         let (canonical, bytes, member) = match &self.package_root {
             Some(root @ PackageRoot::Members { source, .. }) => {
-                if self.mmaps.contains_key(path) {
-                    return Ok(());
-                }
                 let relative = root.relative(path)?;
                 (
                     path.to_owned(),
@@ -904,7 +945,7 @@ impl WeightStore {
                 if let Some(root) = root {
                     root.relative(&canonical)?;
                 }
-                if self.mmaps.contains_key(&canonical) {
+                if self.reuse_mapping(&canonical)? {
                     self.mapping_aliases.insert(path.to_path_buf(), canonical);
                     return Ok(());
                 }

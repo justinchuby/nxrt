@@ -15,15 +15,29 @@ struct TensorSource {
     dtype: DataType,
 }
 
-impl InputArtifacts {
+/// One package selection can bind a member several times. Each binding
+/// can become writable, even when its immutable source is already admitted.
+pub(crate) struct InputArtifactScope {
+    available: usize,
+    binary_limit: usize,
+    members: BTreeMap<String, Arc<Vec<u8>>>,
+}
+
+impl InputArtifactScope {
+    pub(crate) fn new(limits: &OnnxLoadLimits) -> Self {
+        Self {
+            available: limits.inline_tensor_bytes.get(),
+            binary_limit: limits.binary_bytes.get(),
+            members: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn load(
+        &mut self,
         workflow: &WorkflowSpec,
-        limits: &OnnxLoadLimits,
         mut read: impl FnMut(&str, &str, usize) -> Result<Vec<u8>>,
-    ) -> Result<Self> {
-        let mut result = Self::default();
-        let mut available = limits.inline_tensor_bytes.get();
-        let mut members = BTreeMap::new();
+    ) -> Result<InputArtifacts> {
+        let mut result = InputArtifacts::default();
         for (name, input) in &workflow.inputs {
             let WorkflowInputSource::Artifact { path } = &input.source else {
                 continue;
@@ -49,15 +63,16 @@ impl InputArtifacts {
                 })?;
             // Count a member per declared input. Even shared source bytes can
             // materialize multiple independent tensor values on one turn.
-            available = available.checked_sub(size).ok_or_else(|| ModelIoError::InvalidArgument(format!(
+            let available = self.available;
+            self.available = available.checked_sub(size).ok_or_else(|| ModelIoError::InvalidArgument(format!(
                 "{field} needs {size} bytes with {available} left, reduce the input tensors or raise inline_tensor_bytes"
             )))?;
-            if size > limits.binary_bytes.get() {
+            if size > self.binary_limit {
                 return Err(ModelIoError::InvalidArgument(format!(
                     "{field} needs {size} bytes, reduce its size or raise binary_bytes"
                 )));
             }
-            let bytes = match members.entry(path.as_str()) {
+            let bytes = match self.members.entry(path.clone()) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
                     let bytes = read(path, &field, size).map_err(|err|
@@ -85,6 +100,16 @@ impl InputArtifacts {
             );
         }
         Ok(result)
+    }
+}
+
+impl InputArtifacts {
+    pub(crate) fn load(
+        workflow: &WorkflowSpec,
+        limits: &OnnxLoadLimits,
+        read: impl FnMut(&str, &str, usize) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        InputArtifactScope::new(limits).load(workflow, read)
     }
 
     pub(crate) fn read_file(path: &Path, size: usize) -> Result<Vec<u8>> {
@@ -176,6 +201,25 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("binary_bytes"));
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_artifacts_share_reads_and_bound_all_private_values() -> Result<()> {
+        let limits = OnnxLoadLimits {
+            inline_tensor_bytes: 32.try_into().unwrap(),
+            ..Default::default()
+        };
+        let mut scope = InputArtifactScope::new(&limits);
+        let w = two_inputs();
+        let first = scope.load(&w, |_, _, n| Ok(vec![0; n]))?;
+        let second = scope.load(&w, |_, _, _| panic!("member already admitted"))?;
+        assert!(Arc::ptr_eq(&first.0["a"].bytes, &second.0["b"].bytes));
+        let err = scope
+            .load(&w, |_, _, _| panic!("over budget"))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("inline_tensor_bytes"));
         Ok(())
     }
 

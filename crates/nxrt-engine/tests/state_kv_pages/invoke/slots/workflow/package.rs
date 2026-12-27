@@ -13,7 +13,7 @@ use std::{
 };
 
 #[derive(Debug, Default)]
-struct Mappings(AtomicUsize);
+struct Mappings(AtomicUsize, Arc<()>);
 
 impl ExternalMappingAdmission for Mappings {
     fn reserve(
@@ -24,7 +24,7 @@ impl ExternalMappingAdmission for Mappings {
         assert!(path.ends_with("bias.bin"));
         assert_eq!(bytes, 8);
         self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(Box::new(()))
+        Ok(Box::new(self.1.clone()))
     }
 }
 
@@ -75,6 +75,157 @@ fn inputs(delta: f32) -> anyhow::Result<nxrt_engine::PipelineTensors> {
     let mut inputs = request(delta)?.inputs;
     inputs.remove("seed");
     Ok(inputs)
+}
+
+fn with_consumer(root: &Path) -> anyhow::Result<serde_json::Value> {
+    let mut doc = write_package(root)?;
+    artifact_seed(root, &mut doc)?;
+    let mut next = doc["pipeline"]["workflow"].clone();
+    next.as_object_mut().unwrap().remove("components");
+    for name in ["left", "right"] {
+        next["slot_groups"]["history"]["binding"]["slots"][name]["initializer"] = json!("required");
+    }
+    next["steps"][0]["steps"][0]["component"] = json!("next_sum");
+    let components = &mut doc["pipeline"]["workflow"]["components"];
+    components["next_sum"] = components["sum"].clone();
+    components["next_sum"]["implementation"]["artifact"] = json!("next.onnx");
+    fs::copy(root.join("sum.onnx"), root.join("next.onnx"))?;
+    doc["pipeline"]["additional_workflows"] = json!({"next":next});
+    save(root, &doc)?;
+    Ok(doc)
+}
+
+#[test]
+fn package_group_shares_mappings_but_transfers_history_only_on_install() -> anyhow::Result<()> {
+    for zip in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let original = tempfile::tempdir()?;
+        let root = original.path().join("stages");
+        with_consumer(&root)?;
+        let path = if zip {
+            let archive = temp.path().join("stages.nxrtpackage");
+            pack(&root, &archive)?;
+            original.close()?;
+            archive
+        } else {
+            root
+        };
+        let grants = Arc::new(Mappings::default());
+        let mut opts = options(grants.clone())?;
+        let pages = pool(32)?;
+        opts.owners.insert(
+            "left".into(),
+            KvOwner::with_store(16.try_into()?, Arc::new(pages.clone())).into(),
+        );
+        let [mut producer, mut consumer]: [_; 2] =
+            ManagedWorkflow::open_package_group(&path, &[None, Some("next")], opts)?
+                .try_into()
+                .ok()
+                .expect("two requested programs");
+        assert_eq!(grants.0.load(Ordering::Relaxed), 1);
+        let mut state = producer.start(&[])?;
+        producer.run_tensors(&mut state, inputs(1.)?)?;
+        let mut branch = producer.fork(&state)?;
+        assert!(consumer.start(&[]).is_err());
+        assert!(consumer.run_tensors(&mut state, inputs(2.)?).is_err());
+        let plan = consumer.plan_handoff(&mut state)?;
+        assert_eq!(plan.host_copy_bytes(), 0);
+        plan.install()?;
+        let expected = producer.run_tensors(&mut branch, inputs(2.)?)?;
+        assert_eq!(state.export_bytes("left")?, 32);
+        drop(producer);
+        let actual = consumer.run_tensors(&mut state, inputs(2.)?)?;
+        assert_eq!(
+            actual["average"].to_vec_f32()?,
+            expected["average"].to_vec_f32()?
+        );
+        for slot in ["left", "right"] {
+            assert_eq!(
+                state.export_kv(slot)?[1].to_vec_f32(),
+                [5., 7., 6.5, 9., 9., 12., 11.5, 15.]
+            );
+        }
+        drop((consumer, state, branch, expected, actual));
+        assert_eq!(pages.live_page_counts()?, (0, 0));
+        assert_eq!(Arc::strong_count(&grants.1), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn package_group_releases_all_mappings_if_later_binding_fails() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("group");
+    let doc = with_consumer(&root)?;
+    let grants = Arc::new(Mappings::default());
+    let load = |keys: &[Option<&str>]| {
+        ManagedWorkflow::open_package_group(&root, keys, options(grants.clone())?)
+    };
+    assert!(load(&[]).is_err());
+    assert!(load(&[None, Some("missing")]).is_err());
+    let mut limited = options(grants.clone())?;
+    limited.limits.inline_tensor_bytes = 15.try_into()?;
+    let error = ManagedWorkflow::open_package_group(&root, &[None, Some("next")], limited)
+        .err()
+        .expect("two writable eight-byte inputs");
+    assert!(
+        format!("{error:#}").contains("inline_tensor_bytes"),
+        "{error:#}"
+    );
+    assert_eq!(grants.0.load(Ordering::Relaxed), 0);
+    let mut incompatible = doc.clone();
+    let next = &mut incompatible["pipeline"]["additional_workflows"]["next"];
+    next["slot_groups"]["history"]["binding"]["slots"]["left"]["value_type"]["name"] =
+        json!("TensorBundle");
+    save(&root, &incompatible)?;
+    let err = load(&[None, Some("next")])
+        .err()
+        .expect("conflicting owners");
+    assert!(format!("{err:#}").contains("conflicting types"), "{err:#}");
+    assert_eq!(grants.0.load(Ordering::Relaxed), 0);
+    save(&root, &doc)?;
+    fs::write(root.join("next.onnx"), [0xff])?;
+    let err = load(&[None, Some("next")])
+        .err()
+        .expect("corrupt second program");
+    assert!(format!("{err:#}").contains("next.onnx"), "{err:#}");
+    assert_eq!(grants.0.load(Ordering::Relaxed), 1);
+    assert_eq!(Arc::strong_count(&grants.1), 1);
+    let programs = load(&[None])?;
+    assert_eq!(programs.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn package_graphs_keep_only_their_own_mappings() -> anyhow::Result<()> {
+    for zip in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("source");
+        write_package(&root)?;
+        let path = if zip {
+            let path = temp.path().join("group.nxpkg");
+            pack(&root, &path)?;
+            path
+        } else {
+            root
+        };
+        let limits = Default::default();
+        let (assets, pinned) =
+            nxrt_model_io::PipelineAssets::load_entrypoint(&path, None, &limits)?;
+        let graphs = &assets.directory.model_paths;
+        let grants = Arc::new(Mappings::default());
+        let mut loader = nxrt_loader::PackageGraphs::new(pinned, Some(grants.clone()));
+        let (_, writer) = loader.source(&graphs["populate"], &[], &limits)?;
+        let (_, reader) = loader.source(&graphs["inspect"], &[], &limits)?;
+        drop(loader);
+        assert_eq!(writer.mapped_external_bytes(), 8);
+        assert_eq!(reader.mapped_external_bytes(), 0);
+        assert_eq!(Arc::strong_count(&grants.1), 2);
+        drop(writer);
+        assert_eq!(Arc::strong_count(&grants.1), 1);
+        drop(reader);
+    }
+    Ok(())
 }
 
 #[test]
