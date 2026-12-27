@@ -7,7 +7,7 @@ use nxrt_session::{
 };
 
 mod detector;
-pub use detector::{DetectedFrame, FrameDetector};
+pub use detector::{DetectedFrame, FrameDetector, FrameDetectorPrompt, PyramidFrameDetector};
 mod external_masks;
 pub use external_masks::{
     ExternalMaskFrame, ExternalMaskFrameInitializer, ExternalMaskPrediction,
