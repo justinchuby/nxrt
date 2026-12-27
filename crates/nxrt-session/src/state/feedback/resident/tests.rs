@@ -474,6 +474,7 @@ fn bind_pair(
 
 mod growth;
 mod handoff;
+mod input;
 mod publication;
 
 fn paired_feedback(plugin: StrictDevicePluginSpec) {

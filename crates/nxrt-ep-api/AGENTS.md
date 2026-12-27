@@ -5,7 +5,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - Expose runtime quarantine separately from stream idleness. A health check on an already fenced Device result grants no new submission or transfer rights.
 - Provide checked Host staging for a compiled Device input. Run caller fills outside the transaction lock and keep their owned bytes through synchronous upload or quarantine. Leave state shape and migration policy with the caller.
-- Keep Device transfer provenance, synchronous staging and quarantine with the owning runtime. Share read-only backing only within that exact runtime.
+- Check completed Device inputs against the issuing runtime and the resolved consumer port before transfer. Keep transfer provenance, synchronous staging and quarantine with the owning runtime. Share read-only backing only within that exact runtime.
 - Keep both fixed Device feedback directions private. Prove destination exclusivity before capture, dispatch and replay. Only expose fenced read-only tensors to the caller.
 - Define opt-in Rust state region probe, compile and synchronous dispatch contracts, including ordered history exports at a common cut. Borrow store views for one invocation. Keep publication and concrete page ownership outside provider code.
 - Consume shared Rust wire types from nxrt-api. Keep official header comparison and ORT runtime loading out of the provider interface.

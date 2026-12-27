@@ -2021,11 +2021,15 @@ fn matches_device_input(
     value: &HostOrtValue,
     buffer: &DeviceBuffer,
 ) -> Result<bool> {
-    let expected =
-        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
     Ok(Arc::ptr_eq(&buffer.allocator.runtime, runtime)
         && buffer.info == info
-        && buffer.len == spec.len
+        && matches_port(spec, value, buffer)?)
+}
+
+fn matches_port(spec: &TensorSpec, value: &HostOrtValue, buffer: &DeviceBuffer) -> Result<bool> {
+    let expected =
+        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
+    Ok(buffer.len == spec.len
         && value.tensor.dtype == expected.dtype
         && value.tensor.dims == expected.dims)
 }
