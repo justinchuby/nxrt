@@ -1019,3 +1019,17 @@ pub mod choice;
 pub mod interleaved;
 pub mod layered;
 pub mod layered_moe;
+
+fn join(op: &mut OpBuilder<'_>, a: &Value, b: &Value) -> Result<Value> {
+    op.onnx(
+        "Concat",
+        &[a.into(), b.into()],
+        &[("axis", Attribute::Int(1))],
+    )
+}
+
+fn scaled(op: &mut OpBuilder<'_>, x: &Value, s: &Value) -> Result<Value> {
+    let s = op.onnx("Add", &[s.into(), Input::F32(1.)], &[])?;
+    op.mul(x, &s)
+}
+pub mod learned_video;

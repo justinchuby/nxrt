@@ -32,13 +32,6 @@ pub struct LayeredFlow {
     pub final_modulation: Linear,
     pub output: Linear,
 }
-fn join(op: &mut OpBuilder<'_>, a: &Value, b: &Value) -> Result<Value> {
-    op.onnx(
-        "Concat",
-        &[a.into(), b.into()],
-        &[("axis", Attribute::Int(1))],
-    )
-}
 impl Branch {
     fn update(
         &self,

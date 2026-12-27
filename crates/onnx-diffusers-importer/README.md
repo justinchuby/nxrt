@@ -968,3 +968,18 @@ negative indices. This profile uses full-head three-axis rotary embeddings,
 dense or shared plus routed SwiGLU experts and the upstream padding
 capacity for rectangular images. Text encoders, scheduling and the
 image codec remain external.
+
+### Mochi
+
+Use `import_mochi` with `VideoGeometry` and `into_transformer()`.
+Set extent to latent frames, height and width before patching. Supply
+FP32 NCTHW `hidden_states`, FP32 `encoder_hidden_states` [batch, tokens,
+text_embed_dim], boolean `encoder_attention_mask` [batch, tokens] with
+true for visible caption tokens and FP32 `timestep` [batch]. Read
+NCTHW `noise_pred`.
+
+The graph pools masked captions, computes head-specific rotary phases
+from the original learned frequencies and updates both streams until
+the final video prediction. Text encoding, scheduling and latent video
+decoding remain external. This profile uses RMS-normalized queries and
+keys, SwiGLU and a fixed grid with whole spatial patches.
