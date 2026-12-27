@@ -3,6 +3,7 @@
 use super::*;
 
 pub struct Schedule {
+    pub linear_multistep: bool,
     pub initial_noise_sigma: f32,
     /// Model time, input scale, current state gain and prediction gain.
     pub rows: Vec<[f32; 4]>,
@@ -33,8 +34,7 @@ struct Discrete {
     // Inherited inert fields in the stock SDXL Euler config.
     #[serde(rename = "sample_max_value")]
     _sample_max_value: Option<f32>,
-    #[serde(rename = "skip_prk_steps")]
-    _skip_prk_steps: Option<bool>,
+    skip_prk_steps: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -52,7 +52,7 @@ struct Flow {
 }
 
 impl Inventory {
-    /// Deterministic DDIM (eta zero), leading Euler, or FLUX flow matching.
+    /// Deterministic DDIM, leading Euler, PNDM with skipped PRK, or FLUX flow matching.
     /// For dynamic FLUX shifting pass the packed image sequence length.
     pub fn schedule(&self, steps: usize, packed_tokens: Option<usize>) -> Result<Schedule> {
         ensure!(
@@ -64,6 +64,25 @@ impl Inventory {
             .get(&Role::Scheduler)
             .context("missing scheduler")?;
         let result = match s.class.as_str() {
+            "PNDMScheduler" => {
+                let mut cfg: Discrete = serde_json::from_value(s.config.clone())
+                    .context("scheduler/scheduler_config.json")?;
+                ensure!(
+                    cfg.skip_prk_steps == Some(true) && steps >= 2,
+                    "PNDM requires skip_prk_steps and at least two steps"
+                );
+                cfg.set_alpha_to_one.get_or_insert(false);
+                cfg.clip_sample.get_or_insert(false);
+                // For epsilon prediction the PNDM update has the same affine gains
+                // as deterministic DDIM. The second evaluation reuses the first gains
+                // and initial sample with a prediction taken at the next coordinate.
+                let mut schedule = cfg.schedule(steps, false)?;
+                let mut correction = schedule.rows[0];
+                correction[0] = schedule.rows[1][0];
+                schedule.rows.insert(1, correction);
+                schedule.linear_multistep = true;
+                schedule
+            }
             "DDIMScheduler" | "EulerDiscreteScheduler" => {
                 let cfg: Discrete = serde_json::from_value(s.config.clone())
                     .context("scheduler/scheduler_config.json")?;
@@ -177,6 +196,7 @@ impl Discrete {
             rows.push(row);
         }
         Ok(Schedule {
+            linear_multistep: false,
             initial_noise_sigma,
             rows,
         })
@@ -221,6 +241,7 @@ impl Flow {
             .map(|k| [sigma(k), 1., 1., sigma(k - 1) - sigma(k)])
             .collect();
         Ok(Schedule {
+            linear_multistep: false,
             initial_noise_sigma: 1.,
             rows,
         })

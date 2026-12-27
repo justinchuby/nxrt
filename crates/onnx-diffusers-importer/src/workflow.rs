@@ -157,6 +157,7 @@ pub fn import_token_pipeline(
         i.requirements
     );
     let schedule = i.schedule(o.steps, None)?;
+    let evaluations = schedule.rows.len();
     let guided = o.guidance_scale.is_some();
     if let Some(scale) = o.guidance_scale {
         ensure!(
@@ -243,21 +244,24 @@ pub fn import_token_pipeline(
         "this reference workflow requires FP32 graph inputs"
     );
     let steps = contract("int64", &[])?;
+    let cell = nxrt_metadata::WorkflowStateCell {
+        contract: contract("float32", &latent)?,
+        class: Default::default(),
+        scope: nxrt_metadata::WorkflowStateScope::Invocation,
+        initializer: "initial".into(),
+        recurrence: nxrt_metadata::ShapeRecurrence::Invariant,
+        management: Default::default(),
+        release_boundary: None,
+        service_group: None,
+        session: None,
+    };
+    let mut carried = vec![WorkflowCarry {
+        cell: "state".into(),
+        initial: Some("initial".into()),
+        next: "updated".into(),
+    }];
     let mut workflow = WorkflowBuilder::new()
-        .state(
-            "state",
-            nxrt_metadata::WorkflowStateCell {
-                contract: contract("float32", &latent)?,
-                class: Default::default(),
-                scope: nxrt_metadata::WorkflowStateScope::Invocation,
-                initializer: "initial".into(),
-                recurrence: nxrt_metadata::ShapeRecurrence::Invariant,
-                management: Default::default(),
-                release_boundary: None,
-                service_group: None,
-                session: None,
-            },
-        )
+        .state("state", cell.clone())
         .application_input("input_ids", "input_ids", contract("int64", &[rows, seq])?)
         .application_input("noise", "noise", contract("float32", &latent)?)
         .literal_input(
@@ -267,7 +271,7 @@ pub fn import_token_pipeline(
         )
         .literal_input(
             "schedule",
-            contract("float32", &[o.steps, 4])?,
+            contract("float32", &[evaluations, 4])?,
             LiteralValue::Elements(
                 schedule
                     .rows
@@ -280,7 +284,7 @@ pub fn import_token_pipeline(
         .literal_input(
             "count",
             steps.clone(),
-            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(o.steps)?)),
+            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(evaluations)?)),
         )
         .literal_input(
             "repeat",
@@ -351,10 +355,45 @@ pub fn import_token_pipeline(
     } else {
         "prediction"
     };
+    let (base, estimate) = if schedule.linear_multistep {
+        stages.push(Stage::policy("history", shape.linear_multistep(limits)?));
+        for (name, next) in [
+            ("oldest", "older"),
+            ("older", "previous"),
+            ("previous", "newest"),
+        ] {
+            workflow = workflow.state(name, cell.clone());
+            carried.push(WorkflowCarry {
+                cell: name.into(),
+                initial: Some("initial".into()),
+                next: next.into(),
+            });
+        }
+        body.push(invoke(
+            "history",
+            [
+                ("step", "index"),
+                ("state", "state"),
+                ("initial", "initial"),
+                ("estimate", estimate),
+                ("previous", "previous"),
+                ("older", "older"),
+                ("oldest", "oldest"),
+            ],
+            [
+                ("base", "base"),
+                ("corrected", "corrected"),
+                ("newest", "newest"),
+            ],
+        ));
+        ("base", "corrected")
+    } else {
+        ("state", estimate)
+    };
     body.push(invoke(
         "solver",
         [
-            ("state", "state"),
+            ("state", base),
             ("estimate", estimate),
             ("step", "index"),
             ("schedule", "schedule"),
@@ -397,11 +436,7 @@ pub fn import_token_pipeline(
                 value: "index".into(),
                 contract: steps,
             })),
-            carried: vec![WorkflowCarry {
-                cell: "state".into(),
-                initial: Some("initial".into()),
-                next: "updated".into(),
-            }],
+            carried,
             carried_groups: vec![],
         })
         .step(invoke("normalize", [("x", "state")], [("y", "latent")]))
