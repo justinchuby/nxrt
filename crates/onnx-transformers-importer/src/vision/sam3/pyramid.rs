@@ -149,6 +149,10 @@ pub(super) struct PyramidConfig {
 }
 
 impl PyramidConfig {
+    pub(super) fn image_shape(&self) -> [usize; 3] {
+        self.stem.image_shape()
+    }
+
     pub(super) fn read_parent_detector(bytes: &[u8]) -> Result<Self> {
         let mut config = Self::read(bytes)?;
         ensure!(
