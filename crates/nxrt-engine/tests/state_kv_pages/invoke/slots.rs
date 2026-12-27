@@ -398,7 +398,10 @@ fn managed_components_share_only_authorized_cuts() -> anyhow::Result<()> {
         .branch_access = nxrt_metadata::BranchAccess::Denied;
     let mut other = ManagedComponents::bind(spec.view(), executors(&owner)?)?;
     assert!(other.run("inspect", &state, &query).is_err());
-    assert!(other.start(&[("second", seed)])?.fork().is_err());
+    let denied = other.start(&[("second", seed)])?;
+    assert!(denied.fork().is_err());
+    assert!(denied.snapshot()?.fork_for_promotion().is_err());
+    drop(denied);
     drop(fork);
     drop(state);
     assert_eq!(store.live_page_counts()?, (0, 0));

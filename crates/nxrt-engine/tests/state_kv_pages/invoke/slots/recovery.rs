@@ -4,6 +4,14 @@ use nxrt_engine::managed::{ManagedState, ManagedTrajectory};
 use nxrt_session::state::SlotRecovery;
 
 fn setup(owner: &KvOwner, rows: bool) -> anyhow::Result<(ManagedComponents, ManagedState)> {
+    setup_at(owner, rows, 1)
+}
+
+fn setup_at(
+    owner: &KvOwner,
+    rows: bool,
+    length: usize,
+) -> anyhow::Result<(ManagedComponents, ManagedState)> {
     let mut spec = program()?;
     let reader = spec.components["inspect"].clone();
     spec.components.insert("inspect_aux".into(), reader);
@@ -25,7 +33,9 @@ fn setup(owner: &KvOwner, rows: bool) -> anyhow::Result<(ManagedComponents, Mana
     let seed = sessions["populate"].initial("b", [seed.clone(), seed])?;
     let mut executor = ManagedComponents::bind(spec.view(), sessions)?;
     let state = executor.start(&[("second", seed)])?;
-    executor.run("populate", &state, &[("x", &row(1.)?)])?;
+    for i in 1..=length {
+        executor.run("populate", &state, &[("x", &row(i as f32)?)])?;
+    }
     Ok((executor, state))
 }
 
@@ -258,3 +268,83 @@ fn recovery_budget_refuses_unproven_prefixes_without_publishing() -> anyhow::Res
 
 #[path = "recovery/prefix.rs"]
 mod prefix;
+
+#[test]
+fn nested_winner_promotes_both_slots_at_one_pinned_boundary() -> anyhow::Result<()> {
+    // P = 2. The second slot starts one row ahead of the first.
+    for length in [0usize, 1, 2, 3, 6] {
+        let store = pool(32)?;
+        let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
+        let (mut graph, parent) = setup_at(&owner, true, length)?;
+        let (mut serial, reference) = setup_at(&KvOwner::dense(12.try_into()?), false, length)?;
+        let original = parent.snapshot()?;
+        let baseline = store.live_page_counts()?;
+        let (child, outer) = original.fork_for_promotion()?;
+        let (loser, competing) = original.fork_for_promotion()?;
+        assert_eq!(store.live_page_counts()?, baseline);
+        let append =
+            |graph: &mut ManagedComponents, state: &ManagedState, x| -> anyhow::Result<()> {
+                graph.run("populate", state, &[("x", &row(x)?)])?;
+                Ok(())
+            };
+        // Advance one slot through the row plan, then replace both together
+        // through the two-slot component at the inner cut.
+        let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+        let advance =
+            |graph: &mut ManagedComponents, state: &ManagedState, x| -> anyhow::Result<()> {
+                let x = row(x)?;
+                graph.run(
+                    "advance",
+                    state,
+                    &[("q", &q), ("q2", &q), ("k", &x), ("v", &x)],
+                )?;
+                Ok(())
+            };
+        advance(&mut graph, &child, 7.)?;
+        assert_eq!(store.live_page_counts()?.0, baseline.0 + 1);
+        advance(&mut graph, &loser, -10.)?;
+        assert_eq!(store.live_page_counts()?.0, baseline.0 + 2);
+        let rejected = read(&mut graph, &loser)?;
+        // Keep the displaced child cut pinned so reclamation cannot
+        // hide an allocation during either promotion.
+        let intermediate = child.snapshot()?;
+        let (leaf, inner) = intermediate.fork_for_promotion()?;
+        append(&mut graph, &leaf, 11.)?;
+        let chosen = leaf.snapshot()?;
+        append(&mut graph, &leaf, 99.)?;
+        let before = store.live_page_counts()?;
+        let skipped = parent.promote(&outer, &chosen).err().unwrap();
+        assert_eq!(
+            skipped.downcast_ref::<StateConflict>(),
+            Some(&StateConflict::WrongBranch)
+        );
+        assert!(parent.promote(&outer, &loser.snapshot()?).is_err());
+        assert_eq!(&parent.version()?, original.version());
+        let accepted = child.promote(&inner, &chosen)?;
+        let promoted = parent.promote(&outer, &accepted)?;
+        assert_eq!(promoted.version().epoch(), original.version().epoch() + 1);
+        assert_eq!(store.live_page_counts()?, before);
+        assert!(parent.promote(&competing, &loser.snapshot()?).is_err());
+        assert_eq!(&parent.version()?, promoted.version());
+        assert_eq!(read(&mut graph, &loser)?, rejected);
+        advance(&mut serial, &reference, 7.)?;
+        append(&mut serial, &reference, 11.)?;
+        for (actual, expected) in read(&mut graph, &parent)?
+            .into_iter()
+            .zip(read(&mut serial, &reference)?)
+        {
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.into_iter().zip(expected) {
+                assert!((a - b).abs() < 2e-5, "prefix {length}: {a} vs {b}");
+            }
+        }
+        assert_ne!(read(&mut graph, &parent)?, read(&mut graph, &leaf)?);
+        drop((intermediate, accepted, chosen, leaf, child, loser));
+        parent.restore(promoted.version(), &original)?;
+        drop(promoted);
+        assert_eq!(store.live_page_counts()?, baseline);
+        drop((original, parent));
+        assert_eq!(store.live_page_counts()?, (0, 0));
+    }
+    Ok(())
+}
