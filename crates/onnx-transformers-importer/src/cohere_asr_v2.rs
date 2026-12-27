@@ -35,6 +35,36 @@ pub use encoder::{
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("cohere_asr_v2")
     .with_explicit_component("import_cohere_asr_v2_encoder_checkpoint");
+pub(crate) const ENCODER_REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("cohere_asr_v2_encoder")
+        .with_explicit_component("import_cohere_asr_v2_encoder_checkpoint");
+
+struct EncoderLayout {
+    root: &'static str,
+    subsampler: &'static str,
+    subsampler_roles: [&'static str; 2],
+    attention_projections: [&'static str; 4],
+    convolution_norm: &'static str,
+    output_norm: &'static str,
+}
+
+const PARENT_ENCODER: EncoderLayout = EncoderLayout {
+    root: "encoder.",
+    subsampler: "encoder.pre_encode.",
+    subsampler_roles: ["conv", "out"],
+    attention_projections: ["linear_q", "linear_k", "linear_v", "linear_out"],
+    convolution_norm: "batch_norm",
+    output_norm: "final_norm.weight",
+};
+
+const STANDALONE_ENCODER: EncoderLayout = EncoderLayout {
+    root: "",
+    subsampler: "subsampler.",
+    subsampler_roles: ["layers", "linear"],
+    attention_projections: ["q_proj", "k_proj", "v_proj", "o_proj"],
+    convolution_norm: "norm",
+    output_norm: "out_norm.weight",
+};
 
 #[derive(Deserialize)]
 struct Config {
@@ -45,6 +75,7 @@ struct Config {
 
 #[derive(Deserialize)]
 struct Encoder {
+    architectures: Option<Vec<String>>,
     model_type: String,
     hidden_size: NonZeroUsize,
     num_mel_bins: NonZeroUsize,
@@ -117,7 +148,7 @@ pub fn import_cohere_asr_v2_convolution_checkpoint(
         "Cohere ASR v2 convolution layer {layer} is outside encoder depth {depth}"
     );
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let graph = bind_convolution(&cfg, &source, layer)?
+    let graph = bind_convolution(&cfg, &source, layer, &PARENT_ENCODER)?
         .build(options.graph_limits)
         .context("build Cohere ASR v2 Conformer convolution")?;
     let (artifact, weights) = bind_component(
@@ -133,6 +164,7 @@ fn bind_convolution(
     cfg: &Config,
     source: &AdmittedSafeTensors,
     layer: usize,
+    layout: &EncoderLayout,
 ) -> Result<ConformerConvolution> {
     let enc = &cfg.encoder_config;
     let kernel = enc
@@ -149,7 +181,7 @@ fn bind_convolution(
     let expanded = width
         .checked_mul(2)
         .context("Cohere ASR v2 convolution expansion width overflow")?;
-    let name = format!("encoder.layers.{layer}.conv.");
+    let name = format!("{}layers.{layer}.conv.", layout.root);
     let mut roles = Roles::in_namespace(source, &name, "pointwise_conv1.weight", cfg.dtype()?)?;
     let mut conv = |role: &str, shape: [usize; 3]| -> Result<_> {
         Ok(AffineConv1d {
@@ -166,17 +198,19 @@ fn bind_convolution(
         conv("depthwise_conv", [width, 1, kernel])?,
         conv("pointwise_conv2", [width, width, 1])?,
     );
-    let mut batch_norm = |role: &str| roles.take_parameter(&format!("batch_norm.{role}"), &[width]);
+    let mut batch_norm =
+        |role: &str| roles.take_parameter(&format!("{}.{role}", layout.convolution_norm), &[width]);
     let normalization = [
         batch_norm("weight")?,
         batch_norm("bias")?,
         batch_norm("running_mean")?,
         batch_norm("running_var")?,
     ];
-    if let Some(counter) = roles.source.remove("batch_norm.num_batches_tracked") {
+    let counter_name = format!("{}.num_batches_tracked", layout.convolution_norm);
+    if let Some(counter) = roles.source.remove(counter_name.as_str()) {
         ensure!(
             counter.dtype == DataType::Int64 && counter.shape.is_empty(),
-            "Cohere ASR v2 {name}batch_norm.num_batches_tracked must be an original Int64 scalar"
+            "Cohere ASR v2 {name}{counter_name} must be an original Int64 scalar"
         );
     }
     ensure!(
@@ -208,7 +242,7 @@ pub fn import_cohere_asr_v2_subsampler_checkpoint(
     );
     let cfg = Config::read(directory)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let graph = bind_subsampler(&cfg, &source)?
+    let graph = bind_subsampler(&cfg, &source, &PARENT_ENCODER)?
         .build(options.graph_limits)
         .context("build Cohere ASR v2 mask-aware mel subsampling")?;
     let (artifact, weights) = bind_component(
@@ -220,7 +254,11 @@ pub fn import_cohere_asr_v2_subsampler_checkpoint(
     Ok((artifact.into_parts().0, weights))
 }
 
-fn bind_subsampler(cfg: &Config, source: &AdmittedSafeTensors) -> Result<DepthwiseMelSubsample> {
+fn bind_subsampler(
+    cfg: &Config,
+    source: &AdmittedSafeTensors,
+    layout: &EncoderLayout,
+) -> Result<DepthwiseMelSubsample> {
     let enc = &cfg.encoder_config;
     let factor = enc.subsampling_factor.get();
     let channels = enc.subsampling_conv_channels.get();
@@ -248,7 +286,8 @@ fn bind_subsampler(cfg: &Config, source: &AdmittedSafeTensors) -> Result<Depthwi
         ),
     };
     let declared = cfg.dtype()?;
-    let roles = Roles::in_namespace(source, "encoder.pre_encode.", "conv.0.weight", declared)?;
+    let key = format!("{}.0.weight", layout.subsampler_roles[0]);
+    let roles = Roles::in_namespace(source, layout.subsampler, &key, declared)?;
     bind_depthwise_subsampler(
         roles,
         SubsamplingGeometry {
@@ -261,6 +300,6 @@ fn bind_subsampler(cfg: &Config, source: &AdmittedSafeTensors) -> Result<Depthwi
             activation,
             mask_input: true,
         },
-        ["conv", "out"],
+        layout.subsampler_roles,
     )
 }

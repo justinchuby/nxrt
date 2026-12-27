@@ -448,6 +448,62 @@ fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
     let y = native
         .run(&[("input_features", &mel), ("attention_mask", &keep)])
         .unwrap();
+    let standalone = tempfile::tempdir().unwrap();
+    let mut bare_config = cfg["encoder_config"].clone();
+    bare_config["architectures"] = json!(["CohereAsrV2Encoder"]);
+    bare_config["dtype"] = json!("bfloat16");
+    let bare_tensors = tensors[..n_encoder]
+        .iter()
+        .map(|tensor| SourceTensor {
+            name: tensor
+                .name
+                .strip_prefix("encoder.")
+                .unwrap()
+                .replace("pre_encode.conv.", "subsampler.layers.")
+                .replace("pre_encode.out.", "subsampler.linear.")
+                .replace("final_norm.", "out_norm.")
+                .replace(".self_attn.linear_q.", ".self_attn.q_proj.")
+                .replace(".self_attn.linear_k.", ".self_attn.k_proj.")
+                .replace(".self_attn.linear_v.", ".self_attn.v_proj.")
+                .replace(".self_attn.linear_out.", ".self_attn.o_proj.")
+                .replace(".conv.batch_norm.", ".conv.norm."),
+            shape: tensor.shape.clone(),
+            dtype: tensor.dtype,
+            bytes: tensor.bytes.clone(),
+        })
+        .collect::<Vec<_>>();
+    write_checkpoint(standalone.path(), &bare_config, &bare_tensors, false);
+    let (graph, weights) = import_cohere_asr_v2_encoder_checkpoint(
+        standalone.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for tensor in &bare_tensors {
+        let weight = weights.named_initializer(&tensor.name).unwrap();
+        assert_eq!(weights.bytes(weight.weight()).unwrap(), tensor.bytes);
+    }
+    let actual = session(graph, weights, "none")
+        .run(&[("input_features", &mel), ("attention_mask", &keep)])
+        .unwrap();
+    assert_eq!(actual.len(), y.len());
+    for (actual, expected) in actual.iter().zip(&y) {
+        assert_eq!(actual.shape, expected.shape);
+        assert_eq!(actual.dtype, expected.dtype);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
+    let Err(error) = import_cohere_asr_v2_projected_encoder_checkpoint(
+        standalone.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    ) else {
+        panic!("projected encoder accepted a standalone checkpoint without a bridge");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("require the original cohere_asr_v2 parent")
+    );
     let bf = |x| half::bf16::from_f32(x).to_f32();
     let norm = |[a, b]: [f32; 2]| {
         let inv = ((a * a + b * b) * 0.5 + 2.441_406_2e-10).sqrt().recip();
