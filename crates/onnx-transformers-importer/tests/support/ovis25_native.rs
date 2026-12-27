@@ -9,6 +9,148 @@ use onnx_transformers_importer::{
     import_ovis25_vision_encoder_checkpoint,
 };
 
+fn verify_ovis25_rgb_prompt(
+    config: &mut serde_json::Value,
+    tensors: &mut Vec<SourceTensor>,
+    admission: Arc<Admission>,
+    options: ImportOptions,
+) {
+    use nxrt_preprocess::image::{ImagePreprocessor, ImageTensorData};
+    use onnx_transformers_importer::{
+        import_ovis25_transformers_image_program,
+        import_ovis25_transformers_vision_embeddings_checkpoint,
+        import_ovis25_transformers_visual_prompt_checkpoint,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    config["vision_config"]["num_channels"] = json!(3);
+    config["text_config"] = json!({"model_type":"qwen3", "hidden_size":2, "vocab_size":7});
+    for (key, id) in [
+        ("image_token_id", 1),
+        ("video_token_id", 2),
+        ("image_start_token_id", 3),
+        ("image_end_token_id", 4),
+        ("video_start_token_id", 5),
+        ("video_end_token_id", 6),
+    ] {
+        config[key] = json!(id);
+    }
+    let stem = tensors
+        .iter_mut()
+        .find(|tensor| tensor.name.ends_with("embeddings.patch_embedding.weight"))
+        .unwrap();
+    stem.shape = vec![4, 3, 1, 1];
+    stem.bytes = voxtral_bf16_bytes(&[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 0., 0.]);
+    tensors.push(SourceTensor {
+        name: "llm.model.embed_tokens.weight".into(),
+        shape: vec![7, 2],
+        dtype: "BF16",
+        bytes: voxtral_bf16_bytes(&[3.; 14]),
+    });
+    write_checkpoint(root.path(), config, tensors, false);
+    std::fs::write(
+        root.path().join("processor_config.json"),
+        json!({
+            "processor_class": "Ovis2_5Processor",
+            "image_processor": {
+                "image_processor_type": "Ovis2_5ImageProcessor",
+                "do_convert_rgb": true, "do_normalize": true,
+                "do_rescale": true, "do_resize": true, "resample": 2,
+                "size": {"shortest_edge": 4, "longest_edge": 4},
+                "patch_size": 1, "temporal_patch_size": 1, "merge_size": 1,
+                "rescale_factor": 1. / 255.,
+                "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let program = import_ovis25_transformers_image_program(root.path()).unwrap();
+    let preprocess = ImagePreprocessor::from_input_and_program(&[-1, 3], &program).unwrap();
+    // A 4x4 PNG with uniform RGB(0,128,255), so 2x2 downsampling preserves the codes.
+    let png = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4, 8, 2,
+        0, 0, 0, 38, 147, 9, 41, 0, 0, 0, 15, 73, 68, 65, 84, 120, 156, 99, 96, 104, 248, 143, 64,
+        196, 113, 0, 94, 194, 23, 241, 84, 117, 20, 132, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+        130,
+    ];
+    let prepared = preprocess.preprocess_encoded([png]).unwrap();
+    let patches = prepared.tensor("pixel_values").unwrap();
+    let ImageTensorData::Fp32(pixels) = &patches.data else {
+        panic!("expected Float32 patch rows");
+    };
+    let grids = prepared.tensor("image_grid_thw").unwrap();
+    let ImageTensorData::Int64(grids) = &grids.data else {
+        panic!("expected Int64 image grids");
+    };
+    let grid: [i64; 3] = grids.as_slice().try_into().unwrap();
+    assert_eq!(grid, [1, 2, 2]);
+    assert_eq!(patches.shape, [4, 3]);
+    let shape = [4, 3];
+    let model = import_ovis25_transformers_vision_embeddings_checkpoint(
+        root.path(),
+        admission.clone(),
+        options,
+    )
+    .unwrap();
+    let plan = model.prepare_inputs(shape, &[grid], 256, 16).unwrap();
+    let indices = Tensor::from_i64(&[4, 16], plan.taps.indices.as_flattened()).unwrap();
+    let weights = Tensor::from_f32(&[4, 16], plan.taps.weights.as_flattened()).unwrap();
+    let pos = Tensor::from_i64(&[4, 2], plan.encoder.position_yx.as_flattened()).unwrap();
+    let frames = Tensor::from_i64(&[4], &plan.encoder.frame_ids).unwrap();
+    let mut vision = session(model.graph, model.weights, "none");
+    let mut run = |pixel: &Tensor| {
+        vision
+            .run(&[
+                ("pixel_values", pixel),
+                ("interp_indices", &indices),
+                ("interp_weights", &weights),
+                ("position_yx", &pos),
+                ("frame_ids", &frames),
+            ])
+            .unwrap()
+    };
+    let actual = run(&Tensor::from_f32(&shape, pixels).unwrap());
+    let middle = (128. * (1. / 255.) - 0.5) * 2.;
+    let expected_pixels = [-1., middle, 1.].repeat(4);
+    assert_eq!(*pixels, expected_pixels);
+    let expected = run(&Tensor::from_f32(&shape, &expected_pixels).unwrap());
+    assert_eq!(actual[2].shape, [4, 2]);
+    assert_eq!(actual[2].as_bytes(), expected[2].as_bytes());
+
+    let (graph, weights) =
+        import_ovis25_transformers_visual_prompt_checkpoint(root.path(), admission, options)
+            .unwrap();
+    let count = prepared.images[0].image_token_count().unwrap().unwrap();
+    assert_eq!(count, 4);
+    let ids = [0, 3]
+        .into_iter()
+        .chain(std::iter::repeat_n(1, count))
+        .chain([4])
+        .collect::<Vec<_>>();
+    let ids = Tensor::from_i64(&[1, ids.len()], &ids).unwrap();
+    let empty = Tensor::zeros(DataType::BFloat16, vec![0, 2]).unwrap();
+    let prompt = session(graph, weights, "none")
+        .run(&[
+            ("input_ids", &ids),
+            ("image_features", &actual[2]),
+            ("video_features", &empty),
+        ])
+        .unwrap();
+    assert_eq!(prompt[0].shape, [1, 7, 2]);
+    assert_eq!(prompt[0].dtype, DataType::Float32);
+    assert_eq!(actual[2].dtype, DataType::BFloat16);
+    let rows = prompt[0].to_vec_f32();
+    let image_rows = actual[2]
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|bits| half::bf16::from_le_bytes([bits[0], bits[1]]).to_f32())
+        .collect::<Vec<_>>();
+    assert_eq!(&rows[..4], [3., 3., 9., 9.]);
+    assert_eq!(&rows[4..12], image_rows);
+    assert_eq!(&rows[12..], [9., 9.]);
+}
+
 #[test]
 fn ovis25_visual_prompt_places_atoms_and_indicators_in_batch_major_order() {
     let root = tempfile::tempdir().unwrap();
@@ -730,7 +872,7 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
     let mut vision_config = bare_config.clone();
     vision_config["rope_parameters"]["rope_type"] = json!("default");
     vision_config["vocab_size"] = json!(7);
-    let published_config = json!({
+    let mut published_config = json!({
         "model_type": "ovis2_5", "architectures": ["Ovis2_5ForConditionalGeneration"],
         "vision_config": vision_config, "text_config": {"hidden_size": 2},
     });
@@ -892,6 +1034,12 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         .flat_map(|row| row[..4].iter().copied())
         .collect::<Vec<_>>();
     assert_eq!(projection[2].as_bytes(), expected);
+    verify_ovis25_rgb_prompt(
+        &mut published_config,
+        &mut published_tensors,
+        admission.clone(),
+        options,
+    );
     let windowed = tempfile::tempdir().unwrap();
     let mut window_config = bare_config.clone();
     window_config["window_size"] = json!(1);
