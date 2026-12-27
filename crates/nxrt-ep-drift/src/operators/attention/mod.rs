@@ -710,7 +710,9 @@ impl AttentionSpec {
                 bhwc(inputs.get(3)?)?
             } else {
                 let raw = inputs.get(3)?;
-                if raw.is_empty() || raw.len() > 4 {
+                // A present scalar pads to [1; 4]. The geometry flag
+                // below distinguishes it from a short one-element row.
+                if raw.len() > 4 {
                     return None;
                 }
                 let mut padded = [1i32; 4];

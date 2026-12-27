@@ -186,7 +186,11 @@ fn compare<const D: usize, const V: usize>(
     Ok(())
 }
 
-fn run(plan: &Plan, kernel: &dyn Kernel, ports: &[(*const c_void, DataType)]) -> Result<Vec<f32>> {
+pub(super) fn run(
+    plan: &Plan,
+    kernel: &dyn Kernel,
+    ports: &[(*const c_void, DataType)],
+) -> Result<Vec<f32>> {
     assert_eq!(ports.len(), plan.inputs.len());
     let strides: Vec<_> = plan
         .inputs
