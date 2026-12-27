@@ -68,6 +68,21 @@ impl<C: SourceProfile> RefinerWeights<'_, C> {
         injection: Option<(usize, usize)>,
     ) -> Result<Refiner> {
         let d = self.d;
+        let modulation = modulated
+            .then(|| {
+                self.b
+                    .linear(&format!("{n}.adaLN_modulation.0"), d.min(256), 4 * d, true)
+            })
+            .transpose()?;
+        self.with_modulation(n, modulation, injection)
+    }
+    pub fn with_modulation(
+        &self,
+        n: &str,
+        modulation: Option<nxrt_mobius::nn::Linear>,
+        injection: Option<(usize, usize)>,
+    ) -> Result<Refiner> {
+        let d = self.d;
         let norms = |stem: &str| -> Result<_> {
             Ok([
                 self.norm(&format!("{n}.{stem}_norm1"), d)?,
@@ -75,12 +90,7 @@ impl<C: SourceProfile> RefinerWeights<'_, C> {
             ])
         };
         Ok(Refiner {
-            modulation: modulated
-                .then(|| {
-                    self.b
-                        .linear(&format!("{n}.adaLN_modulation.0"), d.min(256), 4 * d, true)
-                })
-                .transpose()?,
+            modulation,
             attention: self.proj(&format!("{n}.attention"), d)?,
             attn_norm: norms("attention")?,
             ff_norm: norms("ffn")?,

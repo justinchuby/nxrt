@@ -413,3 +413,4 @@ pub use padded::{Alignment, PaddedFlow};
 
 mod mixed;
 pub use mixed::{MixedAttention, MixedFlow};
+pub mod packed;

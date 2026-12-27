@@ -490,4 +490,5 @@ impl<C: SourceProfile> Bindings<'_, C> {
     }
 }
 pub mod hunyuan_dit;
+pub mod ideogram;
 pub mod prior;

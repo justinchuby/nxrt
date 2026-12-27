@@ -834,3 +834,24 @@ Use `predicted_image_embedding` for the scheduler. The additional
 mean to that prediction. When sampling, apply the CLIP transform to
 the final latent after the scheduler loop. Scheduling and downstream
 image decoding remain caller responsibilities.
+
+### Ideogram 4 and 4.6
+
+Use `import_ideogram` with `IdeogramOptions` and `into_transformer()`
+for one packed prediction. Choose `Ideogram::V4` or
+`Ideogram::V46 { reference_tokens }` with zero reference tokens for
+generation and a positive count for editing.
+
+Supply compact FP32 `encoder_hidden_states`, optional
+`reference_hidden_states` and `hidden_states` in that order. Each
+tensor is [batch, modality tokens, features]. The graph projects only
+the rows for that modality. Use the same concatenation order for
+int64 `position_ids` in [batch, total tokens, 3] with time, height
+and width coordinates. With `segmented`, supply int64 `segment_ids`
+as [batch, total tokens] to isolate samples. Otherwise each batch row
+is one sequence. FP32 `timestep` is a vector per batch or a matrix
+[batch, total tokens] with `token_time`.
+
+Read the final `image_tokens` rows of `noise_pred` for the target
+velocity. The graph returns all packed rows. The caller handles text
+encoding, patchification, scheduling and decoding.
