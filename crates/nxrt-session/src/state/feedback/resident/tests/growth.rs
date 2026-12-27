@@ -1,5 +1,7 @@
 use super::*;
 use crate::state::PrefixGrowth;
+use nxrt_memory_api::Tier;
+use nxrt_memory_governor::MemoryGovernor;
 
 const LIMITS: ResidentTransferLimits = ResidentTransferLimits {
     host_staging: 32,
@@ -51,6 +53,15 @@ impl Fixture {
         unsafe {
             self.image
                 .get::<unsafe extern "C" fn() -> usize>(b"fixture_growth_bytes\0")
+                .unwrap()()
+        }
+    }
+
+    fn last_destination(&self) -> usize {
+        // SAFETY: this fixture exports uintptr_t(void). Never dereference the result.
+        unsafe {
+            self.image
+                .get::<unsafe extern "C" fn() -> usize>(b"fixture_growth_to\0")
                 .unwrap()()
         }
     }
@@ -408,10 +419,7 @@ fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
     // runtimes see the same Host address with different payload lengths.
     // SAFETY: both fixture exports are uintptr_t(void). Compare numbers only.
     unsafe {
-        let read = a
-            .image
-            .get::<unsafe extern "C" fn() -> usize>(b"fixture_growth_to\0")
-            .unwrap()();
+        let read = a.last_destination();
         let write = b
             .image
             .get::<unsafe extern "C" fn() -> usize>(b"fixture_growth_from\0")
@@ -632,7 +640,7 @@ fn cuda_growth_across_static_profiles() {
     let checkpoint = branch
         .pin()
         .unwrap()
-        .host_checkpoint(&HostTensorAllocator::standalone(), 36)
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
         .unwrap();
     drop(source);
     let seed = initializer();
@@ -698,6 +706,82 @@ fn a_later_lost_fence_cannot_replace_a_healthy_head_with_quarantined_storage() {
 }
 
 #[test]
+fn checkpoint_reads_directly_into_governed_host_storage() {
+    let (group, spec) = profiles();
+    let (_dir, f) = fixture("checkpoint-direct", "growth-source", &group, &spec, 2);
+    let head = start(&f.plan, &spec);
+    let base = head.pin().unwrap();
+    let before = f.bytes();
+    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(20);
+    let host = HostTensorAllocator::new(cpu).unwrap();
+    let saved = base.host_checkpoint(&host, 20).unwrap();
+    assert_eq!(f.bytes(), before + 20);
+    let x = saved.get().get("x").unwrap();
+    assert_eq!(
+        f.last_destination(),
+        x.try_as_host_bytes().unwrap().as_ptr() as usize
+    );
+    for slot in ["x", "v"] {
+        assert!(
+            saved
+                .get()
+                .get(slot)
+                .unwrap()
+                .managed_allocation_identity()
+                .is_some()
+        );
+    }
+    assert_eq!(governor.used(Tier::Host), 20);
+    assert_eq!(manager.process_used(Tier::Host), 20);
+    drop((head, base, f, host));
+    assert_eq!(x.to_vec_f32(), [1., 91., -1., 92.]);
+    assert_eq!(saved.get().get("v").unwrap().to_vec_f32(), [2.]);
+    drop(saved);
+    memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(governor.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn refused_host_allocation_releases_partial_checkpoint_and_allows_retry() {
+    let (group, spec) = profiles();
+    let (_dir, f) = fixture("checkpoint-pressure", "growth-source", &group, &spec, 2);
+    let head = start(&f.plan, &spec);
+    let base = head.version().unwrap();
+    let (cpu, manager, governor, _memory) = crate::host_tensor_tests::fixture(19);
+    let host = HostTensorAllocator::new(cpu).unwrap();
+    let before = f.bytes();
+    let ready = |ticket| f.plan.warmup(ticket, &[], &mut f.outputs(), 65536).unwrap();
+    let ticket = reserve(&head);
+    let receipt = ticket.receipt();
+    let error = ready(ticket)
+        .publish_with_checkpoint(&host, 20, |_| Ok(StateDecision::Publish))
+        .err()
+        .expect("second slot exceeds actual Host funding");
+    assert!(
+        matches!(&error,SessionError::ResidentHandoff{slot,..} if slot=="x"),
+        "{error}"
+    );
+    assert_eq!(f.bytes(), before + 4);
+    assert_eq!(governor.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert_eq!(head.version().unwrap(), base);
+    f.plan.stream().ensure_idle().unwrap();
+    let (step, saved) = ready(reserve(&head))
+        .publish_with_checkpoint(&HostTensorAllocator::standalone(), 20, |_| {
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.state.version(), saved.version());
+    assert_eq!(
+        saved.get().get("x").unwrap().to_vec_f32(),
+        [3., 93., 1., 94.]
+    );
+}
+
+#[test]
 fn checkpoint_repairs_a_lost_fence_without_replaying_the_committed_step() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("repair-source", "growth-late-failure", &group, &spec, 2);
@@ -707,13 +791,15 @@ fn checkpoint_repairs_a_lost_fence_without_replaying_the_committed_step() {
     let first = run(&a, &head).unwrap().publish().unwrap().state;
     let host = HostTensorAllocator::standalone();
     let bytes = a.bytes();
-    let denied = first.host_checkpoint(&host, 35).err().unwrap();
+    let denied = first.host_checkpoint(&host, 19).err().unwrap();
     assert!(
-        denied.to_string().contains("20 retained and 16 staging"),
+        denied
+            .to_string()
+            .contains("20 retained Host bytes, limit 19"),
         "{denied}"
     );
     assert_eq!(a.bytes(), bytes);
-    let checkpoint = first.host_checkpoint(&host, 36).unwrap();
+    let checkpoint = first.host_checkpoint(&host, 20).unwrap();
     assert_eq!(a.bytes(), bytes + 20);
     assert_eq!(checkpoint.version(), first.version());
     let error = run(&a, &head).err().unwrap();
@@ -783,10 +869,10 @@ fn checkpoint_grows_directly_after_a_lost_fence_and_only_commits_the_next_step()
     let (_b, b) = fixture("recover-grow-b", "growth-target", &group, &spec, 4);
     let host = HostTensorAllocator::standalone();
     let head = start(&a.plan, &spec);
-    let stale = head.pin().unwrap().host_checkpoint(&host, 36).unwrap();
+    let stale = head.pin().unwrap().host_checkpoint(&host, 20).unwrap();
     let run = || a.plan.warmup(reserve(&head), &[], &mut a.outputs(), 65536);
     let first = run().unwrap().publish().unwrap().state;
-    let saved = first.host_checkpoint(&host, 36).unwrap();
+    let saved = first.host_checkpoint(&host, 20).unwrap();
     let error = run().err().unwrap();
     assert!(
         error.to_string().contains("fixture replay fence failed"),
@@ -894,7 +980,7 @@ fn checkpoint_growth_retries_after_target_upload_failure_and_cancelled_dispatch(
     let saved = head
         .pin()
         .unwrap()
-        .host_checkpoint(&HostTensorAllocator::standalone(), 36)
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
         .unwrap();
     let source_bytes = a.bytes();
     let seed = initializer();
@@ -958,7 +1044,7 @@ fn checkpoint_rejects_partial_repairs_and_superseded_placements() {
     let head = start(&a.plan, &spec);
     let base = head.pin().unwrap();
     let snapshot = base
-        .host_checkpoint(&HostTensorAllocator::standalone(), 36)
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
         .unwrap();
     let (_b, b) = fixture("repair-fail", "growth-upload-failure", &group, &spec, 2);
     let err = b.plan.stage_repair(&head, &snapshot, LIMITS).err().unwrap();
@@ -1010,8 +1096,10 @@ fn failed_checkpoint_capture_identifies_the_unreadable_slot() {
     let (_dir, a) = fixture("repair-read", "growth-read-failure", &group, &spec, 2);
     let head = start(&a.plan, &spec);
     let base = head.pin().unwrap();
+    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(20);
+    let host = HostTensorAllocator::new(cpu).unwrap();
     let error = base
-        .host_checkpoint(&HostTensorAllocator::standalone(), 36)
+        .host_checkpoint(&host, 20)
         .err()
         .expect("the second slot lost its readback");
     assert!(
@@ -1021,6 +1109,43 @@ fn failed_checkpoint_capture_identifies_the_unreadable_slot() {
     assert!(error.to_string().contains("quarantined"), "{error}");
     assert_eq!(head.version().unwrap(), *base.version());
     assert!(a.plan.stream().ensure_idle().is_err());
+    // Release the completed first destination. Only the uncertain transfer
+    // retains its 16-byte destination and funding in runtime quarantine.
+    drop((base, head, a, host));
+    assert_eq!(memory.retained_bytes(), 0);
+    assert_eq!(governor.used(Tier::Host), 16);
+    assert_eq!(manager.process_used(Tier::Host), 16);
+}
+
+#[test]
+fn checkpoint_cancellation_retires_even_the_last_completed_destination() {
+    let (group, spec) = profiles();
+    let (_dir, f) = fixture("checkpoint-cancel", "growth-source", &group, &spec, 2);
+    let head = start(&f.plan, &spec);
+    let base = head.pin().unwrap();
+    let (cpu, manager, governor, _memory) = crate::host_tensor_tests::fixture(20);
+    let host = HostTensorAllocator::new(cpu).unwrap();
+    for completed in [4, 20] {
+        let ticket = reserve(&head);
+        let cancellation = ticket.cancellation();
+        let before = f.bytes();
+        let result = base.get().download_checked(&host, || {
+            if f.bytes() - before == completed {
+                cancellation.cancel();
+            }
+            ticket.ensure_active()?;
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(SessionError::StateConflict(StateConflict::Cancelled))
+        ));
+        assert_eq!(f.bytes(), before + completed);
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(&head.version().unwrap(), base.version());
+        f.plan.stream().ensure_idle().unwrap();
+    }
 }
 
 #[test]
@@ -1039,16 +1164,18 @@ fn checkpoint_decision_veto_budget_and_cancellation_precede_any_state_copy() {
             .is_none()
     );
     let error = ready(reserve(&head))
-        .publish_with_checkpoint(&host, 35, |_| Ok(StateDecision::Publish))
+        .publish_with_checkpoint(&host, 19, |_| Ok(StateDecision::Publish))
         .err()
         .unwrap();
     assert!(
-        error.to_string().contains("20 retained and 16 staging"),
+        error
+            .to_string()
+            .contains("20 retained Host bytes, limit 19"),
         "{error}"
     );
     let ticket = reserve(&head);
     let cancel = ticket.cancellation();
-    let result = ready(ticket).publish_with_checkpoint(&host, 36, |_| {
+    let result = ready(ticket).publish_with_checkpoint(&host, 20, |_| {
         cancel.cancel();
         Ok(StateDecision::Publish)
     });
@@ -1085,7 +1212,7 @@ fn growth_publishes_only_with_a_complete_recoverable_successor() {
     let ticket = reserve(&head);
     let receipt = ticket.receipt();
     let err = grow(&b, ticket)
-        .publish_with_checkpoint(&host, 68, |_| Ok(StateDecision::Publish))
+        .publish_with_checkpoint(&host, 36, |_| Ok(StateDecision::Publish))
         .err()
         .unwrap();
     assert!(
@@ -1101,7 +1228,7 @@ fn growth_publishes_only_with_a_complete_recoverable_successor() {
     let ticket = reserve(&head);
     let receipt = ticket.receipt();
     let (published, saved) = grow(&c, ticket)
-        .publish_with_checkpoint(&host, 68, |_| {
+        .publish_with_checkpoint(&host, 36, |_| {
             assert!(receipt.outcome().is_none());
             assert_eq!(head.version().unwrap(), *base.version());
             Ok(StateDecision::Publish)
@@ -1109,6 +1236,16 @@ fn growth_publishes_only_with_a_complete_recoverable_successor() {
         .unwrap()
         .unwrap();
     assert_eq!(c.bytes(), 36 + 36);
+    assert_eq!(
+        c.last_destination(),
+        saved
+            .get()
+            .get("x")
+            .unwrap()
+            .try_as_host_bytes()
+            .unwrap()
+            .as_ptr() as usize
+    );
     assert_eq!(published.state.version(), saved.version());
     assert_eq!(saved.version().epoch(), 1);
     assert_eq!(
@@ -1150,7 +1287,7 @@ fn lost_device_continues_on_cpu_then_returns_without_replay_or_a_second_writer()
     let step = |f: &Fixture, head| f.plan.warmup(reserve(head), &[], &mut f.outputs(), 65536);
     let (first, checkpoint) = step(&a, &source)
         .unwrap()
-        .publish_with_checkpoint(&host, 36, |_| Ok(StateDecision::Publish))
+        .publish_with_checkpoint(&host, 20, |_| Ok(StateDecision::Publish))
         .unwrap()
         .unwrap();
     assert!(step(&a, &source).is_err());
@@ -1290,7 +1427,7 @@ fn host_and_device_can_promote_each_others_children_at_the_exact_fork_point() {
     let host = HostTensorAllocator::standalone();
     let parent = start(&device.plan, &spec);
     let base = parent.pin().unwrap();
-    let snapshot = base.host_checkpoint(&host, 36).unwrap();
+    let snapshot = base.host_checkpoint(&host, 20).unwrap();
     let (child, point) = snapshot.fork_for_promotion();
     let next = cpu
         .run(child.reserve(&child.version().unwrap()).unwrap(), &[])
@@ -1328,7 +1465,7 @@ fn host_and_device_can_promote_each_others_children_at_the_exact_fork_point() {
         .plan
         .warmup(reserve(&branch), &[], &mut device.outputs(), 65536)
         .unwrap()
-        .publish_with_checkpoint(&host, 36, |_| Ok(StateDecision::Publish))
+        .publish_with_checkpoint(&host, 20, |_| Ok(StateDecision::Publish))
         .unwrap()
         .unwrap();
     assert_eq!(step.state.version(), saved.version());
@@ -1359,7 +1496,7 @@ fn takeover_rejects_a_shared_symbol_conflict_before_retiring_device_access() {
     let checkpoint = source
         .pin()
         .unwrap()
-        .host_checkpoint(&HostTensorAllocator::standalone(), 36)
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
         .unwrap();
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);

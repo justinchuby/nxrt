@@ -1806,6 +1806,12 @@ impl HostTensorAllocator {
         }
         Ok(Self { allocator })
     }
+    /// The exact owner for transfers that allocate their final Host result
+    /// directly. Reuse this authority for both allocation and retirement.
+    pub fn provider(&self) -> &Arc<dyn ExecutionProvider> {
+        &self.allocator
+    }
+
     /// Wrap a completed plugin output while retaining its storage and funding.
     ///
     /// # Safety
