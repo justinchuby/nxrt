@@ -2889,6 +2889,7 @@ dependencies = [
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-memory-api",
+ "nxrt-memory-governor",
  "nxrt-optimizer",
  "nxrt-quantization",
  "nxrt-session",

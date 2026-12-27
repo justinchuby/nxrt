@@ -412,6 +412,17 @@ both banks pinned after the caller releases the base. The hardware-free
 error. These checks establish ownership and ordering, with no assumption
 about concurrent device execution.
 
+The funded run uses one Host memory authority for overlapping plans.
+On the local M5 Ultra the 64-byte FP16 state needed two 32 KiB banks
+and a 32 KiB staging lane. Dropping the plan with one version pinned
+retained 32 KiB. Compiling a replacement failed at 131,071 bytes and
+succeeded at 131,072 bytes. Check both the process and Host counters
+against IOSurface allocation sizes. These numbers exclude Host copies,
+compiled programs and driver allocations. They measure buffer capacity,
+with no claim about process RSS. The shared-event test also destroys
+the plan before releasing the device. Both banks stay charged until
+completion, then only the readable successor remains.
+
 #### ANE system compiler cache
 
 On Apple Silicon with access to AppleNeuralEngine and IOSurface, run the

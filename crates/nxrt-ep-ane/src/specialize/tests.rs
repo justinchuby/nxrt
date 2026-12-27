@@ -2653,7 +2653,10 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         ));
     }
     let source = bundle_source(g, &[(2, 0), (0, 2)])?;
-    let ep = crate::AneExecutionProvider::default();
+    let books = crate::feedback::funding_tests::Books::new(nxrt_memory_api::DeviceKey::HOST);
+    let mut ep =
+        crate::AneExecutionProvider::default().with_feedback_funding(books.funding.clone())?;
+    nxrt_ep_api::ExecutionProvider::initialize(&mut ep, &Default::default())?;
     let mut capacity = nxrt_ep_api::state_region::FeedbackCapacity {
         banks: 2,
         lanes: 1,
@@ -2672,11 +2675,16 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     assert!(declined.program.is_none());
     assert_eq!(declined.declines.len(), 2);
     assert!(declined.declines[1].reason.contains("budget"));
+    books.check(0);
     capacity.max_buffer_bytes = 1 << 20;
     let mut plan = FixedBundleProgram::select(&source, &[&ep], capacity, &bindings)?
         .program
         .unwrap();
     assert_eq!(plan.storage().state_bytes, 64);
+    let storage = plan.storage();
+    let bank = storage.bank_bytes / storage.banks;
+    let total = storage.bank_bytes + storage.staging_bytes;
+    books.check(total);
     fn view(v: &[f16; 16]) -> TensorView<'_> {
         TensorView::new(
             DevicePtr(v.as_ptr().cast()),
@@ -2715,6 +2723,7 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     }
     assert_eq!(head.version()?.epoch(), 2);
     drop(plan);
+    books.check(bank);
     head.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
     assert_eq!((a, b), (fill(5.), fill(12.)));
 
@@ -2728,9 +2737,20 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     let old = head.pin()?;
     assert!(old.host_checkpoint(&host, 63).is_err());
     let cut = old.host_checkpoint(&host, 64)?;
+    // With a single old pin, the last bank of the replacement plan is
+    // one byte too expensive. Unwind all partial grants, then retry.
+    books.limit(bank + total - 1);
+    let refused = FixedBundleProgram::select(&source, &[&ep], capacity, &bindings)
+        .err()
+        .unwrap();
+    assert!(refused.to_string().contains("cannot reserve"), "{refused}");
+    books.check(bank);
+    books.limit(bank + total);
     let mut next = FixedBundleProgram::select(&source, &[&ep], capacity, &bindings)?
         .program
         .unwrap();
+    books.check(bank + total);
+    println!("feedback bytes: {storage:?}, overlap={}", bank + total);
     assert!(next.take_over_checkpoint(&head, &cut, 63).is_err());
     assert_eq!(head.version()?, *old.version());
     let moved = next.take_over_checkpoint(&head, &cut, 64)?;
@@ -2779,6 +2799,8 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     old.get().read(&mut [out(&mut a), out(&mut b)])?;
     assert_eq!((a, b), (fill(5.), fill(12.)));
     drop(restored);
+    drop(old);
+    books.check(total);
 
     // Transfer alone must preserve field bits even when the compute
     // program would change them. Do not run a forward on these values.
@@ -2791,5 +2813,9 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     rebound.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
     assert_eq!(a.map(f16::to_bits), bits);
     assert_eq!(b, fill(-1.));
+    drop(next);
+    books.check(bank);
+    drop(rebound);
+    books.check(0);
     Ok(())
 }

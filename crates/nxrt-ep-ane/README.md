@@ -161,6 +161,29 @@ need their own budgets. To transfer a version to a different plan, check
 its semantics, call `read` on the state, then `seed` the destination.
 See the [replay and fork checks](../../docs/validation/state-kv/README.md#ane-feedback-banks).
 
+### Sharing the feedback budget across plans
+
+During handoff a new program can coexist with an old pinned state.
+To bound that overlap, supply the same registered Host funding source
+to each in-process ANE provider before selecting or compiling feedback.
+
+```rust,ignore
+let funding = domain.funding(nxrt_memory_api::DeviceKey::HOST)?;
+let provider = provider.with_feedback_funding(funding)?;
+```
+
+Each bank and staging lane reserves page-rounded workspace capacity
+before allocation. The provider checks the OS allocation sizes and
+keeps the grants with their buffers. Cloning a pin shares its charge.
+Dropping the plan releases unused banks and lanes. Pending work and
+readable snapshots retain their shares. If the shared budget is full,
+compilation returns an error. Release old pins, retry with less concurrency
+or resume on Host. An existing writer stays usable.
+
+The per-plan limit remains in force. Without an explicit funding source
+it is the only feedback budget. This covers feedback IOSurfaces only.
+Account for checkpoints, model and driver allocations separately.
+
 ## Admission and execution
 
 - One or more computed outputs, statically shaped FP16 tensors of rank 1–4 with

@@ -98,6 +98,12 @@ impl TensorSpec {
     pub fn requested_surface_bytes(&self) -> usize {
         self.bytes.max(16384)
     }
+    /// Page capacity for a one-row IOSurface. Check the returned allocation
+    /// independently. Property alignment alone omits the final partial page.
+    pub fn surface_page_bytes(&self) -> usize {
+        // TensorSpec construction bounds the requested size by isize::MAX.
+        objc2_foundation::NSRoundUpToMultipleOfPageSize(self.requested_surface_bytes())
+    }
     pub fn element_count(&self) -> usize {
         self.shape.iter().product()
     }
