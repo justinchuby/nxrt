@@ -6,6 +6,8 @@ use nxrt_session::{
     state::{InvocationSession, StateHandle, StateValue, VersionPin},
 };
 
+mod detector;
+pub use detector::{DetectedFrame, FrameDetector};
 mod external_masks;
 pub use external_masks::{
     ExternalMaskFrame, ExternalMaskFrameInitializer, ExternalMaskPrediction,
