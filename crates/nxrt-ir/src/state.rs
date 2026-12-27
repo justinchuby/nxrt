@@ -147,6 +147,9 @@ pub enum KvOp<S> {
         state: S,
         query: ValueId,
         mask: Option<ValueId>,
+        /// External ONNX nonpad_kv_seqlen. Bounds this read and anchors
+        /// its window without resizing the observed state or score axes.
+        valid_lengths: Option<ValueId>,
         options: KvAttentionOptions,
         scores: Option<(ValueId, KvScoreMode)>,
         output: ValueId,

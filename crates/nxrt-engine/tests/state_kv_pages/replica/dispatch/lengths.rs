@@ -4,6 +4,19 @@ use nxrt_ir::state::{KvAttentionOptions, KvVisibility, NativeKvInput};
 
 const EDGE: usize = 32 * 1024;
 
+#[test]
+fn replica_declines_independent_reader_lengths_before_allocating_bindings() -> anyhow::Result<()> {
+    let (store, _) = setup()?;
+    let g = fixture_with_length()?;
+    let region = KvRowRegion::probe(&g, fixture_binding(&g, 16)).unwrap();
+    let err = store
+        .compile_bound_rows(LAYOUT, region, InferenceSession::builder(), 1, false)
+        .err()
+        .expect("independent valid lengths");
+    assert!(format!("{err:#}").contains("nonpad_kv_seqlen"), "{err:#}");
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Scores {
     Plain,

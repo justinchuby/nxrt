@@ -75,7 +75,7 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             let next = [*nk, *nv];
             // Past-based ONNX aligns queries with the first step key.
             // Native attention aligns their *ends*. These agree for U=T.
-            let aligned = sequence_axis(g, *query)? == sequence_axis(g, *k)?;
+            let aligned = alignment(g, *query, *k)?;
             let reader = attention(n, next, *query, *mask, *output, score, aligned)?;
             versions.update(past, [*k, *v], next, KvWrite::Append)?;
             versions.ops.push(reader);
@@ -95,11 +95,16 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             [Some(y), None, None, rest @ ..] => (*y, rest),
             _ => return None,
         };
-        let aligned = if tail.len() <= 1 {
-            sequence_axis(g, *query)? == sequence_axis(g, *k)?
-        } else {
-            full_lengths(g, n)?;
-            true
+        // Preserve an explicit external frontier even when the same
+        // version also feeds full readers. Only a proven full vector can
+        // be erased. Other computed lengths stay on the tensor path.
+        let aligned = match tail {
+            [] | [_] => alignment(g, *query, *k)?,
+            [_, None, None, Some(id)] if g.value(*id).is_graph_input() => Alignment::External(*id),
+            _ => {
+                full_lengths(g, n)?;
+                Alignment::Full
+            }
         };
         let reader = attention(
             n,
@@ -289,8 +294,19 @@ fn same_width(g: &Graph, [k, v]: Pair) -> bool {
     width(k).is_some_and(|d| Some(d) == width(v))
 }
 
-fn sequence_axis(g: &Graph, id: ValueId) -> Option<Dim> {
-    g.value(id).tensor_shape()?.get(2).copied()
+enum Alignment {
+    Unproven,
+    Full,
+    External(ValueId),
+}
+
+fn alignment(g: &Graph, query: ValueId, key: ValueId) -> Option<Alignment> {
+    let length = |id| g.value(id).tensor_shape()?.get(2).copied();
+    Some(if length(query)? == length(key)? {
+        Alignment::Full
+    } else {
+        Alignment::Unproven
+    })
 }
 
 fn attention(
@@ -300,15 +316,17 @@ fn attention(
     mask: Option<ValueId>,
     output: ValueId,
     score: &[Option<ValueId>],
-    aligned: bool,
+    aligned: Alignment,
 ) -> Option<KvOp<KvSource>> {
     if !n.is_default_domain() || !n.overload.is_empty() || n.has_runtime_artifact() {
         return None;
     }
     let (options, mode) = KvAttentionOptions::parse(n).ok()?;
-    if !aligned && options.visibility != KvVisibility::default() {
-        return None;
-    }
+    let valid_lengths = match aligned {
+        Alignment::Unproven if options.visibility != KvVisibility::default() => return None,
+        Alignment::External(id) => Some(id),
+        _ => None,
+    };
     let scores = match score {
         [] if !n.attributes.contains_key("qk_matmul_output_mode") => None,
         [Some(id)] => Some((*id, mode)),
@@ -318,6 +336,7 @@ fn attention(
         state: KvSource::Tensors(state),
         query,
         mask,
+        valid_lengths,
         options,
         output,
         scores,

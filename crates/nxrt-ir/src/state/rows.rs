@@ -33,6 +33,7 @@ enum History {
 
 struct Reader {
     query: String,
+    valid_lengths: Option<String>,
     score_source: Option<ValueId>,
     score: ScoreSource,
     shared_score_rows: bool,
@@ -44,6 +45,8 @@ struct Reader {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KvReaderOptions {
     pub attention: KvAttentionOptions,
+    /// The caller supplies this reader's key limit and alignment at dispatch.
+    pub external_lengths: bool,
     pub score: Option<KvScoreKind>,
     /// The score operand broadcasts across query positions before
     /// applying attention windows. A symbolic query extent is not proof.
@@ -56,6 +59,9 @@ pub struct KvReaderOptions {
 #[derive(Clone, Copy)]
 pub struct KvQueryRow<'a> {
     pub values: &'a [f32],
+    /// Valid chronological prefix for this reader. Keep score strides and
+    /// the store extent physical even when this prefix is shorter or empty.
+    pub valid_keys: usize,
     pub options: KvAttentionOptions,
     pub score: KvScore<'a>,
     pub log_normalizer: bool,
@@ -192,7 +198,7 @@ impl KvRowRegion {
         let name = |id: ValueId| g.value(id).name.clone();
         // Dynamic dimensions are checked again against the concrete row
         // geometry at bind time. Decline already incompatible static geometry.
-        let mask_ports = reads
+        let mut mask_ports = reads
             .iter()
             .filter_map(|op| match op {
                 KvOp::Attention { mask: Some(id), .. } => Some(*id),
@@ -200,6 +206,10 @@ impl KvRowRegion {
             })
             .flat_map(|id| plan.score_inputs(id))
             .collect::<HashSet<_>>();
+        mask_ports.extend(reads.iter().filter_map(|op| match op {
+            KvOp::Attention { valid_lengths, .. } => *valid_lengths,
+            _ => None,
+        }));
         let mut widths = [None, None];
         for &input in inputs {
             if matches!(source,KvSource::Native(id) if input == id) {
@@ -237,19 +247,21 @@ impl KvRowRegion {
         let mut heads = None;
         let mut query_ports = HashSet::new();
         for &output in &outputs[..readers] {
-            let (query, mask, options, log_normalizer) = reads.iter().find_map(|op| match op {
-                KvOp::Attention {
-                    state,
-                    query,
-                    mask,
-                    options,
-                    scores,
-                    output: y,
-                } if state == observed && *y == output => {
-                    Some((*query, *mask, *options, scores.is_some()))
-                }
-                _ => None,
-            })?;
+            let (query, mask, valid_lengths, options, log_normalizer) =
+                reads.iter().find_map(|op| match op {
+                    KvOp::Attention {
+                        state,
+                        query,
+                        mask,
+                        valid_lengths,
+                        options,
+                        scores,
+                        output: y,
+                    } if state == observed && *y == output => {
+                        Some((*query, *mask, *valid_lengths, *options, scores.is_some()))
+                    }
+                    _ => None,
+                })?;
             if !inputs.contains(&query)
                 || past.contains(&query)
                 || step.is_some_and(|s| s.contains(&query))
@@ -264,6 +276,10 @@ impl KvRowRegion {
             }
             queries.push(Reader {
                 query: name(query)?,
+                valid_lengths: match valid_lengths {
+                    Some(id) => Some(name(id)?),
+                    None => None,
+                },
                 score_source: mask,
                 shared_score_rows: mask.is_none_or(|id| {
                     // Coordinate and chunk predicates depend on the query
@@ -392,15 +408,18 @@ impl KvRowRegion {
     pub fn reader_options(&self) -> impl Iterator<Item = KvReaderOptions> + '_ {
         self.queries.iter().map(|q| KvReaderOptions {
             attention: q.options,
+            external_lengths: q.valid_lengths.is_some(),
             score: q.score.kind(),
             shared_score_rows: q.shared_score_rows,
             log_normalizer: q.log_normalizer,
         })
     }
 
-    /// Distinguish an FP32 score operand from a query or append row.
+    /// Score operands and valid lengths are bound separately from Q/K/V.
     pub fn is_mask(&self, name: &str) -> bool {
-        self.queries.iter().any(|reader| reader.score.uses(name))
+        self.queries
+            .iter()
+            .any(|r| r.score.uses(name) || r.valid_lengths.as_deref() == Some(name))
     }
 
     pub fn mask_inputs(&self) -> usize {
@@ -645,7 +664,20 @@ impl KvRowRegion {
                             })?)
                         }
                     };
+                    let valid_keys = match reader.valid_lengths.as_deref() {
+                        None => read_len,
+                        Some(name) => {
+                            let Some(KvRowMask::ValidLength(raw)) = mask_data(name) else {
+                                return Err(error(format!(
+                                    "supply INT64 [1] nonpad_kv_seqlen {name:?}"
+                                )));
+                            };
+                            // Already bounded by the plan against this exact version.
+                            i64::from_le_bytes(**raw) as usize
+                        }
+                    };
                     Ok(KvQueryRow {
+                        valid_keys,
                         values: row(&reader.query)?,
                         options: reader.options,
                         log_normalizer: reader.log_normalizer,

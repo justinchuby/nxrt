@@ -387,6 +387,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
                     state: read(*state)?,
                     query: *q,
                     mask: tail.first().copied().flatten(),
+                    valid_lengths: None,
                     options,
                     scores: scores.map(|s| (s, mode)),
                     output,

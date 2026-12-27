@@ -84,6 +84,11 @@ impl Group {
         {
             if region.is_mask(name) {
                 let mask = match (t.dtype, t.shape.as_slice()) {
+                    (DataType::Int64, &[1]) => {
+                        KvRowMask::ValidLength(t.try_as_host_bytes()?.try_into().map_err(|_| {
+                            rejected(format!("nonpad_kv_seqlen {name:?} needs one INT64"))
+                        })?)
+                    }
                     (DataType::Int32, &[b, l]) => {
                         let (data, extra) = t.try_as_host_bytes()?.as_chunks::<4>();
                         if !extra.is_empty() {
@@ -103,7 +108,7 @@ impl Group {
                     }
                     _ => {
                         return Err(rejected(format!(
-                            "score {name:?} requires Boolean or FP32, or INT32 [B,L] coordinates, got {:?} {:?}",
+                            "score {name:?} requires Boolean or FP32, INT32 [B,L] coordinates or INT64 [1] valid length, got {:?} {:?}",
                             t.dtype, t.shape
                         )));
                     }
