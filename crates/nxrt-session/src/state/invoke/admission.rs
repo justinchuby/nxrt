@@ -220,20 +220,36 @@ impl InvocationSession {
             }
             _ => None,
         };
-        let mut direct = None;
-        if replacements.is_none()
-            && admitted.source().1.kv().is_some()
-            && owners.values().all(|owner| match owner {
-                StateOwner::Kv(kv) => kv.supports_rows(),
-                StateOwner::Bundle(_) => true,
-            })
-        {
-            let chunks = owners.values().all(|owner| match owner {
-                StateOwner::Kv(kv) => kv.supports_chunks(),
-                StateOwner::Bundle(_) => true,
-            });
-            direct = Rows::select(&admitted, &out_ports, &providers, &weights, chunks)?;
-        }
+        let chunks = owners.values().all(|owner| match owner {
+            StateOwner::Kv(kv) => kv.supports_chunks(),
+            StateOwner::Bundle(_) => true,
+        });
+        let select =
+            |graph: &InvocationGraph| Rows::select(graph, &out_ports, &providers, &weights, chunks);
+        // A split is all or nothing. If a reader cannot be claimed, retain
+        // the original graph with all scatter and attention edges together.
+        let (writes, direct) = match replacements {
+            Some(state::KvReplacements {
+                writes,
+                readers: None,
+            }) => (Some(writes), None),
+            Some(state::KvReplacements {
+                writes,
+                readers: Some(readers),
+            }) => {
+                let rows = select(&InvocationGraph::Paired(readers))?;
+                (rows.is_some().then_some(writes), rows)
+            }
+            None if admitted.source().1.kv().is_some()
+                && owners.values().all(|owner| match owner {
+                    StateOwner::Kv(kv) => kv.supports_rows(),
+                    StateOwner::Bundle(_) => true,
+                }) =>
+            {
+                (None, select(&admitted)?)
+            }
+            None => (None, None),
+        };
         let mut bindings = HashMap::with_capacity(owners.len());
         for port in &in_ports {
             if let Some(owner) = owners.remove(&port.id) {
@@ -241,13 +257,23 @@ impl InvocationSession {
                 bindings.insert(port.id, input);
             }
         }
-        let execution = if let Some(writes) = replacements {
+        let execution = if let Some(writes) = writes {
             let plan = admitted
                 .source()
                 .1
                 .kv_guards()
                 .expect("proven fixed writes");
-            Execution::Replacements { plan, writes }
+            let readers = direct.map(|rows| {
+                Box::new(replacement::Readers {
+                    rows,
+                    wider: Wider::new(admitted, weights, providers),
+                })
+            });
+            Execution::Replacements {
+                plan,
+                writes,
+                readers,
+            }
         } else if let Some(rows) = direct {
             let wider = rows
                 .dynamic_rows()

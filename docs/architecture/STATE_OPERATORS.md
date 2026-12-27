@@ -2759,17 +2759,38 @@ also exercises masked attention over the updated physical slots.
 A fork often edits just one page. Exporting the old bank and importing
 a new one would still move every row. An explicit paired invocation can
 [skip that round trip](../../crates/nxrt-ir/src/state/paired.rs) when
-every result is an independent fixed replacement. Each input bank has
-one successor. Updates and compact indices are ordinary graph feeds.
-The proof covers every node, including private index expansion. A tensor
-tap, computed update or store without replacement support keeps the
-original execution path. Bare ONNX execution is unchanged.
+each input bank has one independent fixed replacement. Updates and
+compact indices are ordinary graph feeds. The proof covers every node,
+including private index expansion. A raw tensor tap on the bank, a
+computed update or a store without replacement support keeps the original
+execution path. Bare ONNX execution is unchanged.
 
 The session binds all original guards before the first write. It passes
 [borrowed updates and a slot iterator](../../crates/nxrt-session/src/state/invoke/replacement.rs)
 to each selected store. Linear and circular TensorScatter use one start
-per lane. ScatterElements uses signed positions. No expanded grid, tensor
-projection or attention EP is needed for this call.
+per lane. ScatterElements uses signed positions. A write-only call needs
+no expanded grid, full tensor projection or attention EP.
+
+An Attention reader can borrow either version in the same call.
+Isolate the remaining nodes with the original value IDs, then prove
+the ordinary read-only paired graph and negotiate its row programs.
+The write controls say nothing about visibility. For example, wrapping
+a physical address does not rotate a caller's mask or imply a causal
+window. The mask still indexes the physical slots.
+
+```text
+old bank ─┬──────────────────────────→ old-version readers ─┐
+          └→ checked writes → private bank → new readers ──┤
+                                  └────────────────────────┴→ results
+```
+
+A two-row replacement may have a single query or many. Check the
+reader's own dimensions and chunk support before staging. If that
+additional proof fails, the original tensor graph can run instead.
+After the first write, any error discards all candidates without replay.
+The [integration tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
+count history exports, compare contexts against dense execution and
+inject a failure after both readers dispatch.
 
 The single-lane FP32 paged store forks page references and detaches each
 touched page once. Fork metadata still scales with the page count.
