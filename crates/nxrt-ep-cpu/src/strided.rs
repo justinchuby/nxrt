@@ -18,7 +18,44 @@
 //! (the session, Track D) MUST call it before handing a view to a kernel.
 
 pub(crate) use nxrt_ep_api::tensor::host::{elem_offset, next_index};
-use nxrt_ep_api::{EpError, Result};
+use nxrt_ep_api::{EpError, Result, TensorView};
+use smallvec::SmallVec;
+
+/// Scratch for a reader that can reapply broadcast axes after gathering
+/// or converting the stored values. Validate operator-specific extents
+/// against the original shape before compacting.
+#[derive(Default)]
+pub(crate) struct BroadcastLayout {
+    shape: SmallVec<usize, 4>,
+    strides: SmallVec<i64, 4>,
+}
+
+impl BroadcastLayout {
+    pub(crate) fn compact<'a>(&'a mut self, mut view: TensorView<'a>) -> Result<TensorView<'a>> {
+        view.validate()?;
+        if view.is_contiguous() {
+            return Ok(view);
+        }
+        let rank = view.shape.len();
+        self.shape.resize(rank, 1);
+        self.strides.resize(rank, 0);
+        let mut stride = 1i64;
+        for i in (0..rank).rev() {
+            let n = view.shape[i];
+            self.shape[i] = if view.strides[i] == 0 && n > 1 { 1 } else { n };
+            // Canonical singleton strides let a contiguous plane stay borrowed.
+            self.strides[i] = if self.shape[i] == 1 {
+                stride
+            } else {
+                view.strides[i]
+            };
+            stride = stride.saturating_mul(i64::try_from(self.shape[i]).unwrap_or(i64::MAX));
+        }
+        view.shape = &self.shape;
+        view.strides = &self.strides;
+        Ok(view)
+    }
+}
 
 /// The number of elements described by `shape`.
 pub fn numel(shape: &[usize]) -> usize {
