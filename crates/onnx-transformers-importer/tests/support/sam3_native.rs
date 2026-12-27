@@ -1103,8 +1103,8 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
     for weight in &mut prefixed {
         weight.name = format!("detector_model.{}", weight.name);
     }
-    let parent =
-        json!({"model_type":"sam3_video","architectures":["Sam3VideoModel"],"detector_config":cfg});
+    let parent = json!({"model_type":"sam3_video","architectures":["Sam3VideoModel"],
+        "low_res_mask_size": 2, "detector_config":cfg});
     write_checkpoint(&wrapped, &parent, &prefixed, true);
     let m = import_sam3_image_head_checkpoint(
         &wrapped,
@@ -1165,22 +1165,22 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
     assert_eq!(selected[0].query, 0);
     assert_eq!(selected[0].detection.prompt_id, 7);
     assert_eq!(selected[0].detection.mask_logits, &logits[..6]);
-    let plan = planner
+    let error = planner
         .plan(
             &Default::default(),
             onnx_transformers_importer::Sam3VideoFrame {
                 index: 0,
                 reverse: false,
                 streaming: false,
-                pixels,
+                mask_shape: [2, 3],
                 detections: std::slice::from_ref(&selected[0].detection),
                 tracks: &[],
                 tracker_scores: &Default::default(),
             },
         )
-        .unwrap();
-    assert_eq!(plan.update.new_objects.len(), 1);
-    assert_eq!(plan.update.new_objects[0].detection_index, 0);
+        .err()
+        .expect("rectangular detector mask does not match the declared tracker raster");
+    assert!(error.to_string().contains("expects 2x2") && error.to_string().contains("got 2x3"));
     near(&out[0].to_vec_f32(), &[4.; 12], "composed masks");
     near(
         &out[1].to_vec_f32(),

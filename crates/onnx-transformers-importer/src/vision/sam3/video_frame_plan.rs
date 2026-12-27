@@ -54,7 +54,8 @@ pub struct Sam3VideoFrame<'a> {
     pub index: usize,
     pub reverse: bool,
     pub streaming: bool,
-    pub pixels: NonZeroUsize,
+    /// Common native detector and selected tracker raster, in height-width order.
+    pub mask_shape: [usize; 2],
     pub detections: &'a [Sam3VideoAssociationDetection<'a>],
     pub tracks: &'a [Sam3VideoAssociationTrack<'a>],
     pub tracker_scores: &'a BTreeMap<usize, f32>,
@@ -69,6 +70,7 @@ pub struct Sam3VideoFramePlan {
     /// Replace these tracks' mask logits with `-10` before encoding memory.
     pub suppress_memory_masks: BTreeSet<usize>,
     output_scores: Vec<Sam3VideoObjectScore>,
+    mask_pixels: NonZeroUsize,
 }
 
 pub struct Sam3VideoMemoryBatch {
@@ -104,8 +106,8 @@ impl Sam3VideoFramePlan {
         &self,
         tracks: &[Sam3VideoAssociationTrack<'_>],
         detections: &[Sam3VideoAssociationDetection<'_>],
-        pixels: NonZeroUsize,
     ) -> Result<Sam3VideoMemoryBatch> {
+        let pixels = self.mask_pixels;
         let mut expected = self.expected_track_ids();
         let mut object_ids = Vec::new();
         let mut prompt_ids = Vec::new();
@@ -333,6 +335,7 @@ impl Sam3VideoFramePlanner {
         prior: &Sam3VideoFrameState,
         frame: Sam3VideoFrame<'_>,
     ) -> Result<Sam3VideoFramePlan> {
+        let pixels = self.association_pixels(frame.mask_shape)?;
         let ids = frame
             .tracks
             .iter()
@@ -358,9 +361,9 @@ impl Sam3VideoFramePlanner {
                 "tracker score for object {id} is NaN; supply valid frame predictions"
             );
         }
-        let association =
-            self.association
-                .associate(frame.detections, frame.tracks, frame.pixels)?;
+        let association = self
+            .association
+            .associate(frame.detections, frame.tracks, pixels)?;
         let mut update = self.update.plan(
             frame.index,
             prior.last_object_id,
@@ -389,7 +392,7 @@ impl Sam3VideoFramePlanner {
             frame.index,
             frame.reverse,
             &remaining,
-            frame.pixels,
+            pixels,
             &prior.last_occluded,
         )?;
         let mut detections = prior.detections.clone();
@@ -437,6 +440,7 @@ impl Sam3VideoFramePlanner {
             hidden: lifecycle.suppressed,
             suppress_memory_masks: occlusion.suppressed,
             output_scores,
+            mask_pixels: pixels,
         })
     }
 }
@@ -569,7 +573,7 @@ mod tests {
         .unwrap();
         let planner =
             import_sam3_video_frame_planner(dir.path(), ImportOptions::default()).unwrap();
-        let pixels = planner.association_pixels([2, 2]).unwrap();
+        assert_eq!(planner.association_pixels([2, 2]).unwrap().get(), 4);
         let error = planner.association_pixels([1, 4]).unwrap_err().to_string();
         assert!(
             error.contains("expects 2x2") && error.contains("got 1x4"),
@@ -586,7 +590,7 @@ mod tests {
             index: 0,
             reverse: false,
             streaming: false,
-            pixels,
+            mask_shape: [2, 2],
             detections: &detections,
             tracks: &[],
             tracker_scores: &empty,
@@ -615,11 +619,18 @@ mod tests {
             index: 1,
             reverse: false,
             streaming: false,
-            pixels,
+            mask_shape: [2, 2],
             detections,
             tracks: &tracks,
             tracker_scores: &scores,
         };
+        let mut transposed = second(&detections);
+        transposed.mask_shape = [1, 4];
+        let error = planner
+            .plan(&first.next, transposed)
+            .err()
+            .expect("equal pixel counts do not establish raster alignment");
+        assert!(error.to_string().contains("expects 2x2"));
         let missed = planner.plan(&first.next, second(&[])).unwrap();
         assert_eq!(missed.hidden, BTreeSet::from([0]));
         assert!(missed.suppress_memory_masks.is_empty());
@@ -652,7 +663,7 @@ mod tests {
         assert!(matches!(output[&0], Cow::Borrowed(_)));
         assert_eq!(
             matched
-                .prepare_memory(&tracks, &detections, pixels)
+                .prepare_memory(&tracks, &detections)
                 .unwrap()
                 .mask_logits,
             tracks[0].mask_logits
@@ -666,29 +677,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.json"),
-            r#"{"model_type":"sam3_video","recondition_on_trk_masks":false,"high_iou_thresh":0.5,
+            r#"{"model_type":"sam3_video","low_res_mask_size":2,"recondition_on_trk_masks":false,"high_iou_thresh":0.5,
                 "recondition_every_nth_frame":1,"hotstart_delay":2,"hotstart_dup_thresh":2,
                 "hotstart_unmatch_thresh":1}"#,
         )
         .unwrap();
         let planner =
             import_sam3_video_frame_planner(dir.path(), ImportOptions::default()).unwrap();
-        let pixels = NonZeroUsize::new(2).unwrap();
         let detections = [
             Sam3VideoAssociationDetection {
                 prompt_id: 7,
                 score: 0.95,
-                mask_logits: &[0.75, 0.25],
+                mask_logits: &[0.75, 0.25, 0.75, 0.25],
             },
             Sam3VideoAssociationDetection {
                 prompt_id: 8,
                 score: 0.95,
-                mask_logits: &[1., 1.],
+                mask_logits: &[1.; 4],
             },
             Sam3VideoAssociationDetection {
                 prompt_id: 9,
                 score: 0.95,
-                mask_logits: &[1., 1.],
+                mask_logits: &[1.; 4],
             },
         ];
         let first = planner
@@ -698,7 +708,7 @@ mod tests {
                     index: 0,
                     reverse: false,
                     streaming: false,
-                    pixels,
+                    mask_shape: [2, 2],
                     detections: &detections,
                     tracks: &[],
                     tracker_scores: &BTreeMap::new(),
@@ -709,17 +719,17 @@ mod tests {
             Sam3VideoAssociationTrack {
                 object_id: 2,
                 prompt_id: 9,
-                mask_logits: &[0., -1.],
+                mask_logits: &[0., -1., 0., -1.],
             },
             Sam3VideoAssociationTrack {
                 object_id: 1,
                 prompt_id: 8,
-                mask_logits: &[2., 3.],
+                mask_logits: &[2., 3., 2., 3.],
             },
             Sam3VideoAssociationTrack {
                 object_id: 0,
                 prompt_id: 7,
-                mask_logits: &[2., 3.],
+                mask_logits: &[2., 3., 2., 3.],
             },
         ];
         let mut plan = planner
@@ -729,7 +739,7 @@ mod tests {
                     index: 1,
                     reverse: false,
                     streaming: false,
-                    pixels,
+                    mask_shape: [2, 2],
                     detections: &detections[..1],
                     tracks: &tracks,
                     tracker_scores: &BTreeMap::from([(0, 2.), (1, 2.), (2, 2.)]),
@@ -738,16 +748,11 @@ mod tests {
             .unwrap();
         assert_eq!(plan.removed, BTreeSet::from([1]));
         plan.suppress_memory_masks.insert(0);
-        let batch = plan
-            .prepare_memory(&tracks, &detections[..1], pixels)
-            .unwrap();
+        let batch = plan.prepare_memory(&tracks, &detections[..1]).unwrap();
         assert_eq!(batch.object_ids, [2, 0]);
-        assert_eq!(batch.mask_logits, [0., -1., 1., 0.]);
+        assert_eq!(batch.mask_logits, [0., -1., 0., -1., 1., 0., 1., 0.]);
         assert_eq!(batch.object_score_logits, [-10., 10.]);
         assert_eq!(batch.reconditioned, BTreeSet::from([0]));
-        assert!(
-            plan.prepare_memory(&tracks[1..], &detections[..1], pixels)
-                .is_err()
-        );
+        assert!(plan.prepare_memory(&tracks[1..], &detections[..1]).is_err());
     }
 }

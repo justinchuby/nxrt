@@ -873,7 +873,9 @@ threshold, and suppresses overlapping positive-logit masks when enabled.
 returns prompt-tagged, borrowed mask rows for association. Apply suppression
 on the detector raster. For the published Video profile, validate both the
 detector and selected low-resolution tracker masks with the planner's
-`association_pixels`; do not substitute upscaled tracker masks.
+`association_pixels`. Pass that common height-width shape to `plan`;
+memory preparation reuses the validated geometry. Do not substitute
+upscaled tracker masks.
 Apply `clean_low_res_mask` to propagated logits before association and to
 new detector masks only for output; detection filtering and external-mask
 initialization still use the original detector logits.
