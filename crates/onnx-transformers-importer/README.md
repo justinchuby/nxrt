@@ -878,6 +878,10 @@ Use `output_masks` with the committed frame plan to select visible masks.
 `build_output_mask_projection` builds a portable graph that resizes visible
 Float32 logits to the original frame dimensions before thresholding at zero.
 Pass the original height and width as a rank-one `output_size` tensor.
+`finish_sam3_video_results` assembles boxes and scores from projected masks,
+drops initially empty masks, and resolves overlap separately for each prompt.
+Boxes describe each mask before overlap resolution; `mask_row` identifies the
+updated mask in the caller's buffer.
 Use `initialization_masks` to build binary external-mask inputs from the
 admitted detections in plan order, before any display cleanup.
 It cleans newly admitted masks and uses the original matched detection for
