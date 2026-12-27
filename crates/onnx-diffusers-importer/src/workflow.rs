@@ -18,7 +18,16 @@ use onnx_transformers_importer::{
 };
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug)]
+pub enum NoiseInput {
+    /// Explicit FP32 NCHW latents before scheduler scaling.
+    Supplied,
+    /// A request-local UINT32[6] Philox stream. One normal draw covers the batch.
+    Philox,
+}
+
 pub struct TokenPipelineOptions {
+    pub noise: NoiseInput,
     pub config_limits: Limits,
     pub weight_limits: WeightLimits,
     pub graph_limits: GraphLimits,
@@ -145,7 +154,7 @@ fn transform(
     Ok(Stage::policy(name, g.finish()?))
 }
 
-/// Accept pretokenized rows and supplied noise. In guided mode all negative
+/// Accept pretokenized rows and an explicit noise source. In guided mode all negative
 /// rows precede all positive rows. The attention mask is all ones for CLIP.
 pub fn import_token_pipeline(
     root: &Path,
@@ -310,7 +319,6 @@ pub fn import_token_pipeline(
         conditioning(root, &i, &o, admission, image, geometry, &mut stages)?;
     let mut workflow = conditioned
         .state("state", cell.clone())
-        .application_input("noise", "noise", contract("float32", &latent)?)
         .literal_input(
             "schedule",
             contract("float32", &[evaluations, 4])?,
@@ -400,6 +408,29 @@ pub fn import_token_pipeline(
         ],
         [("next_state", "updated")],
     ));
+    workflow = match o.noise {
+        NoiseInput::Supplied => {
+            workflow.application_input("noise", "noise", contract("float32", &latent)?)
+        }
+        NoiseInput::Philox => {
+            let mut g = GraphBuilder::new(limits);
+            let stream = g.input("stream", DataType::Uint32, vec![6.into()])?;
+            let (values, _) = g.ops().philox_draw(
+                &stream,
+                &latent,
+                nxrt_mobius::state::RngDistribution::Normal,
+            )?;
+            g.output("samples", &values)?;
+            stages.push(Stage::policy("draw_noise", g.finish()?));
+            workflow
+                .application_input("stream", "stream", contract("uint32", &[6])?)
+                .step(invoke(
+                    "draw_noise",
+                    [("stream", "stream")],
+                    [("samples", "noise")],
+                ))
+        }
+    };
     if let Some(graph) = initial {
         ensure!(
             schedule.initial_noise_sigma == 1.,

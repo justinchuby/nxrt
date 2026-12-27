@@ -69,13 +69,12 @@ with a CLIP text encoder, conditional UNet, deterministic scheduler, decode-only
 VAE and RGB normalization. This initial reference profile accepts an SD
 pipeline with an unclipped epsilon DDIM or skipped-PRK PNDM scheduler, FP32 model inputs and no
 required output processing. A declared safety checker prevents import.
-All components use the unsuffixed checkpoint. The model does not tokenize
-prompts or generate random noise.
+All components use the unsuffixed checkpoint. The caller supplies pretokenized prompts.
 
 - Provide `input_ids` as fully padded int64 CLIP rows at the encoder context
   length. The mask is all ones. For guidance, provide all negative rows
   followed by all positive rows. Use `guidance_scale: None` for positive only.
-- Provide `noise` as FP32 NCHW for the original batch at latent resolution.
+- With `NoiseInput::Supplied`, provide `noise` as FP32 NCHW for the original batch at latent resolution.
   The workflow initializes it once, reads actual timesteps from the schedule
   and carries only the original batch between iterations.
 - Read `image` as FP32 NCHW RGB in [0, 1]. Set `max_output_pixels` for the
@@ -115,3 +114,16 @@ Use the original batch for both text inputs and even latent height and width
 for the NCHW noise. The workflow packs once before FlowMatch Euler sampling
 and unpacks once before scaling and shifting the decoder input. For SD and
 SDXL, leave `t5_tokens` unset.
+
+### Request-local seeded noise
+
+Select `NoiseInput::Philox` at import to replace the noise port with a
+`stream` input of type UINT32[6]. Use `PhiloxSeed::new(seed).root()` for
+a fresh request. The word order is counter, label and seed, each low word
+first. A single Philox4x32-10 draw fills the complete NCHW batch in row-major
+order, using adjacent lanes for Box-Muller normal samples. The workflow
+never retains or advances a stream across requests. Reusing a stream replays
+the draw. Use distinct seeds or split labels for independent requests.
+
+Transcendental rounding can vary by provider. Use identical supplied noise
+when comparing implementations with different RNG algorithms.

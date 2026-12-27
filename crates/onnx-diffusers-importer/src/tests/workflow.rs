@@ -220,6 +220,7 @@ fn native_token_pipeline() -> Result<()> {
             path,
             Arc::new(Admission),
             TokenPipelineOptions {
+                noise: NoiseInput::Supplied,
                 t5_tokens: None,
                 config_limits: Limits::default(),
                 weight_limits: WeightLimits::default(),
@@ -280,6 +281,7 @@ fn over_budget_requests_fail_before_mapping() {
         root.path(),
         Arc::new(Admission),
         TokenPipelineOptions {
+            noise: NoiseInput::Supplied,
             t5_tokens: None,
             config_limits: Limits::default(),
             weight_limits: WeightLimits::default(),
@@ -429,6 +431,7 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
         path,
         Arc::new(Admission),
         TokenPipelineOptions {
+            noise: NoiseInput::Supplied,
             config_limits: Limits::default(),
             weight_limits: WeightLimits::default(),
             graph_limits: nxrt_mobius::builder::Limits {
@@ -478,5 +481,58 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
             assert!((a - b).abs() < 2e-5, "flow pixel {j}: {a} vs {b}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn seeded_noise_is_request_local_and_replays_after_bad_input() -> Result<()> {
+    let root = snapshot(false);
+    let model = import_token_pipeline(
+        root.path(),
+        Arc::new(Admission),
+        TokenPipelineOptions {
+            noise: NoiseInput::Philox,
+            t5_tokens: None,
+            config_limits: Limits::default(),
+            weight_limits: WeightLimits::default(),
+            graph_limits: nxrt_mobius::builder::Limits {
+                max_nodes: 2048,
+                max_inline_bytes: 65536,
+            },
+            max_output_pixels: 60,
+            batch: 1,
+            latent_height: 3,
+            latent_width: 5,
+            steps: 2,
+            guidance_scale: None,
+        },
+    )?;
+    let mut engine = package(root.path(), model)?;
+    let mut run = |seed: u64, valid: bool| -> Result<Vec<f32>> {
+        let words = PhiloxSeed::new(seed).root();
+        let stream = if valid { &words[..] } else { &words[..5] };
+        let bytes = stream.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(Vec::new()),
+            options: Default::default(),
+        })
+        .with_input("input_ids", Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?)
+        .with_input(
+            "stream",
+            Tensor::from_raw_bytes(
+                bytes,
+                &[stream.len() as i64],
+                nxrt_model_io::DataType::Uint32,
+            )?,
+        );
+        let result = engine.run_pipeline_outputs(request)?;
+        Ok(result.aggregate("image").unwrap().to_vec_f32()?)
+    };
+    let first = run(42, true)?;
+    assert!(first.iter().all(|v| v.is_finite()));
+    let second = run((1 << 32) + 42, true)?;
+    assert_ne!(first, second);
+    assert!(run(42, false).is_err());
+    assert_eq!(first, run(42, true)?);
     Ok(())
 }
