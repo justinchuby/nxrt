@@ -220,13 +220,44 @@ fn verify_ovis25_mixed_media_generation(
         .map(|frame| frame.image_token_count().unwrap().unwrap())
         .sum();
     assert_eq!(video_count, 8);
-    let ids = [0, 3]
+    let expected = [0, 3]
         .into_iter()
         .chain(std::iter::repeat_n(1, count))
         .chain([4, 5])
         .chain(std::iter::repeat_n(2, video_count))
         .chain([6])
         .collect::<Vec<_>>();
+    let expand = |input: &[i64], images: &[[i64; 3]], videos: &[[i64; 3]], limit: usize| {
+        onnx_transformers_importer::prepare_ovis25_transformers_prompt_ids(
+            root.path(),
+            input,
+            images,
+            videos,
+            limit.try_into().unwrap(),
+        )
+    };
+    let ids = expand(&[0, 1, 2], &[grid], &[clip_grid], expected.len()).unwrap();
+    assert_eq!(ids, expected);
+    assert!(
+        expand(&[0, 1, 2], &[grid], &[clip_grid], expected.len() - 1)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds")
+    );
+    assert!(
+        expand(&[0, 2], &[grid], &[], expected.len())
+            .unwrap_err()
+            .to_string()
+            .contains("no prepared grid")
+    );
+    assert!(
+        expand(&[0], &[grid], &[], expected.len())
+            .unwrap_err()
+            .to_string()
+            .contains("uses 0 image")
+    );
+    assert!(expand(&[1], &[[1, 0, 4]], &[], expected.len()).is_err());
+    assert!(expand(&ids, &[grid], &[clip_grid], expected.len()).is_err());
     let sequence = ids.len();
     let ids = Tensor::from_i64(&[1, sequence], &ids).unwrap();
     let empty = Tensor::zeros(DataType::BFloat16, vec![0, width]).unwrap();
