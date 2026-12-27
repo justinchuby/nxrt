@@ -180,12 +180,20 @@ impl JointAttention {
         x: &Value,
         memory: &Value,
     ) -> Result<[Value; 3]> {
-        let mut project = |linear: &Linear, input: &Value, index: Option<usize>| -> Result<Value> {
-            if linear.output_width() != self.heads * self.width as usize {
-                return Err(invalid(
-                    "joint projection width must equal heads times rotary width",
-                ));
-            }
+        let width = self.width as usize;
+        let kv = stream.key.output_width();
+        if width == 0
+            || stream.query.output_width() != self.heads * width
+            || kv == 0
+            || kv != stream.value.output_width()
+            || !kv.is_multiple_of(width)
+            || !self.heads.is_multiple_of(kv / width)
+        {
+            return Err(invalid(
+                "joint projection requires equal K/V widths and whole query groups",
+            ));
+        }
+        let mut project = |linear: &Linear, input: &Value, index: Option<usize>| {
             let y = linear.forward(op, input.clone())?;
             self.prepare(op, y, stream.norms.as_ref(), index)
         };
@@ -203,7 +211,7 @@ impl JointAttention {
         norms: Option<&HeadNorm>,
         index: Option<usize>,
     ) -> Result<Value> {
-        let y = op.reshape_to(&y, &[0, 0, self.heads as i64, self.width])?;
+        let y = op.reshape_to(&y, &[0, 0, -1, self.width])?;
         let y = match (norms, index) {
             (Some(HeadNorm::Rms(norm)), Some(i)) => norm[i].forward(op, y)?,
             (Some(HeadNorm::Layer(norm)), Some(_)) => norm.forward(op, y)?,
@@ -215,12 +223,17 @@ impl JointAttention {
         let Some([cos, sin]) = &self.phases else {
             return Ok(x.clone());
         };
+        let heads = op
+            .type_info(x)?
+            .and_then(|t| t.shape.get(1)?.as_const())
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| invalid("expected static rotary head count"))?;
         Rotary::apply_phases(
             op,
             x,
             cos,
             sin,
-            self.heads,
+            heads,
             self.width,
             RotaryLayout::AdjacentPairs,
         )

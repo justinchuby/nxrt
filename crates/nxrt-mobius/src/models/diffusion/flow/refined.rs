@@ -369,7 +369,8 @@ impl ResampledFlow {
             x = block.forward(op, &attention, x, &cond, Some(&roles), Some(&memory))?;
         }
         let x = slice(op, &x, n as i64, (n + target) as i64)?;
-        let y = final_projection(op, x, noisy, &self.final_scale, &self.output)?;
+        let cond = Activation::Silu.forward(op, noisy)?;
+        let y = final_projection(op, x, cond, &self.final_scale, &self.output)?;
         let [r, w, c, p] = [grid.rows, grid.columns, c, p].map(|v| v as i64);
         let y = op.reshape_to(&y, &[0, r, w, c, p, p])?;
         let y = op.transpose(&y, &[0, 3, 1, 4, 2, 5])?;
@@ -387,11 +388,10 @@ fn final_projection(
     output: &Linear,
 ) -> Result<Value> {
     let x = LayerNorm::without_affine(1e-6, F)?.forward(op, x)?;
-    let cond = Activation::Silu.forward(op, time)?;
-    let factor = linear.forward(op, cond)?;
+    let factor = linear.forward(op, time)?;
     let y = scale(op, x, &factor)?;
     output.forward(op, y)
 }
 
 mod padded;
-pub use padded::PaddedFlow;
+pub use padded::{Alignment, PaddedFlow};

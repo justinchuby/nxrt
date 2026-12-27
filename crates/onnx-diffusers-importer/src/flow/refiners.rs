@@ -20,6 +20,9 @@ impl<C: SourceProfile> RefinerWeights<'_, C> {
         )?)
     }
     pub fn proj(&self, n: &str, kv: usize) -> Result<Projection> {
+        self.grouped_proj(n, kv, self.d)
+    }
+    pub fn grouped_proj(&self, n: &str, kv: usize, kv_width: usize) -> Result<Projection> {
         let d = self.d;
         let layer = |key: &str, i| self.b.linear(&format!("{n}.{key}"), i, d, false);
         let norm = |k: &str, eps| -> Result<_> {
@@ -33,8 +36,8 @@ impl<C: SourceProfile> RefinerWeights<'_, C> {
         Ok(Projection {
             stream: AttentionStream {
                 query: layer("to_q", d)?,
-                key: layer("to_k", kv)?,
-                value: layer("to_v", kv)?,
+                key: self.b.linear(&format!("{n}.to_k"), kv, kv_width, false)?,
+                value: self.b.linear(&format!("{n}.to_v"), kv, kv_width, false)?,
                 norms: match self.qk_eps {
                     Some(e) => Some(HeadNorm::Rms([norm("q", e)?, norm("k", e)?])),
                     None => None,
@@ -44,10 +47,17 @@ impl<C: SourceProfile> RefinerWeights<'_, C> {
         })
     }
     pub fn mlp(&self, n: &str) -> Result<GatedMlp> {
-        let up = |k| self.b.linear(&format!("{n}.w{k}"), self.d, self.ff, false);
+        self.gated_projections(&format!("{n}.w"))
+    }
+    pub fn gated_projections(&self, prefix: &str) -> Result<GatedMlp> {
+        let up = |k| {
+            self.b
+                .linear(&format!("{prefix}{k}"), self.d, self.ff, false)
+        };
         Ok(GatedMlp::new(
             ProjectionPair::separate(up(1)?, up(3)?)?,
-            self.b.linear(&format!("{n}.w2"), self.ff, self.d, false)?,
+            self.b
+                .linear(&format!("{prefix}2"), self.ff, self.d, false)?,
             Activation::Silu,
         )?)
     }

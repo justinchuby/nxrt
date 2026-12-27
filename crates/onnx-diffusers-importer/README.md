@@ -460,3 +460,16 @@ in attention. Only the real image patches reach the final projection.
 The result is one NCHW `noise_pred`. Text encoding, sampling and decoding
 remain external. This profile excludes Omni inputs, SigLIP, ControlNet
 residuals and multiple patch scales.
+
+### Lumina 2
+
+Call `import_lumina2` with the transformer directory and latent grid in
+patch units, then `into_transformer()`. Supply FP32 NCHW `sample`,
+`encoder_hidden_states` [batch, text_tokens, cap_feat_dim],
+`encoder_attention_mask` [batch, text_tokens] and the transformer's
+`timestep` [batch] without additional scaling. Use a nonempty prefix of
+ones followed by zeros for each mask row. The graph handles different
+caption lengths in one batch and retains the configured KV head count.
+
+The output is a single NCHW `noise_pred` with the configured output
+channel count. Prompt encoding, scheduling and decoding remain external.
