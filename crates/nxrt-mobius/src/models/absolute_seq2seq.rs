@@ -639,7 +639,7 @@ impl AbsoluteSequence {
         self.tensors
             .get(name)
             .filter(|binding| {
-                binding.storage_dtype == FLOAT
+                matches!(binding.storage_dtype,DataType::Float16|DataType::BFloat16|DataType::Float32)
                     && binding.packed_format.is_none()
                     && binding.logical_shape == binding.storage_shape
             })
@@ -647,7 +647,7 @@ impl AbsoluteSequence {
             .map(Parameter::new)
             .ok_or_else(|| {
                 invalid(format!(
-                    "parameter {name:?} must have an original unpacked Float32 binding"
+                    "parameter {name:?} must have an original unpacked Float16, BFloat16 or Float32 binding"
                 ))
             })
     }
