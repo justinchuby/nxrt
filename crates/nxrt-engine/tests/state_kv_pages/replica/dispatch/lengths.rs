@@ -341,7 +341,15 @@ fn prefixes(shared: bool) -> KvRowRegion {
     paired_readers(shared, |_, _| {})
 }
 
-fn paired_readers(shared: bool, mut customize: impl FnMut(&str, &mut Node)) -> KvRowRegion {
+fn paired_readers(shared: bool, customize: impl FnMut(&str, &mut Node)) -> KvRowRegion {
+    paired_bank(48, shared, customize)
+}
+
+fn paired_bank(
+    keys: usize,
+    shared: bool,
+    mut customize: impl FnMut(&str, &mut Node),
+) -> KvRowRegion {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let mut input = |name, dtype, shape| {
@@ -349,9 +357,10 @@ fn paired_readers(shared: bool, mut customize: impl FnMut(&str, &mut Node)) -> K
         g.add_input(id);
         id
     };
-    let [k, v] = ["k", "v"].map(|name| input(name, DataType::Float32, static_shape([1, 1, 48, 2])));
+    let [k, v] =
+        ["k", "v"].map(|name| input(name, DataType::Float32, static_shape([1, 1, keys, 2])));
     let q = input("q", DataType::Float32, static_shape([1, 2, 2, 2]));
-    let keep = input("keep", DataType::Bool, static_shape([48]));
+    let keep = input("keep", DataType::Bool, static_shape([keys]));
     let a = input("a", DataType::Int64, static_shape([1]));
     let b = if shared {
         a
@@ -379,7 +388,7 @@ fn paired_readers(shared: bool, mut customize: impl FnMut(&str, &mut Node)) -> K
         &[nxrt_ir::state::KvBinding {
             past: [k, v],
             present: None,
-            capacity: 48.try_into().unwrap(),
+            capacity: keys.try_into().unwrap(),
         }],
     )
     .unwrap();
@@ -628,6 +637,11 @@ fn check_prefixes(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resul
             if a == 0 && b == 35 {
                 assert_eq!((writes.pages, writes.kv_bytes), (1, 3 * 4 * 4));
             }
+            if [a, b] == [2, 47] {
+                // Page 2 retains its first three rows. Page 0 enters in full.
+                // Neither reader sees the intervening 16 rows of page 1.
+                assert_eq!((writes.pages, writes.kv_bytes), (2, (16 + 12) * 16));
+            }
             // 35 → 36 exposes one row and 38 → 37 clears one.
             if a == 36 {
                 assert_eq!((writes.kv_bytes, writes.cleared_bytes), (16, 0));
@@ -700,6 +714,69 @@ fn check_prefixes(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resul
             assert!(!stats.contains_key("q1"));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn an_interior_page_can_enter_and_leave_through_another_lane() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=48 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = head.pin()?;
+    let layout = ReplicaLayout {
+        batch: 2,
+        queries: 4,
+        blocks: 3,
+        blocks_per_sequence: 3,
+    };
+    let mut reader = store.compile_bound_rows(
+        layout,
+        prefixes(false),
+        InferenceSession::builder(),
+        4096,
+        false,
+    )?;
+    let mut run = |ends: [[i64; 2]; 2]| -> anyhow::Result<_> {
+        let words = ends.map(|pair| pair.map(i64::to_le_bytes));
+        let masks = words.each_ref().map(|[a, b]| {
+            [
+                ("keep", KvRowMask::padding(&[1; 48])),
+                ("a", KvRowMask::ValidLength(a)),
+                ("b", KvRowMask::ValidLength(b)),
+            ]
+        });
+        let inputs = masks.each_ref().map(|m| {
+            (
+                pin.get(),
+                KvRowInputs {
+                    rows: &[("q", &[0.; 8])],
+                    masks: m,
+                },
+            )
+        });
+        let (out, writes) = reader.read(&inputs)?;
+        for (contexts, lengths) in out.contexts.iter().zip(ends) {
+            for (context, end) in contexts.iter().zip(lengths) {
+                let (x, y) = if end == 0 {
+                    (0., 0.)
+                } else {
+                    (end as f32 - 1.5, end as f32 - 0.5)
+                };
+                assert_eq!(context, &[x, -x, y, -y].repeat(2));
+            }
+        }
+        Ok(writes)
+    };
+    let distant = [3, 48];
+    let middle = [19, 32];
+    assert_eq!(run([distant, [0, 0]])?.pages, 2);
+    assert_eq!(run([distant, middle])?.kv_bytes, 256);
+    assert_eq!(run([middle, distant])?.kv_bytes, 0);
+    assert_eq!(run([distant, distant])?.cleared_bytes, 256);
+    assert_eq!(run([middle, distant])?.kv_bytes, 256);
+    assert_eq!(head.version()?, *pin.version());
     Ok(())
 }
 
@@ -1025,6 +1102,69 @@ fn check_shared_indices(store: &PagedKvStore, history: &PagedHistory) -> anyhow:
     Ok(())
 }
 
+fn check_distant_windows(
+    store: &PagedKvStore,
+    history: &PagedHistory,
+    plugin: Option<&Arc<PluginExecutionProvider>>,
+) -> anyhow::Result<()> {
+    let length = history.rows();
+    let cols = length.div_ceil(16);
+    let layout = ReplicaLayout {
+        batch: 1,
+        queries: 2,
+        blocks: cols,
+        blocks_per_sequence: cols,
+    };
+    let region = paired_bank(length, false, |_, _| {});
+    // The table and explicit mask keep absolute offsets. Each two-query
+    // window can straddle at most two pages, regardless of separation.
+    let budget = 4 * 256 + cols * 4 + cols * 16 + 32 + 64 + 16;
+    let builder = match plugin {
+        Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+        None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+    };
+    let mut reader = store.compile_bound_rows(layout, region, builder, budget, false)?;
+    assert_eq!(reader.runs_per_batch(), 1);
+    if plugin.is_some() {
+        assert!(
+            reader.graph().num_nodes() > 0
+                && reader.graph().nodes().values().all(is_plugin_fused_node)
+        );
+    }
+    let mut keep = vec![1; length];
+    keep[0] = 0;
+    keep[length - 2..].fill(0);
+    for (i, [a, b]) in [[2, length], [length, 2], [17, length], [2, length]]
+        .into_iter()
+        .enumerate()
+    {
+        let masks = [
+            ("keep", KvRowMask::padding(&keep)),
+            ("a", KvRowMask::ValidLength(&(a as i64).to_le_bytes())),
+            ("b", KvRowMask::ValidLength(&(b as i64).to_le_bytes())),
+        ];
+        let feeds = KvRowInputs {
+            rows: &[("q", &[0.; 8])],
+            masks: &masks,
+        };
+        let (out, writes) = reader.read(&[(history, feeds)])?;
+        if i == 0 {
+            assert_eq!((writes.pages, writes.kv_bytes), (2, (16 + 15) * 16));
+        } else if i == 1 {
+            assert_eq!(writes.kv_bytes, 0);
+        }
+        for (values, end) in out.contexts[0].iter().zip([a, b]) {
+            let expected = match end {
+                2 => [0., 0., 1., -1.],
+                17 => [1., -1., 1., -1.],
+                _ => [1., -1., 0., 0.],
+            };
+            assert_eq!(values, &expected.repeat(2));
+        }
+    }
+    Ok(())
+}
+
 fn boundary(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
     use nxrt_engine::native_decode::PagedChunk;
     let store = PagedKvStore::new(PagedKvCache::new_with_tensor_config(
@@ -1063,6 +1203,7 @@ fn boundary(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
     if plugin.is_none() {
         check_shared_indices(&store, pin.get())?;
     }
+    check_distant_windows(&store, pin.get(), plugin.as_ref())?;
     let region = region_with(
         [None, Some(1)],
         [1.; 2],
