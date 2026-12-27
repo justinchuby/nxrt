@@ -194,3 +194,5 @@ pub use workflow::pixel::{PixelOptions, import_ddim};
 pub type BriaModel = PackedImageModel;
 mod patch;
 pub use patch::PatchImageModel;
+mod audio;
+pub use audio::import_stable_audio;

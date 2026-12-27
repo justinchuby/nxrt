@@ -262,3 +262,15 @@ positions. Supply FP32 `sample`, raw `timestep` per clip, caption states
 with one for retained tokens and zero for padding. The output is a single
 `noise_pred` tensor in NCTHW order. Spatial masks, custom crops, text
 encoding, sampling and video decoding are outside this prediction profile.
+
+### Stable Audio latent predictions
+
+Call `import_stable_audio` on a StableAudioDiTModel transformer directory,
+then `into_transformer()` to package a prediction. Supply FP32 `sample`
+[batch, channels, frames], `timestep` [batch], `encoder_hidden_states`
+[batch, tokens, context input width] and `global_hidden_states`
+[batch, 1, global input width]. The same graph accepts variable latent lengths
+and projects unmasked text and duration embeddings. The graph generates
+partial rotary positions including the duration prefix, then removes it
+before emitting `noise_pred`. Text and duration encoding, scheduling and
+waveform decoding are external.
