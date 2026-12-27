@@ -1857,6 +1857,17 @@ the original grouped-QKV transformer. Use `prepare_inputs` with processor
 Pass finite, original-order Float32 `pixel_values` and the five returned
 Int64 metadata tensors. The graph returns `last_hidden_state` in window order
 and `pooler_output` in original merge-block order.
+
+Released vision check: Native CPU without optional fusions and Transformers
+5.27.1 (PyTorch 2.9.1 CPU, eager attention) ran the full 28-layer BF16 tower
+from `LGAI-EXAONE/EXAONE-4.5-33B` at revision
+`570aa4b15a4f45ba1133072b45f50198f6e3b4fd`. The comparison used 44
+deterministic prepared patches across two unequal grids, crossing a window
+boundary. Relative L2 error was 0.484% for `last_hidden_state` and 1.256%
+for `pooler_output`; cosine similarity was 0.9999883 and 0.9999213,
+respectively. This is a prepared-patch comparison, not bitwise equality
+or image-to-text validation.
+
 `import_exaone45_text_checkpoint` imports the main causal decoder and an
 embedding graph. Pass vision `pooler_output` as packed `image_features` or
 `video_features` in placeholder order, with zero rows for absent modalities.
