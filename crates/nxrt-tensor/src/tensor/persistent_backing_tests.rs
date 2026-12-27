@@ -14,6 +14,7 @@ struct Observations {
     fail_sync: AtomicBool,
     fail_release: AtomicBool,
     fail_unregister: AtomicBool,
+    panic_unregister: AtomicBool,
     fail_register: AtomicBool,
 }
 struct RegistrationState(Arc<Observations>);
@@ -129,6 +130,10 @@ impl ExecutionProvider for ObservedCpu {
         _: &mut DeviceValidationRegistration,
     ) -> nxrt_ep_api::Result<()> {
         self.observed.unregistrations.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            !self.observed.panic_unregister.load(Ordering::SeqCst),
+            "injected provider panic during validation unregister"
+        );
         if self.observed.fail_unregister.load(Ordering::SeqCst) {
             return Err(EpError::KernelFailed(
                 "injected validation unregister refusal".into(),
@@ -445,6 +450,14 @@ fn structured_release_refusal_keeps_the_actual_managed_allocation_quarantined() 
 
 #[test]
 fn unregister_refusal_retains_validation_state_and_provider_context() {
+    for retained in [false, true] {
+        for panic in [false, true] {
+            unregister_failure(retained, panic);
+        }
+    }
+}
+
+fn unregister_failure(retained: bool, panic: bool) {
     let Fixture {
         mut binding,
         memory,
@@ -453,9 +466,13 @@ fn unregister_refusal_retains_validation_state_and_provider_context() {
         observed,
     } = fixture();
     let provider = Arc::downgrade(&binding.allocator);
-    let native = binding.retain_input_backing().unwrap();
-    drop(binding);
+    let native = retained.then(|| binding.retain_input_backing().unwrap());
     observed.fail_unregister.store(true, Ordering::SeqCst);
+    observed.panic_unregister.store(panic, Ordering::SeqCst);
+    drop(binding);
+    if retained {
+        assert_eq!(observed.unregistrations.load(Ordering::SeqCst), 0);
+    }
     drop(native);
     assert_eq!(observed.deallocations.load(Ordering::SeqCst), 1);
     assert_eq!(observed.unregistrations.load(Ordering::SeqCst), 1);

@@ -19,9 +19,24 @@ mutable reference to the allocation descriptor inside the shared owner. Existing
 synchronization, validation consumption and graph retirement still run at binding
 Drop; final allocation release and validation-slot retirement wait for the last
 backing lease. Cleanup failure quarantines the original allocation and charges.
-An unsuccessful validation unregister retains its registration and provider/code
-context rather than destroying unproven state. Mapping mutation is disabled after
-export; logical layout changes remain subject to the existing extent checks.
+Mapping mutation is disabled after export. Logical layout changes remain subject
+to the existing extent checks.
+
+### Validation retirement
+
+Completion of a buffer transfer and retirement of a validation slot are
+separate checks. A pending device generation may still reference a slot
+after synchronous work on its tensor has finished. At final teardown,
+ordinary bindings, retained backing owners, executors and CUDA graph replay
+use the same rule. Only successful unregister releases the slot. A refusal
+or panic keeps the registration and its provider or runtime alive until
+process exit. A poisoned replay lock also takes this path. Restart the
+provider process to clear this quarantine.
+
+Other slots can retire independently. A failed unregister alone does not
+reserve tensor bytes again or prevent the release of a separately fenced
+allocation. An unproven buffer fence still quarantines the original backing
+and its charge.
 
 Rust dispatch now borrows `RetainedInputBacking` from explicitly registered
 bindings and carries it through genuine tensor views and borrowed control-flow

@@ -909,15 +909,10 @@ impl Executor {
         ) {
             record_cleanup_error(&mut first, error);
         }
-        if let Some(registration) = self.validation_registration.as_mut() {
-            match cleanup_provider_call(
-                ep.as_ref(),
-                "unregistering executor validation ownership",
-                || ep.unregister_device_validation_owner(registration),
-            ) {
-                Ok(()) => self.validation_registration = None,
-                Err(error) => record_cleanup_error(&mut first, error),
-            }
+        if let Some(registration) = self.validation_registration.take()
+            && let Err(error) = registration.retire(&ep)
+        {
+            record_cleanup_error(&mut first, error);
         }
         match first {
             Some(error) => Err(error),
