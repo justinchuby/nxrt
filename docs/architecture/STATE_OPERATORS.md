@@ -3342,23 +3342,52 @@ let (contexts, writes) = reader.read(&[
 consume(&contexts[0], &contexts[1]);
 ```
 
-Each row is an independent one-query invocation aligned to the last key
-of its own version. Repeating a bank does not advance a query position.
-Use a multi-query invocation when relative positions must span a chunk.
-The output order is batch row, graph reader, then flattened head and value
-component. The reader acquires no ticket, creates no fork and returns no
+For read-only regions `ReplicaLayout.batch` counts histories and
+`queries` is the total number of queries. Each history supplies the same
+positive width `U = queries / batch`. This must match any fixed query
+axis in the region. Use the row partition of `NativeStateGraph` for a
+fixed multi-row graph. A symbolic axis can use different widths in
+different compiled sessions. Query and result tensors preserve the
+`[head, U, component]` order within each lane. Contexts are returned in
+batch order, then graph reader order.
+
+The last query aligns to the last key in that lane. For a bank of length
+`L`, query `i` uses logical position `L - U + i`. Repeating an input bank
+creates independent invocations with the same alignment.
+
+```text
+L = 2, U = 4        query index   0   1   2   3
+                    position     -2  -1   0   1
+                    causal keys   ∅   ∅   0   0,1
+                    full keys    0,1 0,1 0,1 0,1
+```
+
+The first two causal contexts in this example are zero. Each lane needs
+one page-table row and one valid length. Keep the original window and
+causality on ONNX Attention for multi-row banks. Moving a window into a
+key padding operand would turn one shared row into U different rows.
+
+The reader acquires no ticket, creates no fork and returns no
 successor. The caller's borrow covers synchronous execution. A resident
 replica retains no pin. `writes` measures changes to replica backing only.
 
 ```text
-pin A ─► query 0 ─┐
-pin A ─► query 1 ─┼─► project distinct pages ─► run readers ─► contexts
-pin B ─► query 2 ─┘       once per batch
+pin A ─► Q[0, :, :U, :] ─┐
+pin A ─► Q[1, :, :U, :] ─┼─► project distinct pages ─► readers ─► contexts
+pin B ─► Q[2, :, :U, :] ─┘       once per batch
 ```
 
 The [bank tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/borrow.rs)
 check a shared page across two versions, no repeat KV upload on a warm
 read and fresh values after the source pool reuses its only page.
+[Grouped reads](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
+check mixed bank lengths, causal and unrestricted readers, compact padding
+and per-query biases. At 32,768 keys and 18 queries, one Boolean padding
+row costs 32,768 binding bytes. With a zero-left causal window the same
+reader reserves at most three 16-key pages and uploads 48 padding bytes.
+The first query can straddle a different page from the last. These are
+input payloads. Provider-private score or KV temporaries depend on the EP.
+Drift's indexed fusion currently requires one query per lane.
 
 For a graph with an append, reserve a writer per lineage. The engine
 appends each row to a private fork before serving the readers from a
@@ -3409,13 +3438,13 @@ independent output readers. Use `stage` for one position per lineage or
 and softcap. Each flattened query sees the prefix ending at that token,
 so a right bound cannot exclude any additional keys.
 
-For each query, intersect each reader's left window with its logical
+For each lane, intersect each reader's earliest query window with its logical
 chunk, if any. Round the earliest start across readers down to a page
-boundary. The replica projects pages from there through the query. A
+boundary. The replica projects pages from there through the last key. A
 single global reader keeps the entire prefix in scope. Explicit holes
 cannot shorten the projection. The source sequence remains intact.
 
-Ordinary readers share ONNX `nonpad_kv_seqlen`, one INT64 per query
+Single-query readers share ONNX `nonpad_kv_seqlen`, one INT64 per lane
 relative to the first projected page. A different left window changes
 an Attention attribute without creating a mask. When all readers use
 the same page-aligned chunk size, the table itself enforces the chunk
@@ -3463,9 +3492,12 @@ batches, and one batch may run several readers serially.
 |---|---|---|
 |Unmasked linear bias without a left bound|Once per reader|FP32 `[1,H,1,C]`|
 |Valid lengths|Once per batch|INT64 `[B]`|
-|Explicit mask, local or masked linear bias, coordinate rule|Once per distinct staged row in a joint graph, or per serial execution unless shared across the batch|Boolean or FP32 `[B,H,1,C]`|
+|Explicit mask, local or masked linear bias, coordinate rule|Once per distinct staged row in a joint graph, or per serial execution unless shared across the batch|Boolean or FP32 `[B,H,R,C]`|
 
-`B` counts flattened queries and `C` is the projected page capacity.
+`B` counts projected histories and `C` is the projected page capacity.
+`R` is one for a proven query broadcast and U otherwise. A symbolic
+mask axis reserves U rows even if a particular invocation supplies one.
+Coordinate and chunk membership predicates depend on the query.
 `H` is one only when both slopes and visibility allow sharing. An
 unbounded linear reader forces the projection to start at key zero.
 Its bias therefore depends only on the immutable slopes and column
@@ -3477,11 +3509,11 @@ separate biases even if their shapes match.
 For a local linear rule, apply the slope to the original key index.
 Coordinate readers consume the full logical INT32 history for each query
 through `KvRowMask::Coordinates` shaped `[1,1,1,L]`, even when only a
-suffix of the pages is projected. Entry `L-1` supplies the current query.
+suffix of the pages is projected. Entry `L-U+i` supplies query `i`.
 Intersect key validity and the logical window with the model's causal
 or prefix rule. Distance uses the full unsigned difference of two INT32
 coordinates before FP32 conversion. Write directly into the reusable
-binding. These dynamic rows still cost space proportional to `B × H × C`.
+binding. These dynamic rows cost space proportional to `B × H × R × C`.
 The direct CPU row kernel can evaluate them while reading keys.
 
 #### How many times does the replica run?

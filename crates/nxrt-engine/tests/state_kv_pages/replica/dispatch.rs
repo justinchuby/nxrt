@@ -2,6 +2,8 @@
 mod borrow;
 #[path = "dispatch/chunks.rs"]
 mod chunks;
+#[path = "dispatch/groups.rs"]
+mod groups;
 #[path = "dispatch/lengths.rs"]
 mod lengths;
 #[path = "dispatch/positions.rs"]

@@ -15,6 +15,8 @@ use std::{num::NonZeroUsize, ops::Range};
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Policy {
     pub(super) score: ScorePort,
+    pub(super) mask_rows: usize,
+    grouped: bool,
     pub(super) attention: KvAttentionOptions,
 }
 
@@ -32,7 +34,7 @@ impl Policy {
     // The private graph aligns its causal reads to the live end of
     // each row. Only fully staged masks can omit this input.
     pub(super) fn needs_lengths(&self) -> bool {
-        self.attention.visibility.causal
+        self.grouped || self.attention.visibility.causal
     }
 }
 
@@ -51,7 +53,7 @@ pub(super) fn bounded_layout(
     region: &KvRowRegion,
     page: usize,
 ) -> Result<ReplicaLayout> {
-    layout.validate(page)?;
+    let preceding = layout.query_width(region, page)?.get() - 1;
     let width = region
         .reader_options()
         .map(|rule| {
@@ -62,14 +64,14 @@ pub(super) fn bounded_layout(
                 .left
                 .and_then(|n| usize::try_from(n).ok())
             {
-                width = width.min(1 + left.div_ceil(page));
+                width = width.min(1 + left.saturating_add(preceding).div_ceil(page));
             }
             if let Some(size) = chunk_size(rule.score) {
                 let span = size.get();
                 let pages = if span.is_multiple_of(page) {
-                    span / page
+                    span / page + preceding.div_ceil(page)
                 } else {
-                    1 + (span - 1).div_ceil(page)
+                    1 + (span - 1).saturating_add(preceding).div_ceil(page)
                 };
                 width = width.min(pages);
             }
@@ -83,12 +85,16 @@ pub(super) fn bounded_layout(
 }
 
 impl Policy {
-    pub(super) fn resolve(region: &KvRowRegion, page_size: usize) -> Result<Vec<Self>> {
+    pub(super) fn resolve(
+        region: &KvRowRegion,
+        page_size: usize,
+        width: usize,
+    ) -> Result<Vec<Self>> {
         // A page boundary enforces a chunk boundary only when every
         // reader can drop the earlier pages. A global sibling prevents it.
         let mut chunks = region.reader_options().map(|r| chunk_size(r.score));
         let common_chunk = chunks.next().flatten().filter(|size| {
-            size.get().is_multiple_of(page_size) && chunks.all(|n| n == Some(*size))
+            width == 1 && size.get().is_multiple_of(page_size) && chunks.all(|n| n == Some(*size))
         });
         let mut policies = Vec::new();
         for (index, rule) in region.reader_options().enumerate() {
@@ -133,6 +139,18 @@ impl Policy {
                 }
             };
             let mut attention = rule.attention;
+            // For a group, ONNX aligns every query to the live end.
+            // Stage the original score operand without baking in a window
+            // that would turn broadcast key padding into a dense mask.
+            if width > 1 {
+                policies.push(Policy {
+                    score,
+                    attention,
+                    grouped: true,
+                    mask_rows: if rule.shared_score_rows { 1 } else { width },
+                });
+                continue;
+            }
             // The flattened query is always last in its own prefix. A length
             // plus a static left extent suffices even for different windows.
             // Explicit holes already intersect the window in Host staging.
@@ -145,7 +163,12 @@ impl Policy {
                     right: None,
                 }
             };
-            policies.push(Policy { score, attention });
+            policies.push(Policy {
+                score,
+                attention,
+                grouped: false,
+                mask_rows: 1,
+            });
         }
         ensure!(
             !policies.is_empty(),
@@ -186,7 +209,7 @@ impl Policy {
             let lengths = policies[reader].needs_lengths() || left != span.1;
             let policy = &mut policies[index];
             policy.score = ScorePort::Shared { reader };
-            if lengths {
+            if lengths && !policy.grouped {
                 policy.attention.visibility = KvVisibility {
                     causal: true,
                     left,
@@ -197,22 +220,40 @@ impl Policy {
     }
 }
 
-/// All masks have been checked for dtype, broadcast axes and exact logical
-/// length. The replica flattens one query per binding row.
+/// The query and head axes broadcast independently. For groups the
+/// private Attention applies chronological bounds using live lengths.
+/// Only score rules intrinsic to the operand affect the staged rows.
 pub(super) fn fill_mask(
     dst: &mut [u8],
     heads: usize,
+    mask_rows: usize,
     range: &Range<usize>,
-    query: KvQueryRow<'_>,
+    width: usize,
+    mut query: KvQueryRow<'_>,
 ) -> Result<()> {
+    if width > 1 {
+        query.options.visibility = KvVisibility::default();
+    }
     let length = range.end;
-    let (start, end) = AttentionWindow::reader_range(&query, length, 1);
-    let span = start - range.start..end - range.start;
-    for (head, out) in dst.chunks_exact_mut(dst.len() / heads).enumerate() {
-        let offset = |h| if h == 1 { 0 } else { head * length };
+    for (index, out) in dst
+        .chunks_exact_mut(dst.len() / heads / mask_rows)
+        .enumerate()
+    {
+        let head = index / mask_rows;
+        let row = index % mask_rows;
+        let remaining = width - row;
+        let (start, end) = AttentionWindow::reader_range(&query, length, remaining);
+        let start = start.max(range.start);
+        let end = end.max(start);
+        let span = start - range.start..end - range.start;
+        let offset = |h, u| {
+            let i = if h == 1 { 0 } else { head };
+            let j = if u == 1 { 0 } else { row };
+            (i * u + j) * length
+        };
         let slope = |s: &[f32]| s[if s.len() == 1 { 0 } else { head }];
         let valid = |visible: Option<([usize; 4], &[u8])>, k: usize| {
-            visible.is_none_or(|([_, h, _, _], data)| data[offset(h) + k] != 0)
+            visible.is_none_or(|([_, h, u, _], data)| data[offset(h, u) + k] != 0)
         };
         match query.score {
             KvScore::SameChunk { visible: None, .. } => {
@@ -220,18 +261,18 @@ pub(super) fn fill_mask(
                 out[span.clone()].fill(1);
                 out[span.end..].fill(0);
             }
-            KvScore::Mask(KvRowMask::Boolean([_, h, _, _], data))
+            KvScore::Mask(KvRowMask::Boolean([_, h, u, _], data))
             | KvScore::SameChunk {
-                visible: Some(([_, h, _, _], data)),
+                visible: Some(([_, h, u, _], data)),
                 ..
             } => {
-                let base = offset(h);
+                let base = offset(h, u);
                 out[..span.start].fill(0);
                 out[span.clone()].copy_from_slice(&data[base + start..base + end]);
                 out[span.end..].fill(0);
             }
-            KvScore::Mask(KvRowMask::Additive([_, h, _, _], bias)) => {
-                let base = offset(h);
+            KvScore::Mask(KvRowMask::Additive([_, h, u, _], bias)) => {
+                let base = offset(h, u);
                 bias_row(out, span.clone(), start, |k| Some(bias[base + k]));
             }
             KvScore::Linear { slopes, visible } => {
@@ -246,7 +287,7 @@ pub(super) fn fill_mask(
                 visible,
             } => {
                 let coord = |i: usize| i32::from_le_bytes(keys[i]);
-                let q = coord(length - 1);
+                let q = coord(length - remaining);
                 if let KvPositionRule::Distance(slopes) = rule {
                     let m = slope(slopes);
                     bias_row(out, span.clone(), start, |k| {

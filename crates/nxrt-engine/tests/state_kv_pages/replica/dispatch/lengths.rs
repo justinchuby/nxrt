@@ -364,6 +364,7 @@ fn two_slots_span_a_32k_boundary() -> anyhow::Result<()> {
         assert_eq!(mask_bytes, (input_count * 2 * (EDGE + 16) * 4) as u64);
         assert_eq!(lengths, if distinct { 0 } else { 16 });
     }
+    super::groups::long_bank(&store, accepted.get())?;
     assert_eq!(&head.version()?, accepted.version());
     Ok(())
 }
