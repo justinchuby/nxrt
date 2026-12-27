@@ -25,7 +25,7 @@ pub struct PreparedTarget {
 }
 
 impl PreparedTarget {
-    fn validate(&self) -> Result<(), PackageError> {
+    pub(super) fn validate(&self) -> Result<(), PackageError> {
         for (name, value) in [
             ("graph", &self.graph),
             ("weights", &self.weights),

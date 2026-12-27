@@ -8,6 +8,9 @@ from pathlib import Path
 # Exact libtest names keep a physical-device variant from entering the default
 # run. Each target must report its own successes, even on a Bazel cache hit.
 CASES = {
+    "onnx-model-package-test": [
+        "archive::tests::repack_preserves_shared_executor_and_verifies_all_source_members",
+    ],
     "nxrt-loader-test": [
         "limits::tests::inline_loading_rejects_external_tensors_before_file_resolution",
     ],

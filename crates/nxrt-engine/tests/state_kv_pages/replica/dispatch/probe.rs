@@ -181,6 +181,10 @@ struct Samples {
     present: usize,
 }
 
+#[cfg(target_os = "macos")]
+#[path = "probe/prepared.rs"]
+mod prepared;
+
 fn dense(work: &Work, gpu: bool, count: usize) -> anyhow::Result<Samples> {
     let n = work.prefix.len();
     // Setup includes provider loading and graph preparation, excluding feeds.
@@ -191,9 +195,20 @@ fn dense(work: &Work, gpu: bool, count: usize) -> anyhow::Result<Samples> {
     } else {
         builder.device(DevicePreference::Cpu)
     };
-    let mut session = builder
+    let session = builder
         .model_graph(dense_graph(n), Arc::new(nxrt_loader::WeightStore::new()))
         .build()?;
+    run_dense(work, gpu, count, session, start)
+}
+
+fn run_dense(
+    work: &Work,
+    gpu: bool,
+    count: usize,
+    mut session: InferenceSession,
+    start: Instant,
+) -> anyhow::Result<Samples> {
+    let n = work.prefix.len();
     let mut samples = Samples {
         setup: start.elapsed(),
         nodes: session.graph().num_nodes(),

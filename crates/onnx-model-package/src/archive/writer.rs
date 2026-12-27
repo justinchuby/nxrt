@@ -58,3 +58,49 @@ impl<W: Write + Seek> PackageWriter<W> {
             .map_err(|e| context("finalizing directory", e))
     }
 }
+
+impl<R: Read + Seek> super::PackageArchive<R> {
+    pub(crate) fn write_prepared<W: Write + Seek>(
+        &mut self,
+        mut sink: W,
+        manifest: &[u8],
+        name: &str,
+        payload: &[u8],
+    ) -> Result<W> {
+        if sink
+            .seek(io::SeekFrom::End(0))
+            .map_err(|e| context("output", e))?
+            != 0
+        {
+            return Err(context(
+                "output",
+                "supply a new empty destination for the repacked archive",
+            ));
+        }
+        // Detect aliases even when the incoming ZIP has different casing.
+        let mut names = self.members.keys().map(String::as_str).collect::<Vec<_>>();
+        let mut check = Names::default();
+        check.insert(name)?;
+        for key in &names {
+            check.insert(key)?;
+        }
+        drop(check);
+        names.insert(names.partition_point(|&key| key < name), name);
+        let mut writer = PackageWriter::new(sink);
+        for key in names {
+            writer = if key == crate::MANIFEST_FILE {
+                writer.add_file(key, manifest.len() as u64, manifest)?
+            } else if key == name {
+                writer.add_file(key, payload.len() as u64, payload)?
+            } else {
+                let member = self.members[key];
+                let source = self
+                    .zip
+                    .by_index(member.index)
+                    .map_err(|e| context(key, e))?;
+                writer.add_file(key, member.size, source)?
+            };
+        }
+        writer.finish()
+    }
+}

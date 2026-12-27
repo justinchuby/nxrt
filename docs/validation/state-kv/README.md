@@ -332,6 +332,44 @@ both updates to graph kernels and resolves their output sizes from tensor
 metadata. Compare output and complete K/V bytes to a CPU planning miss
 across widths 2, 1 and 2. Require one successful lookup across these calls.
 
+#### Distributing Metal pipeline archives
+
+On macOS, set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the absolute path of a
+trusted Drift Metal bridge with binary cache diagnostics. Use a private
+workspace under trusted ancestors. The probe takes the Darwin host lock.
+
+```sh
+bazelisk build //:nxrt-ep-drift-cdylib //:_nxrt-engine-test-state_kv_pages
+mkdir -p target
+export NXRT_TEST_PRIVATE_ROOT="$PWD/target"
+export NXRT_TEST_PLUGIN_PATH="$PWD/bazel-bin/libnxrt_ep_drift.dylib"
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort RUST_MIN_STACK=16777216
+bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
+  replica::dispatch::probe::prepared::metal_pipeline_distribution \
+  --test-threads=1 --nocapture
+```
+
+Run three processes with independent cache directories. Start cold from
+a portable graph, then repack the resulting Metal archive into a new
+`.nxrtpackage`. Request a deliberately mismatched device identity and
+run the same package from source. Finally admit the exact locally produced
+bytes and stage them under the host's cache filename in a private directory.
+Each child rebuilds the graph and runs four FP32 forks from a shared
+19-row prefix. Check both attention readers against the scalar oracle,
+all K/V values and the unchanged parent. Require one Metal dispatch per
+fork. Read the last cumulative pipeline counters in each process.
+
+On Apple M5 Ultra (OS build `26B131`) the archive occupied 68,288 bytes.
+Cold and incompatible runs each missed four pipelines. The matched run
+loaded one archive with four hits and zero misses. This covers host-directed
+pipeline reuse on one machine. Whole-graph compilation and cross-device
+portability require separate evidence.
+
+|Binary|SHA-256|
+|---|---|
+|Drift plugin|`5e7241668cdc3d28277201c05f5a7a0e26b26fef81f8b7c546fbd293ac18d0d6`|
+|Metal bridge|`a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`|
+
 #### Embedded Metal state kernels
 
 The [MLX build](../../../crates/nxrt-ep-mlx/build_metal.rs) embeds

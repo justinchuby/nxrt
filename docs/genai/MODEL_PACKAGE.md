@@ -801,6 +801,32 @@ A resolver and a direct wrapper are mutually exclusive. A miss keeps
 runtime planning available. Neither a cache hit nor an approval failure
 changes the source graph's state effects.
 
+#### Repacking after warmup
+
+When a host chooses to distribute a warmed artifact, keep the source graph
+available for other targets. Give the host's export a new variant-relative
+path and an exact target derived from the live configuration. Include the
+artifact kind and revision in that contract. A Metal pipeline archive and
+an embedded EPContext require different consumers.
+
+```rust,ignore
+use onnx_model_package::{PreparedArtifact, archive::{Limits, PackageArchive}};
+use std::fs::File;
+
+let artifact = PreparedArtifact { target, file: "prepared/gpu-v1.bin".into() };
+let mut source = PackageArchive::open(File::open(input)?, Limits::default())?;
+let output = source.repack_with_prepared(
+    File::create_new(staging_path)?, "model", "portable", &artifact, &payload,
+)?;
+output.sync_all()?;
+```
+
+Write to a fresh staging file. The writer checks member names and duplicate
+targets, updates only the selected executor and streams the other members
+through CRC verification. Discard an incomplete output. Verify and authenticate
+the new package before publishing it. Only export immutable, redistributable
+bytes. Exclude live KV, request data, device addresses and handles.
+
 The following higher-level session builder integration remains a proposal.
 
 ```rust,ignore
