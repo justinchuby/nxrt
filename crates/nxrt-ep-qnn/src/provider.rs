@@ -40,7 +40,7 @@ enum QnnContextBinding {
     },
     Grouped {
         context: Arc<QnnSharedContext>,
-        guards: Vec<SharedWeightSessionGuard>,
+        guard: SharedWeightSessionGuard,
     },
 }
 
@@ -856,9 +856,20 @@ impl ExecutionProvider for QnnExecutionProvider {
             .context
             .lock()
             .expect("QNN context mutex poisoned");
+        // The binding belongs to the provider identity, including its
+        // clones. Repeated session builds must neither accumulate leases
+        // nor publish an active context into a different sharing scope.
+        if let QnnContextBinding::Grouped { guard, .. } = &*binding {
+            if guard.group().ptr_eq(group) {
+                return Ok(());
+            }
+            return Err(QnnError::SharedContext {
+                resource: format!("{ns}/{QNN_SHARED_CONTEXT_KEY} in group '{}'", group.group_id()),
+                reason: format!("provider already belongs to a different sharing group '{}'. Use the original group handle or a fresh QNN provider", guard.group().group_id()),
+            }.into());
+        }
         let guard = group.attach_session(profile_label);
-        let (artifact, _hit) = group.get_or_create_ep_context(
-            &guard,
+        let (artifact, _hit) = guard.get_or_create_ep_context(
             &ns,
             QNN_SHARED_CONTEXT_KEY,
             profile_label,
@@ -896,15 +907,10 @@ impl ExecutionProvider for QnnExecutionProvider {
             )
             .into());
         }
-        match &mut *binding {
-            QnnContextBinding::Grouped { guards, .. } => guards.push(guard),
-            QnnContextBinding::Standalone { .. } => {
-                *binding = QnnContextBinding::Grouped {
-                    context: Arc::clone(canonical),
-                    guards: vec![guard],
-                };
-            }
-        }
+        *binding = QnnContextBinding::Grouped {
+            context: Arc::clone(canonical),
+            guard,
+        };
         Ok(())
     }
 }

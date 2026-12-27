@@ -1595,7 +1595,6 @@ impl Executor {
                         &constant_inputs,
                         &constants,
                         &weight_ids,
-                        guard.group(),
                         guard,
                     )?
                 } else {

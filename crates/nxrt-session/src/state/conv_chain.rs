@@ -38,24 +38,21 @@ impl Parameter {
         weight: &WeightRef,
         bytes: &[u8],
     ) -> Result<Self> {
-        let group = owner.group();
         let id = WeightId::from_bytes(weight.dtype(), weight.dims(), bytes);
-        let (artifact, _) =
-            group.get_or_compile_ep_weight(owner, namespace, id, || -> Result<_> {
-                let samples = nxrt_ir::read_vec_le::<f32>(bytes).map_err(|e| {
+        let (artifact, _) = owner.get_or_compile_ep_weight(namespace, id, || -> Result<_> {
+            let samples = nxrt_ir::read_vec_le::<f32>(bytes).map_err(|e| {
                 rejected(format!(
                     "Cannot decode FP32 convolution weight {id}: {e}. Check the initializer bytes"
                 ))
             })?;
-                Ok(Arc::new(Samples(Arc::new(samples))))
-            })?;
+            Ok(Arc::new(Samples(Arc::new(samples))))
+        })?;
         let samples = artifact.as_any().downcast_ref::<Samples>().ok_or_else(|| {
             rejected(format!(
                 "Incompatible convolution weight artifact {id} in {namespace}. Use a separate weight group"
             ))
         })?;
-        group.register_weight(
-            owner,
+        owner.register_weight(
             id,
             weight.dtype(),
             weight.dims().to_vec(),

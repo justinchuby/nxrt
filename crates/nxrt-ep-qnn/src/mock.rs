@@ -7564,6 +7564,33 @@ mod tests {
     }
 
     #[test]
+    fn provider_membership_is_idempotent_and_cannot_bridge_same_named_groups() {
+        let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let ctx = QnnSharedContext::new(rt).unwrap();
+        let ep = QnnExecutionProvider::with_shared_context(Arc::clone(&ctx), Some("model"));
+        let group = nxrt_ep_api::SharedWeightGroup::new("family");
+        let other = nxrt_ep_api::SharedWeightGroup::new("family");
+        ep.attach_shared_weight_group(&group).unwrap();
+        ep.attach_shared_weight_group(&group.clone()).unwrap();
+        assert_eq!(group.active_session_count(), 1);
+        let err = ep
+            .attach_shared_weight_group(&other)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("different sharing group") && err.contains("fresh QNN provider"),
+            "{err}"
+        );
+        assert_eq!(other.active_session_count(), 0);
+        assert_eq!(other.stats().ep_shared_contexts, 0);
+        assert!(Arc::ptr_eq(&ep.shared_context().unwrap(), &ctx));
+        assert_eq!(group.stats().ep_shared_contexts, 1);
+        drop(ep);
+        assert_eq!(group.active_session_count(), 0);
+        assert_eq!(group.stats().ep_shared_contexts, 0);
+    }
+
+    #[test]
     fn shared_weight_group_rejects_a_different_qnn_context() {
         let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
         let canonical = QnnSharedContext::new(Arc::clone(&rt)).unwrap();

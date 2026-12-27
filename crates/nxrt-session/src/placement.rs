@@ -259,9 +259,6 @@ pub struct PlacementControl {
     pub phase: ExecutionPhase,
     /// Optional overrides keyed by [`PhaseKind`] (`Prefill`, `Decode`, `General`).
     pub phase_overrides: BTreeMap<PhaseKind, PhasePlacementOverride>,
-    /// Optional [`SharedWeightGroup`] so weights already resident on an EP are
-    /// credited at zero incremental device memory cost.
-    pub shared_weight_group: Option<SharedWeightGroup>,
 }
 
 impl Default for PlacementControl {
@@ -275,7 +272,6 @@ impl Default for PlacementControl {
             kv_placement: KvPlacementPreference::Auto,
             phase: ExecutionPhase::General,
             phase_overrides: BTreeMap::new(),
-            shared_weight_group: None,
         }
     }
 }
@@ -330,12 +326,6 @@ impl PlacementControl {
     #[must_use]
     pub fn phase_override(mut self, kind: PhaseKind, ov: PhasePlacementOverride) -> Self {
         self.phase_overrides.insert(kind, ov);
-        self
-    }
-
-    #[must_use]
-    pub fn with_shared_weight_group(mut self, group: SharedWeightGroup) -> Self {
-        self.shared_weight_group = Some(group);
         self
     }
 }
@@ -716,6 +706,7 @@ impl PlacementPlan {
 /// Resource-, hardware-capability-, and dynamic-control-aware graph placement
 /// planner.
 pub struct PlacementPlanner {
+    shared_weight_group: Option<SharedWeightGroup>,
     candidates: Vec<EpCandidate>,
     cost_model: PlacementCostModel,
     control: PlacementControl,
@@ -1183,7 +1174,38 @@ impl PlacementPlanner {
             candidates,
             cost_model: PlacementCostModel::new(),
             control: PlacementControl::default(),
+            shared_weight_group: None,
         }
+    }
+
+    /// Model a standalone plan against this group's resident artifacts.
+    /// Session builds derive this from the live membership so reusing
+    /// placement preferences cannot transfer another group's credits.
+    #[must_use]
+    pub fn with_shared_weight_group(mut self, group: &SharedWeightGroup) -> Self {
+        self.shared_weight_group = Some(group.clone());
+        self
+    }
+
+    // Use the same per-initializer ceiling when scoring individual
+    // nodes, admitting a whole device footprint and reporting partitions.
+    fn shared_credit<'a>(
+        &self,
+        cand: &EpCandidate,
+        weights: &HashMap<ValueId, (WeightId, u64)>,
+        values: impl IntoIterator<Item = &'a ValueId>,
+    ) -> u64 {
+        let Some(group) = &self.shared_weight_group else {
+            return 0;
+        };
+        let candidates = values
+            .into_iter()
+            .filter_map(|v| weights.get(v).copied())
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return 0;
+        }
+        group.resident_weight_credit(&cand.provider.shared_weight_namespace(), &candidates)
     }
 
     /// Supply a calibrated [`PlacementCostModel`] (device-wide default rates +
@@ -1365,11 +1387,8 @@ impl PlacementPlanner {
     }
 
     fn has_supported_region_cover_preferences(&self) -> bool {
-        Self::supports_region_cover_preferences(&self.control)
-    }
-
-    fn supports_region_cover_preferences(control: &PlacementControl) -> bool {
-        control.shared_weight_group.is_none()
+        let control = &self.control;
+        self.shared_weight_group.is_none()
             && control.latency_vs_memory_bias == PlacementControl::default().latency_vs_memory_bias
             && control.kv_placement == KvPlacementPreference::Auto
             && control
@@ -2656,7 +2675,7 @@ impl PlacementPlanner {
             .collect();
 
         let region_planning = region_planning.filter(|_| {
-            self.control.shared_weight_group.is_none()
+            self.shared_weight_group.is_none()
                 && nxrt_loader::ep_context_nodes(graph).next().is_none()
                 && !graph
                     .nodes()
@@ -3025,15 +3044,16 @@ impl PlacementPlanner {
                 ),
             },
         };
-        let mut init_weight_ids: HashMap<ValueId, WeightId> = HashMap::new();
+        let mut shared_weights = HashMap::new();
         let mut init_byte_sizes: HashMap<ValueId, u64> = HashMap::new();
         for (&vid, wref) in planned_graph.initializers() {
-            init_byte_sizes.insert(vid, initializer_storage_bytes(wref));
-            if self.control.shared_weight_group.is_some()
+            let bytes = initializer_storage_bytes(wref);
+            init_byte_sizes.insert(vid, bytes);
+            if self.shared_weight_group.is_some()
                 && let Some(store) = weights
                 && let Some(digest) = store.content_digest(wref)
             {
-                init_weight_ids.insert(vid, WeightId::from_digest(digest));
+                shared_weights.insert(vid, (WeightId::from_digest(digest), bytes));
             }
         }
 
@@ -3041,24 +3061,12 @@ impl PlacementPlanner {
         // weights already resident in `SharedWeightGroup` for `cand`'s namespace.
         let node_incremental_bytes =
             |cand: &EpCandidate, analysis: &NodeWorkloadAnalysis| -> (u64, u64) {
-                let mut raw_weight_bytes = analysis.structure.weight_bytes;
-                let mut saved = 0u64;
-                if let Some(group) = &self.control.shared_weight_group {
-                    let ns = cand.provider.shared_weight_namespace();
-                    let wids: Vec<WeightId> = analysis
-                        .initializer_values
-                        .iter()
-                        .filter_map(|v| init_weight_ids.get(v).copied())
-                        .collect();
-                    if !wids.is_empty() {
-                        saved = group
-                            .resident_weight_bytes_for_namespace(&ns, &wids)
-                            .min(raw_weight_bytes);
-                        raw_weight_bytes = raw_weight_bytes.saturating_sub(saved);
-                    }
-                }
+                let raw = analysis.structure.weight_bytes;
+                let saved = self
+                    .shared_credit(cand, &shared_weights, &analysis.initializer_values)
+                    .min(raw);
                 (
-                    raw_weight_bytes.saturating_add(analysis.structure.activation_bytes),
+                    (raw - saved).saturating_add(analysis.structure.activation_bytes),
                     saved,
                 )
             };
@@ -3581,7 +3589,6 @@ impl PlacementPlanner {
          -> (u64, u64, u64) {
             let cand = self.candidates.iter().find(|c| c.ep == ep).unwrap();
             let mut footprint = ModeledFootprint::default();
-            let mut shared_saved = 0u64;
             for (&nid, dec) in decisions {
                 if dec.ep == ep {
                     footprint.include(&analyses[&nid], &init_byte_sizes);
@@ -3592,17 +3599,7 @@ impl PlacementPlanner {
             {
                 footprint.include(&analyses[&extra_nid], &init_byte_sizes);
             }
-            if let Some(group) = &self.control.shared_weight_group {
-                let ns = cand.provider.shared_weight_namespace();
-                let wids: Vec<WeightId> = footprint
-                    .initializers
-                    .iter()
-                    .filter_map(|v| init_weight_ids.get(v).copied())
-                    .collect();
-                shared_saved = group
-                    .resident_weight_bytes_for_namespace(&ns, &wids)
-                    .min(footprint.weight_bytes);
-            }
+            let shared_saved = self.shared_credit(cand, &shared_weights, &footprint.initializers);
             (
                 footprint.total_bytes(shared_saved),
                 footprint.weight_bytes.saturating_sub(shared_saved),
@@ -3834,18 +3831,7 @@ impl PlacementPlanner {
                 .iter()
                 .map(|v| init_byte_sizes.get(v).copied().unwrap_or(0))
                 .sum();
-            let part_shared_saved = if let Some(group) = &self.control.shared_weight_group {
-                let ns = cand.provider.shared_weight_namespace();
-                let wids: Vec<WeightId> = part_inits
-                    .iter()
-                    .filter_map(|v| init_weight_ids.get(v).copied())
-                    .collect();
-                group
-                    .resident_weight_bytes_for_namespace(&ns, &wids)
-                    .min(part_weight_bytes)
-            } else {
-                0
-            };
+            let part_shared_saved = self.shared_credit(cand, &shared_weights, &part_inits);
 
             let estimated_compute_cost = if let Some(cost) = &lowered_cost {
                 cost.regions[p_idx]
@@ -4799,37 +4785,67 @@ mod tests {
         // Each FP16 [64, 64] weight = 8 KiB; M=512 peak activations = 128 KiB.
         // Without sharing: 2 MatMuls = 16 KiB weights + 128 KiB act = 144 KiB > 140 KiB budget.
         // With w1 (8 KiB) already shared & resident: net = 8 KiB + 128 KiB = 136 KiB <= 140 KiB!
-        let (g, n1, n2) = make_two_matmul_graph(512, 64, 64);
+        let (mut g, n1, n2) = make_two_matmul_graph(512, 64, 64);
         let store = WeightStore::new();
 
-        // Pre-populate w1's WeightId as already resident on EpId(0) in the SharedWeightGroup.
+        // Make w2 distinct. Even if packing doubles w1's storage it must
+        // never pay for an unrelated weight in the same partition.
+        let w2 = g.node(n2).inputs()[1].unwrap();
+        g.set_initializer(
+            w2,
+            WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Float16,
+                vec![64, 64],
+                vec![1; 64 * 64 * 2],
+            ))),
+        );
         let group = SharedWeightGroup::new("shared-prefill-decode");
         let guard = group.attach_session("prefill");
         let w1_vid = g.node(n1).inputs()[1].unwrap();
         let w1_ref = &g.initializers()[&w1_vid];
         let w1_id = WeightId::from_digest(store.content_digest(w1_ref).unwrap());
         let ns = candidates[0].provider.shared_weight_namespace();
-        group
-            .get_or_compile_ep_weight::<_, EpError>(&guard, &ns, w1_id, || {
-                Ok(Arc::new(FakeDeviceWeight(64 * 64 * 2)))
+        guard
+            .get_or_compile_ep_weight::<_, EpError>(&ns, w1_id, || {
+                Ok(Arc::new(FakeDeviceWeight(64 * 64 * 4)))
             })
             .unwrap();
 
+        let control = PlacementControl::new()
+            .phase(ExecutionPhase::Prefill { token_count: 512 })
+            .latency_vs_memory_bias(1.0);
+        let planner = PlacementPlanner::new(candidates)
+            .with_cost_model(model)
+            .with_shared_weight_group(&group);
+        let err = planner
+            .with_control(
+                control
+                    .clone()
+                    .require_exclusive(EpId(0))
+                    .max_device_bytes(EpId(0), 136 * 1024 - 1),
+            )
+            .plan(&g, Some(&store), &OnnxLoadLimits::default())
+            .expect_err("padding must not cover the second weight");
+        assert!(err.to_string().contains("exceeds its budget"), "{err}");
+
+        let (candidates, model) = calibrated_accel_and_cpu();
         let plan = PlacementPlanner::new(candidates)
             .with_cost_model(model)
-            .with_control(
-                PlacementControl::new()
-                    .phase(ExecutionPhase::Prefill { token_count: 512 })
-                    .latency_vs_memory_bias(1.0)
-                    .max_device_bytes(EpId(0), 140 * 1024)
-                    .with_shared_weight_group(group),
-            )
+            .with_control(control.max_device_bytes(EpId(0), 140 * 1024))
+            .with_shared_weight_group(&group)
             .plan(&g, Some(&store), &OnnxLoadLimits::default())
             .unwrap();
 
         assert_eq!(plan.heterogeneous.node_placement[&n1], EpId(0));
         assert_eq!(plan.heterogeneous.node_placement[&n2], EpId(0));
         assert_eq!(plan.ep_summaries[0].shared_weight_bytes_saved, 64 * 64 * 2);
+        assert_eq!(
+            plan.partitions
+                .iter()
+                .map(|p| p.shared_weight_bytes_saved)
+                .sum::<u64>(),
+            64 * 64 * 2
+        );
         assert_eq!(plan.ep_summaries[0].spilled_partition_count, 0);
     }
 

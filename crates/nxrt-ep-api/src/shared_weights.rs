@@ -11,7 +11,9 @@
 //! per-EP compiled weight artifacts or multi-graph shared binary contexts
 //! (`QnnContext`-style) scoped by [`EpArtifactNamespace`].
 //!
-//! Every session joining a group holds a RAII [`SharedWeightSessionGuard`].
+//! Each session holds a [`SharedWeightSessionGuard`]. Register Host backing,
+//! EP weights and contexts through that guard so a reference can only
+//! attach to the group that will release it.
 //! Dropping a session detaches it cleanly and automatically releases any
 //! compiled artifacts or shared contexts whose last referencing session has
 //! ended, with zero duplicate copies and zero process-global leaks.
@@ -409,6 +411,135 @@ impl SharedWeightSessionGuard {
     pub fn group(&self) -> &SharedWeightGroup {
         &self.group
     }
+
+    /// Register an immutable weight for this session.
+    ///
+    /// If another session in this group has already registered the exact same
+    /// content [`WeightId`], attach to the existing entry and
+    /// return the canonical host backing without duplicating payload storage.
+    pub fn register_weight(
+        &self,
+        weight_id: WeightId,
+        dtype: DataType,
+        dims: Vec<usize>,
+        byte_len: usize,
+        host_backing: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> SharedWeightRegistration {
+        let mut state = self
+            .group
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.total_registrations = state.total_registrations.saturating_add(1);
+
+        if let Some(existing) = state.weights.get_mut(&weight_id) {
+            let newly_attached = existing.sessions.insert(self.session_id);
+            let was_deduplicated = existing.sessions.len() > 1 || !newly_attached;
+            if existing.host_backing.is_none() && host_backing.is_some() {
+                existing.host_backing = host_backing;
+            }
+            let ref_count = existing.sessions.len();
+            let canonical_backing = existing.host_backing.clone();
+            if was_deduplicated {
+                state.deduplicated_hits = state.deduplicated_hits.saturating_add(1);
+                state.deduplicated_bytes_saved = state
+                    .deduplicated_bytes_saved
+                    .saturating_add(byte_len as u64);
+            }
+            return SharedWeightRegistration {
+                weight_id,
+                was_deduplicated,
+                ref_count,
+                canonical_backing,
+            };
+        }
+
+        let mut sessions = BTreeSet::new();
+        sessions.insert(self.session_id);
+        let canonical_backing = host_backing.clone();
+        state.weights.insert(
+            weight_id,
+            WeightEntry {
+                dtype,
+                dims,
+                byte_len,
+                host_backing,
+                sessions,
+            },
+        );
+        SharedWeightRegistration {
+            weight_id,
+            was_deduplicated: false,
+            ref_count: 1,
+            canonical_backing,
+        }
+    }
+
+    /// Look up or compile an EP-specific compiled weight artifact for
+    /// `(namespace, weight_id)` and bind its lifetime to this session.
+    ///
+    /// Returns `(artifact, was_cache_hit)`. At most one callback runs per
+    /// key, outside the group lock. Waiters reuse the first successful build
+    /// or retry with their own callback on failure. As with contexts, avoid
+    /// recursive dependencies on a key that is already being built.
+    pub fn get_or_compile_ep_weight<F, E>(
+        &self,
+        namespace: &EpArtifactNamespace,
+        weight_id: WeightId,
+        compile: F,
+    ) -> std::result::Result<(Arc<dyn SharedEpWeightArtifact>, bool), E>
+    where
+        F: FnOnce() -> std::result::Result<Arc<dyn SharedEpWeightArtifact>, E>,
+    {
+        self.group.inner.acquire(
+            (namespace.clone(), weight_id),
+            |s| &mut s.ep_weights,
+            compile,
+            |entry| {
+                entry.sessions.insert(self.session_id, ());
+            },
+            |artifact| artifact.byte_size(),
+        )
+    }
+
+    /// Register or attach this session (with optional `profile_name` and the exact
+    /// set of `owned_weights` installed on creation) to a multi-graph
+    /// shared EP binary context (such as a shared `QnnContext` hosting AR-64 +
+    /// AR-1 + AR-128 graphs over one weight buffer).
+    ///
+    /// Returns `(artifact, was_cache_hit)`. Only one `create` runs at a time
+    /// per `(namespace, context_key)`, outside the group lock. Other callers
+    /// reuse the published artifact or can try their own callback if creation
+    /// fails. A hit can add a profile but cannot change which weights
+    /// the compiled context holds. Callbacks must not recursively depend
+    /// on their own context key.
+    pub fn get_or_create_ep_context<F, E>(
+        &self,
+        namespace: &EpArtifactNamespace,
+        context_key: impl Into<String>,
+        profile_name: impl Into<String>,
+        owned_weights: impl IntoIterator<Item = WeightId>,
+        create: F,
+    ) -> std::result::Result<(Arc<dyn SharedEpContextArtifact>, bool), E>
+    where
+        F: FnOnce() -> std::result::Result<Arc<dyn SharedEpContextArtifact>, E>,
+    {
+        let key = (namespace.clone(), context_key.into());
+        let profile_name = profile_name.into();
+        self.group.inner.acquire(
+            key,
+            |s| &mut s.ep_contexts,
+            create,
+            |entry| {
+                let profiles = entry.sessions.entry(self.session_id).or_default();
+                if !profile_name.is_empty() {
+                    profiles.insert(profile_name);
+                }
+            },
+            |_| owned_weights.into_iter().collect(),
+        )
+    }
 }
 
 impl fmt::Debug for SharedWeightSessionGuard {
@@ -540,70 +671,6 @@ impl SharedWeightGroup {
         drop(dropped_host);
     }
 
-    /// Register an immutable weight for `session`.
-    ///
-    /// If another session in this group has already registered the exact same
-    /// content [`WeightId`], this attaches `session` to the existing entry and
-    /// returns the canonical host backing without duplicating payload storage.
-    pub fn register_weight(
-        &self,
-        session: &SharedWeightSessionGuard,
-        weight_id: WeightId,
-        dtype: DataType,
-        dims: Vec<usize>,
-        byte_len: usize,
-        host_backing: Option<Arc<dyn Any + Send + Sync>>,
-    ) -> SharedWeightRegistration {
-        debug_assert!(
-            self.ptr_eq(&session.group),
-            "SharedWeightSessionGuard must belong to this SharedWeightGroup"
-        );
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.total_registrations = state.total_registrations.saturating_add(1);
-
-        if let Some(existing) = state.weights.get_mut(&weight_id) {
-            let newly_attached = existing.sessions.insert(session.session_id);
-            let was_deduplicated = existing.sessions.len() > 1 || !newly_attached;
-            if existing.host_backing.is_none() && host_backing.is_some() {
-                existing.host_backing = host_backing;
-            }
-            let ref_count = existing.sessions.len();
-            let canonical_backing = existing.host_backing.clone();
-            if was_deduplicated {
-                state.deduplicated_hits = state.deduplicated_hits.saturating_add(1);
-                state.deduplicated_bytes_saved = state
-                    .deduplicated_bytes_saved
-                    .saturating_add(byte_len as u64);
-            }
-            return SharedWeightRegistration {
-                weight_id,
-                was_deduplicated,
-                ref_count,
-                canonical_backing,
-            };
-        }
-
-        let mut sessions = BTreeSet::new();
-        sessions.insert(session.session_id);
-        let canonical_backing = host_backing.clone();
-        state.weights.insert(
-            weight_id,
-            WeightEntry {
-                dtype,
-                dims,
-                byte_len,
-                host_backing,
-                sessions,
-            },
-        );
-        SharedWeightRegistration {
-            weight_id,
-            was_deduplicated: false,
-            ref_count: 1,
-            canonical_backing,
-        }
-    }
-
     /// Retrieve the canonical host backing for `weight_id`, if registered.
     pub fn get_host_backing(&self, weight_id: WeightId) -> Option<Arc<dyn Any + Send + Sync>> {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -645,38 +712,6 @@ impl SharedWeightGroup {
         let mut ids: Vec<WeightId> = state.weights.keys().copied().collect();
         ids.sort();
         ids
-    }
-
-    /// Look up or compile an EP-specific compiled weight artifact for
-    /// `(namespace, weight_id)` and bind its lifetime to `session`.
-    ///
-    /// Returns `(artifact, was_cache_hit)`. At most one callback runs per
-    /// key, outside the group lock. Waiters reuse the first successful build
-    /// or retry with their own callback on failure. As with contexts, avoid
-    /// recursive dependencies on a key that is already being built.
-    pub fn get_or_compile_ep_weight<F, E>(
-        &self,
-        session: &SharedWeightSessionGuard,
-        namespace: &EpArtifactNamespace,
-        weight_id: WeightId,
-        compile: F,
-    ) -> std::result::Result<(Arc<dyn SharedEpWeightArtifact>, bool), E>
-    where
-        F: FnOnce() -> std::result::Result<Arc<dyn SharedEpWeightArtifact>, E>,
-    {
-        debug_assert!(
-            self.ptr_eq(&session.group),
-            "SharedWeightSessionGuard must belong to this SharedWeightGroup"
-        );
-        self.inner.acquire(
-            (namespace.clone(), weight_id),
-            |s| &mut s.ep_weights,
-            compile,
-            |entry| {
-                entry.sessions.insert(session.session_id, ());
-            },
-            |artifact| artifact.byte_size(),
-        )
     }
 
     /// Look up an existing EP-compiled weight artifact without compiling one.
@@ -747,10 +782,32 @@ impl SharedWeightGroup {
         namespace: &EpArtifactNamespace,
         candidate_weights: &[WeightId],
     ) -> u64 {
+        self.resident_bytes(
+            namespace,
+            candidate_weights.iter().map(|&id| (id, u64::MAX)),
+        )
+    }
+
+    /// Count each resident weight once, capped at its modeled bytes.
+    /// Padding in one packed artifact cannot pay for a different weight.
+    /// Repeated IDs must describe the same source initializer.
+    pub fn resident_weight_credit(
+        &self,
+        namespace: &EpArtifactNamespace,
+        weights: &[(WeightId, u64)],
+    ) -> u64 {
+        self.resident_bytes(namespace, weights.iter().copied())
+    }
+
+    fn resident_bytes(
+        &self,
+        namespace: &EpArtifactNamespace,
+        candidate_weights: impl Iterator<Item = (WeightId, u64)>,
+    ) -> u64 {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen = BTreeSet::new();
         let mut bytes = 0u64;
-        for &wid in candidate_weights {
+        for (wid, limit) in candidate_weights {
             if !seen.insert(wid) {
                 continue;
             }
@@ -759,61 +816,18 @@ impl SharedWeightGroup {
                 .get(&(namespace.clone(), wid))
                 .filter(|e| e.artifact.is_some())
             {
-                bytes = bytes.saturating_add(ep_entry.residency as u64);
+                bytes = bytes.saturating_add(limit.min(ep_entry.residency as u64));
             } else if let Some(w_entry) = state.weights.get(&wid) {
                 let owned_by_ns_context = state
                     .ep_contexts
                     .iter()
                     .any(|((ns, _), ctx)| ns == namespace && ctx.residency.contains(&wid));
                 if owned_by_ns_context {
-                    bytes = bytes.saturating_add(w_entry.byte_len as u64);
+                    bytes = bytes.saturating_add(limit.min(w_entry.byte_len as u64));
                 }
             }
         }
         bytes
-    }
-
-    /// Register or attach `session` (with optional `profile_name` and the exact
-    /// set of `owned_weights` resident inside that context) to a multi-graph
-    /// shared EP binary context (such as a shared `QnnContext` hosting AR-64 +
-    /// AR-1 + AR-128 graphs over one weight buffer).
-    ///
-    /// Returns `(artifact, was_cache_hit)`. Only one `create` runs at a time
-    /// per `(namespace, context_key)`, outside the group lock. Other callers
-    /// reuse the published artifact or can try their own callback if creation
-    /// fails. Callbacks must not recursively depend on their own context key.
-    pub fn get_or_create_ep_context<F, E>(
-        &self,
-        session: &SharedWeightSessionGuard,
-        namespace: &EpArtifactNamespace,
-        context_key: impl Into<String>,
-        profile_name: impl Into<String>,
-        owned_weights: impl IntoIterator<Item = WeightId>,
-        create: F,
-    ) -> std::result::Result<(Arc<dyn SharedEpContextArtifact>, bool), E>
-    where
-        F: FnOnce() -> std::result::Result<Arc<dyn SharedEpContextArtifact>, E>,
-    {
-        debug_assert!(
-            self.ptr_eq(&session.group),
-            "SharedWeightSessionGuard must belong to this SharedWeightGroup"
-        );
-        let key = (namespace.clone(), context_key.into());
-        let profile_name = profile_name.into();
-        let owned: BTreeSet<WeightId> = owned_weights.into_iter().collect();
-        self.inner.acquire(
-            key,
-            |s| &mut s.ep_contexts,
-            create,
-            |entry| {
-                let profiles = entry.sessions.entry(session.session_id).or_default();
-                if !profile_name.is_empty() {
-                    profiles.insert(profile_name);
-                }
-                entry.residency.extend(owned);
-            },
-            |_| BTreeSet::new(),
-        )
     }
 
     /// Look up an existing shared EP binary context by `(namespace, context_key)`.
@@ -956,8 +970,8 @@ mod tests {
         let wid = WeightId::from_digest([3; 32]);
         let calls = Arc::new(AtomicUsize::new(0));
         let session = group.attach_session("one");
-        group
-            .get_or_compile_ep_weight::<_, EpError>(&session, &ns, wid, || {
+        session
+            .get_or_compile_ep_weight::<_, EpError>(&ns, wid, || {
                 Ok(Arc::new(Measured {
                     group: group.clone(),
                     calls: calls.clone(),
@@ -994,8 +1008,8 @@ mod tests {
         std::thread::scope(|scope| {
             let (group, ns, waiter) = (&group, &ns, &waiter);
             let first = scope.spawn(move || {
-                let result = group
-                    .get_or_compile_ep_weight(&creator, ns, wid, || {
+                let result = creator
+                    .get_or_compile_ep_weight(ns, wid, || {
                         started_tx.send(()).unwrap();
                         release_rx.recv_timeout(timeout).unwrap();
                         build()
@@ -1006,10 +1020,8 @@ mod tests {
             });
             started_rx.recv_timeout(timeout).unwrap();
             let second = scope.spawn(move || {
-                group
-                    .get_or_compile_ep_weight::<_, EpError>(waiter, ns, wid, || {
-                        panic!("duplicate compile")
-                    })
+                waiter
+                    .get_or_compile_ep_weight::<_, EpError>(ns, wid, || panic!("duplicate compile"))
                     .unwrap()
             });
             let key = (ns.clone(), wid);
@@ -1025,9 +1037,7 @@ mod tests {
             let peer = group.attach_session("independent");
             let other = EpArtifactNamespace::new("ep", DeviceId::cuda(0), "packed-b");
             for (namespace, id) in [(ns, WeightId::from_digest([8; 32])), (&other, wid)] {
-                let (_, hit) = group
-                    .get_or_compile_ep_weight(&peer, namespace, id, build)
-                    .unwrap();
+                let (_, hit) = peer.get_or_compile_ep_weight(namespace, id, build).unwrap();
                 assert!(!hit);
             }
             drop(peer);
@@ -1066,7 +1076,7 @@ mod tests {
             std::thread::scope(|scope| {
                 let (group, ns, failed) = (&group, &ns, &failed);
                 let first = scope.spawn(move || {
-                    group.get_or_compile_ep_weight(failed, ns, wid, || {
+                    failed.get_or_compile_ep_weight(ns, wid, || {
                         started_tx.send(()).unwrap();
                         let key = (ns.clone(), wid);
                         let deadline = Instant::now() + timeout;
@@ -1081,8 +1091,8 @@ mod tests {
                     })
                 });
                 started_rx.recv_timeout(timeout).unwrap();
-                let (_, hit) = group
-                    .get_or_compile_ep_weight::<_, EpError>(&retry, ns, wid, || {
+                let (_, hit) = retry
+                    .get_or_compile_ep_weight::<_, EpError>(ns, wid, || {
                         assert_eq!(group.stats().ep_weight_artifacts, 0);
                         Ok(Arc::new(DummyEpWeight {
                             bytes: 42,
@@ -1100,8 +1110,8 @@ mod tests {
             drop(retry);
             assert!(group.inner.state.lock().unwrap().ep_weights.is_empty());
             assert!(
-                group
-                    .get_or_compile_ep_weight(&failed, &ns, wid, || Err("last attempt"))
+                failed
+                    .get_or_compile_ep_weight(&ns, wid, || Err("last attempt"))
                     .is_err()
             );
             assert!(group.inner.state.lock().unwrap().ep_weights.is_empty());
@@ -1129,7 +1139,7 @@ mod tests {
         std::thread::scope(|scope| {
             let (group, ns, creator, waiter) = (&group, &ns, &creator, &waiter);
             let first = scope.spawn(move || {
-                group.get_or_create_ep_context(creator, ns, "main", "prefill", [], || {
+                creator.get_or_create_ep_context(ns, "main", "prefill", [], || {
                     started_tx.send(()).unwrap();
                     release_rx.recv_timeout(timeout).expect("release creator");
                     new_context("main")
@@ -1137,14 +1147,9 @@ mod tests {
             });
             started_rx.recv_timeout(timeout).expect("creator started");
             let second = scope.spawn(move || {
-                group.get_or_create_ep_context::<_, EpError>(
-                    waiter,
-                    ns,
-                    "main",
-                    "decode",
-                    [],
-                    || panic!("same-key waiter must not create another context"),
-                )
+                waiter.get_or_create_ep_context::<_, EpError>(ns, "main", "decode", [], || {
+                    panic!("same-key waiter must not create another context")
+                })
             });
 
             let key = (ns.clone(), "main".to_owned());
@@ -1164,8 +1169,8 @@ mod tests {
             let unrelated = group.attach_session("unrelated");
             let other_ns = EpArtifactNamespace::new("accel_ep", DeviceId::cuda(1), "fp16");
             for (namespace, id) in [(ns, "other"), (&other_ns, "main")] {
-                let (_, hit) = group
-                    .get_or_create_ep_context(&unrelated, namespace, id, "", [], || new_context(id))
+                let (_, hit) = unrelated
+                    .get_or_create_ep_context(namespace, id, "", [], || new_context(id))
                     .unwrap();
                 assert!(!hit);
             }
@@ -1197,14 +1202,13 @@ mod tests {
         let failed = group.attach_session("first attempt");
         let retry = group.attach_session("retry");
 
-        let result = group.get_or_create_ep_context(&failed, &ns, "main", "failed", [], || {
-            Err("context creation failed")
-        });
+        let result = failed
+            .get_or_create_ep_context(&ns, "main", "failed", [], || Err("context creation failed"));
         assert!(matches!(result, Err("context creation failed")));
         assert!(group.inner.state.lock().unwrap().ep_contexts.is_empty());
 
-        let (_, hit) = group
-            .get_or_create_ep_context::<_, EpError>(&retry, &ns, "main", "ready", [], || {
+        let (_, hit) = retry
+            .get_or_create_ep_context::<_, EpError>(&ns, "main", "ready", [], || {
                 Ok(Arc::new(DummyEpContext {
                     id: "main".into(),
                     bytes: 0,
@@ -1251,8 +1255,7 @@ mod tests {
         let s_lora = group.attach_session("lora-sibling");
 
         let backing: Arc<dyn Any + Send + Sync> = Arc::new(vec![7u8; 64]);
-        let r1 = group.register_weight(
-            &s_prefill,
+        let r1 = s_prefill.register_weight(
             wid,
             DataType::Float16,
             vec![1024, 1024],
@@ -1262,14 +1265,8 @@ mod tests {
         assert!(!r1.was_deduplicated);
         assert_eq!(r1.ref_count, 1);
 
-        let r2 = group.register_weight(
-            &s_decode,
-            wid,
-            DataType::Float16,
-            vec![1024, 1024],
-            2_097_152,
-            None,
-        );
+        let r2 =
+            s_decode.register_weight(wid, DataType::Float16, vec![1024, 1024], 2_097_152, None);
         assert!(r2.was_deduplicated);
         assert_eq!(r2.ref_count, 2);
         assert!(Arc::ptr_eq(
@@ -1277,20 +1274,13 @@ mod tests {
             r2.canonical_backing.as_ref().unwrap()
         ));
 
-        let r3 = group.register_weight(
-            &s_lora,
-            wid,
-            DataType::Float16,
-            vec![1024, 1024],
-            2_097_152,
-            None,
-        );
+        let r3 = s_lora.register_weight(wid, DataType::Float16, vec![1024, 1024], 2_097_152, None);
         assert!(r3.was_deduplicated);
         assert_eq!(r3.ref_count, 3);
 
         // Compile EP weight once across all three sessions.
-        let (art1, hit1) = group
-            .get_or_compile_ep_weight::<_, EpError>(&s_prefill, &ns, wid, || {
+        let (art1, hit1) = s_prefill
+            .get_or_compile_ep_weight::<_, EpError>(&ns, wid, || {
                 compile_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(Arc::new(DummyEpWeight {
                     bytes: 2_097_152,
@@ -1300,8 +1290,8 @@ mod tests {
             .unwrap();
         assert!(!hit1);
 
-        let (art2, hit2) = group
-            .get_or_compile_ep_weight::<_, EpError>(&s_decode, &ns, wid, || {
+        let (art2, hit2) = s_decode
+            .get_or_compile_ep_weight::<_, EpError>(&ns, wid, || {
                 compile_calls.fetch_add(1, Ordering::SeqCst);
                 unreachable!("must reuse compiled artifact")
             })
@@ -1309,8 +1299,8 @@ mod tests {
         assert!(hit2);
         assert!(Arc::ptr_eq(&art1, &art2));
 
-        let (art3, hit3) = group
-            .get_or_compile_ep_weight::<_, EpError>(&s_lora, &ns, wid, || {
+        let (art3, hit3) = s_lora
+            .get_or_compile_ep_weight::<_, EpError>(&ns, wid, || {
                 unreachable!("must reuse compiled artifact")
             })
             .unwrap();
@@ -1319,32 +1309,20 @@ mod tests {
         assert_eq!(compile_calls.load(Ordering::SeqCst), 1);
 
         // Shared multi-graph EP binary context across AR-64 + AR-1 + LoRA.
-        let (c1, chit1) = group
-            .get_or_create_ep_context::<_, EpError>(
-                &s_prefill,
-                &ns,
-                "ctx-main",
-                "ar64",
-                [wid],
-                || {
-                    Ok(Arc::new(DummyEpContext {
-                        id: "ctx-main".into(),
-                        bytes: 4_194_304,
-                        drops: Arc::clone(&ctx_drops),
-                    }))
-                },
-            )
+        let (c1, chit1) = s_prefill
+            .get_or_create_ep_context::<_, EpError>(&ns, "ctx-main", "ar64", [wid], || {
+                Ok(Arc::new(DummyEpContext {
+                    id: "ctx-main".into(),
+                    bytes: 4_194_304,
+                    drops: Arc::clone(&ctx_drops),
+                }))
+            })
             .unwrap();
         assert!(!chit1);
-        let (c2, chit2) = group
-            .get_or_create_ep_context::<_, EpError>(
-                &s_decode,
-                &ns,
-                "ctx-main",
-                "ar1",
-                [wid],
-                || unreachable!("must reuse shared EP context"),
-            )
+        let (c2, chit2) = s_decode
+            .get_or_create_ep_context::<_, EpError>(&ns, "ctx-main", "ar1", [wid], || {
+                unreachable!("must reuse shared EP context")
+            })
             .unwrap();
         assert!(chit2);
         assert!(Arc::ptr_eq(&c1, &c2));
@@ -1356,13 +1334,21 @@ mod tests {
         // An unrelated host-registered weight NOT owned by `ctx-main` must NOT
         // be credited as resident on `ns`!
         let adapter_wid = WeightId::from_bytes(DataType::Float16, &[16, 16], &[9u8; 32]);
-        group.register_weight(
-            &s_lora,
-            adapter_wid,
-            DataType::Float16,
-            vec![16, 16],
-            512,
-            None,
+        s_lora.register_weight(adapter_wid, DataType::Float16, vec![16, 16], 512, None);
+        // A hit does not run the builder that would install this adapter.
+        let (_, hit) = s_decode
+            .get_or_create_ep_context::<_, EpError>(
+                &ns,
+                "ctx-main",
+                "ar1",
+                [adapter_wid],
+                || unreachable!(),
+            )
+            .unwrap();
+        assert!(hit);
+        assert_eq!(
+            group.resident_weight_credit(&ns, &[(wid, 64), (wid, 64), (adapter_wid, 512)]),
+            64
         );
         assert_eq!(
             group.resident_weight_bytes_for_namespace(&ns, &[wid, adapter_wid]),

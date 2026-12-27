@@ -1662,8 +1662,7 @@ impl SessionBuilder {
                                         as std::sync::Arc<dyn std::any::Any + Send + Sync>
                                 }),
                             };
-                        let reg = group.register_weight(
-                            guard.as_ref(),
+                        let reg = guard.register_weight(
                             wid,
                             wref.dtype(),
                             wref.dims().to_vec(),
@@ -1693,14 +1692,12 @@ impl SessionBuilder {
                 None
             };
 
-        let placement_plan = if let Some(mut control) = self.placement_control.take() {
-            if control.shared_weight_group.is_none()
-                && let Some(group) = &self.weight_sharing_group
-            {
-                control.shared_weight_group = Some(group.clone());
-            }
+        let placement_plan = if let Some(control) = self.placement_control.take() {
             let candidates = placement_candidates(&providers);
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
+            if let Some(guard) = &shared_weight_guard {
+                planner = planner.with_shared_weight_group(guard.group());
+            }
             let cost_model = self.placement_cost_model.take();
             let compare_unpinned_covers = cost_model.is_some();
             if let Some(cost_model) = cost_model {

@@ -1332,6 +1332,37 @@ If the application needs a branch at the original cut, retain a funded
 `VersionPin` before dispatch and explicitly fork it. Otherwise reconcile
 against fresh inputs. The runtime never appends to a newer edit on its own.
 
+### Sharing immutable resources between sessions
+
+Pass the same `SharedWeightGroup` handle to each builder that may reuse
+immutable weights. Cloning the handle preserves identity. Constructing a
+second group with the same label creates an independent live registry.
+A session's `SharedWeightSessionGuard` registers Host weights, obtains
+packed EP weights and attaches shared contexts. The guard identifies both
+the registry and the member that will release the references.
+
+```text
+SharedWeightGroup
+  ├─ guard A ─┐
+  └─ guard B ─┴─ WeightId → Host backing
+                 (EP namespace, WeightId) → compatible pack
+                 (EP namespace, context key) → compiled context
+```
+
+Only a successful creation establishes the weights resident in a
+context. Joining another profile adds a reference without changing that
+inventory. A provider with a persistent context, such as QNN, retains
+one membership for its identity. Use a fresh provider to join another
+group.
+
+A builder derives placement credits from its membership. Reuse
+`PlacementControl` freely across groups. For a standalone estimate use
+`PlacementPlanner::with_shared_weight_group(&group)`. Count each resident
+content ID once per estimate and cap its credit at the modeled bytes of
+that initializer. For example, a 16 KiB padded pack of an 8 KiB weight
+saves at most 8 KiB in a model that budgets source bytes. A second
+distinct 8 KiB weight still needs its own budget.
+
 ### Passing tensor state between sibling sessions
 
 Use [explicit Host feedback](../../crates/nxrt-session/src/state/feedback.rs)
