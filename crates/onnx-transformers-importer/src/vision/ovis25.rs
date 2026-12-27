@@ -23,6 +23,7 @@ mod block;
 mod embedding;
 mod encoder;
 mod positions;
+mod preprocessing;
 mod standalone;
 mod text;
 mod tokenizer;
@@ -39,6 +40,7 @@ pub use positions::{
     ImportedOvis25PositionTaps, ImportedOvis25Positions, Ovis25PositionInputs, Ovis25PositionTaps,
     import_ovis25_position_taps_checkpoint, import_ovis25_positions_checkpoint,
 };
+pub use preprocessing::import_ovis25_transformers_image_program;
 pub use standalone::{
     ImportedOvis25StandaloneVision, Ovis25StandaloneVisionInputs,
     import_ovis25_standalone_vision_checkpoint, import_ovis25_transformers_vision_checkpoint,
