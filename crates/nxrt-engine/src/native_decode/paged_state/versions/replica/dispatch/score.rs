@@ -170,7 +170,7 @@ impl Policy {
             let width = width.get();
             ensure!(
                 !rule.log_normalizer,
-                "the compiled replica cannot return log normalizers, use InvocationSession"
+                "the compiled replica cannot return log normalizers, use a direct paged row provider or InvocationSession"
             );
             let heads = |shared| if shared { 1 } else { region.query_heads() };
             let score = match rule.score {

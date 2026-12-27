@@ -140,25 +140,49 @@ impl KvRowRegion {
     }
 
     fn closed(g: &Graph, plan: Arc<KvPlan>) -> Option<Self> {
-        // Auxiliary score reductions require the invocation partition's proof.
-        if !g.initializers().is_empty()
-            || plan.operations().iter().any(|op| {
-                matches!(
-                    op,
-                    KvOp::Attention {
-                        scores: Some(_),
-                        ..
-                    }
-                )
-            })
-        {
+        // A standalone call has no output rewiring stage. Require each
+        // requested reduction directly after its context, then pass the
+        // same context-only list to prove as the invocation partition.
+        let mut reductions = HashMap::new();
+        let mut axes = HashSet::new();
+        for op in plan.operations() {
+            if let KvOp::Attention {
+                output,
+                scores: Some((id, mode)),
+                ..
+            } = op
+            {
+                let (z, axis) = group::log_normalizer(g, *id, *mode)?;
+                axes.insert(axis);
+                reductions.insert(*output, z);
+            }
+        }
+        if axes.len() != g.initializers().len() {
             return None;
         }
+        let mut contexts = Vec::new();
+        let outputs = if reductions.is_empty() {
+            g.outputs()
+        } else {
+            let mut ports = g.outputs().iter().copied();
+            while let Some(port) = ports.next() {
+                contexts.push(port);
+                if let Some(z) = reductions.remove(&port)
+                    && ports.next()? != z
+                {
+                    return None;
+                }
+            }
+            if !reductions.is_empty() {
+                return None;
+            }
+            &contexts
+        };
         Self::prove(
             g,
             plan,
             g.inputs(),
-            g.outputs(),
+            outputs,
             g.topological_order().ok()?,
             Vec::new(),
             0,
@@ -556,7 +580,8 @@ impl KvRowRegion {
         Some([1, self.heads, counts.rows(reader.id)?, history.key_width])
     }
 
-    /// Resolve the row ABI once before staging. Queries follow output order.
+    /// Resolve a single row before staging. Each context is followed by
+    /// its optional masked-score reduction, as in `output_shapes`.
     pub fn bind<'a>(
         &'a self,
         prefix: usize,
@@ -565,11 +590,6 @@ impl KvRowRegion {
         value_width: usize,
         inputs: KvRowInputs<'a>,
     ) -> Result<BoundKvRows<'a>, String> {
-        if self.queries.iter().any(|q| q.log_normalizer) {
-            return Err(error(
-                "standalone KV steps return contexts only, use InvocationSession for log normalizers",
-            ));
-        }
         self.bind_chunk(
             KvHistory {
                 batch: 1,
