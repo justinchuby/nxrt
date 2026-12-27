@@ -123,9 +123,15 @@ fn every_retained_boundary_matches_serial_on_rows_and_tensor_lowering() -> anyho
             let attempt = attempt.unwrap();
             // Step 3 updates only first. Step 4 replaces both, either
             // through a proven append or an independent tensor import.
+            // Step 1 left second untouched. Its first overwrite can
+            // always reuse the ticket's base, even on a tensor import.
+            assert_eq!(
+                attempt.recovery(1.try_into()?, "second")?,
+                SlotRecovery::Retained
+            );
             let pins = match mode {
-                Execution::Dense => 5,
-                Execution::Mixed => 4,
+                Execution::Dense => 4,
+                Execution::Mixed => 3,
                 Execution::Paged => 0,
             };
             assert_eq!(attempt.retained_snapshots(), pins);

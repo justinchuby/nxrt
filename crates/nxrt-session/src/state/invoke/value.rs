@@ -430,17 +430,19 @@ impl StateValue {
             },
         }
     }
-    pub(super) fn exact_append(&self) -> Option<&dyn ExactKvPrefixes> {
-        let Snapshot::Kv(kv) = self.0.as_ref() else {
-            return None;
-        };
-        match &kv.backing {
-            Backing::Stored {
-                value,
-                appended: true,
-            } => value.exact_prefixes(),
+    pub(super) fn recoverable_parent_rows(&self, previous: &Self) -> Result<Option<usize>> {
+        Ok(match self.0.as_ref() {
+            Snapshot::Kv(KvSnapshot {
+                backing:
+                    Backing::Stored {
+                        value,
+                        appended: true,
+                    },
+                ..
+            }) if value.exact_prefixes().is_some() => Some(previous.history()?.length),
+            Snapshot::Segments(parts) => parts.parent_rows(previous),
             _ => None,
-        }
+        })
     }
 
     pub(super) fn has_exact_prefixes(&self) -> bool {
@@ -471,6 +473,9 @@ impl StateValue {
     /// The caller proves the selected boundary from the graph or a chain
     /// of direct appends. Imported anchors never extend that chain.
     fn fork_prefix(&self, rows: usize) -> Result<Self> {
+        if let Snapshot::Segments(parts) = self.0.as_ref() {
+            return parts.fork_prefix(rows);
+        }
         let kv = self.kv()?;
         let history = kv.history;
         let unavailable = || {
