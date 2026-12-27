@@ -185,6 +185,20 @@ impl<'a> View<'a> {
         check(|e| unsafe { nxrt_mlx_address(self.0, &mut addr, &mut offset, e) })?;
         Ok((addr, offset))
     }
+    // Call only on row-contiguous operands during encoding. MLX data()
+    // already includes the slice offset. Empty inputs touch no memory.
+    fn byte_span(self) -> Result<(usize, usize)> {
+        let len = self.len();
+        if len == 0 {
+            return Ok((0, 0));
+        }
+        let start = self.address()?.0;
+        let bytes = len
+            .checked_mul(unsafe { mlx_array_itemsize(self.0) })
+            .filter(|&n| n > 0 && start != 0 && start.checked_add(n).is_some())
+            .ok_or("invalid Metal state buffer range, check input shape and backing storage")?;
+        Ok((start, bytes))
+    }
     pub fn allocate(self) -> Result<()> {
         check(|e| unsafe { nxrt_mlx_allocate(self.0, e) })
     }
@@ -195,6 +209,101 @@ impl<'a> View<'a> {
         check(|e| unsafe { nxrt_mlx_share(self.0, src.0, e) })
     }
 }
+
+/// Inputs may share read-only storage. Each external write must be
+/// disjoint from every other live operand, including other destinations.
+/// Validate evaluated, row-contiguous views before encoding any copy or
+/// kernel. An inactive destination is a placeholder and is never accessed.
+pub(crate) fn check_state_writes<const N: usize>(
+    inputs: &[View<'_>],
+    first: usize,
+    active: [bool; N],
+) -> Result<()> {
+    if !active.contains(&true) {
+        return Ok(());
+    }
+    let mut spans = [None; N];
+    for (slot, write) in active.into_iter().enumerate() {
+        if write {
+            let i = first + slot;
+            spans[slot] = Some((i, inputs[i].byte_span()?));
+        }
+    }
+    for (j, input) in inputs.iter().enumerate() {
+        let (addr, size) = if (first..first + N).contains(&j) {
+            let Some((_, span)) = spans[j - first] else {
+                continue;
+            };
+            span
+        } else {
+            input.byte_span()?
+        };
+        for &(i, (dst, bytes)) in spans.iter().flatten() {
+            if i != j && crate::shadow::ranges_overlap(dst, bytes, addr, size) {
+                return Err(format!(
+                    "Metal state destination at input {i} overlaps input {j}, provide disjoint buffers"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn state_writes_check_evaluated_metal_slices_before_dispatch() {
+    crate::mlx::install_error_handler();
+    let stream = crate::mlx::Stream::new_default_gpu();
+    let values = [2.0f32; 32];
+    let array = Array::from_data(values.as_ptr().cast(), &[32], mlx_dtype__MLX_FLOAT32);
+    let slice = |start: i32, stop: i32| {
+        let mut raw = unsafe { mlx_array_new() };
+        // SAFETY: the one-dimensional bounds stay live for the synchronous
+        // slice call. Each retained array is evaluated before borrowing it.
+        assert_eq!(
+            unsafe {
+                mlx_slice(
+                    &mut raw,
+                    array.as_raw(),
+                    &start,
+                    1,
+                    &stop,
+                    1,
+                    &1,
+                    1,
+                    stream.as_raw(),
+                )
+            },
+            0
+        );
+        let part = Array::from_raw(raw);
+        assert_eq!(unsafe { mlx_array_eval(part.as_raw()) }, 0);
+        part
+    };
+    let left = slice(0, 8);
+    let middle = slice(4, 12);
+    let right = slice(8, 16);
+    let empty = slice(4, 4);
+    fn view(array: &Array) -> View<'_> {
+        View(array.as_raw(), PhantomData)
+    }
+    let (a, b, c, zero) = (view(&left), view(&middle), view(&right), view(&empty));
+    assert_eq!(b.address().unwrap().0, a.address().unwrap().0 + 16);
+    // A write can straddle two adjacent slots, even at 16-byte alignment.
+    for pair in [[a, b], [b, a], [b, c], [a, a]] {
+        let error = check_state_writes(&pair, 1, [true]).unwrap_err();
+        assert!(
+            error.contains("destination at input 1 overlaps input 0"),
+            "{error}"
+        );
+    }
+    assert!(check_state_writes(&[zero, a, b], 1, [true, true]).is_err());
+    assert!(check_state_writes(&[zero, a, c, b], 1, [true, true]).is_err());
+    check_state_writes(&[zero, a, c], 1, [true, true]).unwrap();
+    check_state_writes(&[a, a, c, c], 2, [true, false]).unwrap();
+    check_state_writes(&[a, a, c, c], 2, [false, true]).unwrap();
+    check_state_writes(&[a, a, b], 1, [false, false]).unwrap();
+}
+
 pub(crate) struct Encoder<'a>(*mut c_void, PhantomData<&'a ()>);
 pub(crate) enum Arg<'a> {
     Read(View<'a>),

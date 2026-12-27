@@ -290,6 +290,34 @@ to 1 and returns `v = 3` and `x = 4` from seeds 2 and 1. This C fixture
 exercises Native discovery, cache reload, compilation and state ownership.
 It does not measure a physical GPU or an external compiler.
 
+#### Embedded Metal state kernels
+
+The [MLX build](../../../crates/nxrt-ep-mlx/build_metal.rs) embeds
+`gdn_direct.metallib` and, when supported by the toolchain,
+`int8_paged_nax.metallib`. These are compiled kernels. The plugin still
+constructs a graph at runtime. Whole-model EPContext export and reload
+require separate evidence.
+
+On an Apple Silicon host with Metal 4 NAX, set `MLX_PREFIX` to the
+[scoped SDK](../../../crates/nxrt-ep-mlx/README.md) and run
+
+```sh
+bazelisk test --repo_env=MLX_PREFIX --test_env=ONNXRUNTIME_EP_MLX_REQUIRE_NAX=1 \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=--test-threads=1 \
+  --test_arg=state_writes_check_evaluated --test_arg=gdn_direct_tests \
+  --test_arg=int8_nax_scatter_rejects --test_arg=int8_nax_misaligned \
+  --test_arg=int8_decode_nax_matches --test_arg=int8_prefill_nax_matches \
+  //:nxrt-ep-mlx-test
+```
+
+Check seven passes. The device requirement prevents the NAX tests from
+silently skipping. The scatter test binds K and V to aligned views shifted
+by one page. It checks the error returned by synchronous evaluation, the
+entire unchanged backing, then all K/V bytes after retry with independent
+destinations. The other tests check offset slices, adjacent ranges,
+read-only aliases, inactive outputs, prefill and decode against an FP32
+oracle, and direct state and capture outputs against the reference scans.
+
 ### Publication failures
 
 The [architecture](../../architecture/STATE_OPERATORS.md) separates a

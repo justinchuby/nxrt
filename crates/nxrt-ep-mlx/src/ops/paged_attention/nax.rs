@@ -166,6 +166,7 @@ impl Primitive for Attention {
             return Err("paged NAX requires row-contiguous inputs".into());
         }
         if self.scatter {
+            crate::mlx::primitive::check_state_writes(inputs, 1, [true, true])?;
             for cache in &inputs[1..3] {
                 let (base, offset) = cache.address()?;
                 if (base | offset) % 16 != 0 {
