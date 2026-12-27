@@ -296,3 +296,4 @@ fn sharded_component_checks_ownership_bounds_and_duplicate_names() {
     .unwrap();
     assert!(format!("{:#}", inspect(2).err().unwrap()).contains("duplicate weight_map"));
 }
+mod unet;
