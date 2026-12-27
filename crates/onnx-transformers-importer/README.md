@@ -1786,9 +1786,13 @@ continuation range, drop its final hop of input, then use uncentered
 frame before log normalization. Advance by one audio token, not by the full
 overlapping window length. Feed the returned audio convolution and attention
 state into the next audio invocation, and the projected row and previous
-text KV into the next decoder invocation. The Native fixture compares live
-prefill and two continuations against continuous replay. Live request
-scheduling and released streaming transcription are not covered by that fixture.
+text KV into the next decoder invocation. Once the utterance ends, use
+`profile.streaming_end(sample_count)` to get the minimum right silence and
+total number of continuation windows for an offline-equivalent generation
+budget. Count windows already processed toward that total. The Native fixture
+closes a short stream before prefill is ready and compares prefill and all
+continuations against continuous replay. It does not exercise live request
+buffering or scheduling.
 
 Released offline check: Native CPU and Transformers 5.27.1 (PyTorch 2.9.1
 CPU, eager attention, `mistral-common` 1.11.7) used the same original BF16
@@ -1800,8 +1804,7 @@ All 46 generated greedy token IDs matched, including the streaming control
 tokens. On the same clip, Native also matched all 46 IDs from the
 Transformers live feature generator, replaying the audio and text state
 at each continuation. Both live runs used a bounded zero tail for that
-comparison; this does not validate production stream finalization or
-scheduling.
+comparison; this does not validate production scheduling.
 
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,

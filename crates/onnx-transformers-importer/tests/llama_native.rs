@@ -2185,9 +2185,14 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
     );
 
     let live = profile.streaming_plan().unwrap();
-    let wave = (0..live.continuation_range(1).unwrap().end)
+    let mut wave = (0..129)
         .map(|i| ((i * 31 % 101) as f32 - 50.) / 100.)
         .collect::<Vec<_>>();
+    assert!(wave.len() < live.first_samples);
+    let end = profile
+        .streaming_end(wave.len().try_into().unwrap())
+        .unwrap();
+    wave.resize(wave.len() + end.right_samples, 0.);
     let mut live_pcm = vec![0.; live.left_samples];
     live_pcm.extend_from_slice(&wave);
     let uncentered = LogMelExtractor::from_config(LogMelConfig {
@@ -2197,7 +2202,7 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
     })
     .unwrap();
     let prefill = live.first_mel_frames / profile.mel_frames_per_token;
-    let frames = (prefill + 2) * profile.mel_frames_per_token;
+    let frames = (prefill + end.continuation_count) * profile.mel_frames_per_token;
     let continuous = centered
         .extract_with_log_reference(&live_pcm, profile.sample_rate, reference)
         .unwrap();

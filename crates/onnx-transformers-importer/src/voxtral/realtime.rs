@@ -26,7 +26,7 @@ pub use features::{VoxtralRealtimeInputProfile, import_voxtral_realtime_input_pr
 pub use padding::{
     VoxtralRealtimeOfflinePlan, VoxtralRealtimePadding, import_voxtral_realtime_padding,
 };
-pub use streaming::VoxtralRealtimeStreamingPlan;
+pub use streaming::{VoxtralRealtimeStreamEnd, VoxtralRealtimeStreamingPlan};
 pub use text::import_voxtral_realtime_text_checkpoint;
 
 const STEM_KEYS: [&str; 4] = ["conv1.weight", "conv1.bias", "conv2.weight", "conv2.bias"];
