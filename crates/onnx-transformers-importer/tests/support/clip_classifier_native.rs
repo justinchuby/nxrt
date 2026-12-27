@@ -503,3 +503,55 @@ fn clip_classifier_rejects_joint_feature_and_other_nonmatching_profiles() {
             .expect("classifier route must not advertise features");
     assert!(format!("{error:#}").contains("only exposes logits"));
 }
+
+#[test]
+fn nested_tower_preserves_original_names_and_requires_explicit_siblings() {
+    use nxrt_loader::{InspectedSafeTensors, SafeTensorsLayout};
+    use onnx_transformers_importer::bind_nested_clip_vision;
+    let root = tempfile::tempdir().unwrap();
+    let mut w = fixture();
+    w.remove("classifier.weight").unwrap();
+    w.remove("classifier.bias").unwrap();
+    let mut cfg = config()["vision_config"].clone();
+    cfg["typical_p"] = json!(1.0);
+    cfg["tf_legacy_loss"] = json!(false);
+    let projection = vec![0.25; HIDDEN * PROJECTION];
+    write_mapped_checkpoint(
+        root.path(),
+        &w,
+        &cfg,
+        |key| source_name(key).map(|k| format!("vision_model.{k}")),
+        &[
+            (
+                "visual_projection.weight",
+                &[PROJECTION, HIDDEN],
+                &projection,
+            ),
+            ("head.weight", &[1], &[0.1]),
+        ],
+    );
+    let source = InspectedSafeTensors::inspect(
+        root.path(),
+        SafeTensorsLayout::Single("model.safetensors"),
+        1,
+        1 << 20,
+    )
+    .unwrap()
+    .admit(Arc::new(Admission))
+    .unwrap();
+    let bind =
+        |keys: &[&str]| bind_nested_clip_vision(&cfg, DataType::Float32, PROJECTION, &source, keys);
+    assert!(bind(&[]).is_err());
+    assert!(bind(&["head.weight", "missing"]).is_err());
+    let tower = bind(&["head.weight"]).unwrap();
+    let graph = tower.build(ImportOptions::default().graph_limits).unwrap();
+    assert_eq!(graph.outputs().len(), 2);
+    assert!(graph.values().values().any(|v| v.name.as_deref()
+        == Some("vision_model.vision_model.embeddings.patch_embedding.weight")));
+    assert!(
+        !graph
+            .values()
+            .values()
+            .any(|v| v.name.as_deref() == Some("head.weight"))
+    );
+}

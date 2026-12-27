@@ -258,7 +258,9 @@ pub use t5::{
     ImportedEncoderDecoderCheckpoint, ImportedT5Encoder, import_encoder_decoder_checkpoint,
     import_t5_encoder_checkpoint,
 };
-pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
+pub use vision::clip_vision::{
+    ImportedClipVision, bind_nested_clip_vision, import_clip_vision_checkpoint,
+};
 pub use vision::cohere_compass::{
     CohereCompassMerger, CohereCompassPositionInputs, CohereCompassVisionInputs,
     ImportedCohereCompassPatchStem, ImportedCohereCompassPositions, ImportedCohereCompassVision,
