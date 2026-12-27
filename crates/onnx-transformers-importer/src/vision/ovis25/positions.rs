@@ -139,7 +139,12 @@ pub fn import_ovis25_position_taps_checkpoint(
         &[STANDALONE_POSITION_KEY],
         admission.clone(),
     )?;
-    let model = bind_standalone(&cfg, &source)?;
+    let model = bind_standalone(
+        &cfg,
+        &source,
+        "embeddings.position_embedding.",
+        cfg.dtype()?,
+    )?;
     let graph = model
         .build_from_taps(options.graph_limits)
         .context("build pinned Ovis2.5 position tap arithmetic")?;
@@ -157,14 +162,15 @@ pub fn import_ovis25_position_taps_checkpoint(
 pub(super) fn bind_standalone(
     cfg: &StandaloneVision,
     source: &AdmittedSafeTensors,
+    namespace: &str,
+    declared: Option<DataType>,
 ) -> Result<PackedBicubicPositions> {
     let image = cfg.image_size.map_or(512, NonZeroUsize::get);
     let patch = cfg.patch_size.map_or(16, NonZeroUsize::get);
     let side = image / patch;
     let rows = side.checked_mul(side).filter(|&n| n > 0 && i64::try_from(n).is_ok())
         .context("Ovis2.5 position table needs a positive Int64 grid area; check image_size and patch_size")?;
-    let namespace = "embeddings.position_embedding.";
-    let mut roles = Roles::in_namespace(source, namespace, "weight", cfg.dtype()?)?;
+    let mut roles = Roles::in_namespace(source, namespace, "weight", declared)?;
     let table = roles.take_parameter("weight", &[rows, cfg.width()])?;
     Ok(PackedBicubicPositions { table, side })
 }

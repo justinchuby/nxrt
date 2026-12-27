@@ -143,10 +143,17 @@ fn import_standalone_encoder(
     options: ImportOptions,
 ) -> Result<ImportedOvis25VisionEncoder> {
     let namespaces = standalone_namespaces(cfg, options)?;
-    let names = standalone_keys(&namespaces);
+    let names = standalone_keys(&namespaces, "post_layernorm.");
     let keys = names.iter().map(String::as_str).collect::<Vec<_>>();
     let source = open_component_weights(directory, "layers.", &keys, admission.clone())?;
-    let (model, layout, dtype) = bind_standalone_encoder(cfg, &source, &namespaces)?;
+    let (model, layout, dtype) = bind_standalone_encoder(
+        cfg,
+        &source,
+        &namespaces,
+        "layers.",
+        "post_layernorm.",
+        cfg.dtype()?,
+    )?;
     let graph = model
         .build(options.graph_limits)
         .context("build the standalone Ovis2.5 packed vision encoder")?;
@@ -209,10 +216,10 @@ pub(super) fn standalone_window_blocks(cfg: &StandaloneVision) -> Result<Option<
         .context("standalone Ovis2.5 window_size must cover at least one spatial merge block")
 }
 
-pub(super) fn standalone_keys(namespaces: &[String]) -> Vec<String> {
-    ["post_layernorm.weight", "post_layernorm.bias"]
+pub(super) fn standalone_keys(namespaces: &[String], norm_namespace: &str) -> Vec<String> {
+    ["weight", "bias"]
         .into_iter()
-        .map(str::to_owned)
+        .map(|role| format!("{norm_namespace}{role}"))
         .chain(namespaces.iter().flat_map(|ns| block::keys(ns)))
         .collect()
 }
@@ -221,6 +228,9 @@ pub(super) fn bind_standalone_encoder(
     cfg: &StandaloneVision,
     source: &AdmittedSafeTensors,
     namespaces: &[String],
+    layer_prefix: &str,
+    norm_namespace: &str,
+    declared: Option<DataType>,
 ) -> Result<(AffineFrameEncoder, GridRotaryLayout, DataType)> {
     let theta = cfg
         .rope_parameters
@@ -245,12 +255,12 @@ pub(super) fn bind_standalone_encoder(
     ensure!(
         source
             .tensors()
-            .filter(|(key, _)| key.starts_with("layers."))
+            .filter(|(key, _)| key.starts_with(layer_prefix))
             .count()
             == depth * block::ROLE_COUNT,
         "standalone Ovis2.5 layer tensors do not match depth {depth}; restore the original tensor roles"
     );
-    let mut roles = Roles::in_namespace(source, "post_layernorm.", "weight", cfg.dtype()?)?;
+    let mut roles = Roles::in_namespace(source, norm_namespace, "weight", declared)?;
     let dtype = roles.dtype;
     let post_norm = LayerNorm::new(
         roles.take_parameter("weight", &[geometry.width])?,

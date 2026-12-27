@@ -1,6 +1,16 @@
 use super::*;
 use nxrt_mobius::models::grid_rotary_vision::GridRotaryLayout;
 
+const PUBLISHED_PREFIX: &str = "visual_tokenizer.vit.vision_model.";
+
+#[derive(Deserialize)]
+struct PublishedParent {
+    architectures: Option<Vec<String>>,
+    vision_config: serde_json::Value,
+    dtype: Option<String>,
+    torch_dtype: Option<String>,
+}
+
 pub struct ImportedOvis25StandaloneVision {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
@@ -67,31 +77,96 @@ pub fn import_ovis25_standalone_vision_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedOvis25StandaloneVision> {
+    import_vision(directory, admission, options, false)
+}
+
+/// Import only the vision tower from a published Transformers Ovis2.5 parent.
+/// Bind the original publisher's tensor names without loading the language model.
+pub fn import_ovis25_transformers_vision_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedOvis25StandaloneVision> {
+    import_vision(directory, admission, options, true)
+}
+
+fn import_vision(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    parent: bool,
+) -> Result<ImportedOvis25StandaloneVision> {
     ensure!(
         options.context_limit.is_none(),
         "standalone Ovis2.5 vision does not take a text context_limit"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let cfg = StandaloneVision::parse(&bytes)?;
+    let (cfg, prefix, declared) = if parent {
+        ensure!(
+            checkpoint_identity(&bytes)?.model_type == "ovis2_5",
+            "Transformers Ovis2.5 vision requires an ovis2_5 parent with vision_config"
+        );
+        let parent: PublishedParent = serde_json::from_slice(&bytes)
+            .context("read the published Transformers Ovis2.5 parent vision_config")?;
+        ensure!(
+            parent
+                .architectures
+                .as_deref()
+                .is_none_or(|a| a == ["Ovis2_5ForConditionalGeneration"] || a == ["Ovis2_5Model"]),
+            "Transformers Ovis2.5 vision requires the original Ovis2_5 model or generation class, got {:?}",
+            parent.architectures
+        );
+        let mut cfg = StandaloneVision::parse(&serde_json::to_vec(&parent.vision_config)?)?;
+        if let Some(rope) = &mut cfg.rope_parameters
+            && rope.rope_type == "default"
+        {
+            // The published vision config predates the axial label.
+            rope.rope_type = "axial".into();
+        }
+        let declared = cfg.dtype()?.or(declared_dtype(
+            parent.dtype.as_deref(),
+            parent.torch_dtype.as_deref(),
+        )?);
+        (cfg, PUBLISHED_PREFIX, declared)
+    } else {
+        let cfg = StandaloneVision::parse(&bytes)?;
+        let declared = cfg.dtype()?;
+        (cfg, "", declared)
+    };
     let shape = cfg.patch_shape()?;
-    let namespaces = encoder::standalone_namespaces(&cfg, options)?;
-    let names = encoder::standalone_keys(&namespaces);
-    let keys = STANDALONE_PATCH_KEYS
+    let mut namespaces = encoder::standalone_namespaces(&cfg, options)?;
+    let layer_prefix = if parent {
+        format!("{prefix}encoder.layers.")
+    } else {
+        "layers.".into()
+    };
+    if parent {
+        for namespace in &mut namespaces {
+            *namespace = format!("{prefix}encoder.{namespace}");
+        }
+    }
+    let norm = format!("{prefix}post_layernorm.");
+    let names = encoder::standalone_keys(&namespaces, &norm);
+    let patch_namespace = format!("{prefix}{STANDALONE_PATCH_NS}");
+    let position_namespace = format!("{prefix}embeddings.position_embedding.");
+    let weights = STANDALONE_PATCH_KEYS
         .into_iter()
         .chain([positions::STANDALONE_POSITION_KEY])
-        .chain(names.iter().map(String::as_str))
+        .map(|key| format!("{prefix}{key}"))
+        .chain(names)
         .collect::<Vec<_>>();
-    let source = open_component_weights(directory, "", &keys, admission.clone())?;
-    let stem = bind_patch_projection(
+    let keys = weights.iter().map(String::as_str).collect::<Vec<_>>();
+    let source = open_component_weights(directory, prefix, &keys, admission.clone())?;
+    let stem = bind_patch_projection(&source, &patch_namespace, declared, cfg.width(), shape)?;
+    let positions = positions::bind_standalone(&cfg, &source, &position_namespace, declared)?;
+    let (encoder, mut layout, dtype) = encoder::bind_standalone_encoder(
+        &cfg,
         &source,
-        STANDALONE_PATCH_NS,
-        cfg.dtype()?,
-        cfg.width(),
-        shape,
+        &namespaces,
+        &layer_prefix,
+        &norm,
+        declared,
     )?;
-    let positions = positions::bind_standalone(&cfg, &source)?;
-    let (encoder, mut layout, dtype) =
-        encoder::bind_standalone_encoder(&cfg, &source, &namespaces)?;
     layout.patch_width = stem.patch_width();
     let graph = positions
         .build_frame_tower(&stem, &encoder, options.graph_limits)

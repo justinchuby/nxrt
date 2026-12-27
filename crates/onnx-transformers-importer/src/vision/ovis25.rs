@@ -41,7 +41,7 @@ pub use positions::{
 };
 pub use standalone::{
     ImportedOvis25StandaloneVision, Ovis25StandaloneVisionInputs,
-    import_ovis25_standalone_vision_checkpoint,
+    import_ovis25_standalone_vision_checkpoint, import_ovis25_transformers_vision_checkpoint,
 };
 pub use text::{ImportedOvis25Text, import_ovis25_text_checkpoint};
 pub use tokenizer::import_ovis25_visual_tokenizer_checkpoint;
