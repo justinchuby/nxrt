@@ -347,6 +347,15 @@ pub fn input_dtype_constraints_for_op(
             LINALG_FLOAT_INPUT0
         }
         ("linalg_lu_solve", nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN) => LINALG_LU_SOLVE_INPUTS,
+        (nxrt_ir::storage_attention::WITH_LOG_NORMALIZER, nxrt_ir::RUNTIME_DOMAIN) => &[
+            (0, &[DataType::Float32]),
+            (1, &[DataType::Float32]),
+            (2, &[DataType::Float32]),
+            (3, &[DataType::Float32, DataType::Bool]),
+            (4, &[DataType::Float32]),
+            (5, &[DataType::Float32]),
+            (6, &[DataType::Int32, DataType::Int64]),
+        ],
         (nxrt_ir::storage_attention::OP, nxrt_ir::RUNTIME_DOMAIN) => {
             nxrt_ir::storage_attention::INPUT_DTYPES
         }
@@ -419,6 +428,9 @@ pub fn output_dtype_constraints_for_op(
         &[(0, FLOAT_DTYPES), (1, I32_ONLY), (2, I32_ONLY)];
     static LINALG_LU_SOLVE_OUTPUTS: &[(usize, &[DataType])] = &[(0, FLOAT_DTYPES)];
     match (op_type, domain) {
+        (nxrt_ir::storage_attention::WITH_LOG_NORMALIZER, nxrt_ir::RUNTIME_DOMAIN) => {
+            &[(0, &[DataType::Float32]), (1, &[DataType::Float32])]
+        }
         ("linalg_cholesky_ex", nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN) => LINALG_CHOLESKY_OUTPUTS,
         ("linalg_lu_factor_ex", nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN) => LINALG_LU_FACTOR_OUTPUTS,
         ("linalg_lu_solve", nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN) => LINALG_LU_SOLVE_OUTPUTS,
@@ -748,6 +760,12 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("QMoE", "com.microsoft") => F32_ONLY,
 
         ("DsaIndexSelect", nxrt_ir::RUNTIME_DOMAIN) => DSA_INDEX_SELECT_DTYPES,
+        (nxrt_ir::storage_attention::WITH_LOG_NORMALIZER, nxrt_ir::RUNTIME_DOMAIN) => &[
+            DataType::Float32,
+            DataType::Bool,
+            DataType::Int32,
+            DataType::Int64,
+        ],
         (nxrt_ir::storage_attention::OP, nxrt_ir::RUNTIME_DOMAIN) => {
             nxrt_ir::storage_attention::DTYPES
         }
@@ -1782,6 +1800,17 @@ pub(crate) fn build_cpu_registry_with_resources(
             OpKey::new("Attention", "", u64::from(since_version)),
             nxrt_ep_api::WorkspacePlanning::None,
             Box::new(attention::AttentionFactory { since_version }),
+        );
+    }
+    if standalone {
+        rec.register(
+            OpKey::new(
+                nxrt_ir::storage_attention::WITH_LOG_NORMALIZER,
+                nxrt_ir::RUNTIME_DOMAIN,
+                1,
+            ),
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(attention::AttentionFactory { since_version: 25 }),
         );
     }
     rec.register(
@@ -4290,7 +4319,7 @@ mod tests {
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 174 // Includes the standalone gated convolution.
+                + 175 // Includes standalone gated convolution and AttentionWithLogNormalizer.
                 + 10 // Native ONNX ML labels, trees, feature assembly, categories, and linear/SVM models.
                 + nxrt_ep_ops::ml_preprocess::OPS.len()
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
@@ -4638,6 +4667,11 @@ mod tests {
             .collect();
         let expected: std::collections::BTreeSet<_> = [
             ("Mod", "", nxrt_ir::modulo::FLOAT_FLOOR_SINCE),
+            (
+                nxrt_ir::storage_attention::WITH_LOG_NORMALIZER,
+                nxrt_ir::RUNTIME_DOMAIN,
+                1,
+            ),
             ("LinearAttention", "", 29),
             ("Cast", "", 19),
             ("Cast", "", 24),

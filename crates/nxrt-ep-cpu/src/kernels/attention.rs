@@ -72,7 +72,7 @@ pub struct AttentionKernel {
     window: AttentionWindow,
     q_num_heads: Option<usize>,
     kv_num_heads: Option<usize>,
-    qk_matmul_output_mode: i64,
+    capture: QkCaptureStage,
     /// Softcap value; `0.0` disables it.
     softcap: f32,
     /// The registered schema revision this kernel serves (23, 24 or 25).
@@ -137,23 +137,45 @@ fn attributes_from_node(
         .attr("softcap")
         .and_then(|a| a.as_float())
         .unwrap_or(0.0);
-    if !(0..=3).contains(&qk_matmul_output_mode) {
-        return Err(EpError::KernelFailed(format!(
-            "Attention: qk_matmul_output_mode {qk_matmul_output_mode} is not supported \
-                 (only 0, 1, 2, 3 are implemented)"
-        )));
-    }
+    let capture = if node.domain() == nxrt_ir::RUNTIME_DOMAIN
+        && node.op_type == nxrt_ir::storage_attention::WITH_LOG_NORMALIZER
+    {
+        if !matches!(node.outputs(), [Some(_), Some(_)])
+            || node.attr("qk_matmul_output_mode").is_some()
+        {
+            return Err(EpError::KernelFailed(
+                "AttentionWithLogNormalizer requires Y and log Z only, remove any qk_matmul_output_mode and bind both outputs".into(),
+            ));
+        }
+        QkCaptureStage::LogNormalizer
+    } else {
+        QkCaptureStage::from_mode(qk_matmul_output_mode)?
+    };
     Ok(AttentionKernel {
         scale,
         is_causal,
         window: AttentionWindow::from_node(node, u64::from(since_version))?,
         q_num_heads,
         kv_num_heads,
-        qk_matmul_output_mode,
+        capture,
         softcap,
         since_version,
         storage: None,
     })
+}
+
+impl QkCaptureStage {
+    fn from_mode(mode: i64) -> Result<Self> {
+        match mode {
+            0 => Ok(Self::PostScale),
+            1 => Ok(Self::PostSoftcap),
+            2 => Ok(Self::PreSoftmax),
+            3 => Ok(Self::PostSoftmax),
+            _ => Err(EpError::KernelFailed(format!(
+                "Attention: qk_matmul_output_mode {mode} is not supported (only 0, 1, 2, 3 are implemented)"
+            ))),
+        }
+    }
 }
 
 pub struct StorageAttentionFactory;
@@ -945,6 +967,12 @@ impl AttentionKernel {
         workspace: Option<WorkspaceView>,
     ) -> Result<()> {
         check_arity("Attention", inputs, outputs, 3, 7, 1)?;
+        let reduced = self.capture == QkCaptureStage::LogNormalizer;
+        if reduced && (outputs.len() != 2 || outputs.iter().any(|o| o.dtype != DataType::Float32)) {
+            return Err(EpError::KernelFailed(
+                "AttentionWithLogNormalizer requires two FP32 outputs, bind Y and log Z".into(),
+            ));
+        }
         if self.storage.is_some()
             && (inputs[0].dtype != DataType::Float32 || outputs[0].dtype != DataType::Float32)
         {
@@ -1267,7 +1295,7 @@ impl AttentionKernel {
             causal_fill: f32::NEG_INFINITY,
         };
         let y_len = batch * q_heads * q_seq * v_head_size;
-        let want_qk = outputs.len() >= 4;
+        let want_qk = reduced || outputs.len() >= 4;
         let storage_native_bshd = matches!(
             &operands,
             AttentionKv::Storage { key, value, compute }
@@ -1394,26 +1422,16 @@ impl AttentionKernel {
         } else {
             vec![0.0f32; y_len]
         };
-        // qk_matmul_output buffer, produced only when a 4th output is present.
-        // `qk_matmul_output_mode` has the same meaning across opsets 23–26: 0 =
-        // raw (scaled) QK, 1 = after softcap (before mask), 2 = after
-        // mask+softcap, 3 = post-softmax probabilities.
+        // Keep capture private until every borrowed input has been consumed.
         let mut qk_out = if want_qk {
-            vec![0.0f32; batch * q_heads * q_seq * total_seq]
+            let width = if reduced { 1 } else { total_seq };
+            vec![0.0f32; batch * q_heads * q_seq * width]
         } else {
             Vec::new()
         };
-        let qk_cap = want_qk.then(|| {
-            let stage = match self.qk_matmul_output_mode {
-                0 => QkCaptureStage::PostScale,
-                1 => QkCaptureStage::PostSoftcap,
-                2 => QkCaptureStage::PreSoftmax,
-                _ => QkCaptureStage::PostSoftmax,
-            };
-            QkCapture {
-                scores: &mut qk_out,
-                stage,
-            }
+        let qk_cap = want_qk.then_some(QkCapture {
+            scores: &mut qk_out,
+            stage: self.capture,
         });
 
         {
@@ -1528,7 +1546,9 @@ impl AttentionKernel {
         // Both paths can retain borrowed references into `past_key`/
         // `past_value`/`k`/`v`, which could alias `outputs[0]` when `!direct_out`.
         // (`direct_out` already proved `outputs[0]` is disjoint from every input.)
-        operands.write_present(outputs)?;
+        if !reduced {
+            operands.write_present(outputs)?;
+        }
 
         // Write Y, reshaping back to the rank of Q.
         if direct_out {
@@ -1590,7 +1610,11 @@ impl AttentionKernel {
         }
 
         if want_qk {
-            write_dense_f32_narrow("Attention", &mut outputs[3], &qk_out)?;
+            write_dense_f32_narrow(
+                "Attention",
+                &mut outputs[if reduced { 1 } else { 3 }],
+                &qk_out,
+            )?;
         }
         Ok(())
     }
@@ -2386,7 +2410,7 @@ mod tests {
             is_causal,
             q_num_heads,
             kv_num_heads,
-            qk_matmul_output_mode: qk_mode,
+            capture: QkCaptureStage::from_mode(qk_mode).unwrap(),
             softcap,
             since_version,
             storage: None,

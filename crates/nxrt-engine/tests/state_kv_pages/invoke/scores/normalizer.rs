@@ -146,6 +146,120 @@ fn sink_gate_and_public_reduction_share_the_softmax_work() -> anyhow::Result<()>
 }
 
 #[test]
+fn cpu_tensor_normalizer_elides_only_private_masked_scores() -> anyhow::Result<()> {
+    use nxrt_ir::state::{NativeKvInput, lower_kv};
+    const L: usize = 32768;
+    const H: usize = 4;
+    const U: usize = 16;
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 6,
+        max_inline_bytes: 32,
+    });
+    let history = g.kv_state_input("kv_tensor_0")?;
+    let q = g.input(
+        "q",
+        DataType::Float32,
+        vec![1.into(), H.into(), U.into(), 2.into()],
+    )?;
+    let len = g.symbol("keys")?;
+    let keep = g.input("keep", DataType::Bool, vec![len])?;
+    let [y, scores] = history.attention_with_scores(
+        &mut g.ops(),
+        &q,
+        KvAttentionOptions {
+            visibility: KvVisibility {
+                causal: true,
+                ..Default::default()
+            },
+            scale: Some(0.25),
+            softcap: Some(1.5),
+        },
+        Some(&keep),
+        KvScoreMode::Masked,
+    )?;
+    let z = g.ops().onnx(
+        "ReduceLogSumExp",
+        &[(&scores).into(), Input::Ints(&[-1])],
+        &[],
+    )?;
+    g.output("y", &y)?;
+    g.output("z", &z)?;
+    let source = g.finish()?;
+    let input = NativeKvInput {
+        input: source.inputs()[0],
+        capacity: L.try_into()?,
+    };
+    let flat = lower_kv(source, &[input])
+        .map_err(anyhow::Error::msg)?
+        .graph;
+    let names: Vec<_> = flat.inputs()[..2]
+        .iter()
+        .map(|&id| flat.value(id).name.clone().unwrap())
+        .collect();
+    let mut observed = flat.clone();
+    let raw = observed
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Attention")
+        .unwrap()
+        .outputs()[3]
+        .unwrap();
+    observed.add_output(raw);
+    let mut reference = InferenceSession::from_graph(observed)?;
+    let mut fused = InferenceSession::from_graph(flat)?;
+    let has_reduction = |s: &InferenceSession| {
+        s.graph()
+            .nodes()
+            .values()
+            .any(|n| n.op_type == nxrt_ir::storage_attention::WITH_LOG_NORMALIZER)
+    };
+    assert!(!has_reduction(&reference));
+    assert!(has_reduction(&fused));
+    let q = Tensor::from_f32(
+        &[1, H, U, 2],
+        &(0..H * U).flat_map(|i| [i as f32, -1.]).collect::<Vec<_>>(),
+    )?;
+    for length in [U, L] {
+        let k = Tensor::from_f32(
+            &[1, 1, length, 2],
+            &(0..length)
+                .flat_map(|i| [(i % 7) as f32, 2.])
+                .collect::<Vec<_>>(),
+        )?;
+        let v = Tensor::from_f32(
+            &[1, 1, length, 1],
+            &(0..length).map(|i| (i % 3) as f32).collect::<Vec<_>>(),
+        )?;
+        let mut mask = vec![0; length];
+        mask[length - U + 1..].fill(1);
+        let keep = Tensor::from_raw(DataType::Bool, vec![length], &mask)?;
+        let feeds = [
+            (names[0].as_str(), &k),
+            (names[1].as_str(), &v),
+            ("q", &q),
+            ("keep", &keep),
+        ];
+        let expected = reference.run(&feeds)?;
+        assert_eq!(expected[2].shape, [1, H, U, length]);
+        let (result, [total, largest]) =
+            allocation_observer::requested_bytes(|| fused.run(&feeds).map_err(anyhow::Error::from));
+        let actual = result?;
+        assert_eq!(actual[1].shape, [1, H, U, 1]);
+        assert_eq!(actual[1].to_vec_f32()[0], f32::NEG_INFINITY);
+        for i in 0..2 {
+            assert_eq!(actual[i].to_vec_f32(), expected[i].to_vec_f32());
+        }
+        if length == L {
+            assert!(
+                total < H * U * L * 4,
+                "requested {total}, largest {largest}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_normalizer_requires_only_masked_scores_and_the_exact_key_axis() -> anyhow::Result<()> {
     let owner = KvOwner::with_store(8.try_into()?, Arc::new(pool(4)?));
     for (mode, axis, expose, accepted) in [

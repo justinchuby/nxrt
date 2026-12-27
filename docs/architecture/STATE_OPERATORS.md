@@ -2529,6 +2529,21 @@ and 8192 keys that is 196,608 bytes. The
 returns six FP32 normalizers (24 bytes) and retains one row of score
 scratch. It visits the same keys and values once per query row.
 
+The [Native CPU tensor optimizer](../../crates/nxrt-ep-cpu/src/optimizer/normalizer.rs)
+also recognizes this reduction after lowering to standard ONNX Attention.
+It keeps the ordinary FP32 score arithmetic and applies the CPU
+`ReduceLogSumExp` kernel to each masked row before softmax overwrites it.
+This saves the matrix allocation while retaining the reduction arithmetic.
+The private execution graph returns Y and log Z. Public scores, nested
+captures or live present K/V outputs keep the original operations.
+
+At 32,768 keys, four heads and 16 queries, a single lane would produce
+8 MiB of scores. A single scratch row needs 128 KiB and log Z needs
+256 bytes. The [tensor test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/normalizer.rs)
+compares both outputs with a graph exposing all scores and bounds total
+calling-thread Rust allocation requests during the fused call below 8 MiB.
+The bound excludes input construction and session preparation.
+
 Batch, head counts, widths and query length must be positive. Use a public
 mask input, [projected padding or a proven key bias](#scores-and-padding).
 Indexed banks and quantized caches use standard tensor
@@ -4334,7 +4349,8 @@ frozen pages + table → Attention → context [B,H,U,Dv]  → caller
 
 The score matrix stays inside the execution graph. A provider executing
 these operations separately can still allocate the full intermediate.
-The direct CPU row path avoids that temporary. The [replica tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/reductions.rs)
+The direct CPU row path and eligible Native CPU tensor and Drift streaming
+kernels avoid that temporary. The [replica tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/reductions.rs)
 compare mixed outputs against direct execution, exercise packed, repeated
 and serial schedules, and inject failure in the second reduction.
 
