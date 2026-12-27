@@ -4021,7 +4021,8 @@ or published step and `log_normalizer(token, reader)` on a pending chunk.
 `PagedLayerStep::run` returns `PagedRowOutputs` with `.contexts` and the
 same per-reader accessor. A requested reduction has one FP32 value per
 query head, including negative infinity for an empty row. The CPU provider
-uses the existing softmax pass. The compiled replica declines this output.
+uses the existing softmax pass. The compiled replica exposes the same
+values through ordinary ONNX operations as described below.
 Decline the region if any reader requires an unsupported combination.
 `mask_inputs()` only counts distinct explicit inputs. Linear bias or
 chunk membership can apply even when this count is zero.
@@ -4271,11 +4272,14 @@ one nonempty history and one set of query inputs per row.
 
 ```rust
 let mut reader = replica.compile_rows(read_only_region, builder)?;
-let (contexts, writes) = reader.read(&[
+let (outputs, writes) = reader.read(&[
     (bank.get(), feeds_a),
     (bank.get(), feeds_b),
 ])?;
-consume(&contexts[0], &contexts[1]);
+consume(&outputs.contexts[0], &outputs.contexts[1]);
+if let Some(z) = outputs.log_normalizer(0, 0) {
+    consume_log_denominators(z);
+}
 ```
 
 For a compiled read-only bank, `ReplicaLayout.batch` counts histories.
@@ -4286,6 +4290,25 @@ session can specialize the symbolic axes again. Use the row partition of
 `NativeStateGraph` for fixed multi-row programs. Queries and results
 preserve `[head, U, component]` order within a lane. Contexts come back
 in batch order, then graph reader order.
+
+Each requested log normalizer in `PagedBatchOutputs` follows the same
+lane and reader indices as its context. It keeps the head and query
+axes and has one FP32 value per pair. A model can use these values to
+combine independently normalized attention results. A reader without
+a reduction has no corresponding output binding.
+
+```text
+frozen pages + table → Attention → context [B,H,U,Dv]  → caller
+                          └─ masked scores [B,H,U,K]
+                                   ↓ ReduceLogSumExp over K
+                              log Z [B,H,U,1]         → caller
+```
+
+The score matrix stays inside the execution graph. A provider executing
+these operations separately can still allocate the full intermediate.
+The direct CPU row path avoids that temporary. The [replica tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/reductions.rs)
+compare mixed outputs against direct execution, exercise packed, repeated
+and serial schedules, and inject failure in the second reduction.
 
 ```text
                       one bank per batch lane
@@ -4305,7 +4328,7 @@ additive row per shared mask head when the same score edge broadcasts
 to both widths. Even a symbolic mask axis must then resolve to one.
 Check every consumer before uploading. A generated position or chunk
 rule can depend on the query position, so its staged grid also depends
-on U. Budget all contexts before allocating the bindings.
+on U. Budget all contexts and requested reductions before allocating the bindings.
 
 The last query aligns to the last key in that lane. For a bank of length
 `L`, query `i` uses logical position `L - U + i`. Repeating an input bank
@@ -4701,7 +4724,7 @@ When the executor accepts persistent I/O and synchronous ranged writes,
 the same reader can keep its page pool at stable addresses. Use
 `store.compile_bound_rows(layout, region, builder, binding_byte_limit, try_capture)`.
 The limit covers all input and output binding payloads, including the
-additional contexts for different policies. Host scratch and executor
+additional contexts and log normalizers for different policies. Host scratch and executor
 workspace have separate allocators. Select ordinary `compile_rows` for an
 executor that cannot provide these bindings.
 
@@ -4710,7 +4733,7 @@ private forks → one placement for the batch
                   ├─ changed K/V slots via one page-component scratch buffer
                   └─ changed spans of the local INT32 table
                                    ↓
-          Q + lengths and/or masks → read graph → all Host contexts
+          Q + lengths and/or masks → read graph → contexts and optional log Z
                                    ↓
                          return pending steps
 ```

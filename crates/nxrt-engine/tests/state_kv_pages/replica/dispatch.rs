@@ -511,8 +511,9 @@ fn exercise_failure(bound: bool, mixed: bool) -> anyhow::Result<()> {
             .insert("scale".into(), Attribute::Float(0.25));
     }
     let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
-    let builder = InferenceSession::builder()
-        .execution_provider(super::super::negotiation::fail_second_tensor_read()?);
+    let builder = InferenceSession::builder().execution_provider(
+        super::super::negotiation::fail_second_tensor_read("Attention")?,
+    );
     let mut session = if bound {
         store.compile_bound_rows(
             LAYOUT,
@@ -721,3 +722,6 @@ fn partial_upload_discards_candidates_and_forces_a_full_refresh() -> anyhow::Res
 
 #[path = "dispatch/probe.rs"]
 mod probe;
+
+#[path = "dispatch/reductions.rs"]
+mod reductions;

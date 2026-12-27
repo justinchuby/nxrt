@@ -1,6 +1,6 @@
 //! Ragged causal chunks. One ticket and one private page fork per lineage,
 //! even when several one-token invocations run against the same candidate.
-use super::super::{Candidate, RowNormalizers, geometry};
+use super::super::{Candidate, PagedBatchOutputs, geometry};
 use super::{PagedHistory, PagedKvSession, PagedKvStore};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::state::{BoundKvRows, KvRowInputs, KvRowRegion};
@@ -155,7 +155,7 @@ impl Member<'_> {
                 .with_context(|| format!("stage paged token at position {}", row.prefix()))?;
             contexts.push(outputs.contexts);
             // Every token uses the same region and reduction signature.
-            if outputs.normalizers.0.is_some() {
+            if !outputs.normalizers.0.is_empty() {
                 normalizers.push(outputs.normalizers);
             }
         }
@@ -169,8 +169,10 @@ impl Member<'_> {
         Ok(PendingPagedChunk {
             ticket,
             next,
-            contexts,
-            normalizers,
+            outputs: PagedBatchOutputs {
+                contexts,
+                normalizers,
+            },
             bytes_read,
         })
     }
@@ -189,19 +191,18 @@ pub struct PagedChunkOutcome {
 pub struct PendingPagedChunk {
     pub(super) ticket: WriteTicket<PagedHistory>,
     pub(super) next: PagedHistory,
-    pub(super) contexts: Vec<Vec<Vec<f32>>>,
-    pub(super) normalizers: Vec<RowNormalizers>,
+    pub(super) outputs: PagedBatchOutputs,
     pub(super) bytes_read: usize,
 }
 
 impl PendingPagedChunk {
     pub fn contexts(&self) -> &[Vec<Vec<f32>>] {
-        &self.contexts
+        &self.outputs.contexts
     }
 
     /// One value per query head for this tentative token and reader.
     pub fn log_normalizer(&self, token: usize, reader: usize) -> Option<&[f32]> {
-        self.normalizers.get(token)?.get(reader)
+        self.outputs.log_normalizer(token, reader)
     }
 
     /// Includes reads made for subsequently rejected tokens.
@@ -214,11 +215,11 @@ impl PendingPagedChunk {
     pub fn publish_prefix(mut self, accepted: NonZeroUsize) -> Result<VersionPin<PagedHistory>> {
         self.ticket.ensure_active()?;
         ensure!(
-            accepted.get() <= self.contexts.len(),
+            accepted.get() <= self.outputs.contexts.len(),
             "cannot accept {accepted} tokens from a {}-token paged chunk, choose a shorter prefix",
-            self.contexts.len()
+            self.outputs.contexts.len()
         );
-        if accepted.get() < self.contexts.len() {
+        if accepted.get() < self.outputs.contexts.len() {
             let cut = self.ticket.base().get().length + accepted.get();
             self.next.trim(cut)?;
         }

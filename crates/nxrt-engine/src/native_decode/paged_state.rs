@@ -26,6 +26,20 @@ pub struct PagedKvStep {
     program: StateProgram<KvRowRegion>,
 }
 
+/// Contexts and optional masked-score reductions in batch then reader order.
+#[derive(Debug, PartialEq)]
+pub struct PagedBatchOutputs {
+    pub contexts: Vec<Vec<Vec<f32>>>,
+    normalizers: Vec<RowNormalizers>,
+}
+
+impl PagedBatchOutputs {
+    /// Values follow [query head, query position] order within each lane.
+    pub fn log_normalizer(&self, lane: usize, reader: usize) -> Option<&[f32]> {
+        self.normalizers.get(lane)?.get(reader)
+    }
+}
+
 /// One token's results in reader order. A masked-score reduction has
 /// one FP32 value per query head and never occupies a context index.
 #[derive(Default)]
@@ -34,12 +48,12 @@ pub struct PagedRowOutputs {
     normalizers: RowNormalizers,
 }
 
-#[derive(Default)]
-struct RowNormalizers(Option<Box<[Option<Vec<f32>>]>>);
+#[derive(Debug, Default, PartialEq)]
+struct RowNormalizers(Box<[Option<Vec<f32>>]>);
 
 impl RowNormalizers {
     fn get(&self, reader: usize) -> Option<&[f32]> {
-        self.0.as_ref()?.get(reader)?.as_deref()
+        self.0.get(reader)?.as_deref()
     }
 }
 
@@ -52,7 +66,9 @@ impl PagedRowOutputs {
         let queries = rows.queries();
         // Completion validation proved the interleaved order and sizes.
         // Keep the original vector, moving only headers over vacated slots.
-        let normalizers = (contexts.len() != queries.len()).then(|| {
+        let normalizers = if contexts.len() == queries.len() {
+            Box::default()
+        } else {
             let mut removed = 0;
             let mut results = Vec::with_capacity(queries.len());
             for (dst, query) in queries.iter().enumerate() {
@@ -64,7 +80,7 @@ impl PagedRowOutputs {
             }
             contexts.truncate(queries.len());
             results.into_boxed_slice()
-        });
+        };
         Self {
             contexts,
             normalizers: RowNormalizers(normalizers),

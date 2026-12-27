@@ -15,6 +15,7 @@ use std::{num::NonZeroUsize, ops::Range};
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Policy {
     pub(super) width: usize,
+    pub(super) log_normalizer: bool,
     pub(super) score: ScorePort,
     pub(super) mask_rows: usize,
     pub(super) align_in_graph: bool,
@@ -168,10 +169,6 @@ impl Policy {
             .enumerate()
         {
             let width = width.get();
-            ensure!(
-                !rule.log_normalizer,
-                "the compiled replica cannot return log normalizers, use a direct paged row provider or InvocationSession"
-            );
             let heads = |shared| if shared { 1 } else { region.query_heads() };
             let score = match rule.score {
                 None => ScorePort::Lengths,
@@ -248,6 +245,7 @@ impl Policy {
             // must also leave window alignment to the graph.
             if widest.get() > 1 || !common_end {
                 policies.push(Policy {
+                    log_normalizer: rule.log_normalizer,
                     width,
                     score,
                     attention,
@@ -273,6 +271,7 @@ impl Policy {
                 }
             };
             policies.push(Policy {
+                log_normalizer: rule.log_normalizer,
                 width,
                 score,
                 attention,

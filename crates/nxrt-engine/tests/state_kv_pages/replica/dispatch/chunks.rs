@@ -215,8 +215,9 @@ fn reject_invalid_chunks_before_mutation_and_release_every_ticket() -> anyhow::R
         .host_replica(LAYOUT, &HostTensorAllocator::standalone())?
         .compile_rows(
             proof,
-            InferenceSession::builder()
-                .execution_provider(super::super::super::negotiation::fail_second_tensor_read()?),
+            InferenceSession::builder().execution_provider(
+                super::super::super::negotiation::fail_second_tensor_read("Attention")?,
+            ),
         )?;
     let head = store.start()?;
     let version = head.version()?;
