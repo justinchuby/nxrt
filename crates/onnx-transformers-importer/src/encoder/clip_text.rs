@@ -292,6 +292,7 @@ fn default_eos() -> Option<u32> {
 }
 
 pub(crate) struct Profile {
+    storage: DataType,
     backbone: PreNormText,
     pub(crate) projected_width: Option<usize>,
     eos: u32,
@@ -371,14 +372,16 @@ impl Profile {
                 && cfg.use_bfloat16 != Some(true)
                 && cfg.chunk_size_feed_forward.unwrap_or(0) == 0
                 && cfg.pruned_heads.as_ref().is_none_or(BTreeMap::is_empty),
-            "CLIP text requires an unpruned Float32 eager text tower without auxiliary outputs, cross-attention, or execution overrides"
+            "CLIP text requires an unpruned eager text tower without auxiliary outputs, cross-attention, or execution overrides"
         );
         let local = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
+        let storage = local
+            .or(dtype)
+            .context("CLIP text requires an explicit original storage dtype")?;
         ensure!(
-            local.or(dtype) == Some(DataType::Float32)
-                && local.is_none_or(|d| d == DataType::Float32)
-                && dtype.is_none_or(|d| d == DataType::Float32),
-            "CLIP text requires original explicitly declared Float32 weights; got config dtype {dtype:?} and text dtype {local:?}"
+            local.zip(dtype).is_none_or(|(a, b)| a == b)
+                && (!paired || storage == DataType::Float32),
+            "CLIP text storage must agree across declarations and paired checkpoints require Float32; got config dtype {dtype:?} and text dtype {local:?}"
         );
         let hidden = cfg.hidden_size.unwrap_or(512);
         let intermediate = cfg.intermediate_size.unwrap_or(2048);
@@ -420,6 +423,7 @@ impl Profile {
             ),
         };
         Ok(Self {
+            storage,
             backbone: PreNormText {
                 vocab,
                 hidden,
@@ -473,7 +477,7 @@ impl Profile {
                 "CLIP text must contain exactly one original embedding namespace (projected and paired checkpoints require text_model.); restore the original weights"
             ),
         };
-        let (stack, mut roles) = self.backbone.bind(source, prefix)?;
+        let (stack, mut roles) = self.backbone.bind_typed(source, prefix, self.storage)?;
         let projector = self
             .projected_width
             .map(|width| roles.linear("text_projection", width, self.backbone.hidden, false))

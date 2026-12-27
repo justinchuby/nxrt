@@ -524,3 +524,87 @@ fn clip_text_rejects_an_invalid_eos_or_missing_original_projection() {
     write(&cfg);
     assert!(error().contains("text_projection.weight"));
 }
+
+#[test]
+fn standalone_clip_preserves_half_storage_and_matches_rounded_reference() {
+    use nxrt_ir::DataType;
+    for (tag, dtype, storage) in [
+        ("F16", "float16", DataType::Float16),
+        ("BF16", "bfloat16", DataType::BFloat16),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut weights = fixture(false);
+        let mut header = serde_json::Map::new();
+        let mut body = Vec::new();
+        for (key, t) in &mut weights {
+            let start = body.len();
+            for v in &mut t.values {
+                let bits = if storage == DataType::Float16 {
+                    let x = half::f16::from_f32(*v);
+                    *v = x.to_f32();
+                    x.to_bits()
+                } else {
+                    let x = half::bf16::from_f32(*v);
+                    *v = x.to_f32();
+                    x.to_bits()
+                };
+                body.extend(bits.to_le_bytes());
+            }
+            header.insert(
+                key.clone(),
+                json!({"shape":t.shape,"dtype":tag,"data_offsets":[start,body.len()]}),
+            );
+        }
+        let mut header = serde_json::to_vec(&header).unwrap();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        fs::write(
+            dir.path().join("model.safetensors"),
+            [(header.len() as u64).to_le_bytes().to_vec(), header, body].concat(),
+        )
+        .unwrap();
+        let cfg = dir.path().join("config.json");
+        let mut c = config("CLIPTextModel", 5);
+        fs::write(&cfg, serde_json::to_vec(&c).unwrap()).unwrap();
+        let import = || {
+            import_clip_text_checkpoint(dir.path(), Arc::new(Admission), ImportOptions::default())
+        };
+        assert!(import().is_err());
+        c["dtype"] = json!(dtype);
+        fs::write(&cfg, serde_json::to_vec(&c).unwrap()).unwrap();
+        let model = import().unwrap();
+        for key in weights.keys() {
+            let bound = model.weights.named_initializer(key).unwrap();
+            assert_eq!(bound.weight().dtype(), storage);
+            assert_eq!(
+                model
+                    .weights
+                    .external_backing_location(bound.weight())
+                    .unwrap()
+                    .2,
+                weights[key].values.len() * 2
+            );
+        }
+        let mut session = InferenceSession::builder()
+            .model_graph(model.graph, model.weights)
+            .execution_provider(crate::cpu_for_test("all"))
+            .build()
+            .unwrap();
+        let ids = [1, 5, 11, 5, 11];
+        let mask = [1, 1, 1, 1, 0];
+        let expected = reference(&weights, &ids, &mask);
+        let y = session
+            .run(&[
+                ("input_ids", &Tensor::from_i64(&[1, 5], &ids).unwrap()),
+                ("attention_mask", &Tensor::from_i64(&[1, 5], &mask).unwrap()),
+            ])
+            .unwrap();
+        assert_eq!(y[0].shape, [1, 5, HIDDEN]);
+        for (a, b) in y[0]
+            .to_vec_f32()
+            .into_iter()
+            .zip(expected.into_iter().flatten())
+        {
+            assert!((a - b).abs() < 5e-5, "{tag}: {a} vs {b}");
+        }
+    }
+}
