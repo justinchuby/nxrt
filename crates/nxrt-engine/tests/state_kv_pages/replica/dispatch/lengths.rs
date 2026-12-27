@@ -263,7 +263,8 @@ fn check_prefixes(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resul
                 rows: &rows,
                 masks: &masks[..if shared { 2 } else { 3 }],
             };
-            let (out, writes) = reader.read(&[(pin.get(), feeds)])?;
+            let (batch_outputs, writes) = reader.read(&[(pin.get(), feeds)])?;
+            let out = batch_outputs.contexts;
             if a == 0 && b == 0 {
                 assert_eq!((writes.pages, writes.kv_bytes), (0, 0));
             }
