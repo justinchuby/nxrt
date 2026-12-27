@@ -157,6 +157,16 @@ impl<'a> PrefixFill<'a> {
     pub(super) fn copied_bytes(&self) -> usize {
         self.outer * self.live_stride
     }
+    /// Smallest contiguous read from byte zero covering every live span.
+    /// Geometry was checked against the full source during planning.
+    pub(super) fn readback_bytes(&self) -> usize {
+        if self.outer == 0 || self.live_stride == 0 {
+            0
+        } else {
+            (self.outer - 1) * self.source_stride + self.live_stride
+        }
+    }
+
     pub(super) fn destination_bytes(&self) -> usize {
         self.outer * self.target_stride
     }
@@ -167,11 +177,11 @@ impl<'a> PrefixFill<'a> {
         seed: &[u8],
         target: &mut [u8],
     ) -> std::io::Result<()> {
-        let source_bytes = match source {
-            PrefixSource::Borrowed(bytes) => bytes.len(),
-            PrefixSource::Staged(len) => len,
+        let valid = match source {
+            PrefixSource::Borrowed(bytes) => bytes.len() == self.outer * self.source_stride,
+            PrefixSource::Staged(len) => len == self.readback_bytes(),
         };
-        if (self.live_stride != 0 && source_bytes != self.outer * self.source_stride)
+        if !valid
             || seed.len() != self.destination_bytes()
             || target.len() != self.destination_bytes()
         {

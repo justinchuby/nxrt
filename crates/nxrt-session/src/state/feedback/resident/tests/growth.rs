@@ -660,7 +660,7 @@ fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
         plan().cost(),
         ResidentGrowthCost {
             shared_bytes: 0,
-            readback_bytes: 20,
+            readback_bytes: 16,
             upload_bytes: 36,
             peak_staging_bytes: 32,
         }
@@ -680,7 +680,7 @@ fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
     }
     assert_eq!((a.bytes(), b.bytes()), (20, 0));
     let ready = plan().stage(LIMITS).unwrap();
-    assert_eq!((a.bytes(), b.bytes()), (40, 36));
+    assert_eq!((a.bytes(), b.bytes()), (36, 36));
     // The growing slot is last in schema order. The two independent
     // runtimes see the same Host address with different payload lengths.
     assert_ne!(a.last_destination(), 0);
@@ -1454,7 +1454,7 @@ fn standby_can_grow_after_fence_loss_without_installing_an_intermediate_bank() {
         retry.cost(),
         ResidentGrowthCost {
             shared_bytes: 0,
-            readback_bytes: 20,
+            readback_bytes: 16,
             upload_bytes: 36,
             peak_staging_bytes: 32,
         }
@@ -1464,7 +1464,7 @@ fn standby_can_grow_after_fence_loss_without_installing_an_intermediate_bank() {
         .unwrap()
         .warmup(&[], &mut c.outputs(), 65536)
         .unwrap();
-    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (failed_bytes, 60, 72));
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (failed_bytes, 52, 72));
     assert_eq!(b.live_allocations(), 0);
     head.check_replica_source(&first).unwrap();
     let next = step.publish().unwrap().state;

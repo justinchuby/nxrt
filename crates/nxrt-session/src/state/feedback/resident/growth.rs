@@ -162,9 +162,12 @@ impl ResidentFeedbackSession {
             let old = base.values[i].byte_len();
             let (download, upload, staging) = match (&changes[i], input) {
                 (Some(p), source) => {
-                    let read = matches!(source, HandoffInput::Device(_)) && p.copied_bytes() != 0;
+                    let read = match source {
+                        HandoffInput::Device(_) => p.readback_bytes(),
+                        HandoffInput::Host(_) => 0,
+                    };
                     let bytes = p.destination_bytes();
-                    (if read { old } else { 0 }, bytes, bytes)
+                    (read, bytes, bytes)
                 }
                 // An unchanged Host slot already owns its upload bytes.
                 (None, HandoffInput::Host(_)) => (0, old, 0),
@@ -225,13 +228,15 @@ impl<'a> ResidentGrowth<'a> {
                             None,
                             PrefixSource::Borrowed(pin.get().values[i].try_as_host_bytes()?),
                         ),
-                        HandoffInput::Device(_) if fill.copied_bytes() == 0 => {
-                            (None, PrefixSource::Borrowed(&[]))
+                        HandoffInput::Device(state) => {
+                            let bytes = fill.readback_bytes();
+                            let initial = (bytes != 0).then_some((
+                                &state.layout.stream,
+                                &state.values[i],
+                                bytes,
+                            ));
+                            (initial, PrefixSource::Staged(bytes))
                         }
-                        HandoffInput::Device(state) => (
-                            Some((&state.layout.stream, &state.values[i])),
-                            PrefixSource::Staged(state.values[i].byte_len()),
-                        ),
                     };
                     target.plan.upload_input_with(input, None, initial, |out| {
                         fill.write(data, seed, out)

@@ -893,6 +893,15 @@ impl PluginDeviceStream {
         value: &HostOrtValue,
         target: impl ReadbackTarget,
     ) -> Result<HostOrtValue> {
+        self.readback_region(value, None, target)
+    }
+
+    pub(super) fn readback_region(
+        &self,
+        value: &HostOrtValue,
+        prefix: Option<usize>,
+        target: impl ReadbackTarget,
+    ) -> Result<HostOrtValue> {
         let runtime = &self.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
         let reservation =
@@ -907,11 +916,35 @@ impl PluginDeviceStream {
                 "readback needs a completed tensor from this exact Device runtime; use the tensor's issuing stream",
             ));
         }
-        let spec = bound_tensor_spec(value, buffer.len)?;
+        let mut spec = bound_tensor_spec(value, buffer.len)?;
+        if let Some(bytes) = prefix {
+            let element = spec.dtype.byte_size();
+            if bytes == 0 || bytes > spec.len || element == 0 || !bytes.is_multiple_of(element) {
+                return Err(kernel_error(format!(
+                    "invalid readback prefix of {bytes} bytes for {:?} ({} bytes), request a nonempty prefix of whole elements within the completed tensor",
+                    spec.dtype, spec.len
+                )));
+            }
+            if bytes < spec.len {
+                spec.len = bytes;
+                spec.shape.clear();
+                spec.shape.push(bytes / element);
+            }
+        }
         let mut host = target.prepare_readback(&spec)?;
         let action = "explicit Device readback";
         let transfer = self.transfers.take_readback(runtime, action)?;
-        let source = spec.value(HostOrtValueStorage::Resident(buffer.clone()))?;
+        // Like replay, lend a bounded view while retaining the allocation
+        // through completion. Never offset an opaque Device token.
+        let source = spec.value(if spec.len == buffer.len {
+            HostOrtValueStorage::Resident(buffer.clone())
+        } else {
+            HostOrtValueStorage::Replay {
+                buffer: buffer.clone(),
+                len: spec.len,
+                writable: false,
+            }
+        })?;
         if let Err(error) = transfer.copy(0, action, &source, &mut host) {
             return Err(reservation.quarantine((source, host, transfer), error));
         }
