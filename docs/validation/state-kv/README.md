@@ -478,6 +478,34 @@ physical bus traffic. For layout coverage, run
 check scalar addresses, padding, lock refusal, Host offsets and strides,
 uninitialized outputs, NaN restoration and exact state bits.
 
+#### Rebinding a loaded ANE model
+
+The opaque FP16 test above keeps a `PreparedFixedBundle` after dropping
+the original execution instance. Bind the same projection while an older
+bank is pinned and check refusal at one byte below the required overlap.
+For the final bind, drop all prior banks and observe zero Host grants
+while the prepared object is still live. On another thread, change to
+three banks and two lanes under a new slot and owner. Require refusal
+one byte below the new budget. At the exact budget, issue two requests,
+drop the instance and collect in reverse order. Expect 25 then 23,
+followed by zero retained grants after releasing the last seed.
+
+Run this binding test to check the lifetime of the mappings themselves.
+
+```sh
+bazelisk build //:_nxrt-ane-bindings-test
+bazel-bin/_nxrt-ane-bindings-test --ignored --exact \
+  executable::private_requests_share_code_but_release_mappings --test-threads=1
+```
+
+On Apple M5 Ultra the two instances shared the loaded program and
+procedure. The same surfaces reused one request within an instance but
+produced distinct mappings across instances. A weak reference to the
+first mapping expired when its instance dropped, with the second instance
+and prepared executable still live. An initialized graph variable rejected
+reuse. This checks process-local binding isolation. The compiler cache
+test below covers a separate cross-process path.
+
 #### ANE system compiler cache
 
 On Apple Silicon with access to AppleNeuralEngine and IOSurface, run the

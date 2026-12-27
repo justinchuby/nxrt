@@ -2686,6 +2686,7 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         .program
         .unwrap();
     assert_eq!(plan.storage().state_bytes, 64);
+    let prepared = plan.prepared().expect("reusable ANE projection");
     let storage = plan.storage();
     let bank = storage.bank_bytes / storage.banks;
     let total = storage.bank_bytes + storage.staging_bytes;
@@ -2751,10 +2752,13 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         .unwrap();
     assert!(refused.to_string().contains("cannot reserve"), "{refused}");
     books.check(bank);
+    let refused = prepared.bind(capacity, &bindings).err().unwrap();
+    assert!(refused.to_string().contains("cannot reserve"), "{refused}");
+    books.check(bank);
     books.limit(bank + total);
-    let mut next = FixedBundleProgram::select(&source, &[&ep], capacity, &bindings)?
-        .program
-        .unwrap();
+    drop(ep);
+    let mut next = prepared.bind(capacity, &bindings)?;
+    assert!(next.submit(old.get(), &[view(&fill(2.))]).is_err());
     books.check(bank + total);
     println!("feedback bytes: {storage:?}, overlap={}", bank + total);
     assert!(
@@ -2888,5 +2892,46 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     books.check(bank);
     drop(rebound);
     books.check(0);
+    // Keep just the compiled projection. Rebind with a fresh request
+    // owner, two staging lanes and a separate bank per private result.
+    let larger = 3 * bank + 2 * storage.staging_bytes;
+    books.limit(larger);
+    capacity.banks = 3;
+    capacity.lanes = 2;
+    capacity.max_buffer_bytes = larger - 1;
+    assert!(prepared.bind(capacity, &bindings).is_err());
+    books.check(0);
+    capacity.max_buffer_bytes = larger;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let owner = nxrt_session::state::BundleOwner::new();
+                let mut fresh = prepared
+                    .bind(
+                        capacity,
+                        &[nxrt_session::state::FixedBundleBinding {
+                            input: "prior",
+                            slot: "independent",
+                            owner: &owner,
+                        }],
+                    )
+                    .unwrap();
+                books.check(larger);
+                let initial = fresh.seed(&[view(&fill(8.)), view(&fill(11.))]).unwrap();
+                let first = fresh.submit(&initial, &[view(&fill(2.))]).unwrap();
+                let second = fresh.submit(&initial, &[view(&fill(3.))]).unwrap();
+                drop(fresh);
+                let mut y = fill(0.);
+                second.finish(&mut [out(&mut y)]).unwrap();
+                assert_eq!(y, fill(25.));
+                first.finish(&mut [out(&mut y)]).unwrap();
+                assert_eq!(y, fill(23.));
+                books.check(bank);
+            })
+            .join()
+            .unwrap();
+    });
+    books.check(0);
+    drop(prepared);
     Ok(())
 }

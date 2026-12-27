@@ -4,7 +4,7 @@
 use super::StateSupport;
 use crate::{EpError, Result, TensorMut, TensorView};
 use nxrt_ir::state::FixedBundleFeedback;
-use std::{any::Any, time::Duration};
+use std::{any::Any, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Debug)]
 pub struct FeedbackCapacity {
@@ -89,10 +89,23 @@ pub trait FeedbackSubmission: FeedbackDrain {
     ) -> std::result::Result<Box<dyn FeedbackDrain + Send>, Box<dyn FeedbackSubmission>>;
 }
 
+/// Reusable compiled code and binding requirements for one projection.
+/// Retain no request mappings, state, bank or lane leases. Recheck capacity
+/// at each binding, including any limits imposed by the original compilation.
+pub trait FixedBundleFactory: Send + Sync {
+    fn bind(self: Arc<Self>, capacity: FeedbackCapacity) -> Result<Box<dyn FixedBundleKernel>>;
+}
+
 /// A local execution instance. State fields follow the projected links.
 /// Ordinary ports stay in graph order. Check all Host views and reject
 /// foreign versions before execution. Never retain borrowed Host storage.
 pub trait FixedBundleKernel {
+    /// Opt in only when fresh, independent execution instances can be
+    /// created without reusing this instance's mutable resources.
+    fn factory(&self) -> Option<Arc<dyn FixedBundleFactory>> {
+        None
+    }
+
     fn storage(&self) -> FeedbackStorage;
     fn seed(&mut self, fields: &[TensorView]) -> Result<Box<dyn FeedbackSnapshot>>;
     fn stage(

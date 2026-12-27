@@ -4,7 +4,7 @@ mod fixed;
 use super::{Result, SessionError, rejected};
 pub use fixed::{
     FixedBundleBinding, FixedBundleDrain, FixedBundleProgram, FixedBundleUpload,
-    FixedBundleVersion, PendingFixedBundle,
+    FixedBundleVersion, PendingFixedBundle, PreparedFixedBundle,
 };
 use nxrt_ep_api::{
     ExecutionProvider,

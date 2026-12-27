@@ -169,6 +169,38 @@ cannot restore it. A snapshot limit failure aborts the entire attempt.
 The [Native tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 cover mixed rollback, a moved archive, branch isolation and owner rejection.
 
+### Reusing a compiled fixed bundle
+
+After the first selection, a caller can cache a `PreparedFixedBundle`
+when the EP offers one. This is an in-process object for one exact graph,
+weights, precision, device and provider configuration. It can outlive
+every execution instance. Keep it scoped to that model and resource
+domain. Select again when those inputs change.
+
+```rust,ignore
+if let Some(prepared) = first.prepared() {
+    drop(first);
+    let bindings = [FixedBundleBinding {
+        input: "prior", slot: "history", owner: &another_owner,
+    }];
+    let mut second = prepared.bind(capacity, &bindings)?;
+    let head = StateHandle::new(second.seed(&[h, c])?);
+}
+```
+
+The prepared object carries no checkpoint owner, live state, request
+mapping or write authority. Bind each request with its own slots and
+owners, or pass an empty list for local use. A local-only preparation
+cannot grant Host transfer rights. Even a sibling with the same slots
+needs an explicit checkpoint to import live state. Rebinding rechecks
+capacity and the provider's storage report. Providers can reject a new
+capacity if their compiled code depends on it.
+
+On ANE this reuses the loaded model and procedure, avoiding a second
+lowering and system cache lookup. Request mappings and IOSurfaces have
+instance lifetime. A prepared object is process-local. Distribution of
+target-specific files requires a separately supported artifact format.
+
 ### Cancelling a fixed bundle without blocking the caller
 
 Cancelling revokes the right to publish immediately. A device may still be
