@@ -378,6 +378,14 @@ impl<C: SourceProfile> Bindings<'_, C> {
             dtype: self.dtype,
         })
     }
+    fn affine_norm(&self, key: &str, width: usize, eps: f32) -> Result<nxrt_mobius::nn::LayerNorm> {
+        Ok(nxrt_mobius::nn::LayerNorm::new(
+            self.parameter(format!("{key}.weight"), &[width])?,
+            Some(self.parameter(format!("{key}.bias"), &[width])?),
+            eps,
+            self.dtype,
+        )?)
+    }
     pub(crate) fn flow_stream(
         &self,
         stem: &str,
@@ -482,3 +490,4 @@ impl<C: SourceProfile> Bindings<'_, C> {
     }
 }
 pub mod hunyuan_dit;
+pub mod prior;

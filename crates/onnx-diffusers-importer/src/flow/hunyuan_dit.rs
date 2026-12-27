@@ -2,7 +2,7 @@
 use super::*;
 use nxrt_mobius::{
     models::diffusion::patch::{PatchGrid, PatchPositions},
-    nn::{Activation, LayerNorm, Mlp},
+    nn::{Activation, Mlp},
 };
 use skip::{SkipBlock, SkipDenoiser};
 
@@ -97,14 +97,7 @@ pub fn import_hunyuan_dit(
     let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
     let b = Bindings::new(&c, &inspected)?;
     let linear = |n: &str, i, o| b.linear(n, i, o, true);
-    let norm = |n: &str, width| -> Result<_> {
-        Ok(LayerNorm::new(
-            b.parameter(format!("{n}.weight"), &[width])?,
-            Some(b.parameter(format!("{n}.bias"), &[width])?),
-            1e-6,
-            b.dtype,
-        )?)
-    };
+    let norm = |n: &str, width| b.affine_norm(n, width, 1e-6);
     let attention = |n: &str, kv| -> Result<_> {
         Ok(CaptionAttention {
             stream: AttentionStream {
