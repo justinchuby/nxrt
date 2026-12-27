@@ -1,10 +1,12 @@
 //! Transactional execution over prepared spatial frame-bank graphs.
 
 use anyhow::{Context, Result, ensure};
+use nxrt_ir::Dim;
 use nxrt_session::{
     InferenceSession, Tensor,
     state::{InvocationSession, StateHandle, StateValue, VersionPin},
 };
+use std::num::NonZeroUsize;
 
 mod detector;
 pub use detector::{DetectedFrame, FrameDetector, FrameDetectorPrompt, PyramidFrameDetector};
@@ -101,19 +103,88 @@ impl<M> FrameBankRuntime<M> {
         seed_fields: Vec<(&str, Tensor)>,
         metadata: M,
     ) -> Result<Self> {
-        let reader_input = reader.shared_state_input("prior_frames")?;
-        let writer_input = writer.shared_state_input("prior_frames")?;
-        let input = reader_input
-            .intersect(writer_input)
-            .context("frame-bank reader and writer must share a bundle schema and owner")?;
+        let input = Self::shared_input(&reader, &writer)?;
         let bank = input
             .initial_fields(seed_fields)
             .context("initialize the frame bank with its complete seed fields")?;
-        Ok(Self {
+        Ok(Self::from_seed(reader, writer, bank, metadata))
+    }
+
+    /// Initialize a new bank using the graphs' common bundle schema. Resolve
+    /// the shared batch dimension explicitly; reject multiple unresolved symbols.
+    /// The budget covers the complete seed, not later versions.
+    /// No slot is logically occupied until the caller commits its placement.
+    pub fn new_zeroed(
+        reader: InvocationSession,
+        writer: InvocationSession,
+        batch: NonZeroUsize,
+        max_seed_bytes: NonZeroUsize,
+        metadata: M,
+    ) -> Result<Self> {
+        let input = Self::shared_input(&reader, &writer)?;
+        let spec = input
+            .bundle_spec()
+            .context("frame-bank seed requires a TensorBundle input")?;
+        let mut total = 0usize;
+        let mut batch_symbol = None;
+        let fields = spec.fields.iter().map(|field| {
+            let shape = field.shape.iter().map(|dim| match dim {
+                Dim::Static(size) => Ok(*size),
+                Dim::Symbolic(symbol) => {
+                    ensure!(
+                        *batch_symbol.get_or_insert(*symbol) == *symbol,
+                        "frame-bank field {:?} has another dynamic dimension besides batch; supply explicit seed tensors",
+                        field.name
+                    );
+                    Ok(batch.get())
+                }
+            }).collect::<Result<Vec<_>>>()?;
+            let bytes = shape.iter()
+                .try_fold(field.dtype.byte_size(), |bytes, &size| bytes.checked_mul(size))
+                .with_context(|| format!("frame-bank field {:?} size overflows; use a smaller bank", field.name))?;
+            total = total.checked_add(bytes).context("frame-bank seed size overflows; use a smaller bank")?;
+            Ok((field.name.as_str(), field.dtype, shape))
+        }).collect::<Result<Vec<_>>>()?;
+        ensure!(
+            total <= max_seed_bytes.get(),
+            "frame-bank seed needs {total} bytes, exceeding its {max_seed_bytes}-byte budget; reduce bank capacity or raise the seed budget"
+        );
+        let fields = fields
+            .into_iter()
+            .map(|(name, dtype, shape)| {
+                let tensor = Tensor::zeros(dtype, shape)
+                    .with_context(|| format!("allocate zeroed frame-bank field {name:?}"))?;
+                Ok((name, tensor))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bank = input
+            .initial_fields(fields)
+            .context("bind the zeroed frame-bank seed")?;
+        Ok(Self::from_seed(reader, writer, bank, metadata))
+    }
+
+    fn shared_input(
+        reader: &InvocationSession,
+        writer: &InvocationSession,
+    ) -> Result<nxrt_session::state::SharedStateInput> {
+        let reader_input = reader.shared_state_input("prior_frames")?;
+        let writer_input = writer.shared_state_input("prior_frames")?;
+        reader_input
+            .intersect(writer_input)
+            .context("frame-bank reader and writer must share a bundle schema and owner")
+    }
+
+    fn from_seed(
+        reader: InvocationSession,
+        writer: InvocationSession,
+        bank: StateValue,
+        metadata: M,
+    ) -> Self {
+        Self {
             reader,
             writer,
             state: StateHandle::new(FrameBankSnapshot { bank, metadata }),
-        })
+        }
     }
 
     pub fn pin(&self) -> Result<VersionPin<FrameBankSnapshot<M>>> {
