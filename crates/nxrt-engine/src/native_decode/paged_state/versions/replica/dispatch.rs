@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ep_api::attention_window::AttentionWindow;
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef,
-    state::{BoundKvRows, KvHistory, KvRowInputs, KvRowRegion, KvScore},
+    state::{BoundKvRows, KvHistory, KvRowCounts, KvRowInputs, KvRowRegion, KvScore},
     static_shape,
 };
 use nxrt_kv::{LayerKv, LayerTensorConfig};
@@ -23,7 +23,7 @@ use schedule::{Schedule, plan_readers};
 use score::{Policy, ScorePort, bounded_layout, fill_mask, fill_repeated};
 use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
-/// Explicit synchronous placement for one KV pair and a fixed total query count.
+/// Explicit synchronous placement for one KV pair and fixed per-reader extents.
 /// The reader owns reusable scratch and replica slots, never a committed head.
 pub struct ReplicaRowSession {
     region: KvRowRegion,
@@ -38,7 +38,7 @@ struct RowReader {
     store: std::sync::Weak<std::sync::Mutex<super::super::Pool>>,
     layer: LayerTensorConfig,
     page_size: usize,
-    query_width: NonZeroUsize,
+    read_counts: Option<KvRowCounts>,
     staging: Vec<Staged>,
     initialized: bool,
     schedule: Schedule,
@@ -210,10 +210,15 @@ impl ReplicaLayout {
             !region.appends() || width.get() == 1,
             "paged appends need one table row per query, set batch and queries to the total token count"
         );
-        for required in region.fixed_rows() {
+        if region.appends() {
+            ensure!(
+                region.fixed_rows().all(|n| n == width),
+                "paged appends require one row per operand, use InvocationSession for multi-row writes"
+            );
+        } else if let Some(required) = region.reader_widths(width).max() {
             ensure!(
                 width == required,
-                "paged reader requires query width {required}, got {width}, adjust queries or batch or use InvocationSession for independent widths"
+                "widest paged reader requires query width {required}, got {width}, adjust queries or batch"
             );
         }
         Ok(width)
@@ -230,7 +235,7 @@ impl PagedReplica {
         builder: SessionBuilder,
     ) -> Result<ReplicaRowSession> {
         let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
-        store.compile_reader(self.layout, region, builder, None, move |_, _| {
+        store.compile_reader(self.layout, region, builder, None, move |_, _, _| {
             Ok(Storage::Tensors(Box::new(self)))
         })
     }
@@ -252,14 +257,12 @@ impl PagedKvStore {
         binding_byte_limit: usize,
         try_capture: bool,
     ) -> Result<ReplicaRowSession> {
-        let page = self.read()?.cache().page_table.page_size;
-        let layout = bounded_layout(layout, &region, page)?;
         self.compile_reader(
             layout,
             region,
             builder,
             Some(binding_byte_limit),
-            |session, ports| {
+            |session, layout, ports| {
                 Ok(Storage::Bindings(Box::new(BoundPools::new(
                     session,
                     layout,
@@ -276,7 +279,7 @@ impl PagedKvStore {
         region: KvRowRegion,
         builder: SessionBuilder,
         limit: Option<usize>,
-        storage: impl FnOnce(&InferenceSession, &ReaderPorts) -> Result<Storage>,
+        storage: impl FnOnce(&InferenceSession, ReplicaLayout, &ReaderPorts) -> Result<Storage>,
     ) -> Result<ReplicaRowSession> {
         let (layer, size) = {
             let loan = self.read()?;
@@ -284,6 +287,17 @@ impl PagedKvStore {
             (geometry(cache)?, cache.page_table.page_size)
         };
         let query_width = layout.query_width(&region, size)?;
+        // Existing tensor replicas have already committed their physical
+        // layout. Only new bindings can shrink to the proven windows.
+        let layout = if limit.is_some() {
+            bounded_layout(layout, &region, size, query_width)
+        } else {
+            layout
+        };
+        let read_counts = (!region.appends())
+            .then(|| region.specialize_reads(query_width, layer.key_width))
+            .transpose()
+            .map_err(anyhow::Error::msg)?;
         let width = query_width.get();
         let heads = region.query_heads();
         ensure!(
@@ -311,7 +325,8 @@ impl PagedKvStore {
                 "paged Attention shape {shape:?} exceeds addressable memory, reduce batch, heads or page capacity"
             );
         }
-        let (graph, ports, schedule) = plan_readers(layout, layer, size, &region, limit)?;
+        let (graph, ports, schedule) =
+            plan_readers(layout, layer, size, &region, query_width, limit)?;
         let session = builder
             .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
             .build()
@@ -321,13 +336,13 @@ impl PagedKvStore {
             region,
             ranges: Vec::new(),
             reader: RowReader {
-                storage: storage(&session, &ports)?,
+                storage: storage(&session, layout, &ports)?,
                 store: Arc::downgrade(&self.0),
                 layout,
                 session,
                 layer,
                 page_size: size,
-                query_width,
+                read_counts,
                 schedule,
                 initialized: false,
                 staging: ports
@@ -388,7 +403,7 @@ impl ReplicaRowSession {
         self.reader.session.captured_graph_segment_count()
     }
 
-    /// Read a uniform number of queries per borrowed, nonempty history.
+    /// Read each compiled query group over every borrowed, nonempty history.
     /// Each reader aligns its final query to its own valid end. Within each
     /// group Q and contexts use head, query, component order. The result
     /// groups follow batch order, then graph reader order. No writer or successor is created.
@@ -397,10 +412,9 @@ impl ReplicaRowSession {
         &mut self,
         batch: &[(&PagedHistory, KvRowInputs<'_>)],
     ) -> Result<(Vec<Vec<Vec<f32>>>, ReplicaWrites)> {
-        ensure!(
-            !self.region.appends(),
-            "this paged region appends KV, use stage or stage_chunks with a write ticket"
-        );
+        let counts = self.reader.read_counts.as_ref().context(
+            "this paged region appends KV, use stage or stage_chunks with a write ticket",
+        )?;
         let total = self.reader.layout.batch;
         ensure!(
             batch.len() == total,
@@ -419,7 +433,7 @@ impl ReplicaRowSession {
             }
             let row = self
                 .region
-                .bind_chunk(
+                .bind_rows(
                     KvHistory {
                         batch: 1,
                         heads: layer.num_kv_heads,
@@ -427,7 +441,7 @@ impl ReplicaRowSession {
                         key_width: layer.key_width,
                         value_width: layer.value_width,
                     },
-                    self.reader.query_width,
+                    counts,
                     feeds,
                 )
                 .map_err(anyhow::Error::msg)
@@ -711,12 +725,8 @@ impl RowReader {
                 outputs
             );
             for (i, context) in contexts.iter().enumerate() {
-                let expected = [
-                    rows.len(),
-                    heads,
-                    self.query_width.get(),
-                    rows[0].value_width(),
-                ];
+                let width = rows[0].queries()[base + i].count;
+                let expected = [rows.len(), heads, width, rows[0].value_width()];
                 ensure!(
                     context.dtype == DataType::Float32 && context.shape == expected,
                     "paged KV reader {} produced {:?} {:?}, check provider for FP32 {expected:?}",
@@ -725,8 +735,7 @@ impl RowReader {
                     context.shape
                 );
                 let bytes = context.try_as_host_bytes()?;
-                let stride =
-                    heads * self.query_width.get() * rows[0].value_width() * size_of::<f32>();
+                let stride = heads * width * rows[0].value_width() * size_of::<f32>();
                 let outputs = batch.contexts();
                 for (contexts, part) in outputs.zip(bytes.chunks_exact(stride)) {
                     self.schedule.unpack(part, readers, contexts)?;
@@ -780,7 +789,6 @@ fn reader_graph(
         ..
     } = layout;
     let time = cols * size;
-    let width = layout.queries / batch;
     let kv = layer.num_kv_heads;
     let heads = schedule.heads(region);
     let mut ports = ReaderPorts {
@@ -848,7 +856,7 @@ fn reader_graph(
             input(
                 port_name("q", i),
                 DataType::Float32,
-                vec![batch, heads, width, layer.key_width],
+                vec![batch, heads, policy.width, layer.key_width],
             )
         });
         let mask = match policy.score {
@@ -968,7 +976,7 @@ fn reader_graph(
             inputs.extend([None, None, Some(lengths[&source])]);
         }
         let name = port_name("context", i);
-        let shape = vec![batch, heads, width, layer.value_width];
+        let shape = vec![batch, heads, policy.width, layer.value_width];
         let out = g.create_named_value(
             name.clone(),
             DataType::Float32,
