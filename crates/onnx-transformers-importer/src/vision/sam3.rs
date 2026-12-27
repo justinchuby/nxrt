@@ -54,6 +54,8 @@ pub use video_frame_plan::{
     Sam3VideoMemoryBatch, import_sam3_video_frame_planner,
 };
 pub use video_preprocessing::import_sam3_video_frame_program;
+mod video_results;
+pub use video_results::{Sam3VideoObjectResult, Sam3VideoObjectScore, finish_sam3_video_results};
 mod video_lifecycle;
 mod video_memory_masks;
 pub use video_memory_masks::prepare_sam3_video_memory_masks;
