@@ -327,16 +327,30 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                 let stats = reader
                     .binding_transfers()
                     .collect::<std::collections::HashMap<_, _>>();
+                // Each dynamic port needs one complete initialization.
+                // Changes stay inside the projected prefixes (at most 33
+                // keys globally or 17 locally, then only 7 on the last read).
+                let dynamic = |name: &str, width: u64, bytes_per_key: u64, serial: bool| {
+                    let first = bytes_per_key * width;
+                    let max_live = if width == 48 { 33 } else { 17 };
+                    let limit =
+                        first + bytes_per_key * if serial { max_live * 2 + 7 } else { max_live };
+                    let actual = stats[name].host_upload_bytes;
+                    assert!(
+                        first < actual && actual <= limit,
+                        "{rule:?} {name} uploaded {actual} bytes, expected ({first}, {limit}]"
+                    );
+                };
                 match rule {
                     Rule::LocalWithMaskedGlobal if tight => {
                         assert_eq!(reader.runs_per_batch(), 2);
                         assert!(!stats.contains_key("bias"));
-                        assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 2 * 2 * 48 * 4);
+                        dynamic("mask", 48, 2 * 2 * 4, true);
                     }
                     Rule::LocalWithMaskedGlobal => {
                         assert_eq!(reader.runs_per_batch(), 1);
                         assert_eq!(stats["bias"].host_upload_bytes, 2 * 48 * 4);
-                        assert_eq!(stats["mask1"].host_upload_bytes, 2 * 2 * 2 * 48 * 4);
+                        dynamic("mask1", 48, 2 * 2 * 4, false);
                         assert_eq!(stats["lengths"].host_upload_bytes, 2 * 2 * 8);
                     }
                     Rule::Independent { local: false } => {
@@ -345,7 +359,7 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                     }
                     Rule::Independent { local: true } => {
                         // An empty global reader leaves the local origin free to move.
-                        assert_eq!(stats["mask1"].host_upload_bytes, 2 * 2 * 2 * 48 * 4);
+                        dynamic("mask1", 48, 2 * 2 * 4, false);
                     }
                     Rule::GlobalAndLocal => {
                         assert_eq!(stats["lengths"].host_upload_bytes, 2 * 2 * 8);
@@ -361,10 +375,10 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                     }
                     Rule::Coordinates | Rule::Causal => {
                         let heads = if matches!(rule, Rule::Causal) { 1 } else { 2 };
-                        assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 32);
-                        assert_eq!(stats["mask1"].host_upload_bytes, 2 * 2 * heads * 32 * 4);
+                        dynamic("mask", 32, 2, false);
+                        dynamic("mask1", 32, 2 * heads * 4, false);
                     }
-                    _ => assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 2 * 2 * 32 * 4),
+                    _ => dynamic("mask", 32, 2 * 2 * 4, true),
                 }
             }
         }

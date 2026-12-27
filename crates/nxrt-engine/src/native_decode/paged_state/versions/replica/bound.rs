@@ -166,8 +166,33 @@ impl BoundPools {
         let outputs = POOL_PORTS + staging.len();
         for (port, input) in self.ports[POOL_PORTS..outputs].iter_mut().zip(staging) {
             if input.source.active(refresh) {
-                port.write_bytes(0, input.tensor.try_as_host_bytes()?)
-                    .with_context(|| format!("upload paged input {}", input.name))?;
+                let bytes = input.tensor.try_as_host_bytes()?;
+                let mut upload = |span: std::ops::Range<usize>| {
+                    port.write_bytes(span.start, &bytes[span])
+                        .with_context(|| format!("upload paged input {}", input.name))
+                };
+                if input.changes.is_empty() {
+                    upload(0..bytes.len())?;
+                    continue;
+                }
+                let stride = bytes.len() / input.changes.len();
+                let mut pending = 0..0;
+                for (i, span) in input.changes.iter().enumerate() {
+                    if span.is_empty() {
+                        continue;
+                    }
+                    let start = i * stride + span.start;
+                    if pending.end != start {
+                        if !pending.is_empty() {
+                            upload(pending.clone())?;
+                        }
+                        pending.start = start;
+                    }
+                    pending.end = i * stride + span.end;
+                }
+                if !pending.is_empty() {
+                    upload(pending)?;
+                }
             }
         }
         // Only an explicit pre-submit decline can fall back. A failed launch

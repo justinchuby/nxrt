@@ -112,6 +112,9 @@ pub(super) struct Staged {
     pub(super) source: Operand,
     pub(super) name: String,
     pub(super) tensor: Tensor,
+    // Empty for full uploads. Otherwise one local byte span per
+    // batch member and mask head, including empty spans for clean heads.
+    pub(super) changes: Vec<Range<usize>>,
 }
 
 impl Staged {
@@ -120,7 +123,9 @@ impl Staged {
         rows: &[BoundKvRows<'_>],
         ranges: &[Range<usize>],
         base: usize,
+        compare_masks: bool,
     ) -> Result<()> {
+        self.changes.clear();
         let bytes = self.tensor.unique_host_bytes_mut()?;
         match self.source {
             Operand::Lengths { index, .. } => {
@@ -210,6 +215,11 @@ impl Staged {
                 ..
             } => {
                 let row_bytes = bytes.len() / rows.len();
+                let tracked = compare_masks && !matches!(stage, MaskStage::Repeated);
+                if tracked {
+                    self.changes.resize(rows.len() * heads, 0..0);
+                }
+                let mut changes = self.changes.chunks_exact_mut(heads);
                 for ((dst, row), range) in bytes.chunks_exact_mut(row_bytes).zip(rows).zip(ranges) {
                     let mut query = row.queries()[base + index];
                     let align_in_graph = match stage {
@@ -238,7 +248,15 @@ impl Staged {
                         query.options.visibility = Default::default();
                         query.valid_keys = range.end;
                     }
-                    fill_mask(dst, heads, mask_rows, range, row.read_len(), query)?;
+                    fill_mask(
+                        dst,
+                        heads,
+                        mask_rows,
+                        range,
+                        row.read_len(),
+                        query,
+                        changes.next().unwrap_or_default(),
+                    )?;
                 }
             }
         }
@@ -420,6 +438,7 @@ impl PagedKvStore {
                     .zip(&ports.shapes[POOL_PORTS..])
                     .map(|(&source, (name, dtype, shape))| {
                         Ok(Staged {
+                            changes: Vec::new(),
                             source,
                             name: name.clone(),
                             tensor: host.zeros(*dtype, shape.clone())?,
@@ -776,9 +795,13 @@ impl RowReader {
             } else {
                 Refresh::Reader
             };
+            // Staging doubles as the mirror of completed mask uploads.
+            // An interrupted fill or partial upload invalidates that proof.
+            let compare_masks = self.initialized && matches!(program, Reader::Bindings(_));
+            self.initialized = false;
             for port in &mut self.staging {
                 if port.source.active(refresh) {
-                    port.fill(rows, ranges, base)?;
+                    port.fill(rows, ranges, base, compare_masks)?;
                 }
             }
             let result;

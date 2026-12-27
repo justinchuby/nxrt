@@ -594,14 +594,14 @@ fn padded_chunks(
         keep[k] = 1;
     }
     let q = vec![0.; queries * 4];
-    for swap in 0..2 {
+    for (iteration, swap) in [0, 1, 1].into_iter().enumerate() {
         let feeds = KvRowInputs {
             rows: &[("q", &q)],
             masks: &[("keep", KvRowMask::Boolean([1, 2, 1, n], &keep))],
         };
         let (batch_outputs, writes) = reader.read(&[(pin, feeds)])?;
         let result = batch_outputs.contexts;
-        assert_eq!(writes.pages, if swap == 0 { pages } else { 0 });
+        assert_eq!(writes.pages, if iteration == 0 { pages } else { 0 });
         assert_eq!(result[0][0].len(), queries * 4);
         for (i, v) in result[0][0].chunks_exact(2).enumerate() {
             let head = (i / queries) ^ swap;
@@ -609,14 +609,75 @@ fn padded_chunks(
             let want = [[1., 9.], [0., 17.]][head][usize::from(last)];
             assert_eq!(v, [want, -want], "head {head}, query {i}, bind {swap}");
         }
-        keep.rotate_left(n);
+        if iteration == 0 {
+            keep.rotate_left(n);
+        }
     }
     let stats = reader
         .binding_transfers()
         .collect::<std::collections::HashMap<_, _>>();
-    assert_eq!(stats["bounds"].host_upload_bytes, (2 * bounds) as u64);
-    assert_eq!(stats["padding"].host_upload_bytes, (2 * padding) as u64);
+    assert_eq!(stats["bounds"].host_upload_bytes, (3 * bounds) as u64);
+    // Per head only keys n-9 through n-6 need refreshing. The final
+    // identical read must not write the padding binding again.
+    assert_eq!(stats["padding"].host_upload_bytes, (padding + 8) as u64);
+    assert_eq!(stats["padding"].host_upload_calls, 3);
     assert!(!stats.contains_key("mask"));
+    Ok(())
+}
+
+#[test]
+fn partial_mask_upload_requires_full_rebind() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    append(&cpu, &head, 1.)?;
+    let pin = append(&cpu, &head, 3.)?;
+    let version = head.version()?;
+    let armed = Arc::new(AtomicBool::new(false));
+    let ep = super::super::super::negotiation::fail_upload_after_copy(armed.clone(), Some(4))?;
+    let mut reader = store.compile_bound_rows(
+        ReplicaLayout {
+            blocks: 1,
+            blocks_per_sequence: 1,
+            batch: 1,
+            queries: 1,
+        },
+        bank(Score::Bias, None, &[KvVisibility::default()])?,
+        InferenceSession::builder().execution_provider(ep),
+        1024,
+        false,
+    )?;
+    let mut read = |bias: &[f32]| {
+        let feeds = KvRowInputs {
+            rows: &[("q", &[0.; 4][..])],
+            masks: &[("bias", KvRowMask::Additive([1, 2, 1, 2], bias))],
+        };
+        reader.read(&[(pin.get(), feeds)])
+    };
+    let both = [0.; 4];
+    assert_eq!(read(&both)?.0.contexts[0][0], [2., -2., 2., -2.]);
+    // Fail after updating head zero at byte 4. Head one still has
+    // its old bias even though the Host mirror holds both new rows.
+    let split = [0., f32::NEG_INFINITY, f32::NEG_INFINITY, 0.];
+    armed.store(true, Ordering::Relaxed);
+    let err = read(&split).expect_err("partial mask upload");
+    assert!(
+        format!("{err:#}").contains("injected failure after ranged upload"),
+        "{err:#}"
+    );
+    let (retry, writes) = read(&split)?;
+    assert_eq!(writes.pages, 0);
+    assert_eq!(retry.contexts[0][0], [1., -1., 3., -3.]);
+    for _ in 0..2 {
+        assert_eq!(read(&both)?.0.contexts[0][0], [2., -2., 2., -2.]);
+    }
+    assert_eq!(head.version()?, version);
+    let stats = reader
+        .binding_transfers()
+        .collect::<std::collections::HashMap<_, _>>();
+    // Two full uploads and two separate FP32 edits on the next change.
+    assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 16 * 4 + 8);
+    assert_eq!(stats["mask"].host_upload_calls, 4);
     Ok(())
 }
 
@@ -831,7 +892,7 @@ fn exercise_mixed(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resul
             let stats = reader
                 .binding_transfers()
                 .collect::<std::collections::HashMap<_, _>>();
-            assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 32);
+            assert_eq!(stats["mask"].host_upload_bytes, 2 * 32);
             assert!(!stats.contains_key("mask1"));
             for (name, output, n) in [("q", "context", 1), ("q1", "context1", 4)] {
                 assert_eq!(stats[name].host_upload_bytes, 2 * 2 * 2 * n * 2 * 4);
