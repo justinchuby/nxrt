@@ -134,23 +134,95 @@ struct ReplicaAllocator {
     shared: Option<(Arc<PluginSharedTensorAllocator>, ProcessorAllocationScope)>,
 }
 
+struct Payload {
+    dtype: DataType,
+    shape: Vec<usize>,
+    bytes: usize,
+}
+
+impl Payload {
+    fn new(dtype: DataType, shape: Vec<usize>) -> Result<Self> {
+        let bytes = nxrt_ir::checked_expected_bytes(dtype, &shape)
+            .filter(|&bytes| bytes > 0 && bytes <= isize::MAX as usize)
+            .with_context(|| format!("invalid paged replica {dtype:?} shape {shape:?}, reduce capacity or check layer geometry"))?;
+        Ok(Self {
+            dtype,
+            shape,
+            bytes,
+        })
+    }
+
+    fn table(batch: usize, width: usize) -> Result<Self> {
+        Self::new(DataType::Int32, vec![batch, width])
+    }
+}
+
+struct ReplicaPlan {
+    layers: Vec<[Payload; 2]>,
+    indices: [Payload; 4],
+    bytes: usize,
+}
+
+struct ReplicaAdmission<'a> {
+    host: &'a HostTensorAllocator,
+    shared: Option<(
+        &'a Arc<PluginSharedTensorAllocator>,
+        crate::ProcessorExternalAdmission,
+    )>,
+}
+
 impl ReplicaAllocator {
-    fn zeros(&self, dtype: DataType, shape: Vec<usize>) -> Result<Tensor> {
-        let Some((shared, scope)) = &self.shared else {
+    // A shared replica must fit as a whole before even the first slab
+    // reaches the plugin. Each backing then retains its own exact share.
+    fn admit(&self, bytes: usize) -> Result<ReplicaAdmission<'_>> {
+        let shared = match &self.shared {
+            None => None,
+            Some((plugin, scope)) => {
+                let grant = scope
+                    .reserve_external(bytes.try_into()?, ProcessorAllocationRole::SemanticState)
+                    .with_context(|| format!(
+                        "reserve {bytes} bytes for shared paged replica before allocation, reduce capacity or increase the state budget"
+                    ))?;
+                Some((plugin, grant))
+            }
+        };
+        Ok(ReplicaAdmission {
+            host: &self.host,
+            shared,
+        })
+    }
+
+    fn admit_table(
+        &self,
+        batch: usize,
+        width: usize,
+    ) -> Result<impl FnOnce() -> Result<Tensor> + '_> {
+        let table = Payload::table(batch, width)?;
+        let mut admission = self.admit(table.bytes)?;
+        Ok(move || admission.zeros(table))
+    }
+}
+
+impl ReplicaAdmission<'_> {
+    fn zeros(&mut self, payload: Payload) -> Result<Tensor> {
+        let Payload {
+            dtype,
+            shape,
+            bytes,
+        } = payload;
+        let Some((shared, grant)) = &mut self.shared else {
             return Ok(self.host.zeros(dtype, shape)?);
         };
-        let bytes = nxrt_ir::checked_expected_bytes(dtype, &shape)
-            .context("shared replica shape overflow")?;
-        let funding =
-            scope.reserve_external(bytes.try_into()?, ProcessorAllocationRole::SemanticState)?;
-        let buffer = shared.allocate(dtype, &shape)?;
+        let funding = grant.split_off(bytes.try_into()?)?;
+        let buffer = shared.allocate(dtype, &shape).with_context(|| format!(
+            "allocate {bytes} bytes for shared replica {dtype:?} {shape:?}, check plugin capacity or request Host storage"
+        ))?;
         ensure!(
             buffer.byte_len() == bytes,
             "shared replica allocation size differs from {bytes} bytes, check plugin allocator"
         );
-        // SAFETY: the allocator certifies Host access. We own a fresh,
-        // exclusive buffer, initialize it completely and transfer both
-        // its owner and funding to a Tensor before exposing any view.
+        // SAFETY: the plugin certifies Host access. We exclusively own
+        // the fresh allocation until the initialized tensor takes it.
         unsafe {
             std::ptr::write_bytes(buffer.address().as_ptr().cast::<u8>(), 0, bytes);
             Ok(self
@@ -213,48 +285,76 @@ impl PagedKvStore {
         )
     }
 
-    fn make_replica(
-        &self,
-        layout: ReplicaLayout,
-        allocator: ReplicaAllocator,
-    ) -> Result<PagedReplica> {
-        let (size, layers) = {
-            let loan = self.read()?;
-            let table = &loan.cache().page_table;
-            (table.page_size, table.layer_configs.clone())
-        };
+    /// Price all FP32 pools and INT32 indices before allocating any backing.
+    /// Excludes workspace, allocator overhead and additional sibling tables.
+    /// This estimate does not reserve capacity.
+    pub fn replica_payload_bytes(&self, layout: ReplicaLayout) -> Result<usize> {
+        Ok(self.replica_plan(layout)?.bytes)
+    }
+
+    fn replica_plan(&self, layout: ReplicaLayout) -> Result<ReplicaPlan> {
+        let loan = self.read()?;
+        let table = &loan.cache().page_table;
+        let size = table.page_size;
+        layout.validate(size)?;
         let ReplicaLayout {
             blocks,
             batch,
             blocks_per_sequence: width,
             queries,
         } = layout;
-        layout.validate(size)?;
-        let mut payload_bytes = 0usize;
-        let mut tensor = |dtype, shape: Vec<usize>| -> Result<_> {
-            payload_bytes = nxrt_ir::checked_expected_bytes(dtype, &shape)
-                .and_then(|n| payload_bytes.checked_add(n))
-                .context("replica payload overflow, reduce the page or batch capacity")?;
-            allocator.zeros(dtype, shape).context(
-                "allocate paged replica, check the shared storage contract and available budget",
-            )
-        };
-        let mut buffers = Vec::new();
-        for layer in layers {
-            let mut pool = |width| {
-                tensor(
+        let mut layers = Vec::with_capacity(table.layer_configs.len());
+        for layer in &table.layer_configs {
+            let pool = |width| {
+                Payload::new(
                     DataType::Float32,
                     vec![blocks, size, layer.num_kv_heads, width],
                 )
             };
-            buffers.push([pool(layer.key_width)?, pool(layer.value_width)?]);
+            layers.push([pool(layer.key_width)?, pool(layer.value_width)?]);
         }
         let indices = [
-            tensor(DataType::Int32, vec![batch, width])?,
-            tensor(DataType::Int32, vec![queries])?,
-            tensor(DataType::Int32, vec![batch])?,
-            tensor(DataType::Int32, vec![batch + 1])?,
+            Payload::table(batch, width)?,
+            Payload::new(DataType::Int32, vec![queries])?,
+            Payload::new(DataType::Int32, vec![batch])?,
+            Payload::new(DataType::Int32, vec![batch + 1])?,
         ];
+        let bytes = layers
+            .iter()
+            .flatten()
+            .chain(&indices)
+            .try_fold(0usize, |sum, payload| sum.checked_add(payload.bytes))
+            .context("replica payload overflow, reduce the page or batch capacity")?;
+        Ok(ReplicaPlan {
+            layers,
+            indices,
+            bytes,
+        })
+    }
+
+    fn make_replica(
+        &self,
+        layout: ReplicaLayout,
+        allocator: ReplicaAllocator,
+    ) -> Result<PagedReplica> {
+        let ReplicaPlan {
+            layers,
+            indices,
+            bytes,
+        } = self.replica_plan(layout)?;
+        let mut admitted = allocator.admit(bytes)?;
+        let mut buffers = Vec::with_capacity(layers.len());
+        for [key, value] in layers {
+            buffers.push([admitted.zeros(key)?, admitted.zeros(value)?]);
+        }
+        let [table, slots, past, cumulative] = indices;
+        let indices = [
+            admitted.zeros(table)?,
+            admitted.zeros(slots)?,
+            admitted.zeros(past)?,
+            admitted.zeros(cumulative)?,
+        ];
+        drop(admitted);
         Ok(PagedReplica {
             allocator,
             store: Arc::downgrade(&self.0),
@@ -263,8 +363,8 @@ impl PagedKvStore {
             indices,
             // Both tensor allocators zero the entire pool before the first bind.
             placement: Placement::default(),
-            resident: Some(vec![None; blocks]),
-            payload_bytes,
+            resident: Some(vec![None; layout.blocks]),
+            payload_bytes: bytes,
         })
     }
 }
