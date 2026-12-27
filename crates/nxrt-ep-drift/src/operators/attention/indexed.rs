@@ -221,7 +221,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     // Only the streaming shader can admit a logical score matrix larger
     // than a Drift tensor. Every actual port, including masks, passed shape().
     let attention = spec.geometry(&inputs).or_else(|| {
-        if !subgroup || !spec.external_cache {
+        if !subgroup {
             return None;
         }
         let a = spec.geometry_with_options(&inputs, false)?;
@@ -734,6 +734,18 @@ mod tests {
             Fuse { subgroup }.run(&mut g, &PassContext::new()).unwrap();
             g.validate().unwrap();
             assert_eq!(g.num_nodes() == 1, fused);
+        }
+    }
+
+    #[test]
+    fn fixed_bank_can_skip_an_oversized_score_row_set_only_with_subgroups() {
+        // One query per head, 2 * 8192 * 196608 logical scores and no
+        // lengths input. Each actual tensor fits the backend independently.
+        for subgroup in [false, true] {
+            let mut g = with_depth(1, 8192, 65536, 4);
+            Fuse { subgroup }.run(&mut g, &PassContext::new()).unwrap();
+            g.validate().unwrap();
+            assert_eq!(g.num_nodes() == 1, subgroup);
         }
     }
 

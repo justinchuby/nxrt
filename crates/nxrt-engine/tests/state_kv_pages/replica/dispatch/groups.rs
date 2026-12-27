@@ -224,15 +224,14 @@ pub(super) fn long_bank(
 ) -> anyhow::Result<()> {
     let n = pin.rows();
     assert_eq!(n, 32768);
-    let queries = 18;
-    let q = [("q", &[0.; 18 * 2 * 2][..])];
-    let layout = ReplicaLayout {
-        blocks: n / 16,
-        blocks_per_sequence: n / 16,
-        queries,
-        batch: 1,
-    };
-    for local in [false, true] {
+    for (queries, local) in [(1, false), (18, false), (18, true)] {
+        let q = [("q", &[0.; 18 * 2 * 2][..queries * 4])];
+        let layout = ReplicaLayout {
+            blocks: n / 16,
+            blocks_per_sequence: n / 16,
+            queries,
+            batch: 1,
+        };
         let rule = KvVisibility {
             causal: local,
             left: local.then_some(0),
@@ -241,7 +240,10 @@ pub(super) fn long_bank(
         // Even a zero-left window needs up to three pages when the
         // earliest of 18 queries falls on the last key of its page.
         let pages = if local { 3 } else { n / 16 };
-        let budget = pages * (16 * 16 + 4 + 16) + 8 + queries * 2 * 2 * 4 * 2;
+        // One complete mask row already hides every unused key. A
+        // multi-query bank also needs live lengths for row alignment.
+        let length_bytes = if queries == 1 { 0 } else { 8 };
+        let budget = pages * (16 * 16 + 4 + 16) + length_bytes + queries * 2 * 2 * 4 * 2;
         let compile = |limit| {
             store.compile_bound_rows(
                 layout,
@@ -285,7 +287,11 @@ pub(super) fn long_bank(
             .binding_transfers()
             .collect::<std::collections::HashMap<_, _>>();
         assert_eq!(stats["mask"].host_upload_bytes, (pages * 16) as u64);
-        assert_eq!(stats["lengths"].host_upload_bytes, 8);
+        if length_bytes == 0 {
+            assert!(!stats.contains_key("lengths"));
+        } else {
+            assert_eq!(stats["lengths"].host_upload_bytes, 8);
+        }
         assert_eq!(stats["blocks"].host_upload_bytes, (pages * 4) as u64);
     }
     Ok(())

@@ -3219,11 +3219,11 @@ pub(super) fn compile_with_pages(
                 .map(|t| (p, t))
         })
         .transpose()?;
-    if let (Some((pages, blocks)), Some(lengths)) = (table, lengths)
+    if let Some((pages, blocks)) = table
         && builder.supports_subgroup()
         && stream::eligible(d)
     {
-        let output = stream::emit(&mut builder, d, pages, [q, k, v, lengths, blocks], mask)?;
+        let output = stream::emit(&mut builder, d, pages, [q, k, v, blocks], lengths, mask)?;
         return builder.finish(&[output]);
     }
     // Recheck at preparation in case a private rewrite is presented to a

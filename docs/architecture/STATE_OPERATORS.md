@@ -3428,10 +3428,19 @@ shader input is 4,096 bytes per row. The engine binding remains byte
 addressed.
 
 On a backend with 32-lane subgroups, Drift can stream an indexed FP32
-row with live lengths, multiple queries, at least 512 logical key slots
-and key and value widths up to 128 each. One subgroup owns a query and
-head. It scans 32 keys at a time to compute the row maximum and normalizer.
-A second pass recomputes weights and reads V only for nonzero probability.
+row with at least 512 logical key slots and key and value widths up to
+128 each. With live lengths the final query aligns with the final valid
+key. A fixed bank with one query uses the ONNX top-left causal origin,
+even if many keys are present.
+
+One workgroup owns a query and head. Multi-row reads use one subgroup
+per workgroup. For a single query, up to eight subgroups share a row
+as device thread and local storage limits permit. Each visits interleaved
+32-key tiles. They rescale their partial sums to the same row maximum
+before reading any V. Empty stripes still participate in both barriers.
+The largest configuration uses 3,648 bytes of threadgroup memory regardless
+of history length. A second pass recomputes weights, reads V only for
+nonzero probability and merges the partial contexts in subgroup order.
 This trades a second K read for eliminating the two dense intermediate
 matrices. In particular, a NaN in V cannot poison a row after its weight
 has rounded to zero. Caller-supplied biases retain their declared shape.

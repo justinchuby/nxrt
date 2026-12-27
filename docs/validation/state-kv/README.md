@@ -875,6 +875,46 @@ Run it with partition compilation both on and off. With compilation on,
 the full reader emitted one node. The 48-key local view retained the
 three-stage fallback. Both preserve the version and exact binding limits.
 
+#### Single query over paged KV
+
+Compare the same [indexed Attention tests](../../../crates/nxrt-ep-drift/src/operators/attention/indexed/stream_tests.rs)
+with the three-stage implementation at `2f2f28829` and the workgroup
+reduction. Both arms use a packed short Boolean mask, causal visibility,
+softcap and live lengths. Each output is checked against FP64 within
+`3e-4`. Each case also rebinds lengths with one empty history.
+
+The first fixture maps two sequences onto five repeated pages. The second
+uses **1,024 distinct pages** in permuted order with two long histories
+(8,192 and 8,181 keys) and all 128 features active. Both use four Q heads
+and two KV heads. The second fixture has 32 MiB of FP32 K/V inputs.
+
+|Fixture and timer|Three stages, ms|Streaming, ms|Three stages, live B|Streaming, live B|
+|---|---:|---:|---:|---:|
+|Repeated 32K, second GPU interval|10.817 (10.714–14.082)|1.002 (0.813–1.862)|2,138,112|72,720|
+|Repeated 8K, second GPU interval|2.700 (2.601–2.724)|0.272 (0.239–0.505)|565,248|66,576|
+|Repeated 4,112, window 37, second GPU interval|0.994 (0.944–1.098)|0.042 (0.041–0.059)|306,192|67,648|
+|Distinct 8K, synchronous Host call|4.766 (4.754–4.780)|2.231 (1.994–2.349)|33,822,736|33,564,688|
+
+These are medians and ranges across six processes per arm on Apple M5
+Ultra, macOS 27.2.1. The repeated-page timing varied across runs.
+An earlier six-pair 32K run measured 10.823 ms and 1.876 ms respectively. The buffer plan counts live backend buffers, including
+inputs. It excludes process RSS and threadgroup memory. Both arms submit
+once. Streaming removes two dense matrices and reads K twice. The 32K
+case still binds 87,048 input bytes. In the distinct-page case, inputs
+dominate memory. These timers do not measure full-model token throughput.
+
+Use the same backend and host lock as above. Build the two Bazel test
+binaries with identical `stream_tests.rs`. Run each exact test in ABBA
+order four times in fresh processes and discard the first quartet. For
+`metal_single_query_long_history` use the second `gpu_ms` per shape with
+`NXRT_DRIFT_METAL_TIMING=1`. For `metal_single_query_disjoint_pages` unset
+both Metal timing variables. Take `median_ns` across 11 synchronous calls
+after the first. This includes view setup, dispatch and returning a Host
+result. A separate trace supplies the buffer plan. Compilation, input
+creation and result checks are outside both timers. The engine's
+`metal_reads_committed_32k_bank` also verifies one query on a real 32K
+bank without a length input, including the exact binding budget.
+
 ## Streaming convolution across sessions
 
 [The fixture](../../../crates/nxrt-mobius/src/state/tests/conformance/stream.rs)
