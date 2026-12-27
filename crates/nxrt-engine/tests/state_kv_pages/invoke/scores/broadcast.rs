@@ -20,6 +20,20 @@ fn select(g: &mut GraphBuilder, mask: Value) -> anyhow::Result<Value> {
 }
 
 #[test]
+fn scalar_selection_and_expansion_borrow_the_original_value() -> anyhow::Result<()> {
+    let selected = with_mask(DataType::Bool, 2, None, 0, select)?;
+    check_broadcast(selected, DataType::Bool, 0)?;
+    for dtype in [DataType::Bool, DataType::Float32] {
+        let expanded = with_mask(dtype, 2, None, 0, |g, mask| {
+            Ok(g.ops()
+                .onnx("Expand", &[(&mask).into(), Input::Ints(&[1, 2, 2, 4])], &[])?)
+        })?;
+        check_broadcast(expanded, dtype, 0)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn private_broadcasts_read_only_the_original_score_row() -> anyhow::Result<()> {
     use nxrt_ir::state::{KvScoreKind, NativeKvInput, NativeStateGraph};
     for dtype in [DataType::Float32, DataType::Bool, DataType::Int64] {

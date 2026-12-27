@@ -93,7 +93,7 @@ impl Group {
                     }
                     (dtype @ (DataType::Bool | DataType::Float32), dims) => {
                         let axes = kv_mask_axes(dims, 1).ok_or_else(|| rejected(format!(
-                            "score {name:?} needs one to four axes ending in key length, got {dims:?}"
+                            "score {name:?} needs a scalar or one to four axes ending in key length, got {dims:?}"
                         )))?;
                         if dtype == DataType::Bool {
                             KvRowMask::Boolean(axes, t.try_as_host_bytes()?)

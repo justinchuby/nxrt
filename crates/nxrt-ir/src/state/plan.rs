@@ -25,6 +25,9 @@ pub struct KvPlan {
 
 #[derive(Debug, Clone)]
 struct Port {
+    // Graph bindings and score semantics use the declared rank. Row
+    // kernels use canonical axes, which cannot distinguish [] from [1].
+    rank: usize,
     shape: [Dim; 4],
     source: Source,
 }
@@ -34,9 +37,6 @@ enum Source {
     Feed {
         name: String,
         dtype: DataType,
-        // Graph calls bind the original rank. Row calls already have
-        // canonical axes and must prove the implied singleton dimensions.
-        rank: usize,
     },
     Projected {
         proof: projection::Projection,
@@ -199,6 +199,12 @@ impl KvPlan {
         Some(self.ports.get(&id)?.shape)
     }
 
+    /// Only a scalar can omit the key axis without an explicit Expand.
+    /// This also covers a scalar Where with scalar alternatives.
+    pub(super) fn scalar_score(&self, id: ValueId) -> bool {
+        self.ports[&id].rank == 0
+    }
+
     pub(super) fn score_rule(&self, id: ValueId) -> Option<projection::ScoreRule> {
         match self.ports.get(&id)?.source {
             Source::ScoreRule(rule) => Some(rule),
@@ -277,7 +283,7 @@ impl KvPlan {
                     term: projection::ScoreTerm::Broadcast(..), ..
                 }), dims) => {
                     kv_mask_axes(dims, Dim::Static(1)).ok_or_else(|| error(format!(
-                        "KVAttention mask {id:?} has shape {dims:?}, supply one to four axes ending in the exact key length"
+                        "KVAttention mask {id:?} has shape {dims:?}, supply a scalar or one to four axes ending in the exact key length"
                     )))?
                 }
                 (_, &[b, h, u, d]) => [b, h, u, d],
@@ -293,7 +299,7 @@ impl KvPlan {
                         .name
                         .clone()
                         .ok_or_else(|| error(format!("unnamed operand {id:?}")))?;
-                    Source::Feed { name, dtype, rank: declared.len() }
+                    Source::Feed { name, dtype }
                 }
                 (Role::Coordinates(info), false) => Source::Coordinates(info),
                 (Role::ScoreRule(rule), false) => Source::ScoreRule(rule),
@@ -326,7 +332,14 @@ impl KvPlan {
                     )));
                 }
             };
-            ports.insert(id, Port { shape, source });
+            ports.insert(
+                id,
+                Port {
+                    shape,
+                    source,
+                    rank: declared.len(),
+                },
+            );
             Ok(())
         };
         for &op in &ops {
@@ -638,11 +651,11 @@ impl KvPlan {
             let mut shape = p.shape.map(Dim::as_static);
             if bound {
                 let (name, dtype, declared): (&str, _, &[Dim]) = match &p.source {
-                    Source::Feed { name, dtype, rank } => {
+                    Source::Feed { name, dtype } => {
                         let declared = if matches!(boundary, Boundary::Rows) {
                             p.shape.as_slice()
                         } else {
-                            &p.shape[4 - rank..]
+                            &p.shape[4 - p.rank..]
                         };
                         (name, *dtype, declared)
                     }
@@ -921,9 +934,10 @@ impl KvPlan {
                         projection::ScoreTerm::Broadcast(_, target) => Some(target),
                         _ => None,
                     });
+                    let scalar = mask.is_some_and(|id| self.scalar_score(id));
                     for id in keep.into_iter().chain(mask) {
-                        // Plain masks require exact key coverage. Only an
-                        // explicit expansion can repeat the last source axis.
+                        // A scalar has no key axis. Repeating an existing
+                        // key axis still requires an explicit expansion.
                         let supplied = if keep.is_some() && Some(id) == mask {
                             self.ports[&id].shape.map(|dim| match dim {
                                 Dim::Static(n) => Some(n),
@@ -946,7 +960,8 @@ impl KvPlan {
                         } else {
                             false
                         };
-                        let repeat = Some(id) == keep && target.is_some_and(|t| t.repeats_keys());
+                        let repeat = scalar
+                            || (Some(id) == keep && target.is_some_and(|t| t.repeats_keys()));
                         if !grid {
                             for (i, axis) in expected.iter_mut().enumerate() {
                                 if (i != 3 || repeat) && supplied[i] == Some(1) {
@@ -978,7 +993,9 @@ impl KvPlan {
                                 || mask.iter().any(|&x| x > 1)
                             {
                                 return Err(error(format!(
-                                    "KVAttention mask {name:?} ({id:?}) requires Boolean [B or 1,Hq or 1,U or 1,L] with L={width}, got {} bytes. Supply only 0 or 1",
+                                    "KVAttention mask {name:?} ({id:?}) requires Boolean data for shape {:?} with L={width}, got {} bytes. Supply only 0 or 1",
+                                    &expected.map(Option::unwrap_or_default)
+                                        [4 - self.ports[&id].rank..],
                                     mask.len()
                                 )));
                             }

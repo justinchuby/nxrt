@@ -38,11 +38,11 @@ pub use rows::{
     KvScoreKind, KvTensorStage,
 };
 
-/// Align a non-scalar score operand to [batch, head, query, key].
-/// Only leading axes can be omitted. The last axis always indexes the
-/// complete logical key range, even when the reader has a local window.
+/// Align a score operand to [batch, head, query, key]. A scalar stores
+/// one value for the whole grid. Keep the authored rank separately since
+/// a vector with one key does not authorize implicit key broadcasting.
 pub fn kv_mask_axes<T: Clone>(shape: &[T], one: T) -> Option<[T; 4]> {
-    if !(1..=4).contains(&shape.len()) {
+    if shape.len() > 4 {
         return None;
     }
     let mut axes = std::array::from_fn(|_| one.clone());

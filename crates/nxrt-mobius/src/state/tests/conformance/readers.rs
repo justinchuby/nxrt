@@ -3,7 +3,7 @@ use nxrt_ir::state::KvVisibility;
 
 #[test]
 fn fixed_prefix_slices_one_bank_with_independent_score_operands() -> Result<()> {
-    for rank in 2..=4 {
+    for rank in [0, 2, 3, 4] {
         check_fixed_prefix(rank)?;
     }
     Ok(())
@@ -95,14 +95,14 @@ fn check_fixed_prefix(rank: usize) -> Result<()> {
     }
     let mut bounded = full.clone();
     lower_fixed_attention_prefix(&mut bounded, 8).unwrap();
-    // K, V, the shared key mask, and a distinct per-query score bias.
+    // Slice K, V and the shared key mask. A scalar bias has no key axis.
     assert_eq!(
         bounded
             .nodes()
             .values()
             .filter(|n| n.op_type == "Slice")
             .count(),
-        4
+        3 + usize::from(rank != 0)
     );
     let run = |graph| {
         let bank = [1, 1, 8, 1];
@@ -126,7 +126,13 @@ fn check_fixed_prefix(rank: usize) -> Result<()> {
                     &Tensor::from_raw(DataType::Bool, vec![1, 8], &[1, 0, 1, 1, 1, 1, 1, 1])
                         .unwrap(),
                 ),
-                ("bias", &float(&[1, 1, 2, 8][4 - rank..], &scores)),
+                (
+                    "bias",
+                    &float(
+                        &[1, 1, 2, 8][4 - rank..],
+                        if rank == 0 { &scores[..1] } else { &scores },
+                    ),
+                ),
             ])
             .unwrap()
             .into_iter()
@@ -138,7 +144,7 @@ fn check_fixed_prefix(rank: usize) -> Result<()> {
     assert_eq!(actual[0], [3., 4.]);
     assert_eq!(actual[1], [2., 4.]);
     assert_eq!(actual[2], [2., 6.]);
-    assert_eq!(actual[3], [0., 5.]);
+    assert_eq!(actual[3], [0., if rank == 0 { 0. } else { 5. }]);
     assert_eq!(actual[5], [2., 4., 6., 99., 99., 99., 99., 99.]);
     Ok(())
 }
@@ -246,7 +252,7 @@ fn indexed(circular: bool, rank: usize) -> Result<Vec<Vec<f32>>> {
             .values()
             .filter(|n| n.op_type == "Gather")
             .count(),
-        usize::from(circular)
+        usize::from(circular && rank != 0)
     );
     assert!(!graph.nodes().values().any(|n| n.op_type == "Expand"));
     for rotate in gather {
@@ -274,7 +280,11 @@ fn indexed(circular: bool, rank: usize) -> Result<Vec<Vec<f32>>> {
                 "bias",
                 &float(
                     &[1, 2, 1, 4][4 - rank..],
-                    &[0., 0., 0., 0., 0., 1., f32::NEG_INFINITY, 0.],
+                    if rank == 0 {
+                        &[0.5]
+                    } else {
+                        &[0., 0., 0., 0., 0., 1., f32::NEG_INFINITY, 0.]
+                    },
                 ),
             ),
             (
@@ -301,6 +311,13 @@ fn indexed_readers_keep_logical_bias_windows_and_padding_across_wrap() -> Result
     let c = pair(3., 4., 0.);
     let biased = pair(1., 2., 1.);
     for circular in [false, true] {
+        let scalar = indexed(circular, 0)?;
+        for (got, want) in scalar[0].iter().zip([a, b, a, b, b, c, b, c]) {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "circular={circular} got {got}, expected {want}"
+            );
+        }
         let actual = indexed(circular, 4)?;
         assert_eq!(actual, indexed(circular, 3)?);
         for (got, want) in actual.iter().zip([
