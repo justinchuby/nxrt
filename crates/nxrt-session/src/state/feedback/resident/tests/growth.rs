@@ -613,6 +613,12 @@ fn cuda_growth_across_static_profiles() {
     let target = build_plan(cuda_plugin(), &group, &spec, 4);
     let head = start(&source, &spec);
     let old = head.pin().unwrap();
+    let branch = old.fork();
+    let checkpoint = branch
+        .pin()
+        .unwrap()
+        .host_checkpoint(&HostTensorAllocator::standalone(), 36)
+        .unwrap();
     drop(source);
     let seed = initializer();
     let next = target
@@ -626,6 +632,23 @@ fn cuda_growth_across_static_profiles() {
         .unwrap()
         .state;
     check_values(&next, &[3., 13., 14., 15., 1., 23., 24., 25.], 4.);
+    let recovered = target
+        .plan_growth_from_checkpoint(reserve(&branch), &checkpoint, &[change(&seed)])
+        .unwrap()
+        .stage(ResidentTransferLimits {
+            host_staging: 32,
+            ..LIMITS
+        })
+        .unwrap()
+        .warmup(&[], &mut outputs(&target), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+    check_values(
+        &recovered.state,
+        &[3., 13., 14., 15., 1., 23., 24., 25.],
+        4.,
+    );
     check_values(&old, &[1., 91., -1., 92.], 2.);
 }
 
@@ -736,6 +759,181 @@ fn checkpoint_repairs_a_lost_fence_without_replaying_the_committed_step() {
         Err(SessionError::StateConflict(StateConflict::Stale { .. }))
     ));
     assert_eq!(b.bytes(), before);
+}
+
+#[test]
+fn checkpoint_grows_directly_after_a_lost_fence_and_only_commits_the_next_step() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("recover-grow-a", "growth-late-failure", &group, &spec, 2);
+    let (_b, b) = fixture("recover-grow-b", "growth-target", &group, &spec, 4);
+    let host = HostTensorAllocator::standalone();
+    let head = start(&a.plan, &spec);
+    let stale = head.pin().unwrap().host_checkpoint(&host, 36).unwrap();
+    let run = || a.plan.warmup(reserve(&head), &[], &mut a.outputs(), 65536);
+    let first = run().unwrap().publish().unwrap().state;
+    let saved = first.host_checkpoint(&host, 36).unwrap();
+    let error = run().err().unwrap();
+    assert!(
+        error.to_string().contains("fixture replay fence failed"),
+        "{error}"
+    );
+    assert!(first.get().download(&host).is_err());
+    let source_bytes = a.bytes();
+    let seed = initializer();
+    let changes = [change(&seed)];
+    let plan = |ticket| {
+        b.plan
+            .plan_growth_from_checkpoint(ticket, &saved, &changes)
+            .unwrap()
+    };
+    let limits = ResidentTransferLimits {
+        host_staging: 32,
+        device_inputs: 36,
+    };
+    assert!(matches!(
+        b.plan
+            .plan_growth_from_checkpoint(reserve(&head), &stale, &changes),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert!(matches!(
+        b.plan
+            .plan_growth_from_checkpoint(reserve(&first.fork()), &saved, &changes),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    assert!(b.plan.stage_repair(&head, &saved, LIMITS).is_err());
+    assert_eq!(
+        plan(reserve(&head)).cost(),
+        ResidentGrowthCost {
+            shared_bytes: 0,
+            readback_bytes: 0,
+            upload_bytes: 36,
+            peak_staging_bytes: 32,
+        }
+    );
+    for (host_staging, device_inputs) in [(31, 36), (32, 35)] {
+        let error = plan(reserve(&head))
+            .stage(ResidentTransferLimits {
+                host_staging,
+                device_inputs,
+            })
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("32 Host staging bytes and 36 new Device input bytes"),
+            "{error}"
+        );
+    }
+    assert_eq!(b.bytes(), 0);
+
+    let writer = reserve(&head);
+    let receipt = writer.receipt();
+    let pending = plan(writer)
+        .stage(limits)
+        .unwrap()
+        .enqueue(&[], &mut b.outputs(), &mut vec![])
+        .unwrap();
+    assert_eq!(b.bytes(), 36);
+    assert_eq!(head.version().unwrap(), *saved.version());
+    let ready = pending.finish().unwrap();
+    assert_eq!(head.version().unwrap(), *saved.version());
+    let step = ready.publish().unwrap();
+    assert_eq!(step.state.version().epoch(), 2);
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(step.state.version().clone()))
+    );
+    assert_eq!(a.bytes(), source_bytes);
+    assert_eq!(b.bytes(), 36);
+
+    // Same cut and live rows on the Native CPU reference. No padding
+    // from the old profile survives, and the carry advances exactly once.
+    let control = host_profile(&group, &spec, 4)
+        .plan_growth(saved.get(), &changes)
+        .unwrap()
+        .stage(&[], 32)
+        .unwrap()
+        .state;
+    let actual = step.state.get().download(&host).unwrap();
+    for name in ["x", "v"] {
+        assert_eq!(
+            actual.get(name).unwrap().to_vec_f32(),
+            control.get(name).unwrap().to_vec_f32()
+        );
+    }
+    assert_eq!(
+        actual.get("x").unwrap().to_vec_f32(),
+        [7., 15., 16., 17., 5., 25., 26., 27.]
+    );
+    assert_eq!(actual.get("v").unwrap().to_vec_f32(), [8.]);
+}
+
+#[test]
+fn checkpoint_growth_retries_after_target_upload_failure_and_cancelled_dispatch() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("retry-grow-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("retry-grow-b", "growth-upload-failure", &group, &spec, 4);
+    let (_c, c) = fixture("retry-grow-c", "growth-target", &group, &spec, 4);
+    let head = start(&a.plan, &spec);
+    let saved = head
+        .pin()
+        .unwrap()
+        .host_checkpoint(&HostTensorAllocator::standalone(), 36)
+        .unwrap();
+    let source_bytes = a.bytes();
+    let seed = initializer();
+    let changes = [change(&seed)];
+    let writer = reserve(&head);
+    let receipt = writer.receipt();
+    let failure = b
+        .plan
+        .plan_growth_from_checkpoint(writer, &saved, &changes)
+        .unwrap()
+        .stage(LIMITS)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&failure, SessionError::ResidentHandoff {slot, ..} if slot == "x"),
+        "{failure}"
+    );
+    assert!(failure.to_string().contains("quarantined"), "{failure}");
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert_eq!(head.version().unwrap(), *saved.version());
+
+    let baseline = c.live_allocations();
+    let writer = reserve(&head);
+    let cancel = writer.cancellation();
+    let pending = c
+        .plan
+        .plan_growth_from_checkpoint(writer, &saved, &changes)
+        .unwrap()
+        .stage(LIMITS)
+        .unwrap()
+        .enqueue(&[], &mut c.outputs(), &mut vec![])
+        .unwrap();
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    let retry = c
+        .plan
+        .plan_growth_from_checkpoint(reserve(&head), &saved, &changes)
+        .unwrap();
+    drop(saved);
+    assert!(c.live_allocations() > baseline);
+    assert!(matches!(
+        pending.finish(),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    assert_eq!(c.live_allocations(), baseline);
+    let next = retry
+        .stage(LIMITS)
+        .unwrap()
+        .warmup(&[], &mut c.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert_eq!(next.state.version().epoch(), 1);
+    check_values(&next.state, &[3., 13., 14., 15., 1., 23., 24., 25.], 4.);
+    assert_eq!(a.bytes(), source_bytes);
 }
 
 #[test]
