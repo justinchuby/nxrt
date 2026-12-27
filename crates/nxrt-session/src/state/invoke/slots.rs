@@ -24,6 +24,10 @@ pub struct TensorLink<'a> {
 pub struct StateSlots(HashMap<Arc<str>, StateValue>);
 
 impl StateSlots {
+    pub(in crate::state) fn slot_count(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn start(values: &[(&str, StateValue)]) -> Result<StateHandle<Self>> {
         Ok(StateHandle::new(Self::new(values)?))
     }

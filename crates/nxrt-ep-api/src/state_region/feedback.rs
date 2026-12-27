@@ -47,6 +47,13 @@ pub struct FeedbackStorage {
 }
 
 pub trait FixedBundleCompiler: Send + Sync {
+    /// Explicit opt-in to lossless checkpoint transfer. Every accepted
+    /// program must preserve all field bits through read and seed, including
+    /// signed zeros and NaN payloads. Compute precision is independent.
+    fn supports_exact_transfer(&self) -> bool {
+        false
+    }
+
     /// Inspect all ports and operations without compiling, reserving buffers
     /// or touching request state. Decline unsupported precision or layout.
     fn probe(&self, graph: &FixedBundleFeedback, capacity: FeedbackCapacity) -> StateSupport;

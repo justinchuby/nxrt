@@ -113,7 +113,7 @@ ordinary output order and works even when two bundles share a schema.
 Missing, ambiguous, pass-through or intermediate successors, symbolic
 fields and KV guards require a different plan.
 
-Use `FixedBundleProgram::select(&source, providers, capacity)` to request
+Use `FixedBundleProgram::select(&source, providers, capacity, &[])` to request
 resident feedback from in-process Rust providers. The first provider with
 a `fixed_bundle_compiler` triggers a single shared projection. Probe in
 caller order. A decline permits another offer. If none accepts, inspect
@@ -123,7 +123,7 @@ error or a buffer limit violation after acceptance ends the attempt.
 The selected program owns execution resources. The caller owns each
 immutable version and publishes through a separate write ticket. Even
 identical programs on the same provider cannot exchange a snapshot
-implicitly. Read and seed explicitly after checking semantic compatibility.
+implicitly. Use a named checkpoint to move a live writer between programs.
 An asynchronous submission owns its input and output storage until drained.
 Cancellation can revoke publication while a complete forward finishes.
 See the [ANE implementation](../../crates/nxrt-ep-ane/README.md#fixed-feedback-on-iosurfaces).
@@ -168,6 +168,39 @@ For an earlier cut, retain each overwritten fixed value. A row prefix
 cannot restore it. A snapshot limit failure aborts the entire attempt.
 The [Native tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 cover mixed rollback, a moved archive, branch isolation and owner rejection.
+
+### Fixed bundle checkpoints
+
+A program can keep state on device for every step and pay for a Host
+copy only at a chosen recovery point. For example, bind a recurrent
+model's local input `prior` to the same slot and owner as a CPU invocation.
+
+```rust,ignore
+let bindings = [FixedBundleBinding { input: "prior", slot: "pair", owner: &owner }];
+let choice = FixedBundleProgram::select(&source, providers, capacity, &bindings)?;
+if let Some(mut plan) = choice.program {
+    let head = StateHandle::new(plan.seed(&[h, c])?);
+    let cut = head.pin()?.host_checkpoint(&host, limit)?;
+    let cpu_head = cut.take_over_fixed(&head)?;
+    let step = cpu.run(cpu_head.reserve(cut.version())?, &inputs)?;
+    let resumed = plan.take_over_host(&cpu_head, &step.state, limit)?;
+    assert_eq!(resumed.version()?, *step.state.version());
+}
+```
+
+Bind every bundle exactly once. Graph names and port order may change.
+The entire slot set, owner identities and ordered field schemas must
+match. Only providers promising bit-exact reads and uploads qualify.
+Each transfer limit covers the logical field bytes in that direction.
+Budget allocator padding, staging and device banks separately.
+
+Exporting a checkpoint leaves the original writer live. To move directly
+to another program, call `other.take_over_checkpoint(&head, &cut, limit)?`
+in place of the CPU handoff. Both recovery paths can use a saved Host
+copy after device loss, provided it still matches the current version.
+The final handoff rechecks the idle head after upload. Success retires
+the old handle, preserves pinned reads and keeps the same lineage and
+epoch. A failed upload or a competing commit cannot publish stale state.
 
 ### Returning model predictions with state
 

@@ -48,8 +48,8 @@ pub use feedback::{
 pub use nxrt_ir::state::KvBinding;
 mod region;
 pub use region::{
-    FixedBundleProgram, FixedBundleVersion, PendingFixedBundle, StateDecline, StateProgram,
-    StateSelection,
+    FixedBundleBinding, FixedBundleProgram, FixedBundleVersion, PendingFixedBundle, StateDecline,
+    StateProgram, StateSelection,
 };
 mod publication;
 pub use publication::{

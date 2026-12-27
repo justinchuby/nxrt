@@ -87,6 +87,28 @@ impl InvocationSession {
 }
 
 impl SharedStateInput {
+    pub(in crate::state) fn fixed_bundle(owner: BundleOwner, spec: state::BundleSpec) -> Self {
+        Self(Input::Bundle(
+            BundleBinding {
+                owner,
+                spec: Arc::new(spec),
+            },
+            None,
+        ))
+    }
+
+    pub(in crate::state) fn fixed_fields<'a>(&self, value: &'a StateValue) -> Result<&'a [Tensor]> {
+        self.validate(value)?;
+        if let Input::Bundle(..) = &self.0
+            && let Some(fields) = value.dense()
+        {
+            return Ok(fields);
+        }
+        Err(rejected(
+            "fixed feedback requires a dense TensorBundle, materialize the fields first".into(),
+        ))
+    }
+
     pub(super) fn bind(
         port: &InvocationPort,
         owner: StateOwner,

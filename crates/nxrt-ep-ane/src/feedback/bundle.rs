@@ -7,6 +7,12 @@ use nxrt_ir::state::FixedBundleFeedback;
 use std::{any::Any, time::Duration};
 
 impl FixedBundleCompiler for AneExecutionProvider {
+    // Feedback admission excludes converted inputs and restored outputs.
+    // Both Host transfers copy the native field bytes.
+    fn supports_exact_transfer(&self) -> bool {
+        true
+    }
+
     fn probe(&self, fixed: &FixedBundleFeedback, capacity: FeedbackCapacity) -> StateSupport {
         use StateSupport::{Decline, Whole};
         let graph = &fixed.projection.graph;

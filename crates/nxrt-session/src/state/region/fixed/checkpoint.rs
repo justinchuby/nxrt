@@ -1,0 +1,276 @@
+//! A Host checkpoint is a complete named StateSlots cut. Keep the same
+//! version across representation changes and move write authority only
+//! after the last fallible device operation.
+use super::*;
+use crate::{
+    HostTensorAllocator, Tensor,
+    state::{BundleOwner, SharedStateInput, StateHandle, StateSlots, VersionPin},
+};
+use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+use nxrt_ir::{DataType, as_static_shape, checked_expected_bytes, compute_contiguous_strides};
+use std::collections::{HashMap, HashSet};
+
+/// Bind a local opaque input to a logical slot. Sharing requires the same
+/// slot, owner and ordered schema. Local graph names and port order can vary.
+#[derive(Clone, Copy)]
+pub struct FixedBundleBinding<'a> {
+    pub input: &'a str,
+    pub slot: &'a str,
+    pub owner: &'a BundleOwner,
+}
+
+struct Field {
+    dtype: DataType,
+    shape: Vec<usize>,
+    strides: Vec<i64>,
+}
+
+// Tie the raw EP view's lifetime to the actual Host allocation as well as
+// the shape. The EP may only access this storage during the call.
+impl Field {
+    fn destination<'a>(&'a self, tensor: &'a mut Tensor) -> Result<TensorMut<'a>> {
+        let device = tensor.device();
+        let ptr = tensor.unique_host_bytes_mut()?.as_mut_ptr();
+        Ok(TensorMut::new(
+            DevicePtrMut(ptr.cast()),
+            self.dtype,
+            &self.shape,
+            &self.strides,
+            device,
+        ))
+    }
+
+    fn source<'a>(&'a self, tensor: &'a Tensor) -> Result<TensorView<'a>> {
+        if tensor.dtype != self.dtype || tensor.shape != self.shape {
+            return Err(rejected(format!(
+                "checkpoint field has {:?} {:?}, expected {:?} {:?}. Restore a matching static profile",
+                tensor.dtype, tensor.shape, self.dtype, self.shape
+            )));
+        }
+        Ok(TensorView::new(
+            DevicePtr(tensor.try_as_host_bytes()?.as_ptr().cast()),
+            self.dtype,
+            &self.shape,
+            &self.strides,
+            tensor.device(),
+        ))
+    }
+}
+
+struct Slot {
+    name: String,
+    binding: SharedStateInput,
+}
+
+pub(super) struct Slots {
+    pub(super) bytes: usize,
+    slots: Vec<Slot>,
+    fields: Vec<Field>,
+}
+
+impl Slots {
+    pub(super) fn bind(
+        source: &NativeStateGraph,
+        bindings: &[FixedBundleBinding<'_>],
+    ) -> Result<Option<Self>> {
+        if bindings.is_empty() {
+            return Ok(None);
+        }
+        let mut by_input = HashMap::new();
+        let mut names = HashSet::new();
+        for binding in bindings {
+            if binding.slot.is_empty()
+                || !names.insert(binding.slot)
+                || by_input.insert(binding.input, binding).is_some()
+            {
+                return Err(rejected(format!(
+                    "invalid fixed feedback binding {:?} for slot {:?}. Supply unique inputs and nonempty unique slots",
+                    binding.input, binding.slot
+                )));
+            }
+        }
+        let mut fields = Vec::new();
+        let mut slots = Vec::new();
+        let mut bytes = 0usize;
+        for &id in source.graph().inputs() {
+            let Some(spec) = source.plan().schema().bundle_spec(id) else {
+                continue;
+            };
+            let input = source
+                .graph()
+                .value(id)
+                .name
+                .as_deref()
+                .expect("validated graph input");
+            let Some(binding) = by_input.remove(input) else {
+                return Err(rejected(format!(
+                    "missing fixed feedback binding for {input:?}. Bind every bundle or omit all bindings for local execution"
+                )));
+            };
+            for f in &spec.fields {
+                let Some(shape) = as_static_shape(&f.shape) else {
+                    return Err(rejected(format!(
+                        "field {:?} on {input:?} needs static extents for fixed feedback, use a guarded invocation",
+                        f.name
+                    )));
+                };
+                bytes = checked_expected_bytes(f.dtype, &shape)
+                    .and_then(|n| bytes.checked_add(n))
+                    .ok_or_else(|| rejected(format!(
+                        "fixed state size overflow at {input:?} field {:?}, reduce field extents", f.name
+                    )))?;
+                let strides = compute_contiguous_strides(&shape).map_err(|e| {
+                    rejected(format!(
+                        "cannot lay out fixed field {:?} on {input:?}: {e}",
+                        f.name
+                    ))
+                })?;
+                fields.push(Field {
+                    dtype: f.dtype,
+                    shape,
+                    strides,
+                });
+            }
+            slots.push(Slot {
+                name: binding.slot.to_owned(),
+                binding: SharedStateInput::fixed_bundle(binding.owner.clone(), spec.clone()),
+            });
+        }
+        if let Some(name) = by_input.keys().min() {
+            return Err(rejected(format!(
+                "unknown fixed bundle input {name:?}, bind only opaque TensorBundle inputs"
+            )));
+        }
+        Ok(Some(Self {
+            bytes,
+            slots,
+            fields,
+        }))
+    }
+}
+
+impl Origin {
+    fn transfer(&self, limit: usize) -> Result<&Slots> {
+        let slots = self.slots.as_ref().ok_or_else(|| rejected(format!(
+            "{} program has no checkpoint bindings, select it with one FixedBundleBinding per input", self.provider
+        )))?;
+        if slots.bytes > limit {
+            return Err(rejected(format!(
+                "fixed bundle transfer requires {} payload bytes, limit {limit}. Increase the transfer limit or keep the original version",
+                slots.bytes
+            )));
+        }
+        Ok(slots)
+    }
+}
+
+impl VersionPin<FixedBundleVersion> {
+    /// Export an independent Host cut, without moving or reserving a writer.
+    /// The limit covers the complete logical payload, excluding allocator
+    /// padding and any provider-private scratch.
+    pub fn host_checkpoint(
+        &self,
+        host: &HostTensorAllocator,
+        limit: usize,
+    ) -> Result<VersionPin<StateSlots>> {
+        let layout = self.get().origin.transfer(limit)?;
+        let mut tensors = layout
+            .fields
+            .iter()
+            .map(|f| host.zeros(f.dtype, f.shape.clone()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut outputs = tensors
+            .iter_mut()
+            .zip(&layout.fields)
+            .map(|(t, f)| f.destination(t))
+            .collect::<Result<Vec<_>>>()?;
+        self.get().read(&mut outputs)?;
+        drop(outputs);
+        let mut tensors = tensors.into_iter();
+        let mut values = Vec::with_capacity(layout.slots.len());
+        for slot in &layout.slots {
+            let spec = slot.binding.bundle_spec().expect("fixed bundle");
+            let named = spec
+                .fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .zip(&mut tensors)
+                .collect();
+            values.push((slot.name.as_str(), slot.binding.initial_fields(named)?));
+        }
+        Ok(self.verified_replica(StateSlots::new(&values)?))
+    }
+}
+
+impl VersionPin<StateSlots> {
+    /// Resume on Host from a previously exported cut. This needs no device
+    /// readback and works after the originating program has been dropped.
+    pub fn take_over_fixed(
+        &self,
+        head: &StateHandle<FixedBundleVersion>,
+    ) -> Result<StateHandle<StateSlots>> {
+        let source = head.pin()?;
+        Ok(head.transfer_to(&source, self.clone())?)
+    }
+}
+
+impl FixedBundleProgram {
+    fn upload(
+        &mut self,
+        source: &VersionPin<StateSlots>,
+        limit: usize,
+    ) -> Result<VersionPin<FixedBundleVersion>> {
+        let layout = self.origin.transfer(limit)?;
+        let slots = source.get();
+        if layout.slots.len() != slots.slot_count() {
+            return Err(rejected(format!(
+                "fixed feedback expects {} complete slots, got {}. Bind the entire atomic group",
+                layout.slots.len(),
+                slots.slot_count()
+            )));
+        }
+        // Borrow dense checkpoint fields directly. A retargeted plan may
+        // have a different input order. Never discard an unrelated slot.
+        let mut fields = layout.fields.iter();
+        let mut inputs = Vec::with_capacity(layout.fields.len());
+        for slot in &layout.slots {
+            let values = slot.binding.fixed_fields(slots.get(&slot.name)?)?;
+            for (t, f) in values.iter().zip(&mut fields) {
+                inputs.push(f.source(t)?);
+            }
+        }
+        let value = self
+            .kernel
+            .seed(&inputs)
+            .map_err(|e| self.origin.error("checkpoint upload", e))?;
+        Ok(source.verified_replica(self.origin.version(value)))
+    }
+
+    /// Resume a Host writer at its exact version. Failure leaves the
+    /// original handle live unless a competing operation retired it.
+    pub fn take_over_host(
+        &mut self,
+        head: &StateHandle<StateSlots>,
+        source: &VersionPin<StateSlots>,
+        limit: usize,
+    ) -> Result<StateHandle<FixedBundleVersion>> {
+        head.check_transfer(source)?;
+        let replica = self.upload(source, limit)?;
+        Ok(head.transfer_to(source, replica)?)
+    }
+
+    /// Restore a different program from a saved Host cut, even if the old
+    /// device is inaccessible. Fail before upload on a stale or busy head.
+    pub fn take_over_checkpoint(
+        &mut self,
+        head: &StateHandle<FixedBundleVersion>,
+        checkpoint: &VersionPin<StateSlots>,
+        limit: usize,
+    ) -> Result<StateHandle<FixedBundleVersion>> {
+        let source = head.pin()?;
+        checkpoint.version().check(source.version())?;
+        head.check_transfer(&source)?;
+        let replica = self.upload(checkpoint, limit)?;
+        Ok(head.transfer_to(&source, replica)?)
+    }
+}
