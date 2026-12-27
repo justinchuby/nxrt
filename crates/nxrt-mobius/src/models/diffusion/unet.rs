@@ -1,0 +1,157 @@
+//! Conditional spatial denoiser with skip connections at each resolution.
+use super::{GroupNorm, ResidualBlock, SpatialContext, SpatialTransformer, TimeEmbedding, invalid};
+use crate::{
+    Result,
+    builder::{Module, OpBuilder, Value},
+    models::{prompt_pixel_decoder::nearest_like, spatial_conv::SpatialProjection},
+    nn::Activation,
+};
+use nxrt_ir::Attribute;
+
+pub struct ConditionedLayer {
+    pub residual: ResidualBlock,
+    pub attention: Option<SpatialTransformer>,
+}
+
+pub struct ResolutionStage {
+    pub layers: Vec<ConditionedLayer>,
+    /// Strided convolution on descent, convolution after nearest resize on ascent.
+    pub transition: Option<SpatialProjection>,
+}
+
+pub struct ConditionalUnet {
+    pub channels: usize,
+    pub input: SpatialProjection,
+    pub time: TimeEmbedding,
+    pub down: Vec<ResolutionStage>,
+    pub middle: Vec<ConditionedLayer>,
+    pub up: Vec<ResolutionStage>,
+    pub norm: GroupNorm,
+    pub output: SpatialProjection,
+}
+
+type Map = (Value, usize);
+struct Condition<'a> {
+    ctx: &'a SpatialContext<'a>,
+    time: Value,
+    text: &'a Value,
+}
+
+impl Condition<'_> {
+    fn apply(&self, op: &mut OpBuilder<'_>, layer: &ConditionedLayer, (x, c): Map) -> Result<Map> {
+        let (mut y, width) = layer
+            .residual
+            .forward(op, self.ctx, &x, c, Some(&self.time))?;
+        if let Some(attn) = &layer.attention {
+            y = attn.forward(op, self.ctx, &y, width, self.text)?;
+        }
+        Ok((y, width))
+    }
+}
+
+impl ConditionalUnet {
+    fn validate(&self) -> Result<()> {
+        if self.channels == 0
+            || self.down.is_empty()
+            || self.middle.is_empty()
+            || self.down.len() != self.up.len()
+        {
+            return Err(invalid(
+                "provide a nonempty UNet with matching down and up resolutions",
+            ));
+        }
+        for (i, (down, up)) in self.down.iter().zip(self.up.iter().rev()).enumerate() {
+            if down.layers.is_empty()
+                || up.layers.len() != down.layers.len() + 1
+                || down.transition.is_some() != (i + 1 < self.down.len())
+                || up.transition.is_some() != (i > 0)
+            {
+                return Err(invalid(format!(
+                    "resolution {i} requires one extra up layer for the entry skip and transitions between stages"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Extra conditioning, when supplied, has already been projected to the time width.
+    pub fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ctx: &SpatialContext<'_>,
+        sample: &Value,
+        timestep: Value,
+        text: &Value,
+        extra: Option<&Value>,
+    ) -> Result<Value> {
+        self.validate()?;
+        let mut embedding = self.time.forward(op, timestep)?;
+        if let Some(extra) = extra {
+            embedding = op.add(&embedding, extra)?;
+        }
+        let cond = Condition {
+            ctx,
+            time: Activation::Silu.forward(op, embedding)?,
+            text,
+        };
+        let mut h = ctx.conv(op, &self.input, sample, self.channels, 3)?;
+        let mut skips = vec![h.clone()];
+        for stage in &self.down {
+            for layer in &stage.layers {
+                h = cond.apply(op, layer, h)?;
+                skips.push(h.clone());
+            }
+            if let Some(conv) = &stage.transition {
+                if conv.stride != 2
+                    || conv.padding != 1
+                    || conv.groups != 1
+                    || !ctx
+                        .tensors
+                        .get(&conv.weight)
+                        .is_some_and(|w| w.logical_shape.get(2..) == Some(&[3, 3]))
+                {
+                    return Err(invalid(format!(
+                        "{} requires a stride-two padded 3x3 downsampler",
+                        conv.weight
+                    )));
+                }
+                h = conv.forward_typed(op, ctx.tensors, &h.0, h.1, ctx.dtype)?;
+                skips.push(h.clone());
+            }
+        }
+        for layer in &self.middle {
+            h = cond.apply(op, layer, h)?;
+        }
+        for stage in &self.up {
+            for layer in &stage.layers {
+                let (skip, c) = skips.pop().ok_or_else(|| invalid("missing UNet skip"))?;
+                let joined = op.onnx(
+                    "Concat",
+                    &[(&h.0).into(), (&skip).into()],
+                    &[("axis", Attribute::Int(1))],
+                )?;
+                let channels =
+                    h.1.checked_add(c)
+                        .ok_or_else(|| invalid("skip channels overflow"))?;
+                h = cond.apply(op, layer, (joined, channels))?;
+            }
+            if let Some(conv) = &stage.transition {
+                // Target the next skip exactly, including odd latent dimensions.
+                let target = skips
+                    .last()
+                    .ok_or_else(|| invalid("missing UNet resize target"))?;
+                let x = nearest_like(op, &h.0, &target.0)?;
+                h = ctx.conv(op, conv, &x, h.1, 3)?;
+            }
+        }
+        let y = self.norm.forward(op, ctx, &h.0, h.1)?;
+        let y = Activation::Silu.forward(op, y)?;
+        let (prediction, width) = ctx.conv(op, &self.output, &y, h.1, 3)?;
+        if width != self.channels {
+            return Err(invalid(
+                "denoiser must predict one value per latent channel",
+            ));
+        }
+        Ok(prediction)
+    }
+}

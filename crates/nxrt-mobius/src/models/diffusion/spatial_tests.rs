@@ -362,3 +362,135 @@ fn raster_projection_matches_both_transformer2d_layouts() {
         }
     }
 }
+
+#[test]
+fn unet_resizes_to_odd_skip_extents_and_consumes_each_skip_once() {
+    // Diffusers 0.35.2 UNet2DConditionModel, two plain stages, one residual
+    // per down block and UNetMidBlock2D. Identical shapes share test weights.
+    let mut tensors = BTreeMap::new();
+    for (n, shape) in [
+        ("n", vec![4]),
+        ("wide", vec![8]),
+        ("c", vec![4, 4, 3, 3]),
+        ("join", vec![4, 8, 3, 3]),
+        ("skip", vec![4, 8, 1, 1]),
+        ("t", vec![4, 16]),
+        ("in", vec![16, 4]),
+        ("out", vec![16, 16]),
+    ] {
+        let width = shape[0];
+        for (suffix, dims) in [("weight", shape), ("bias", vec![width])] {
+            let name = format!("{n}.{suffix}");
+            tensors.insert(
+                name.clone(),
+                TensorBinding {
+                    name,
+                    storage_dtype: FLOAT,
+                    storage_shape: dims.clone(),
+                    logical_shape: dims,
+                    packed_format: None,
+                },
+            );
+        }
+    }
+    let linear = |n: &str| {
+        Linear::new(
+            Parameter::new(tensors[&format!("{n}.weight")].clone()),
+            Some(Parameter::new(tensors[&format!("{n}.bias")].clone())),
+            FLOAT,
+        )
+        .unwrap()
+    };
+    let layer = |up: bool| ConditionedLayer {
+        residual: ResidualBlock {
+            norms: [norm(if up { "wide" } else { "n" }), norm("n")],
+            convolutions: [conv(if up { "join" } else { "c" }, 3), conv("c", 3)],
+            time: Some(linear("t")),
+            shortcut: up.then(|| conv("skip", 1)),
+        },
+        attention: None,
+    };
+    let stages = |up: bool| {
+        [true, false]
+            .into_iter()
+            .map(|resize| ResolutionStage {
+                layers: (0..if up { 2 } else { 1 }).map(|_| layer(up)).collect(),
+                transition: resize.then(|| SpatialProjection {
+                    stride: if up { 1 } else { 2 },
+                    ..conv("c", 3)
+                }),
+            })
+            .collect()
+    };
+    let mut model = ConditionalUnet {
+        channels: 4,
+        input: conv("c", 3),
+        time: TimeEmbedding {
+            features: TimeFeatures {
+                width: 4,
+                frequency_shift: 0.,
+                max_period: 10000.,
+                cosine_first: true,
+            },
+            input: linear("in"),
+            output: linear("out"),
+            dtype: FLOAT,
+        },
+        down: stages(false),
+        middle: vec![layer(false)],
+        up: stages(true),
+        norm: norm("n"),
+        output: conv("c", 3),
+    };
+    let ctx = SpatialContext {
+        tensors: &tensors,
+        dtype: FLOAT,
+    };
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 512,
+        max_inline_bytes: 8192,
+    });
+    let x = graph
+        .input(
+            "sample",
+            FLOAT,
+            vec![1.into(), 4.into(), 3.into(), 5.into()],
+        )
+        .unwrap();
+    let t = graph.input("t", FLOAT, vec![1.into()]).unwrap();
+    let text = graph
+        .input("text", FLOAT, vec![1.into(), 2.into(), 6.into()])
+        .unwrap();
+    model.up[0].layers.pop();
+    assert!(
+        model
+            .forward(&mut graph.ops(), &ctx, &x, t.clone(), &text, None)
+            .is_err()
+    );
+    model.up[0].layers.push(layer(true));
+    let out = model
+        .forward(&mut graph.ops(), &ctx, &x, t, &text, None)
+        .unwrap();
+    graph.output("prediction", &out).unwrap();
+    let (_dir, mut session) = session(graph, &tensors, values);
+    let input = Tensor::from_f32(&[1, 4, 3, 5], &values(60)).unwrap();
+    let text = Tensor::from_f32(&[1, 2, 6], &values(12)).unwrap();
+    let t = Tensor::from_f32(&[1], &[23.]).unwrap();
+    let y = session
+        .run(&[("sample", &input), ("t", &t), ("text", &text)])
+        .unwrap();
+    let expected: [f32; 60] = [
+        -0.436808, -0.366106, -0.278808, -0.227947, -0.205665, -0.219885, -0.08624, -0.093646,
+        -0.143127, -0.210458, -0.244593, -0.13251, -0.200416, -0.207168, -0.226597, -0.333285,
+        -0.3748, -0.372382, -0.303398, -0.299812, -0.448647, -0.413388, -0.328436, -0.266936,
+        -0.261643, -0.3016, -0.265318, -0.259585, -0.271407, -0.262647, -0.119312, -0.178604,
+        -0.253045, -0.265617, -0.323864, -0.164453, -0.22689, -0.269098, -0.18953, -0.219246,
+        -0.279396, -0.271091, -0.247739, -0.234045, -0.248208, 0.018245, 0.109404, 0.110128,
+        0.049069, -0.04758, -0.058839, -0.079012, -0.115935, -0.11861, -0.209315, -0.053814,
+        -0.1155, -0.144417, -0.073493, -0.152491,
+    ];
+    assert_eq!(y[0].shape, [1, 4, 3, 5]);
+    for (i, (a, b)) in y[0].to_vec_f32().into_iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < 2e-5, "element {i}: {a} vs {b}");
+    }
+}
