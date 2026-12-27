@@ -744,7 +744,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                             index: frame,
                             reverse: false,
                             streaming: false,
-                            pixels,
+                            mask_shape: [8, 8],
                             detections,
                             tracks: &[],
                             tracker_scores: &Default::default(),
@@ -804,7 +804,6 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     panic!("expected a single selected tracker mask");
                 };
                 let mut mask_logits = raw_mask.to_vec_f32();
-                let pixels = policy.association_pixels([*height, *width])?;
                 policy.clean_low_res_mask([*height, *width], &mut mask_logits)?;
                 let tracks = [Sam3VideoAssociationTrack {
                     object_id: 0,
@@ -817,7 +816,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         index: frame,
                         reverse: false,
                         streaming: false,
-                        pixels,
+                        mask_shape: [*height, *width],
                         detections: &[],
                         tracks: &tracks,
                         tracker_scores: &[(0, raw.object_score_logits.to_vec_f32()[0])].into(),
@@ -825,7 +824,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 )?;
                 assert!(policy_frame.update.new_objects.is_empty());
                 assert!(policy_frame.removed.is_empty());
-                let memory = policy_frame.prepare_memory(&tracks, &[], pixels)?;
+                let memory = policy_frame.prepare_memory(&tracks, &[])?;
                 let visible = complete_output(
                     &policy_frame,
                     policy.output_masks(&policy_frame, &tracks, &[])?,
