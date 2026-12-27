@@ -1,0 +1,332 @@
+//! Forward-only SAM3 Video over an ordered list of encoded images.
+use anyhow::{Context, Result, anyhow, ensure};
+use nxrt_engine::pipeline::frame_bank::{
+    EncodedTrackingFrameRequest, ExternalMaskFrameInitializer, FrameBankRuntime, FrameBankSlots,
+    FrameDetector, FrameHistory, FrameHistoryKind, FrameMaskProjector, FrameMemoryEncoder,
+    FramePromptEncoder, FramePropagation, FrameUpdatePlan, FrameUpdateRuntime,
+    PropagatedFrameUpdate, PyramidFrameDetector, TrackingFrameRuntime, TrackingFrameVision,
+};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use nxrt_preprocess::image::ImagePreprocessor;
+use nxrt_session::{
+    ExecutionProviderOrder, InferenceSession, Tensor, cpu_allocator,
+    state::{BundleOwner, InvocationSession},
+};
+use onnx_transformers_importer::{
+    ImportOptions, ImportedSam3TrackerVideoComponents, ImportedSam3VideoParent,
+    Sam3TrackerSparsePrompts, Sam3TrackerStoredFrame, Sam3VideoFrameObservation,
+    Sam3VideoFrameState, Sam3VideoPromptDetections, Sam3VideoTrackPrediction,
+    finish_sam3_video_results, import_sam3_video_parent,
+};
+use std::{
+    fs::File,
+    io::Read,
+    num::NonZeroUsize,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+#[derive(Debug)]
+struct MappingBudget {
+    remaining: Arc<AtomicU64>,
+}
+
+#[derive(Debug)]
+struct MappingGrant(Arc<AtomicU64>, u64);
+
+impl Drop for MappingGrant {
+    fn drop(&mut self) {
+        self.0.fetch_add(self.1, Ordering::Relaxed);
+    }
+}
+
+impl ExternalMappingAdmission for MappingBudget {
+    fn reserve(
+        &self,
+        path: &Path,
+        bytes: u64,
+    ) -> std::result::Result<Box<dyn ExternalMappingLease>, Box<dyn std::error::Error + Send + Sync>>
+    {
+        self.remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes))
+            .map_err(|left| anyhow!(
+                "mapping {} needs {bytes} bytes with {left} remaining; raise the mapping budget",
+                path.display()
+            ))?;
+        Ok(Box::new(MappingGrant(self.remaining.clone(), bytes)))
+    }
+}
+
+#[derive(Clone)]
+struct History {
+    policy: Sam3VideoFrameState,
+    slots: FrameBankSlots,
+}
+
+impl History {
+    fn placements(
+        &self,
+        object: usize,
+    ) -> Result<(Vec<Sam3TrackerStoredFrame>, Vec<Sam3TrackerStoredFrame>)> {
+        let mut conditioning = Vec::new();
+        let mut tracked = Vec::new();
+        for entry in self.slots.object_history(object) {
+            let frame = Sam3TrackerStoredFrame {
+                frame: entry.frame,
+                slot: i64::try_from(entry.slot)?,
+            };
+            match entry.kind {
+                FrameHistoryKind::Conditioning => conditioning.push(frame),
+                FrameHistoryKind::Tracked => tracked.push(frame),
+            }
+        }
+        Ok((conditioning, tracked))
+    }
+}
+
+fn main() -> Result<()> {
+    // Debug graph assembly moves several prepared sessions between stack frames.
+    std::thread::Builder::new()
+        .name("sam3-video".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run)
+        .context("start the SAM3 Video worker")?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn run() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let checkpoint = args.next().context(
+        "usage: sam3_video CHECKPOINT MAPPING_BYTES BANK_SLOTS SEED_BYTES OUTPUT_PIXELS TOKEN_IDS FRAME...",
+    )?;
+    let mut next = |name: &str| -> Result<String> {
+        args.next()
+            .with_context(|| format!("missing {name}"))?
+            .into_string()
+            .map_err(|_| anyhow!("{name} must be valid UTF-8"))
+    };
+    let mapping_bytes = next("MAPPING_BYTES")?
+        .parse::<u64>()
+        .context("MAPPING_BYTES must be an integer")?;
+    let capacity = next("BANK_SLOTS")?
+        .parse::<NonZeroUsize>()
+        .context("BANK_SLOTS must be positive")?;
+    let seed_bytes = next("SEED_BYTES")?
+        .parse::<NonZeroUsize>()
+        .context("SEED_BYTES must be positive")?;
+    let output_pixels = next("OUTPUT_PIXELS")?
+        .parse::<NonZeroUsize>()
+        .context("OUTPUT_PIXELS must be positive")?;
+    let tokens = next("TOKEN_IDS")?
+        .split(',')
+        .map(str::parse::<i64>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("TOKEN_IDS must be comma-separated Int64 IDs")?;
+    let mut frames = args.peekable();
+    ensure!(
+        frames.peek().is_some(),
+        "supply at least one encoded frame after TOKEN_IDS"
+    );
+
+    let options = ImportOptions::default();
+    let ImportedSam3VideoParent {
+        frame_program,
+        prompt,
+        detector_vision,
+        detector_head,
+        detection_filter,
+        tracker,
+        external_mask,
+        planner,
+    } = import_sam3_video_parent(
+        Path::new(&checkpoint),
+        Arc::new(MappingBudget {
+            remaining: Arc::new(AtomicU64::new(mapping_bytes)),
+        }),
+        capacity,
+        Sam3TrackerSparsePrompts::Points,
+        false,
+        options,
+    )?;
+    let [channels, height, width] = detector_vision.image_shape;
+    let shape = [1, channels, height, width].map(i64::try_from);
+    let [n, c, h, w] = shape;
+    let preprocessor =
+        ImagePreprocessor::from_input_and_program(&[n?, c?, h?, w?], &frame_program)?;
+    let session = |graph, weights| {
+        InferenceSession::builder()
+            .model_graph(graph, weights)
+            .execution_provider(cpu_allocator())
+            .build()
+    };
+    ensure!(
+        tokens.len() <= prompt.max_sequence_length
+            && tokens
+                .iter()
+                .all(|&id| { usize::try_from(id).is_ok_and(|id| id < prompt.vocab_size) }),
+        "TOKEN_IDS exceed the checkpoint's context or vocabulary; use this detector's tokenizer"
+    );
+    let prompt = FramePromptEncoder::new(session(prompt.graph, prompt.weights)?, "pooler_output")?
+        .encode(0, &tokens, &vec![true; tokens.len()])?;
+    let detector = PyramidFrameDetector::new(
+        session(detector_vision.graph, detector_vision.weights)?,
+        FrameDetector::new(session(detector_head.graph, detector_head.weights)?)?,
+        detector_head.skip_levels,
+    )?;
+    let ImportedSam3TrackerVideoComponents {
+        vision,
+        propagation_masks,
+        readout,
+        predicted_memory,
+        attention,
+        attention_without_pointers,
+        pointer_packing,
+        reader,
+        writer,
+        selector,
+        ..
+    } = tracker;
+    let memory = FrameMemoryEncoder::new(session(
+        predicted_memory.graph.clone(),
+        predicted_memory.weights.clone(),
+    )?)?;
+    let initialize = ExternalMaskFrameInitializer::new(
+        session(external_mask.graph, external_mask.weights)?,
+        session(predicted_memory.graph, predicted_memory.weights)?,
+    )?;
+    let propagation = FramePropagation::new(
+        session(pointer_packing.graph, pointer_packing.weights)?,
+        session(attention.graph, attention.weights)?,
+        session(
+            attention_without_pointers.graph,
+            attention_without_pointers.weights,
+        )?,
+        session(propagation_masks.graph, propagation_masks.weights)?,
+        session(readout.graph, readout.weights)?,
+    )?;
+    let mut runtime = TrackingFrameRuntime::new(
+        TrackingFrameVision::new(session(vision.graph, vision.weights)?, detector)?,
+        FrameUpdateRuntime::new(propagation, memory, initialize),
+    );
+    let owner = BundleOwner::new();
+    let native = |graph, weights| {
+        InvocationSession::new(
+            graph,
+            weights,
+            ExecutionProviderOrder::new(cpu_allocator()),
+            &[("prior_frames", owner.clone())],
+        )
+    };
+    let mut bank = FrameBankRuntime::new_zeroed(
+        native(reader.graph, reader.weights)?,
+        native(writer.graph, writer.weights)?,
+        NonZeroUsize::MIN,
+        seed_bytes,
+        History {
+            policy: Sam3VideoFrameState::default(),
+            slots: FrameBankSlots::new(capacity),
+        },
+    )?;
+    let mut projector = FrameMaskProjector::new(
+        InferenceSession::from_graph(planner.build_output_mask_projection(options.graph_limits)?)?,
+        output_pixels,
+    )?;
+    let prompts = [prompt.as_prompt()];
+    for (frame, path) in frames.enumerate() {
+        let path = Path::new(&path);
+        const MAX_FRAME_BYTES: u64 = 64 * 1024 * 1024;
+        let mut image = Vec::new();
+        File::open(path)
+            .with_context(|| format!("open frame {}", path.display()))?
+            .take(MAX_FRAME_BYTES + 1)
+            .read_to_end(&mut image)?;
+        ensure!(
+            image.len() as u64 <= MAX_FRAME_BYTES,
+            "frame {} exceeds {MAX_FRAME_BYTES} encoded bytes",
+            path.display()
+        );
+        let pin = bank.pin()?;
+        let prior = pin.get().metadata();
+        let selections = prior
+            .policy
+            .select_histories(&selector, frame, false, None, |id| prior.placements(id))?;
+        let histories = selections
+            .iter()
+            .map(|(_, selection)| FrameHistory {
+                slots: &selection.read_slots,
+                relative_offsets: &selection.relative_offsets,
+                pointer_slots: &selection.read_pointer_slots,
+                normalized_pointer_offsets: selection.normalized_temporal_offsets.as_deref(),
+            })
+            .collect();
+        let (_, objects) = runtime.run_encoded(
+            &mut bank, &preprocessor,
+            EncodedTrackingFrameRequest { expected_version: pin.version(), image: &image, prompts: &prompts, histories },
+            |prior, prepared, predictions, size| {
+                let [(prompt_id, detected)] = prepared.detections.as_slice() else {
+                    anyhow::bail!("SAM3 sample expects one detector prompt per frame");
+                };
+                let [1, _, height, width] = detected.mask_logits.shape.as_slice() else {
+                    anyhow::bail!("detector returned an invalid mask raster");
+                };
+                let shape = [*height, *width];
+                let area = planner.association_pixels(shape)?;
+                let pixels = area.get();
+                let masks = detected.mask_logits.to_vec_f32();
+                let classes = detected.class_logits.to_vec_f32();
+                let detected = detection_filter.select_prompts(&[Sam3VideoPromptDetections {
+                    prompt_id: *prompt_id, class_logits: &classes,
+                    presence_logit: detected.presence_logits.to_vec_f32()[0], mask_logits: &masks,
+                }], area)?;
+                let detections = detected.into_iter().map(|row| row.detection).collect::<Vec<_>>();
+                for prediction in predictions {
+                    ensure!(prediction.selected_mask_logits.shape == [1, 1, *height, *width]
+                        && prediction.object_score_logits.shape == [1, 1, 1],
+                        "selected tracker mask or object score does not match the detector raster {shape:?}");
+                }
+                let masks = predictions.iter().map(|p| p.selected_mask_logits.to_vec_f32()).collect::<Vec<_>>();
+                let observations = selections.iter().zip(predictions).zip(&masks).map(|(((id, _), p), mask)| {
+                    Sam3VideoTrackPrediction { object_id: *id, mask_logits: mask, score_logit: p.object_score_logits.to_vec_f32()[0] }
+                }).collect::<Vec<_>>();
+                let work = planner.prepare_update(&prior.policy, Sam3VideoFrameObservation {
+                    index: frame, reverse: false, streaming: true, mask_shape: shape,
+                    detections: &detections, predictions: &observations,
+                })?;
+                let mut slots = prior.slots.clone();
+                for &id in &work.plan.removed { slots.remove_object(id); }
+                let cutoff = selector.forward_stream_eviction_cutoff(frame);
+                let mut propagated = Vec::new();
+                for (row, &id) in work.memory.object_ids.iter().enumerate() {
+                    let index = selections.binary_search_by_key(&id, |(id, _)| *id)
+                        .map_err(|_| anyhow!("no propagated prediction for object {id}"))?;
+                    slots.evict_tracked_before(id, cutoff);
+                    let kind = if work.memory.reconditioned.contains(&id) { FrameHistoryKind::Conditioning } else { FrameHistoryKind::Tracked };
+                    propagated.push(PropagatedFrameUpdate {
+                        prediction_index: index, slot: slots.place(id, frame, kind)?,
+                        mask_logits: Tensor::from_f32(&[1, 1, *height, *width], &work.memory.mask_logits[row * pixels..(row + 1) * pixels])?,
+                        object_score_logits: Tensor::from_f32(&[1, 1], &work.memory.object_score_logits[row..row + 1])?,
+                    });
+                }
+                let mut external_masks = Vec::new();
+                for (object, mask) in work.initialization {
+                    let slot = slots.place(object.object_id, frame, FrameHistoryKind::Conditioning)?;
+                    external_masks.push(prepared.external_update(slot, Tensor::from_f32(&[1, 1, *height, *width], &mask)?));
+                }
+                let scores = work.plan.output_scores().collect::<Vec<_>>();
+                ensure!(work.visible.keys().copied().eq(scores.iter().map(|row| row.object_id)),
+                    "SAM3 visible mask and score object IDs are misaligned");
+                let logits = work.visible.into_values().flatten().collect::<Vec<_>>();
+                let mut binary = projector.project(&Tensor::from_f32(&[scores.len(), 1, *height, *width], &logits)?, size)?
+                    .try_as_host_bytes()?.to_vec();
+                let results = finish_sam3_video_results(size, &mut binary, &scores)?;
+                Ok((FrameUpdatePlan { propagated, external_masks, metadata: History { policy: work.plan.next, slots } }, results))
+            },
+        ).with_context(|| format!("track frame {frame} ({})", path.display()))?;
+        println!("frame {frame}: {objects:?}");
+    }
+    Ok(())
+}
