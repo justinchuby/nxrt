@@ -2073,6 +2073,54 @@ on Linux or macOS. For hardware qualification on Linux set
 The local C callbacks test ordering and ownership. Actual CUDA overlap,
 device memory peaks and capture remain unverified.
 
+### Feed a completed value to a second Device plan
+
+An encoder and a streaming decoder can each own a different recurrence.
+Pass the encoder's published feature tensor to an ordinary decoder input.
+Each step commits independently. No common state spec, shared weights or
+joint write ticket is needed. Keep the two plans in an authorized scope.
+
+```text
+A state → step A → A successor
+               └→ published feature ──┬─ same runtime → retained reader ──┐
+                                      └─ independent → read → upload ────┤
+                                                                         ↓
+B state ──────────────────────────────────────────────────────────────→ step B → B successor
+```
+
+```rust
+let edge = decoder.plan_input(1, encoder.stream(), &published.outputs[0])?;
+let cost = edge.transfer();
+let staged = edge.stage(limits)?;
+drop(published);
+// Drop staged here to cancel, e.g. if the frame missed its deadline.
+let feature = staged.finish()?;
+let candidate = decoder.warmup(ticket, &[&feature], &mut outputs, scratch_limit)?;
+let result = candidate.publish()?;
+```
+
+The input index is in compiled graph order. The call to `warmup` takes
+only ordinary feeds. Planning rejects feedback ports, foreign source
+streams and mismatched types or dimensions before copying. Insert an
+explicit conversion when producer and consumer contracts differ.
+
+- On the same runtime, zero transfer limits suffice. The staged reader
+  retains the output allocation. A fixed producer may return
+  `ResidentCycleRun::Pinned` until the last reader releases it. The caller
+  can wait and retry that ticket or use independent output storage.
+- Across runtimes, budget one payload each for Host staging and the new
+  Device input. Staging completes a synchronous readback. The producer
+  may now be destroyed. Finishing uploads from those owned bytes.
+  Dropping the stage avoids that upload. Bound the number of pending
+  frames in the caller. Limits apply per edge.
+
+The [pipeline tests](../../crates/nxrt-session/src/state/feedback/resident/tests/input.rs)
+count copies on two small recurrences, check reuse after a pinned output,
+and inject a lost upload on the consumer. The producer's committed result
+remains readable. To check two independent CUDA runtimes with a trusted
+plugin in `NXRT_CUDA_PLUGIN_PATH`, run
+`cargo test --locked -p nxrt-session --lib cuda_independent_feedback_consumes_a_published_output -- --ignored`.
+
 ### Move a completed bundle between Device plans
 
 A second program may continue an iteration from the same logical version.

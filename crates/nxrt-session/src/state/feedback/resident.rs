@@ -20,6 +20,8 @@ mod tests;
 
 mod transfer;
 pub use transfer::ResidentTransferStep;
+mod input;
+pub use input::{ResidentInput, StagedResidentInput};
 mod growth;
 pub use growth::{
     ResidentGrowth, ResidentGrowthCost, ResidentGrowthPrefetch, StagedResidentGrowth,
@@ -284,13 +286,18 @@ impl ResidentFeedbackSession {
         &self.layout.stream
     }
 
-    /// Upload one ordinary input by compiled graph index.
-    pub fn upload_input(&self, input: usize, bytes: &[u8]) -> Result<PluginDeviceTensor> {
+    fn check_ordinary_input(&self, input: usize) -> Result<()> {
         if !matches!(self.layout.inputs.get(input), Some(None)) {
             return Err(rejected(format!(
-                "input {input} is missing or bound to feedback, upload only ordinary graph inputs"
+                "input {input} is missing or bound to feedback, supply only ordinary graph inputs"
             )));
         }
+        Ok(())
+    }
+
+    /// Upload one ordinary input by compiled graph index.
+    pub fn upload_input(&self, input: usize, bytes: &[u8]) -> Result<PluginDeviceTensor> {
+        self.check_ordinary_input(input)?;
         Ok(self.plan.upload_input(input, bytes, None)?)
     }
 

@@ -636,6 +636,18 @@ pub struct ResolvedDeviceInvocation<'a> {
 }
 
 impl ResolvedDeviceInvocation<'_> {
+    /// Check an immutable tensor against a compiled port before planning a
+    /// share or bridge. Ownership is checked on the issuing runtime. This
+    /// performs no transfer and does not reserve either stream.
+    pub fn check_input_source(
+        &self,
+        slot: usize,
+        source: &super::PluginDeviceStream,
+        tensor: &super::PluginDeviceTensor,
+    ) -> Result<()> {
+        source.check_input_source(tensor, &self.partition, slot)
+    }
+
     /// Exact output loan sizes in compiled port order.
     pub fn output_bytes(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
         self.partition.output_bytes()

@@ -30,7 +30,18 @@ pub enum ResidentTransfer {
 }
 
 impl ResidentTransfer {
-    fn admit(self, limits: ResidentTransferLimits) -> Result<()> {
+    pub(super) fn device(shared: bool, bytes: usize, peak: usize) -> Self {
+        if shared {
+            Self::Shared { bytes }
+        } else {
+            Self::ViaHost {
+                bytes_per_direction: bytes,
+                peak_staging_bytes: peak,
+            }
+        }
+    }
+
+    pub(super) fn admit(self, limits: ResidentTransferLimits) -> Result<()> {
         match self {
             Self::Shared { .. } => Ok(()),
             Self::ViaHost {
@@ -359,11 +370,7 @@ impl HandoffInput<'_> {
             Self::Host(_) => ResidentTransfer::Checkpoint {
                 upload_bytes: bytes,
             },
-            input if input.shares_with(target) => ResidentTransfer::Shared { bytes },
-            Self::Device(_) => ResidentTransfer::ViaHost {
-                bytes_per_direction: bytes,
-                peak_staging_bytes: peak,
-            },
+            Self::Device(_) => ResidentTransfer::device(self.shares_with(target), bytes, peak),
         }
     }
 

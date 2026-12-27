@@ -36,9 +36,9 @@ pub use feedback::resident::{
     PendingHostCheckpoint, PendingResidentStandby, PendingResidentStep, PublishedResidentStep,
     ReadyResidentStep, ResidentCandidate, ResidentCycleRun, ResidentFeedbackCycle,
     ResidentFeedbackSession, ResidentGrowth, ResidentGrowthCost, ResidentGrowthPrefetch,
-    ResidentHandle, ResidentHandoff, ResidentPin, ResidentPrefetch, ResidentReplica, ResidentState,
-    ResidentTicket, ResidentTransfer, ResidentTransferLimits, ResidentTransferStep,
-    StagedResidentGrowth, StagedResidentStandby,
+    ResidentHandle, ResidentHandoff, ResidentInput, ResidentPin, ResidentPrefetch, ResidentReplica,
+    ResidentState, ResidentTicket, ResidentTransfer, ResidentTransferLimits, ResidentTransferStep,
+    StagedResidentGrowth, StagedResidentInput, StagedResidentStandby,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,
