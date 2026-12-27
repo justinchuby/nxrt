@@ -4,6 +4,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+mod indexed;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Bundle {
     history: Vec<u32>,
@@ -529,6 +531,67 @@ fn payloads_are_released_outside_the_publication_lock() {
     aborted.cancellation().cancel();
     assert_eq!(aborted.publish(make()), Err(StateConflict::Cancelled));
     state.revoke();
+}
+
+#[test]
+fn pin_many_locks_aliases_once_and_preserves_fork_identity_and_storage() {
+    struct Payload;
+    assert!(StateHandle::<Payload>::pin_many(&[]).unwrap().is_empty());
+    let a = StateHandle::new(Payload);
+    let alias = a.clone();
+    let b = a.pin().unwrap().fork();
+    let writer = a.reserve(&a.version().unwrap()).unwrap();
+    let pins = StateHandle::pin_many(&[&alias, &b, &a]).unwrap();
+    assert_eq!(pins[0].version(), writer.base().version());
+    assert_eq!(pins[1].version(), &b.version().unwrap());
+    assert_ne!(pins[0].version(), pins[1].version());
+    assert_eq!(pins[2].version(), pins[0].version());
+    assert!(Arc::ptr_eq(&pins[0].value, &pins[1].value));
+    writer.publish(Payload).unwrap();
+    assert!(!Arc::ptr_eq(&a.pin().unwrap().value, &pins[2].value));
+    b.revoke();
+    let live = a.pin().unwrap();
+    assert!(matches!(
+        StateHandle::pin_many(&[&a, &b, &alias, &b]),
+        Err(StateConflict::RevokedMember { index: 1 })
+    ));
+    a.revoke();
+    assert!(live.try_into_value().is_ok());
+    assert!(matches!(
+        StateHandle::pin_many(&[&b, &a]),
+        Err(StateConflict::RevokedMember { index: 0 })
+    ));
+}
+
+#[test]
+fn pin_many_opposite_orders_observe_only_coexisting_commits() {
+    let a = StateHandle::new(0);
+    let b = StateHandle::new(0);
+    let start = Barrier::new(3);
+    std::thread::scope(|scope| {
+        for (members, left) in [([&a, &b, &a], 0), ([&b, &a, &b], 1)] {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..1024 {
+                    let pins = StateHandle::pin_many(&members).unwrap();
+                    assert_eq!(pins[0].version(), pins[2].version());
+                    let (left, right) = (*pins[left].get(), *pins[1 - left].get());
+                    // A advances first. The in-between state is observable.
+                    assert!(left == right || left == right + 1);
+                }
+            });
+        }
+        start.wait();
+        for epoch in 1..=1024 {
+            for head in [&a, &b] {
+                head.reserve(&head.version().unwrap())
+                    .unwrap()
+                    .publish(epoch)
+                    .unwrap();
+            }
+        }
+    });
 }
 
 #[test]
