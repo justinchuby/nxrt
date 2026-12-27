@@ -8,6 +8,7 @@ use super::{
     video_mask_cleanup,
     video_memory_masks::prepare_sam3_video_memory_masks,
     video_occlusion::{Sam3VideoOcclusionPolicy, import_sam3_video_occlusion_policy},
+    video_results::Sam3VideoObjectScore,
     video_update::{
         Sam3VideoNewObject, Sam3VideoReconditioningMask, Sam3VideoUpdatePlan,
         Sam3VideoUpdatePlanner, import_sam3_video_update_planner,
@@ -40,6 +41,13 @@ pub struct Sam3VideoFrameState {
     lifecycle: Sam3VideoLifecycleState,
     last_occluded: BTreeMap<usize, usize>,
     last_object_id: Option<usize>,
+    detections: BTreeMap<usize, AdmissionScore>,
+}
+
+#[derive(Clone, Copy)]
+struct AdmissionScore {
+    prompt_id: usize,
+    probability: f32,
 }
 
 pub struct Sam3VideoFrame<'a> {
@@ -60,6 +68,7 @@ pub struct Sam3VideoFramePlan {
     pub hidden: BTreeSet<usize>,
     /// Replace these tracks' mask logits with `-10` before encoding memory.
     pub suppress_memory_masks: BTreeSet<usize>,
+    output_scores: Vec<Sam3VideoObjectScore>,
 }
 
 pub struct Sam3VideoMemoryBatch {
@@ -73,6 +82,12 @@ pub struct Sam3VideoMemoryBatch {
 }
 
 impl Sam3VideoFramePlan {
+    /// Scores and prompt IDs for visible rows, in the same object-ID order as
+    /// [`Sam3VideoFramePlanner::output_masks`]. New objects have no tracker score.
+    pub fn output_scores(&self) -> impl ExactSizeIterator<Item = Sam3VideoObjectScore> + '_ {
+        self.output_scores.iter().copied()
+    }
+
     fn expected_track_ids(&self) -> BTreeSet<usize> {
         let mut expected: BTreeSet<_> = self.next.lifecycle.active_ids().collect();
         for object in &self.update.new_objects {
@@ -328,6 +343,21 @@ impl Sam3VideoFramePlanner {
                 && ids.iter().copied().eq(frame.tracker_scores.keys().copied()),
             "frame masks and tracker scores must cover exactly the committed active object IDs"
         );
+        for track in frame.tracks {
+            let id = track.object_id;
+            let admitted = prior.detections.get(&id)
+                .with_context(|| format!("track {id} has no committed detection score; continue from the previous frame state"))?;
+            ensure!(
+                track.prompt_id == admitted.prompt_id,
+                "track {id} was admitted under prompt {}, not {}; use the committed prompt ID",
+                admitted.prompt_id,
+                track.prompt_id
+            );
+            ensure!(
+                !frame.tracker_scores[&id].is_nan(),
+                "tracker score for object {id} is NaN; supply valid frame predictions"
+            );
+        }
         let association =
             self.association
                 .associate(frame.detections, frame.tracks, frame.pixels)?;
@@ -362,6 +392,35 @@ impl Sam3VideoFramePlanner {
             frame.pixels,
             &prior.last_occluded,
         )?;
+        let mut detections = prior.detections.clone();
+        detections.retain(|object, _| !lifecycle.removed.contains(object));
+        for object in &update.new_objects {
+            detections.insert(
+                object.object_id,
+                AdmissionScore {
+                    prompt_id: object.prompt_id,
+                    probability: frame.detections[object.detection_index].score,
+                },
+            );
+        }
+        let output_scores = detections
+            .iter()
+            .filter_map(|(&object_id, admission)| {
+                if lifecycle.suppressed.contains(&object_id) {
+                    return None;
+                }
+                let tracker_probability = frame
+                    .tracker_scores
+                    .get(&object_id)
+                    .map_or(0., |&logit| 1. / (1. + (-logit).exp()));
+                Some(Sam3VideoObjectScore {
+                    object_id,
+                    prompt_id: admission.prompt_id,
+                    detection_probability: admission.probability,
+                    tracker_probability,
+                })
+            })
+            .collect();
         Ok(Sam3VideoFramePlan {
             next: Sam3VideoFrameState {
                 lifecycle: lifecycle.next,
@@ -371,11 +430,13 @@ impl Sam3VideoFramePlanner {
                     .last()
                     .map(|object| object.object_id)
                     .or(prior.last_object_id),
+                detections,
             },
             update,
             removed: lifecycle.removed,
             hidden: lifecycle.suppressed,
             suppress_memory_masks: occlusion.suppressed,
+            output_scores,
         })
     }
 }
@@ -532,6 +593,12 @@ mod tests {
         };
         let first = planner.plan(&zero, input).unwrap();
         assert_eq!(first.update.new_objects[0].object_id, 0);
+        let score = first.output_scores().next().unwrap();
+        assert_eq!((score.object_id, score.prompt_id), (0, 7));
+        assert_eq!(
+            (score.detection_probability, score.tracker_probability),
+            (0.95, 0.)
+        );
         let masks = planner.output_masks(&first, &[], &detections).unwrap();
         assert_eq!(masks[&0].as_ref(), &[0.5, 0.49, 2., 0.1]);
         assert_eq!(detections[0].mask_logits[3], 0.);
@@ -557,13 +624,22 @@ mod tests {
         assert_eq!(missed.hidden, BTreeSet::from([0]));
         assert!(missed.suppress_memory_masks.is_empty());
         assert!(missed.removed.is_empty());
+        assert_eq!(missed.output_scores().len(), 0);
         assert!(
             planner
                 .output_masks(&missed, &tracks, &[])
                 .unwrap()
                 .is_empty()
         );
-        let matched = planner.plan(&first.next, second(&detections)).unwrap();
+        let rescored = [Sam3VideoAssociationDetection {
+            prompt_id: 7,
+            score: 0.99,
+            mask_logits: detections[0].mask_logits,
+        }];
+        let matched = planner.plan(&first.next, second(&rescored)).unwrap();
+        let score = matched.output_scores().next().unwrap();
+        assert_eq!(score.detection_probability, 0.95);
+        assert!((score.tracker_probability - 0.880797).abs() < 1e-6);
         assert!(matched.hidden.is_empty());
         assert_eq!(
             matched.update.recondition[&0],
