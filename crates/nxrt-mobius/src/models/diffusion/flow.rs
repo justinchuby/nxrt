@@ -35,6 +35,7 @@ pub enum JointPositions {
 }
 
 pub struct JointAttention {
+    mask: Option<Value>,
     phases: Option<[Value; 2]>,
     heads: usize,
     width: i64,
@@ -128,6 +129,7 @@ impl<const N: usize> JointGrid<N> {
         let [cos, sin] = super::phase_tables(op, dtype, batch, sequence, width, [cos, sin])?;
         Ok(JointAttention {
             phases: Some([cos, sin]),
+            mask: None,
             heads,
             width: width as i64,
         })
@@ -223,15 +225,15 @@ impl JointAttention {
     fn attend_projected(&self, op: &mut OpBuilder<'_>, [q, k, v]: [Value; 3]) -> Result<Value> {
         let q = self.rotate(op, &q)?;
         let k = self.rotate(op, &k)?;
-        Self::attend(op, &q, &k, &v, None, self.heads as i64 * self.width)
+        self.attend(op, &q, &k, &v, None)
     }
     fn attend(
+        &self,
         op: &mut OpBuilder<'_>,
         q: &Value,
         k: &Value,
         v: &Value,
         causal: Option<bool>,
-        width: i64,
     ) -> Result<Value> {
         let y = sdpa(
             op,
@@ -240,13 +242,13 @@ impl JointAttention {
             v,
             SdpaOptions {
                 layout: SdpaLayout::ExplicitHeads,
-                mask: None,
+                mask: self.mask.as_ref(),
                 scale: None,
                 right_aligned_causal: causal,
             },
         )?;
         let y = op.transpose(&y, &[0, 2, 1, 3])?;
-        op.reshape_to(&y, &[0, 0, width])
+        op.reshape_to(&y, &[0, 0, self.heads as i64 * self.width])
     }
 }
 
@@ -294,8 +296,8 @@ pub struct DualBlock<M = Linear> {
     pub text: DualStream<M>,
     pub image: DualStream<M>,
 }
-pub struct SingleBlock {
-    pub modulation: Linear,
+pub struct SingleBlock<M = Linear> {
+    pub modulation: M,
     pub attention: AttentionStream,
     pub up: Linear,
     pub output: Linear,
@@ -394,6 +396,29 @@ impl<M> DualBlock<M> {
         let text = self.text.finish(op, text, left, t, activation, None)?;
         let image = self.image.finish(op, image, right, i, activation, None)?;
         Ok([text, image])
+    }
+}
+
+impl<M> SingleBlock<M> {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        attention: &JointAttention,
+        x: Value,
+        [shift, scale, gate]: [Value; 3],
+        activation: &FlowActivation,
+    ) -> Result<Value> {
+        let norm = affine(op, &x, &shift, &scale, 1e-6)?;
+        let attended = attention.forward(op, &self.attention, &norm, None)?;
+        let up = self.up.forward(op, norm)?;
+        let up = activation.apply(op, up, self.up.input_width() * 4)?;
+        let joined = op.onnx(
+            "Concat",
+            &[(&attended).into(), (&up).into()],
+            &[("axis", Attribute::Int(2))],
+        )?;
+        let y = self.output.forward(op, joined)?;
+        residual(op, &x, &gate, y)
     }
 }
 
@@ -572,18 +597,8 @@ impl FlowTransformer {
                     let prefix = inject(op, prefix, self.dual.len() + index)?;
                     x = join(op, &prefix, &tail)?;
                 }
-                let [shift, scale, gate] = modulate(op, &block.modulation, &cond, width)?;
-                let norm = affine(op, &x, &shift, &scale, 1e-6)?;
-                let attended = attention.forward(op, &block.attention, &norm, None)?;
-                let up = block.up.forward(op, norm)?;
-                let up = self.activation.apply(op, up, width * 4)?;
-                let joined = op.onnx(
-                    "Concat",
-                    &[(&attended).into(), (&up).into()],
-                    &[("axis", Attribute::Int(2))],
-                )?;
-                let y = block.output.forward(op, joined)?;
-                x = residual(op, &x, &gate, y)?;
+                let params = modulate(op, &block.modulation, &cond, width)?;
+                x = block.forward(op, &attention, x, params, &self.activation)?;
             }
             slice(op, &x, split, i64::MAX)?
         };
@@ -681,3 +696,5 @@ pub mod multimodal;
 pub mod registers;
 
 pub mod shared;
+
+pub mod distilled;

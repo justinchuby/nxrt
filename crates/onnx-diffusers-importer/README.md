@@ -411,3 +411,17 @@ and returns one packed `noise_pred`. This profile covers patch size 1,
 epsilon 1e-6 and both dual and single blocks. Reference images and KV cache
 modes are outside this profile. Encoding, latent packing, sampling and
 decoding remain external.
+
+### Chroma
+
+Call `import_chroma` on a transformer directory, then `into_transformer()`.
+For patch size 1, supply FP32 packed `sample` [batch, rows * columns,
+in_channels], `encoder_hidden_states` [batch, text_tokens, joint_attention_dim],
+`encoder_attention_mask` [batch, text_tokens] and normalized `timestep`
+[batch]. Use 1 for valid text positions and 0 for padding. Image tokens
+are always visible. The graph broadcasts a key mask across queries and
+heads and computes all layer modulations from time and slot indices.
+
+The output is one packed `noise_pred`. Prompt encoding, scheduler updates,
+latent unpacking and decoding remain external. ControlNet residuals and
+IP-Adapter inputs are outside this profile.

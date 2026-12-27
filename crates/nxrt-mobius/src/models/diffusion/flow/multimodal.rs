@@ -183,6 +183,7 @@ pub(super) fn raster_inputs(
     }
     let attention = JointAttention {
         phases: None,
+        mask: None,
         heads,
         width: (d / heads) as i64,
     };

@@ -198,44 +198,18 @@ impl Bindings<'_, Config> {
             let stem = format!("{prefix}{name}_embedder");
             self.flow_time(&stem, d, c.time_theta.unwrap_or(10000.), true)
         };
-        let stream = |stem: &str, text: bool| {
-            self.flow_stream(
-                &format!("{stem}.attn"),
-                text,
-                d,
-                c.attention_head_dim,
-                Some(1e-6),
-                true,
-            )
-        };
         let (activation, expanded) = if kind == Ovis {
             (FlowActivation::SwiGlu, 8 * d)
         } else {
             (FlowActivation::GeluTanh, 4 * d)
         };
-        let dual = (0..c.num_layers)
-            .map(|index| {
-                let stem = format!("transformer_blocks.{index}");
-                let branch = |text: bool| -> Result<_> {
-                    self.dual_stream(&stem, text, d, expanded, 6, stream(&stem, text)?)
-                };
-                Ok(DualBlock {
-                    text: branch(true)?,
-                    image: branch(false)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let single = (0..c.num_single_layers)
-            .map(|index| {
-                let stem = format!("single_transformer_blocks.{index}");
-                Ok(SingleBlock {
-                    modulation: linear(&format!("{stem}.norm.linear"), d, 3 * d)?,
-                    attention: stream(&stem, false)?,
-                    up: linear(&format!("{stem}.proj_mlp"), d, expanded)?,
-                    output: linear(&format!("{stem}.proj_out"), 5 * d, d)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let (dual, single) = self.flow_blocks(
+            [c.num_layers, c.num_single_layers],
+            d,
+            c.attention_head_dim,
+            expanded,
+            |key, chunks| linear(key, d, chunks * d),
+        )?;
         Ok(FlowTransformer {
             activation,
             grid: JointGrid {
@@ -306,6 +280,8 @@ impl Bindings<'_, Config> {
 }
 
 mod qwen;
+type FlowBlocks<M> = (Vec<DualBlock<M>>, Vec<SingleBlock<M>>);
+
 fn hidden_width(axes: [usize; 3], head: usize, heads: usize) -> Result<usize> {
     ensure!(
         axes.iter().all(|&n| n > 0 && n.is_multiple_of(2))
@@ -319,15 +295,52 @@ fn hidden_width(axes: [usize; 3], head: usize, heads: usize) -> Result<usize> {
     Ok(width)
 }
 impl<C: SourceProfile> Bindings<'_, C> {
-    fn dual_stream(
+    fn flow_blocks<M>(
+        &self,
+        depth: [usize; 2],
+        d: usize,
+        head: usize,
+        expanded: usize,
+        modulation: impl Fn(&str, usize) -> Result<M>,
+    ) -> Result<FlowBlocks<M>> {
+        let linear = |name: &str, i, o| self.linear(name, i, o, true);
+        let stream = |stem: &str, text: bool| {
+            self.flow_stream(&format!("{stem}.attn"), text, d, head, Some(1e-6), true)
+        };
+        let dual = (0..depth[0])
+            .map(|index| {
+                let stem = format!("transformer_blocks.{index}");
+                let branch = |text: bool| -> Result<_> {
+                    self.dual_stream(&stem, text, d, expanded, &modulation, stream(&stem, text)?)
+                };
+                Ok(DualBlock {
+                    text: branch(true)?,
+                    image: branch(false)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let single = (0..depth[1])
+            .map(|index| {
+                let stem = format!("single_transformer_blocks.{index}");
+                Ok(SingleBlock {
+                    modulation: modulation(&format!("{stem}.norm.linear"), 3)?,
+                    attention: stream(&stem, false)?,
+                    up: linear(&format!("{stem}.proj_mlp"), d, expanded)?,
+                    output: linear(&format!("{stem}.proj_out"), 5 * d, d)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((dual, single))
+    }
+    fn dual_stream<M>(
         &self,
         stem: &str,
         text: bool,
         d: usize,
         expanded: usize,
-        chunks: usize,
+        modulation: impl Fn(&str, usize) -> Result<M>,
         attention: AttentionStream,
-    ) -> Result<DualStream> {
+    ) -> Result<DualStream<M>> {
         let linear = |name: &str, i, o| self.linear(name, i, o, true);
         let (suffix, out) = if text {
             ("_context", "to_add_out")
@@ -335,7 +348,7 @@ impl<C: SourceProfile> Bindings<'_, C> {
             ("", "to_out.0")
         };
         Ok(DualStream {
-            modulation: linear(&format!("{stem}.norm1{suffix}.linear"), d, chunks * d)?,
+            modulation: modulation(&format!("{stem}.norm1{suffix}.linear"), 6)?,
             attention,
             output: linear(&format!("{stem}.attn.{out}"), d, d)?,
             up: linear(&format!("{stem}.ff{suffix}.net.0.proj"), d, expanded)?,
@@ -402,6 +415,7 @@ impl<C: SourceProfile> Bindings<'_, C> {
 pub mod sd3;
 
 pub mod aura;
+pub mod chroma;
 pub mod flux2;
 
 use nxrt_mobius::models::diffusion::patch::{PatchGrid, PatchPositions};
