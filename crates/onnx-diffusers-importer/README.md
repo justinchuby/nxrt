@@ -274,3 +274,19 @@ and projects unmasked text and duration embeddings. The graph generates
 partial rotary positions including the duration prefix, then removes it
 before emitting `noise_pred`. Text and duration encoding, scheduling and
 waveform decoding are external.
+
+### Stable Audio 3 latent predictions
+
+Use `StableAudio3::Generate.import(...)` or `StableAudio3::Inpaint.import(...)`
+on the same transformer directory, then call `into_transformer()`. Both
+profiles use FP32 samples in [batch, channel, frame] order, `timestep`
+[batch], `global_hidden_states` [batch, global width], `encoder_hidden_states`
+[batch, tokens, context width] and `encoder_attention_mask` [batch, tokens].
+A zero mask entry selects the learned padding embedding before projection.
+
+Inpainting also takes `local_add_cond` [batch, local channels, frames],
+the mask concatenated with masked latents. Generation omits the local
+projections and their biases. Both profiles support ordinary and differential
+attention at patch size one, with the checkpoint's own rotary frequencies.
+The graphs emit a single latent prediction. Prompt preparation, sampling
+and waveform decoding remain external.
