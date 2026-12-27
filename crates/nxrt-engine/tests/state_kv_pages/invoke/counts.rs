@@ -21,7 +21,10 @@ impl StoreCounts {
         })
     }
 
-    pub(super) fn observe(self: &Arc<Self>, store: PagedKvStore) -> Arc<dyn KvRowStore> {
+    pub(super) fn observe(
+        self: &Arc<Self>,
+        store: impl KvRowStore + 'static,
+    ) -> Arc<dyn KvRowStore> {
         Arc::new(CountOperations {
             inner: store,
             counts: self.clone(),
@@ -50,7 +53,7 @@ struct CountOperations<T> {
 
 type StoreResult<T> = Result<T, nxrt_session::SessionError>;
 
-impl KvRowStore for CountOperations<PagedKvStore> {
+impl<S: KvRowStore> KvRowStore for CountOperations<S> {
     fn supports_chunks(&self) -> bool {
         self.counts.chunks && self.inner.supports_chunks()
     }

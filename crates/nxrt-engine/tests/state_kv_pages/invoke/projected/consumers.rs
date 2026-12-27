@@ -128,9 +128,44 @@ fn logits_and_next_state_match_whole_tensor_execution() -> anyhow::Result<()> {
 fn late_tensor_error_releases_private_append_and_allows_retry() -> anyhow::Result<()> {
     let counts = Arc::new(StoreCounts::default());
     let store = pool(4)?;
+    check_failed_append(
+        counts.clone(),
+        counts.observe(store.clone()),
+        || store.invocation_bytes_read(),
+        || {
+            assert_eq!(store.live_page_counts()?, (0, 0));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn contiguous_retry_reuses_the_tail_after_a_late_failure() -> anyhow::Result<()> {
+    let counts = StoreCounts::chunks();
+    let (store, books) = contiguous(8, 128);
+    check_failed_append(
+        counts.clone(),
+        counts.observe(store.clone()),
+        || store.invocation_bytes_read(),
+        || {
+            assert_eq!(books.used(Tier::Host), 128);
+            Ok(())
+        },
+    )?;
+    assert_eq!(store.fork_bytes_copied(), 0);
+    assert_eq!(books.used(Tier::Host), 0);
+    Ok(())
+}
+
+fn check_failed_append(
+    counts: Arc<StoreCounts>,
+    observed: Arc<dyn nxrt_session::state::KvRowStore>,
+    reads: impl Fn() -> u64,
+    after_failure: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let s = open(
         Readout::Logits,
-        KvOwner::with_store(8.try_into()?, counts.observe(store.clone())),
+        KvOwner::with_store(8.try_into()?, observed),
     )?;
     let head = StateSlots::start(&[("kv", s.empty("history")?)])?;
     let mut bound = s.bind_slots(&[SlotBinding {
@@ -145,18 +180,18 @@ fn late_tensor_error_releases_private_append_and_allows_retry() -> anyhow::Resul
         let ticket = head.reserve(base.version())?;
         let receipt = ticket.receipt();
         let which = Tensor::from_i64(&[], &[index])?;
-        let before = store.invocation_bytes_read();
+        let before = reads();
         let attempt = bound.run(
             ticket,
             &[("hidden", &x), ("visible", &mask), ("index", &which)],
         );
         // A failed downstream Gather cannot undo completed row borrows.
-        assert_eq!(store.invocation_bytes_read() - before, 2 * 2 * (2 + 2) * 4);
+        assert_eq!(reads() - before, 2 * 2 * (2 + 2) * 4);
         if index == 4 {
             let err = attempt.err().expect("invalid Gather index");
             assert!(err.to_string().contains("out of range"), "{err:#}");
             assert_eq!(counts.calls(), (1, 0, 1));
-            assert_eq!(store.live_page_counts()?, (0, 0));
+            after_failure()?;
             assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
             assert_eq!(head.version()?, *base.version());
         } else {
