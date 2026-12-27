@@ -152,17 +152,11 @@ impl ReadyResidentStep {
         };
         ready.ticket.ensure_active()?;
         ready.standby_transfer(standby)?.admit(limits)?;
-        let input = HandoffInput::Device(&ready.state);
-        let mut values = Vec::with_capacity(ready.state.values.len());
-        for i in 0..ready.state.values.len() {
-            ready.ticket.ensure_active()?;
-            values.push(input.copy_slot(standby, i, limits.host_staging)?);
-        }
-        standby.stream().ensure_idle()?;
-        let backup = ResidentState {
-            layout: standby.layout.clone(),
-            values,
-        };
+        let backup =
+            HandoffInput::Device(&ready.state).replicate(standby, limits.host_staging, || {
+                ready.ticket.ensure_active()?;
+                Ok(())
+            })?;
         ready.publish_backed(backup).map(Some)
     }
 
@@ -232,6 +226,27 @@ impl HandoffInput<'_> {
         }
     }
 
+    // A synchronous transfer still crosses one provider boundary per slot.
+    // Recheck the caller's authority before each import. Even a shared
+    // transfer needs a new representation identity for installation.
+    fn replicate(
+        self,
+        target: &ResidentFeedbackSession,
+        host_staging: usize,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<ResidentState> {
+        let mut values = Vec::with_capacity(target.layout.slots.len());
+        for i in 0..target.layout.slots.len() {
+            check()?;
+            values.push(self.copy_slot(target, i, host_staging)?);
+        }
+        target.stream().ensure_idle()?;
+        Ok(ResidentState {
+            layout: target.layout.clone(),
+            values,
+        })
+    }
+
     fn copy_slot(
         self,
         target: &ResidentFeedbackSession,
@@ -291,6 +306,29 @@ impl ResidentFeedbackSession {
         head.check_transfer(source)?;
         let replica = self.upload_checkpoint(source, limits)?;
         Ok(head.transfer_to(source, replica)?)
+    }
+
+    /// Move an idle Host writer to a Device replica of its exact version.
+    /// Accept only direct sharing with the destination runtime. For a
+    /// fresh upload with an explicit budget use [Self::take_over_host].
+    pub fn take_over_replica(
+        &self,
+        head: &StateHandle<TensorState>,
+        replica: &ResidentPin,
+    ) -> Result<ResidentHandle> {
+        let source = head.pin()?;
+        replica.version().check(source.version())?;
+        let route = self.plan_handoff(replica)?;
+        if !route.input.shares_with(self) {
+            return Err(rejected(
+                "resident replica belongs to a different runtime. Use a plan on its runtime or take_over_host with an upload budget".into(),
+            ));
+        }
+        let state = route.input.replicate(self, 0, || {
+            head.check_transfer(&source)?;
+            Ok(())
+        })?;
+        Ok(head.transfer_to(&source, source.verified_replica(state))?)
     }
 
     /// Make a read-only Device replica of an exact Host version. Use this

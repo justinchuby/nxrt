@@ -6,8 +6,8 @@ use nxrt_ep_api::attention_window::AttentionWindow;
 use nxrt_ir::{
     DataType,
     state::{
-        KvAttentionOptions, KvIndexRule, KvMaskKeys, KvPositionRule, KvQueryRow, KvRowMask,
-        KvRowRegion, KvScore, KvScoreKind, KvScoreRows, KvVisibility,
+        KvAlignment, KvAttentionOptions, KvIndexRule, KvMaskKeys, KvPositionRule, KvQueryRow,
+        KvRowMask, KvRowRegion, KvScore, KvScoreKind, KvScoreRows, KvVisibility,
     },
 };
 use std::{num::NonZeroUsize, ops::Range};
@@ -18,16 +18,24 @@ pub(super) struct Policy {
     pub(super) log_normalizer: bool,
     pub(super) score: ScorePort,
     pub(super) mask_rows: usize,
-    pub(super) align_in_graph: bool,
-    // A non-tail window has independent endpoints. Keep the original
-    // operand compact and intersect it with these bounds in the graph.
-    pub(super) window: Option<RowBounds>,
+    pub(super) window: Window,
     pub(super) attention: KvAttentionOptions,
+}
+
+/// Which operand anchors the private Attention. Only a tail read
+/// can use nonpad_kv_seqlen without moving the first query.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Window {
+    Lengths,
+    InMask,
+    Start,
+    PaddedStart,
+    Rebased(RowBounds),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ScorePort {
-    Lengths,
+    Plain,
     Bounds(RowBounds, Option<usize>),
     Rows(DataType, usize),
     // The graph broadcasts one column. Live lengths and windows remain
@@ -56,10 +64,8 @@ impl RowBounds {
 }
 
 impl Policy {
-    // The private graph aligns its causal reads to the live end of
-    // each row. Only fully staged masks can omit this input.
     pub(super) fn needs_lengths(&self) -> bool {
-        self.window.is_none() && (self.align_in_graph || self.attention.visibility.causal)
+        self.window == Window::Lengths
     }
 }
 
@@ -84,6 +90,16 @@ fn chunk_pages(page: usize, size: NonZeroUsize, rows: NonZeroUsize) -> usize {
         .div_ceil(page)
 }
 
+// Exclusive end of the last window before clipping to the live bank.
+fn leading_keys(v: KvVisibility, rows: usize) -> Option<usize> {
+    let right = if v.causal {
+        0
+    } else {
+        usize::try_from(v.right?).ok()?
+    };
+    rows.checked_add(right)
+}
+
 /// Bound new allocations by the widest possible reader. A window can
 /// straddle two pages even when its token count fits in a single page.
 /// An aligned chunk starts on a page, so no extra leading page is needed.
@@ -96,11 +112,15 @@ pub(super) fn bounded_layout(
     // Independent prefixes can put two sliding windows many pages apart.
     // Chunk membership always uses the physical history, so the union
     // still fits the widest chunk span even with different valid ends.
+    // ReplicaLayout::query_width admits only one new key and one query
+    // per append lane. AfterPast therefore ends at the live tail here.
     let common_end = identical(region.reader_length_sources())
-        && region.reader_options().all(|r| r.alignment.end_aligned());
+        && region
+            .reader_options()
+            .all(|r| r.alignment != KvAlignment::Start);
     let common_start = region
         .reader_options()
-        .all(|r| r.alignment == nxrt_ir::state::KvAlignment::Start);
+        .all(|r| r.alignment == KvAlignment::Start);
     let width = region
         .reader_options()
         .zip(region.reader_widths(widest))
@@ -109,13 +129,8 @@ pub(super) fn bounded_layout(
             let mut width = layout.blocks_per_sequence;
             // Start-aligned readers only need the first U + right keys.
             // A sibling with a different origin can span the entire bank.
-            if common_start {
-                let v = rule.attention.visibility;
-                if let Some(right) = if v.causal { Some(0) } else { v.right }
-                    && let Ok(right) = usize::try_from(right)
-                {
-                    width = width.min(rows.get().saturating_add(right).div_ceil(page));
-                }
+            if common_start && let Some(end) = leading_keys(rule.attention.visibility, rows.get()) {
+                width = width.min(end.div_ceil(page));
             }
             if common_end
                 && let Some(left) = rule
@@ -167,10 +182,18 @@ impl Policy {
     pub(super) fn resolve(
         region: &KvRowRegion,
         page_size: usize,
+        columns: usize,
         widest: NonZeroUsize,
         pin_ramps: bool,
     ) -> Result<Vec<Self>> {
         let common_end = identical(region.reader_length_sources());
+        // Every admitted reader observes at least one key. Capacity
+        // alone places no stronger lower bound on the live history.
+        let guaranteed = region.fixed_read_len().unwrap_or(NonZeroUsize::MIN).get();
+        let capacity = columns * page_size;
+        let has_start = region
+            .reader_options()
+            .any(|r| r.alignment == KvAlignment::Start);
         // A page boundary enforces a chunk boundary only when every
         // reader can drop the earlier pages. A global sibling prevents it.
         let mut chunks = region.reader_options().map(|r| chunk_size(r.score));
@@ -188,7 +211,7 @@ impl Policy {
             let width = width.get();
             let heads = |shared| if shared { 1 } else { region.query_heads() };
             let score = match rule.score {
-                None => ScorePort::Lengths,
+                None => ScorePort::Plain,
                 Some(KvScoreKind::Visibility {
                     shared_heads,
                     keys: KvMaskKeys::Singleton,
@@ -212,7 +235,7 @@ impl Policy {
                         }
                     };
                     match bounds {
-                        None if !masked => ScorePort::Lengths,
+                        None if !masked => ScorePort::Plain,
                         Some(kind) if !masked => ScorePort::Bounds(kind, None),
                         // Two rows save at least one page of mask bytes,
                         // enough to pay for both pairs of INT32 endpoints.
@@ -256,55 +279,56 @@ impl Policy {
                 }
             };
             let mut attention = rule.attention;
-            let window = (!rule.alignment.end_aligned()).then(|| {
-                let kind = if attention.visibility.left.is_some() {
-                    RowBounds::Interval
-                } else {
-                    RowBounds::End
-                };
-                attention.visibility = KvVisibility::default();
-                kind
-            });
-            // Keep a shared mask independent of the visibility frontier.
-            // ONNX applies each reader's lengths and window in the graph.
-            // A singleton sharing its score input with a larger reader
-            // must also leave window alignment to the graph.
-            if window.is_some() || widest.get() > 1 || !common_end {
-                policies.push(Policy {
-                    log_normalizer: rule.log_normalizer,
-                    width,
-                    score,
-                    attention,
-                    align_in_graph: true,
-                    window,
-                    mask_rows: if rule.score_rows == KvScoreRows::Shared {
-                        1
+            let window = if rule.alignment == KvAlignment::Start {
+                // Without a length, standard Attention already aligns at zero.
+                // Only an intrinsic chunk predicate can skip the first page.
+                if chunk_size(rule.score).is_some() {
+                    let kind = if attention.visibility.left.is_some() {
+                        RowBounds::Interval
                     } else {
-                        width
-                    },
-                });
-                continue;
-            }
-            // The flattened query is always last in its own prefix. A length
-            // plus a static left extent suffices even for different windows.
-            // Explicit holes already intersect the window in Host staging.
-            attention.visibility = if matches!(score, ScorePort::Rows(..)) {
-                KvVisibility::default()
+                        RowBounds::End
+                    };
+                    attention.visibility = KvVisibility::default();
+                    Window::Rebased(kind)
+                } else if matches!(score, ScorePort::Rows(..) | ScorePort::Bounds(..))
+                    || leading_keys(attention.visibility, width)
+                        .unwrap_or(capacity)
+                        .min(capacity)
+                        <= guaranteed
+                {
+                    // Staged rows and intrinsic bounds already hide unused slots.
+                    Window::Start
+                } else {
+                    Window::PaddedStart
+                }
+            } else if widest.get() > 1 || !common_end || has_start {
+                // A shared operand must stay independent of each reader's
+                // frontier. Replica appends bind exactly one Q and one new K,
+                // so AfterPast is also end-aligned here.
+                Window::Lengths
+            } else if matches!(score, ScorePort::Rows(..)) {
+                attention.visibility = KvVisibility::default();
+                Window::InMask
             } else {
-                KvVisibility {
+                // One trailing query only needs the left extent.
+                attention.visibility = KvVisibility {
                     causal: true,
                     left: attention.visibility.left,
                     right: None,
-                }
+                };
+                Window::Lengths
             };
             policies.push(Policy {
                 log_normalizer: rule.log_normalizer,
                 width,
                 score,
                 attention,
-                align_in_graph: false,
-                window: None,
-                mask_rows: 1,
+                window,
+                mask_rows: if rule.score_rows == KvScoreRows::Shared {
+                    1
+                } else {
+                    width
+                },
             });
         }
         ensure!(
@@ -324,11 +348,6 @@ impl Policy {
                 .zip(region.reader_options())
                 .enumerate()
                 .filter_map(|(index, (edge, rule))| {
-                    // The windowed result also depends on this reader's
-                    // query origin. Only the raw operand could be shared.
-                    if !rule.alignment.end_aligned() {
-                        return None;
-                    }
                     // Direct masks must broadcast to every consumer. With
                     // different query extents only one shared row can bind.
                     // Generated grids may depend on the position of each
@@ -340,15 +359,25 @@ impl Policy {
                     Some((index, edge?, grid, rule.attention.visibility.left))
                 })
         };
+        // A padded operand includes the common projected prefix. Keep it
+        // separate from raw rows and never share per-query rebased windows.
+        let key = |policy: &Self, edge, grid: bool| {
+            (!matches!(policy.window, Window::Rebased(_))).then_some((
+                edge,
+                grid.then_some(policy.mask_rows),
+                policy.window == Window::PaddedStart,
+            ))
+        };
         let mut widest = std::collections::HashMap::new();
         for (index, edge, grid, left) in sources() {
+            let Some(binding) = key(&policies[index], edge, grid) else {
+                continue;
+            };
             // An unbounded linear reader owns a constant ramp even if
             // a finite window would cover every representable key.
             let span = (left.is_none(), left);
             let rows = policies[index].mask_rows;
-            let (reader, best, shared_rows) = widest
-                .entry((edge, grid.then_some(rows)))
-                .or_insert((index, span, rows));
+            let (reader, best, shared_rows) = widest.entry(binding).or_insert((index, span, rows));
             if rows != *shared_rows {
                 *shared_rows = 1;
             }
@@ -358,16 +387,19 @@ impl Policy {
             }
         }
         for (index, edge, grid, left) in sources() {
-            let key = (edge, grid.then_some(policies[index].mask_rows));
-            let (reader, span, rows) = widest[&key];
+            let Some(binding) = key(&policies[index], edge, grid) else {
+                continue;
+            };
+            let (reader, span, rows) = widest[&binding];
             policies[index].mask_rows = rows;
-            if index == reader || matches!(policies[index].score, ScorePort::Lengths) {
+            if index == reader || matches!(policies[index].score, ScorePort::Plain) {
                 continue;
             }
             let lengths = policies[reader].needs_lengths() || left != span.1;
             let policy = &mut policies[index];
             policy.score = ScorePort::Shared { reader };
-            if lengths && !policy.align_in_graph {
+            if lengths && policy.window == Window::InMask {
+                policy.window = Window::Lengths;
                 policy.attention.visibility = KvVisibility {
                     causal: true,
                     left,

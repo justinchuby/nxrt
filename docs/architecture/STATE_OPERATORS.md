@@ -658,11 +658,25 @@ expose signed `KvQueryRow::query_start` and checked `valid_keys` to
 the kernel. `AttentionWindow::reader_range` intersects these with the
 reader's window without allocating a grid. Compiled replicas share
 projected pages across readers and rebase each distinct length control
-to the first projected page. For a non-tail window the host supplies
-one or two INT32 endpoints per query. The private graph intersects those
-bounds with the original mask or bias. A provider executing that graph
-literally can still materialize the predicate. See the
-[replica tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs).
+to the first projected page. Preserve the query origin in the private graph.
+
+* At key zero, use standard Attention's causal and window attributes without
+  a length input. A length would move the query origin. If the window fits
+  within the guaranteed live keys, no extra mask is needed. A staged mask
+  or bias row can also hide unused slots directly.
+* With a possibly short bank, share one INT32 projected length per lane.
+  Build one Boolean padding row across the key axis. A three-query and a
+  ten-query reader can use that same row. Only the original score operand
+  can require additional head or query axes.
+* A chunk predicate can skip the first page. In that case retain explicit
+  rebased endpoints, one or two INT32 values per query. A provider running
+  this decomposition literally can still materialize the predicate.
+
+For two causal queries over 48 live keys in 16-key pages, only the first
+two keys need copying. The [replica tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+check a 324-byte binding budget with one KV head, two query heads and
+width two. This includes one 256-byte FP32 page, four table bytes and 64
+bytes of Q and context. It excludes provider workspace.
 
 An EP may consume a row or a chunk from a closed append and its readers
 without exporting the history. An extra tensor user of K or V requires
@@ -2329,8 +2343,25 @@ let recovered = cpu.take_over_checkpoint(&device_head, &next.state)?;
 Host takeover shares the immutable checkpoint without reading the source
 device. Validate the exact version, spec, fixed extents and shared symbols
 among feedback inputs. Ordinary feeds and invocation-specific guards
-remain checks on the next run. Returning to a device requires a compatible
-concrete profile and a budget for the complete Device input payload.
+remain checks on the next run. A fresh upload with `take_over_host`
+requires a compatible concrete profile and a budget for all Device inputs.
+
+If the Host writer has yet to advance, a retained standby can resume the
+same version directly. This also lets a caller pre-upload a Host checkpoint
+while deciding where to execute. The upload spends the budget once.
+
+```rust
+let replica = staging_plan.upload_checkpoint(&cpu_head.pin()?, limits)?;
+// Another binding on the same live runtime may consume the buffers.
+let active = execution_plan.take_over_replica(&cpu_head, &replica)?;
+```
+
+The [standby tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
+check zero additional transfer bytes and Device allocations. The replica
+must match the Host lineage and epoch, target spec, concrete shapes and
+healthy runtime. A different runtime requires an explicit upload. Fresh
+wrappers around the shared buffers prevent an old staged installation
+from becoming valid again after a round trip.
 
 Each successful move keeps the lineage and epoch. All clones of the old
 handle become revoked. Pass the returned handle to every future writer.
@@ -4835,7 +4866,8 @@ Check every consumer before uploading. A generated position or chunk
 rule can depend on the query position, so its staged grid also depends
 on U. Budget all contexts and requested reductions before allocating the bindings.
 
-The last query aligns to the last key in that lane. For a bank of length
+For native KVAttention the last query aligns to the last key in that lane.
+For a bank of length
 `L`, query `i` uses logical position `L - U + i`. Repeating an input bank
 creates independent invocations with the same alignment.
 
