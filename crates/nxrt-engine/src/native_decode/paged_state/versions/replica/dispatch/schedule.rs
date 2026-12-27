@@ -98,7 +98,7 @@ pub(super) fn plan_readers(
     region: &KvRowRegion,
     limit: Option<usize>,
 ) -> Result<(Graph, ReaderPorts, Schedule)> {
-    let mut policies = Policy::resolve(region, size)?;
+    let mut policies = Policy::resolve(region, size, layout.queries / layout.batch)?;
     let first = policies[0];
     let build = |rules: &[Policy], schedule| -> Result<_> {
         let (g, ports) = reader_graph(layout, layer, size, region, rules, schedule)?;
@@ -142,7 +142,7 @@ pub(super) fn plan_readers(
                 .filter(|&h| {
                     nxrt_ir::checked_expected_bytes(
                         DataType::Float32,
-                        &[layout.batch, h, 1, largest],
+                        &[layout.batch, h, layout.queries / layout.batch, largest],
                     )
                     .is_some_and(|n| n <= isize::MAX as usize)
                 })
