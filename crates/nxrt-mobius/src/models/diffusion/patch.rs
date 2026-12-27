@@ -47,12 +47,14 @@ pub(super) fn residual(op: &mut OpBuilder<'_>, x: &Value, gate: &Value, y: Value
     op.add(x, &delta)
 }
 
+pub mod linear;
 mod rotary;
 pub mod video;
 use rotary::VolumeRotation;
 
 #[derive(Clone)]
 pub enum PatchPositions {
+    None,
     /// Positions are applied to attention after patch projection.
     Rotary,
     /// A square position bank, cropped about the center of the raster.
@@ -393,11 +395,7 @@ impl PatchTransformer {
         };
         let op = &mut g.ops();
         let mask = mask
-            .map(|mask| -> Result<_> {
-                let delta = op.onnx("Sub", &[(&mask).into(), Input::F32(1.)], &[])?;
-                let bias = op.onnx("Mul", &[(&delta).into(), Input::F32(10000.)], &[])?;
-                unsqueeze(op, &bias, &[1, 2])
-            })
+            .map(|mask| -> Result<_> { caption_bias(op, &mask) })
             .transpose()?;
         let rotation = rotation
             .map(|scales| {
@@ -599,4 +597,10 @@ impl BlockLayout<'_> {
         let y = block.mlp.forward(op, norm)?;
         residual(op, &x, &ff_gate, y)
     }
+}
+
+fn caption_bias(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+    let delta = op.onnx("Sub", &[mask.into(), Input::F32(1.)], &[])?;
+    let bias = op.onnx("Mul", &[(&delta).into(), Input::F32(10000.)], &[])?;
+    unsqueeze(op, &bias, &[1, 2])
 }

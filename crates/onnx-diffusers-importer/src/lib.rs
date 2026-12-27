@@ -201,7 +201,7 @@ pub use workflow::pixel::{PixelOptions, import_ddim};
 /// Original name of the packed transformer selector.
 pub type BriaModel = PackedImageModel;
 mod patch;
-pub use patch::PatchImageModel;
+pub use patch::{PatchImageModel, SanaImage};
 mod audio;
 pub use audio::ace::import_ace_step;
 pub use audio::adaptive::StableAudio3;

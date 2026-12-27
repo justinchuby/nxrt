@@ -490,3 +490,15 @@ first timestep in the batch to select linear rotary interpolation below
 comes from the configured sample size and requested latent grid. One NCHW
 `noise_pred` includes the extra channels when `learn_sigma` is enabled.
 Encoding, scheduler updates, sigma selection and decoding remain external.
+
+### Sana image predictions
+
+Use `SanaImage { batch, text_tokens }.import(...)` on a standalone
+`SanaTransformer2DModel` directory. Package with `into_transformer()`.
+Supply NCHW `sample` at the configured square size, `encoder_hidden_states`,
+a binary `encoder_attention_mask` (one keeps a token), and one `timestep`
+per sample. Guidance-embedded models also take one `guidance` value per
+sample. Apply pipeline scaling before the call. The output is one NCHW
+`noise_pred`. This profile accepts optional sinusoidal patch positions,
+non-affine layer norms and unnormalized queries and keys. Both attention
+projections span the model width and may use different head counts.
