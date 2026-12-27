@@ -745,3 +745,18 @@ base inputs. Each history input uses the sample's spatial extent and
 the frame count of its own list. The graph replicates partial patch
 edges, averages rotary phases at import time, and returns predictions
 for current frames only.
+
+### HunyuanImage
+
+Use `import_hunyuan_image` with `VideoGeometry` and `into_transformer()`.
+A two-axis patch configuration requires one frame in the geometry and
+uses NCHW for `sample` and `noise_pred`. A three-axis configuration
+uses NCFHW. Patch and rotary ranks must agree. All extents are latent
+sizes before patching.
+
+Supply FP32 `encoder_hidden_states` without padding and one `timestep`
+per batch row. Set the optional ByT5 token count and supply unpadded
+`encoder_hidden_states_2` when the checkpoint has a second text
+projection. MeanFlow uses `timestep_r` and averages the two time
+embeddings before adding optional `guidance`. The same RMS QK and 4×
+feed-forward constraints apply as for HunyuanVideo.

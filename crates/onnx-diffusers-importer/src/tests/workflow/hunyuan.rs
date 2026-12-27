@@ -2,7 +2,19 @@ use super::*;
 
 // Shapes and CPU predictions from Diffusers 0fe91f03. Distinguish every
 // projection and scale the fixed-width ByT5 network to bound activations.
-fn weights(dir: &Path, v15: bool, packed: bool) {
+#[derive(Clone, Copy)]
+enum Fixture {
+    Video,
+    Framepack,
+    V15,
+    Spatial,
+    Volume,
+}
+fn weights(dir: &Path, kind: Fixture) {
+    use Fixture::*;
+    let v15 = matches!(kind, V15);
+    let packed = matches!(kind, Framepack);
+
     named_weights(
         &dir.join("diffusion_pytorch_model.safetensors"),
         "F32",
@@ -22,7 +34,12 @@ fn weights(dir: &Path, v15: bool, packed: bool) {
                     tensor(&format!("{name}.bias"), &shape[..1]);
                 }
             };
-            layer("x_embedder.proj", &[16, 2, 1, 2, 2], true);
+            let kernel: &[usize] = match kind {
+                Spatial => &[16, 2, 1, 4],
+                Volume => &[16, 2, 2, 1, 2],
+                _ => &[16, 2, 1, 2, 2],
+            };
+            layer("x_embedder.proj", kernel, true);
             layer(
                 "context_embedder.time_text_embed.timestep_embedder.linear_1",
                 &[16, 256],
@@ -125,38 +142,35 @@ fn weights(dir: &Path, v15: bool, packed: bool) {
                 layer("image_embedder.linear_1", &[6, 6], true);
                 layer("image_embedder.linear_2", &[16, 6], true);
                 layer("image_embedder.norm_out", &[16], true);
+                layer("cond_type_embed", &[3, 16], false);
+            }
+            if matches!(kind, V15 | Volume) {
                 layer("context_embedder_2.norm", &[8], true);
                 layer("context_embedder_2.linear_1", &[2048, 8], true);
                 layer("context_embedder_2.linear_2", &[2048, 2048], true);
                 layer("context_embedder_2.linear_3", &[16, 2048], true);
-                layer("time_embed.timestep_embedder.linear_1", &[16, 256], true);
-                layer("time_embed.timestep_embedder.linear_2", &[16, 16], true);
-                layer("time_embed.timestep_embedder_r.linear_1", &[16, 256], true);
-                layer("time_embed.timestep_embedder_r.linear_2", &[16, 16], true);
-                layer("cond_type_embed", &[3, 16], false);
-            } else {
-                layer(
-                    "time_text_embed.timestep_embedder.linear_1",
-                    &[16, 256],
-                    true,
-                );
-                layer(
-                    "time_text_embed.timestep_embedder.linear_2",
-                    &[16, 16],
-                    true,
-                );
+            }
+            let stem = match kind {
+                V15 => "time_embed",
+                Spatial | Volume => "time_guidance_embed",
+                Video | Framepack => "time_text_embed",
+            };
+            let mut time = |name: &str| {
+                layer(&format!("{stem}.{name}.linear_1"), &[16, 256], true);
+                layer(&format!("{stem}.{name}.linear_2"), &[16, 16], true);
+            };
+            time("timestep_embedder");
+            if !v15 {
+                time("guidance_embedder");
+            }
+            if matches!(kind, V15 | Volume) {
+                time("timestep_embedder_r");
+            }
+            if matches!(kind, Video | Framepack) {
                 layer("time_text_embed.text_embedder.linear_1", &[16, 8], true);
                 layer("time_text_embed.text_embedder.linear_2", &[16, 16], true);
-                layer(
-                    "time_text_embed.guidance_embedder.linear_1",
-                    &[16, 256],
-                    true,
-                );
-                layer(
-                    "time_text_embed.guidance_embedder.linear_2",
-                    &[16, 16],
-                    true,
-                );
+            }
+            if !v15 {
                 layer("single_transformer_blocks.0.attn.norm_q", &[8], false);
                 layer("single_transformer_blocks.0.attn.norm_k", &[8], false);
                 layer("single_transformer_blocks.0.attn.to_q", &[16, 16], true);
@@ -249,7 +263,16 @@ fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
             }
         };
         write(root.path(), "transformer/config.json", cfg.clone());
-        weights(&dir, v15, packed);
+        weights(
+            &dir,
+            if v15 {
+                Fixture::V15
+            } else if packed {
+                Fixture::Framepack
+            } else {
+                Fixture::Video
+            },
+        );
         let build = |extent| {
             import_hunyuan_video(
                 &dir,
@@ -341,6 +364,112 @@ fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
         cfg["rope_axes_dim"] = json!([2, 2, 2]);
         write(root.path(), "transformer/config.json", cfg);
         assert!(build([2, 4, 4]).is_err());
+    }
+    Ok(())
+}
+
+// Diffusers 0fe91f03 CPU. Unequal patch axes catch incorrect channel and
+// time interleaving. Guidance follows the reference-time average.
+#[test]
+fn hunyuan_image_spatial_and_volumetric_predictions() -> Result<()> {
+    let expected: [&[f32]; 2] = [
+        &[
+            -0.342967, -0.572235, -0.172873, -0.304199, -0.136652, -1.079312, -0.23509, -0.273053,
+            -0.228003, -0.991574, -0.144418, -0.322483, -0.238409, -1.005906, -0.035963, -0.492175,
+            0.473548, 0.161042, -1.059352, -0.243257, 0.426672, 0.31241, -0.790362, -0.383707,
+            0.453793, 0.37177, -0.904775, -0.496797, 0.408807, 0.422998, -0.895956, -0.643227,
+        ],
+        &[
+            -0.131802, -0.721864, -0.158648, -0.70532, -0.174642, -0.714068, -0.173354, -0.944248,
+            -0.472072, -0.432954, -0.417324, -0.485069, -0.368902, -0.547521, -0.440435, -0.330463,
+            -0.347574, -0.929826, -0.178152, -0.905085, -0.14861, -0.709529, -0.168511, -0.706417,
+            -0.170541, -0.437751, -0.314404, -0.482675, -0.441857, -0.457103, -0.390318, -0.515855,
+            0.512939, 0.477903, 0.499425, 0.504949, 0.476509, 0.535767, 0.610321, 0.458884,
+            -0.838984, -0.247646, -0.862495, -0.321464, -0.866068, -0.399881, -0.876734, -0.369718,
+            0.483352, 0.436644, 0.456116, 0.53495, 0.507991, 0.491409, 0.488915, 0.520121,
+            -1.012035, -0.545852, -0.850552, -0.419445, -0.854697, -0.287736, -0.867281, -0.362195,
+        ],
+    ];
+    for (index, reference) in expected.into_iter().enumerate() {
+        let volume = index == 1;
+        let root = tempdir()?;
+        let dir = root.path().join("transformer");
+        let mut cfg = json!({
+            "_class_name":"HunyuanImageTransformer2DModel",
+            "in_channels":2,"out_channels":2,"num_attention_heads":2,"attention_head_dim":8,
+            "num_layers":1,"num_single_layers":1,"num_refiner_layers":1,"mlp_ratio":4.0,
+            "patch_size":[1,4],"qk_norm":"rms_norm","guidance_embeds":true,"text_embed_dim":10,
+            "rope_theta":256.0,"rope_axes_dim":[4,4],"use_meanflow":volume
+        });
+        let (kind, extent, shape) = if volume {
+            cfg["patch_size"] = json!([2, 1, 2]);
+            cfg["rope_axes_dim"] = json!([4, 2, 2]);
+            cfg["text_embed_2_dim"] = json!(8);
+            (Fixture::Volume, [4, 2, 4], vec![1, 2, 4, 2, 4])
+        } else {
+            (Fixture::Spatial, [1, 2, 8], vec![1, 2, 2, 8])
+        };
+        write(root.path(), "transformer/config.json", cfg.clone());
+        weights(&dir, kind);
+        let build = |extent, tokens| {
+            import_hunyuan_image(
+                &dir,
+                VideoGeometry {
+                    batch: 1,
+                    text_tokens: 3,
+                    extent,
+                },
+                tokens,
+                Limits::default(),
+                WeightLimits::default(),
+                dance::limits(),
+                Arc::new(Admission),
+            )
+        };
+        let tokens = volume.then_some(2);
+        assert!(build(extent, (!volume).then_some(2)).is_err());
+        assert!(build([3, 2, 8], tokens).is_err());
+        let graph = build(extent, tokens)?;
+        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&values(reference.len()), &shape)?,
+        )
+        .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
+        .with_input("guidance", Tensor::from_slice_f32(&[2.5], &[1])?)
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+        );
+        if volume {
+            req = req
+                .with_input(
+                    "encoder_hidden_states_2",
+                    Tensor::from_slice_f32(&values(16), &[1, 2, 8])?,
+                )
+                .with_input("timestep_r", Tensor::from_slice_f32(&[1.3], &[1])?);
+        }
+        let result = engine.run_pipeline_outputs(req)?;
+        let y = result.aggregate("noise_pred").unwrap();
+        assert_eq!(y.shape(), shape.as_slice());
+        for (i, (actual, expected)) in y.to_vec_f32()?.iter().zip(reference).enumerate() {
+            assert!(
+                (actual - expected).abs() < 5e-5,
+                "rank {} at {i}: {actual} vs {expected}",
+                shape.len()
+            );
+        }
+        cfg["patch_size"] = if volume {
+            json!([1, 4])
+        } else {
+            json!([1, 1, 4])
+        };
+        write(root.path(), "transformer/config.json", cfg);
+        assert!(build(extent, tokens).is_err());
     }
     Ok(())
 }

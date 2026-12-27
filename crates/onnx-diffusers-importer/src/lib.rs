@@ -149,7 +149,7 @@ mod flow;
 pub use flow::aura::import_auraflow;
 pub use flow::chroma::import_chroma;
 pub use flow::fibo2::import_fibo2;
-pub use flow::hunyuan::{HunyuanVideo, VideoGeometry, import_hunyuan_video};
+pub use flow::hunyuan::{HunyuanVideo, VideoGeometry, import_hunyuan_image, import_hunyuan_video};
 pub use flow::lumina::{
     import_lumina2,
     next::{LuminaNextOptions, import_lumina_next},
