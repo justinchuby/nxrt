@@ -287,6 +287,15 @@ impl<R: Read + Seek> PackageArchive<R> {
 
     /// Decode one small member, checking the declared size and ZIP CRC at EOF.
     pub fn read(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.copy(name, limit, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Stream one bounded member through CRC verification. The sink can
+    /// contain unverified bytes until this returns successfully. Discard it
+    /// on any error and authenticate executable content separately.
+    pub fn copy(&mut self, name: &str, limit: u64, out: impl Write) -> Result<u64> {
         let member = self.member(name)?;
         if member.size > limit {
             return Err(context(
@@ -294,9 +303,8 @@ impl<R: Read + Seek> PackageArchive<R> {
                 format_args!("{} bytes exceed read limit {limit}", member.size),
             ));
         }
-        let mut bytes = Vec::new();
-        Self::copy_checked(&mut self.zip, name, member, &mut bytes)?;
-        Ok(bytes)
+        Self::copy_checked(&mut self.zip, name, member, out)?;
+        Ok(member.size)
     }
 
     fn copy_checked(
@@ -305,9 +313,16 @@ impl<R: Read + Seek> PackageArchive<R> {
         m: Member,
         mut out: impl Write,
     ) -> Result<()> {
-        let file = zip.by_index(m.index).map_err(|e| context(name, e))?;
-        let n = io::copy(&mut file.take(m.size.saturating_add(1)), &mut out)
-            .map_err(|e| context(name, e))?;
+        let mut file = zip.by_index(m.index).map_err(|e| context(name, e))?;
+        let n =
+            io::copy(&mut file.by_ref().take(m.size), &mut out).map_err(|e| context(name, e))?;
+        // Poll EOF for the CRC without ever forwarding a byte past the cap.
+        if file.read(&mut [0]).map_err(|e| context(name, e))? != 0 {
+            return Err(context(
+                name,
+                format_args!("decoded more than {} declared bytes", m.size),
+            ));
+        }
         if n != m.size {
             return Err(context(
                 name,

@@ -67,6 +67,35 @@ impl GraphArtifacts {
         }
         .map_err(|e| ModelIoError::InvalidArgument(format!("load prepared graph artifact: {e}")))
     }
+
+    /// For file-based consumers, stage a matching artifact without allocating
+    /// its payload in memory. Create a fresh private read/write file on demand,
+    /// remove it on failure and only publish the returned, rewound file. Neither
+    /// creation nor host approval runs under the archive lock.
+    pub fn stage_prepared(
+        &self,
+        target: &PreparedTarget,
+        byte_limit: u64,
+        create: impl FnOnce() -> std::io::Result<File>,
+        approve: impl FnOnce(&PreparedTarget, &mut dyn std::io::Read) -> std::io::Result<bool>,
+    ) -> Result<PreparedSelection<File>> {
+        match &self.0 {
+            Source::Directory(index) => index.stage_prepared(target, byte_limit, create, approve),
+            Source::Archive(index, source) => index.stage_prepared(
+                target,
+                byte_limit,
+                create,
+                |name, limit, file| {
+                    source
+                        .lock()
+                        .map_err(|e| PackageError::Invalid(e.to_string()))?
+                        .copy(name, limit, file)
+                },
+                approve,
+            ),
+        }
+        .map_err(|e| ModelIoError::InvalidArgument(format!("stage prepared graph artifact: {e}")))
+    }
 }
 
 /// Bind the selected source and keep its artifact index for later use.

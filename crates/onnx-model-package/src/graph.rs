@@ -1,5 +1,8 @@
 //! Select a source graph and optional prepared payload from portable members.
-use std::io::{Read, Seek};
+use std::{
+    fs::File,
+    io::{self, Read, Seek},
+};
 
 use super::{archive::PackageArchive, *};
 
@@ -237,6 +240,27 @@ impl ArchiveGraphIndex {
             target,
             byte_limit,
             |file| read(&self.manifest.member(&self.base, file)?, byte_limit),
+            approve,
+        )
+    }
+
+    /// Stage a matched member in a fresh private read/write file. Supply the
+    /// original archive's bounded, CRC-checked copy operation. Discard failed
+    /// staging files. Approval runs after copying and before returning the file.
+    pub fn stage_prepared(
+        &self,
+        target: &PreparedTarget,
+        byte_limit: u64,
+        create: impl FnOnce() -> io::Result<File>,
+        copy: impl FnOnce(&str, u64, &mut File) -> Result<u64, PackageError>,
+        approve: impl FnOnce(&PreparedTarget, &mut dyn Read) -> io::Result<bool>,
+    ) -> Result<PreparedSelection<File>, PackageError> {
+        self.executor.stage_prepared(
+            &self.variant,
+            target,
+            byte_limit,
+            create,
+            |name, out| copy(&self.manifest.member(&self.base, name)?, byte_limit, out),
             approve,
         )
     }

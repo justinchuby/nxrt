@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    io::{self, Read},
+    os::unix::fs::DirBuilderExt,
     path::Path,
     process::Command,
 };
@@ -128,21 +128,33 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
         "expected one freshly checkpointed pipeline archive in {cold:?}"
     );
     let name = files[0].file_name();
-    let bytes = fs::read(files[0].path())?;
-    // This fixture authenticates against the exact locally produced bytes.
+    // Authenticate the staged file against a digest of the local cold run.
     // Device/OS/language are recorded in the backend's cache filename.
-    let digest = |bytes: &[u8]| {
+    fn digest(mut source: impl Read) -> io::Result<String> {
         use std::fmt::Write as _;
+        let mut hash = Sha256::new();
+        let mut buf = [0; 16384];
+        loop {
+            let n = source.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
         let mut hex = String::with_capacity(64);
-        for byte in Sha256::digest(bytes) {
+        for byte in hash.finalize() {
             write!(hex, "{byte:02x}").unwrap();
         }
-        hex
+        Ok(hex)
+    }
+    let source = File::open(files[0].path())?;
+    let limit = source.metadata()?.len();
+    let expected = digest(File::open(files[0].path())?)?;
+    let identify = |key| -> anyhow::Result<String> {
+        Ok(digest(File::open(env::var_os(key).context(key)?)?)?)
     };
-    let identify =
-        |key| -> anyhow::Result<String> { Ok(digest(&fs::read(env::var_os(key).context(key)?)?)) };
     let target = PreparedTarget {
-        graph: digest(&graph),
+        graph: digest(graph.as_slice())?,
         weights: "none".into(),
         semantics: "two-reader-fork-v1".into(),
         provider_abi: identify("NXRT_TEST_PLUGIN_PATH")?,
@@ -163,8 +175,8 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
                 target: target.clone(),
                 file: "prepared/pipelines".into(),
             },
-            length: bytes.len() as u64,
-            source: File::open(files[0].path())?,
+            length: limit,
+            source,
         }],
     )?;
     let (_, _, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
@@ -174,35 +186,40 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
         &Default::default(),
         None,
     )?;
-    let limit = bytes.len() as u64;
     let wrong = PreparedTarget {
         device: "unmatched".into(),
         ..target.clone()
     };
-    assert_eq!(
-        artifacts.load_prepared(&wrong, limit, |_, _| panic!("unexpected approval"))?,
+    assert!(matches!(
+        artifacts.stage_prepared(
+            &wrong,
+            limit,
+            || panic!("unexpected file"),
+            |_, _| panic!("unexpected approval")
+        )?,
         PreparedSelection::Incompatible
-    );
+    ));
     // A target miss must execute the very same warmed distribution
     // using its source alone. A third directory rules out local reuse.
     assert_eq!(launch(&warmed, &dir.path().join("miss"))?, initial);
-    let PreparedSelection::Admitted(admitted) =
-        artifacts.load_prepared(&target, limit, |t, b| t == &target && b == bytes)?
+    fs::DirBuilder::new().mode(0o700).create(&replay)?;
+    let temp = tempfile::NamedTempFile::new_in(&replay)?;
+    let PreparedSelection::Admitted(admitted) = artifacts.stage_prepared(
+        &target,
+        limit,
+        || temp.reopen(),
+        |t, input| Ok(t == &target && digest(input)? == expected),
+    )?
     else {
         anyhow::bail!("missing prepared Metal pipeline archive")
     };
-    fs::DirBuilder::new().mode(0o700).create(&replay)?;
-    // Use a trusted host filename, never the member name as a filesystem path.
+    assert_eq!(digest(admitted)?, expected);
+    // Publish only the verified file under a host-selected cache name.
     let staged = replay.join(name);
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&staged)?
-        .write_all(&admitted)?;
+    drop(temp.persist_noclobber(&staged)?);
     let counters = launch(&warmed, &replay)?;
     assert_eq!(counters, (1, misses, 0));
-    assert_eq!(fs::read(staged)?, bytes);
+    assert_eq!(digest(File::open(staged)?)?, expected);
     println!(
         "Metal pipelines cold_misses={misses} incompatible_misses={misses} replay_hits={} replay_misses={} bytes={limit}",
         counters.1, counters.2
