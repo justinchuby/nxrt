@@ -3,18 +3,25 @@
 use super::super::indexed::Pages;
 use super::{Bias, Builder, Result, Value, indexed_read, literal};
 
-pub(crate) fn eligible(d: [i32; 16]) -> bool {
+const LONG_ROW: i32 = 512;
+
+pub(crate) fn eligible(d: [i32; 16], log_normalizer: bool) -> bool {
     let [_, _, _, queries, keys, _, depth, width, ..] = d;
-    // Keep short rows on the parallel score path. One lane can write
-    // one float4. The second dot pass is limited to 32 input slices.
-    queries >= 1 && (512..=i32::MAX - 32).contains(&keys) && depth <= 128 && width <= 128
+    // Keep short rows on the parallel score path unless the denominator
+    // is requested. Only this shader returns it directly. Each lane
+    // writes one float4. The second dot pass is limited to 32 input slices.
+    queries >= 1
+        && (1..=i32::MAX - 32).contains(&keys)
+        && (keys >= LONG_ROW || log_normalizer)
+        && depth <= 128
+        && width <= 128
 }
 
 // A single query offers little parallel work across rows. Stripe its
 // 32-key tiles across subgroups when both thread and scratch limits allow.
 // The last tile increment must fit signed shader arithmetic.
 fn subgroups(queries: i32, keys: i32, slices: i32, max_x: u32, bytes: u32) -> i32 {
-    if queries != 1 {
+    if queries != 1 || keys < LONG_ROW {
         return 1;
     }
     for n in [8, 4, 2] {
@@ -78,7 +85,7 @@ pub(super) fn emit(
     lengths: Option<Value>,
     mask: Option<Bias>,
     limits: Option<(Value, [i32; 4])>,
-) -> Result<Value> {
+) -> Result<Vec<Value>> {
     let [
         batch,
         heads,
@@ -198,6 +205,18 @@ pub(super) fn emit(
     );
     let threads = groups * 32;
     let (scratch, normalize, reduce) = merge(groups, slices, &neg);
+    // The stripe merge produced a global maximum and shifted sum.
+    // After the final barrier only stripe zero can reach these writes.
+    let write_log = if pages.log_normalizer {
+        r#"
+  if (lane == 0) {
+    float z = total < 0.0f ? ucl::Reinterpret<uint, float>(0x7fc00000u)
+                          : (total == 0.0f ? maximum : maximum + log(total));
+    args.normalizer.Write(ucl::Init<float4>(z), qpos, head, 0, 0);
+  }"#
+    } else {
+        ""
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -256,15 +275,19 @@ MAIN_FUNCTION($0) {{
     {normalize}
     if (total <= 0.0f) break;
   }}
-  {reduce}
+  {reduce}{write_log}
   if (total < 0.0f) result = ucl::Init<float4>(ucl::Reinterpret<uint, float>(0x7fc00000u));
   if (lane < args.output.Slices()) args.output.Write(result, qpos, head, lane, 0);
 }}
 "#
     );
-    builder.named_shader_workgroup(
-        ports,
-        [1, batch * heads, queries, width],
+    let mut outputs = vec![(c"output", [1, batch * heads, queries, width])];
+    if pages.log_normalizer {
+        outputs.push((c"normalizer", [1, batch * heads, queries, 1]));
+    }
+    builder.multi_output_shader_workgroup(
+        &ports,
+        &outputs,
         [threads, queries, batch * heads],
         [threads as u32, 1, 1],
         &source,
@@ -285,6 +308,7 @@ mod tests {
         assert_eq!(select(64, 527), 1);
         assert_eq!(select(32, 4096), 1);
         assert_eq!(subgroups(2, 32768, 32, 256, 4096), 1);
+        assert_eq!(subgroups(1, 16, 32, 256, 4096), 1);
         assert_eq!(subgroups(1, i32::MAX - 128, 32, 256, 4096), 4);
         assert_eq!(subgroups(1, i32::MAX - 32, 32, 256, 4096), 1);
     }

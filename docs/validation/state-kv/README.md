@@ -885,6 +885,22 @@ repeated 16-token pages. A short Boolean mask, causal alignment and softcap
 are all active. The FP64 reference checks every output, including empty
 rows. The second call rebinds the same kernel with different lengths.
 
+The separate `metal_streamed_log_normalizers_match_fp64` test checks the
+second output on grouped and single-query reads, repeated pages, disjoint
+pages and a sliding window. It compares the log of the FP64 denominator
+and all context values. The [engine checks](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/reductions.rs)
+use exclusive plugin placement with indexed fusion enabled. Run these
+correctness checks with the Metal environment and lock described above.
+
+```sh
+bazel-bin/_nxrt-ep-drift-test --ignored --exact \
+    attention::indexed::stream_tests::metal_streamed_log_normalizers_match_fp64
+NXRT_DRIFT_COMPILE_PARTITION=1 bazel-bin/_nxrt-engine-test-state_kv_pages \
+    --ignored replica::dispatch::reductions::metal_ --test-threads=1
+```
+
+The measurements below cover the context-only path.
+
 |Apple M5 Ultra, 32K capacity|Metal nodes|Buffer plan live peak (bytes)|Second call GPU ms, median (range)|
 |---|---:|---:|---:|
 |`33ba271fb` with the same fixture|3|33,595,392|15.86 (15.83–15.91)|

@@ -3269,9 +3269,9 @@ pub(super) fn compile_with_pages(
         .transpose()?;
     if let Some((pages, blocks)) = table
         && builder.supports_subgroup()
-        && stream::eligible(d)
+        && stream::eligible(d, pages.log_normalizer)
     {
-        let output = stream::emit(
+        let outputs = stream::emit(
             &mut builder,
             d,
             pages,
@@ -3280,7 +3280,10 @@ pub(super) fn compile_with_pages(
             mask,
             limits,
         )?;
-        return builder.finish(&[output]);
+        return builder.finish(&outputs);
+    }
+    if pages.is_some_and(|p| p.log_normalizer) {
+        return Err(EpError::KernelFailed("indexed Attention log normalizers require the streaming subgroup shader, recompile for the selected device".into()));
     }
     // Recheck at preparation in case a private rewrite is presented to a
     // backend with different capabilities. Never allocate oversized scores.
