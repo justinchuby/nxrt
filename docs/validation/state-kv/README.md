@@ -382,7 +382,9 @@ Check the previous pair before each publication and read the final pair
 after dropping the program. Reject a 63-byte transfer limit for the
 64-byte pair. Restore the same epoch in a second compiled plan, then
 reuse that checkpoint for CPU execution. Verify CPU output 21 at epoch
-3 and ANE output 30 at epoch 4. The old pin still reads (5, 12).
+3 and ANE output 30 at epoch 4. Prepare a 64-byte Host standby before
+publishing epoch 4. Recover it through the head and verify CPU output
+41 at epoch 5. The old pin still reads (5, 12).
 Separately round-trip FP16 and FP32 negative zero, a subnormal, infinity
 and a NaN payload through a Host checkpoint without arithmetic. Compare
 the raw bits, including FP32 ports with FP16 compute enabled.
@@ -390,7 +392,9 @@ the raw bits, including FP32 ports with FP16 compute enabled.
 `bazelisk test //:nxrt-session-test` also exercises reordered slots,
 foreign owners, incomplete groups, upload failure and a competing
 commit during upload. The late upload must lose without retiring
-the current writer.
+the current writer. Reject a short standby budget before reading, fail
+a readback and cancel during a successful read. Only a replacement
+writer can commit. Retrieving the prepared copy must never reread the device.
 
 The IR tests cover reversed equal-schema outputs, ambiguity, dynamic
 fields and a mixed graph whose KV guards must survive tensor fallback.
