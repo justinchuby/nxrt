@@ -175,6 +175,9 @@ pub fn import_clip_text_checkpoint(
     import_text(directory, admission, options, None)
 }
 
+/// For standalone conditioning towers, legacy `torch_dtype` can describe
+/// training precision even when the original SafeTensors file is FP32.
+/// The header selects storage in that case. Explicit `dtype` remains binding.
 /// Return the hidden rows entering a selected block, counted from the end.
 /// One selects the penultimate hidden state. A projected tower also returns
 /// its final normalized and projected text embedding.
@@ -194,11 +197,20 @@ fn import_text(
     from_end: Option<std::num::NonZeroUsize>,
 ) -> Result<ImportedClipText> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let profile = Profile::read(&bytes)?;
+    let mut profile = Profile::read(&bytes)?;
     let max_sequence_length = options.context_limit.map_or(profile.positions(), |limit| {
         limit.get().min(profile.positions())
     });
     let source = open_checkpoint_weights(directory, admission.clone())?;
+    if from_end.is_some()
+        && profile.legacy_half_hint
+        && source.tensors().any(|(key, t)| {
+            (key == TOKENS || key == "text_model.embeddings.token_embedding.weight")
+                && t.dtype == DataType::Float32
+        })
+    {
+        profile.storage = DataType::Float32;
+    }
     let (sequence, stack, projector) = profile.bind(&source)?;
     let graph = match from_end {
         Some(depth) => sequence.build_text_conditioning(
@@ -293,6 +305,7 @@ fn default_eos() -> Option<u32> {
 
 pub(crate) struct Profile {
     storage: DataType,
+    legacy_half_hint: bool,
     backbone: PreNormText,
     pub(crate) projected_width: Option<usize>,
     eos: u32,
@@ -424,6 +437,7 @@ impl Profile {
         };
         Ok(Self {
             storage,
+            legacy_half_hint: !paired && cfg.dtype.is_none() && storage == DataType::Float16,
             backbone: PreNormText {
                 vocab,
                 hidden,

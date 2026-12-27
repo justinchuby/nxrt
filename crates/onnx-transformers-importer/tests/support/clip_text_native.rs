@@ -608,3 +608,44 @@ fn standalone_clip_preserves_half_storage_and_matches_rounded_reference() {
         }
     }
 }
+
+#[test]
+fn conditioning_accepts_legacy_training_hint_but_preserves_explicit_storage() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config("CLIPTextModel", 2);
+    cfg.as_object_mut().unwrap().remove("dtype");
+    cfg["torch_dtype"] = json!("float16");
+    super::write_mapped_checkpoint(
+        root.path(),
+        &fixture(false),
+        &cfg,
+        |name| Some(format!("text_model.{name}")),
+        &[],
+    );
+    let import = || {
+        import_clip_text_conditioning(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            std::num::NonZeroUsize::MIN,
+        )
+    };
+    let model = import().unwrap();
+    assert!(
+        model
+            .weights
+            .named_initializer("text_model.embeddings.token_embedding.weight")
+            .is_some()
+    );
+    assert!(
+        import_clip_text_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+            .is_err()
+    );
+    cfg["dtype"] = json!("float16");
+    std::fs::write(
+        root.path().join("config.json"),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+    assert!(import().is_err());
+}
