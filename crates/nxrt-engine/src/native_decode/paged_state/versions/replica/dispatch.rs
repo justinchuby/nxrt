@@ -9,7 +9,9 @@ use super::super::super::{
 };
 use super::super::{PendingPagedChunk, PendingPagedStep};
 use super::bound::BoundPools;
-use super::{PagedHistory, PagedKvStore, PagedReplica, ReplicaInput, ReplicaLayout, ReplicaWrites};
+use super::{
+    PageSpan, PagedHistory, PagedKvStore, PagedReplica, ReplicaInput, ReplicaLayout, ReplicaWrites,
+};
 use anyhow::{Context, Result, ensure};
 use nxrt_ep_api::attention_window::AttentionWindow;
 use nxrt_ir::{
@@ -27,7 +29,9 @@ use nxrt_session::{
 };
 use output::{Kind, Output};
 use schedule::{Schedule, plan_readers};
-use score::{Policy, RowBounds, ScorePort, Window, bounded_layout, fill_mask, fill_repeated};
+use score::{
+    PageOrder, Policy, RowBounds, ScorePort, Window, bounded_layout, fill_mask, fill_repeated,
+};
 use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
 /// Explicit synchronous placement for one KV pair and fixed per-reader extents.
@@ -39,11 +43,43 @@ pub struct ReplicaRowSession {
     projection: Projection,
 }
 
-#[derive(Default)]
 struct Projection {
-    windows_per_lane: usize,
-    ranges: Vec<Range<usize>>,
-    windows: Vec<Range<usize>>,
+    order: PageOrder,
+    lanes: Vec<Range<usize>>,
+    spans: Vec<PageSpan>,
+}
+
+#[derive(Clone, Copy)]
+struct ProjectedKeys<'a>(&'a [PageSpan]);
+
+impl ProjectedKeys<'_> {
+    fn end(self) -> usize {
+        self.0.last().unwrap().end
+    }
+
+    // Map an absolute prefix to the number of table positions it covers.
+    // A key between two compacted spans maps to their common boundary.
+    fn relative(self, key: usize) -> usize {
+        let i = self.0.partition_point(|s| s.start <= key);
+        if i == 0 {
+            return 0;
+        }
+        let prev = self.0[i - 1];
+        let limit = self
+            .0
+            .get(i)
+            .map_or(prev.offset + (prev.end - prev.start), |s| s.offset);
+        limit.min(prev.offset + (key - prev.start))
+    }
+
+    fn absolute(self, local: usize) -> usize {
+        if let [span] = self.0 {
+            return span.start + local;
+        }
+        let i = self.0.partition_point(|s| s.offset <= local);
+        let span = self.0[i - 1];
+        span.start + (local - span.offset)
+    }
 }
 
 struct RowReader {
@@ -130,16 +166,17 @@ impl Staged {
     fn fill(
         &mut self,
         rows: &[BoundKvRows<'_>],
-        ranges: &[Range<usize>],
+        projection: &Projection,
         base: usize,
         compare_masks: bool,
     ) -> Result<()> {
+        let ranges = projection.keys();
         self.changes.clear();
         let bytes = self.tensor.unique_host_bytes_mut()?;
         match self.source {
             Operand::Prefix => {
                 for (dst, range) in bytes.chunks_exact_mut(4).zip(ranges) {
-                    dst.copy_from_slice(&(range.len() as i32).to_le_bytes());
+                    dst.copy_from_slice(&(range.relative(range.end()) as i32).to_le_bytes());
                 }
             }
             Operand::Lengths { index, .. } => {
@@ -147,7 +184,7 @@ impl Staged {
                     // Intersect the prefix with the projection. Even a nonzero
                     // length maps to zero when the whole lane misses its chunk.
                     let end = row.queries()[base + index].valid_keys;
-                    let relative = end.min(range.end).saturating_sub(range.start);
+                    let relative = range.relative(end);
                     dst.copy_from_slice(&(relative as i64).to_le_bytes());
                 }
             }
@@ -212,16 +249,14 @@ impl Staged {
                         query.score = KvScore::Plain;
                     } else {
                         query.options.visibility = Default::default();
-                        query.valid_keys = range.end;
+                        query.valid_keys = range.end();
                     }
                     for (i, bounds) in dst.chunks_exact_mut(kind.words() * 4).enumerate() {
                         let (start, end) =
                             AttentionWindow::reader_range(&query, row.read_len(), query.count - i);
                         // Clip both endpoints before rebasing. The projection
                         // can miss this chunk entirely or belong to a sibling.
-                        let relative = |key: usize| {
-                            ((key.clamp(range.start, range.end) - range.start) as i32).to_le_bytes()
-                        };
+                        let relative = |key: usize| (range.relative(key) as i32).to_le_bytes();
                         let (lower, upper) = bounds.split_at_mut(bounds.len() - 4);
                         if kind == RowBounds::Interval {
                             lower.copy_from_slice(&relative(start.min(end)));
@@ -269,7 +304,7 @@ impl Staged {
                     };
                     if align_in_graph {
                         query.options.visibility = Default::default();
-                        query.valid_keys = range.end;
+                        query.valid_keys = range.end();
                     }
                     fill_mask(
                         dst,
@@ -394,10 +429,11 @@ impl PagedKvStore {
             (geometry(cache)?, cache.page_table.page_size)
         };
         let query_width = layout.query_width(&region, size)?;
+        let order = PageOrder::select(&region);
         // Existing tensor replicas have already committed their physical
         // layout. Only new bindings can shrink to the proven windows.
         let layout = if limit.is_some() {
-            bounded_layout(layout, &region, size, query_width)
+            bounded_layout(layout, &region, size, query_width, order)
         } else {
             layout
         };
@@ -440,12 +476,10 @@ impl PagedKvStore {
             .context("compile the paged KV reader with the requested session placement")?;
         let host = session.host_tensor_allocator()?;
         let has_normalizers = region.reader_options().any(|rule| rule.log_normalizer);
-        let sparse = layout.blocks_per_sequence > 2
-            && region.readers() > 1
-            && !score::shared_frontier(&region);
         let projection = Projection {
-            windows_per_lane: if sparse { region.readers() } else { 0 },
-            ..Projection::default()
+            order,
+            lanes: Vec::new(),
+            spans: Vec::new(),
         };
         Ok(ReplicaRowSession {
             region,
@@ -753,51 +787,76 @@ impl QueryBatch for [PendingPagedChunk] {
 
 impl Projection {
     fn clear(&mut self) {
-        self.ranges.clear();
-        self.windows.clear();
+        self.lanes.clear();
+        self.spans.clear();
     }
 
-    // Project a common coordinate span. Keep the individual page intervals
-    // only when there can be a gap between the first and last page.
+    fn keys(&self) -> impl Iterator<Item = ProjectedKeys<'_>> {
+        self.lanes
+            .iter()
+            .map(|lane| ProjectedKeys(&self.spans[lane.clone()]))
+    }
+
+    // Windows advance monotonically. Collect their page intervals before
+    // creating any fork, then merge overlapping or adjacent runs in place.
     fn push(&mut self, reader: &RowReader, row: &BoundKvRows<'_>, index: usize) -> Result<()> {
         let page = reader.page_size;
         let capacity = page * reader.layout.blocks_per_sequence;
+        let base = self.spans.len();
         let mut first = row.read_len();
         let mut end = 0;
-        let offset = self.windows.len();
-        for query in row.queries() {
-            let (start, _) = AttentionWindow::reader_range(query, row.read_len(), query.count);
-            // Both window endpoints and intrinsic index bounds are monotone.
-            // A leading window can stop far before the physical tail. A
-            // trailing chunk may sit entirely beyond the valid prefix.
-            let (_, limit) = AttentionWindow::reader_range(query, row.read_len(), 1);
-            if self.windows_per_lane != 0 {
-                self.windows.push(if start < limit {
-                    start / page..limit.div_ceil(page)
-                } else {
-                    0..0
-                });
-            }
-            if start < limit {
+        for query in row.queries().iter().filter(|q| q.valid_keys > 0) {
+            let (lo, _) = AttentionWindow::reader_range(query, row.read_len(), query.count);
+            let (_, hi) = AttentionWindow::reader_range(query, row.read_len(), 1);
+            if lo < hi {
+                let start = lo - lo % page;
+                if self.order != PageOrder::Contiguous {
+                    self.spans.push(PageSpan {
+                        start,
+                        end: hi,
+                        offset: 0,
+                    });
+                }
                 first = first.min(start);
-                end = end.max(limit);
+                end = end.max(hi);
             }
         }
-        // Empty readers need neither a dummy page nor a write slot.
-        let first = first.min(end);
-        let range = first - first % page..end;
-        ensure!(
-            range.len() <= capacity,
-            "paged query {index} needs rows {range:?} in {capacity} replica slots, increase blocks_per_sequence"
-        );
-        let origin = range.start / page;
-        let windows = &mut self.windows[offset..];
-        for window in windows.iter_mut().filter(|w| w.start < w.end) {
-            window.start -= origin;
-            window.end -= origin;
+        if self.spans.len() == base {
+            self.spans.push(PageSpan {
+                start: first.min(end),
+                end,
+                offset: 0,
+            });
         }
-        windows.sort_unstable_by_key(|w| w.start);
-        self.ranges.push(range);
+        let runs = &mut self.spans[base..];
+        runs.sort_unstable_by_key(|s| s.start);
+        let mut last = 0;
+        for i in 1..runs.len() {
+            let mut next = runs[i];
+            let prev = &mut runs[last];
+            let boundary = prev.end.next_multiple_of(page);
+            if next.start <= boundary {
+                prev.end = prev.end.max(next.end);
+            } else {
+                prev.end = boundary;
+                next.offset = if self.order == PageOrder::Compact {
+                    prev.offset + (boundary - prev.start)
+                } else {
+                    next.start - first
+                };
+                last += 1;
+                runs[last] = next;
+            }
+        }
+        let tail = runs[last];
+        let required = tail.offset + (tail.end - tail.start);
+        ensure!(
+            required <= capacity,
+            "paged query {index} needs {required} keys from rows {}..{end} in {capacity} replica slots, increase blocks_per_sequence",
+            first.min(end)
+        );
+        self.spans.truncate(base + last + 1);
+        self.lanes.push(base..self.spans.len());
         Ok(())
     }
 }
@@ -815,16 +874,11 @@ impl RowReader {
         // Each query projects its own range of the frozen history. Placement
         // deduplicates shared pages across queries and independent lineages.
         // The read graph never consumes write slots or sequence cursors.
-        let ranges = &projection.ranges;
-        let stride = projection.windows_per_lane;
         let inputs = batch
             .inputs()
-            .zip(ranges)
-            .enumerate()
-            .map(|(i, (input, range))| ReplicaInput {
-                windows: &projection.windows[i * stride..(i + 1) * stride],
-                start: range.start,
-                end: range.end,
+            .zip(projection.keys())
+            .map(|(input, keys)| ReplicaInput {
+                spans: keys.0,
                 ..input
             })
             .collect::<Vec<_>>();
@@ -859,7 +913,7 @@ impl RowReader {
             self.initialized = false;
             for port in &mut self.staging {
                 if port.source.active(refresh) {
-                    port.fill(rows, ranges, base, compare_masks)?;
+                    port.fill(rows, projection, base, compare_masks)?;
                 }
             }
             let result;

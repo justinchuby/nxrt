@@ -4996,35 +4996,48 @@ and softcap. Each flattened query sees the prefix ending at that token
 unless its reader has an explicit shorter valid length. Publication always
 uses the write cut, independently of the chosen read lengths.
 
-For each lane, intersect each reader's earliest query window with its logical
-chunk, if any. Round the earliest nonempty start down to a page boundary.
-Keep the table continuous to the greatest visible end. This preserves
-absolute distances, query alignment and mask offsets. Only place pages
-that overlap at least one reader interval. A gap uses the ordinary
-in-range padding index. The reader windows already exclude it. The same
-test selects uploads and emits indices, independently for each lane.
+For each lane, intersect each reader's query windows with its logical
+chunk, if any. Round starts down to page boundaries and merge overlapping
+or adjacent runs. Bind each run directly against the page authority.
 An all-empty lane needs no pages. Explicit mask holes alone never prove
 a page can be omitted. Public update views still map every requested page
 and return their slot mappings.
 
+The planner chooses one page order for allocation and execution.
+
+- A single reader or readers with a common trailing frontier use one
+  contiguous range.
+- Ordinary independent windows can sit next to each other in the private
+  table. Removing a whole gap shifts each trailing window and its valid
+  end equally. A leading window still starts at zero. Map each mask or
+  dynamic bias column back to its **original** key before staging.
+- Intrinsic index rules and potentially pinned linear ramps keep their
+  original offsets. A gap uses the ordinary in-range padding index.
+  The gap still costs no KV slots.
+
 ```text
-16 keys per page     0..15      16..31     32..47
+16 keys per page     0..15       16..31       32..47
 reader A              0..1
-reader B                                    44..46
-table                slot 0     padding    slot 1
+reader B                                      44..46
+source ends           2                       47
+
+private table        slot 0      slot 1
+source keys           0..15       32..46
+local ends            2           31
 ```
 
 The [distant-window test](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
 also places two readers at opposite ends of 32,767 keys. With two queries
 each and left distance one, each window can straddle at most two pages.
-Four 256-byte slots suffice. The 42,096-byte binding budget includes the
-2,048-entry INT32 table, a shared Boolean mask of 32,768 keys, two INT64
-lengths, Q and both contexts. The first read writes two live pages and
-swapping the ends copies no KV. A provider executing dense Gather may
-still use workspace proportional to the full table width.
+The joint binding drops from 42,096 to **1,216 bytes**. Four 256-byte
+KV slots, a 16-byte INT32 table, a 64-byte Boolean mask, two INT64 lengths,
+Q and both contexts fit. The first read writes two live pages and swapping
+the ends copies no KV. The caller's source mask and full history stay
+intact. This budget excludes execution workspace. A dense Gather now
+sees 64 key positions instead of 32,768.
 
 Each distinct ONNX `nonpad_kv_seqlen` input uses one INT64 per lane,
-relative to the first projected page. A reader of the physical end uses
+expressed in projected coordinates. A reader of the physical end uses
 the full observed extent. Equal values at run time do not prove identical
 sources. For example, with 16-row pages and visible ends 0 and 35, a
 two-query group with left distance 1 needs only slots 32 through 34.
@@ -5133,8 +5146,9 @@ For page size P and chunk size S, a chunk can start at most
 row per additional query. For example, a single query over 8-row chunks
 fits in one 16-row page, while 15-row chunks can straddle two pages.
 Cap the pool at the smaller of the total table entries and the sum of
-per-reader page bounds across the batch. Only the table width bounds
-explicit mask bindings and any dense fallback. A preallocated tensor
+per-reader page bounds across the batch. Compact order also caps each
+table row at the sum of its reader bounds. This bounds the key axis
+of staged masks and dense fallback tensors. A preallocated tensor
 replica keeps its original shapes. If a query exceeds the available
 width, staging fails before any fork. Use `InvocationSession` for
 readers that also need a log normalizer.

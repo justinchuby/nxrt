@@ -100,15 +100,43 @@ fn leading_keys(v: KvVisibility, rows: usize) -> Option<usize> {
     rows.checked_add(right)
 }
 
-// With a common trailing frontier every nonempty window reaches
-// that frontier. Its union with other trailing windows has no gap.
-pub(super) fn shared_frontier(region: &KvRowRegion) -> bool {
-    // ReplicaLayout::query_width admits only one new key and one query
-    // per append lane. AfterPast therefore ends at the live tail here.
-    identical(region.reader_length_sources())
-        && region
-            .reader_options()
-            .all(|r| r.alignment != KvAlignment::Start)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageOrder {
+    Contiguous,
+    PreserveOffsets,
+    Compact,
+}
+
+impl PageOrder {
+    pub(super) fn select(region: &KvRowRegion) -> Self {
+        // A common trailing frontier leaves no interior gaps. Appends
+        // bind one new key and one query, so AfterPast ends at the tail.
+        if region.readers() <= 1
+            || (identical(region.reader_length_sources())
+                && region
+                    .reader_options()
+                    .all(|r| r.alignment != KvAlignment::Start))
+        {
+            return Self::Contiguous;
+        }
+        // Moving an ordinary window shifts its frontier and all its keys
+        // equally. Intrinsic index rules and a potentially pinned absolute
+        // ramp still depend on the distance between windows.
+        if region.reader_options().all(|r| match r.score {
+            None
+            | Some(
+                KvScoreKind::Visibility { .. }
+                | KvScoreKind::Additive { .. }
+                | KvScoreKind::Positions { .. },
+            ) => true,
+            Some(KvScoreKind::Linear { masked, .. }) => masked,
+            Some(KvScoreKind::Indices { .. }) => false,
+        }) {
+            Self::Compact
+        } else {
+            Self::PreserveOffsets
+        }
+    }
 }
 
 /// Bound new allocations by the widest possible reader. A window can
@@ -119,15 +147,15 @@ pub(super) fn bounded_layout(
     region: &KvRowRegion,
     page: usize,
     widest: NonZeroUsize,
+    order: PageOrder,
 ) -> ReplicaLayout {
     // Independent prefixes can put two sliding windows many pages apart.
     // Chunk membership always uses the physical history, so the union
     // still fits the widest chunk span even with different valid ends.
-    let common_end = shared_frontier(region);
-    let common_start = region
-        .reader_options()
-        .all(|r| r.alignment == KvAlignment::Start);
-    // Table columns retain logical distances for standard Attention.
+    let shared_origin = order == PageOrder::Contiguous
+        || region
+            .reader_options()
+            .all(|r| r.alignment == KvAlignment::Start);
     // Physical storage only needs the union, bounded by the sum of the
     // individual page counts even when the two ends are far apart.
     let mut columns = 0;
@@ -148,11 +176,10 @@ pub(super) fn bounded_layout(
         };
         let pages = span.min(window.unwrap_or(span));
         resident = resident.saturating_add(pages);
-        columns = columns.max(if common_start || common_end {
-            pages
-        } else {
-            span
-        });
+        columns = columns.max(if shared_origin { pages } else { span });
+    }
+    if order == PageOrder::Compact {
+        columns = columns.min(resident);
     }
     layout.blocks_per_sequence = columns;
     layout.blocks = layout.blocks.min(layout.batch * columns.min(resident));
@@ -454,7 +481,7 @@ pub(super) fn fill_mask(
     dst: &mut [u8],
     heads: usize,
     mask_rows: usize,
-    range: &Range<usize>,
+    range: super::ProjectedKeys<'_>,
     length: usize,
     query: KvQueryRow<'_>,
     changes: &mut [Range<usize>],
@@ -467,9 +494,7 @@ pub(super) fn fill_mask(
         let row = index % mask_rows;
         let remaining = query.count - row;
         let (start, end) = AttentionWindow::reader_range(&query, length, remaining);
-        let start = start.clamp(range.start, range.end);
-        let end = end.clamp(start, range.end);
-        let span = start - range.start..end - range.start;
+        let span = range.relative(start)..range.relative(end.max(start));
         let offset = |h, u, width| {
             let i = if h == 1 { 0 } else { head };
             let j = if u == 1 { 0 } else { row };
@@ -494,25 +519,29 @@ pub(super) fn fill_mask(
                 if l == 1 {
                     write_row(out, span, 0, track, |_| data[base])
                 } else {
-                    let visible = &data[base + start..base + end];
-                    if !track {
+                    if !track && range.0.len() == 1 {
+                        let start = range.absolute(span.start);
+                        let visible = &data[base + start..base + start + span.len()];
                         out[..span.start].fill(0);
                         out[span.clone()].copy_from_slice(visible);
                         out[span.end..].fill(0);
                         continue;
                     }
-                    write_row(out, span, 0, true, |k| visible[k])
+                    let start = span.start;
+                    write_row(out, span, 0, track, |k| {
+                        data[base + range.absolute(start + k)]
+                    })
                 }
             }
             KvScore::Mask(KvRowMask::Additive([_, h, u, l], values)) => {
                 let base = offset(h, u, l);
-                bias_row(out, span, start, track, |k| {
+                bias_row(out, span, range, track, |k| {
                     Some(values[base + if l == 1 { 0 } else { k }])
                 })
             }
             KvScore::Linear { slopes, visible } => {
                 let m = slope(slopes);
-                bias_row(out, span, start, track, |k| {
+                bias_row(out, span, range, track, |k| {
                     valid(visible, k).then_some(m * k as f32)
                 })
             }
@@ -525,14 +554,15 @@ pub(super) fn fill_mask(
                 let q = coord(length - remaining);
                 if let KvPositionRule::Distance(slopes) = rule {
                     let m = slope(slopes);
-                    bias_row(out, span, start, track, |k| {
+                    bias_row(out, span, range, track, |k| {
                         let key = coord(k);
                         (valid(visible, k) && rule.allows(q, key))
                             .then(|| -(q.abs_diff(key) as f32) * m)
                     })
                 } else {
+                    let start = span.start;
                     write_row(out, span, 0, track, |i| {
-                        let k = start + i;
+                        let k = range.absolute(start + i);
                         u8::from(valid(visible, k) && rule.allows(q, coord(k)))
                     })
                 }
@@ -553,16 +583,21 @@ pub(super) fn fill_mask(
 fn bias_row(
     out: &mut [u8],
     span: Range<usize>,
-    start: usize,
+    keys: super::ProjectedKeys<'_>,
     track: bool,
     value: impl Fn(usize) -> Option<f32>,
 ) -> Range<usize> {
+    let start = span.start;
     write_row(
         out.as_chunks_mut::<4>().0,
         span,
         f32::NEG_INFINITY.to_le_bytes(),
         track,
-        |k| value(start + k).unwrap_or(f32::NEG_INFINITY).to_le_bytes(),
+        |k| {
+            value(keys.absolute(start + k))
+                .unwrap_or(f32::NEG_INFINITY)
+                .to_le_bytes()
+        },
     )
 }
 
