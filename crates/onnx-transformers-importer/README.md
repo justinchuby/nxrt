@@ -1889,9 +1889,11 @@ JSON array of greedy token IDs, including streaming control tokens. Add
 and omit control tokens. Both modes use the full finalization budget rather
 than stopping on a token. Pass `-` instead of a file path to read mono
 signed PCM16 little-endian samples from standard input at the checkpoint
-rate. In that mode the example reads one overlapping window at a time,
-finishes on EOF, and prints the result after decoding. It does not expose
-a live request API.
+rate. In that mode the example reads one overlapping window at a time
+and finalizes on EOF. Use `--stream-tokens` instead of `--text` to emit
+one JSON integer per line, flushed before reading the next window. This
+includes control tokens and emits no final array. The example does not
+expose a live request API.
 
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,
