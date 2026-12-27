@@ -1913,7 +1913,10 @@ pub(crate) fn celu_scalar(x: f32, alpha: f32) -> f32 {
     if x.is_nan() {
         return x;
     }
-    x.max(0.0) + (alpha * ((x / alpha).exp() - 1.0)).min(0.0)
+    // A negative alpha can make the second term -0. Resolve the
+    // max(-0, +0) tie explicitly so their sum is +0 on every target.
+    let positive = if x > 0.0 { x } else { 0.0 };
+    positive + (alpha * ((x / alpha).exp() - 1.0)).min(0.0)
 }
 
 /// `Elu(x) = x` for `x >= 0`, `alpha * (e^x - 1)` below it.
@@ -2610,11 +2613,10 @@ mod avx2 {
             let zero = _mm256_setzero_ps();
             let e = exp_full_ps(_mm256_mul_ps(x, inv_alpha));
             let neg = _mm256_mul_ps(alpha, _mm256_sub_ps(e, _mm256_set1_ps(1.0)));
-            // Operand order is load-bearing: `maxps a, b` returns `b` when
-            // either operand is NaN, so `max(x, zero)` would quietly turn NaN
-            // into 0. Passing `x` second propagates it, matching the scalar
-            // reference. Same argument for `minps` on the negative half.
-            _mm256_add_ps(_mm256_max_ps(zero, x), _mm256_min_ps(zero, neg))
+            // MAXPS and MINPS select the second operand on NaN or ties.
+            // Keep x second to propagate NaN. Keep +0 second on the
+            // negative half so -0 from both terms cannot survive the sum.
+            _mm256_add_ps(_mm256_max_ps(zero, x), _mm256_min_ps(neg, zero))
         }
     }
 
@@ -4125,6 +4127,22 @@ mod tests {
     }
 
     // Exercise the fallback directly even on hosts that vectorize short slices.
+    #[test]
+    fn celu_negative_alpha_returns_positive_zero_in_every_lane() {
+        let x = [-0.0, 0.0, f32::NAN].repeat(11);
+        let mut out = vec![1.0; x.len()];
+        celu_f32_slice(&x, &mut out, -2.0);
+        for (&input, &value) in x.iter().zip(&out) {
+            for y in [value, celu_scalar(input, -2.0)] {
+                if input.is_nan() {
+                    assert!(y.is_nan());
+                } else {
+                    assert_eq!(y.to_bits(), 0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn celu_scalar_path_agrees_with_the_vector_path() {
         let specials = [

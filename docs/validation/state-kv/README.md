@@ -410,6 +410,8 @@ already excludes tiled attention. Any visible intermediate or unproven
 shape preserves the source operators. Each call checks every index before
 dispatch. Negative indices use the ordinary Gather normalization rule.
 
+The historical counts below predate [packed Boolean inputs](#multiple-queries-per-history).
+
 |Backing|Query gather|Indexed attention|Total repacked bytes per call|
 |---|---:|---:|---:|
 |Host|392|1,040|1,432|
@@ -816,7 +818,18 @@ rules with dynamic and bound readers, eight calls in total.
 |Debug plugin on the same Metal backend|Graph executions|Repacked input bytes|
 |---|---:|---:|
 |`4a972edc8` with separate gathers|32|38,272|
-|Indexed multi-row reads|16|27,776|
+|`4a0ffd7fb` indexed multi-row reads|16|27,776|
+|Indexed reads with packed Boolean masks|16|22,816|
+
+A single reader without a mask repacked 904 bytes. Two 32-key padding
+rows added 8 bytes instead of 256. Eight chunk rows added 32 instead of
+1,024. The FP32 bias still added 2,048 bytes. The public Boolean binding
+keeps one byte per key. Drift writes one bit per key to a private INT32
+input, rounding each row up to a whole word. The scalar mask broadcasts.
+A short vector hides every missing key, including unused bits in its last
+word. The 32,768-key packing test checks a 4,096-byte payload. Run both
+indexed kernel tests by replacing the exact filter with
+`attention::indexed::tests::metal_` and removing `--exact`.
 
 Each reader still binds the page pools separately and materializes scores
 and probabilities. The counts measure this fixture's input packing only.

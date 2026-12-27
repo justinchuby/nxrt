@@ -160,7 +160,9 @@ impl Activation {
                     return x;
                 }
                 let a = f64::from(alpha);
-                x.max(0.0) + (a * ((x / a).exp() - 1.0)).min(0.0)
+                // Match celu_scalar on the signed-zero tie.
+                let positive = if x > 0.0 { x } else { 0.0 };
+                positive + (a * ((x / a).exp() - 1.0)).min(0.0)
             }
             Self::Mish => x * (x.max(0.0) + (-x.abs()).exp().ln_1p()).tanh(),
         }
