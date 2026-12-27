@@ -7,7 +7,7 @@
 //! remain owned by the execution provider itself; this module only manages
 //! cache-path naming and lookup.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,12 +17,13 @@ use nxrt_ep_api::abi::{NativePluginSpec, PluginLibrary, PluginModelCompatibility
 use nxrt_ep_api::{SharedWeightGroup, WeightId};
 use nxrt_ir::{Attribute, Dim, Graph, WeightRef};
 use nxrt_loader::WeightStore;
+use prost::Message;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, SessionError};
 
-const CACHE_SCHEMA_TAG: &[u8] = b"nxrt-epcontext-cache-v4";
+const CACHE_SCHEMA_TAG: &[u8] = b"nxrt-epcontext-cache-v5";
 const GROUP_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
 static MANIFEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -642,11 +643,71 @@ fn hash_value_ref(h: &mut Sha256, graph: &Graph, vid: nxrt_ir::ValueId) {
     h.update(vid.0.to_le_bytes());
     let val = graph.value(vid);
     hash_str(h, val.name.as_deref().unwrap_or(""));
+    // Preserve recursive types, nominal state identity and absent rank.
+    // Tensor inference can specialize a declaration without replacing it.
+    if let Some(ty) = nxrt_loader::encoder::value_info_type(graph, vid) {
+        h.update([1]);
+        hash_bytes(h, &ty.encode_to_vec());
+    } else {
+        h.update([0]);
+    }
+    h.update([
+        val.tensor_dtype().is_some() as u8,
+        val.tensor_shape().is_some() as u8,
+    ]);
     h.update((val.dtype().to_onnx() as u32).to_le_bytes());
     h.update((val.shape().len() as u64).to_le_bytes());
     for dim in val.shape() {
         hash_dim(h, dim);
     }
+}
+
+pub(super) fn has_context(graph: &Graph) -> bool {
+    graph
+        .nodes()
+        .values()
+        .any(|n| nxrt_ir::is_ep_context_op(&n.op_type, n.domain()))
+}
+
+/// Check the decoded artifact before provider preparation. Arena and symbol
+/// IDs are graph-local. Match ordered declarations and the equality relation
+/// across *both* inputs and outputs after dimension specialization.
+pub(super) fn restore_boundary(source: &Graph, cached: &mut Graph) -> Result<()> {
+    let mut forward = HashMap::new();
+    let mut reverse = HashMap::new();
+    let mut same_dim = |(a, b): (&Dim, &Dim)| match (a, b) {
+        (Dim::Symbolic(x), Dim::Symbolic(y)) => {
+            *forward.entry(*x).or_insert(*y) == *y && *reverse.entry(*y).or_insert(*x) == *x
+        }
+        _ => a == b,
+    };
+    let matches = |(left, right): (&[nxrt_ir::ValueId], &[nxrt_ir::ValueId])| {
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(&x, &y)| {
+                let a = source.value(x);
+                let b = cached.value(y);
+                a.name == b.name
+                    && a.tensor_dtype() == b.tensor_dtype()
+                    && a.rank() == b.rank()
+                    && nxrt_loader::encoder::value_info_type(source, x)
+                        == nxrt_loader::encoder::value_info_type(cached, y)
+                    && a.shape().iter().zip(b.shape()).all(&mut same_dim)
+            })
+    };
+    if !has_context(cached)
+        || ![
+            (source.inputs(), cached.inputs()),
+            (source.outputs(), cached.outputs()),
+        ]
+        .into_iter()
+        .all(matches)
+    {
+        return Err(SessionError::Internal("cached EPContext is missing or has a different input/output contract; recompile from the source graph".into()));
+    }
+    for (port, axis) in source.varying_boundary_extents() {
+        cached.declare_varying_boundary_extent(port, axis);
+    }
+    Ok(())
 }
 
 fn hash_graph_body(
@@ -671,6 +732,13 @@ fn hash_graph_body(
     }
 
     // 2. Graph inputs & outputs (including canonical ValueId & resolved static shapes).
+    let mut axes: Vec<_> = graph.varying_boundary_extents().collect();
+    axes.sort_unstable();
+    h.update((axes.len() as u64).to_le_bytes());
+    for (port, axis) in axes {
+        hash_str(h, port);
+        h.update((axis as u64).to_le_bytes());
+    }
     for port_list in [graph.inputs(), graph.outputs()] {
         h.update((port_list.len() as u64).to_le_bytes());
         for &vid in port_list {
@@ -923,6 +991,112 @@ mod tests {
             "changed weight payload must invalidate cache key"
         );
         assert_ne!(k_ar1, k_opt, "changed EP option must invalidate cache key");
+    }
+
+    #[test]
+    fn cache_separates_rank_nominal_type_and_replay_contracts() {
+        let store = WeightStore::new();
+        let spec = make_spec(&[]);
+        let key = |g: &Graph| compute_model_fingerprint(g, &store, &spec).unwrap();
+        let mut graph = Graph::new();
+        let port = graph.create_named_value("feedback", DataType::Float32, vec![]);
+        graph.add_input(port);
+        let scalar = key(&graph);
+        graph.mark_value_shape_unknown(port);
+        assert_ne!(key(&graph), scalar);
+
+        graph
+            .value_mut(port)
+            .set_declared_type(Some(nxrt_ir::state::kv_cache_type()));
+        let kv = key(&graph);
+        graph
+            .value_mut(port)
+            .set_declared_type(Some(nxrt_ir::state::bundle_type()));
+        assert_ne!(kv, key(&graph));
+
+        let mut a = make_graph(1, 1.0);
+        let mut b = a.clone();
+        a.declare_varying_boundary_extent("x", 1);
+        assert_ne!(key(&a), key(&b));
+        b.declare_varying_boundary_extent("y", 1);
+        assert_ne!(key(&a), key(&b));
+        b.declare_varying_boundary_extent("x", 1);
+        a.declare_varying_boundary_extent("y", 1);
+        assert_eq!(key(&a), key(&b));
+    }
+
+    fn feedback_graph() -> Graph {
+        let mut g = Graph::new();
+        g.set_opset_import("", 21);
+        g.set_opset_import("com.microsoft", 1);
+        // The unused symbol disappears on export.
+        g.intern_symbol("unused");
+        let rows = g.intern_symbol("rows");
+        let mut port =
+            |name| g.create_named_value(name, DataType::Float32, vec![rows.into(), 4.into()]);
+        let x = port("x");
+        let h = port("h");
+        let y = port("y");
+        let next = port("next");
+        g.set_inputs(vec![x, h]);
+        g.set_outputs(vec![y, next]);
+        g.insert_node(
+            Node::new(
+                NodeId(0),
+                "EPContext",
+                vec![Some(x), Some(h)],
+                vec![y, next],
+            )
+            .with_domain("com.microsoft"),
+        );
+        g
+    }
+
+    #[test]
+    fn reload_restores_varying_axes_and_requires_the_ordered_feedback_interface() {
+        let mut source = feedback_graph();
+        source.declare_varying_boundary_extent("next", 0);
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&source)).unwrap();
+        let mut cached = nxrt_loader::load_model_bytes(&bytes, &Default::default()).unwrap();
+        assert!(!cached.preserves_varying_boundary_extents(&source));
+        let rows = cached.intern_symbol("rows");
+        assert_ne!(source.intern_symbol("rows"), rows);
+        restore_boundary(&source, &mut cached).unwrap();
+        assert_eq!(cached.varying_extent_symbols().collect::<Vec<_>>(), [rows]);
+
+        let mut swapped = cached.clone();
+        swapped.set_outputs(vec![cached.outputs()[1], cached.outputs()[0]]);
+        assert!(restore_boundary(&source, &mut swapped).is_err());
+        swapped = cached.clone();
+        swapped.set_inputs(vec![cached.inputs()[1], cached.inputs()[0]]);
+        assert!(restore_boundary(&source, &mut swapped).is_err());
+
+        let next = cached.outputs()[1];
+        let mut resized = cached.clone();
+        resized
+            .value_mut(next)
+            .set_shape(vec![rows.into(), 8.into()]);
+        assert!(restore_boundary(&source, &mut resized).is_err());
+        // Retain the original declaration but break the inferred equality.
+        let split = cached.intern_symbol("other");
+        cached
+            .value_mut(next)
+            .set_shape(vec![split.into(), 4.into()]);
+        assert!(restore_boundary(&source, &mut cached).is_err());
+        assert!(restore_boundary(&cached, &mut source).is_err());
+    }
+
+    #[test]
+    fn reload_declines_an_ordinary_model_before_dispatch() {
+        let graph = make_graph(1, 1.0);
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+        let result = crate::SessionBuilder::new()
+            .model_bytes(bytes)
+            .build_prepared(None, Some(&graph));
+        let Err(SessionError::Internal(reason)) = result else {
+            panic!("ordinary graph was accepted as a cached EPContext");
+        };
+        assert!(reason.contains("recompile from the source graph"));
     }
 
     #[test]

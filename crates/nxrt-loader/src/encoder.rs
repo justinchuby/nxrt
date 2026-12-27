@@ -1282,19 +1282,26 @@ fn encode_value_info(graph: &Graph, vid: ValueId, names: &GraphNames) -> ValueIn
     ValueInfoProto {
         name: names.get(vid).to_string(),
         metadata_props: value.metadata_props.clone(),
-        r#type: value.declared_type.clone().or_else(|| {
-            graph.value_type_is_known(vid).then(|| {
-                let mut tp = encode_tensor_type(graph, value.dtype(), value.shape());
-                if !graph.value_shape_is_known(vid)
-                    && let Some(type_proto::Value::TensorType(tensor)) = &mut tp.value
-                {
-                    tensor.shape = None;
-                }
-                tp
-            })
-        }),
+        r#type: value_info_type(graph, vid),
         ..Default::default()
     }
+}
+
+/// The type this value would expose at an ONNX boundary. Preserve the full
+/// declaration when present, otherwise project the known tensor facts.
+pub fn value_info_type(graph: &Graph, vid: ValueId) -> Option<TypeProto> {
+    let value = graph.value(vid);
+    value.declared_type.clone().or_else(|| {
+        graph.value_type_is_known(vid).then(|| {
+            let mut tp = encode_tensor_type(graph, value.dtype(), value.shape());
+            if !graph.value_shape_is_known(vid)
+                && let Some(type_proto::Value::TensorType(tensor)) = &mut tp.value
+            {
+                tensor.shape = None;
+            }
+            tp
+        })
+    })
 }
 
 /// Build a tensor `TypeProto` from an element type and shape.

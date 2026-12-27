@@ -242,6 +242,14 @@ impl Graph {
             .insert(axis);
     }
 
+    /// Caller-declared axes, including those without a resolved symbol.
+    /// Iteration order is unspecified. These facts are absent from ONNX.
+    pub fn varying_boundary_extents(&self) -> impl Iterator<Item = (&str, usize)> + '_ {
+        self.varying_boundary_extents
+            .iter()
+            .flat_map(|(port, axes)| axes.iter().map(move |&axis| (port.as_str(), axis)))
+    }
+
     /// Check that the source's named varying axes survived preparation,
     /// including axes whose symbols are not resolved yet.
     pub fn preserves_varying_boundary_extents(&self, source: &Self) -> bool {
