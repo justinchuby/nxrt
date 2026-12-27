@@ -7,6 +7,7 @@ use nxrt_engine::pipeline::frame_bank::{
     PropagatedFrameUpdate, PyramidFrameDetector, TrackingFrameRuntime, TrackingFrameVision,
 };
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use nxrt_model_io::Tokenizer;
 use nxrt_preprocess::image::ImagePreprocessor;
 use nxrt_session::{
     ExecutionProviderOrder, InferenceSession, Tensor, cpu_allocator,
@@ -98,10 +99,52 @@ fn main() -> Result<()> {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
+fn encode_prompt(checkpoint: &Path, text: &str) -> Result<(Vec<i64>, Vec<bool>)> {
+    ensure!(!text.trim().is_empty(), "SAM3 Video text prompt is empty");
+    const MAX_TOKENIZER_BYTES: u64 = 64 * 1024 * 1024;
+    let path = checkpoint.join("tokenizer.json");
+    let mut bytes = Vec::new();
+    File::open(&path)
+        .with_context(|| {
+            format!(
+                "open {}; supply the checkpoint tokenizer.json or pass token IDs",
+                path.display()
+            )
+        })?
+        .take(MAX_TOKENIZER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read SAM3 Video tokenizer at {}", path.display()))?;
+    ensure!(
+        bytes.len() as u64 <= MAX_TOKENIZER_BYTES,
+        "SAM3 Video tokenizer exceeds {MAX_TOKENIZER_BYTES} bytes; provide the original tokenizer.json or pass token IDs"
+    );
+    let tokenizer = Tokenizer::from_json_bytes(&bytes, &path.display().to_string())?;
+    let encoding = tokenizer.inner().encode(text, true).map_err(|error| {
+        anyhow!(
+            "encode the SAM3 Video prompt with {}: {error}",
+            path.display()
+        )
+    })?;
+    let tokens = encoding
+        .get_ids()
+        .iter()
+        .copied()
+        .map(i64::from)
+        .collect::<Vec<_>>();
+    let mask = encoding.attention_mask();
+    ensure!(
+        tokens.len() == mask.len()
+            && mask.contains(&1)
+            && mask.iter().all(|&value| matches!(value, 0 | 1)),
+        "SAM3 Video tokenizer must emit one binary attention flag per token with at least one kept token"
+    );
+    Ok((tokens, mask.into_iter().map(|value| value != 0).collect()))
+}
+
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let checkpoint = args.next().context(
-        "usage: sam3_video CHECKPOINT MAPPING_BYTES BANK_SLOTS SEED_BYTES OUTPUT_PIXELS TOKEN_IDS FRAME...",
+        "usage: sam3_video CHECKPOINT MAPPING_BYTES BANK_SLOTS SEED_BYTES OUTPUT_PIXELS (TOKEN_IDS | --text PROMPT) FRAME...",
     )?;
     let mut next = |name: &str| -> Result<String> {
         args.next()
@@ -121,15 +164,22 @@ fn run() -> Result<()> {
     let output_pixels = next("OUTPUT_PIXELS")?
         .parse::<NonZeroUsize>()
         .context("OUTPUT_PIXELS must be positive")?;
-    let tokens = next("TOKEN_IDS")?
-        .split(',')
-        .map(str::parse::<i64>)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("TOKEN_IDS must be comma-separated Int64 IDs")?;
+    let prompt_arg = next("TOKEN_IDS or --text")?;
+    let (tokens, keep) = if prompt_arg == "--text" {
+        encode_prompt(Path::new(&checkpoint), &next("PROMPT")?)?
+    } else {
+        let tokens = prompt_arg
+            .split(',')
+            .map(str::parse::<i64>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("TOKEN_IDS must be comma-separated Int64 IDs or use --text PROMPT")?;
+        let keep = vec![true; tokens.len()];
+        (tokens, keep)
+    };
     let mut frames = args.peekable();
     ensure!(
         frames.peek().is_some(),
-        "supply at least one encoded frame after TOKEN_IDS"
+        "supply at least one encoded frame after the prompt"
     );
 
     let options = ImportOptions::default();
@@ -168,10 +218,10 @@ fn run() -> Result<()> {
             && tokens
                 .iter()
                 .all(|&id| { usize::try_from(id).is_ok_and(|id| id < prompt.vocab_size) }),
-        "TOKEN_IDS exceed the checkpoint's context or vocabulary; use this detector's tokenizer"
+        "prompt tokens exceed the checkpoint's context or vocabulary; shorten the prompt or use this detector's tokenizer"
     );
     let prompt = FramePromptEncoder::new(session(prompt.graph, prompt.weights)?, "pooler_output")?
-        .encode(0, &tokens, &vec![true; tokens.len()])?;
+        .encode(0, &tokens, &keep)?;
     let detector = PyramidFrameDetector::new(
         session(detector_vision.graph, detector_vision.weights)?,
         FrameDetector::new(session(detector_head.graph, detector_head.weights)?)?,
@@ -329,4 +379,30 @@ fn run() -> Result<()> {
         println!("frame {frame}: {objects:?}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_prompt_preserves_tokenizer_special_tokens_and_padding_mask() {
+        let checkpoint = tempfile::tempdir().unwrap();
+        std::fs::write(
+            checkpoint.path().join("tokenizer.json"),
+            r#"{
+                "version":"1.0",
+                "padding":{"strategy":{"Fixed":4},"direction":"Right","pad_to_multiple_of":null,
+                    "pad_id":0,"pad_type_id":0,"pad_token":"[PAD]"},
+                "model":{"type":"WordLevel","vocab":{"[PAD]":0,"cat":1,"[SEP]":2,"[CLS]":3},"unk_token":"[PAD]"},
+                "post_processor":{"type":"BertProcessing","sep":["[SEP]",2],"cls":["[CLS]",3]}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            encode_prompt(checkpoint.path(), "cat").unwrap(),
+            (vec![3, 1, 2, 0], vec![true, true, true, false])
+        );
+        assert!(encode_prompt(checkpoint.path(), " ").is_err());
+    }
 }

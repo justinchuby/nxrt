@@ -3995,6 +3995,7 @@ dependencies = [
  "nxrt-memory-api",
  "nxrt-metadata",
  "nxrt-mobius",
+ "nxrt-model-io",
  "nxrt-preprocess",
  "nxrt-session",
  "onnx-gguf-importer",
