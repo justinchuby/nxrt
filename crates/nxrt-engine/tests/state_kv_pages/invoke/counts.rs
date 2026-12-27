@@ -69,6 +69,10 @@ impl KvRowStore for CountOperations<PagedKvStore> {
 }
 
 impl StoredKv for CountOperations<Box<dyn StoredKv>> {
+    fn supports_exact_export(&self) -> bool {
+        self.inner.supports_exact_export()
+    }
+
     fn read(&self, request: RowRead<'_>) -> StoreResult<()> {
         self.counts.reads.fetch_add(1, Ordering::Relaxed);
         self.inner.read(request)

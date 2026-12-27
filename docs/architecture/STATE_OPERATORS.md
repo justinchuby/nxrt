@@ -958,6 +958,52 @@ Across scopes it copies them into the consumer's budget. The plan reports
 payload bytes only. Installation also needs space for descriptors and tables.
 Dropping the plan or failing any allocation leaves the producer in charge.
 
+#### Changing owners explicitly
+
+For independently opened programs, use the same admission rules and opt
+into lossless Host copies for foreign owners. A matching slot name still
+requires the caller to verify model semantics. No branch permission can be
+gained by changing storage.
+
+```rust,ignore
+let plan = consumer.plan_migration(&mut state, max_host_bytes)?;
+for (slot, bytes) in plan.migrated_slots() {
+    println!("{slot} changes owners ({bytes} payload bytes)");
+}
+plan.install()?;
+```
+
+```text
+producer state ──► check all contracts and total payload
+                              │
+                              ▼
+                 stage a private destination
+                   shared slot    ──► pin
+                   foreign slot   ──► exact Host import
+                   tensor carry   ──► share or copy
+                              │
+                 ┌────────────┴────────────┐
+              failure                    success
+                 ▼                         ▼
+           drop staging              publish together
+           resume producer           advance on consumer
+```
+
+The budget covers each migrating slot once plus cross-scope tensor
+carries. It is a logical payload limit. Physical pages, temporary export
+buffers, packing and allocator overhead can raise peak memory. Even empty
+histories need a new owner when crossing domains. Planning checks the full
+bundle schema, KV geometry, capacity and store capabilities without
+exporting, importing or reserving pages. A stored source must guarantee
+exact export of the pinned history. A receiving store must guarantee exact
+FP32 import. Neither guarantee requires prefix recovery. Dense KV can feed
+a store directly. Dense destination tensors use the receiving allocator.
+
+Only installation touches payloads. All replacements stay private until
+the last import succeeds. A failed transfer releases the candidates and
+leaves the producer, its turn number and existing forks intact. Ordinary
+`plan_handoff` continues to reject foreign owners.
+
 The [package test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
 moves opaque recurrent and KV slots. The [mixed test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
 keeps two KV histories, LSTM state, an accumulator, a random stream and a

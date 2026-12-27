@@ -45,6 +45,38 @@ enum Input {
 #[derive(Clone)]
 pub struct SharedStateInput(Input);
 
+/// A checked, exact transfer of one pinned value into a different owner.
+/// Does not reserve destination resources or publish the new value.
+#[must_use]
+pub struct StateMigration<'a> {
+    target: &'a SharedStateInput,
+    source: StateValue,
+    bytes: usize,
+}
+
+impl StateMigration<'_> {
+    /// Logical Host payload, excluding staging and physical store overhead.
+    pub fn payload_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn stage(self, allocator: &crate::HostTensorAllocator) -> Result<StateValue> {
+        match &self.target.0 {
+            Input::Kv(owner, _) => owner.migrate(&self.source, allocator),
+            Input::Bundle(binding, _) => {
+                let fields = self
+                    .source
+                    .dense()
+                    .expect("checked TensorBundle")
+                    .iter()
+                    .map(|field| allocator.copy_tensor(field))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                binding.retain(fields, None)
+            }
+        }
+    }
+}
+
 impl InvocationSession {
     pub fn shared_state_input(&self, input: &str) -> Result<SharedStateInput> {
         Ok(self.state_input(input)?.1.clone())
@@ -145,28 +177,55 @@ impl SharedStateInput {
         }
     }
 
-    /// Check initializer compatibility without copying or exporting data.
-    pub fn validate(&self, value: &StateValue) -> Result<()> {
+    // Both admission paths enforce the same graph contract. Only a
+    // compatible value can be classified as shared or foreign.
+    fn shares_owner(&self, value: &StateValue) -> Result<bool> {
         match &self.0 {
             Input::Kv(owner, r) => {
-                if !owner.owns(value) {
-                    return Err(rejected(
-                        "foreign KVCache owner, explicitly bind the same owner in both sessions"
-                            .into(),
-                    ));
-                }
                 let history = value.history()?;
                 if !r.accepts(history) {
                     return Err(rejected(format!("KVCache requires {r:?}, got {history:?}")));
                 }
-                Ok(())
+                Ok(owner.owns(value))
             }
-            Input::Bundle(b, _) => b.accepts(
-                value
+            Input::Bundle(binding, _) => {
+                let other = value
                     .bundle()
-                    .ok_or_else(|| rejected("expected TensorBundle, got KVCache".into()))?,
-            ),
+                    .ok_or_else(|| rejected("expected TensorBundle, got KVCache".into()))?;
+                binding.check_schema(other)?;
+                Ok(binding.same_owner(other))
+            }
         }
+    }
+
+    /// Check initializer compatibility without copying or exporting data.
+    pub fn validate(&self, value: &StateValue) -> Result<()> {
+        if !self.shares_owner(value)? {
+            let kind = match &self.0 {
+                Input::Kv(..) => "KVCache",
+                Input::Bundle(..) => "TensorBundle",
+            };
+            return Err(rejected(format!(
+                "foreign {kind} owner, explicitly bind the same owner in both sessions"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return None for an already shared value. A zero-byte migration still
+    /// creates a fresh version with the receiving owner, even for empty KV.
+    pub fn plan_migration(&self, value: &StateValue) -> Result<Option<StateMigration<'_>>> {
+        if self.shares_owner(value)? {
+            return Ok(None);
+        }
+        if let Input::Kv(owner, _) = &self.0 {
+            owner.check_migration(value)?;
+        }
+        Ok(Some(StateMigration {
+            target: self,
+            source: value.clone(),
+            bytes: value.export_bytes()?,
+        }))
     }
 
     /// Import one pair that must satisfy all consumers of this shared slot.

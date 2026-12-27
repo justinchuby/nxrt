@@ -36,6 +36,29 @@ fn session(
 }
 
 #[test]
+fn empty_migration_still_checks_geometry_and_changes_authority() -> anyhow::Result<()> {
+    let capacity = 8.try_into()?;
+    let input = |owner: KvOwner| -> anyhow::Result<_> {
+        Ok(session(native::reload()?.0, cpu()?, &owner)?.shared_state_input("kv_tensor_0")?)
+    };
+    let source = input(KvOwner::dense(capacity))?;
+    let empty = source.empty()?;
+    assert!(source.plan_migration(&empty)?.is_none());
+    let incompatible = limited_pool(2, nxrt_kv::LayerTensorConfig::new(1, 3))?;
+    let wrong = input(KvOwner::with_store(capacity, Arc::new(incompatible)))?;
+    let err = wrong.plan_migration(&empty).err().expect("wrong geometry");
+    assert!(format!("{err:#}").contains("geometry"), "{err:#}");
+    let target = input(KvOwner::with_store(capacity, Arc::new(pool(4)?)))?;
+    let plan = target.plan_migration(&empty)?.expect("foreign owner");
+    assert_eq!(plan.payload_bytes(), 0);
+    let moved = plan.stage(&nxrt_session::HostTensorAllocator::standalone())?;
+    target.validate(&moved)?;
+    assert!(source.validate(&moved).is_err());
+    assert_eq!(moved.history()?, empty.history()?);
+    Ok(())
+}
+
+#[test]
 fn a_tensor_arm_cannot_join_an_opaque_successor() -> anyhow::Result<()> {
     use nxrt_ir::{
         Node, NodeId,

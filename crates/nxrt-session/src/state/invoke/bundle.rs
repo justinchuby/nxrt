@@ -60,11 +60,19 @@ impl InvocationPort {
 
 impl BundleBinding {
     pub(super) fn accepts(&self, other: &Self) -> Result<()> {
-        if !Arc::ptr_eq(&self.owner.0, &other.owner.0) {
+        if !self.same_owner(other) {
             return Err(rejected(
                 "foreign TensorBundle owner, bind both inputs to the same owner".into(),
             ));
         }
+        self.check_schema(other)
+    }
+
+    pub(super) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner.0, &other.owner.0)
+    }
+
+    pub(super) fn check_schema(&self, other: &Self) -> Result<()> {
         if !Arc::ptr_eq(&self.spec, &other.spec) {
             self.spec.check_compatible(&other.spec).map_err(rejected)?;
         }

@@ -31,6 +31,11 @@ fn check(cache: &PagedKvCache, h: KvHistory) -> anyhow::Result<()> {
 }
 
 impl KvRowStore for PagedKvStore {
+    fn check_exact_import(&self, history: KvHistory) -> Result<()> {
+        let loan = self.read().map_err(failure)?;
+        check(loan.cache(), history).map_err(failure)
+    }
+
     fn supports_chunks(&self) -> bool {
         true
     }
@@ -181,6 +186,10 @@ impl StoredKv for PagedHistory {
             sequence: self.sequence,
             bytes_read: &loan.invocation_bytes,
         })
+    }
+
+    fn supports_exact_export(&self) -> bool {
+        true
     }
 
     fn exact_prefixes(&self) -> Option<&dyn ExactKvPrefixes> {
