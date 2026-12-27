@@ -332,6 +332,48 @@ both updates to graph kernels and resolves their output sizes from tensor
 metadata. Compare output and complete K/V bytes to a CPU planning miss
 across widths 2, 1 and 2. Require one successful lookup across these calls.
 
+#### ANE feedback banks
+
+The in-process [feedback plan](../../../crates/nxrt-ep-ane/src/feedback.rs)
+binds the previous bank directly as inputs and a free bank as outputs.
+The caller seeds the first version, runs synchronous steps and can read
+any immutable version back explicitly. The tests below take the Darwin
+host lock and require Apple Silicon with ANE and IOSurface access.
+
+```sh
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort RUST_MIN_STACK=16777216
+bazelisk build //:_nxrt-ep-ane-test //:_nxrt-ep-ane-test-transformer
+bazel-bin/_nxrt-ep-ane-test --ignored --exact --test-threads=1 --nocapture \
+  specialize::tests::resident_history_and_linear_attention_match_host_feedback
+bazel-bin/_nxrt-ep-ane-test-transformer --ignored --exact --test-threads=1 --nocapture \
+  feedback::resident_feedback_keeps_pinned_versions_across_abort_and_reuse
+```
+
+On Apple M5 Ultra, build `26B131`, the following are allocation sizes
+reported by IOSurface. Bank bytes include all versions. Staging covers
+ordinary I/O. Neither column counts the compiled model or driver storage.
+
+|Graph and port type|One logical state|Banks|Bank bytes|Staging bytes|
+|---|---:|---:|---:|---:|
+|CausalConvWithState FP32|128|2|32,768|32,768|
+|LinearAttention gated delta FP32|1,024|2|32,768|98,304|
+|Two linked additions and a reader FP16|64|3|98,304|32,768|
+|Two linked additions and a reader FP32|128|3|98,304|32,768|
+
+For the first two graphs compare eight successive outputs and the final
+state to separate ANE calls that read and upload the history each step.
+All values matched exactly. The resident path binds the state surfaces
+directly across seven intermediate boundaries. This removes 1,792 and
+14,336 logical bytes of explicit state copies respectively (seven reads
+and seven writes). Physical bus traffic and latency were not measured.
+
+The [two-slot case](../../../crates/nxrt-ep-ane/tests/transformer/feedback.rs)
+uses reversed input order and an ordinary output between the state outputs.
+Reject a budget one byte below the allocation. Cancel a completed candidate,
+advance two branches, exhaust the pool, release a pin and resume. Destroy
+the program and use a saved pin to restore explicitly into a different
+plan. Direct use of a foreign bank must fail before dispatch.
+
 #### ANE system compiler cache
 
 On Apple Silicon with access to AppleNeuralEngine and IOSurface, run the
@@ -586,7 +628,7 @@ python3 .github/scripts/verify_hotpath_invariants.py
   for the hardware check.
 
 This evidence is limited to the tested profiles. GPU-native paged execution,
-GPU Philox replay, device-resident ANE feedback, CUDA execution, asynchronous publication
+GPU Philox replay, ANE plugin-resident feedback, CUDA execution, asynchronous publication
 across providers and large-checkpoint throughput remain unverified. The
 assembly and decoder fixtures are deliberately small.
 

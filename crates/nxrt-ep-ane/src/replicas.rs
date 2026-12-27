@@ -45,7 +45,7 @@ impl AneProgramCache {
                     &plan,
                     DataType::Float32,
                     lanes[0].program.clone(),
-                    InputStorage::ShareWithinWave,
+                    InputStorage::Deferred,
                 )?);
             }
             self.entry = Some((graph.clone(), requested, AneReplicas { lanes }));

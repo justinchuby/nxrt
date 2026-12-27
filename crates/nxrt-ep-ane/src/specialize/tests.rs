@@ -2427,3 +2427,92 @@ fn invalid_compiler_policy_is_rejected_before_probing_ane() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires Apple Neural Engine and IOSurfaces"]
+fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    let ep = crate::AneExecutionProvider {
+        allow_fp16_compute: true,
+        ..Default::default()
+    };
+    for (g, slot) in [(causal_history(true), 1), (recurrence(1, "gated_delta"), 3)] {
+        let layout = |&id| {
+            let d = dims(&g, id).unwrap();
+            let s = compute_contiguous_strides(&d).unwrap();
+            (d, s)
+        };
+        let inputs = g.inputs().iter().map(layout).collect::<Vec<_>>();
+        let outputs = g.outputs().iter().map(layout).collect::<Vec<_>>();
+        let mut plan = ep.compile_feedback(&g, &[(slot, 1)], 2, 1 << 20)?;
+        let mut data = inputs
+            .iter()
+            .map(|(d, _)| vec![0f32; d.iter().product()])
+            .collect::<Vec<_>>();
+        data[slot].fill(0.125);
+        let mut state = plan.seed(&[TensorView::new(
+            DevicePtr(data[slot].as_ptr().cast()),
+            DataType::Float32,
+            &inputs[slot].0,
+            &inputs[slot].1,
+            DeviceId::cpu(),
+        )])?;
+        let mut y = vec![0f32; outputs[0].0.iter().product()];
+        for step in 0..8 {
+            for (i, values) in data.iter_mut().enumerate().filter(|(i, _)| *i != slot) {
+                for (j, v) in values.iter_mut().enumerate() {
+                    *v = (((j * 7 + i * 5 + step * 3) % 19) as f32 - 9.) / 32.;
+                }
+            }
+            let views = inputs
+                .iter()
+                .zip(&data)
+                .enumerate()
+                .filter(|(i, _)| *i != slot)
+                .map(|(_, ((d, s), x))| {
+                    TensorView::new(
+                        DevicePtr(x.as_ptr().cast()),
+                        DataType::Float32,
+                        d,
+                        s,
+                        DeviceId::cpu(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let dst = TensorMut::new(
+                DevicePtrMut(y.as_mut_ptr().cast()),
+                DataType::Float32,
+                &outputs[0].0,
+                &outputs[0].1,
+                DeviceId::cpu(),
+            );
+            state = plan.stage(&state, &views, &mut [dst])?;
+            // The independent host path explicitly reads and feeds back every step.
+            let [expected, successor]: [Vec<f32>; 2] = run_native(
+                g.clone(),
+                &data.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            )
+            .try_into()
+            .unwrap();
+            assert_eq!(y, expected);
+            data[slot] = successor;
+        }
+        let mut history = vec![0f32; data[slot].len()];
+        state.read(&mut [TensorMut::new(
+            DevicePtrMut(history.as_mut_ptr().cast()),
+            DataType::Float32,
+            &outputs[1].0,
+            &outputs[1].1,
+            DeviceId::cpu(),
+        )])?;
+        assert_eq!(history, data[slot]);
+        println!("state={:?} {:?}", inputs[slot].0, plan.storage());
+    }
+    Ok(())
+}
