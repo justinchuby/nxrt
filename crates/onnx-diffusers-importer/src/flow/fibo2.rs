@@ -1,7 +1,7 @@
 //! FIBO 2.0 image and editing profiles with masked Perceiver resampling.
 use super::*;
-use nxrt_mobius::nn::{Activation, GatedMlp, ProjectionPair};
-use refined::{Injection, Projection, Refiner, ResampledFlow, ResamplerLayer};
+use refined::{ResampledFlow, ResamplerLayer};
+use refiners::RefinerWeights;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,73 +125,25 @@ pub fn import_fibo2(
     let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
     let b = Bindings::new(&c, &inspected)?;
     let linear = |name: &str, i, o| b.linear(name, i, o, true);
-    let norm = |key: &str, w| -> Result<_> {
-        Ok(RmsNorm::new(
-            b.parameter(format!("{key}.weight"), &[w])?,
-            c.norm_eps,
-            b.dtype,
-        )?)
-    };
-    let proj = |n: &str, kv| -> Result<_> {
-        let layer = |key: &str, i| b.linear(&format!("{n}.{key}"), i, d, false);
-        Ok(Projection {
-            stream: AttentionStream {
-                query: layer("to_q", d)?,
-                key: layer("to_k", kv)?,
-                value: layer("to_v", kv)?,
-                norms: Some(HeadNorm::Rms([
-                    norm(&format!("{n}.norm_q"), head)?,
-                    norm(&format!("{n}.norm_k"), head)?,
-                ])),
-            },
-            output: layer("to_out.0", d)?,
-        })
-    };
-    let mlp = |n: &str| -> Result<_> {
-        let ff = d * 8 / 3 / 64 * 64;
-        let up = |k| b.linear(&format!("{n}.w{k}"), d, ff, false);
-        Ok(GatedMlp::new(
-            ProjectionPair::separate(up(1)?, up(3)?)?,
-            b.linear(&format!("{n}.w2"), ff, d, false)?,
-            Activation::Silu,
-        )?)
-    };
-    let block = |n: &str, bundle: Option<usize>| -> Result<_> {
-        let norms = |stem: &str| -> Result<_> {
-            Ok([
-                norm(&format!("{n}.{stem}_norm1"), d)?,
-                norm(&format!("{n}.{stem}_norm2"), d)?,
-            ])
-        };
-        Ok(Refiner {
-            modulation: linear(&format!("{n}.adaLN_modulation.0"), d.min(256), 4 * d)?,
-            attention: proj(&format!("{n}.attention"), d)?,
-            attn_norm: norms("attention")?,
-            ff_norm: norms("ffn")?,
-            mlp: mlp(&format!("{n}.feed_forward"))?,
-            injection: bundle
-                .map(|bundle| -> Result<_> {
-                    Ok(Box::new(Injection {
-                        bundle,
-                        norm: norms("cross_attn")?,
-                        attention: proj(&format!("{n}.cross_attention"), cap)?,
-                        gate: b.parameter(format!("{n}.cross_attn_gate"), &[1])?,
-                    }))
-                })
-                .transpose()?,
-        })
+    let r = RefinerWeights {
+        b: &b,
+        d,
+        head,
+        ff: d * 8 / 3 / 64 * 64,
+        eps: c.norm_eps,
+        qk_eps: Some(c.norm_eps),
     };
     let resampler = (0..c.perceiver_num_layers)
         .map(|i| {
             let n = format!("perceiver.layers.{i}");
             Ok(ResamplerLayer {
-                cross: proj(&format!("{n}.cross_attention"), cap)?,
-                local: proj(&format!("{n}.self_attention"), d)?,
-                mlp: mlp(&format!("{n}.ffn"))?,
+                cross: r.proj(&format!("{n}.cross_attention"), cap)?,
+                local: r.proj(&format!("{n}.self_attention"), d)?,
+                mlp: r.mlp(&format!("{n}.ffn"))?,
                 norms: [
-                    norm(&format!("{n}.cross_attn_norm"), d)?,
-                    norm(&format!("{n}.self_attn_norm"), d)?,
-                    norm(&format!("{n}.ffn_norm"), d)?,
+                    r.norm(&format!("{n}.cross_attn_norm"), d)?,
+                    r.norm(&format!("{n}.self_attn_norm"), d)?,
+                    r.norm(&format!("{n}.ffn_norm"), d)?,
                 ],
             })
         })
@@ -218,30 +170,20 @@ pub fn import_fibo2(
         },
         contexts: contexts.to_vec(),
         base: c.rope_theta,
-        time: TimeEmbedding {
-            features: TimeFeatures {
-                width: 256,
-                frequency_shift: 0.,
-                max_period: 10000.,
-                cosine_first: true,
-            },
-            input: linear("t_embedder.mlp.0", 256, 1024)?,
-            output: linear("t_embedder.mlp.2", 1024, d.min(256))?,
-            dtype: b.dtype,
-        },
+        time: r.time()?,
         time_scale: c.t_scale,
         caption_width: cap,
         queries: b.parameter("perceiver.latent_queries".into(), &[max, d])?,
         counts: c.counts(g.text_tokens),
         resampler,
-        norm: norm("perceiver.norm_out", d)?,
+        norm: r.norm("perceiver.norm_out", d)?,
         refiners: (0..c.n_refiner_layers)
-            .map(|i| block(&format!("noise_refiner.{i}"), None))
+            .map(|i| r.block(&format!("noise_refiner.{i}"), true, None))
             .collect::<Result<_>>()?,
         layers: injection
             .into_iter()
             .enumerate()
-            .map(|(i, id)| block(&format!("layers.{i}"), id))
+            .map(|(i, id)| r.block(&format!("layers.{i}"), true, id.map(|k| (k, cap))))
             .collect::<Result<_>>()?,
         final_scale: linear("final_layer.adaLN_modulation.1", d.min(256), d)?,
         output: linear("final_layer.linear", d, patch_width)?,

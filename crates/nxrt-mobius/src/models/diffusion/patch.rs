@@ -162,6 +162,13 @@ impl PatchGrid {
         op.add(&y, &pos)
     }
     pub(super) fn projection(&self, op: &mut OpBuilder<'_>) -> Result<[Value; 2]> {
+        self.patch_projection(op, false)
+    }
+    pub(super) fn patch_projection(
+        &self,
+        op: &mut OpBuilder<'_>,
+        channels_last: bool,
+    ) -> Result<[Value; 2]> {
         let d = self.width;
         let kernel = read_parameter(op, &self.kernel, F)?;
         // A flattened [out, channel * patch_h * patch_w] projection
@@ -169,7 +176,12 @@ impl PatchGrid {
         // and materializing every input patch.
         let kernel = if self.kernel.binding().logical_shape.len() == 2 {
             let p = self.patch as i64;
-            op.reshape_to(&kernel, &[d as i64, self.channels as i64, p, p])?
+            if channels_last {
+                let hwc = op.reshape_to(&kernel, &[d as i64, p, p, self.channels as i64])?;
+                op.transpose(&hwc, &[0, 3, 1, 2])?
+            } else {
+                op.reshape_to(&kernel, &[d as i64, self.channels as i64, p, p])?
+            }
         } else {
             kernel
         };

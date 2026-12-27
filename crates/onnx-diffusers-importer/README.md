@@ -446,3 +446,17 @@ The graph uses the configured text capacity to size the learned query bank
 and masks unused queries according to each prompt's valid length. Only the
 target plane is returned as NCHW `noise_pred`. Text and latent encoding,
 scheduler steps and decoding remain external.
+
+### Z-Image
+
+Use `import_z_image` on a standard single-frame transformer directory with
+one spatial patch scale, then call `into_transformer()`. Set the grid in
+patch units. Supply FP32 NCHW `sample`, `encoder_hidden_states` of shape
+[batch, text_tokens, cap_feat_dim] and normalized `timestep` [batch].
+Group captions by unpadded token count. The graph adds the learned image
+and caption tokens up to the next multiple of 32. These tokens participate
+in attention. Only the real image patches reach the final projection.
+
+The result is one NCHW `noise_pred`. Text encoding, sampling and decoding
+remain external. This profile excludes Omni inputs, SigLIP, ControlNet
+residuals and multiple patch scales.

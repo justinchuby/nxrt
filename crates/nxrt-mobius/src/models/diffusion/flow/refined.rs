@@ -31,7 +31,7 @@ pub struct Injection {
     pub gate: Parameter,
 }
 pub struct Refiner {
-    pub modulation: Linear,
+    pub modulation: Option<Linear>,
     pub attention: Projection,
     pub attn_norm: [RmsNorm; 2],
     pub injection: Option<Box<Injection>>,
@@ -64,14 +64,18 @@ impl Refiner {
         mut x: Value,
         time: &Value,
         indices: Option<&Value>,
-        memory: &Memory,
+        memory: Option<&Memory>,
     ) -> Result<Value> {
-        // Project only two time embeddings per example, then index by token role.
-        let params = self.modulation.forward(op, time.clone())?;
-        let d = self.attention.output.output_width();
-        let [a, ga, m, gm]: [Value; 4] = split_last(op, &params, &[d; 4])?
-            .try_into()
-            .map_err(|_| invalid("invalid modulation"))?;
+        let params = if let Some(layer) = &self.modulation {
+            let params = layer.forward(op, time.clone())?;
+            let d = self.attention.output.output_width();
+            let vectors: [Value; 4] = split_last(op, &params, &[d; 4])?
+                .try_into()
+                .map_err(|_| invalid("invalid modulation"))?;
+            Some(vectors)
+        } else {
+            None
+        };
         let select = |op: &mut OpBuilder<'_>, v: &Value| {
             let Some(indices) = indices else {
                 return Ok(v.clone());
@@ -84,22 +88,28 @@ impl Refiner {
         };
         // Apply nonlinearities before broadcasting. Select each vector only at
         // its use so attention does not keep four full sequence tensors live.
-        let apply = |op: &mut OpBuilder<'_>, x: Value, param: &Value| {
+        let apply = |op: &mut OpBuilder<'_>, x: Value, index: usize| {
+            let Some(v) = &params else { return Ok(x) };
+            let param = &v[index];
             let factor = op.onnx("Add", &[param.into(), Input::F32(1.)], &[])?;
             let factor = select(op, &factor)?;
             op.mul(&x, &factor)
         };
-        let gate = |op: &mut OpBuilder<'_>, v: &Value| {
-            let v = op.unary("Tanh", v)?;
-            select(op, &v)
+        let gated_add = |op: &mut OpBuilder<'_>, x: &Value, y: Value, index: usize| {
+            let Some(v) = &params else {
+                return op.add(x, &y);
+            };
+            let gate = op.unary("Tanh", &v[index])?;
+            let gate = select(op, &gate)?;
+            residual(op, x, &gate, y)
         };
         let y = self.attn_norm[0].forward(op, x.clone())?;
-        let y = apply(op, y, &a)?;
+        let y = apply(op, y, 0)?;
         let y = self.attention.forward(op, attn, y, None)?;
         let y = self.attn_norm[1].forward(op, y)?;
-        let ga = gate(op, &ga)?;
-        x = residual(op, &x, &ga, y)?;
+        x = gated_add(op, &x, y, 1)?;
         if let Some(layer) = &self.injection {
+            let memory = memory.ok_or_else(|| invalid("expected injection memory"))?;
             let text = memory.get(op, layer.bundle)?;
             let y = layer.norm[0].forward(op, x.clone())?;
             let y = layer
@@ -111,11 +121,10 @@ impl Refiner {
             x = residual(op, &x, &gate, y)?;
         }
         let y = self.ff_norm[0].forward(op, x.clone())?;
-        let y = apply(op, y, &m)?;
+        let y = apply(op, y, 2)?;
         let y = self.mlp.forward(op, y)?;
         let y = self.ff_norm[1].forward(op, y)?;
-        let gm = gate(op, &gm)?;
-        residual(op, &x, &gm, y)
+        gated_add(op, &x, y, 3)
     }
 }
 
@@ -352,19 +361,15 @@ impl ResampledFlow {
                 x,
                 image_time,
                 image_roles.as_ref(),
-                &memory,
+                Some(&memory),
             )?;
         }
         x = join(op, &gist, &x)?;
         for block in &self.layers {
-            x = block.forward(op, &attention, x, &cond, Some(&roles), &memory)?;
+            x = block.forward(op, &attention, x, &cond, Some(&roles), Some(&memory))?;
         }
         let x = slice(op, &x, n as i64, (n + target) as i64)?;
-        let x = LayerNorm::without_affine(1e-6, F)?.forward(op, x)?;
-        let shift = Activation::Silu.forward(op, noisy)?;
-        let factor = self.final_scale.forward(op, shift)?;
-        let y = scale(op, x, &factor)?;
-        let y = self.output.forward(op, y)?;
+        let y = final_projection(op, x, noisy, &self.final_scale, &self.output)?;
         let [r, w, c, p] = [grid.rows, grid.columns, c, p].map(|v| v as i64);
         let y = op.reshape_to(&y, &[0, r, w, c, p, p])?;
         let y = op.transpose(&y, &[0, 3, 1, 4, 2, 5])?;
@@ -373,3 +378,20 @@ impl ResampledFlow {
         g.finish()
     }
 }
+
+fn final_projection(
+    op: &mut OpBuilder<'_>,
+    x: Value,
+    time: Value,
+    linear: &Linear,
+    output: &Linear,
+) -> Result<Value> {
+    let x = LayerNorm::without_affine(1e-6, F)?.forward(op, x)?;
+    let cond = Activation::Silu.forward(op, time)?;
+    let factor = linear.forward(op, cond)?;
+    let y = scale(op, x, &factor)?;
+    output.forward(op, y)
+}
+
+mod padded;
+pub use padded::PaddedFlow;
