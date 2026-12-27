@@ -289,6 +289,60 @@ fn compare_case(
 }
 
 #[test]
+fn stored_kv_checks_narrow_and_wide_lengths_against_the_same_extent() {
+    let q = Owned::zeros_f32(&[2, 1, 2, 1]);
+    let k = Owned::f16(&[2, 1, 3, 1], &[0.; 6]);
+    let v = Owned::f16(&[2, 1, 3, 1], &[1., 3., 5., 7., 9., 11.]);
+    let mut op = node(25, KvComputePrecision::Storage);
+    op.set_inputs(vec![
+        Some(ValueId(0)),
+        Some(ValueId(1)),
+        Some(ValueId(2)),
+        None,
+        None,
+        None,
+        Some(ValueId(3)),
+    ]);
+    op.set_outputs(vec![Some(ValueId(4))]);
+    let kernel = StorageAttentionFactory
+        .create(&op, &[q.shape.clone(), k.shape.clone(), v.shape.clone()])
+        .unwrap();
+    let absent = TensorView::absent(DataType::Float32);
+    let mut out = Owned::zeros_f32(&[2, 1, 2, 1]);
+    for lengths in [Owned::i32(&[2], &[1, 3]), Owned::i64(&[2], &[1, 3])] {
+        let inputs = [
+            q.view(),
+            k.view(),
+            v.view(),
+            absent,
+            absent,
+            absent,
+            lengths.view(),
+        ];
+        execute_private(kernel.as_ref(), &inputs, &mut [out.view_mut()]);
+        assert_eq!(out.to_f32(), [0., 1., 8., 9.]);
+    }
+    let invalid = Owned::i32(&[2], &[0, 4]);
+    let inputs = [
+        q.view(),
+        k.view(),
+        v.view(),
+        absent,
+        absent,
+        absent,
+        invalid.view(),
+    ];
+    let err = kernel
+        .execute(&inputs, &mut [out.view_mut()])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("nonpad_kv_seqlen[1]=4") && err.contains("0..=3"),
+        "{err}"
+    );
+}
+
+#[test]
 fn storage_attention_preserves_gqa_masks_windows_and_live_qk_outputs() {
     use DataType::{BFloat16, Float8E4M3FN as F8, Float16, Float32};
     for pair in [(Float16, F8), (F8, BFloat16), (Float32, F8), (F8, F8)] {
