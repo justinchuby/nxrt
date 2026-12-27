@@ -2,7 +2,10 @@
 //! never a mutable graph or a store during probing and compilation.
 mod fixed;
 use super::{Result, SessionError, rejected};
-pub use fixed::{FixedBundleBinding, FixedBundleProgram, FixedBundleVersion, PendingFixedBundle};
+pub use fixed::{
+    FixedBundleBinding, FixedBundleProgram, FixedBundleUpload, FixedBundleVersion,
+    PendingFixedBundle,
+};
 use nxrt_ep_api::{
     ExecutionProvider,
     state_region::{StateCompiler, StateKernel, StateRegion, StateSupport},

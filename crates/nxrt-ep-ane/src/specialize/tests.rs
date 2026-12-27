@@ -2491,7 +2491,7 @@ fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
     use nxrt_ir::{DeviceId, compute_contiguous_strides};
     use nxrt_session::{
         HostTensorAllocator,
-        state::{BundleOwner, FixedBundleBinding, StateHandle},
+        state::{BundleOwner, FixedBundleBinding, FixedBundleUpload, StateHandle},
     };
     let host = HostTensorAllocator::new(std::sync::Arc::new(
         nxrt_ep_cpu::CpuExecutionProvider::new()?,
@@ -2614,7 +2614,11 @@ fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
         )])?);
         let limit = plan.storage().state_bytes;
         let cut = head.pin()?.host_checkpoint(&host, limit)?;
-        let moved = plan.take_over_checkpoint(&head, &cut, limit)?;
+        let moved = plan.take_over_checkpoint(
+            &head,
+            &cut,
+            FixedBundleUpload::DeviceOnly { max_bytes: limit },
+        )?;
         moved.pin()?.get().read(&mut [TensorMut::new(
             DevicePtrMut(history.as_mut_ptr().cast()),
             DataType::Float32,
@@ -2663,7 +2667,8 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         // The logical tuple fits. The mandatory surfaces do not.
         max_buffer_bytes: 4096,
     };
-    use nxrt_session::state::FixedBundleProgram;
+    use nxrt_session::state::{FixedBundleProgram, FixedBundleUpload};
+    let upload = FixedBundleUpload::KeepHost { max_bytes: 64 };
     let cpu = nxrt_ep_cpu::CpuExecutionProvider::new()?;
     let owner = nxrt_session::state::BundleOwner::new();
     let bindings = [nxrt_session::state::FixedBundleBinding {
@@ -2752,9 +2757,12 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         .unwrap();
     books.check(bank + total);
     println!("feedback bytes: {storage:?}, overlap={}", bank + total);
-    assert!(next.take_over_checkpoint(&head, &cut, 63).is_err());
+    assert!(
+        next.take_over_checkpoint(&head, &cut, FixedBundleUpload::KeepHost { max_bytes: 63 })
+            .is_err()
+    );
     assert_eq!(head.version()?, *old.version());
-    let moved = next.take_over_checkpoint(&head, &cut, 64)?;
+    let moved = next.take_over_checkpoint(&head, &cut, upload)?;
     assert_eq!(head.version(), Err(StateConflict::Revoked));
     assert_eq!(moved.version()?, *old.version());
     moved.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
@@ -2789,7 +2797,11 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         bytemuck::cast_slice::<_, u8>(&fill(21.))
     );
     assert_eq!(result.state.version().epoch(), 3);
-    let restored = next.take_over_host(&host_head, &result.state, 64)?;
+    let restored = next.take_over_host(&host_head, &result.state, upload)?;
+    assert!(std::ptr::eq(
+        restored.pin()?.host_standby().unwrap().get(),
+        result.state.get()
+    ));
     assert_eq!(host_head.version(), Err(StateConflict::Revoked));
     assert_eq!(restored.version()?, *result.state.version());
     assert!(cut.take_over_fixed(&restored).is_err());
@@ -2807,16 +2819,42 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     // A different caller can recover the published pair from the head,
     // even without the original writer's receipt or another device read.
     let standby = restored.pin()?.host_standby().unwrap();
-    let cpu_head = standby.take_over_fixed(&restored)?;
+    // Run an independent CPU branch. Its device replica occupies the
+    // second bank without replacing either the child or its parent.
+    let (branch, point) = standby.fork_for_promotion();
+    let chosen = invocation.run(branch.reserve(&branch.version()?)?, &[(input, &x)])?;
+    let replica = next.replicate(&chosen.state, upload)?;
+    assert_eq!(replica.version(), &branch.version()?);
+    assert_eq!(restored.version()?, *standby.version());
+    replica.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b), (fill(11.), fill(39.)));
+    let winner = restored
+        .reserve(point.parent())?
+        .promote(&point, &replica)?;
+    assert_eq!(winner.version().epoch(), 5);
+    let copy = winner.host_standby().unwrap();
+    assert_eq!(copy.version(), winner.version());
+    assert!(std::ptr::eq(copy.get(), chosen.state.get()));
+    assert!(chosen.state.take_over_fixed(&restored).is_err());
+    assert!(standby.take_over_fixed(&restored).is_err());
+    drop((replica, winner));
+    let cpu_head = copy.take_over_fixed(&restored)?;
     assert_eq!(restored.version(), Err(StateConflict::Revoked));
-    let resumed = invocation.run(cpu_head.reserve(standby.version())?, &[(input, &x)])?;
-    assert_eq!(resumed.state.version().epoch(), 5);
+    let resumed = invocation.run(cpu_head.reserve(copy.version())?, &[(input, &x)])?;
+    assert_eq!(resumed.state.version().epoch(), 6);
+    assert_eq!(
+        chosen.outputs[output]
+            .as_tensor()
+            .unwrap()
+            .try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(41.))
+    );
     assert_eq!(
         resumed.outputs[output]
             .as_tensor()
             .unwrap()
             .try_as_host_bytes()?,
-        bytemuck::cast_slice::<_, u8>(&fill(41.))
+        bytemuck::cast_slice::<_, u8>(&fill(54.))
     );
     drop(old);
     books.check(total);
@@ -2828,7 +2866,7 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     let exact =
         nxrt_session::state::StateHandle::new(next.seed(&[view(&payload), view(&fill(-1.))])?);
     let checkpoint = exact.pin()?.host_checkpoint(&host, 64)?;
-    let rebound = next.take_over_checkpoint(&exact, &checkpoint, 64)?;
+    let rebound = next.take_over_checkpoint(&exact, &checkpoint, upload)?;
     rebound.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
     assert_eq!(a.map(f16::to_bits), bits);
     assert_eq!(b, fill(-1.));

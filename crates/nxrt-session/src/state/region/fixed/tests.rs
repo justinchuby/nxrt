@@ -327,10 +327,11 @@ fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Resul
     let pin = head.pin()?;
     drop(first);
     let checkpoint = pin.host_checkpoint(&allocator, 32)?;
+    let upload = FixedBundleUpload::KeepHost { max_bytes: 32 };
     let wrong = BundleOwner::new();
     let mut foreign = bound(&["a", "b"], &[a, FixedBundleBinding { owner: &wrong, ..b }])?;
     let reason = foreign
-        .take_over_checkpoint(&head, &checkpoint, 32)
+        .take_over_checkpoint(&head, &checkpoint, upload)
         .err()
         .unwrap();
     assert!(
@@ -340,18 +341,20 @@ fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Resul
     let mut partial = bound(&["a"], &[a])?;
     assert!(
         partial
-            .take_over_checkpoint(&head, &checkpoint, 32)
+            .take_over_checkpoint(&head, &checkpoint, upload)
             .is_err()
     );
     let mut second = bound(&["z", "a"], &[a, FixedBundleBinding { input: "z", ..b }])?;
     let writer = head.reserve(pin.version())?;
     assert!(matches!(
-        second.take_over_checkpoint(&head, &checkpoint, 32),
+        second.take_over_checkpoint(&head, &checkpoint, upload),
         Err(SessionError::StateConflict(StateConflict::Busy))
     ));
     drop(writer);
-    let moved = second.take_over_checkpoint(&head, &checkpoint, 32)?;
+    let moved = second.take_over_checkpoint(&head, &checkpoint, upload)?;
     assert_eq!(moved.version()?, *pin.version());
+    let retained = moved.pin()?.host_standby().unwrap();
+    assert!(std::ptr::eq(retained.get(), checkpoint.get()));
     assert_eq!(head.version(), Err(StateConflict::Revoked));
     let mut x = [0; 4];
     let mut y = [0; 4];
@@ -360,6 +363,70 @@ fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Resul
         .get()
         .read(&mut [output(&mut x), output(&mut y)])?;
     assert_eq!((x, y), (right, left));
+    Ok(())
+}
+
+#[test]
+fn replication_preserves_the_selected_branch_and_does_not_move_a_writer() -> Result<()> {
+    let host = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new().unwrap()))?;
+    let owner = BundleOwner::new();
+    let mut plan = bound(
+        &["a"],
+        &[FixedBundleBinding {
+            input: "a",
+            slot: "left",
+            owner: &owner,
+        }],
+    )?;
+    let seed = plan.seed(&[view(&[4; 4])])?.with_host_standby(&host, 16)?;
+    let parent = StateHandle::new(seed);
+    let origin = parent.pin()?.host_standby().unwrap();
+    let (child, point) = origin.fork_for_promotion();
+    let (sibling, other) = origin.fork_for_promotion();
+    let selected = child.pin()?;
+    let newer = child
+        .reserve(selected.version())?
+        .publish(selected.get().clone())?;
+    let busy = child.reserve(&newer)?;
+    let upload = FixedBundleUpload::KeepHost { max_bytes: 16 };
+    let short = FixedBundleUpload::KeepHost { max_bytes: 15 };
+    plan.kernel = Box::new(Driver(
+        STORAGE,
+        Some(Box::new(|| {
+            Err(EpError::KernelFailed("upload fault".into()))
+        })),
+    ));
+    let err = plan.replicate(&selected, short).err().unwrap();
+    assert!(err.to_string().contains("limit 15"), "{err}");
+    let err = plan.replicate(&selected, upload).err().unwrap();
+    assert!(err.to_string().contains("upload fault"), "{err}");
+    let replica = plan.replicate(&selected, upload)?;
+    assert_eq!(replica.version(), selected.version());
+    busy.ensure_active()?;
+    assert_eq!(child.version()?, newer);
+    assert_eq!(parent.version()?, *origin.version());
+    assert!(matches!(
+        parent.reserve(other.parent())?.promote(&other, &replica),
+        Err(StateConflict::WrongBranch)
+    ));
+    let winner = parent.reserve(point.parent())?.promote(&point, &replica)?;
+    let standby = winner.host_standby().unwrap();
+    assert_eq!(standby.version(), winner.version());
+    assert!(std::ptr::eq(standby.get(), selected.get()));
+    assert!(matches!(
+        parent.reserve(winner.version())?.promote(&point, &replica),
+        Err(StateConflict::Stale { .. })
+    ));
+    assert!(matches!(
+        selected.take_over_fixed(&parent),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    let fork = replica.fork();
+    let copy = fork.pin()?.host_standby().unwrap();
+    assert_eq!(copy.version(), &fork.version()?);
+    assert_ne!(copy.version(), selected.version());
+    assert!(std::ptr::eq(copy.get(), standby.get()));
+    assert_eq!(sibling.version()?.epoch(), 0);
     Ok(())
 }
 
@@ -425,7 +492,8 @@ fn standby_and_device_share_one_publication_decision() -> Result<()> {
     let cut = head.pin()?.host_standby().unwrap();
     assert_eq!(cut.version(), &committed);
     let cpu = cut.take_over_fixed(&head)?;
-    let resumed = plan.take_over_host(&cpu, &cut, 16)?;
+    let resumed =
+        plan.take_over_host(&cpu, &cut, FixedBundleUpload::DeviceOnly { max_bytes: 16 })?;
     let mut data = [0; 4];
     resumed.pin()?.get().read(&mut [output(&mut data)])?;
     assert_eq!(data, [0x07070707; 4]);
@@ -445,6 +513,7 @@ fn failed_upload_and_commit_during_upload_leave_the_host_writer_intact() -> Resu
             owner: &owner,
         }],
     )?;
+    let upload = FixedBundleUpload::KeepHost { max_bytes: 16 };
     let snapshot = receiver.seed(&[view(&[1; 4])])?;
     let fixed = StateHandle::new(snapshot);
     let cut = fixed.pin()?.host_checkpoint(&host, 16)?;
@@ -455,7 +524,7 @@ fn failed_upload_and_commit_during_upload_leave_the_host_writer_intact() -> Resu
             Err(EpError::KernelFailed("upload fault".into()))
         })),
     ));
-    let err = receiver.take_over_host(&head, &cut, 16).err().unwrap();
+    let err = receiver.take_over_host(&head, &cut, upload).err().unwrap();
     assert!(err.to_string().contains("upload fault"), "{err}");
     assert_eq!(head.version()?, *cut.version());
     // Reenter from the EP between the preflight and the final move. The
@@ -474,11 +543,14 @@ fn failed_upload_and_commit_during_upload_leave_the_host_writer_intact() -> Resu
         })),
     ));
     assert!(matches!(
-        receiver.take_over_host(&head, &cut, 16),
+        receiver.take_over_host(&head, &cut, upload),
         Err(SessionError::StateConflict(StateConflict::Stale { .. }))
     ));
     assert_eq!(head.version()?.epoch(), 1);
-    let recovered = receiver.take_over_host(&head, &head.pin()?, 16)?;
+    let latest = head.pin()?;
+    let recovered = receiver.take_over_host(&head, &latest, upload)?;
+    let retained = recovered.pin()?.host_standby().unwrap();
+    assert!(std::ptr::eq(retained.get(), latest.get()));
     assert_eq!(recovered.version()?.epoch(), 1);
     Ok(())
 }

@@ -19,6 +19,14 @@ pub struct FixedBundleBinding<'a> {
     pub owner: &'a BundleOwner,
 }
 
+/// Limit the complete logical payload and choose what the uploaded version
+/// keeps alive. Retaining a Host cut shares its existing immutable allocation.
+#[derive(Clone, Copy, Debug)]
+pub enum FixedBundleUpload {
+    DeviceOnly { max_bytes: usize },
+    KeepHost { max_bytes: usize },
+}
+
 struct Field {
     dtype: DataType,
     shape: Vec<usize>,
@@ -241,12 +249,20 @@ impl VersionPin<StateSlots> {
 }
 
 impl FixedBundleProgram {
-    fn upload(
+    /// Upload a read-only replica of the exact pin, without reserving,
+    /// retiring or advancing a writer. The source may be historical.
+    /// Fork the result to diverge, or promote a verified child through
+    /// its original fork point. Neither operation needs a second upload.
+    pub fn replicate(
         &mut self,
         source: &VersionPin<StateSlots>,
-        limit: usize,
+        upload: FixedBundleUpload,
     ) -> Result<VersionPin<FixedBundleVersion>> {
-        let layout = self.origin.transfer(limit)?;
+        let max_bytes = match upload {
+            FixedBundleUpload::DeviceOnly { max_bytes }
+            | FixedBundleUpload::KeepHost { max_bytes } => max_bytes,
+        };
+        let layout = self.origin.transfer(max_bytes)?;
         let slots = source.get();
         if layout.slots.len() != slots.slot_count() {
             return Err(rejected(format!(
@@ -269,7 +285,11 @@ impl FixedBundleProgram {
             .kernel
             .seed(&inputs)
             .map_err(|e| self.origin.error("checkpoint upload", e))?;
-        Ok(source.verified_replica(self.origin.version(value)))
+        let mut replica = self.origin.version(value);
+        if matches!(upload, FixedBundleUpload::KeepHost { .. }) {
+            replica.standby = Some(source.shared_value());
+        }
+        Ok(source.verified_replica(replica))
     }
 
     /// Resume a Host writer at its exact version. Failure leaves the
@@ -278,10 +298,10 @@ impl FixedBundleProgram {
         &mut self,
         head: &StateHandle<StateSlots>,
         source: &VersionPin<StateSlots>,
-        limit: usize,
+        upload: FixedBundleUpload,
     ) -> Result<StateHandle<FixedBundleVersion>> {
         head.check_transfer(source)?;
-        let replica = self.upload(source, limit)?;
+        let replica = self.replicate(source, upload)?;
         Ok(head.transfer_to(source, replica)?)
     }
 
@@ -291,12 +311,12 @@ impl FixedBundleProgram {
         &mut self,
         head: &StateHandle<FixedBundleVersion>,
         checkpoint: &VersionPin<StateSlots>,
-        limit: usize,
+        upload: FixedBundleUpload,
     ) -> Result<StateHandle<FixedBundleVersion>> {
         let source = head.pin()?;
         checkpoint.version().check(source.version())?;
         head.check_transfer(&source)?;
-        let replica = self.upload(checkpoint, limit)?;
+        let replica = self.replicate(checkpoint, upload)?;
         Ok(head.transfer_to(&source, replica)?)
     }
 }
