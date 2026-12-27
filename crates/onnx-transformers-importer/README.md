@@ -852,6 +852,10 @@ feature and position maps and successively finer skips with
 `import_sam3_image_head_checkpoint`. Use the separate tracker vision graph
 for raw features passed to tracking and memory; the two necks are not
 interchangeable.
+Use `import_sam3_video_parent` to admit the streaming frame program, prompt,
+detector, tracker, external-mask initializer, and frame policy together.
+It checks the shared frame geometry and detector prompt width. It does not
+create sessions, tokenize prompts, or select storage slots.
 `import_sam3_video_frame_program` imports the nested streaming image recipe
 from `processor_config.json`. It produces normalized Float32 NCHW pixels for
 the matching detector and Int64 `original_sizes` in height-width order.

@@ -364,7 +364,8 @@ pub use vision::sam3::{
 };
 pub use vision::sam3::{
     ImportedSam3TrackerVideoComponents, ImportedSam3TrackerVideoExternalMaskComponents,
-    import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_components,
+    ImportedSam3VideoParent, import_sam3_tracker_video_components,
+    import_sam3_tracker_video_external_mask_components, import_sam3_video_parent,
 };
 pub use vision::sam3::{
     Sam3VideoAssociation, Sam3VideoAssociationDetection, Sam3VideoAssociationTrack,
