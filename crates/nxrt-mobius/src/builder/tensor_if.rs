@@ -59,18 +59,7 @@ impl Arm {
     }
 
     fn attach(mut self, parent: &mut GraphBuilder, owner: NodeId, key: &str) {
-        // A fresh child builder starts its own name counter at zero. Give
-        // locals distinct names before a capture can alias one after export.
-        let ids: Vec<_> = self.graph.values().iter().map(|(id, _)| id).collect();
-        for id in ids {
-            let name = if let Some(&actual) = self.bindings.get(&id) {
-                parent.captured.insert(actual);
-                parent.graph.value(actual).name.clone()
-            } else {
-                Some(parent.fresh_name())
-            };
-            self.graph.value_mut(id).set_name(name);
-        }
+        parent.rename_body(&mut self.graph, &self.bindings);
         parent.graph.set_subgraph(owner, key, self.graph);
     }
 }
@@ -104,8 +93,8 @@ impl OpBuilder<'_> {
             .builder
             .limits
             .max_nodes
-            .saturating_sub(yes.graph.num_nodes())
-            .saturating_sub(no.graph.num_nodes());
+            .saturating_sub(body_nodes(&yes.graph))
+            .saturating_sub(body_nodes(&no.graph));
         if room <= self.builder.graph.num_nodes() {
             return Err(invalid(
                 "If branches and owner exceed max_nodes, reduce branch size or increase the graph limit",
