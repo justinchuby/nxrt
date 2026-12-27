@@ -610,6 +610,14 @@ declared pair  -> tensor recognition ┘                          └-> full ten
 Both paths validate concrete lengths, masks, symbols and capacity before a
 write. Recognition carries scale, softcap, Boolean masks, additive bias and
 optional score outputs. Causal and windowed reads require a proven alignment.
+
+For standard ONNX Attention, omitted trailing slots and explicit empty
+slots have identical meaning. Match by position within seven inputs and
+four outputs. Never compact holes or rewrite the source graph. Validate
+`qk_matmul_output_mode` even when no fourth output is requested. In that
+case the mode has no effect and the reader needs no score tensor. Native
+`KVAttention` still requires a score output when the mode is specified.
+
 For past/present Attention, the query count must equal the step key count.
 Standalone Attention with a causal or window rule needs equal query and
 key counts or an explicit alignment. The seventh input can provide it in
