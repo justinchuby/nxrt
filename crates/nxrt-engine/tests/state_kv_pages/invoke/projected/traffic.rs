@@ -31,12 +31,20 @@ fn projected_decode_borrows_rows_without_flat_history_allocations() -> anyhow::R
         .map_err(anyhow::Error::from)
     };
     let mut paged = open(KvOwner::with_store(capacity, counts.observe(store.clone())))?;
+    let fixed_bytes = ((EDGE + 2) * 2 * LANE) as u64;
+    let (fixed_store, books) = contiguous(EDGE + 2, fixed_bytes);
+    let fixed_counts = StoreCounts::chunks();
+    let mut fixed = open(KvOwner::with_store(
+        capacity,
+        fixed_counts.observe(fixed_store.clone()),
+    ))?;
     let mut flat = open(KvOwner::dense(capacity))?;
     let pair = [
         Tensor::zeros(DataType::Float32, vec![1, 1, EDGE - 1, 2])?,
         Tensor::from_f32(&[1, 1, EDGE - 1, 2], &vec![0.25; (EDGE - 1) * 2])?,
     ];
     let mut past = paged.initial("history", pair.clone())?;
+    let mut linear = fixed.initial("history", pair.clone())?;
     let mut control = flat.initial("history", pair)?;
     for prefix in [EDGE - 1, EDGE, EDGE + 1] {
         let x = Tensor::from_f32(&[1, 1, 3], &[0.25, -0.5, 0.5])?;
@@ -89,15 +97,43 @@ fn projected_decode_borrows_rows_without_flat_history_allocations() -> anyhow::R
             (prefix.div_ceil(PAGE) + 1, prefix / PAGE)
         );
 
+        let reads = fixed_store.invocation_bytes_read();
+        let (i, e, a) = fixed_counts.calls();
+        let (next, [total, largest]) = allocation_observer::requested_bytes(|| {
+            fixed
+                .invoke(&feeds, &[("history", &linear)])
+                .map_err(anyhow::Error::from)
+        });
+        let next = next?;
+        assert!(
+            largest < one_field,
+            "contiguous request {largest} at {prefix}"
+        );
+        if prefix >= EDGE {
+            assert!(total < one_field, "contiguous total {total} at {prefix}");
+        }
+        assert_eq!(fixed_counts.calls(), (i, e, a + 1));
+        assert_eq!(fixed_store.fork_bytes_copied(), 0);
+        assert_eq!(
+            fixed_store.invocation_bytes_read() - reads,
+            (2 * (prefix + 2) * 2 * LANE) as u64
+        );
+        assert_eq!(books.used(Tier::Host), fixed_bytes);
+        assert!(!fixed.has_tensor_projection());
         let want = flat.invoke(&feeds, &[("history", &control)])?;
+        assert!(flat.has_tensor_projection());
         for name in ["global", "logits", "score"] {
             let (got, expected) = (out.tensor(name)?, want.tensor(name)?);
+            let contiguous = next.tensor(name)?;
+            assert_eq!(contiguous.shape, got.shape);
+            assert_eq!(contiguous.as_bytes(), got.as_bytes());
             assert_eq!(got.shape, expected.shape);
             for (v, w) in got.to_vec_f32().iter().zip(expected.to_vec_f32()) {
                 assert!((v - w).abs() < 3e-5, "{name} at {prefix}: {v} vs {w}");
             }
         }
         past = out.state("extended")?.clone();
+        linear = next.state("extended")?.clone();
         control = want.state("extended")?.clone();
         // Positive control using the same store and the actual K and V size.
         let (pair, hits) = allocation_observer::watched([one_field, (prefix + 1) * LANE], || {
@@ -105,11 +141,15 @@ fn projected_decode_borrows_rows_without_flat_history_allocations() -> anyhow::R
         });
         let pair = pair?;
         assert!(hits[1] >= 2, "expected both flat payloads, saw {hits:?}");
-        for (got, expected) in pair.iter().zip(control.export()?) {
+        for ((got, expected), contiguous) in
+            pair.iter().zip(control.export()?).zip(linear.export()?)
+        {
             assert_eq!(got.as_bytes(), expected.as_bytes());
+            assert_eq!(contiguous.as_bytes(), expected.as_bytes());
         }
     }
-    drop(past);
+    drop((past, linear));
+    assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }

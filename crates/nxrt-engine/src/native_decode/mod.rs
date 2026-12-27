@@ -146,10 +146,12 @@ mod tiered_prefix;
 mod verify_traces;
 use hidden::NativeConditioningOutputs;
 pub(crate) use slot_batch::NativeSlotState;
+mod contiguous_kv;
 mod fixed_capacity_import;
 mod kv_commit;
 mod load;
 mod paged_gqa;
+pub use contiguous_kv::ContiguousKvStore;
 mod paged_state;
 pub use paged_state::{
     BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedForkCost, PagedHistory,
