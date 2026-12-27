@@ -1784,8 +1784,11 @@ PCM16 round trip. Analyze prefill with the centered recipe above. For each
 continuation range, drop its final hop of input, then use uncentered
 `CompleteWindows` analysis. This omits the reference's discarded final STFT
 frame before log normalization. Advance by one audio token, not by the full
-overlapping window length. Live request scheduling and transcription
-execution are separate.
+overlapping window length. Feed the returned audio convolution and attention
+state into the next audio invocation, and the projected row and previous
+text KV into the next decoder invocation. The Native fixture compares live
+prefill and two continuations against continuous replay. Live request
+scheduling and released streaming transcription are not covered by that fixture.
 
 Released offline check: Native CPU and Transformers 5.27.1 (PyTorch 2.9.1
 CPU, eager attention, `mistral-common` 1.11.7) used the same original BF16

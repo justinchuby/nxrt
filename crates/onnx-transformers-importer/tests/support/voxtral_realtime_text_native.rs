@@ -1,7 +1,5 @@
 use super::*;
-use onnx_transformers_importer::{
-    VoxtralRealtimeOfflinePlan, VoxtralRealtimePadding, import_voxtral_realtime_text_checkpoint,
-};
+use onnx_transformers_importer::{VoxtralRealtimePadding, import_voxtral_realtime_text_checkpoint};
 
 pub(super) fn text_fixture() -> (Value, Vec<SourceTensor>) {
     let cfg = json!({
@@ -141,11 +139,28 @@ fn voxtral_realtime_text_conditions_tied_logits_and_replays_local_kv() {
     assert_eq!(state[1].as_bytes(), all[2].as_bytes());
 }
 
+pub(super) fn audio_rows(audio: &Tensor, start: usize, count: usize) -> Tensor {
+    let [1, rows, width] = audio.shape.as_slice() else {
+        panic!(
+            "expected single-stream projected audio, got {:?}",
+            audio.shape
+        );
+    };
+    let stride = audio.as_bytes().len() / rows;
+    Tensor::from_raw(
+        DataType::BFloat16,
+        vec![1, count, *width],
+        &audio.as_bytes()[start * stride..(start + count) * stride],
+    )
+    .unwrap()
+}
+
 pub(super) fn assert_waveform_generation(
     checkpoint: &Path,
     padding: &VoxtralRealtimePadding,
-    plan: &VoxtralRealtimeOfflinePlan,
+    streaming_pad_tokens: usize,
     audio: &Tensor,
+    mut next_audio: impl FnMut(usize, usize) -> Tensor,
 ) {
     let (artifact, weights) = import_voxtral_realtime_text_checkpoint(
         checkpoint,
@@ -154,46 +169,33 @@ pub(super) fn assert_waveform_generation(
     )
     .unwrap();
     let mut model = session(artifact.into_parts().0, weights, "none");
-    let [1, rows, width] = audio.shape.as_slice() else {
-        panic!(
-            "expected single-stream projected audio, got {:?}",
-            audio.shape
-        );
-    };
-    assert_eq!(*rows, plan.padded_samples / padding.samples_per_token.get());
-    let row_bytes = audio.as_bytes().len() / rows;
+    let rows = audio.shape[1];
     let delay = ints(&[padding.delay_tokens.try_into().unwrap()], vec![]);
-    let mut run = |start: usize, tokens: &[i64], key: &Tensor, value: &Tensor| {
+    let mut run = |start: usize, tokens: &[i64], embeds: &Tensor, key: &Tensor, value: &Tensor| {
         let end = start + tokens.len();
         let positions = (start..end)
             .map(|position| i64::try_from(position).unwrap())
             .collect::<Vec<_>>();
-        let embeds = Tensor::from_raw(
-            DataType::BFloat16,
-            vec![1, tokens.len(), *width],
-            &audio.as_bytes()[start * row_bytes..end * row_bytes],
-        )
-        .unwrap();
         model
             .run(&[
                 ("input_ids", &ints(tokens, vec![1, tokens.len()])),
                 ("position_ids", &ints(&positions, vec![1, tokens.len()])),
                 ("num_delay_tokens", &delay),
-                ("audio_embeds", &embeds),
+                ("audio_embeds", embeds),
                 ("past_state.0.key", key),
                 ("past_state.0.value", value),
             ])
             .unwrap()
     };
     let mut tokens = vec![padding.bos_id];
-    tokens.resize(1 + plan.streaming_pad_tokens, padding.streaming_pad_id);
+    tokens.resize(1 + streaming_pad_tokens, padding.streaming_pad_id);
     assert_eq!(tokens, [1, 2, 2, 2]);
     assert_eq!(padding.delay_tokens, 2);
-    assert!(*rows > tokens.len());
+    assert!(rows > tokens.len());
     let empty = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap();
-    let mut out = run(0, &tokens, &empty, &empty);
+    let mut out = run(0, &tokens, &next_audio(0, tokens.len()), &empty, &empty);
     let mut logits = out[0].as_bytes().to_vec();
-    for position in tokens.len()..*rows {
+    for position in tokens.len()..rows {
         let vocab = out[0].shape[2];
         let last = out[0].as_bytes().rchunks_exact(vocab * 2).next().unwrap();
         let mut best = (0, f32::NEG_INFINITY);
@@ -205,11 +207,17 @@ pub(super) fn assert_waveform_generation(
             }
         }
         tokens.push(best.0.try_into().unwrap());
-        out = run(position, &tokens[position..], &out[1], &out[2]);
+        out = run(
+            position,
+            &tokens[position..],
+            &next_audio(position, 1),
+            &out[1],
+            &out[2],
+        );
         logits.extend_from_slice(out[0].as_bytes());
     }
-    let replay = run(0, &tokens, &empty, &empty);
-    assert_eq!(replay[0].shape, [1, *rows, 5]);
+    let replay = run(0, &tokens, audio, &empty, &empty);
+    assert_eq!(replay[0].shape, [1, rows, 5]);
     assert_eq!(logits, replay[0].as_bytes());
     for (actual, expected) in out[1..].iter().zip(&replay[1..]) {
         assert_eq!(actual.shape, [1, 1, 2, 2]);
