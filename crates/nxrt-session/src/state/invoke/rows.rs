@@ -4,7 +4,9 @@ mod compute;
 use super::*;
 use crate::state::region::Offer;
 use compute::TensorStage;
-use nxrt_ir::state::{BoundKvRows, KvRowMask, KvRowOperand, KvRowWiring, kv_mask_axes};
+use nxrt_ir::state::{
+    BoundKvRows, KvRowCounts, KvRowMask, KvRowOperand, KvRowWiring, kv_mask_axes,
+};
 use smallvec::SmallVec;
 use std::num::NonZeroUsize;
 
@@ -18,7 +20,7 @@ pub(super) struct Rows {
     private_fields: HashSet<ValueId>,
     waves: Vec<Wave>,
     consumers: Option<TensorStage>,
-    chunks: bool,
+    all_chunks: bool,
     direct: bool,
 }
 
@@ -29,6 +31,7 @@ struct Wave {
 }
 
 struct Group {
+    chunks: bool,
     program: StateProgram<KvRowRegion>,
     wiring: KvRowWiring,
     successor_port: Option<usize>,
@@ -38,6 +41,7 @@ struct Group {
 }
 
 struct Operands<'a> {
+    count: NonZeroUsize,
     past: &'a StateValue,
     history: KvHistory,
     rows: SmallVec<(&'a str, &'a [f32]), 4>,
@@ -45,6 +49,10 @@ struct Operands<'a> {
 }
 
 impl Group {
+    fn observed(&self) -> ValueId {
+        self.wiring.successor.unwrap_or(self.wiring.history)
+    }
+
     fn fields<'a>(
         &'a self,
         states: &'a HashMap<ValueId, &StateValue>,
@@ -62,8 +70,12 @@ impl Group {
         feeds: &Feeds<'a>,
         states: &'a HashMap<ValueId, &StateValue>,
         projected: &'a HashMap<ValueId, Tensor>,
-        count: NonZeroUsize,
+        counts: &KvRowCounts,
     ) -> Result<Operands<'a>> {
+        let count = match counts {
+            KvRowCounts::Uniform(n) => *n,
+            KvRowCounts::ByVersion(values) => values[&self.observed()],
+        };
         let past = states[&self.wiring.history];
         let history = past.history()?;
         let region = self.program.region();
@@ -138,6 +150,7 @@ impl Group {
             }
         }
         Ok(Operands {
+            count,
             past,
             history,
             rows,
@@ -145,13 +158,13 @@ impl Group {
         })
     }
 
-    fn bind<'a>(&'a self, args: &'a Operands<'_>, count: NonZeroUsize) -> Result<BoundKvRows<'a>> {
+    fn bind<'a>(&'a self, args: &'a Operands<'_>) -> Result<BoundKvRows<'a>> {
         let h = args.history;
         self.program
             .region()
             .bind_chunk(
                 h,
-                count,
+                args.count,
                 KvRowInputs {
                     rows: &args.rows,
                     masks: &args.masks,
@@ -167,39 +180,50 @@ impl Rows {
         outputs: &[InvocationPort],
         resources: &SessionResources,
         weights: &Arc<WeightStore>,
-        stores_support_chunks: bool,
+        owners: &HashMap<ValueId, StateOwner>,
     ) -> Result<Option<Self>> {
         let Some(partition) = graph.partition_kv_rows() else {
             return Ok(None);
         };
         let (regions, wirings): (Vec<_>, Vec<_>) = partition.regions.into_iter().unzip();
-        // One whole-graph choice. Incompatible fixed extents cannot
-        // share a direct call, even if every individual stage is legal.
-        let mut required = None;
-        for n in regions.iter().filter_map(KvRowRegion::required_rows) {
-            if *required.get_or_insert(n) != n {
-                return Ok(None);
-            }
-        }
-        let needs_chunks = required.is_some_and(|n| n.get() > 1);
-        let providers = &resources.providers;
-        let mut order = std::iter::once(&providers.primary).chain(&providers.additional);
-        let Some((offer, chunks, provider)) = order.find_map(|provider| {
-            let ep = provider.as_ref();
-            let chunks = stores_support_chunks && regions.iter().all(|r| ep.supports_kv_chunks(r));
-            if needs_chunks && !chunks {
-                return None;
-            }
-            let offer = Offer::probe_one(&regions, ep, ep.kv_row_compiler()).ok()?;
-            Some((offer, chunks, provider))
-        }) else {
-            return Ok(None);
-        };
         let output_index = outputs
             .iter()
             .enumerate()
             .map(|(index, port)| (port.id, index))
             .collect::<HashMap<_, _>>();
+        // Negotiate one EP for the entire graph. Only the provider and
+        // store for the observed version have to support its chunk width.
+        let stores = wirings
+            .iter()
+            .map(|w| {
+                // A fixed-bank reader can observe a writer's public successor.
+                let id = w.history;
+                let owner = owners.get(&id).or_else(|| {
+                    let root = outputs[*output_index.get(&id)?].lineage?.root;
+                    owners.get(&root)
+                });
+                matches!(owner, Some(StateOwner::Kv(kv)) if kv.supports_chunks())
+            })
+            .collect::<Vec<_>>();
+        let providers = &resources.providers;
+        let mut order = std::iter::once(&providers.primary).chain(&providers.additional);
+        let Some((offer, chunks, provider)) = order.find_map(|provider| {
+            let ep = provider.as_ref();
+            let chunks = regions
+                .iter()
+                .zip(&stores)
+                .map(|(region, &store)| {
+                    let supported = store && ep.supports_kv_chunks(region);
+                    (supported || region.required_rows().is_none_or(|n| n.get() == 1))
+                        .then_some(supported)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let offer = Offer::probe_one(&regions, ep, ep.kv_row_compiler()).ok()?;
+            Some((offer, chunks, provider))
+        }) else {
+            return Ok(None);
+        };
+        let all_chunks = chunks.iter().all(|&supported| supported);
         // A public tensor produced before the reader must survive until
         // all outputs are collected, even for a single wave.
         let direct = partition.replacements.is_empty()
@@ -229,7 +253,9 @@ impl Rows {
             .compile_all(regions)?
             .into_iter()
             .zip(wirings)
-            .map(|(program, wiring)| Group {
+            .zip(chunks)
+            .map(|((program, wiring), chunks)| Group {
+                chunks,
                 program,
                 successor_port: wiring.successor.map(|id| output_index[&id]),
                 result_ports: wiring
@@ -261,7 +287,7 @@ impl Rows {
             private_fields,
             waves,
             consumers,
-            chunks,
+            all_chunks,
             direct,
         }))
     }
@@ -280,8 +306,15 @@ impl Rows {
             .any(|g| g.program.region().dynamic_rows())
     }
 
-    pub(super) fn direct_count(&self, rows: Option<NonZeroUsize>) -> Option<NonZeroUsize> {
-        rows.filter(|n| n.get() == 1 || self.chunks)
+    pub(super) fn direct_counts(&self, rows: Option<KvRowCounts>) -> Option<KvRowCounts> {
+        rows.filter(|counts| match counts {
+            KvRowCounts::Uniform(n) => n.get() == 1 || self.all_chunks,
+            KvRowCounts::ByVersion(values) => self.groups.iter().all(|g| {
+                values
+                    .get(&g.observed())
+                    .is_some_and(|n| n.get() == 1 || g.chunks)
+            }),
+        })
     }
 
     pub(super) fn invoke(
@@ -291,7 +324,7 @@ impl Rows {
         states: &HashMap<ValueId, &StateValue>,
         expected: &HashMap<ValueId, KvHistory>,
         selected: Option<&HashSet<ValueId>>,
-        count: NonZeroUsize,
+        counts: KvRowCounts,
     ) -> Result<InvocationOutputs> {
         let mut computed = HashMap::new();
         let mut result = InvocationOutputs::default();
@@ -304,12 +337,12 @@ impl Rows {
             let groups = &self.groups[wave.regions.clone()];
             let args = groups
                 .iter()
-                .map(|g| g.prepare(feeds, states, &computed, count))
+                .map(|g| g.prepare(feeds, states, &computed, &counts))
                 .collect::<Result<SmallVec<_, 1>>>()?;
             let ready = groups
                 .iter()
                 .zip(&args)
-                .map(|(g, args)| Ok((g, args.past, g.bind(args, count)?)))
+                .map(|(g, args)| Ok((g, args.past, g.bind(args)?)))
                 .collect::<Result<SmallVec<_, 1>>>()?;
             let mut pending = SmallVec::<(_, _), 2>::new();
             for (group, past, bound) in ready {

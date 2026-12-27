@@ -231,12 +231,9 @@ impl InvocationSession {
             }
             _ => None,
         };
-        let chunks = owners.values().all(|owner| match owner {
-            StateOwner::Kv(kv) => kv.supports_chunks(),
-            StateOwner::Bundle(_) => true,
-        });
-        let select =
-            |graph: &InvocationGraph| Rows::select(graph, &out_ports, &resources, &weights, chunks);
+        let select = |graph: &InvocationGraph| {
+            Rows::select(graph, &out_ports, &resources, &weights, &owners)
+        };
         // A split is all or nothing. If a reader cannot be claimed, retain
         // the original graph with all scatter and attention edges together.
         let (writes, direct) = match replacements {

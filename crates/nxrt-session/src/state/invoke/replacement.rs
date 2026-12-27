@@ -69,7 +69,7 @@ pub(super) fn invoke(
     states: HashMap<ValueId, &StateValue>,
     expected: &HashMap<ValueId, KvHistory>,
     selected: Option<&HashSet<ValueId>>,
-    read: Option<(&mut Rows, NonZeroUsize)>,
+    read: Option<(&mut Rows, state::KvRowCounts)>,
 ) -> Result<InvocationOutputs> {
     let mut result = InvocationOutputs::default();
     let tensor = |name: &str| {
