@@ -1887,7 +1887,11 @@ The CPU example takes audio at the checkpoint's 16 kHz rate and prints a
 JSON array of greedy token IDs, including streaming control tokens. Add
 `--text` after the audio path to decode the original Tekken v7 vocabulary
 and omit control tokens. Both modes use the full finalization budget rather
-than stopping on a token. The example does not expose a live request API.
+than stopping on a token. Pass `-` instead of a file path to read mono
+signed PCM16 little-endian samples from standard input at the checkpoint
+rate. In that mode the example reads one overlapping window at a time,
+finishes on EOF, and prints the result after decoding. It does not expose
+a live request API.
 
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,

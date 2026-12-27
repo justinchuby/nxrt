@@ -14,7 +14,16 @@ use onnx_transformers_importer::{
     ImportOptions, import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_input_profile,
     import_voxtral_realtime_text_checkpoint,
 };
-use std::{fs::File, io::Read, num::NonZeroUsize, path::Path, sync::Arc};
+use std::{
+    fs::File,
+    io::{self, Read},
+    num::NonZeroUsize,
+    path::Path,
+    sync::Arc,
+};
+
+#[path = "support/voxtral_pcm.rs"]
+mod voxtral_pcm;
 
 #[derive(Debug)]
 struct MappingLimit;
@@ -117,7 +126,9 @@ fn run() -> Result<()> {
     let (checkpoint, clip, text) = match args.as_slice() {
         [checkpoint, clip] => (checkpoint, clip, false),
         [checkpoint, clip, flag] if flag == "--text" => (checkpoint, clip, true),
-        _ => anyhow::bail!("usage: voxtral_realtime CHECKPOINT_DIRECTORY AUDIO_FILE [--text]"),
+        _ => anyhow::bail!(
+            "usage: voxtral_realtime CHECKPOINT_DIRECTORY (AUDIO_FILE|-) [--text]; '-' reads mono PCM16LE at the checkpoint rate"
+        ),
     };
     let root = Path::new(checkpoint);
     let profile = import_voxtral_realtime_input_profile(root)?;
@@ -138,50 +149,43 @@ fn run() -> Result<()> {
     } else {
         None
     };
-    let mut bytes = Vec::new();
-    let limit = 8 * 1024 * 1024;
-    File::open(clip)
-        .with_context(|| format!("open audio file {clip:?}"))?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "audio file exceeds 8 MiB; split it into shorter clips"
-    );
-    let audio = decode_audio(
-        &bytes,
-        AudioDecodeLimits {
-            max_decoded_bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
-            ..AudioDecodeLimits::APPLICATION_POLICY
-        },
-    )?;
-    ensure!(
-        audio.sample_rate == profile.sample_rate,
-        "audio is {} Hz; resample to {} Hz before running this example",
-        audio.sample_rate,
-        profile.sample_rate
-    );
-    let samples = NonZeroUsize::new(audio.samples.len()).context("audio has no samples")?;
-    ensure!(
-        samples.get() <= profile.sample_rate as usize * 30,
-        "audio exceeds 30 seconds; split the clip"
-    );
-    let plan = profile.streaming_plan()?;
-    let end = profile.streaming_end(samples)?;
-    let padded_samples = samples
-        .get()
-        .checked_add(end.right_samples)
-        .context("Voxtral padded audio length overflows")?;
-    ensure!(
-        padded_samples
-            .checked_add(plan.left_samples)
-            .is_some_and(|total| total <= 1_048_576)
-            && profile.mel_bins <= 256
-            && profile.fft_length <= 2048,
-        "Voxtral processor exceeds the example's PCM or feature geometry limits; use the original checkpoint processor"
-    );
-    let padding = profile.padding;
-    let prefix = plan.first_mel_frames / profile.mel_frames_per_token;
+    let source: Box<dyn Iterator<Item = Result<f32>>> = if clip == "-" {
+        Box::new(voxtral_pcm::pcm16(io::stdin().lock()))
+    } else {
+        let mut bytes = Vec::new();
+        let limit = 8 * 1024 * 1024;
+        File::open(clip)
+            .with_context(|| format!("open audio file {clip:?}"))?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("read audio file {clip:?}"))?;
+        ensure!(
+            bytes.len() as u64 <= limit,
+            "audio file exceeds 8 MiB; split it into shorter clips"
+        );
+        let audio = decode_audio(
+            &bytes,
+            AudioDecodeLimits {
+                max_decoded_bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
+                ..AudioDecodeLimits::APPLICATION_POLICY
+            },
+        )?;
+        ensure!(
+            audio.sample_rate == profile.sample_rate,
+            "audio is {} Hz; resample to {} Hz before running this example",
+            audio.sample_rate,
+            profile.sample_rate
+        );
+        ensure!(!audio.samples.is_empty(), "audio has no samples");
+        ensure!(
+            audio.samples.len() <= profile.sample_rate as usize * 30,
+            "audio exceeds 30 seconds; split the clip"
+        );
+        Box::new(audio.samples.into_iter().map(Ok))
+    };
+    let mut windows = voxtral_pcm::Windows::new(&profile, source)?;
+    let padding = &profile.padding;
+    let prefix = windows.prefill_frames() / profile.mel_frames_per_token;
     let mut tokens = vec![padding.streaming_pad_id; prefix];
     tokens[0] = padding.bos_id;
     let delay = Tensor::from_i64(&[], &[i64::try_from(padding.delay_tokens)?])?;
@@ -215,27 +219,15 @@ fn run() -> Result<()> {
     let (artifact, weights) = import_voxtral_realtime_text_checkpoint(root, admission, options)?;
     let (graph, groups) = artifact.into_parts();
     let mut decoder = Stage::new(graph, groups, weights)?;
-    let mut source = audio.samples;
-    source.resize(padded_samples, 0.);
-    let mut first = vec![0.; plan.left_samples];
-    first.extend_from_slice(&source[..plan.first_samples]);
     let mut position = 0usize;
     let mut generated = Vec::new();
-    for step in 0..=end.continuation_count {
-        let (extractor, pcm) = if step == 0 {
-            (&centered, first.as_slice())
-        } else {
-            let range = plan.continuation_range(step - 1)?;
-            (
-                &uncentered,
-                &source[range.start..range.end - profile.hop_length],
-            )
-        };
+    while let Some((first, pcm)) = windows.next()? {
+        let extractor = if first { &centered } else { &uncentered };
         let mel = match profile.log_reference {
             Some(reference) => {
-                extractor.extract_with_log_reference(pcm, profile.sample_rate, reference)?
+                extractor.extract_with_log_reference(&pcm, profile.sample_rate, reference)?
             }
-            None => extractor.extract(pcm, profile.sample_rate)?,
+            None => extractor.extract(&pcm, profile.sample_rate)?,
         };
         let frames = profile.mel_frames_per_token;
         ensure!(
