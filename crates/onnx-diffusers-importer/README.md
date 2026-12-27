@@ -384,3 +384,15 @@ spatial extent and configured output channels. The graph supports ordinary
 and RMS-normalized queries and keys, plus the optional second image attention
 on selected layers. This workflow makes one prediction. Prompt encoding,
 scheduler updates, ControlNet inputs and VAE decoding remain external.
+
+### AuraFlow
+
+Call `import_auraflow` on the transformer directory, then `into_transformer()`.
+Set `FlowGeometry.rows` and `columns` to the latent patch counts. Both axes
+must fit the square positional grid. The graph prepends eight learned register
+tokens to the projected caption and broadcasts them across the batch.
+
+Supply FP32 NCHW `sample`, `encoder_hidden_states` of shape
+[batch, text_tokens, joint_attention_dim] and normalized FP32 `timestep`
+of shape [batch]. One prediction returns NCHW `noise_pred`. Prompt encoding,
+scheduler updates and VAE decoding remain external.

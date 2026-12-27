@@ -7,7 +7,7 @@ pub enum CaptionStream {
     Update(Box<DualStream>),
     Final {
         modulation: Linear,
-        attention: AttentionStream,
+        attention: Box<AttentionStream>,
     },
 }
 pub struct MultimodalBlock {
@@ -31,52 +31,27 @@ pub struct MultimodalFlow {
 impl MultimodalFlow {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let grid = &self.grid;
-        let [h, w] = grid.extent;
-        let p = grid.patch;
-        let d = grid.width;
         let b = grid.batch;
-        let bad = || invalid("invalid joint image grid, width or block schedule");
-        if [b, h, w, p, d, self.heads, self.text_tokens, grid.channels].contains(&0)
-            || !d.is_multiple_of(self.heads)
-            || !h.is_multiple_of(p)
-            || !w.is_multiple_of(p)
-            || !matches!(grid.positions, PatchPositions::Cropped { .. })
-            || self.blocks.is_empty()
-        {
+        let d = grid.width;
+        let bad = || invalid("invalid caption block schedule");
+        if self.blocks.is_empty() {
             return Err(bad());
         }
-        let area = p.checked_mul(p).ok_or_else(bad)?;
-        let c = self.output.output_width() / area;
-        if c == 0 || !self.output.output_width().is_multiple_of(area) {
-            return Err(bad());
-        }
-        let count = (h / p).checked_mul(w / p).ok_or_else(bad)?;
-        let seq = count.checked_add(self.text_tokens).ok_or_else(bad)?;
-        for dims in [[b, h, w, c.max(grid.channels)], [b, seq, d, 1]] {
-            dims.into_iter()
-                .try_fold(4usize, usize::checked_mul)
-                .filter(|&v| v <= isize::MAX as usize)
-                .ok_or_else(bad)?;
-        }
-        let attention = JointAttention {
-            phases: None,
-            heads: self.heads,
-            width: (d / self.heads) as i64,
-        };
         let mut g = GraphBuilder::new(limits);
-        let x = g.input(
-            "sample",
-            F,
-            vec![b.into(), grid.channels.into(), h.into(), w.into()],
-        )?;
-        let text = g.input(
-            "encoder_hidden_states",
-            F,
-            vec![
-                b.into(),
-                self.text_tokens.into(),
-                self.context.input_width().into(),
-            ],
+        let RasterInputs {
+            attention,
+            x,
+            text,
+            count,
+            channels: c,
+        } = raster_inputs(
+            &mut g,
+            grid,
+            self.heads,
+            self.text_tokens,
+            0,
+            &self.context,
+            &self.output,
         )?;
         let pool = g.input(
             "pooled_projections",
@@ -104,7 +79,11 @@ impl MultimodalFlow {
                     attention,
                 } if i + 1 == self.blocks.len() => {
                     let [scale, shift] = modulate(op, modulation, &cond, d)?;
-                    (attention, affine(op, &text, &shift, &scale, 1e-6)?, None)
+                    (
+                        attention.as_ref(),
+                        affine(op, &text, &shift, &scale, 1e-6)?,
+                        None,
+                    )
                 }
                 _ => return Err(bad()),
             };
@@ -155,4 +134,74 @@ impl MultimodalFlow {
         g.output("noise_pred", &y)?;
         g.finish()
     }
+}
+
+pub(super) struct RasterInputs {
+    pub attention: JointAttention,
+    pub x: Value,
+    pub text: Value,
+    pub count: usize,
+    pub channels: usize,
+}
+pub(super) fn raster_inputs(
+    g: &mut GraphBuilder,
+    grid: &PatchGrid,
+    heads: usize,
+    text_tokens: usize,
+    registers: usize,
+    context: &Linear,
+    output: &Linear,
+) -> Result<RasterInputs> {
+    let [h, w] = grid.extent;
+    let p = grid.patch;
+    let d = grid.width;
+    let b = grid.batch;
+    let bad = || invalid("invalid joint image grid, width or block schedule");
+    if [b, h, w, p, d, heads, text_tokens, grid.channels].contains(&0)
+        || !d.is_multiple_of(heads)
+        || !h.is_multiple_of(p)
+        || !w.is_multiple_of(p)
+        || !matches!(grid.positions, PatchPositions::Cropped { .. })
+    {
+        return Err(bad());
+    }
+    let area = p.checked_mul(p).ok_or_else(bad)?;
+    let c = output.output_width() / area;
+    if c == 0 || !output.output_width().is_multiple_of(area) {
+        return Err(bad());
+    }
+    let count = (h / p).checked_mul(w / p).ok_or_else(bad)?;
+    let seq = count
+        .checked_add(text_tokens)
+        .and_then(|v| v.checked_add(registers))
+        .ok_or_else(bad)?;
+    for dims in [[b, h, w, c.max(grid.channels)], [b, seq, d, 1]] {
+        dims.into_iter()
+            .try_fold(4usize, usize::checked_mul)
+            .filter(|&v| v <= isize::MAX as usize)
+            .ok_or_else(bad)?;
+    }
+    let attention = JointAttention {
+        phases: None,
+        heads,
+        width: (d / heads) as i64,
+    };
+
+    let x = g.input(
+        "sample",
+        F,
+        vec![b.into(), grid.channels.into(), h.into(), w.into()],
+    )?;
+    let text = g.input(
+        "encoder_hidden_states",
+        F,
+        vec![b.into(), text_tokens.into(), context.input_width().into()],
+    )?;
+    Ok(RasterInputs {
+        attention,
+        x,
+        text,
+        count,
+        channels: c,
+    })
 }

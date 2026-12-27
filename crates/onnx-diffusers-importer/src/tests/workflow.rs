@@ -1270,3 +1270,5 @@ pub(super) fn distinct_weights(key: &str, n: usize) -> Vec<f32> {
     data.rotate_right((key.bytes().map(usize::from).sum::<usize>() % 13) % n);
     data
 }
+
+mod aura;

@@ -132,11 +132,15 @@ impl JointGrid {
     }
 }
 
+pub enum HeadNorm {
+    Rms([RmsNorm; 2]),
+    Layer(crate::nn::LayerNorm),
+}
 pub struct AttentionStream {
     pub query: Linear,
     pub key: Linear,
     pub value: Linear,
-    pub norms: Option<[RmsNorm; 2]>,
+    pub norms: Option<HeadNorm>,
 }
 
 impl JointAttention {
@@ -146,7 +150,7 @@ impl JointAttention {
         stream: &AttentionStream,
         x: &Value,
     ) -> Result<[Value; 3]> {
-        let mut project = |linear: &Linear, norm: Option<&RmsNorm>| -> Result<Value> {
+        let mut project = |linear: &Linear, index: Option<usize>| -> Result<Value> {
             if linear.output_width() != self.heads * self.width as usize {
                 return Err(invalid(
                     "joint projection width must equal heads times rotary width",
@@ -154,15 +158,16 @@ impl JointAttention {
             }
             let y = linear.forward(op, x.clone())?;
             let y = op.reshape_to(&y, &[0, 0, self.heads as i64, self.width])?;
-            let y = match norm {
-                Some(norm) => norm.forward(op, y)?,
-                None => y,
+            let y = match (&stream.norms, index) {
+                (Some(HeadNorm::Rms(norm)), Some(i)) => norm[i].forward(op, y)?,
+                (Some(HeadNorm::Layer(norm)), Some(_)) => norm.forward(op, y)?,
+                _ => y,
             };
             op.transpose(&y, &[0, 2, 1, 3])
         };
         Ok([
-            project(&stream.query, stream.norms.as_ref().map(|v| &v[0]))?,
-            project(&stream.key, stream.norms.as_ref().map(|v| &v[1]))?,
+            project(&stream.query, Some(0))?,
+            project(&stream.key, Some(1))?,
             project(&stream.value, None)?,
         ])
     }
@@ -620,3 +625,5 @@ mod tests {
 pub mod prefix;
 
 pub mod multimodal;
+
+pub mod registers;
