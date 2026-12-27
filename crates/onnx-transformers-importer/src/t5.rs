@@ -53,34 +53,19 @@ pub fn import_encoder_decoder_checkpoint(
         )
     })?;
     let resolve = prepare(&bytes, options.context_limit)?;
-    let source = open_checkpoint_weights(directory, admission.clone())?;
-    ensure!(
-        source.tensors().count() <= 16_384,
-        "encoder-decoder checkpoint exceeds the 16384-tensor limit; select a supported model"
-    );
+    let source = open_source(directory, admission.clone())?;
     let (definition, decoder_options) = resolve(&source)?;
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)
         .context("construct the Mobius encoder-decoder; check source roles and geometry")?;
-    let mut encoder = module.build_with_token_ports(
-        EncoderRequestPorts {
-            attention_mask: true,
-            ..EncoderRequestPorts::default()
-        },
-        options.context_limit,
-        options.graph_limits,
-    )?;
+    let ImportedT5Encoder {
+        encoder,
+        encoder_weights,
+    } = build_encoder(&module, &options, &source, admission.clone())?;
     let mut decoder = module.build_t5_decoder_with_options(
         options.context_limit,
         options.graph_limits,
         decoder_options,
     )?;
-    let (graph, encoder_weights) = crate::bind_component(
-        "encoder",
-        crate::ComponentArtifact::from_graph(encoder.graph),
-        &source,
-        admission.clone(),
-    )?;
-    encoder.graph = graph.into_parts().0;
     let (graph, decoder_weights) = crate::bind_component(
         "decoder",
         crate::ComponentArtifact::from_parts(decoder.graph, decoder.state_groups),
@@ -93,6 +78,65 @@ pub fn import_encoder_decoder_checkpoint(
         decoder,
         encoder_weights,
         decoder_weights,
+    })
+}
+
+pub struct ImportedT5Encoder {
+    pub encoder: BuiltEncoderModel,
+    pub encoder_weights: Arc<WeightStore>,
+}
+
+/// Import a standalone T5EncoderModel with explicit token and attention mask inputs.
+/// Supply a context limit when the source does not bound relative positions.
+pub fn import_t5_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedT5Encoder> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let resolve = prepare_family(&bytes, options.context_limit, Family::Encoder)?;
+    let source = open_source(directory, admission.clone())?;
+    let (definition, _) = resolve(&source)?;
+    let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)?;
+    build_encoder(&module, &options, &source, admission)
+}
+
+fn open_source(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<AdmittedSafeTensors> {
+    let source = open_checkpoint_weights(directory, admission)?;
+    ensure!(
+        source.tensors().count() <= 16_384,
+        "T5 checkpoint exceeds the 16384-tensor limit; select a supported model"
+    );
+    Ok(source)
+}
+
+fn build_encoder(
+    module: &NonCausalEncoder,
+    options: &ImportOptions,
+    source: &AdmittedSafeTensors,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<ImportedT5Encoder> {
+    let mut encoder = module.build_with_token_ports(
+        EncoderRequestPorts {
+            attention_mask: true,
+            ..EncoderRequestPorts::default()
+        },
+        options.context_limit,
+        options.graph_limits,
+    )?;
+    let (graph, encoder_weights) = crate::bind_component(
+        "encoder",
+        crate::ComponentArtifact::from_graph(encoder.graph),
+        source,
+        admission,
+    )?;
+    encoder.graph = graph.into_parts().0;
+    Ok(ImportedT5Encoder {
+        encoder,
+        encoder_weights,
     })
 }
 
@@ -145,12 +189,15 @@ struct T5Config {
     _task_specific_params: Option<IgnoredAny>,
     #[serde(rename = "classifier_dropout")]
     _classifier_dropout: Option<IgnoredAny>,
+    #[serde(rename = "gradient_checkpointing")]
+    _gradient_checkpointing: Option<bool>,
     #[serde(rename = "tokenizer_class")]
     _tokenizer_class: Option<IgnoredAny>,
 }
 
 #[derive(Clone, Copy)]
 enum Family {
+    Encoder,
     T5,
     Mt5,
 }
@@ -193,6 +240,13 @@ fn prepare_family(
     let config: T5Config = serde_json::from_slice(bytes)
         .context("read T5 config.json; supply the original data-only T5 encoder-decoder config")?;
     let (class, default_ffn, scale_decoder_outputs) = match family {
+        Family::Encoder => {
+            ensure!(
+                config.model_type == "t5" && config.architectures.is_some(),
+                "expected a t5 checkpoint declaring T5EncoderModel"
+            );
+            ("T5EncoderModel", "relu", false)
+        }
         Family::T5 => {
             ensure!(
                 !(config.tie_word_embeddings == Some(false)
@@ -218,9 +272,9 @@ fn prepare_family(
             .architectures
             .as_ref()
             .is_none_or(|classes| classes.as_slice() == [class])
-            && config.is_encoder_decoder.unwrap_or(true)
+            && (matches!(family, Family::Encoder) || config.is_encoder_decoder.unwrap_or(true))
             && !config.is_decoder.unwrap_or(false),
-        "model_type {:?} requires the {class} encoder-decoder architecture",
+        "model_type {:?} requires the {class} architecture",
         config.model_type,
     );
     let (feed_forward, source_activation, gated) =
@@ -309,7 +363,13 @@ fn prepare_family(
     };
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     Ok(Box::new(move |source| {
-        definition(config, profile, dtype, source)
+        definition(
+            config,
+            profile,
+            dtype,
+            source,
+            matches!(family, Family::Encoder),
+        )
     }))
 }
 
@@ -318,6 +378,7 @@ fn definition(
     profile: T5Profile,
     dtype: Option<DataType>,
     set: &AdmittedSafeTensors,
+    encoder_only: bool,
 ) -> Result<(EncoderDefinition, T5DecoderOptions)> {
     let mut roles = Roles::new(set, SHARED, dtype)?;
     let hidden = config.d_model;
@@ -330,7 +391,9 @@ fn definition(
         "decoder.embed_tokens.weight",
         HEAD,
     ] {
-        if !roles.source.contains_key(alias) {
+        if (encoder_only && alias != "encoder.embed_tokens.weight")
+            || !roles.source.contains_key(alias)
+        {
             continue;
         }
         let binding = roles.take(alias, &[vocab, hidden])?;
@@ -346,10 +409,6 @@ fn definition(
     }
     let encoder_bias = roles.take(
         "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight",
-        &[profile.buckets, config.num_heads],
-    )?;
-    let decoder_bias = roles.take(
-        "decoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight",
         &[profile.buckets, config.num_heads],
     )?;
     let norm = |roles: &mut Roles<'_>, stem: &str| -> Result<NormSpec> {
@@ -420,53 +479,62 @@ fn definition(
         );
     }
     let output_norm = norm(&mut roles, "encoder.final_layer_norm")?;
-    let mut decoder_layers = Vec::with_capacity(profile.decoder_layers);
-    for i in 0..profile.decoder_layers {
-        let block = format!("decoder.block.{i}");
-        let self_attn = format!("{block}.layer.0.SelfAttention");
-        let cross = format!("{block}.layer.1.EncDecAttention");
-        decoder_layers.push(T5CrossDecoderLayer {
-            self_norm: norm(&mut roles, &format!("{block}.layer.0.layer_norm"))?,
-            self_qkv: qkv(&mut roles, &self_attn)?,
-            self_o: roles.linear(&format!("{self_attn}.o"), hidden, width, false)?,
-            self_q_norm: None,
-            self_k_norm: None,
-            self_rel_bias: Some(decoder_bias.clone()),
-            cross_norm: norm(&mut roles, &format!("{block}.layer.1.layer_norm"))?,
-            cross_q: projection(&mut roles, &format!("{cross}.q"))?,
-            cross_k: projection(&mut roles, &format!("{cross}.k"))?,
-            cross_v: projection(&mut roles, &format!("{cross}.v"))?,
-            cross_o: roles.linear(&format!("{cross}.o"), hidden, width, false)?,
-            cross_q_norm: None,
-            cross_k_norm: None,
-            ffn_norm: norm(&mut roles, &format!("{block}.layer.2.layer_norm"))?,
-            ffn: ffn(&mut roles, &format!("{block}.layer.2.DenseReluDense"))?,
-        });
-    }
-    let decoder_norm = norm(&mut roles, "decoder.final_layer_norm")?;
+    let t5_decoder = if encoder_only {
+        None
+    } else {
+        let decoder_bias = roles.take(
+            "decoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight",
+            &[profile.buckets, config.num_heads],
+        )?;
+        let mut decoder_layers = Vec::with_capacity(profile.decoder_layers);
+        for i in 0..profile.decoder_layers {
+            let block = format!("decoder.block.{i}");
+            let self_attn = format!("{block}.layer.0.SelfAttention");
+            let cross = format!("{block}.layer.1.EncDecAttention");
+            decoder_layers.push(T5CrossDecoderLayer {
+                self_norm: norm(&mut roles, &format!("{block}.layer.0.layer_norm"))?,
+                self_qkv: qkv(&mut roles, &self_attn)?,
+                self_o: roles.linear(&format!("{self_attn}.o"), hidden, width, false)?,
+                self_q_norm: None,
+                self_k_norm: None,
+                self_rel_bias: Some(decoder_bias.clone()),
+                cross_norm: norm(&mut roles, &format!("{block}.layer.1.layer_norm"))?,
+                cross_q: projection(&mut roles, &format!("{cross}.q"))?,
+                cross_k: projection(&mut roles, &format!("{cross}.k"))?,
+                cross_v: projection(&mut roles, &format!("{cross}.v"))?,
+                cross_o: roles.linear(&format!("{cross}.o"), hidden, width, false)?,
+                cross_q_norm: None,
+                cross_k_norm: None,
+                ffn_norm: norm(&mut roles, &format!("{block}.layer.2.layer_norm"))?,
+                ffn: ffn(&mut roles, &format!("{block}.layer.2.DenseReluDense"))?,
+            });
+        }
+        let decoder_norm = norm(&mut roles, "decoder.final_layer_norm")?;
+        let decoder = T5DecoderDefinition {
+            heads: config.num_heads,
+            kv_heads: config.num_heads,
+            cross_kv_heads: config.num_heads,
+            head_width: config.d_kv,
+            attention_scale: 1.,
+            self_rope: None,
+            num_buckets: profile.buckets,
+            max_distance: profile.distance,
+            epsilon: config.layer_norm_epsilon,
+            layers: decoder_layers,
+            output_norm: decoder_norm,
+            output: LinearWeights {
+                weight: head,
+                bias: None,
+                scale: None,
+            },
+            output_vocab: vocab,
+            decoder_start_token_id: config.decoder_start_token_id,
+        };
+        Some(decoder)
+    };
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!("unexpected T5 tensor {name:?}; restore the original encoder-decoder layout");
     }
-    let decoder = T5DecoderDefinition {
-        heads: config.num_heads,
-        kv_heads: config.num_heads,
-        cross_kv_heads: config.num_heads,
-        head_width: config.d_kv,
-        attention_scale: 1.,
-        self_rope: None,
-        num_buckets: profile.buckets,
-        max_distance: profile.distance,
-        epsilon: config.layer_norm_epsilon,
-        layers: decoder_layers,
-        output_norm: decoder_norm,
-        output: LinearWeights {
-            weight: head,
-            bias: None,
-            scale: None,
-        },
-        output_vocab: vocab,
-        decoder_start_token_id: config.decoder_start_token_id,
-    };
     Ok((
         EncoderDefinition {
             arch: config.model_type,
@@ -490,7 +558,7 @@ fn definition(
                 output_dim: hidden,
             },
             pooling: EncoderPooling::None,
-            t5_decoder: Some(decoder),
+            t5_decoder,
             tensors: roles.bindings,
         },
         T5DecoderOptions {
