@@ -270,17 +270,14 @@ impl ResidentFeedbackSession {
         ))
     }
 
-    fn upload(&self, seed: HostSeed<'_>) -> Result<ResidentState> {
-        let source = match seed {
-            HostSeed::Borrowed(source) => source,
-            HostSeed::Pinned(pin) => pin.get(),
-        };
+    fn check_seed(&self, source: &TensorState) -> Result<()> {
         if !Arc::ptr_eq(&self.layout.spec.0, &source.spec.0) {
             return Err(rejected(
                 "foreign Host state, use the spec that authorized this Device plan".into(),
             ));
         }
         for (i, (_, dims)) in self.layout.slots.iter().enumerate() {
+            source.values[i].try_as_host_bytes()?;
             if source.values[i].shape.as_slice() != dims.as_slice() {
                 return Err(rejected(format!(
                     "resident seed {:?} requires {dims:?}, got {:?}. Choose a matching profile",
@@ -288,6 +285,25 @@ impl ResidentFeedbackSession {
                 )));
             }
         }
+        Ok(())
+    }
+
+    fn upload_pinned_slot(
+        &self,
+        pin: &VersionPin<TensorState>,
+        index: usize,
+    ) -> nxrt_ep_api::Result<PluginDeviceTensor> {
+        let input = self.layout.slots[index].0.input;
+        self.plan
+            .upload_retained_input(input, pin.retained_slot(index), None)
+    }
+
+    fn upload(&self, seed: HostSeed<'_>) -> Result<ResidentState> {
+        let source = match seed {
+            HostSeed::Borrowed(source) => source,
+            HostSeed::Pinned(pin) => pin.get(),
+        };
+        self.check_seed(source)?;
         let mut values = Vec::with_capacity(source.values.len());
         for (i, ((pair, _), tensor)) in self.layout.slots.iter().zip(&source.values).enumerate() {
             values.push(
@@ -296,10 +312,7 @@ impl ResidentFeedbackSession {
                         self.plan
                             .upload_input(pair.input, tensor.try_as_host_bytes()?, None)
                     }
-                    HostSeed::Pinned(pin) => {
-                        self.plan
-                            .upload_retained_input(pair.input, pin.retained_slot(i), None)
-                    }
+                    HostSeed::Pinned(pin) => self.upload_pinned_slot(pin, i),
                 }
                 .map_err(|source| crate::SessionError::ResidentHandoff {
                     slot: self.layout.spec.0.slots[i].name.clone(),

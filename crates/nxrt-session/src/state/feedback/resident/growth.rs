@@ -186,11 +186,7 @@ impl<'a> ResidentGrowth<'a> {
             self.ticket.ensure_active()?;
             let input = target.layout.slots[i].0.input;
             let transfer = match (change, self.checkpoint.as_ref()) {
-                (None, Some(pin)) => {
-                    target
-                        .plan
-                        .upload_retained_input(input, pin.retained_slot(i), None)
-                }
+                (None, Some(pin)) => target.upload_pinned_slot(pin, i),
                 (None, None) => target
                     .stream()
                     .import_resident(source, value, host_staging_limit),

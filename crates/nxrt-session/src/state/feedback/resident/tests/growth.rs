@@ -327,6 +327,109 @@ fn prefetch_budgets_the_full_destination_and_reclaims_cancelled_slots() {
 }
 
 #[test]
+fn checkpoint_prefetch_yields_without_readback_and_stops_on_replacement() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("saved-source", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("saved-target", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let pin = head.pin().unwrap();
+    let saved = pin
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
+        .unwrap();
+    let source_bytes = a.bytes();
+    let baseline = b.live_allocations();
+    let limits = ResidentTransferLimits {
+        host_staging: 0,
+        device_inputs: 20,
+    };
+    let route = || {
+        b.plan
+            .plan_handoff(&pin)
+            .unwrap()
+            .with_checkpoint(&saved)
+            .unwrap()
+    };
+    assert_eq!(
+        route().transfer(),
+        ResidentTransfer::Checkpoint { upload_bytes: 20 }
+    );
+    assert!(
+        route()
+            .prefetch(
+                &head,
+                ResidentTransferLimits {
+                    device_inputs: 19,
+                    ..limits
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(
+        (a.bytes(), b.bytes(), b.live_allocations()),
+        (source_bytes, 0, baseline)
+    );
+
+    let partial = || {
+        let pending = route().prefetch(&head, limits).unwrap();
+        assert_eq!(pending.next_slot(), ("v", 4));
+        let pending = pending.advance().unwrap().continue_value().unwrap();
+        assert_eq!(pending.next_slot(), ("x", 16));
+        assert_eq!(
+            b.last_source(),
+            saved.get().get("v").unwrap().as_bytes().as_ptr() as usize
+        );
+        assert_eq!(b.live_allocations(), baseline + 1);
+        pending
+    };
+    drop(partial());
+    assert_eq!((b.bytes(), b.live_allocations()), (4, baseline));
+    let pending = partial();
+    // Replace the source representation while keeping its semantic epoch.
+    a.plan
+        .plan_handoff(&pin)
+        .unwrap()
+        .stage(&head, Default::default())
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    assert!(matches!(
+        pending.advance(),
+        Err(SessionError::StateConflict(StateConflict::Replaced))
+    ));
+    assert_eq!(
+        (a.bytes(), b.bytes(), b.live_allocations()),
+        (source_bytes, 8, baseline)
+    );
+
+    let current = head.pin().unwrap();
+    let ready = b
+        .plan
+        .plan_handoff(&current)
+        .unwrap()
+        .with_checkpoint(&saved)
+        .unwrap()
+        .prefetch(&head, limits)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap()
+        .advance()
+        .unwrap()
+        .break_value()
+        .unwrap();
+    assert_eq!((a.bytes(), b.bytes()), (source_bytes, 28));
+    assert_eq!(
+        b.last_source(),
+        saved.get().get("x").unwrap().as_bytes().as_ptr() as usize
+    );
+    drop(saved);
+    ready.install(&head).unwrap();
+    assert_eq!(head.version().unwrap(), *pin.version());
+    check_values(&head.pin().unwrap(), &[1., 91., -1., 92.], 2.);
+}
+
+#[test]
 fn yielding_prefetch_never_blocks_a_writer_or_copies_after_commit_or_revoke() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("prefetch-writer", "growth-source", &group, &spec, 2);
