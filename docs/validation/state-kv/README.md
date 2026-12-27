@@ -383,8 +383,12 @@ after dropping the program. Reject a 63-byte transfer limit for the
 64-byte pair. Restore the same epoch in a second compiled plan, then
 reuse that checkpoint for CPU execution. Verify CPU output 21 at epoch
 3 and ANE output 30 at epoch 4. Prepare a 64-byte Host standby before
-publishing epoch 4. Recover it through the head and verify CPU output
-41 at epoch 5. The old pin still reads (5, 12).
+publishing epoch 4. Fork it on CPU and check output 41. Upload the
+child into the second ANE bank and verify (11, 39) while the parent
+remains at epoch 4. Promote to epoch 5 and verify the Host allocation
+is shared. Reject takeover by the child or the stale parent. Resume from
+the promoted standby and check CPU output 54 at epoch 6. The old pin
+still reads (5, 12).
 Separately round-trip FP16 and FP32 negative zero, a subnormal, infinity
 and a NaN payload through a Host checkpoint without arithmetic. Compare
 the raw bits, including FP32 ports with FP16 compute enabled.
@@ -395,6 +399,9 @@ commit during upload. The late upload must lose without retiring
 the current writer. Reject a short standby budget before reading, fail
 a readback and cancel during a successful read. Only a replacement
 writer can commit. Retrieving the prepared copy must never reread the device.
+Replicate an earlier pin while its child writer is busy. Reject a sibling
+fork point and stale promotion. Reuse the same Host storage across a new
+fork while keeping the three lineages distinct.
 
 The IR tests cover reversed equal-schema outputs, ambiguity, dynamic
 fields and a mixed graph whose KV guards must survive tensor fallback.

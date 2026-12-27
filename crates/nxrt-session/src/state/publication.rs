@@ -118,6 +118,12 @@ impl<T, G> VersionPin<T, G> {
         &self.value
     }
 
+    /// Retain the immutable backing without carrying a branch's version
+    /// into a different lineage when a replica is forked or promoted.
+    pub(super) fn shared_value(&self) -> Arc<T> {
+        self.value.clone()
+    }
+
     /// Only for adapters that completed a lossless conversion of this
     /// exact pin. A replica grants read access, never a second writer.
     pub(super) fn verified_replica<U, H>(&self, value: impl Into<Arc<U>>) -> VersionPin<U, H> {

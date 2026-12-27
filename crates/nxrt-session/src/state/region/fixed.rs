@@ -3,7 +3,7 @@
 mod checkpoint;
 use super::*;
 use crate::state::StateSlots;
-pub use checkpoint::FixedBundleBinding;
+pub use checkpoint::{FixedBundleBinding, FixedBundleUpload};
 use nxrt_ep_api::{
     EpError, TensorMut, TensorView,
     state_region::{

@@ -181,9 +181,10 @@ let choice = FixedBundleProgram::select(&source, providers, capacity, &bindings)
 if let Some(mut plan) = choice.program {
     let head = StateHandle::new(plan.seed(&[h, c])?);
     let cut = head.pin()?.host_checkpoint(&host, limit)?;
+    let upload = FixedBundleUpload::KeepHost { max_bytes: limit };
     let cpu_head = cut.take_over_fixed(&head)?;
     let step = cpu.run(cpu_head.reserve(cut.version())?, &inputs)?;
-    let resumed = plan.take_over_host(&cpu_head, &step.state, limit)?;
+    let resumed = plan.take_over_host(&cpu_head, &step.state, upload)?;
     assert_eq!(resumed.version()?, *step.state.version());
 }
 ```
@@ -195,7 +196,7 @@ Each transfer limit covers the logical field bytes in that direction.
 Budget allocator padding, staging and device banks separately.
 
 Exporting a checkpoint leaves the original writer live. To move directly
-to another program, call `other.take_over_checkpoint(&head, &cut, limit)?`
+to another program, call `other.take_over_checkpoint(&head, &cut, upload)?`
 in place of the CPU handoff. Both recovery paths can use a saved Host
 copy after device loss, provided it still matches the current version.
 The final handoff rechecks the idle head after upload. Success retires
@@ -221,10 +222,35 @@ Readback failure drops the private candidate. Cancellation can still win
 at publication. A successful commit exposes both representations under
 one version. Only preparing the standby reads device memory. Retrieving it
 requires no device access and retains no device bank. Use the same builder
-on a seed to protect epoch zero. Each new step or upload starts device-only,
+on a seed to protect epoch zero. Each new computation starts device-only,
 so opt in at every required recovery point and budget live copies across
 pins. This protects in-process handoff only. An older cut cannot take over
 a newer head.
+
+Uploading an existing Host cut gives a separate choice. `KeepHost`
+retains the exact immutable slot set without another copy. `DeviceOnly`
+allows it to be freed when the last Host owner releases it. Both require
+the same upload budget.
+
+### Trying a branch on another device
+
+Use `replicate` to put a candidate on a device while the parent stays
+live. For example, a recurrent model can evaluate an alternative on CPU
+and upload the selected outcome into a free bank of the parent's program.
+
+```rust,ignore
+let (branch, point) = cut.fork_for_promotion();
+let candidate = cpu.run(branch.reserve(&branch.version()?)?, &inputs)?;
+let chosen = plan.replicate(&candidate.state, upload)?;
+let winner = head.reserve(point.parent())?.promote(&point, &chosen)?;
+```
+
+The replica pins the selected child epoch even if that child advances.
+It grants no write rights. Promotion checks the direct child and parent
+epoch, then shares the device bank and any retained Host storage at a
+fresh parent epoch. Use `winner.host_standby()` for recovery. The child's
+original Host pin still belongs to the child. To continue independently
+on the device, call `chosen.fork()` instead of promoting.
 
 ### Returning model predictions with state
 
