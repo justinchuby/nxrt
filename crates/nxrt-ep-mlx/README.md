@@ -24,6 +24,18 @@ Use an empty prefix on the first run. Keep `libmlx.dylib`, `libmlxc.dylib` and
 search path. Rebuild the plugin when changing SDKs. Mixing a system MLX with
 the patched allocator can invalidate storage ownership.
 
+The plugin and baseline shaders keep the configured deployment target.
+The optional NAX probe and libraries target macOS 26.2, matching the runtime
+device check. Earlier shader targets can compile the same Metal 4 source
+with a different transposed weight layout. To check every K coordinate in
+decode and prefill on supported hardware, run
+
+```sh
+bazelisk test --repo_env=MLX_PREFIX --test_env=ONNXRUNTIME_EP_MLX_REQUIRE_NAX=1 \
+  --test_arg=--test-threads=1 --test_arg=ops::packed_matmul::tests:: \
+  //:nxrt-ep-mlx-test
+```
+
 For NXRT's Metal provider configuration, set `NXRT_EP=metal` and
 `NXRT_METAL_EP_LIB` to the absolute path of `libnxrt_ep_mlx.dylib`
 (under `target/debug` with the build above). For direct Native registration see

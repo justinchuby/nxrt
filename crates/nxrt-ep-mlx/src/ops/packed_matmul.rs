@@ -844,24 +844,60 @@ mod tests {
         assert_eq!(packed_geometry(&[4, 8, 32], &[4, 8, 8, 4]), None);
     }
 
+    fn require_nax_or_skip(stream: &Stream) -> bool {
+        let available = primitive::device_supports_nax(stream.as_raw());
+        assert!(
+            available || std::env::var("ONNXRUNTIME_EP_MLX_REQUIRE_NAX").as_deref() != Ok("1"),
+            "ONNXRUNTIME_EP_MLX_REQUIRE_NAX=1 requires a Metal 4 NAX device and compiled shaders"
+        );
+        available
+    }
+
+    #[test]
+    fn nax_packed_projection_preserves_every_k_coordinate() {
+        let stream = Stream::new_default_gpu();
+        if !require_nax_or_skip(&stream) {
+            return;
+        }
+        // An asymmetric permutation exposes dropped or transposed RHS lanes
+        // exactly, even if a toolchain accepts the shader for an older OS.
+        let mut codes = [8u8; 32 * 32];
+        for col in 0..32 {
+            codes[col * 32 + (5 * col + 3) % 32] = 9;
+        }
+        let weights = pack_lane_int4(&codes, 1, 1);
+        for m in [1, 17] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            let values: Vec<_> = (1..=m * 32).map(|i| i as f32).collect();
+            let (a, _) = make_f16_array(&mut ctx, &values, &[m as i32, 32]);
+            let (s, _) = make_f16_array(&mut ctx, &[1.; 32], &[1, 1, 8, 4]);
+            let w = ctx.keep(Array::from_data(
+                weights.as_ptr().cast(),
+                &[1, 1, 32, 4],
+                mlx::mlx_dtype__MLX_UINT32,
+            ));
+            let y = nax_packed_matmul(&mut ctx, a, w, s, 32, 32, false).unwrap();
+            let actual = eval_f16_to_f32(&mut ctx, y, m * 32);
+            for (i, &value) in actual.iter().enumerate() {
+                let k = (5 * (i % 32) + 3) % 32;
+                assert_eq!(value, values[i / 32 * 32 + k], "M={m}, index={i}, K={k}");
+            }
+        }
+    }
+
     #[test]
     fn nax_std_int4_decode_matches_fp32_reference() {
         let stream = Stream::new_default_gpu();
-        let mut plan = Plan::new(Vec::new());
-        let ctx_probe = TranslationContext::new(
-            &mut plan,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            stream.as_raw(),
-            &crate::resources::OperationResources::UNMANAGED,
-        );
-        if !supports_nax_matmul(&ctx_probe) {
-            eprintln!(
-                "skipping NAX-only kernel assertion: Metal 4 NAX unavailable on the selected device"
-            );
+        if !require_nax_or_skip(&stream) {
             return;
         }
-        drop(ctx_probe);
 
         let mut seed = 0x1234_5678_9abc_def0u64;
         // Cover M<=8, M>8, odd-group tails (<8 and %8!=0), and both dispatch schedules:
@@ -978,18 +1014,9 @@ mod tests {
     #[test]
     fn nax_packed_int4_and_int3_decode_and_prefill_match_fp32_reference() {
         let stream = Stream::new_default_gpu();
-        let mut plan = Plan::new(Vec::new());
-        let ctx_probe = TranslationContext::new(
-            &mut plan,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            stream.as_raw(),
-            &crate::resources::OperationResources::UNMANAGED,
-        );
-        if !supports_nax_matmul(&ctx_probe) {
+        if !require_nax_or_skip(&stream) {
             return;
         }
-        drop(ctx_probe);
 
         let mut seed = 0xfeed_face_cafe_beefu64;
         for is_int3 in [false, true] {
@@ -1158,18 +1185,9 @@ mod tests {
     #[test]
     fn nax_packed_prefill_tail_tiles_do_not_read_oob() {
         let stream = Stream::new_default_gpu();
-        let mut plan = Plan::new(Vec::new());
-        let ctx_probe = TranslationContext::new(
-            &mut plan,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            stream.as_raw(),
-            &crate::resources::OperationResources::UNMANAGED,
-        );
-        if !supports_nax_matmul(&ctx_probe) {
+        if !require_nax_or_skip(&stream) {
             return;
         }
-        drop(ctx_probe);
 
         let mut seed = 0x51a7_c0de_2026_beefu64;
         // Exercise tail tiles on both SM=32 (M=17, 33) and SM=64 (M=65, 96) where M is not a
