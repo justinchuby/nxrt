@@ -167,10 +167,10 @@ pub fn import_token_pipeline(
         flow == o.t5_tokens.is_some(),
         "supply an explicit T5 sequence length only for FLUX"
     );
+    let checked = i.components.contains_key(&Role::SafetyChecker);
     ensure!(
-        i.requirements.is_empty()
-            && !i.components.contains_key(&Role::SafetyChecker)
-            && i.add_watermarker != Some(true),
+        i.add_watermarker != Some(true)
+            && checked == i.components.contains_key(&Role::FeatureExtractor),
         "unsupported pipeline or required output processing: {:?}",
         i.requirements
     );
@@ -306,6 +306,12 @@ pub fn import_token_pipeline(
         )?,
         transform("pixels", limits, &image, 0.5, 0.5, true)?,
     ];
+    if checked {
+        stages.push(Stage::learned(
+            "checker",
+            i.checker(image, &o, admission.clone())?,
+        )?);
+    }
     let mut body = vec![invoke(
         "prepare",
         [
@@ -496,8 +502,24 @@ pub fn import_token_pipeline(
     workflow = workflow
         .step(invoke("normalize", [("x", source)], [("y", "latent")]))
         .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))
-        .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]))
-        .emit("image", "rgb", WorkflowEmitMode::Replace);
+        .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]));
+    workflow = if checked {
+        workflow
+            .output(
+                "flagged",
+                WorkflowOutputRole::Tensor,
+                contract("bool", &[b])?,
+            )
+            .step(invoke(
+                "checker",
+                [("rgb", "rgb")],
+                [("checked", "checked"), ("flagged", "decisions")],
+            ))
+            .emit("flagged", "decisions", WorkflowEmitMode::Replace)
+            .emit("image", "checked", WorkflowEmitMode::Replace)
+    } else {
+        workflow.emit("image", "rgb", WorkflowEmitMode::Replace)
+    };
     let metadata = MetadataBuilder::new().workflow(workflow.build()?).build()?;
     Ok(model.metadata(metadata)?.finish()?)
 }

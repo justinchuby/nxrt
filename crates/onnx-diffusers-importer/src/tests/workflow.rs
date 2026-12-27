@@ -1,3 +1,4 @@
+mod checker;
 mod traces;
 use super::*;
 use nxrt_engine::{
@@ -368,6 +369,12 @@ fn package_with_trace(
         ("vae", "vae/diffusion_pytorch_model.safetensors"),
     ]
     .into_iter()
+    .chain(
+        model
+            .components()
+            .any(|(n, _)| n == "checker")
+            .then_some(("checker", "safety_checker/model.safetensors")),
+    )
     .chain((xl || flow).then_some((
         if flow { "t5" } else { "clip2" },
         "text_encoder_2/model.safetensors",
