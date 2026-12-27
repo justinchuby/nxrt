@@ -641,6 +641,7 @@ fn write_row<T: Copy + Eq>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{PageSpan, ProjectedKeys};
     use super::*;
 
     #[test]
@@ -663,9 +664,22 @@ mod tests {
                 }
             }
         }
+        // The second packed key starts a new span at absolute position 32.
+        let keys = ProjectedKeys(&[
+            PageSpan {
+                start: 15,
+                end: 16,
+                offset: 0,
+            },
+            PageSpan {
+                start: 32,
+                end: 34,
+                offset: 1,
+            },
+        ]);
         let mut bytes = [0; 12];
         assert_eq!(
-            bias_row(&mut bytes, 0..3, 0, true, |i| Some(if i == 1 {
+            bias_row(&mut bytes, 0..3, keys, true, |i| Some(if i == 32 {
                 -0.
             } else {
                 0.
