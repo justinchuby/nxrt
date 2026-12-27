@@ -3,7 +3,8 @@ use super::{
 };
 use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_clip_text_checkpoint, import_sam3_prompt_checkpoint,
+    ImportOptions, import_clip_text_checkpoint, import_clip_text_conditioning,
+    import_sam3_prompt_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, sync::Arc};
@@ -249,8 +250,62 @@ fn clip_text_uses_causal_attention_and_source_eos_pooling_for_each_layout() {
                 }
             })
             .collect();
+        // The one-block fixture exposes raw token plus position embeddings
+        // before its final block. The projected pool must still use its output.
+        let mut before = Vec::new();
+        for batch in ids {
+            for (pos, id) in batch.into_iter().enumerate() {
+                for d in 0..HIDDEN {
+                    before.push(
+                        weights[TOKENS].values[id as usize * HIDDEN + d]
+                            + weights[POS].values[pos * HIDDEN + d],
+                    );
+                }
+            }
+        }
+        let selected = import_clip_text_conditioning(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            import_clip_text_conditioning(
+                root.path(),
+                Arc::new(Admission),
+                ImportOptions::default(),
+                2.try_into().unwrap()
+            )
+            .is_err()
+        );
+        if !projected {
+            assert!(
+                selected
+                    .weights
+                    .named_initializer(&disk("encoder.layers.0.self_attn.q_proj.weight"))
+                    .is_none()
+            );
+        }
         let ids = Tensor::from_i64(&[2, 5], ids.as_flattened()).unwrap();
         let mask = Tensor::from_i64(&[2, 5], keep.as_flattened()).unwrap();
+        let mut conditioned = InferenceSession::builder()
+            .model_graph(selected.graph, selected.weights)
+            .execution_provider(crate::cpu_for_test("all"))
+            .build()
+            .unwrap();
+        let features = conditioned
+            .run(&[("input_ids", &ids), ("attention_mask", &mask)])
+            .unwrap();
+        assert_eq!(features.len(), 1 + usize::from(projected));
+        assert_eq!(features.last().unwrap().to_vec_f32(), before);
+        if projected {
+            let actual = features[0].to_vec_f32();
+            assert_eq!(actual.len(), pooled.len());
+            for (a, b) in actual.iter().zip(&pooled) {
+                assert!((a - b).abs() < 5e-5);
+            }
+        }
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())

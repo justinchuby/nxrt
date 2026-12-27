@@ -172,6 +172,27 @@ pub fn import_clip_text_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedClipText> {
+    import_text(directory, admission, options, None)
+}
+
+/// Return the hidden rows entering a selected block, counted from the end.
+/// One selects the penultimate hidden state. A projected tower also returns
+/// its final normalized and projected text embedding.
+pub fn import_clip_text_conditioning(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    from_end: std::num::NonZeroUsize,
+) -> Result<ImportedClipText> {
+    import_text(directory, admission, options, Some(from_end))
+}
+
+fn import_text(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    from_end: Option<std::num::NonZeroUsize>,
+) -> Result<ImportedClipText> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let profile = Profile::read(&bytes)?;
     let max_sequence_length = options.context_limit.map_or(profile.positions(), |limit| {
@@ -179,14 +200,22 @@ pub fn import_clip_text_checkpoint(
     });
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let (sequence, stack, projector) = profile.bind(&source)?;
-    let graph = sequence
-        .build_pooled_text(
+    let graph = match from_end {
+        Some(depth) => sequence.build_text_conditioning(
+            &stack,
+            depth,
+            profile.pool(),
+            projector.as_ref(),
+            options.graph_limits,
+        ),
+        None => sequence.build_pooled_text(
             &stack,
             profile.pool(),
             projector.as_ref(),
             options.graph_limits,
-        )
-        .context("build the CLIP text graph; check original tensor geometry and graph limits")?;
+        ),
+    }
+    .context("build the CLIP text graph; check original tensor geometry and graph limits")?;
     let (artifact, weights) = bind_component(
         "clip_text",
         ComponentArtifact::from_graph(graph),
