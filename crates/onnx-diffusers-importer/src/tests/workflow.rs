@@ -422,11 +422,17 @@ fn package_with_trace(
         variant.join("assembly.json"),
         serde_json::to_vec(&metadata)?,
     )?;
-    write(
-        &variant,
-        "tokenizer.json",
-        json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}}),
-    );
+    if model.assets().is_empty() {
+        write(
+            &variant,
+            "tokenizer.json",
+            json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}}),
+        );
+    } else {
+        for (name, bytes) in model.assets() {
+            fs::write(variant.join(name), &bytes[..])?;
+        }
+    }
     write(
         path,
         "manifest.json",
@@ -649,4 +655,74 @@ fn seeded_noise_is_request_local_and_replays_after_bad_input() -> Result<()> {
         assert_eq!(second, worker.join().unwrap()?);
         Ok(())
     })
+}
+
+#[test]
+fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
+    use nxrt_model_io::Tokenizer;
+    let root = snapshot(true);
+    let path = root.path();
+    for (dir, pad) in [("tokenizer", "<|endoftext|>"), ("tokenizer_2", "!")] {
+        write(
+            path,
+            &format!("{dir}/tokenizer_config.json"),
+            json!({
+                "tokenizer_class":"CLIPTokenizer","model_max_length":3,"do_lower_case":true,"add_prefix_space":false,
+                "bos_token":{"content":"<|startoftext|>"},"eos_token":"<|endoftext|>","unk_token":"<|endoftext|>","pad_token":pad
+            }),
+        );
+        write(
+            path,
+            &format!("{dir}/vocab.json"),
+            json!({"!":0,"<|startoftext|>":1,"<|endoftext|>":2,"a</w>":3,"b</w>":4,"a":5,"ab</w>":6}),
+        );
+        fs::write(
+            path.join(dir).join("merges.txt"),
+            "#version: 0.2\na b</w>\n",
+        )?;
+    }
+    let options = || TokenPipelineOptions {
+        noise: NoiseInput::Supplied,
+        t5_tokens: None,
+        config_limits: Limits::default(),
+        weight_limits: WeightLimits::default(),
+        graph_limits: nxrt_mobius::builder::Limits {
+            max_nodes: 2048,
+            max_inline_bytes: 65536,
+        },
+        max_output_pixels: 60,
+        batch: 1,
+        latent_height: 3,
+        latent_width: 5,
+        steps: 2,
+        guidance_scale: Some(2.),
+    };
+    let model = import_diffusers(path, Arc::new(Admission), options())?;
+    assert_eq!(model.assets().len(), 2);
+    let mut engine = package(path, model)?;
+    let mut request = PipelineGenerateRequest::new(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(Vec::new()),
+        options: Default::default(),
+    })
+    .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+    for (file, name, pad) in [
+        ("tokenizer.json", "input_ids", 2),
+        ("tokenizer_2.json", "input_ids_2", 0),
+    ] {
+        let tokenizer = Tokenizer::from_file(path.join("portable").join(file))?;
+        let mut batch = tokenizer.encode_i64("")?;
+        assert_eq!(batch, [1, 2, pad]);
+        let tokens = tokenizer.encode_i64("  AB   a ")?;
+        assert_eq!(tokens, [1, 6, 2]);
+        batch.extend(tokens);
+        request = request.with_input(name, Tensor::from_slice_i64(&batch, &[2, 3])?);
+    }
+    let outputs = engine.run_pipeline_outputs(request)?;
+    assert_eq!(outputs.aggregate("image").unwrap().shape(), [1, 3, 6, 10]);
+    fs::write(
+        path.join("tokenizer/merges.txt"),
+        "#version: 0.2\na missing\n",
+    )?;
+    assert!(import_diffusers(path, Arc::new(Admission), options()).is_err());
+    Ok(())
 }

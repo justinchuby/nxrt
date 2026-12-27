@@ -161,6 +161,25 @@ pub fn import_token_pipeline(
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
+    assemble(root, admission, o, false)
+}
+
+/// Include bounded tokenizer assets for application-side prompt preparation.
+/// The numerical workflow receives padded IDs in negative-first batch order.
+pub fn import_diffusers(
+    root: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
+    assemble(root, admission, options, true)
+}
+
+fn assemble(
+    root: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    o: TokenPipelineOptions,
+    with_assets: bool,
+) -> Result<ModelArtifact<WeightStore>> {
     let i = inspect_diffusers(root, o.config_limits)?;
     let flow = i.pipeline == Pipeline::FluxPipeline;
     ensure!(
@@ -241,6 +260,7 @@ pub fn import_token_pipeline(
     } else {
         (spatial, latent.to_vec(), None)
     };
+    let assets = with_assets.then(|| i.tokenizers(&o)).transpose()?;
     let schedule = i.schedule(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
     let evaluations = schedule.rows.len();
     let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);
@@ -520,7 +540,30 @@ pub fn import_token_pipeline(
     } else {
         workflow.emit("image", "rgb", WorkflowEmitMode::Replace)
     };
-    let metadata = MetadataBuilder::new().workflow(workflow.build()?).build()?;
+    let mut builder = MetadataBuilder::new().workflow(workflow.build()?);
+    if let Some(assets) = assets {
+        let mut artifacts = Vec::new();
+        for (name, bytes) in assets {
+            model = model.asset(name, bytes.into())?;
+            artifacts.push(nxrt_metadata::schema::TokenizerArtifact {
+                location: name.into(),
+                format: nxrt_metadata::TokenizerArtifactFormat::HuggingFaceJson,
+            });
+        }
+        builder = builder.package(nxrt_metadata::PackageFacts {
+            tokenizer: Some(nxrt_metadata::TokenizerFacts {
+                algorithm: Some("bpe".into()),
+                byte_level: true,
+                vocab_size: Some(usize::try_from(
+                    i.components[&Role::TextEncoder].dimension("vocab_size")?,
+                )?),
+                artifacts,
+                special_tokens: None,
+            }),
+            ..Default::default()
+        });
+    }
+    let metadata = builder.build()?;
     Ok(model.metadata(metadata)?.finish()?)
 }
 

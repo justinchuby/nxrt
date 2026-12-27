@@ -1,6 +1,6 @@
 # onnx-diffusers-importer
 
-Inspect an immutable local Diffusers snapshot in Rust. This first interface
+Inspect an immutable local Diffusers snapshot in Rust. The inspection API
 reads configuration files only. It never downloads models, runs Python or
 maps weights. A successful inventory does not prove inference support.
 
@@ -63,6 +63,19 @@ The importer skips the encoder namespace and enabled encoder-side quantization
 projection. Every other weight must be used. The decoder accepts either the complete
 `to_q`, `to_k`, `to_v`, `to_out.0` set or the original SD 1.5
 `query`, `key`, `value`, `proj_attn` set. Mixed layouts fail validation.
+
+## Prompt preparation
+
+Call `import_diffusers(root, admission, options)` with `TokenPipelineOptions`
+to include fixed-length tokenizer assets in the model artifact. CLIP needs
+`vocab.json` and `merges.txt`. T5 needs a Unigram `tokenizer.json` with
+the standard trailing EOS template. At the application boundary, load
+`tokenizer.json` from the artifact with `nxrt_model_io::Tokenizer::from_json_bytes`
+and call `encode_i64` on each prompt to prepare `input_ids`. For SDXL and
+FLUX, repeat with `tokenizer_2.json` and the same prompts for `input_ids_2`.
+Each tower applies its own padding and truncation. Pass the resulting
+tensors to the workflow. Use `import_token_pipeline` when supplying your own
+tokenizers.
 
 ## Token-conditioned reference workflow
 
