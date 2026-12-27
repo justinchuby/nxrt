@@ -310,10 +310,14 @@ mod systemone_images {
                 messages[0]["content"][1]["image_url"] = json!(black);
                 let (status, swapped) = post(router.clone(), mixed).await;
                 assert_eq!(status, StatusCode::OK, "{swapped}");
-                assert_ne!(
-                    actual["answers"]["route"]["probabilities"],
-                    swapped["answers"]["route"]["probabilities"]
-                );
+                // The fixture doubles the distance to the secondary image.
+                // Moving black from primary to secondary must lower P(a).
+                let first = |response: &Value| {
+                    response["answers"]["route"]["probabilities"]["a"]
+                        .as_f64()
+                        .unwrap()
+                };
+                assert!(first(&actual) > first(&swapped), "{actual} vs {swapped}");
                 assert_eq!(actual["usage"]["output_tokens"], 0);
             }
         }
