@@ -726,3 +726,102 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
     assert!(import_diffusers(path, Arc::new(Admission), options()).is_err());
     Ok(())
 }
+
+fn media_options(noise: NoiseInput, batch: usize, steps: usize) -> TokenPipelineOptions {
+    TokenPipelineOptions {
+        noise,
+        batch,
+        steps,
+        t5_tokens: None,
+        config_limits: Limits::default(),
+        weight_limits: WeightLimits::default(),
+        graph_limits: nxrt_mobius::builder::Limits {
+            max_nodes: 2048,
+            max_inline_bytes: 65536,
+        },
+        max_output_pixels: batch * 60,
+        latent_height: 3,
+        latent_width: 5,
+        guidance_scale: None,
+    }
+}
+
+fn media_request(batch: usize) -> Result<PipelineGenerateRequest> {
+    Ok(PipelineGenerateRequest::new(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(Vec::new()),
+        options: Default::default(),
+    })
+    .with_input(
+        "input_ids",
+        Tensor::from_slice_i64(&[1, 7, 2].repeat(batch), &[batch as i64, 3])?,
+    ))
+}
+
+#[test]
+fn latent_edits_match_independently_noised_one_step_inputs() -> Result<()> {
+    let source = data(60);
+    let noise: Vec<_> = source.iter().rev().copied().collect();
+    let tensor = |x: &[f32]| Tensor::from_slice_f32(x, &[1, 4, 3, 5]);
+    // Leading spacing with offset one. The final timestep is one for both schedules.
+    let a = 0.00085_f64.sqrt();
+    let beta1 = (a + (0.012_f64.sqrt() - a) / 999.).powi(2);
+    let alpha = ((1. - 0.00085) * (1. - beta1)) as f32;
+    for xl in [false, true] {
+        let run = |edit: bool| -> Result<Vec<f32>> {
+            let root = snapshot(xl);
+            let options = if edit {
+                media_options(NoiseInput::Edit { strength: 0.49 }, 1, 4)
+            } else {
+                media_options(NoiseInput::Supplied, 1, 1)
+            };
+            let model = import_token_pipeline(root.path(), Arc::new(Admission), options)?;
+            let mut engine = package(root.path(), model)?;
+            let mut req = media_request(1)?;
+            if xl {
+                req = req.with_input("input_ids_2", Tensor::from_slice_i64(&[1, 8, 2], &[1, 3])?);
+            }
+            let req = if edit {
+                req.with_input("noise", tensor(&noise)?)
+                    .with_input("source_latent", tensor(&source)?)
+            } else {
+                // Euler's ordinary initialization multiplies by sqrt(1+sigma^2).
+                let input: Vec<_> = source
+                    .iter()
+                    .zip(&noise)
+                    .map(|(x, z)| alpha.sqrt() * x + (1. - alpha).sqrt() * z)
+                    .collect();
+                req.with_input("noise", tensor(&input)?)
+            };
+            Ok(engine
+                .run_pipeline_outputs(req)?
+                .aggregate("image")
+                .unwrap()
+                .to_vec_f32()?)
+        };
+        let actual = run(true)?;
+        let expected = run(false)?;
+        assert_eq!(actual.len(), 180);
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(x, y)| (x - y).abs() < 2e-5)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_edit_strength_fails_before_admission() {
+    let root = snapshot(false);
+    for strength in [0., 0.24, 1.01, f64::NAN] {
+        let err = import_token_pipeline(
+            root.path(),
+            Arc::new(Admission),
+            media_options(NoiseInput::Edit { strength }, 1, 4),
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("edit strength"), "{err}");
+    }
+}

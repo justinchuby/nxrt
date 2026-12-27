@@ -7,6 +7,8 @@ pub struct Schedule {
     pub initial_noise_sigma: f32,
     /// Model time, input scale, current state gain and prediction gain.
     pub rows: Vec<[f32; 4]>,
+    // Forward-process gains at each solver coordinate, before model input scaling.
+    source_noise: Vec<[f32; 2]>,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +53,30 @@ struct Flow {
     max_shift: Option<f64>,
 }
 
+impl Schedule {
+    pub(super) fn start_from_source(&mut self, strength: f64) -> Result<[f32; 2]> {
+        ensure!(
+            !self.linear_multistep,
+            "latent editing requires DDIM, Euler or flow matching. PNDM startup history cannot be sliced"
+        );
+        let steps = self.rows.len();
+        let keep = (strength * steps as f64).floor() as usize;
+        ensure!(
+            strength <= 1. && keep > 0,
+            "edit strength {strength} must be positive, at most 1 and retain at least one of {steps} steps"
+        );
+        let skip = steps - keep;
+        let mix = self.source_noise[skip];
+        ensure!(
+            mix.iter().all(|v| v.is_finite()),
+            "nonfinite edit gains at row {skip}"
+        );
+        self.rows.drain(..skip);
+        self.source_noise.drain(..skip);
+        Ok(mix)
+    }
+}
+
 impl Inventory {
     /// Deterministic DDIM, leading Euler, PNDM with skipped PRK, or FLUX flow matching.
     /// For dynamic FLUX shifting pass the packed image sequence length.
@@ -80,6 +106,7 @@ impl Inventory {
                 let mut correction = schedule.rows[0];
                 correction[0] = schedule.rows[1][0];
                 schedule.rows.insert(1, correction);
+                schedule.source_noise.insert(1, schedule.source_noise[1]);
                 schedule.linear_multistep = true;
                 schedule
             }
@@ -171,13 +198,16 @@ impl Discrete {
             1.
         };
         let mut rows = Vec::with_capacity(steps);
+        let mut source_noise = Vec::with_capacity(steps);
         for i in (0..steps).rev() {
             let t = i * stride + offset;
             let row = if euler {
                 let s = sigma(t);
+                source_noise.push([1., s as f32]);
                 let next = if i == 0 { 0. } else { sigma(t - stride) };
                 [t as f32, s.hypot(1.).recip() as f32, 1., (next - s) as f32]
             } else {
+                source_noise.push([alpha[t].sqrt() as f32, (1. - alpha[t]).sqrt() as f32]);
                 let prev = if t >= stride {
                     alpha[t - stride]
                 } else if self.set_alpha_to_one.unwrap_or(true) {
@@ -198,6 +228,7 @@ impl Discrete {
         Ok(Schedule {
             linear_multistep: false,
             initial_noise_sigma,
+            source_noise,
             rows,
         })
     }
@@ -243,6 +274,13 @@ impl Flow {
         Ok(Schedule {
             linear_multistep: false,
             initial_noise_sigma: 1.,
+            source_noise: (1..=steps)
+                .rev()
+                .map(|k| {
+                    let s = sigma(k);
+                    [1. - s, s]
+                })
+                .collect(),
             rows,
         })
     }

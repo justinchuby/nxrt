@@ -146,3 +146,14 @@ the draw. Use distinct seeds or split labels for independent requests.
 
 Transcendental rounding can vary by provider. Use identical supplied noise
 when comparing implementations with different RNG algorithms.
+
+## Editing an existing latent
+
+Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, leading Euler or flow
+matching. Supply FP32 `source_latent` and independent standard normal `noise`,
+both NCHW at latent resolution. The source is already in scheduler coordinates
+after applying the VAE shift and scale. The workflow keeps the final
+`floor(steps * strength)` evaluations and adds noise at the first retained
+coordinate before any packing. The strength must be at most one and retain
+at least one step. A partial PNDM history is unsupported. This entry point
+does not encode RGB or consume a mask.
