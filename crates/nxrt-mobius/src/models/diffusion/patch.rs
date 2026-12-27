@@ -174,7 +174,7 @@ pub struct PatchTransformer {
     pub output: Linear,
 }
 
-fn table<const N: usize>(
+pub(super) fn table<const N: usize>(
     op: &mut OpBuilder<'_>,
     param: &Parameter,
     rows: &Value,

@@ -370,3 +370,4 @@ fn adaptive_audio_rejects_inconsistent_projections() -> Result<()> {
     }
     Ok(())
 }
+mod ace;

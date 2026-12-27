@@ -68,7 +68,31 @@ pub fn sdpa<G: SdpaOps>(
     value: &G::Value,
     options: SdpaOptions<'_, G::Value>,
 ) -> Result<G::Value> {
+    sdpa_with_window(graph, query, key, value, options, None)
+}
+
+/// Inclusive left and right distances use the standard Attention attributes.
+/// Omit both bounds for unrestricted attention.
+pub fn sdpa_with_window<G: SdpaOps>(
+    graph: &mut G,
+    query: &G::Value,
+    key: &G::Value,
+    value: &G::Value,
+    options: SdpaOptions<'_, G::Value>,
+    window: Option<[usize; 2]>,
+) -> Result<G::Value> {
     let mut attributes = Vec::new();
+    if let Some(bounds) = window {
+        for (key, n) in ["left_window_size", "right_window_size"]
+            .into_iter()
+            .zip(bounds)
+        {
+            let n = i64::try_from(n)
+                .map_err(|_| MobiusError::InvalidArgument(format!("{key} exceeds Int64")))?;
+            attributes.push((key, Attribute::Int(n)));
+        }
+    }
+
     if let Some(is_causal) = options.right_aligned_causal {
         attributes.push(("is_causal", Attribute::Int(i64::from(is_causal))));
     }
