@@ -615,3 +615,154 @@ fn a_later_lost_fence_cannot_replace_a_healthy_head_with_quarantined_storage() {
     check_values(&head.pin().unwrap(), &[1., 91., -1., 92.], 2.);
     drop(reserve(&head));
 }
+
+#[test]
+fn checkpoint_repairs_a_lost_fence_without_replaying_the_committed_step() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("repair-source", "growth-late-failure", &group, &spec, 2);
+    let original_layout = Rc::downgrade(&a.plan.layout);
+    let head = start(&a.plan, &spec);
+    let run = |f: &Fixture, head| f.plan.warmup(reserve(head), &[], &mut f.outputs(), 65536);
+    let first = run(&a, &head).unwrap().publish().unwrap().state;
+    let host = HostTensorAllocator::standalone();
+    let bytes = a.bytes();
+    let denied = ResidentCheckpoint::capture(&first, &host, 35)
+        .err()
+        .unwrap();
+    assert!(
+        denied.to_string().contains("20 retained and 16 staging"),
+        "{denied}"
+    );
+    assert_eq!(a.bytes(), bytes);
+    let checkpoint = ResidentCheckpoint::capture(&first, &host, 36).unwrap();
+    assert_eq!(a.bytes(), bytes + 20);
+    assert_eq!(checkpoint.version(), first.version());
+    let error = run(&a, &head).err().unwrap();
+    assert!(
+        error.to_string().contains("fixture replay fence failed"),
+        "{error}"
+    );
+    assert!(first.get().download(&host).is_err());
+    drop(a);
+
+    // The destination is a separate compiled runtime. Reject a wrong
+    // lineage or either insufficient budget before its first transfer.
+    let (_b, b) = fixture("repair-target", "growth-target", &group, &spec, 2);
+    let limits = ResidentTransferLimits {
+        host_staging: 16,
+        device_inputs: 20,
+    };
+    assert!(matches!(
+        checkpoint.stage(&first.fork(), &b.plan, limits),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    for (host_staging, device_inputs) in [(15, 20), (16, 19)] {
+        assert!(
+            checkpoint
+                .stage(
+                    &head,
+                    &b.plan,
+                    ResidentTransferLimits {
+                        host_staging,
+                        device_inputs
+                    }
+                )
+                .is_err()
+        );
+    }
+    assert_eq!(b.bytes(), 0);
+    let repair = checkpoint.stage(&head, &b.plan, limits).unwrap();
+    assert_eq!(b.bytes(), 20);
+    assert!(head.pin().unwrap().get().download(&host).is_err());
+    repair.install(&head).unwrap();
+    assert_eq!(head.version().unwrap(), *first.version());
+    assert!(first.get().download(&host).is_err());
+    drop(first);
+    assert!(original_layout.upgrade().is_none());
+    check_values(&head.pin().unwrap(), &[3., 93., 1., 94.], 4.);
+
+    // Compare the next commit with uninterrupted execution from the seed.
+    let control = start(&b.plan, &spec);
+    run(&b, &control).unwrap().publish().unwrap();
+    for handle in [&control, &head] {
+        let next = run(&b, handle).unwrap().publish().unwrap().state;
+        assert_eq!(next.version().epoch(), 2);
+        check_values(&next, &[7., 97., 5., 98.], 8.);
+    }
+    let before = b.bytes();
+    assert!(matches!(
+        checkpoint.stage(&head, &b.plan, limits),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert_eq!(b.bytes(), before);
+}
+
+#[test]
+fn checkpoint_rejects_partial_repairs_and_superseded_placements() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("repair-live", "growth-source", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let base = head.pin().unwrap();
+    let snapshot =
+        ResidentCheckpoint::capture(&base, &HostTensorAllocator::standalone(), 36).unwrap();
+    let (_b, b) = fixture("repair-fail", "growth-upload-failure", &group, &spec, 2);
+    let err = snapshot.stage(&head, &b.plan, LIMITS).err().unwrap();
+    assert!(
+        matches!(&err, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
+        "{err}"
+    );
+    assert!(b.plan.stream().ensure_idle().is_err());
+    check_values(&head.pin().unwrap(), &[1., 91., -1., 92.], 2.);
+
+    let (_c, c) = fixture("repair-other", "growth-target", &group, &spec, 4);
+    assert!(snapshot.stage(&head, &c.plan, LIMITS).is_err());
+    assert_eq!(c.bytes(), 0);
+    let (_d, d) = fixture("repair-good", "growth-target", &group, &spec, 2);
+    let baseline = d.live_allocations();
+    let late = snapshot.stage(&head, &d.plan, LIMITS).unwrap();
+    a.plan
+        .plan_handoff(&base)
+        .unwrap()
+        .stage(&head, LIMITS)
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    assert!(matches!(
+        late.install(&head),
+        Err(SessionError::StateConflict(StateConflict::Replaced))
+    ));
+    assert_eq!(d.live_allocations(), baseline);
+    let later = snapshot.stage(&head, &d.plan, LIMITS).unwrap();
+    let next = a
+        .plan
+        .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    assert!(matches!(
+        later.install(&head),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert_eq!(head.version().unwrap(), *next.version());
+    check_values(&head.pin().unwrap(), &[3., 93., 1., 94.], 4.);
+    assert_eq!(d.live_allocations(), baseline);
+}
+
+#[test]
+fn failed_checkpoint_capture_identifies_the_unreadable_slot() {
+    let (group, spec) = profiles();
+    let (_dir, a) = fixture("repair-read", "growth-read-failure", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let base = head.pin().unwrap();
+    let error = ResidentCheckpoint::capture(&base, &HostTensorAllocator::standalone(), 36)
+        .err()
+        .expect("the second slot lost its readback");
+    assert!(
+        matches!(&error, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("quarantined"), "{error}");
+    assert_eq!(head.version().unwrap(), *base.version());
+    assert!(a.plan.stream().ensure_idle().is_err());
+}
