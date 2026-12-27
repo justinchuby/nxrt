@@ -93,6 +93,11 @@ impl TensorSpec {
     pub fn allocation_size(&self) -> usize {
         self.bytes
     }
+    /// Bytes requested from IOSurface by `allocate`, including the binding's
+    /// minimum. The OS may round up. Charge the returned allocation as well.
+    pub fn requested_surface_bytes(&self) -> usize {
+        self.bytes.max(16384)
+    }
     pub fn element_count(&self) -> usize {
         self.shape.iter().product()
     }
@@ -142,7 +147,7 @@ impl TensorSpec {
     pub fn allocate(&self) -> Result<TensorData, TensorDataError> {
         unsafe {
             TensorData::from_layout(
-                IOSurface::with_byte_count(self.bytes.max(16384))?,
+                IOSurface::with_byte_count(self.requested_surface_bytes())?,
                 self.clone(),
             )
         }

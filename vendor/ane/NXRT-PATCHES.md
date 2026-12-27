@@ -13,6 +13,9 @@ Pass the compilation descriptor through to the model loader. NXRT adds
 Only the normal compile path may stage and clean up source files or purge
 a stale entry. Preserve the explicit cache miss and load errors on refresh.
 
+Keep the minimum surface request in `TensorSpec::requested_surface_bytes`.
+The allocator and NXRT's feedback admission use the same size rule.
+
 To refresh, copy the upstream crates/ane/src directory, README.md and LICENSE
 from a reviewed revision, reapply the library root changes, reconcile
 the upstream Cargo manifests, and test nxrt-ep-ane on Apple Silicon.

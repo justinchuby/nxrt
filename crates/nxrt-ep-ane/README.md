@@ -65,6 +65,41 @@ Keep feedback in explicit ports and bind each request's current state.
 The [hardware test](../../docs/validation/state-kv/README.md#ane-system-compiler-cache)
 checks both reuse and isolation in fresh processes.
 
+## Fixed feedback on IOSurfaces
+
+The in-process Rust API can reuse one graph's state on the next invocation
+without copying it out of the ANE output surfaces. Ordinary graph inputs and
+outputs still use Host staging. The plugin path keeps its Host I/O contract.
+Choose this path explicitly when the state can stay at the same fixed shape
+for many steps. The graph must have inline constants. FP16 is the default.
+For FP32 ports, initialize the provider with `allow_fp16_compute=1` in its
+`EpConfig`. The usual FP16 compute and local compiler cache policies apply.
+
+```rust,ignore
+use nxrt_session::state::StateHandle;
+
+// Graph (x, prior) -> (y, next). Link input 1 to output 1.
+let mut plan = provider.compile_feedback(&graph, &[(1, 1)], 3, surface_limit)?;
+let head = StateHandle::new(plan.seed(&[initial_history])?);
+let ticket = head.reserve(&head.version()?)?;
+let candidate = plan.stage(ticket.base().get(), &[x], &mut [y])?;
+ticket.publish(candidate)?;
+```
+
+Provide state tensors in link order. Supply the remaining ports in graph
+order. Each output surface must also satisfy the input's physical layout.
+Use Host feedback if a link needs conversion. Reserve two banks for a
+linear sequence and enough extra banks for retained versions. A fork can
+share an immutable bank until its first write. The plan returns an error
+when all banks are pinned. Keep ordinary outputs private until publication
+succeeds. Dropping an unpublished candidate releases its pin.
+
+`storage()` separates logical state bytes from allocated bank and staging
+bytes. The limit covers these IOSurfaces. Model, driver and caller memory
+need their own budgets. To transfer a version to a different plan, check
+its semantics, call `read` on the state, then `seed` the destination.
+See the [replay and fork checks](../../docs/validation/state-kv/README.md#ane-feedback-banks).
+
 ## Admission and execution
 
 - One or more computed outputs, statically shaped FP16 tensors of rank 1–4 with
