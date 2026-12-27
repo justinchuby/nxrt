@@ -166,6 +166,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("electra").with_encoder(electra::prepare, true),
     crate::encoder::embedding_gemma2::TEXT,
     crate::encoder::embedding_gemma2::COMPOSITE,
+    crate::vision::gemma4::REGISTRATION,
     encodec::REGISTRATION,
     FamilyRegistration::new("falcon").with_causal(|bytes, _| falcon::prepare(bytes)),
     hifi_gan::FASTSPEECH2_REGISTRATION,

@@ -38,6 +38,16 @@ impl PositionPool {
         states: &Value,
         xy: &Value,
     ) -> Result<Value> {
+        let packed = self.forward_float(op, states, xy)?;
+        op.cast(&packed, self.dtype)
+    }
+
+    pub(super) fn forward_float(
+        &self,
+        op: &mut OpBuilder<'_>,
+        states: &Value,
+        xy: &Value,
+    ) -> Result<Value> {
         if !matches!(
             self.dtype,
             DataType::Float32 | DataType::BFloat16 | DataType::Float16
@@ -113,7 +123,6 @@ impl PositionPool {
             &[(&pooled).into(), Input::F32((hidden as f64).sqrt() as f32)],
             &[],
         )?;
-        let pooled = op.cast(&pooled, self.dtype)?;
         let rows = op.reshape_to(&pooled, &[-1, hidden])?;
         let membership = op.cast(&membership, DataType::Int64)?;
         let occupied = op.onnx(

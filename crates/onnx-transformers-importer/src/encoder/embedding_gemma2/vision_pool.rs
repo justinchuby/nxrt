@@ -38,10 +38,10 @@ pub struct ImportedEmbeddingGemma2VisionPool {
     geometry: PoolGeometry,
 }
 
-struct PoolGeometry {
-    width: NonZeroUsize,
-    kernel: NonZeroUsize,
-    position_count: NonZeroUsize,
+pub(crate) struct PoolGeometry {
+    pub(crate) width: NonZeroUsize,
+    pub(crate) kernel: NonZeroUsize,
+    pub(crate) position_count: NonZeroUsize,
 }
 
 impl ImportedEmbeddingGemma2VisionPool {
@@ -58,7 +58,7 @@ impl ImportedEmbeddingGemma2VisionPool {
 }
 
 impl PoolGeometry {
-    fn validate_inputs(
+    pub(crate) fn validate_inputs(
         &self,
         shape: [usize; 3],
         positions: &[[i64; 2]],
@@ -66,14 +66,16 @@ impl PoolGeometry {
     ) -> Result<()> {
         let [batch, patches, hidden] = shape;
         let k = self.kernel.get();
-        let area = k * k;
+        let area = k.checked_mul(k).filter(|&area| area > 1).context(
+            "vision pooling requires a kernel of at least two with a representable area",
+        )?;
         ensure!(
             batch != 0
                 && patches != 0
                 && hidden == self.width.get()
                 && patches.is_multiple_of(area)
                 && batch.checked_mul(patches) == Some(positions.len()),
-            "EmbeddingGemma 2 pool expects [batch, patches, {}] and matching XY coordinates, with a nonzero patch count divisible by {area}; got {shape:?}",
+            "vision pool expects [batch, patches, {}] and matching XY coordinates, with a nonzero patch count divisible by {area}; got {shape:?}",
             self.width
         );
         let slots = patches / area;
@@ -82,7 +84,7 @@ impl PoolGeometry {
                 .len()
                 .checked_mul(slots)
                 .is_some_and(|n| n <= max_pool_elements),
-            "EmbeddingGemma 2 pooling exceeds the {max_pool_elements}-element budget; split the feature batch"
+            "vision pooling exceeds the {max_pool_elements}-element budget; split the feature batch"
         );
         for (lane, xy) in positions.chunks_exact(patches).enumerate() {
             let mut extent = 0;
@@ -92,14 +94,14 @@ impl PoolGeometry {
                         [x, y].into_iter().all(
                             |v| usize::try_from(v).is_ok_and(|v| v < self.position_count.get())
                         ),
-                        "EmbeddingGemma 2 image {lane} has invalid position [{x}, {y}]; use in-range XY coordinates or [-1, -1] padding"
+                        "vision image {lane} has invalid position [{x}, {y}]; use in-range XY coordinates or [-1, -1] padding"
                     );
                     extent = extent.max(x as usize + 1);
                 }
             }
             ensure!(
                 extent > 0 && extent.is_multiple_of(k),
-                "EmbeddingGemma 2 image {lane} must contain a nonempty patch width divisible by pooling kernel {k}; got {extent}"
+                "vision image {lane} must contain a nonempty patch width divisible by pooling kernel {k}; got {extent}"
             );
             for &[x, y] in xy.iter().filter(|p| **p != [-1, -1]) {
                 let index = (y as usize / k)
@@ -107,7 +109,7 @@ impl PoolGeometry {
                     .and_then(|n| n.checked_add(x as usize / k));
                 ensure!(
                     index.is_some_and(|n| n < slots),
-                    "EmbeddingGemma 2 image {lane} position [{x}, {y}] lies outside the {slots}-row pooled raster"
+                    "vision image {lane} position [{x}, {y}] lies outside the {slots}-row pooled raster"
                 );
             }
         }
