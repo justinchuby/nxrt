@@ -1,10 +1,10 @@
 use super::*;
 use nxrt_engine::pipeline::frame_bank::FrameMaskProjector;
 use nxrt_engine::pipeline::frame_bank::{
-    ExternalFrameUpdate, ExternalMaskFrameInitializer, FrameBankRuntime, FrameDetector,
-    FrameHistory, FrameMemoryEncoder, FramePredictionRequest, FramePromptEncoder, FramePropagation,
-    FramePropagationInput, FrameUpdatePlan, FrameUpdateRuntime, PropagatedFrameUpdate,
-    PyramidFrameDetector,
+    ExternalMaskFrameInitializer, FrameBankRuntime, FrameDetector, FrameHistory,
+    FrameMemoryEncoder, FramePredictionRequest, FramePromptEncoder, FramePropagation,
+    FrameUpdatePlan, FrameUpdateRuntime, PropagatedFrameUpdate, PyramidFrameDetector,
+    TrackingFrameVision,
 };
 use nxrt_preprocess::{
     image::{ImagePreprocessor, ImageTensorData},
@@ -306,7 +306,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             .named_initializer("tracker_neck.fpn_layers.0.proj2.bias")
             .is_none()
     );
-    let mut detector = PyramidFrameDetector::new(
+    let detector = PyramidFrameDetector::new(
         session(detector_vision.graph, detector_vision.weights, "none"),
         detector,
         skip_levels,
@@ -450,7 +450,11 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         .unwrap();
     let mut initial_masks = session(initial.graph, initial.weights, "none");
     let mut vision_session = session(vision.graph, vision.weights, "none");
-    let mut parent_vision = session(parent_vision.graph, parent_vision.weights, "none");
+    let mut frame_vision = TrackingFrameVision::new(
+        session(parent_vision.graph, parent_vision.weights, "none"),
+        detector,
+    )
+    .unwrap();
     let mut masks = session(masks.graph, masks.weights, "none");
     let mut readout = session(readout.graph, readout.weights, "none");
     let mut external = session(external.graph, external.weights, "none");
@@ -511,16 +515,32 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             panic!("expected Float32 normalized frame");
         };
         let pixels = Tensor::from_f32(&[1, 3, 4, 4], nchw).unwrap();
-        let features = parent_vision.run(&[("pixel_values", &pixels)]).unwrap();
+        let prompts = [prompt.as_prompt(), second.as_prompt()];
+        if frame == 0 {
+            let error = frame_vision
+                .prepare(&pixels, &[prompt.as_prompt(), prompt.as_prompt()])
+                .err()
+                .expect("duplicate prompt IDs must fail before execution");
+            assert!(error.to_string().contains("duplicate detector prompt ID 7"));
+        }
+        let prepared_frame = frame_vision
+            .prepare(&pixels, if frame == 0 { &prompts } else { &[] })
+            .unwrap();
+        let raw_features = prepared_frame.propagation_input();
+        let features = [
+            raw_features.fine_features,
+            raw_features.middle_features,
+            prepared_frame.image_embeddings(),
+            raw_features.vision_features,
+            raw_features.vision_positions,
+        ];
         let standalone = vision_session.run(&[("pixel_values", &pixels)]).unwrap();
         assert_eq!(features.len(), standalone.len());
         for (actual, expected) in features.iter().zip(standalone) {
             assert_eq!(actual.shape, expected.shape);
             assert_eq!(actual.as_bytes(), expected.as_bytes());
         }
-        let [fine, middle, coarse, vision, vision_pos] = features.as_slice() else {
-            panic!("expected three maps and two raster outputs");
-        };
+        let [fine, middle, coarse, vision, vision_pos] = features;
         let decoded = if frame == 0 {
             let mut feeds = decoder_feeds(coarse, fine, middle).to_vec();
             feeds.extend([("input_points", &points), ("input_labels", &labels)]);
@@ -693,14 +713,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             slot: frame as i64,
         };
         let (result, (visible, regions, binary)) = if frame == 0 {
-            let error = detector
-                .detect_frame(&pixels, &[prompt.as_prompt(), prompt.as_prompt()])
-                .err()
-                .expect("duplicate prompt IDs must fail before execution");
-            assert!(error.to_string().contains("duplicate detector prompt ID 7"));
-            let detected = detector
-                .detect_frame(&pixels, &[prompt.as_prompt(), second.as_prompt()])
-                .unwrap();
+            let detected = &prepared_frame.detections;
             assert_eq!(
                 detected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
                 [7, 2]
@@ -744,14 +757,8 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         .into_iter()
                         .map(|(object, mask)| {
                             assert_eq!(object.object_id, 0);
-                            Ok(ExternalFrameUpdate {
-                                slot: 0,
-                                mask: Tensor::from_f32(&[1, 1, 8, 8], &mask)?,
-                                image_embeddings: coarse,
-                                vision_features: vision,
-                                fine_features: fine,
-                                middle_features: middle,
-                            })
+                            Ok(prepared_frame
+                                .external_update(0, Tensor::from_f32(&[1, 1, 8, 8], &mask)?))
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
                     let visible = complete_output(
@@ -774,6 +781,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 })
                 .unwrap()
         } else {
+            assert!(prepared_frame.detections.is_empty());
             let history = driver_prior.get().metadata();
             let selection = selector
                 .select(frame, false, None, &history.conditioning, &history.tracked)
@@ -786,12 +794,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         pointer_slots: &selection.read_pointer_slots,
                         normalized_pointer_offsets: None,
                     },
-                    input: FramePropagationInput {
-                        vision_features: vision,
-                        vision_positions: vision_pos,
-                        fine_features: fine,
-                        middle_features: middle,
-                    },
+                    input: prepared_frame.propagation_input(),
                 }]
             };
             let mut plan = |slot, metadata: &History, predictions: &[nxrt_engine::pipeline::frame_bank::PropagatedFrame]| {

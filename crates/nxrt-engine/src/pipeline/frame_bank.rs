@@ -22,10 +22,12 @@ pub use memory::{EncodedFrameMemory, FrameMemoryEncoder, PlannedFrameMemory};
 mod propagation;
 pub use propagation::{FrameHistory, FramePropagation, FramePropagationInput, PropagatedFrame};
 mod update;
+mod vision;
 pub use update::{
     ExternalFrameUpdate, FramePredictionRequest, FrameUpdatePlan, FrameUpdateResult,
     FrameUpdateRuntime, PropagatedFrameUpdate,
 };
+pub use vision::{PreparedTrackingFrame, TrackingFrameVision};
 
 fn output_indices<const N: usize>(
     session: &InferenceSession,
