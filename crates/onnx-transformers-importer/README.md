@@ -1797,7 +1797,11 @@ CPU, eager attention, `mistral-common` 1.11.7) used the same original BF16
 Speech Synthesis clip of "The blue lantern is on the kitchen table", both
 runs used 39 prefix IDs, 680 mel frames, and 85 projected audio rows.
 All 46 generated greedy token IDs matched, including the streaming control
-tokens. This covers one offline clip, not live chunk scheduling.
+tokens. On the same clip, Native also matched all 46 IDs from the
+Transformers live feature generator, replaying the audio and text state
+at each continuation. Both live runs used a bounded zero tail for that
+comparison; this does not validate production stream finalization or
+scheduling.
 
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,
