@@ -1,6 +1,6 @@
 use super::*;
 use nxrt_engine::pipeline::frame_bank::{
-    EncodedTrackingFrameRequest, FrameBankSlots, FrameMaskProjector,
+    EncodedTrackingFrameRequest, FrameBankSlots, FrameHistoryKind, FrameMaskProjector,
 };
 use nxrt_engine::pipeline::frame_bank::{
     ExternalMaskFrameInitializer, FrameBankRuntime, FrameDetector, FrameHistory,
@@ -405,8 +405,6 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     };
     #[derive(Clone)]
     struct History {
-        conditioning: Vec<Sam3TrackerStoredFrame>,
-        tracked: Vec<Sam3TrackerStoredFrame>,
         policy: Sam3VideoFrameState,
         slots: FrameBankSlots,
     }
@@ -415,8 +413,6 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         native(writer.graph.clone(), writer.weights.clone()),
         seed_fields(),
         History {
-            conditioning: vec![],
-            tracked: vec![],
             policy: Sam3VideoFrameState::default(),
             slots: FrameBankSlots::new(NonZeroUsize::new(3).unwrap()),
         },
@@ -800,7 +796,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         assert_eq!(detections[0].query, 0);
                         let detections = std::slice::from_ref(&detections[0].detection);
                         assert!(predictions.is_empty());
-                        assert!(prior.conditioning.is_empty());
+                        assert_eq!(prior.slots.object_history(0).len(), 0);
                         let first = policy.plan(
                             &prior.policy,
                             Sam3VideoFrame {
@@ -820,7 +816,11 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                             .initialization_masks(&first, detections)?
                             .into_iter()
                             .map(|(object, mask)| {
-                                let slot = slots.place(object.object_id, frame)?;
+                                let slot = slots.place(
+                                    object.object_id,
+                                    frame,
+                                    FrameHistoryKind::Conditioning,
+                                )?;
                                 assert_eq!(slot as i64, stored.slot);
                                 Ok(prepared_frame
                                     .external_update(slot, Tensor::from_f32(&[1, 1, 8, 8], &mask)?))
@@ -836,8 +836,6 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                                 propagated: vec![],
                                 external_masks,
                                 metadata: History {
-                                    conditioning: vec![stored],
-                                    tracked: vec![],
                                     policy: first.next,
                                     slots,
                                 },
@@ -849,8 +847,20 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 .unwrap()
         } else {
             let history = driver_prior.get().metadata();
+            let mut conditioning = Vec::new();
+            let mut tracked = Vec::new();
+            for entry in history.slots.object_history(0) {
+                let frame = Sam3TrackerStoredFrame {
+                    frame: entry.frame,
+                    slot: entry.slot as i64,
+                };
+                match entry.kind {
+                    FrameHistoryKind::Conditioning => conditioning.push(frame),
+                    FrameHistoryKind::Tracked => tracked.push(frame),
+                }
+            }
             let selection = selector
-                .select(frame, false, None, &history.conditioning, &history.tracked)
+                .select(frame, false, None, &conditioning, &tracked)
                 .unwrap();
             let new_prompts = [second.as_prompt()];
             let request = || TrackingFrameRequest {
@@ -927,26 +937,22 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     assert!(memory.reconditioned.is_empty());
                     let mut next = metadata.clone();
                     let cutoff = selector.forward_stream_eviction_cutoff(frame);
-                    next.tracked.retain(|entry| {
-                        if entry.frame < cutoff {
-                            next.slots.remove_frame(memory.object_ids[0], entry.frame);
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    let slot = next.slots.place(memory.object_ids[0], frame)?;
+                    next.slots
+                        .evict_tracked_before(memory.object_ids[0], cutoff);
+                    let slot =
+                        next.slots
+                            .place(memory.object_ids[0], frame, FrameHistoryKind::Tracked)?;
                     assert_eq!(slot, expected_slot);
-                    next.tracked.push(Sam3TrackerStoredFrame {
-                        frame,
-                        slot: slot as i64,
-                    });
                     let external_masks = policy
                         .initialization_masks(&policy_frame, detections)?
                         .into_iter()
                         .map(|(object, mask)| {
                             assert_eq!((object.object_id, object.prompt_id), (1, 2));
-                            let slot = next.slots.place(object.object_id, frame)?;
+                            let slot = next.slots.place(
+                                object.object_id,
+                                frame,
+                                FrameHistoryKind::Conditioning,
+                            )?;
                             assert_eq!(slot, 2);
                             Ok(prepared.external_update(
                                 slot,
@@ -996,8 +1002,18 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 let unchanged = bank.pin().unwrap();
                 assert_eq!(unchanged.version(), driver_prior.version());
                 assert_eq!(
-                    unchanged.get().metadata().tracked.len(),
-                    driver_prior.get().metadata().tracked.len()
+                    unchanged
+                        .get()
+                        .metadata()
+                        .slots
+                        .object_history(0)
+                        .collect::<Vec<_>>(),
+                    driver_prior
+                        .get()
+                        .metadata()
+                        .slots
+                        .object_history(0)
+                        .collect::<Vec<_>>()
                 );
                 assert_eq!(unchanged.get().metadata().slots.slot(0, frame), None);
                 if frame == 4 {
@@ -1012,12 +1028,25 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             version.version().epoch(),
             driver_prior.version().epoch() + 1
         );
-        assert_eq!(version.get().metadata().conditioning.len(), 1);
         assert_eq!(
             version.get().metadata().slots.slot(0, frame),
             Some(expected_slot)
         );
-        assert_eq!(version.get().metadata().tracked.len(), expected_slot);
+        assert_eq!(
+            version.get().metadata().slots.object_history(0).len(),
+            1 + expected_slot
+        );
+        assert_eq!(
+            version
+                .get()
+                .metadata()
+                .slots
+                .object_history(0)
+                .next()
+                .unwrap()
+                .kind,
+            FrameHistoryKind::Conditioning
+        );
         assert_eq!(version.get().metadata().slots.slot(0, 0), Some(0));
         if let Some(before) = before_reuse {
             assert_eq!(version.get().metadata().slots.slot(0, 1), None);
@@ -1052,6 +1081,13 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         }
         if frame == 4 {
             assert_eq!(version.get().metadata().slots.slot(1, frame), Some(2));
+            let mut new_history = version.get().metadata().slots.object_history(1);
+            let seed = new_history.next().unwrap();
+            assert_eq!(
+                (seed.frame, seed.slot, seed.kind),
+                (4, 2, FrameHistoryKind::Conditioning)
+            );
+            assert_eq!(new_history.len(), 0);
             assert_eq!((regions[1].object_id, regions[1].prompt_id), (1, 2));
             assert_eq!(regions[1].box_xyxy, [0, 0, 6, 4]);
             assert!((regions[1].score - admitted).abs() < 1e-6);

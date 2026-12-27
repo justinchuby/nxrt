@@ -871,11 +871,13 @@ callback to filter detections, choose writes, and prepare visible results.
 For one encoded image frame, `run_encoded` executes the portable frame
 preprocessor first and passes the original height and width to the callback.
 Keep a `FrameBankSlots` map in committed metadata to assign distinct slots
-to retained object/frame pairs. Retire or evict entries only in the candidate
-metadata, and publish the map with the corresponding bank writes.
+to retained object/frame pairs and record whether each frame is conditioning
+or tracked. Use `object_history` for read selection. Retire or evict entries
+only in candidate metadata, and publish the map with the corresponding writes.
 For forward-only streaming, `forward_stream_eviction_cutoff(next_frame)`
-identifies ordinary tracked frames that cannot be read again. Keep
-conditioning frames and do not use this cutoff for reverse or seekable video.
+identifies ordinary tracked frames that cannot be read again. Pass it to
+`evict_tracked_before` for each object. Do not use this cutoff for reverse
+or seekable video.
 `import_sam3_prompt_checkpoint` also accepts the video parent. Its
 `pooler_output` contains per-token detector features. Use the engine's
 `FramePromptEncoder` to pair them with the matching Boolean keep mask and

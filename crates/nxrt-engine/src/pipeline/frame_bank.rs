@@ -23,7 +23,7 @@ mod propagation;
 pub use propagation::{FrameHistory, FramePropagation, FramePropagationInput, PropagatedFrame};
 mod slots;
 mod update;
-pub use slots::FrameBankSlots;
+pub use slots::{FrameBankSlots, FrameHistoryKind, PlacedFrame};
 mod vision;
 pub use update::{
     ExternalFrameUpdate, FramePredictionRequest, FrameUpdatePlan, FrameUpdateResult,
