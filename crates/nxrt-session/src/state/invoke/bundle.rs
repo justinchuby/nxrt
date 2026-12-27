@@ -163,7 +163,11 @@ impl BundleBinding {
         let initial = prior.is_none();
         self.check(fields.iter().map(Input::Tensor), prior)?;
         if initial {
-            bind_symbols(&self.spec, &fields, &mut HashMap::new())?;
+            bind_symbols(
+                &self.spec,
+                fields.iter().map(|t| t.shape.as_slice()),
+                &mut HashMap::new(),
+            )?;
         }
         let fields = fields
             .into_iter()
@@ -175,13 +179,13 @@ impl BundleBinding {
 
 // Use the receiving graph's symbols. The owner may have been initialized
 // by another component whose symbol IDs are unrelated.
-pub(super) fn bind_symbols(
+pub(super) fn bind_symbols<'a>(
     spec: &BundleSpec,
-    values: &[Tensor],
+    shapes: impl IntoIterator<Item = &'a [usize]>,
     symbols: &mut HashMap<SymbolId, usize>,
 ) -> Result<()> {
-    for (field, t) in spec.fields.iter().zip(values) {
-        for (axis, (&dim, &extent)) in field.shape.iter().zip(&t.shape).enumerate() {
+    for (field, shape) in spec.fields.iter().zip(shapes) {
+        for (axis, (&dim, &extent)) in field.shape.iter().zip(shape).enumerate() {
             if let Dim::Symbolic(id) = dim {
                 let expected = *symbols.entry(id).or_insert(extent);
                 if expected != extent {

@@ -4,6 +4,7 @@ use super::*;
 use nxrt_ep_api::state_region::{KvRowDispatch, KvRowReader, KvRowWriter};
 use nxrt_ir::state::BoundKvRows;
 use std::num::NonZeroUsize;
+mod segments;
 
 pub trait KvRowStore: Send + Sync {
     /// Every imported and derived version supports private fixed-bank
@@ -282,6 +283,7 @@ struct KvSnapshot {
 enum Snapshot {
     Kv(KvSnapshot),
     Bundle(BundleBinding, Box<[Tensor]>),
+    Segments(Box<segments::Segments>),
 }
 
 /// Clone pins the same immutable snapshot without copying or publishing it.
@@ -327,7 +329,7 @@ impl StateValue {
     fn kv(&self) -> Result<&KvSnapshot> {
         match self.0.as_ref() {
             Snapshot::Kv(kv) => Ok(kv),
-            Snapshot::Bundle(..) => Err(rejected(
+            Snapshot::Bundle(..) | Snapshot::Segments(_) => Err(rejected(
                 "expected KVCache, use export_fields for TensorBundle".into(),
             )),
         }
@@ -336,6 +338,7 @@ impl StateValue {
     pub(super) fn bundle(&self) -> Option<&BundleBinding> {
         match self.0.as_ref() {
             Snapshot::Bundle(binding, _) => Some(binding),
+            Snapshot::Segments(parts) => parts.base.bundle(),
             Snapshot::Kv(_) => None,
         }
     }
@@ -356,6 +359,7 @@ impl StateValue {
     pub fn export_bytes(&self) -> Result<usize> {
         match self.0.as_ref() {
             Snapshot::Kv(kv) => kv_export_bytes(kv.history),
+            Snapshot::Segments(parts) => Ok(parts.bytes),
             Snapshot::Bundle(binding, fields) => fields.iter().try_fold(0usize, |sum, t| {
                 sum.checked_add(t.try_as_host_bytes()?.len())
                     .ok_or_else(|| {
@@ -370,6 +374,10 @@ impl StateValue {
 
     /// Explicitly copy independent writable Host tensors in schema order.
     pub fn export_fields(&self) -> Result<Vec<(String, Tensor)>> {
+        if let Snapshot::Segments(parts) = self.0.as_ref() {
+            let field = &parts.base.bundle().expect("bundle base").spec.fields[0];
+            return Ok(vec![(field.name.clone(), parts.materialize(None)?)]);
+        }
         let Snapshot::Bundle(binding, fields) = self.0.as_ref() else {
             return Err(rejected(
                 "expected TensorBundle, use export for KVCache".into(),
@@ -415,6 +423,7 @@ impl StateValue {
     pub(super) fn dense(&self) -> Option<&[Tensor]> {
         match self.0.as_ref() {
             Snapshot::Bundle(_, fields) => Some(fields),
+            Snapshot::Segments(_) => None,
             Snapshot::Kv(kv) => match &kv.backing {
                 Backing::Dense(t) => Some(t.as_ref()),
                 Backing::Stored { .. } => None,
