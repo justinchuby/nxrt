@@ -102,8 +102,18 @@ plan. Calling `lower()` explicitly expands each opaque port in place into
 ordered tensor ports and returns their IDs keyed by source version.
 For named calls, pass the original graph to `InvocationSession`. It checks
 the original ports and prepares a tensor projection when needed.
-This implementation keeps fixed state in Host memory. A graph can
+This named invocation path keeps fixed state in Host memory. A graph can
 also [combine fixed fields with KV](#mixed-state-in-one-graph).
+
+For a whole graph whose fixed bundles always advance together, a caller
+can opt into `NativeStateGraph::lower_fixed_feedback()`. It pairs every
+input with its single exported terminal replacement by source lineage,
+then maps each field to the actual tensor boundary indices. This preserves
+ordinary output order and works even when two bundles share a schema.
+Missing, ambiguous, pass-through or intermediate successors, symbolic
+fields and KV guards require a different plan. The
+[ANE provider](../../crates/nxrt-ep-ane/README.md#fixed-feedback-on-iosurfaces)
+uses this projection to bind resident state. Publication stays with the caller.
 
 ```rust
 let owner = BundleOwner::new();

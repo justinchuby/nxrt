@@ -2428,6 +2428,62 @@ fn invalid_compiler_policy_is_rejected_before_probing_ane() {
     }
 }
 
+// Lift the reference's state tensors into one opaque input and successor.
+// Only the test author knows the original tensor slots.
+fn bundle_source(
+    mut g: Graph,
+    links: &[(usize, usize)],
+) -> Result<nxrt_ir::state::NativeStateGraph> {
+    use nxrt_ir::state::{self, BundleField, BundleSpec};
+    g.ir_version = Some(14);
+    g.set_opset_import(state::DOMAIN, state::VERSION);
+    let [prior, next] = ["prior", "next"].map(|name| {
+        let id = g.create_named_value(name, DataType::Float32, vec![]);
+        g.value_mut(id)
+            .set_declared_type(Some(state::bundle_type()));
+        id
+    });
+    let mut read = Vec::new();
+    let mut write = vec![Some(prior)];
+    let mut fields = Vec::new();
+    for &(i, o) in links {
+        let id = g.inputs()[i];
+        read.push(id);
+        write.push(Some(g.outputs()[o]));
+        fields.push(BundleField {
+            name: format!("field_{i}"),
+            dtype: g.value(id).dtype(),
+            shape: g.value(id).tensor_shape().unwrap().clone(),
+        });
+    }
+    let spec = BundleSpec {
+        schema: "history.v1".into(),
+        fields,
+    };
+    g.retain_inputs(|id| !read.contains(&id));
+    g.retain_outputs(|id| !write.contains(&Some(id)));
+    for id in g
+        .inputs()
+        .iter()
+        .chain(g.outputs())
+        .copied()
+        .collect::<Vec<_>>()
+    {
+        g.value_mut(id).set_name(Some(format!("tensor_{id:?}")));
+    }
+    g.add_input(prior);
+    g.add_output(next);
+    for node in [
+        Node::new(NodeId(0), "StateRead", vec![Some(prior)], read),
+        Node::new(NodeId(0), "StateReplace", write, vec![next]),
+    ] {
+        let mut node = node.with_domain(state::DOMAIN);
+        node.attributes.extend(spec.attributes());
+        g.insert_node(node);
+    }
+    Ok(state::NativeStateGraph::new(g, &[])?)
+}
+
 #[test]
 #[ignore = "requires Apple Neural Engine and IOSurfaces"]
 fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
@@ -2450,9 +2506,8 @@ fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
         };
         let inputs = g.inputs().iter().map(layout).collect::<Vec<_>>();
         let outputs = g.outputs().iter().map(layout).collect::<Vec<_>>();
-        let mut plan = ep.compile_feedback(
-            &g,
-            &[(slot, 1)],
+        let mut plan = ep.compile_bundle_feedback(
+            bundle_source(g.clone(), &[(slot, 1)])?,
             crate::FeedbackCapacity {
                 banks: 2,
                 lanes: 1,
@@ -2522,5 +2577,84 @@ fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
         assert_eq!(history, data[slot]);
         println!("state={:?} {:?}", inputs[slot].0, plan.storage());
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine and IOSurfaces"]
+fn opaque_fp16_fields_share_one_publication() -> Result<()> {
+    use half::f16;
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DataType::Float16, DeviceId};
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, a, b, c, d, y] =
+        std::array::from_fn(|_| g.create_value(Float16, static_shape([1, 16])));
+    g.set_inputs(vec![b, x, a]);
+    g.set_outputs(vec![c, y, d]);
+    for (left, right, out) in [(x, a, c), (c, b, d), (x, d, y)] {
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(left), Some(right)],
+            vec![out],
+        ));
+    }
+    let source = bundle_source(g, &[(2, 0), (0, 2)])?;
+    let ep = crate::AneExecutionProvider::default();
+    let mut capacity = crate::FeedbackCapacity {
+        banks: 2,
+        lanes: 1,
+        max_surface_bytes: 127,
+    };
+    let err = ep
+        .compile_bundle_feedback(source.clone(), capacity)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("budget"), "{err}");
+    capacity.max_surface_bytes = 1 << 20;
+    let mut plan = ep.compile_bundle_feedback(source, capacity)?;
+    assert_eq!(plan.storage().state_bytes, 64);
+    fn view(v: &[f16; 16]) -> TensorView<'_> {
+        TensorView::new(
+            DevicePtr(v.as_ptr().cast()),
+            Float16,
+            &[1, 16],
+            &[16, 1],
+            DeviceId::cpu(),
+        )
+    }
+    fn out(v: &mut [f16; 16]) -> TensorMut<'_> {
+        TensorMut::new(
+            DevicePtrMut(v.as_mut_ptr().cast()),
+            Float16,
+            &[1, 16],
+            &[16, 1],
+            DeviceId::cpu(),
+        )
+    }
+    let fill = |v| [f16::from_f32(v); 16];
+    let head =
+        nxrt_session::state::StateHandle::new(plan.seed(&[view(&fill(1.)), view(&fill(4.))])?);
+    let mut y = fill(0.);
+    let (mut a, mut b) = (fill(0.), fill(0.));
+    for (expected, before) in [(9., (1., 4.)), (14., (3., 7.))] {
+        let ticket = head.reserve(&head.version()?)?;
+        let candidate = plan
+            .submit(ticket.base().get(), &[view(&fill(2.))])?
+            .finish(&mut [out(&mut y)])?;
+        head.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
+        assert_eq!((a, b), (fill(before.0), fill(before.1)));
+        ticket.publish(candidate)?;
+        assert_eq!(y, fill(expected));
+    }
+    assert_eq!(head.version()?.epoch(), 2);
+    head.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b), (fill(5.), fill(12.)));
     Ok(())
 }

@@ -10,6 +10,8 @@ pub use tensor_control::{
 };
 mod conv;
 mod effects;
+mod feedback;
+pub use feedback::FixedBundleFeedback;
 mod visibility;
 pub use visibility::{KvAttentionOptions, KvScoreMode, KvVisibility};
 mod fixed_prefix;
