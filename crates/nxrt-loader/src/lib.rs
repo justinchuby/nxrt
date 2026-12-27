@@ -457,7 +457,7 @@ fn build_in_store(
         validate_ir(&graph)?;
         validate_loaded_model(&graph)?;
         prepare_graph_for_execution_without_infer(&mut graph)?;
-        infer_shapes(&mut graph)?;
+        infer_shapes(&mut graph, Some(store))?;
         validate_topk_nodes(&graph)?;
         validate_split_to_sequence_nodes(&graph)?;
         validate_shape_only_types(&graph, graph.opset_imports().get("").copied())?;
@@ -474,7 +474,7 @@ fn build_in_store(
 /// Newly introduced scratch metadata is inferred, never copied from another slot.
 pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError> {
     if prepare_graph_for_execution_without_infer(graph)? {
-        infer_shapes(graph)?;
+        infer_shapes(graph, None)?;
     }
     Ok(())
 }
@@ -905,7 +905,10 @@ fn validate_loaded_model(graph: &Graph) -> Result<(), LoaderError> {
     Ok(())
 }
 
-fn infer_shapes(graph: &mut Graph) -> Result<(), LoaderError> {
+fn infer_shapes(
+    graph: &mut Graph,
+    weights: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+) -> Result<(), LoaderError> {
     // Static/symbolic shape inference (the loader owns this seam). Run the
     // extensible per-op registry over the fully-built graph — inputs,
     // initializers, and node outputs — to populate every value's shape and
@@ -917,7 +920,12 @@ fn infer_shapes(graph: &mut Graph) -> Result<(), LoaderError> {
     let registry = InferenceRegistry::native_runtime_registry();
     let opset_imports = graph.opset_imports().clone();
     let mut span = trace_span("load.shape_inference", "load");
-    registry.infer_graph(graph, &opset_imports, MergePolicy::Permissive)?;
+    registry.infer_graph_with_initializers(
+        graph,
+        &opset_imports,
+        MergePolicy::Permissive,
+        weights,
+    )?;
     if let Some(span) = span.as_mut() {
         span.set_args(
             Args::new()
