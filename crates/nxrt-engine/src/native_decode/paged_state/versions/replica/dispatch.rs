@@ -65,6 +65,10 @@ pub(super) enum Operand {
         kv_heads: usize,
     },
     Linear(usize),
+    RowEnds {
+        index: usize,
+        shared: bool,
+    },
     Mask {
         align_in_graph: bool,
         repeated: bool,
@@ -82,6 +86,7 @@ impl Operand {
             Self::PackedQueries { .. } => !matches!(refresh, Refresh::Reader),
             Self::Lengths { shared, .. }
             | Self::Query { shared, .. }
+            | Self::RowEnds { shared, .. }
             | Self::Mask { shared, .. } => !shared || !matches!(refresh, Refresh::Reader),
         }
     }
@@ -151,6 +156,26 @@ impl Staged {
                 {
                     for (k, word) in out.chunks_exact_mut(4).enumerate() {
                         word.copy_from_slice(&(slope * k as f32).to_le_bytes());
+                    }
+                }
+            }
+            Operand::RowEnds { index, .. } => {
+                for ((dst, row), range) in bytes
+                    .chunks_exact_mut(bytes.len() / rows.len())
+                    .zip(rows)
+                    .zip(ranges)
+                {
+                    // Only the intrinsic predicate is shared across readers.
+                    // Apply independent lengths and windows inside Attention.
+                    let mut query = row.queries()[base + index];
+                    query.options.visibility = Default::default();
+                    query.valid_keys = range.end;
+                    for (i, word) in dst.chunks_exact_mut(4).enumerate() {
+                        let (_, end) =
+                            AttentionWindow::reader_range(&query, row.read_len(), query.count - i);
+                        // ReplicaLayout bounds every projected key index by INT32.
+                        let relative = end.saturating_sub(range.start) as i32;
+                        word.copy_from_slice(&relative.to_le_bytes());
                     }
                 }
             }
@@ -888,6 +913,17 @@ fn reader_graph(
                     ],
                 ))
             }
+            ScorePort::RowEnds => {
+                ports.stages.push(Operand::RowEnds {
+                    index: i,
+                    shared: shared_mask,
+                });
+                Some(input(
+                    port_name("ends", i),
+                    DataType::Int32,
+                    vec![batch, 1, policy.width, 1],
+                ))
+            }
             ScorePort::Linear { index, heads } => {
                 ports.stages.push(Operand::Linear(index));
                 Some(input(
@@ -902,7 +938,33 @@ fn reader_graph(
     // Preserve ordinary ONNX Attention semantics on every provider.
     // A short vector without Expand would hide all subsequent keys.
     for (_, mask, policy) in &mut readers {
-        if let ScorePort::Repeated(dtype, heads) = policy.score {
+        if let ScorePort::RowEnds = policy.score {
+            // Express k < end in ordinary ONNX. Keep the ramp symbolic so
+            // constructing a candidate before budget admission stays O(1).
+            let args = [0, time as i32, 1].map(|value| {
+                let id = g.create_value(DataType::Int32, static_shape([]));
+                g.set_initializer(
+                    id,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Int32,
+                        vec![],
+                        value.to_le_bytes().to_vec(),
+                    ))),
+                );
+                Some(id)
+            });
+            let keys = g.create_value(DataType::Int32, static_shape([time]));
+            g.insert_node(Node::new(NodeId(0), "Range", args.to_vec(), vec![keys]));
+            let visible =
+                g.create_value(DataType::Bool, static_shape([batch, 1, policy.width, time]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Less",
+                vec![Some(keys), *mask],
+                vec![visible],
+            ));
+            *mask = Some(visible);
+        } else if let ScorePort::Repeated(dtype, heads) = policy.score {
             let target = g.create_value(DataType::Int64, static_shape([1]));
             g.set_initializer(
                 target,

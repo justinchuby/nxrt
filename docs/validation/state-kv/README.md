@@ -410,6 +410,26 @@ already excludes tiled attention. Any visible intermediate or unproven
 shape preserves the source operators. Each call checks every index before
 dispatch. Negative indices use the ordinary Gather normalization rule.
 
+For a private `Less(Range(0, capacity, 1), ends)`, the indexed plan
+verifies the INT32 range or an identical immutable initializer. The
+rank-four end tensor has one column, with optional batch, head and
+query broadcast. Signed comparisons hide every key for nonpositive
+ends. Ends above capacity still respect the live length. Both score
+shaders clip the range after aligning the window to that length.
+
+The [replica fixture](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
+checks 18 queries against 32,768 keys. A single head-shared Boolean grid
+would require 589,824 bytes. The bound reader uploads 72 bytes of ends
+plus the usual 8-byte live length. One trailing query skips the ends.
+These counts describe input payloads. They exclude Q, page tables, KV
+updates, device padding and temporary buffers on unfused paths.
+
+The [indexed tests](../../../crates/nxrt-ep-drift/src/operators/attention/indexed.rs)
+reject changed comparisons and ramps, preserve graph outputs and
+verify a streaming plan whose logical grid exceeds the tensor limit.
+The Metal case rebinds signed bounds across two heads and two lanes,
+with 48 and 768 keys to exercise both score paths.
+
 The historical counts below predate [packed Boolean inputs](#multiple-queries-per-history).
 
 |Backing|Query gather|Indexed attention|Total repacked bytes per call|

@@ -1,5 +1,5 @@
 //! Read logical K/V through a common Gather table. Only the private
-//! page projections and proven mask broadcasts disappear. The table stays live on every call.
+//! page projections and proven mask expressions disappear. The table stays live on every call.
 use super::*;
 use nxrt_ir::{
     Graph, NodeId, ValueId, WeightRef, as_static_shape,
@@ -25,7 +25,25 @@ pub(super) struct Pages {
     pub count: i32,
     pub size: i32,
     pub columns: i32,
-    pub boolean_mask: bool,
+    pub mask_storage: MaskStorage,
+}
+
+/// Physical mask operand of an indexed call, when present.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MaskStorage {
+    Bias,
+    Packed,
+    RowEnds,
+}
+
+impl MaskStorage {
+    pub(super) fn dtype(self) -> DataType {
+        match self {
+            Self::Bias => DataType::Float32,
+            Self::Packed => DataType::Bool,
+            Self::RowEnds => DataType::Int32,
+        }
+    }
 }
 
 impl Plan {
@@ -227,8 +245,83 @@ fn mask_broadcast(
         .then_some((source, n.id()))
 }
 
+/// Less(Range(0, keys, 1), end) broadcasts a signed exclusive bound
+/// over the complete key axis. Only the bound is a live shader operand.
+fn row_ends(g: &Graph, mask: ValueId, scores: [usize; 4]) -> Option<(ValueId, Vec<NodeId>)> {
+    let producer = |id, op: &str, version| {
+        let n = g.node(g.value(id).producer()?);
+        (n.is_default_domain()
+            && n.op_type == op
+            && g.effective_opset(n)? >= version
+            && n.overload.is_empty()
+            && n.attributes.is_empty()
+            && !n.has_runtime_artifact()
+            && n.outputs() == [Some(id)]
+            && !g.outputs().contains(&id)
+            && !g.value(id).is_graph_input()
+            && !g.is_initializer(id))
+        .then_some(n)
+    };
+    let less = producer(mask, "Less", 9)?;
+    let &[Some(keys), Some(ends)] = less.inputs() else {
+        return None;
+    };
+    let width = scores[3];
+    let dims = shape(g, ends, DataType::Int32)?;
+    let output = as_static_shape(g.value(mask).tensor_shape()?)?;
+    if dims.len() != 4
+        || dims[3] != 1
+        || shape(g, keys, DataType::Int32)? != [width]
+        || nxrt_ir::broadcast_shapes(&dims, &[width]).ok()? != output
+        || nxrt_ir::broadcast_shapes(&output, &scores).ok()? != scores
+    {
+        return None;
+    }
+    let mut nodes = vec![less.id()];
+    let literal = |id| {
+        if !g.is_constant_initializer(id) {
+            return None;
+        }
+        let WeightRef::Inline(t) = g.initializer(id)? else {
+            return None;
+        };
+        (t.dtype == DataType::Int32).then_some(t)
+    };
+    if let Some(ramp) = literal(keys) {
+        // Constant folding can precede the private pass.
+        if ramp.dims != [width]
+            || ramp.data.len() != width.checked_mul(4)?
+            || !ramp
+                .data
+                .chunks_exact(4)
+                .enumerate()
+                .all(|(i, bytes)| bytes == (i as i32).to_le_bytes())
+        {
+            return None;
+        }
+    } else {
+        let range = producer(keys, "Range", 11)?;
+        let &[Some(start), Some(stop), Some(step)] = range.inputs() else {
+            return None;
+        };
+        for (input, value) in [(start, 0), (stop, i32::try_from(width).ok()?), (step, 1)] {
+            let t = literal(input)?;
+            if !t.dims.is_empty()
+                || !shape(g, input, DataType::Int32)?.is_empty()
+                || t.data.as_slice() != value.to_le_bytes()
+            {
+                return None;
+            }
+        }
+        if g.uses(keys).len() == 1 {
+            nodes.push(range.id());
+        }
+    }
+    Some((ends, nodes))
+}
+
 struct Candidate {
-    expansion: Option<(ValueId, NodeId)>,
+    mask_projection: Option<(ValueId, Vec<NodeId>)>,
     reads: [(ValueId, Vec<NodeId>); 2],
     fused: Node,
 }
@@ -260,22 +353,32 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         return None;
     }
     let scores = [batch, heads, rows, k.logical[2]];
-    let mut expansion = None;
+    let mut mask_projection = None;
     let mut inputs = vec![query, k.logical, v.logical];
-    let mut boolean_mask = false;
+    let mut mask_storage = MaskStorage::Bias;
     if let Some(&Some(mask)) = n.inputs().get(3) {
         let dtype = g.value(mask).tensor_dtype()?;
         if !matches!(dtype, DataType::Float32 | DataType::Bool) {
             return None;
         }
-        boolean_mask = dtype == DataType::Bool;
-        let mask = if let Some((source, id)) = mask_broadcast(g, mask, dtype, scores) {
-            expansion = Some((mask, id));
+        let mask = if dtype == DataType::Bool
+            && let Some((source, nodes)) = row_ends(g, mask, scores)
+        {
+            mask_storage = MaskStorage::RowEnds;
+            mask_projection = Some((mask, nodes));
             source
         } else {
-            mask
+            if dtype == DataType::Bool {
+                mask_storage = MaskStorage::Packed;
+            }
+            if let Some((source, id)) = mask_broadcast(g, mask, dtype, scores) {
+                mask_projection = Some((mask, vec![id]));
+                source
+            } else {
+                mask
+            }
         };
-        inputs.push(shape(g, mask, dtype)?);
+        inputs.push(shape(g, mask, mask_storage.dtype())?);
         ports.push(mask);
     }
     // Geometry consumes ONNX positions. The fused kernel binds the
@@ -301,7 +404,10 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         return None;
     }
     let (mut geometry, mask) = (attention.geometry, attention.mask);
-    if expansion.is_some() && inputs[3].last() == Some(&1) {
+    if mask_projection.is_some()
+        && mask_storage != MaskStorage::RowEnds
+        && inputs[3].last() == Some(&1)
+    {
         // The scalar-mask flag selects key zero only. B/H/Q still index the operand.
         geometry[11] = 1;
     }
@@ -310,7 +416,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         count: k.physical[0] as i32,
         size: k.physical[1] as i32,
         columns: table[1] as i32,
-        boolean_mask,
+        mask_storage,
     };
     if spec.external_cache {
         inputs.drain(3 + usize::from(spec.mask_present)..6);
@@ -336,7 +442,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         external_cache: spec.external_cache,
     }));
     Some(Candidate {
-        expansion,
+        mask_projection,
         reads: [(key, k.nodes), (value, v.nodes)],
         fused,
     })
@@ -362,7 +468,8 @@ impl OptimizationPass for Fuse {
             let replaced = candidates
                 .iter()
                 .flat_map(|c| {
-                    (1..=if c.expansion.is_some() { 3 } else { 2 }).map(|port| (c.fused.id(), port))
+                    (1..=if c.mask_projection.is_some() { 3 } else { 2 })
+                        .map(|port| (c.fused.id(), port))
                 })
                 .collect::<std::collections::HashSet<_>>();
             let private = |view| g.uses(view).iter().all(|edge| replaced.contains(edge));
@@ -371,11 +478,11 @@ impl OptimizationPass for Fuse {
                 .into_iter()
                 .map(|candidate| {
                     let mut nodes = vec![candidate.fused.id()];
-                    if let Some((mask, id)) = candidate.expansion
+                    if let Some((mask, chain)) = candidate.mask_projection
                         && seen.insert(mask)
                         && private(mask)
                     {
-                        nodes.push(id);
+                        nodes.extend(chain);
                     }
                     for (view, chain) in candidate.reads {
                         if seen.insert(view) && private(view) {
@@ -817,7 +924,7 @@ mod tests {
             } else {
                 assert_eq!(g.num_nodes(), 1);
                 let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
-                assert_eq!(plan.pages.boolean_mask, dtype == DataType::Bool);
+                assert_eq!(plan.pages.mask_storage.dtype(), dtype);
             }
         }
     }
@@ -872,6 +979,161 @@ mod tests {
         inputs.push(Some(lengths));
         g.set_node_inputs(id, inputs);
         g
+    }
+
+    fn with_ends(page: usize, rows: usize, folded: bool) -> Graph {
+        let mut g = with_pages(1, 2, page);
+        let (q, y) = (g.inputs()[0], g.outputs()[0]);
+        g.value_mut(q).set_shape(static_shape([2, 2, rows, 4]));
+        g.value_mut(y).set_shape(static_shape([2, 2, rows, 3]));
+        let width = 3 * page;
+        let keys = g.create_value(DataType::Int32, static_shape([width]));
+        let literal = |dims, data| {
+            WeightRef::Inline(Arc::new(TensorData::from_raw(DataType::Int32, dims, data)))
+        };
+        if folded {
+            g.set_initializer(
+                keys,
+                literal(
+                    vec![width],
+                    (0..width as i32).flat_map(i32::to_le_bytes).collect(),
+                ),
+            );
+        } else {
+            let args = [0, width as i32, 1].map(|n| {
+                let v = g.create_value(DataType::Int32, static_shape([]));
+                g.set_initializer(v, literal(vec![], n.to_le_bytes().to_vec()));
+                Some(v)
+            });
+            g.insert_node(Node::new(NodeId(0), "Range", args.to_vec(), vec![keys]));
+        }
+        let ends = g.create_value(DataType::Int32, static_shape([2, 2, rows, 1]));
+        let lengths = g.create_value(DataType::Int64, static_shape([2]));
+        g.add_input(ends);
+        g.add_input(lengths);
+        let mask = g.create_value(DataType::Bool, static_shape([2, 2, rows, width]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Less",
+            vec![Some(keys), Some(ends)],
+            vec![mask],
+        ));
+        let id = g.value(y).producer().unwrap();
+        let mut inputs = g.node(id).inputs().to_vec();
+        inputs.extend([Some(mask), None, None, Some(lengths)]);
+        g.set_node_inputs(id, inputs);
+        g
+    }
+
+    #[test]
+    fn row_ends_require_exact_ramp_and_private_strict_comparison() {
+        for folded in [false, true] {
+            for case in 0..5 {
+                let mut g = with_ends(2, 3, folded);
+                let id = g.value(g.outputs()[0]).producer().unwrap();
+                let mask = g.node(id).inputs()[3].unwrap();
+                let less = g.value(mask).producer().unwrap();
+                let keys = g.node(less).inputs()[0].unwrap();
+                match case {
+                    0 => (),
+                    1 => g.node_mut(less).set_op_type("LessOrEqual"),
+                    2 => g.add_output(mask),
+                    3 if folded => g.set_initializer(
+                        keys,
+                        WeightRef::Inline(Arc::new(TensorData::from_raw(
+                            DataType::Int32,
+                            vec![6],
+                            vec![0; 24],
+                        ))),
+                    ),
+                    3 => {
+                        let range = g.value(keys).producer().unwrap();
+                        let step = g.node(range).inputs()[2];
+                        g.replace_input(range, 0, step);
+                    }
+                    _ => {
+                        let ends = g.node(less).inputs()[1];
+                        g.set_node_inputs(less, vec![ends, Some(keys)]);
+                    }
+                }
+                rewrite(&mut g);
+                let node = g.node(g.value(g.outputs()[0]).producer().unwrap());
+                let plan = Plan::resolve(&g, node).unwrap();
+                assert_eq!(plan.pages.mask_storage == MaskStorage::RowEnds, case == 0);
+                assert_eq!(g.num_nodes() == 1, case == 0);
+                if case != 0 {
+                    assert_eq!(node.inputs()[3], Some(mask));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_row_ends_never_require_an_addressable_visibility_grid() {
+        let mut g = with_ends(65536, 4096, false);
+        Fuse { subgroup: true }
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+        g.validate().unwrap();
+        assert_eq!(g.num_nodes(), 1);
+        let p = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+        assert!(p.pages.mask_storage == MaskStorage::RowEnds);
+        assert_eq!(p.inputs[3], [2, 2, 4096, 1]);
+    }
+
+    #[test]
+    #[ignore = "requires a built Drift Metal backend with subgroup support"]
+    fn metal_row_ends_clip_signed_limits_on_both_indexed_paths() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+        let backend = Arc::new(Backend::load(&path)?);
+        assert!(backend.builder_api.supports_subgroup());
+        for page in [16usize, 256] {
+            let mut g = with_ends(page, 3, false);
+            Fuse { subgroup: true }
+                .run(&mut g, &PassContext::new())
+                .unwrap();
+            g.validate().unwrap();
+            assert_eq!(g.num_nodes(), 1);
+            let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+            assert!(plan.pages.mask_storage == MaskStorage::RowEnds);
+            let kernel = plan.prepare(backend.clone())?;
+            let q = [0f32; 48];
+            let k = vec![0f32; 3 * page * 4];
+            let v: Vec<_> = [2f32, 6., 10.]
+                .into_iter()
+                .flat_map(|x| std::iter::repeat_n(x, page * 3))
+                .collect();
+            let table = [0i32, 1, 2, 2, 1, 0];
+            let lengths = [2 * page as i64, page as i64];
+            let p = page as i32;
+            let mut ends = [i32::MIN, p, 2 * p, i32::MAX, 1, 0, p, 0, i32::MAX, 0, 1, -1];
+            let mut expected = [0., 2., 4., 4., 2., 0., 10., 0., 10., 0., 10., 0.];
+            for _ in 0..2 {
+                let fp = DataType::Float32;
+                let output = stream_tests::run(
+                    plan,
+                    kernel.as_ref(),
+                    &[
+                        (q.as_ptr().cast(), fp),
+                        (k.as_ptr().cast(), fp),
+                        (v.as_ptr().cast(), fp),
+                        (ends.as_ptr().cast(), DataType::Int32),
+                        (lengths.as_ptr().cast(), DataType::Int64),
+                        (table.as_ptr().cast(), DataType::Int32),
+                    ],
+                )?;
+                for (row, want) in output.chunks_exact(3).zip(expected) {
+                    assert_eq!(row, [want; 3], "page {page}");
+                }
+                // Swap the heads independently because batch lengths differ.
+                for (input, reference) in ends.chunks_exact_mut(6).zip(expected.chunks_exact_mut(6))
+                {
+                    input.rotate_left(3);
+                    reference.rotate_left(3);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -942,7 +1204,7 @@ mod tests {
                     assert!(plan.inputs[3].is_empty());
                     assert_eq!(plan.mask, Some([1; 4]));
                     assert_eq!(plan.geometry[11], 1);
-                    assert_eq!(plan.pages.boolean_mask, dtype == DataType::Bool);
+                    assert_eq!(plan.pages.mask_storage.dtype(), dtype);
                 }
             }
         }
@@ -1110,7 +1372,7 @@ mod tests {
             count: 3,
             size: 2,
             columns: 3,
-            boolean_mask: false,
+            mask_storage: MaskStorage::Bias,
         };
         let indices = [0, 1, 2, 0, 0, 1];
         assert_eq!(

@@ -735,13 +735,16 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
 ) -> Result<B::Port> {
     let [b, h, q, _] = B::shape(&query);
     let physical = B::shape(&key);
-    let packed = matches!(&layout, CacheLayout::Indexed { pages, .. } if pages.boolean_mask);
+    use super::indexed::MaskStorage;
+    let packed = matches!(&layout, CacheLayout::Indexed { pages, .. } if pages.mask_storage == MaskStorage::Packed);
+    let row_ends = matches!(&layout, CacheLayout::Indexed { pages, .. } if pages.mask_storage == MaskStorage::RowEnds);
     let mut inputs = vec![(c"query", query), (c"key", key)];
     let ([_, kh, k, key_width], read_key) =
         layout.bind(physical, &mut inputs, ["key", "kpos", "key_head", "d"]);
     // A score slice covers four keys. Reuse the query read across valid
     // lanes while retaining the order of the depth reduction for each key.
     let reuse_query = q == 1
+        && !row_ends
         && key_width % 4 == 0
         && k % 4 == 0
         && o.lengths.is_none()
@@ -824,6 +827,17 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         inputs.push((c"lengths", lengths));
         code.push_str(SCORE_LENGTHS);
     }
+    if row_ends {
+        // Keep the original length for aligning the causal/window frontier.
+        code.push_str(
+            r#"
+  int mb = args.mask_batches == 1 ? 0 : batch;
+  int mh = args.mask_heads == 1 ? 0 : head % args.query_heads;
+  int mq = args.mask.Width() == 1 ? 0 : qpos;
+  valid = min(valid, args.mask.Read(mq, mb * args.mask_heads + mh, 0, 0).x);
+"#,
+        );
+    }
     code.push_str(SCORE_BOUNDS);
     if o.window > 0 {
         code.push_str(SCORE_WINDOW);
@@ -841,7 +855,7 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         && o.padding.is_none();
     if packed {
         code.push_str("if (visible[lane] == 0) { result[lane] = negative_infinity; continue; }\n");
-    } else if early_boolean {
+    } else if early_boolean && !row_ends {
         code.push_str(MASK_COORDINATES);
         code.push_str(MASK_BOOLEAN_EARLY);
     }
@@ -3174,12 +3188,18 @@ pub(super) fn compile_with_pages(
     };
     let mask = if let Some([batches, heads, q, k]) = mask_shape {
         let shape = [1, batches * heads, q, k];
-        let boolean = pages.is_some_and(|p| p.boolean_mask);
-        let tensor = if boolean {
-            // Positive validated channel extent. Round each row independently.
-            builder.word_input([1, batches * heads, q, 1 + (k - 1) / 32])?
-        } else {
-            builder.float_input(shape)?
+        use super::indexed::MaskStorage;
+        let (tensor, boolean) = match pages.map(|p| p.mask_storage) {
+            Some(MaskStorage::Packed) => {
+                // Positive validated channel extent. Round each row independently.
+                (
+                    builder.word_input([1, batches * heads, q, 1 + (k - 1) / 32])?,
+                    true,
+                )
+            }
+            // A signed exclusive end already occupies one word per row.
+            Some(MaskStorage::RowEnds) => (builder.word_input(shape)?, true),
+            Some(MaskStorage::Bias) | None => (builder.float_input(shape)?, false),
         };
         Some(Bias {
             tensor,

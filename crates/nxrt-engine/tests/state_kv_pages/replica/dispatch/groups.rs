@@ -245,7 +245,11 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                 assert!(!ports.contains_key("mask1"));
                 match score {
                     Score::Plain => assert!(!ports.contains_key("mask")),
-                    Score::Chunk | Score::Prefix => {
+                    Score::Prefix => {
+                        assert_eq!(ports["ends"].host_upload_bytes, 2 * 4 * 4);
+                        assert!(!ports.contains_key("mask"));
+                    }
+                    Score::Chunk => {
                         assert_eq!(ports["mask"].host_upload_bytes, 2 * 4 * 32)
                     }
                     Score::Padding => assert_eq!(ports["mask"].host_upload_bytes, 2 * 32),
@@ -274,6 +278,8 @@ pub(super) fn long_bank(
     for (queries, local, score) in [
         (1, false, Score::Padding),
         (1, false, Score::Prefix),
+        (18, false, Score::Prefix),
+        (18, true, Score::Prefix),
         (18, false, Score::Padding),
         (18, true, Score::Padding),
         (1, false, Score::RepeatKeep),
@@ -305,7 +311,13 @@ pub(super) fn long_bank(
             8
         };
         let mask_bytes = match score {
-            Score::Prefix => 0,
+            Score::Prefix => {
+                if queries > 1 {
+                    queries * 4
+                } else {
+                    0
+                }
+            }
             Score::RepeatKeep => queries * 2,
             Score::RepeatBias => queries * 2 * 4,
             _ => pages * 16,
@@ -356,7 +368,13 @@ pub(super) fn long_bank(
         assert_eq!(result[0][0].len(), 2 * queries * 2);
         for (i, v) in result[0][0].chunks_exact(2).enumerate() {
             let x = if prefix {
-                1. + 16. / n as f32
+                if i % queries != queries - 1 {
+                    1.
+                } else if local {
+                    17.
+                } else {
+                    1. + 16. / n as f32
+                }
             } else if repeated {
                 f32::from(visible[i]) * (1. + 16. / n as f32)
             } else if local && i % queries != queries - 1 {
@@ -364,13 +382,28 @@ pub(super) fn long_bank(
             } else {
                 17.
             };
-            assert_eq!(v, [x, -x]);
+            if prefix && !local && i % queries != queries - 1 {
+                // The uniform denominator is no longer a power of two.
+                // Summing 32753 copies of 1/32753 in FP32 gives 0.999664.
+                // Including the final 17 would instead give 1 + 16/32768.
+                assert!(
+                    (v[0] - x).abs() < 0.00035 && (v[1] + x).abs() < 0.00035,
+                    "query {i}: {v:?}"
+                );
+            } else {
+                assert_eq!(v, [x, -x]);
+            }
         }
         let stats = reader
             .binding_transfers()
             .collect::<std::collections::HashMap<_, _>>();
         if prefix {
             assert!(!stats.contains_key("mask"));
+            if queries > 1 {
+                assert_eq!(stats["ends"].host_upload_bytes, mask_bytes as u64);
+            } else {
+                assert!(!stats.contains_key("ends"));
+            }
         } else {
             assert_eq!(stats["mask"].host_upload_bytes, mask_bytes as u64);
         }
