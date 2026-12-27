@@ -199,7 +199,14 @@ impl Bindings<'_, Config> {
             self.flow_time(&stem, d, c.time_theta.unwrap_or(10000.), true)
         };
         let stream = |stem: &str, text: bool| {
-            self.flow_stream(stem, text, d, c.attention_head_dim, 1e-6, true)
+            self.flow_stream(
+                &format!("{stem}.attn"),
+                text,
+                d,
+                c.attention_head_dim,
+                Some(1e-6),
+                true,
+            )
         };
         let (activation, expanded) = if kind == Ovis {
             (FlowActivation::SwiGlu, 8 * d)
@@ -210,18 +217,7 @@ impl Bindings<'_, Config> {
             .map(|index| {
                 let stem = format!("transformer_blocks.{index}");
                 let branch = |text: bool| -> Result<_> {
-                    let (suffix, out) = if text {
-                        ("_context", "to_add_out")
-                    } else {
-                        ("", "to_out.0")
-                    };
-                    Ok(DualStream {
-                        modulation: linear(&format!("{stem}.norm1{suffix}.linear"), d, 6 * d)?,
-                        attention: stream(&stem, text)?,
-                        output: linear(&format!("{stem}.attn.{out}"), d, d)?,
-                        up: linear(&format!("{stem}.ff{suffix}.net.0.proj"), d, expanded)?,
-                        down: linear(&format!("{stem}.ff{suffix}.net.2"), 4 * d, d)?,
-                    })
+                    self.dual_stream(&stem, text, d, expanded, 6, stream(&stem, text)?)
                 };
                 Ok(DualBlock {
                     text: branch(true)?,
@@ -323,6 +319,29 @@ fn hidden_width(axes: [usize; 3], head: usize, heads: usize) -> Result<usize> {
     Ok(width)
 }
 impl<C: SourceProfile> Bindings<'_, C> {
+    fn dual_stream(
+        &self,
+        stem: &str,
+        text: bool,
+        d: usize,
+        expanded: usize,
+        chunks: usize,
+        attention: AttentionStream,
+    ) -> Result<DualStream> {
+        let linear = |name: &str, i, o| self.linear(name, i, o, true);
+        let (suffix, out) = if text {
+            ("_context", "to_add_out")
+        } else {
+            ("", "to_out.0")
+        };
+        Ok(DualStream {
+            modulation: linear(&format!("{stem}.norm1{suffix}.linear"), d, chunks * d)?,
+            attention,
+            output: linear(&format!("{stem}.attn.{out}"), d, d)?,
+            up: linear(&format!("{stem}.ff{suffix}.net.0.proj"), d, expanded)?,
+            down: linear(&format!("{stem}.ff{suffix}.net.2"), 4 * d, d)?,
+        })
+    }
     fn flow_time(&self, stem: &str, d: usize, period: f32, bias: bool) -> Result<TimeEmbedding> {
         Ok(TimeEmbedding {
             features: TimeFeatures {
@@ -342,7 +361,7 @@ impl<C: SourceProfile> Bindings<'_, C> {
         text: bool,
         d: usize,
         head: usize,
-        eps: f32,
+        eps: Option<f32>,
         bias: bool,
     ) -> Result<AttentionStream> {
         let projection = |axis: &str| {
@@ -351,19 +370,23 @@ impl<C: SourceProfile> Bindings<'_, C> {
             } else {
                 format!("to_{axis}")
             };
-            self.linear(&format!("{stem}.attn.{key}"), d, d, bias)
+            self.linear(&format!("{stem}.{key}"), d, d, bias)
         };
-        let norm = |axis: &str| -> Result<_> {
+        let norm = |axis: &str, eps| -> Result<_> {
             let prefix = if text { "norm_added" } else { "norm" };
-            let param = self.parameter(format!("{stem}.attn.{prefix}_{axis}.weight"), &[head])?;
+            let param = self.parameter(format!("{stem}.{prefix}_{axis}.weight"), &[head])?;
             Ok(RmsNorm::new(param, eps, self.dtype)?)
         };
         Ok(AttentionStream {
             query: projection("q")?,
             key: projection("k")?,
             value: projection("v")?,
-            query_norm: norm("q")?,
-            key_norm: norm("k")?,
+            norms: match eps {
+                Some(e) => Some([norm("q", e)?, norm("k", e)?]),
+                None => None,
+            },
         })
     }
 }
+
+pub mod sd3;

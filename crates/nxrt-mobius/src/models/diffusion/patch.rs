@@ -29,8 +29,16 @@ pub(super) fn affine(
     epsilon: f32,
 ) -> Result<Value> {
     let x = LayerNorm::without_affine(epsilon, F)?.forward(op, x.clone())?;
+    shifted_scale(op, &x, shift, scale)
+}
+pub(super) fn shifted_scale(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    shift: &Value,
+    scale: &Value,
+) -> Result<Value> {
     let factor = op.onnx("Add", &[scale.into(), Input::F32(1.)], &[])?;
-    let y = op.mul(&x, &factor)?;
+    let y = op.mul(x, &factor)?;
     op.add(&y, shift)
 }
 
@@ -43,8 +51,13 @@ mod rotary;
 pub mod video;
 use rotary::VolumeRotation;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum PatchPositions {
+    /// A square position bank, cropped about the center of the raster.
+    Cropped {
+        side: usize,
+        bank: Parameter,
+    },
     Spatial {
         interpolation: f32,
     },
@@ -88,7 +101,7 @@ fn position_bank_at(count: usize, width: usize, position: impl Fn(usize) -> f32)
 }
 
 impl PatchGrid {
-    fn embed(&self, op: &mut OpBuilder<'_>, sample: Value) -> Result<Value> {
+    pub(super) fn embed(&self, op: &mut OpBuilder<'_>, sample: Value) -> Result<Value> {
         let [rows, columns] = self.extent.map(|n| n / self.patch);
         let count = rows * columns;
         let d = self.width;
@@ -101,6 +114,30 @@ impl PatchGrid {
         )?;
         let y = op.reshape_to(&y, &[0, d as i64, count as i64])?;
         let y = op.transpose(&y, &[0, 2, 1])?;
+        if let PatchPositions::Cropped { side, bank } = &self.positions {
+            let side = *side;
+            if rows > side || columns > side || side > i64::MAX as usize {
+                return Err(invalid("patch grid exceeds the position table"));
+            }
+            let top = (side - rows) / 2;
+            let left = (side - columns) / 2;
+            // Crop the original storage before widening to the compute type.
+            let pos = read_parameter(op, bank, bank.binding().storage_dtype)?;
+            let pos = op.reshape_to(&pos, &[1, side as i64, side as i64, d as i64])?;
+            let pos = op.onnx(
+                "Slice",
+                &[
+                    (&pos).into(),
+                    Input::Ints(&[top as i64, left as i64]),
+                    Input::Ints(&[(top + rows) as i64, (left + columns) as i64]),
+                    Input::Ints(&[1, 2]),
+                ],
+                &[],
+            )?;
+            let pos = op.reshape_to(&pos, &[1, count as i64, d as i64])?;
+            let pos = op.cast(&pos, F)?;
+            return op.add(&y, &pos);
+        }
         let PatchPositions::Spatial { interpolation } = self.positions else {
             return Ok(y);
         };
@@ -124,7 +161,12 @@ impl PatchGrid {
         op.add(&y, &pos)
     }
 
-    fn restore(&self, op: &mut OpBuilder<'_>, rows: Value, channels: usize) -> Result<Value> {
+    pub(super) fn restore(
+        &self,
+        op: &mut OpBuilder<'_>,
+        rows: Value,
+        channels: usize,
+    ) -> Result<Value> {
         let [h, w] = self.extent.map(|n| n as i64);
         let p = self.patch as i64;
 

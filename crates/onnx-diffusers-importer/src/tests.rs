@@ -336,6 +336,14 @@ fn named_weights(
                     .into_iter()
                     .flat_map(f32::to_le_bytes),
             );
+        } else if dtype == "BF16" {
+            // Fixture encoding truncates the trailing mantissa. Numerical fixtures
+            // use binary fractions exactly representable in both formats.
+            bytes.extend(
+                data(name, shape.iter().product())
+                    .into_iter()
+                    .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()),
+            );
         } else {
             bytes.resize(start + 2 * shape.iter().product::<usize>(), 0);
         }

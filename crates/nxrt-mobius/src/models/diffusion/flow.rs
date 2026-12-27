@@ -35,8 +35,7 @@ pub enum JointPositions {
 }
 
 pub struct JointAttention {
-    cos: Value,
-    sin: Value,
+    phases: Option<[Value; 2]>,
     heads: usize,
     width: i64,
 }
@@ -126,8 +125,7 @@ impl JointGrid {
         }
         let [cos, sin] = super::phase_tables(op, dtype, batch, sequence, width, [cos, sin])?;
         Ok(JointAttention {
-            cos,
-            sin,
+            phases: Some([cos, sin]),
             heads,
             width: width as i64,
         })
@@ -138,8 +136,7 @@ pub struct AttentionStream {
     pub query: Linear,
     pub key: Linear,
     pub value: Linear,
-    pub query_norm: RmsNorm,
-    pub key_norm: RmsNorm,
+    pub norms: Option<[RmsNorm; 2]>,
 }
 
 impl JointAttention {
@@ -164,25 +161,28 @@ impl JointAttention {
             op.transpose(&y, &[0, 2, 1, 3])
         };
         Ok([
-            project(&stream.query, Some(&stream.query_norm))?,
-            project(&stream.key, Some(&stream.key_norm))?,
+            project(&stream.query, stream.norms.as_ref().map(|v| &v[0]))?,
+            project(&stream.key, stream.norms.as_ref().map(|v| &v[1]))?,
             project(&stream.value, None)?,
         ])
     }
 
     fn rotate(&self, op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
+        let Some([cos, sin]) = &self.phases else {
+            return Ok(x.clone());
+        };
         Rotary::apply_phases(
             op,
             x,
-            &self.cos,
-            &self.sin,
+            cos,
+            sin,
             self.heads,
             self.width,
             RotaryLayout::AdjacentPairs,
         )
     }
 
-    /// When supplied, the independent context projection precedes image rows.
+    /// When supplied, the independent context projection precedes the main stream.
     /// Otherwise the caller supplies an already joined stream.
     pub fn forward(
         &self,
@@ -332,10 +332,14 @@ impl DualStream {
         attention: Value,
         params: [Value; 6],
         activation: &FlowActivation,
+        parallel: Option<(Value, Value)>,
     ) -> Result<Value> {
         let [_, _, gate, shift, scale, ff_gate] = params;
         let y = self.output.forward(op, attention)?;
-        let x = residual(op, &x, &gate, y)?;
+        let mut x = residual(op, &x, &gate, y)?;
+        if let Some((gate, y)) = parallel {
+            x = residual(op, &x, &gate, y)?;
+        }
         let norm = affine(op, &x, &shift, &scale, 1e-6)?;
         let y = self.up.forward(op, norm)?;
         let y = activation.apply(op, y, self.down.input_width())?;
@@ -485,8 +489,12 @@ impl FlowTransformer {
             )?;
             let left = slice(op, &joined, 0, split)?;
             let right = slice(op, &joined, split, i64::MAX)?;
-            text = block.text.finish(op, text, left, t, &self.activation)?;
-            image = block.image.finish(op, image, right, i, &self.activation)?;
+            text = block
+                .text
+                .finish(op, text, left, t, &self.activation, None)?;
+            image = block
+                .image
+                .finish(op, image, right, i, &self.activation, None)?;
         }
         let image = if self.single.is_empty() {
             image
@@ -610,3 +618,5 @@ mod tests {
 }
 
 pub mod prefix;
+
+pub mod multimodal;
