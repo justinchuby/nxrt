@@ -120,6 +120,8 @@ pub(crate) struct MaskPlan<'a> {
     pub(crate) values: &'a [f32],
     pub(crate) eff: &'a [i64],
     pub(crate) scores_shape: &'a [usize],
+    /// First logical score row in the current contiguous tile.
+    pub(crate) first_row: usize,
 }
 
 impl MaskPlan<'_> {
@@ -132,7 +134,7 @@ impl MaskPlan<'_> {
             return (0, 0);
         }
         let mut base = 0i64;
-        let mut rem = row;
+        let mut rem = self.first_row + row;
         // The row index is row-major over every axis but the last, so peel the
         // innermost leading axis first and work outward.
         for axis in (0..rank - 1).rev() {

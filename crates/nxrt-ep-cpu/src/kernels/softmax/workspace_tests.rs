@@ -606,6 +606,7 @@ fn untransformed_serial_runs_batch_once_and_transformed_runs_keep_cache_tiles() 
         (
             1.,
             Some(MaskPlan {
+                first_row: 0,
                 values: &mask_values,
                 eff: &eff,
                 scores_shape: &shape,
