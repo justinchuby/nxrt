@@ -832,7 +832,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     config["architectures"] = json!(["Gemma4VisionModel"]);
     config["standardize"] = json!(true);
     config["dtype"] = json!("float32");
-    config["rope_parameters"] = serde_json::Value::Null;
+    config["rope_parameters"] = json!({"rope_type":"default","rope_theta":100.});
     let bias = [1., 0., -1., 0.5];
     let scale = [0.5, 2., 3., 1.];
     write_mapped_checkpoint(

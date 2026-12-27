@@ -43,8 +43,14 @@ pub(crate) struct Vision {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rope {
-    rope_type: String,
+    rope_type: VisionRope,
     rope_theta: f64,
+}
+
+#[derive(Deserialize)]
+enum VisionRope {
+    #[serde(rename = "axial", alias = "default")]
+    Axial,
 }
 
 const FIRST_NORM: &str = "layers.0.input_layernorm.weight";
@@ -182,15 +188,13 @@ impl Vision {
             v.attention_bias != Some(true),
             "Gemma 4 vision encoder requires biasless projections; use a checkpoint with attention_bias=false"
         );
-        let theta = if let Some(rope) = &v.rope_parameters {
-            ensure!(
-                rope.rope_type == "axial",
-                "Gemma 4 vision requires axial RoPE, got {:?}",
-                rope.rope_type
-            );
-            rope.rope_theta
-        } else {
-            100.
+        let theta = match &v.rope_parameters {
+            // Gemma 4 vision before the axial rename used the same per-axis frequencies.
+            Some(Rope {
+                rope_type: VisionRope::Axial,
+                rope_theta,
+            }) => *rope_theta,
+            None => 100.,
         };
         ensure!(
             count <= 512
