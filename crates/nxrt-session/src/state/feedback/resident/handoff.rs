@@ -21,6 +21,11 @@ pub enum ResidentTransfer {
         bytes_per_direction: usize,
         peak_staging_bytes: usize,
     },
+    /// Upload directly from a retained Host checkpoint. No source Device
+    /// access or additional Host staging is required.
+    Checkpoint {
+        upload_bytes: usize,
+    },
 }
 
 #[derive(Default)]
@@ -140,7 +145,8 @@ impl ReadyResidentStep {
 pub struct ResidentHandoff<'a> {
     source: &'a ResidentPin,
     target: &'a ResidentFeedbackSession,
-    transfer: ResidentTransfer,
+    payload: Payload,
+    checkpoint: Option<&'a VersionPin<TensorState>>,
 }
 
 /// A complete, fenced representation of the original logical version.
@@ -176,7 +182,13 @@ impl ResidentFeedbackSession {
         checkpoint: &VersionPin<TensorState>,
         limits: ResidentTransferLimits,
     ) -> Result<ResidentPin> {
-        let replica = self.upload_bounded(checkpoint, limits)?;
+        let mut payload = Payload::default();
+        for tensor in &checkpoint.get().values {
+            payload.add(tensor.try_as_host_bytes()?.len())?;
+        }
+        limits.check("checkpoint upload", 0, payload.bytes)?;
+        let replica = self.upload(HostSeed::Pinned(checkpoint))?;
+        self.stream().ensure_idle()?;
         Ok(checkpoint.verified_replica(replica))
     }
 
@@ -189,27 +201,9 @@ impl ResidentFeedbackSession {
         checkpoint: &VersionPin<TensorState>,
         limits: ResidentTransferLimits,
     ) -> Result<ResidentReplica> {
-        let source = head.pin()?;
-        checkpoint.version().check(source.version())?;
-        Ok(ResidentReplica {
-            source,
-            state: self.upload_bounded(checkpoint, limits)?,
-        })
-    }
-
-    fn upload_bounded(
-        &self,
-        checkpoint: &VersionPin<TensorState>,
-        limits: ResidentTransferLimits,
-    ) -> Result<ResidentState> {
-        let mut payload = Payload::default();
-        for tensor in &checkpoint.get().values {
-            payload.add(tensor.try_as_host_bytes()?.len())?;
-        }
-        limits.check("checkpoint upload", 0, payload.bytes)?;
-        let replica = self.upload(HostSeed::Pinned(checkpoint))?;
-        self.stream().ensure_idle()?;
-        Ok(replica)
+        self.plan_handoff(&head.pin()?)?
+            .with_checkpoint(checkpoint)?
+            .stage(head, limits)
     }
 
     /// Match slots by their shared schema, independently of the two graphs'
@@ -230,19 +224,11 @@ impl ResidentFeedbackSession {
             }
             payload.add(base.values[i].byte_len())?;
         }
-        let Payload { bytes, peak } = payload;
-        let transfer = if self.stream().shares_runtime_with(&base.layout.stream) {
-            ResidentTransfer::Shared { bytes }
-        } else {
-            ResidentTransfer::ViaHost {
-                bytes_per_direction: bytes,
-                peak_staging_bytes: peak,
-            }
-        };
         Ok(ResidentHandoff {
             source,
             target: self,
-            transfer,
+            payload,
+            checkpoint: None,
         })
     }
 }
@@ -258,8 +244,34 @@ pub struct ResidentPrefetch<'a> {
 }
 
 impl<'a> ResidentHandoff<'a> {
+    /// Read every slot from a verified Host copy of this exact version.
+    /// The Device pin identifies the representation to replace and need
+    /// not be readable. Only the destination receives provider calls.
+    pub fn with_checkpoint(mut self, checkpoint: &'a VersionPin<TensorState>) -> Result<Self> {
+        checkpoint.version().check(self.source.version())?;
+        self.target.check_seed(checkpoint.get())?;
+        self.checkpoint = Some(checkpoint);
+        Ok(self)
+    }
+
     pub fn transfer(&self) -> ResidentTransfer {
-        self.transfer
+        let Payload { bytes, peak } = self.payload;
+        if self.checkpoint.is_some() {
+            ResidentTransfer::Checkpoint {
+                upload_bytes: bytes,
+            }
+        } else if self
+            .target
+            .stream()
+            .shares_runtime_with(&self.source.get().layout.stream)
+        {
+            ResidentTransfer::Shared { bytes }
+        } else {
+            ResidentTransfer::ViaHost {
+                bytes_per_direction: bytes,
+                peak_staging_bytes: peak,
+            }
+        }
     }
 
     /// Check the entire payload before the first provider call. A competing
@@ -270,12 +282,17 @@ impl<'a> ResidentHandoff<'a> {
         limits: ResidentTransferLimits,
     ) -> Result<ResidentPrefetch<'a>> {
         head.check_replica_source(self.source)?;
-        if let ResidentTransfer::ViaHost {
-            peak_staging_bytes,
-            bytes_per_direction,
-        } = self.transfer
-        {
-            limits.check("handoff", peak_staging_bytes, bytes_per_direction)?;
+        match self.transfer() {
+            ResidentTransfer::Shared { .. } => {}
+            ResidentTransfer::ViaHost {
+                peak_staging_bytes,
+                bytes_per_direction,
+            } => {
+                limits.check("handoff", peak_staging_bytes, bytes_per_direction)?;
+            }
+            ResidentTransfer::Checkpoint { upload_bytes } => {
+                limits.check("checkpoint upload", 0, upload_bytes)?;
+            }
         }
         Ok(ResidentPrefetch {
             head,
@@ -320,16 +337,24 @@ impl ResidentPrefetch<'_> {
         let base = source.get();
         let i = self.values.len();
         let target = self.route.target;
-        let tensor = target
-            .stream()
-            .import_resident(&base.layout.stream, &base.values[i], self.host_staging)
-            .map_err(|source| crate::SessionError::ResidentHandoff {
-                slot: base.layout.spec.0.slots[i].name.clone(),
-                source,
-            })?;
+        let tensor = match self.route.checkpoint {
+            Some(pin) => target.upload_pinned_slot(pin, i),
+            None => target.stream().import_resident(
+                &base.layout.stream,
+                &base.values[i],
+                self.host_staging,
+            ),
+        }
+        .map_err(|source| crate::SessionError::ResidentHandoff {
+            slot: base.layout.spec.0.slots[i].name.clone(),
+            source,
+        })?;
         self.values.push(tensor);
         if self.values.len() < base.values.len() {
             return Ok(ControlFlow::Continue(self));
+        }
+        if self.route.checkpoint.is_some() {
+            target.stream().ensure_idle()?;
         }
         Ok(ControlFlow::Break(ResidentReplica {
             source: source.clone(),
