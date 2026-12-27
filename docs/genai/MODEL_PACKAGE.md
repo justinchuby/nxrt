@@ -810,20 +810,32 @@ artifact kind and revision in that contract. A Metal pipeline archive and
 an embedded EPContext require different consumers.
 
 ```rust,ignore
-use onnx_model_package::{PreparedArtifact, archive::{Limits, PackageArchive}};
+use onnx_model_package::{PreparedExport, archive::{Limits, PackageArchive}};
 use std::fs::File;
 
-let artifact = PreparedArtifact { target, file: "prepared/gpu-v1.bin".into() };
+let mut exports = Vec::new();
+for (artifact, path) in &profiles {
+    let source = File::open(path)?;
+    exports.push(PreparedExport {
+        component: "model", variant: "portable",
+        artifact, length: source.metadata()?.len(), source,
+    });
+}
 let mut source = PackageArchive::open(File::open(input)?, Limits::default())?;
-let output = source.repack_with_prepared(
-    File::create_new(staging_path)?, "model", "portable", &artifact, &payload,
-)?;
+let output = source.repack_with_prepared(File::create_new(staging_path)?, exports)?;
 output.sync_all()?;
 ```
 
-Write to a fresh staging file. The writer checks member names and duplicate
-targets, updates only the selected executor and streams the other members
-through CRC verification. Discard an incomplete output. Verify and authenticate
+Each entry in `profiles` pairs a `PreparedArtifact` with its local file path.
+Submit all profiles together, including profiles for other variants or
+components. Use a unique target per variant and a unique resolved member path
+across the package. The writer checks the batch before reading new payloads.
+It inlines only selected documents. The combined external JSON input to inline
+and the resulting manifest each have a 4 MiB limit.
+
+Write to a fresh staging file. The writer orders new profiles by file name,
+checks each reader against its declared length and streams the original
+weights once through CRC verification. Discard an incomplete output. Verify and authenticate
 the new package before publishing it. Only export immutable, redistributable
 bytes. Exclude live KV, request data, device addresses and handles.
 

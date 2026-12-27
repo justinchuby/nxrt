@@ -57,6 +57,16 @@ pub struct PreparedArtifact {
     pub file: String,
 }
 
+/// One immutable product to add to a package. The reader must supply
+/// exactly `length` bytes from its current position through EOF.
+pub struct PreparedExport<'a, S> {
+    pub component: &'a str,
+    pub variant: &'a str,
+    pub artifact: &'a PreparedArtifact,
+    pub length: u64,
+    pub source: S,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PreparedSelection {
     /// No optional artifact declared. Use the ordinary model.
