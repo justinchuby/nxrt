@@ -28,6 +28,23 @@ fn parakeet_preprocessing_matches_pinned_feature_values_and_masks() {
     let feature_path = root.path().join("preprocessor_config.json");
     fs::write(&feature_path, config.to_string()).unwrap();
     let recipe = import_parakeet_preprocessing(root.path()).unwrap();
+    let processor_path = root.path().join("processor_config.json");
+    let mut processor = json!({
+        "processor_class": "ParakeetProcessor",
+        "blank_token": "<blank>",
+        "feature_extractor": config,
+    });
+    fs::write(&processor_path, processor.to_string()).unwrap();
+    assert_eq!(import_parakeet_preprocessing(root.path()).unwrap(), recipe);
+    processor["processor_class"] = json!("UnrelatedProcessor");
+    fs::write(&processor_path, processor.to_string()).unwrap();
+    assert!(
+        import_parakeet_preprocessing(root.path())
+            .unwrap_err()
+            .to_string()
+            .contains("expected ParakeetProcessor")
+    );
+    fs::remove_file(processor_path).unwrap();
     let program = AudioProgram::from_program(&recipe).unwrap();
     let wav = |n| {
         let waveform = (0..n)
