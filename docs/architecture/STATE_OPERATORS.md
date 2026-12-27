@@ -5126,7 +5126,7 @@ batches, and one batch may run several readers serially.
 |---|---|---|
 |Unmasked linear bias with proven zero origin and sufficient budget|Once per persistent binding|FP32 `[1,H,1,C]`|
 |Valid lengths|Once per distinct source per batch, refreshed on serial reuse across different sources|INT64 `[B]`|
-|Proven single key repeated by Expand|Once per distinct mask binding|Boolean or FP32 `[B,H,R,1]`|
+|Proven repeated single key|Once per distinct mask binding|Boolean or FP32 `[B,H,R,1]`|
 |Other explicit mask, dynamic linear bias, coordinate rule|Once per distinct staged row in a joint graph, or per serial execution unless shared across the batch|Boolean or FP32 `[B,H,R,C]`|
 
 `B` counts projected histories and `C` is the projected page capacity.
@@ -5134,6 +5134,12 @@ batches, and one batch may run several readers serially.
 mask axis reserves U rows even if a particular invocation supplies one.
 Coordinate and chunk membership predicates depend on the query.
 `H` is one only when both slopes and visibility allow sharing.
+
+When a repeated gate meets a padding row, `And` (Boolean) or `Where`
+(additive bias) broadcasts its last axis directly. This drops one
+`[B,H,R,C]` intermediate while keeping the combined mask. A direct
+Attention input still needs `Expand` to distinguish a repeated gate
+from a short mask that hides the remaining keys.
 
 A linear bias multiplies each slope by the **absolute** key index. When
 every nonempty projection starts at key zero, the column index suffices.

@@ -1151,8 +1151,6 @@ fn reader_graph(
         readers.push((q, mask, policy, padding, window));
     }
     let padding_row = prefix.map(|end| RowBounds::End.visibility(&mut g, end, batch, 1, time));
-    // Preserve ordinary ONNX Attention semantics on every provider.
-    // A short vector without Expand would hide all subsequent keys.
     for (_, mask, policy, padding, window) in &mut readers {
         if let ScorePort::Bounds(kind, heads) = policy.score {
             let bounds = mask.context("missing paged score bounds, rebuild the replica reader")?;
@@ -1170,25 +1168,6 @@ fn reader_graph(
             } else {
                 visible
             });
-        } else if let ScorePort::Repeated(dtype, heads) = policy.score {
-            let target = g.create_value(DataType::Int64, static_shape([1]));
-            g.set_initializer(
-                target,
-                WeightRef::Inline(Arc::new(TensorData::from_raw(
-                    DataType::Int64,
-                    vec![1],
-                    (time as i64).to_le_bytes().to_vec(),
-                ))),
-            );
-            let expanded =
-                g.create_value(dtype, static_shape([batch, heads, policy.mask_rows, time]));
-            g.insert_node(Node::new(
-                NodeId(0),
-                "Expand",
-                vec![*mask, Some(target)],
-                vec![expanded],
-            ));
-            *mask = Some(expanded);
         }
         let visibility = if let Some((kind, bounds)) = *window {
             Some((
@@ -1200,6 +1179,9 @@ fn reader_graph(
         } else {
             None
         };
+        // And and Where broadcast a singleton key over the visibility row.
+        // Only a direct Attention operand needs an explicit Expand, because
+        // a short mask there hides the remaining keys.
         if let Some((visible, rows)) = visibility {
             *mask = Some(match *mask {
                 None => visible,
@@ -1233,6 +1215,25 @@ fn reader_graph(
                     result
                 }
             });
+        } else if let ScorePort::Repeated(dtype, heads) = policy.score {
+            let target = g.create_value(DataType::Int64, static_shape([1]));
+            g.set_initializer(
+                target,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    vec![1],
+                    (time as i64).to_le_bytes().to_vec(),
+                ))),
+            );
+            let expanded =
+                g.create_value(dtype, static_shape([batch, heads, policy.mask_rows, time]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Expand",
+                vec![*mask, Some(target)],
+                vec![expanded],
+            ));
+            *mask = Some(expanded);
         }
     }
     let [key, value] =
