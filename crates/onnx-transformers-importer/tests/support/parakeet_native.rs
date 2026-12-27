@@ -111,6 +111,10 @@ use onnx_transformers_importer::import_parakeet_subsampler_checkpoint;
 
 #[test]
 fn parakeet_tdt_step_initializes_on_blank_and_replays_on_later_blanks() {
+    use nxrt_session::{
+        ExecutionProviderOrder,
+        state::{BundleOwner, InvocationSession, InvocationType, StateRequirements},
+    };
     use onnx_transformers_importer::{
         import_parakeet_rnnt_step_checkpoint, import_parakeet_tdt_step_checkpoint,
     };
@@ -175,6 +179,14 @@ fn parakeet_tdt_step_initializes_on_blank_and_replays_on_later_blanks() {
     let [_, _, prediction, lstm] = *graph.inputs() else {
         panic!("expected two opaque inputs")
     };
+    let owner = BundleOwner::new();
+    let mut opaque = InvocationSession::new(
+        graph.clone(),
+        imported.weights.clone(),
+        ExecutionProviderOrder::new(crate::cpu_for_test("none")),
+        &[("past_prediction", owner.clone()), ("past_lstm.0", owner)],
+    )
+    .unwrap();
     let flat = nxrt_ir::state::NativeStateGraph::new(graph, &[])
         .unwrap()
         .lower()
@@ -242,6 +254,66 @@ fn parakeet_tdt_step_initializes_on_blank_and_replays_on_later_blanks() {
         assert_eq!(old.as_bytes(), new.as_bytes());
     }
     let token = run(0, &blank[1..]);
+    let seed = |name, tensors: &[Tensor]| {
+        let port = opaque
+            .inputs()
+            .iter()
+            .find(|port| port.name == name)
+            .unwrap();
+        let InvocationType::State {
+            requirements: StateRequirements::Bundle(spec),
+            ..
+        } = &port.kind
+        else {
+            panic!("expected a bundle input for {name}");
+        };
+        assert_eq!(spec.fields.len(), tensors.len());
+        opaque
+            .initial_fields(
+                name,
+                spec.fields
+                    .iter()
+                    .zip(tensors)
+                    .map(|(field, tensor)| (field.name.as_str(), tensor.clone()))
+                    .collect(),
+            )
+            .unwrap()
+    };
+    let initial_prediction = seed("past_prediction", &initial[..2]);
+    let initial_lstm = seed("past_lstm.0", &initial[2..]);
+    let mut state = [initial_prediction.clone(), initial_lstm.clone()];
+    for (id, expected) in [(1, &first), (1, &blank), (0, &token)] {
+        let ids = Tensor::from_i64(&[1, 1], &[id]).unwrap();
+        let result = opaque
+            .invoke(
+                &[("encoder_frame", &frame), ("decoder_input_ids", &ids)][..],
+                &[("past_prediction", &state[0]), ("past_lstm.0", &state[1])],
+            )
+            .unwrap();
+        assert_eq!(
+            result.tensor("logits").unwrap().as_bytes(),
+            expected[0].as_bytes()
+        );
+        state = ["present_prediction", "present_lstm.0"]
+            .map(|name| result.state(name).unwrap().clone());
+        let fields = state[0]
+            .export_fields()
+            .unwrap()
+            .into_iter()
+            .chain(state[1].export_fields().unwrap());
+        for ((_, actual), expected) in fields.zip(&expected[1..]) {
+            assert_eq!(actual.shape, expected.shape);
+            assert_eq!(actual.as_bytes(), expected.as_bytes());
+        }
+    }
+    let initial_fields = initial_prediction
+        .export_fields()
+        .unwrap()
+        .into_iter()
+        .chain(initial_lstm.export_fields().unwrap());
+    for ((_, actual), expected) in initial_fields.zip(&initial) {
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
     let rnnt = tempfile::tempdir().unwrap();
     let mut cfg = cfg;
     cfg["model_type"] = json!("parakeet_rnnt");

@@ -1580,9 +1580,11 @@ with zero Float32 `prediction` [batch, 1, hidden] and false `initialized`
 [batch, 1]. Give each `past_lstm.{i}` a zero Float32 pair `h`, `c`
 [1, batch, hidden]. Feed the complete `present_prediction` and
 `present_lstm.{i}` bundles to the next call. The first blank runs the
-predictor. Later blanks keep the cached state. `logits` place vocabulary
+predictor. Later blanks keep the cached state. TDT `logits` place vocabulary
 lanes before configured duration lanes. The caller owns token selection
-and frame advancement. Use [tensor export](../../docs/architecture/STATE_OPERATORS.md#forward-recurrent-state)
+and frame advancement. Use `nxrt_session::state::InvocationSession` with
+`BundleOwner` bindings to replay the opaque state on Native. Use
+[tensor export](../../docs/architecture/STATE_OPERATORS.md#forward-recurrent-state)
 for consumers requiring ordinary ONNX ports.
 
 `import_omniasr_audio_checkpoint` imports the Float32 waveform tower from a
