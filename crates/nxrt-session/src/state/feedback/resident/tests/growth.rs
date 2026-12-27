@@ -2,7 +2,7 @@ use super::*;
 use crate::state::PrefixGrowth;
 
 const LIMITS: ResidentTransferLimits = ResidentTransferLimits {
-    host_staging: 48,
+    host_staging: 32,
     device_inputs: 36,
 };
 
@@ -385,10 +385,10 @@ fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
             shared_bytes: 0,
             readback_bytes: 20,
             upload_bytes: 36,
-            peak_staging_bytes: 48,
+            peak_staging_bytes: 32,
         }
     );
-    for (host, device) in [(47, 36), (48, 35)] {
+    for (host, device) in [(31, 36), (32, 35)] {
         let error = plan()
             .stage(ResidentTransferLimits {
                 host_staging: host,
@@ -397,13 +397,28 @@ fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
             .err()
             .unwrap();
         assert!(
-            error.to_string().contains("48 Host staging bytes"),
+            error.to_string().contains("32 Host staging bytes"),
             "{error}"
         );
     }
     assert_eq!((a.bytes(), b.bytes()), (20, 0));
     let ready = plan().stage(LIMITS).unwrap();
     assert_eq!((a.bytes(), b.bytes()), (40, 36));
+    // The growing slot is last in schema order. The two independent
+    // runtimes see the same Host address with different payload lengths.
+    // SAFETY: both fixture exports are uintptr_t(void). Compare numbers only.
+    unsafe {
+        let read = a
+            .image
+            .get::<unsafe extern "C" fn() -> usize>(b"fixture_growth_to\0")
+            .unwrap()();
+        let write = b
+            .image
+            .get::<unsafe extern "C" fn() -> usize>(b"fixture_growth_from\0")
+            .unwrap()();
+        assert_ne!(read, 0);
+        assert_eq!(read, write);
+    }
     assert_eq!(head.version().unwrap(), *pin.version());
     let step = ready.warmup(&[], &mut b.outputs(), 65536).unwrap();
     assert_eq!(head.version().unwrap(), *pin.version());
