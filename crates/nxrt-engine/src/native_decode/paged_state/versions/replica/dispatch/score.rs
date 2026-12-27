@@ -110,7 +110,7 @@ impl Policy {
                 }
                 Some(KvScoreKind::SameChunk { .. }) => ScorePort::Rows(DataType::Bool, 1),
                 Some(
-                    KvScoreKind::Visibility { shared_heads }
+                    KvScoreKind::Visibility { shared_heads, .. }
                     | KvScoreKind::MaskedChunk { shared_heads, .. },
                 ) => ScorePort::Rows(DataType::Bool, heads(shared_heads)),
                 // An unbounded left edge forces every projected table to
@@ -124,7 +124,7 @@ impl Policy {
                     heads: heads(shared_heads),
                 },
                 Some(
-                    KvScoreKind::Additive { shared_heads }
+                    KvScoreKind::Additive { shared_heads, .. }
                     | KvScoreKind::Linear { shared_heads, .. },
                 ) => ScorePort::Rows(DataType::Float32, heads(shared_heads)),
                 Some(KvScoreKind::Positions {
@@ -246,14 +246,14 @@ pub(super) fn fill_mask(
         let start = start.max(range.start);
         let end = end.max(start);
         let span = start - range.start..end - range.start;
-        let offset = |h, u| {
+        let offset = |h, u, width| {
             let i = if h == 1 { 0 } else { head };
             let j = if u == 1 { 0 } else { row };
-            (i * u + j) * length
+            (i * u + j) * width
         };
         let slope = |s: &[f32]| s[if s.len() == 1 { 0 } else { head }];
         let valid = |visible: Option<([usize; 4], &[u8])>, k: usize| {
-            visible.is_none_or(|([_, h, u, _], data)| data[offset(h, u) + k] != 0)
+            visible.is_none_or(|([_, h, u, _], data)| data[offset(h, u, length) + k] != 0)
         };
         match query.score {
             KvScore::SameChunk { visible: None, .. } => {
@@ -261,19 +261,27 @@ pub(super) fn fill_mask(
                 out[span.clone()].fill(1);
                 out[span.end..].fill(0);
             }
-            KvScore::Mask(KvRowMask::Boolean([_, h, u, _], data))
+            KvScore::Mask(KvRowMask::Boolean([_, h, u, l], data))
             | KvScore::SameChunk {
-                visible: Some(([_, h, u, _], data)),
+                visible: Some(([_, h, u, l], data)),
                 ..
             } => {
-                let base = offset(h, u);
+                let base = offset(h, u, l);
                 out[..span.start].fill(0);
-                out[span.clone()].copy_from_slice(&data[base + start..base + end]);
+                if l == 1 {
+                    out[span.clone()].fill(data[base]);
+                } else {
+                    out[span.clone()].copy_from_slice(&data[base + start..base + end]);
+                }
                 out[span.end..].fill(0);
             }
-            KvScore::Mask(KvRowMask::Additive([_, h, u, _], bias)) => {
-                let base = offset(h, u);
-                bias_row(out, span.clone(), start, |k| Some(bias[base + k]));
+            KvScore::Mask(KvRowMask::Additive([_, h, u, l], bias)) => {
+                let base = offset(h, u, l);
+                if l == 1 {
+                    bias_row(out, span.clone(), start, |_| Some(bias[base]));
+                } else {
+                    bias_row(out, span.clone(), start, |k| Some(bias[base + k]));
+                }
             }
             KvScore::Linear { slopes, visible } => {
                 let m = slope(slopes);

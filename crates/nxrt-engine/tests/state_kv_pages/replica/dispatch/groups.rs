@@ -8,6 +8,8 @@ enum Score {
     Padding,
     Bias,
     Chunk,
+    RepeatKeep,
+    RepeatBias,
 }
 
 fn bank(score: Score, fixed: Option<usize>, rules: &[KvVisibility]) -> anyhow::Result<KvRowRegion> {
@@ -36,6 +38,15 @@ fn bank(score: Score, fixed: Option<usize>, rules: &[KvVisibility]) -> anyhow::R
                 None,
             )?,
         ),
+        Score::RepeatKeep | Score::RepeatBias => {
+            let dtype = if matches!(score, Score::RepeatKeep) {
+                DataType::Bool
+            } else {
+                DataType::Float32
+            };
+            let input = g.input("scalar", dtype, vec![2.into(), width, 1.into()])?;
+            Some(live_score_grid(&mut g, &source, &q, &input)?)
+        }
         Score::Padding => Some(g.input("keep", DataType::Bool, vec![n])?),
         Score::Bias => Some(g.input(
             "bias",
@@ -57,7 +68,7 @@ fn bank(score: Score, fixed: Option<usize>, rules: &[KvVisibility]) -> anyhow::R
         input: graph.inputs()[0],
         capacity: 32768.try_into()?,
     };
-    if fixed.is_none() && !matches!(score, Score::Chunk) {
+    if fixed.is_none() && matches!(score, Score::Plain | Score::Padding | Score::Bias) {
         return Ok(KvRowRegion::native(&graph, input)
             .map_err(anyhow::Error::msg)?
             .expect("dynamic bank"));
@@ -112,11 +123,22 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
             .map(|i| ((i * 3) % 11) as f32 * 0.125)
             .collect::<Vec<_>>()
     });
-    for score in [Score::Plain, Score::Padding, Score::Bias, Score::Chunk] {
+    let scalar = [1u8, 0, 1, 0, 0, 1, 1, 1];
+    let repeated = scalar.map(|v| if v == 1 { 0.25 } else { f32::NEG_INFINITY });
+    for score in [
+        Score::Plain,
+        Score::Padding,
+        Score::Bias,
+        Score::Chunk,
+        Score::RepeatKeep,
+        Score::RepeatBias,
+    ] {
         let masks: [Vec<_>; 2] = std::array::from_fn(|i| {
             let n = [2, 17][i];
             match score {
                 Score::Plain | Score::Chunk => vec![],
+                Score::RepeatKeep => vec![("scalar", KvRowMask::Boolean([1, 2, 4, 1], &scalar))],
+                Score::RepeatBias => vec![("scalar", KvRowMask::Additive([1, 2, 4, 1], &repeated))],
                 Score::Padding => vec![("keep", KvRowMask::padding(&keep[..n]))],
                 Score::Bias => vec![("bias", KvRowMask::Additive([1, 2, 4, n], &biases[i]))],
             }
@@ -167,6 +189,11 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                             if matches!(score, Score::Chunk) && (k as i32 / 16 != pos / 16) {
                                 continue;
                             }
+                            if matches!(score, Score::RepeatKeep | Score::RepeatBias)
+                                && scalar[lane] == 0
+                            {
+                                continue;
+                            }
                             if matches!(score, Score::Padding) && visible == 0 {
                                 continue;
                             }
@@ -208,7 +235,12 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                     Score::Plain => assert!(!ports.contains_key("mask")),
                     Score::Chunk => assert_eq!(ports["mask"].host_upload_bytes, 2 * 4 * 32),
                     Score::Padding => assert_eq!(ports["mask"].host_upload_bytes, 2 * 32),
-                    Score::Bias => assert_eq!(ports["mask"].host_upload_bytes, 2 * 2 * 4 * 32 * 4),
+                    Score::RepeatKeep => {
+                        assert_eq!(ports["mask"].host_upload_bytes, 2 * 2 * 4 * 32)
+                    }
+                    Score::RepeatBias | Score::Bias => {
+                        assert_eq!(ports["mask"].host_upload_bytes, 2 * 2 * 4 * 32 * 4)
+                    }
                 }
             }
         }

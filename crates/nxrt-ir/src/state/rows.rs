@@ -273,7 +273,7 @@ impl KvRowRegion {
                             if matches!(
                                 rule.term,
                                 projection::ScoreTerm::Linear(_)
-                                    | projection::ScoreTerm::Broadcast(_)
+                                    | projection::ScoreTerm::Broadcast(..)
                             ) =>
                         {
                             rule.operand()
@@ -509,7 +509,22 @@ impl KvRowRegion {
                     "unexpected mask {name:?}, supply each declared score input once"
                 )));
             }
-            mask.check(name, self.heads, count, read_len)?;
+            mask.check(name, self.heads, count, read_len, || {
+                self.queries.iter().filter(|r| r.score.uses(name)).all(|r| {
+                    matches!(
+                        r.score.kind(),
+                        Some(
+                            KvScoreKind::Visibility {
+                                broadcast_keys: true,
+                                ..
+                            } | KvScoreKind::Additive {
+                                broadcast_keys: true,
+                                ..
+                            }
+                        )
+                    )
+                })
+            })?;
         }
         let get = |name: &str| {
             inputs
