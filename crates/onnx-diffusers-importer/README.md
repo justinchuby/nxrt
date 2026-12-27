@@ -780,3 +780,20 @@ cross-attention and optional scalar or per-head history key gains. It
 replicates partial patch edges and pools rotary phases as in Framepack.
 The last block projects queries only for current frames while retaining
 all history keys and values. The caller manages history between calls.
+
+### MotifVideo
+
+Use `import_motif_video` with `VideoGeometry` and `into_transformer()`.
+Set the optional image token count when the model includes a vision
+projection. Supply FP32 `sample` in [batch, channels, frames, height,
+width] order, `timestep` per batch row and unpadded
+`encoder_hidden_states` in [batch, tokens, features] order. Supply
+`image_embeds` in the same token layout for vision conditioning.
+Read `noise_pred` in sample order.
+
+The profile supports LayerNorm, RMS query/key normalization and 4×
+feed-forward expansion. The dual and single encoder stages can each
+enable extra text attention. These paths exclude vision tokens from
+their keys and values. Decoder blocks restart from the original
+projected patches with the encoded video as context. The caller handles
+latent preparation, scheduling and decoding.
