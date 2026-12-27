@@ -50,8 +50,9 @@ mod video_frame_plan;
 mod video_mask_cleanup;
 mod video_preprocessing;
 pub use video_frame_plan::{
-    Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
-    Sam3VideoMemoryBatch, import_sam3_video_frame_planner,
+    Sam3VideoFrame, Sam3VideoFrameObservation, Sam3VideoFramePlan, Sam3VideoFramePlanner,
+    Sam3VideoFrameState, Sam3VideoMemoryBatch, Sam3VideoPreparedUpdate, Sam3VideoTrackPrediction,
+    import_sam3_video_frame_planner,
 };
 pub use video_preprocessing::import_sam3_video_frame_program;
 mod video_parent;

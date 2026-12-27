@@ -50,6 +50,42 @@ struct AdmissionScore {
     probability: f32,
 }
 
+impl Sam3VideoFrameState {
+    /// Active object and prompt IDs in ascending object order.
+    pub fn active_objects(&self) -> impl ExactSizeIterator<Item = (usize, usize)> + '_ {
+        self.detections
+            .iter()
+            .map(|(&id, score)| (id, score.prompt_id))
+    }
+}
+
+/// Raw selected low-resolution mask and score logit for a continuing object.
+#[derive(Clone, Copy)]
+pub struct Sam3VideoTrackPrediction<'a> {
+    pub object_id: usize,
+    pub mask_logits: &'a [f32],
+    pub score_logit: f32,
+}
+
+/// Inputs from detector filtering and tracker prediction for one frame.
+pub struct Sam3VideoFrameObservation<'a> {
+    pub index: usize,
+    pub reverse: bool,
+    pub streaming: bool,
+    pub mask_shape: [usize; 2],
+    pub detections: &'a [Sam3VideoAssociationDetection<'a>],
+    pub predictions: &'a [Sam3VideoTrackPrediction<'a>],
+}
+
+/// Tensor-independent work for one transaction. The caller owns slot placement
+/// and only publishes `plan.next` if its graph writes all succeed.
+pub struct Sam3VideoPreparedUpdate {
+    pub plan: Sam3VideoFramePlan,
+    pub memory: Sam3VideoMemoryBatch,
+    pub initialization: Vec<(Sam3VideoNewObject, Vec<f32>)>,
+    pub visible: BTreeMap<usize, Vec<f32>>,
+}
+
 pub struct Sam3VideoFrame<'a> {
     pub index: usize,
     pub reverse: bool,
@@ -207,6 +243,72 @@ pub fn import_sam3_video_frame_planner(
 }
 
 impl Sam3VideoFramePlanner {
+    /// Clean propagated masks, resolve committed prompt identities, then prepare
+    /// memory rows, new-object masks and visible output from the same frame plan.
+    pub fn prepare_update(
+        &self,
+        prior: &Sam3VideoFrameState,
+        observation: Sam3VideoFrameObservation<'_>,
+    ) -> Result<Sam3VideoPreparedUpdate> {
+        let pixels = self.association_pixels(observation.mask_shape)?.get();
+        let mut scores = BTreeMap::new();
+        let mut cleaned = Vec::with_capacity(observation.predictions.len());
+        for prediction in observation.predictions {
+            let id = prediction.object_id;
+            let admission = prior.detections.get(&id).with_context(|| {
+                format!(
+                    "prediction for object {id} has no committed track; predict only active objects"
+                )
+            })?;
+            ensure!(
+                scores.insert(id, prediction.score_logit).is_none(),
+                "duplicate prediction for object {id}; provide one selected mask per active track"
+            );
+            ensure!(
+                prediction.mask_logits.len() == pixels
+                    && prediction.mask_logits.iter().all(|value| !value.is_nan()),
+                "propagated mask for object {id} has {} logits; supply {pixels} non-NaN logits on the common raster",
+                prediction.mask_logits.len()
+            );
+            let mut mask = prediction.mask_logits.to_vec();
+            video_mask_cleanup::clean(&mut mask, self.mask_side.get(), self.fill_hole_area);
+            cleaned.push((id, admission.prompt_id, mask));
+        }
+        let tracks = cleaned
+            .iter()
+            .map(|(id, prompt, mask)| Sam3VideoAssociationTrack {
+                object_id: *id,
+                prompt_id: *prompt,
+                mask_logits: mask,
+            })
+            .collect::<Vec<_>>();
+        let plan = self.plan(
+            prior,
+            Sam3VideoFrame {
+                index: observation.index,
+                reverse: observation.reverse,
+                streaming: observation.streaming,
+                mask_shape: observation.mask_shape,
+                detections: observation.detections,
+                tracks: &tracks,
+                tracker_scores: &scores,
+            },
+        )?;
+        let memory = plan.prepare_memory(&tracks, observation.detections)?;
+        let initialization = self.initialization_masks(&plan, observation.detections)?;
+        let visible = self
+            .output_masks(&plan, &tracks, observation.detections)?
+            .into_iter()
+            .map(|(id, mask)| (id, mask.into_owned()))
+            .collect();
+        Ok(Sam3VideoPreparedUpdate {
+            plan,
+            memory,
+            initialization,
+            visible,
+        })
+    }
+
     /// Build the portable mask projection from the tracker raster to source pixels.
     /// Feed `[objects, 1, H, W]` visible logits and Int64 `[height, width]`
     /// from the frame's original size, not the detector's resized input size.
@@ -468,6 +570,61 @@ fn detection_mask_pixel(logit: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sam3_video_prepare_update_rejects_duplicate_active_predictions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"sam3_video","low_res_mask_size":2}"#,
+        )
+        .unwrap();
+        let planner =
+            import_sam3_video_frame_planner(dir.path(), ImportOptions::default()).unwrap();
+        let detections = [Sam3VideoAssociationDetection {
+            prompt_id: 9,
+            score: 0.95,
+            mask_logits: &[1.; 4],
+        }];
+        let admitted = planner
+            .prepare_update(
+                &Default::default(),
+                Sam3VideoFrameObservation {
+                    index: 0,
+                    reverse: false,
+                    streaming: true,
+                    mask_shape: [2, 2],
+                    detections: &detections,
+                    predictions: &[],
+                },
+            )
+            .unwrap();
+        assert!(admitted.plan.next.active_objects().eq([(0, 9)]));
+        let prediction = Sam3VideoTrackPrediction {
+            object_id: 0,
+            mask_logits: &[1.; 4],
+            score_logit: 2.,
+        };
+        let error = planner
+            .prepare_update(
+                &admitted.plan.next,
+                Sam3VideoFrameObservation {
+                    index: 1,
+                    reverse: false,
+                    streaming: true,
+                    mask_shape: [2, 2],
+                    detections: &[],
+                    predictions: &[prediction, prediction],
+                },
+            )
+            .err()
+            .expect("duplicate predictions must not enter association");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate prediction for object 0")
+        );
+    }
 
     #[test]
     fn sam3_video_output_projection_resizes_logits_before_thresholding() {

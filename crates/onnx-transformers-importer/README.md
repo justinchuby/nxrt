@@ -868,6 +868,9 @@ Pass no detector prompts on a tracker-only frame.
 `TrackingFrameRuntime` combines that preparation with the transactional
 frame update. Supply selected histories in track order and use the policy
 callback to filter detections, choose writes, and prepare visible results.
+For SAM3 policy, call `prepare_update` with filtered detections and raw
+selected tracker logits. It derives prompt IDs from committed state and
+returns memory rows, external-mask seeds and visible masks from one plan.
 For one encoded image frame, `run_encoded` executes the portable frame
 preprocessor first and passes the original height and width to the callback.
 Keep a `FrameBankSlots` map in committed metadata to assign distinct slots
