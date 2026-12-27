@@ -51,10 +51,13 @@ impl SharedEpWeightArtifact for SharedRepackedWeight {
     }
 }
 
+type PrepareHook = Box<dyn FnOnce() -> EpResult<()> + Send>;
+
 /// CPU-backed test provider that delegates all kernels to `CpuExecutionProvider`
 /// and exercises `attach_shared_weight_group` + `prepare_shared_static_constants`
 /// to prove zero-duplicate cross-session weight compilation and refcounted drop.
 struct WeightSharingCpuEp {
+    before_prepare: std::sync::Mutex<Option<PrepareHook>>,
     inner: CpuExecutionProvider,
     attach_calls: Arc<AtomicUsize>,
     compile_calls: Arc<AtomicUsize>,
@@ -70,6 +73,7 @@ impl WeightSharingCpuEp {
         let mut inner = CpuExecutionProvider::new().unwrap();
         inner.initialize(&EpConfig::default()).unwrap();
         Arc::new(Self {
+            before_prepare: Default::default(),
             inner,
             attach_calls,
             compile_calls,
@@ -146,6 +150,10 @@ impl ExecutionProvider for WeightSharingCpuEp {
         weight_ids: &[Option<WeightId>],
         session: &SharedWeightSessionGuard,
     ) -> EpResult<Option<Arc<dyn Any + Send + Sync>>> {
+        let before = self.before_prepare.lock().unwrap().take();
+        if let Some(before) = before {
+            before()?;
+        }
         let ns = self.shared_weight_namespace();
         let mut last = None;
         for (constant, wid) in constants.iter().zip(weight_ids.iter()) {
@@ -569,6 +577,63 @@ fn repeated_placement_preferences_credit_only_live_members_of_the_same_group() {
     assert_eq!(builds.load(Ordering::SeqCst), 3);
     assert_eq!(drops.load(Ordering::SeqCst), 3);
     for group in [a, b] {
+        let stats = group.stats();
+        assert_eq!(
+            (
+                stats.active_sessions,
+                stats.unique_weights,
+                stats.ep_weight_artifacts
+            ),
+            (0, 0, 0)
+        );
+    }
+}
+
+#[test]
+fn credited_pack_survives_its_last_producer_until_preparation_or_failure() {
+    for fail in [false, true] {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let group = SharedWeightGroup::anonymous();
+        let provider = || WeightSharingCpuEp::new(Arc::default(), builds.clone(), drops.clone());
+        let builder = |ep: Arc<WeightSharingCpuEp>| {
+            SessionBuilder::new()
+                .model_graph(
+                    make_linear_graph(1, &[1.; 16], None),
+                    Arc::new(WeightStore::new()),
+                )
+                .execution_provider(ep)
+                .weight_sharing_group(&group)
+                .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
+        };
+        let producer = builder(provider()).build().unwrap();
+        let sink = provider();
+        let observed = drops.clone();
+        // Deterministically release the producer after planning, before
+        // the next session asks the provider for the credited artifact.
+        *sink.before_prepare.lock().unwrap() = Some(Box::new(move || {
+            drop(producer);
+            assert_eq!(observed.load(Ordering::SeqCst), 0, "premature retirement");
+            if fail {
+                return Err(EpError::KernelFailed("injected preparation failure".into()));
+            }
+            Ok(())
+        }));
+        let result = builder(sink).build();
+        if fail {
+            let err = result.err().expect("injected failure").to_string();
+            assert!(err.contains("injected preparation failure"), "{err}");
+        } else {
+            let session = result.unwrap();
+            assert_eq!(
+                session.placement_plan().unwrap().ep_summaries[0].shared_weight_bytes_saved,
+                64
+            );
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            drop(session);
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
         let stats = group.stats();
         assert_eq!(
             (

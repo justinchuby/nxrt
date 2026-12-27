@@ -129,8 +129,8 @@ pub use provider::{
 };
 pub use shared_weights::{
     EpArtifactNamespace, SharedEpContextArtifact, SharedEpWeightArtifact, SharedWeightGroup,
-    SharedWeightGroupStats, SharedWeightRecord, SharedWeightRegistration, SharedWeightSessionGuard,
-    WeightId,
+    SharedWeightGroupStats, SharedWeightRecord, SharedWeightRegistration, SharedWeightResidency,
+    SharedWeightSessionGuard, WeightId,
 };
 mod expert_placement;
 pub use expert_placement::{ExpertCachePolicy, ExpertCostEstimate, ExpertPlacementPolicy};

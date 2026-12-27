@@ -313,20 +313,20 @@ type Registry<K, A, P, R> =
 // Pin before waiting. Even if the creator detaches immediately, a waiting
 // sibling can still attach. On failure or unwind the final pin retires an
 // empty slot. No per-key mutex survives the last concurrent miss.
-struct PendingBuild<'a, K: Eq + Hash, A: ?Sized, P, R> {
-    group: &'a SharedWeightGroupInner,
-    key: &'a K,
+struct ArtifactPin<K: Eq + Hash, A: ?Sized, P, R> {
+    group: Arc<SharedWeightGroupInner>,
+    key: K,
     registry: Registry<K, A, P, R>,
 }
 
-impl<K: Eq + Hash, A: ?Sized, P, R> Drop for PendingBuild<'_, K, A, P, R> {
+impl<K: Eq + Hash, A: ?Sized, P, R> Drop for ArtifactPin<K, A, P, R> {
     fn drop(&mut self) {
         let retired = {
             let mut state = self.group.state.lock().unwrap_or_else(|e| e.into_inner());
             let entries = (self.registry)(&mut state);
             let entry = entries
-                .get_mut(self.key)
-                .expect("pending build pins its slot");
+                .get_mut(&self.key)
+                .expect("a pending build or placement pins the slot");
             entry.pending -= 1;
             if entry.pending == 0 {
                 entry.creation = None;
@@ -334,15 +334,47 @@ impl<K: Eq + Hash, A: ?Sized, P, R> Drop for PendingBuild<'_, K, A, P, R> {
             if entry.is_referenced() {
                 return;
             }
-            entries.remove(self.key)
+            entries.remove(&self.key)
         };
         drop(retired);
     }
 }
 
+type WeightPin = ArtifactPin<EpWeightKey, dyn SharedEpWeightArtifact, (), usize>;
+type ContextPin =
+    ArtifactPin<EpContextKey, dyn SharedEpContextArtifact, BTreeSet<String>, BTreeSet<WeightId>>;
+
+/// A consistent placement estimate holds the registry entries it credits.
+/// Pins bridge the gap before the new EP acquires its own membership. They
+/// convey no profile, never wait for compilation and release on build error.
+#[must_use]
+#[derive(Default)]
+pub struct SharedWeightResidency {
+    bytes: HashMap<WeightId, u64>,
+    packs: Vec<WeightPin>,
+    contexts: Vec<ContextPin>,
+}
+
+impl SharedWeightResidency {
+    /// Count each ID once. Padding cannot offset a different initializer.
+    pub fn credit(&self, weights: impl IntoIterator<Item = (WeightId, u64)>) -> u64 {
+        if self.bytes.is_empty() {
+            return 0;
+        }
+        let mut seen = BTreeSet::new();
+        weights
+            .into_iter()
+            .filter_map(|(id, limit)| {
+                let resident = self.bytes.get(&id)?;
+                seen.insert(id).then_some(limit.min(*resident))
+            })
+            .fold(0, u64::saturating_add)
+    }
+}
+
 impl SharedWeightGroupInner {
     fn acquire<K: Eq + Hash + Clone, A: ?Sized, P, R: Default, E>(
-        &self,
+        self: &Arc<Self>,
         key: K,
         registry: Registry<K, A, P, R>,
         build: impl FnOnce() -> std::result::Result<Arc<A>, E>,
@@ -362,14 +394,14 @@ impl SharedWeightGroupInner {
             entry.pending += 1;
             entry.creation.get_or_insert_with(Default::default).clone()
         };
-        let _pin = PendingBuild {
-            group: self,
-            key: &key,
+        let pin = ArtifactPin {
+            group: self.clone(),
+            key,
             registry,
         };
         let _creator = creation.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = registry(&mut state).get_mut(&key).expect("pinned slot");
+        let entry = registry(&mut state).get_mut(&pin.key).expect("pinned slot");
         if let Some(ready) = entry.artifact.clone() {
             attach(entry);
             return Ok((ready, true));
@@ -379,7 +411,7 @@ impl SharedWeightGroupInner {
         let built = build()?;
         let footprint = residency(&built);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = registry(&mut state).get_mut(&key).expect("pinned slot");
+        let entry = registry(&mut state).get_mut(&pin.key).expect("pinned slot");
         entry.residency = footprint;
         attach(entry);
         entry.artifact = Some(built.clone());
@@ -782,52 +814,63 @@ impl SharedWeightGroup {
         namespace: &EpArtifactNamespace,
         candidate_weights: &[WeightId],
     ) -> u64 {
-        self.resident_bytes(
-            namespace,
-            candidate_weights.iter().map(|&id| (id, u64::MAX)),
-        )
+        self.reserve_resident_weights(namespace, &candidate_weights.iter().copied().collect())
+            .bytes
+            .values()
+            .copied()
+            .fold(0, u64::saturating_add)
     }
 
-    /// Count each resident weight once, capped at its modeled bytes.
-    /// Padding in one packed artifact cannot pay for a different weight.
-    /// Repeated IDs must describe the same source initializer.
-    pub fn resident_weight_credit(
+    /// Pin only already-published packs and contexts that cover candidate
+    /// weights. Lookup and pinning share a lock with final member detach.
+    pub fn reserve_resident_weights(
         &self,
         namespace: &EpArtifactNamespace,
-        weights: &[(WeightId, u64)],
-    ) -> u64 {
-        self.resident_bytes(namespace, weights.iter().copied())
-    }
-
-    fn resident_bytes(
-        &self,
-        namespace: &EpArtifactNamespace,
-        candidate_weights: impl Iterator<Item = (WeightId, u64)>,
-    ) -> u64 {
-        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut seen = BTreeSet::new();
-        let mut bytes = 0u64;
-        for (wid, limit) in candidate_weights {
-            if !seen.insert(wid) {
-                continue;
-            }
-            if let Some(ep_entry) = state
-                .ep_weights
-                .get(&(namespace.clone(), wid))
-                .filter(|e| e.artifact.is_some())
+        candidates: &BTreeSet<WeightId>,
+    ) -> SharedWeightResidency {
+        let mut held = SharedWeightResidency::default();
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        for &id in candidates {
+            let key = (namespace.clone(), id);
+            if let Some(entry) = state.ep_weights.get_mut(&key)
+                && entry.artifact.is_some()
             {
-                bytes = bytes.saturating_add(limit.min(ep_entry.residency as u64));
-            } else if let Some(w_entry) = state.weights.get(&wid) {
-                let owned_by_ns_context = state
-                    .ep_contexts
-                    .iter()
-                    .any(|((ns, _), ctx)| ns == namespace && ctx.residency.contains(&wid));
-                if owned_by_ns_context {
-                    bytes = bytes.saturating_add(limit.min(w_entry.byte_len as u64));
-                }
+                held.bytes.insert(id, entry.residency as u64);
+                entry.pending += 1;
+                held.packs.push(ArtifactPin {
+                    group: self.inner.clone(),
+                    key,
+                    registry: |s| &mut s.ep_weights,
+                });
             }
         }
-        bytes
+        // One context pin covers all its weights. Prefer the measured
+        // pack size above if the same weight is present in both forms.
+        let SharedWeightGroupState {
+            weights,
+            ep_contexts,
+            ..
+        } = &mut *state;
+        for (key, entry) in ep_contexts {
+            if &key.0 != namespace || entry.artifact.is_none() {
+                continue;
+            }
+            let before = held.bytes.len();
+            for id in entry.residency.intersection(candidates) {
+                if let Some(weight) = weights.get(id) {
+                    held.bytes.entry(*id).or_insert(weight.byte_len as u64);
+                }
+            }
+            if held.bytes.len() != before {
+                entry.pending += 1;
+                held.contexts.push(ArtifactPin {
+                    group: self.inner.clone(),
+                    key: key.clone(),
+                    registry: |s| &mut s.ep_contexts,
+                });
+            }
+        }
+        held
     }
 
     /// Look up an existing shared EP binary context by `(namespace, context_key)`.
@@ -946,6 +989,55 @@ mod tests {
         fn as_any(&self) -> &dyn Any {
             self
         }
+    }
+
+    #[test]
+    fn placement_holds_only_matching_contexts_without_claiming_a_profile() {
+        let group = SharedWeightGroup::anonymous();
+        let producer = group.attach_session("producer");
+        let ns = EpArtifactNamespace::new("ep", DeviceId::cpu(), "fp32");
+        let ids = [1, 2, 3].map(|n| WeightId::from_digest([n; 32]));
+        for id in ids {
+            producer.register_weight(id, DataType::Float32, vec![8], 32, None);
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        for (key, owned) in [("base", &ids[..2]), ("other", &ids[2..])] {
+            producer
+                .get_or_create_ep_context::<_, EpError>(
+                    &ns,
+                    key,
+                    "first",
+                    owned.iter().copied(),
+                    || {
+                        Ok(Arc::new(DummyEpContext {
+                            id: key.into(),
+                            bytes: 128,
+                            drops: drops.clone(),
+                        }))
+                    },
+                )
+                .unwrap();
+        }
+        let held = group.reserve_resident_weights(&ns, &ids[..2].iter().copied().collect());
+        drop(producer);
+        assert_eq!(group.active_session_count(), 0);
+        assert_eq!(group.stats().ep_shared_contexts, 1);
+        assert!(group.ep_context_profiles(&ns, "base").is_empty());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(held.credit(ids.map(|id| (id, 32))), 64);
+        let receiver = group.attach_session("receiver");
+        let (_, hit) = receiver
+            .get_or_create_ep_context::<_, EpError>(&ns, "base", "second", [], || {
+                unreachable!("credited context retired early")
+            })
+            .unwrap();
+        assert!(hit);
+        drop(held);
+        assert_eq!(group.ep_context_profiles(&ns, "base"), ["second"]);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        drop(receiver);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(group.stats().ep_shared_contexts, 0);
     }
 
     #[test]
@@ -1347,7 +1439,9 @@ mod tests {
             .unwrap();
         assert!(hit);
         assert_eq!(
-            group.resident_weight_credit(&ns, &[(wid, 64), (wid, 64), (adapter_wid, 512)]),
+            group
+                .reserve_resident_weights(&ns, &[wid, adapter_wid].into())
+                .credit([(wid, 64), (wid, 64), (adapter_wid, 512)]),
             64
         );
         assert_eq!(

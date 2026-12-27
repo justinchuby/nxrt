@@ -1363,6 +1363,25 @@ that initializer. For example, a 16 KiB padded pack of an 8 KiB weight
 saves at most 8 KiB in a model that budgets source bytes. A second
 distinct 8 KiB weight still needs its own budget.
 
+A second session can finish planning just as the last producer closes.
+The planner therefore checks and pins published resources under the same
+registry lock. Each candidate gets a stable inventory for scoring, budget
+checks and reporting. An unfinished build contributes no credit.
+
+```text
+producer    prepare pack ────────── drop
+                              │
+builder                    pin ─────────────── release
+                                    │
+consumer                         acquire pack ────────── drop
+```
+
+The pin preserves the registry entry so a consumer can still find it by
+key. It creates no session or profile. The builder releases unselected
+providers after planning and the remaining pins on success or error.
+Standalone estimates release pins before returning the report. Keeping a
+report never keeps an artifact alive.
+
 ### Passing tensor state between sibling sessions
 
 Use [explicit Host feedback](../../crates/nxrt-session/src/state/feedback.rs)
