@@ -1378,38 +1378,7 @@ fn bnns_pool_execute(
 ) -> Result<bool> {
     use std::ffi::c_void;
 
-    const BNNS_DATA_TYPE_FLOAT32: u32 = 0x10020;
-    const BNNS_DATA_LAYOUT_IMAGE_CHW: u32 = 0x30000;
-
-    #[repr(C)]
-    struct BNNSNDArrayDescriptor {
-        flags: u32,
-        layout: u32,
-        size: [usize; 8],
-        stride: [usize; 8],
-        data: *mut c_void,
-        data_type: u32,
-        _pad0: u32,
-        table_data: *mut c_void,
-        table_data_type: u32,
-        data_scale: f32,
-        data_bias: f32,
-        _pad1: u32,
-    }
-
-    #[repr(C)]
-    struct BNNSActivation {
-        function: u32,
-        alpha: f32,
-        beta: f32,
-        iscale: i32,
-        ioffset: i32,
-        ishift: i32,
-        iscale_per_channel: *const i32,
-        ioffset_per_channel: *const i32,
-        ishift_per_channel: *const i32,
-    }
-
+    use crate::kernels::bnns::{BNNSFilter, BNNSFilterParameters, BNNSNDArrayDescriptor, BNNSFilterApply, BNNSFilterDestroy, image::{BNNSActivation, make_nd, BNNS_DATA_LAYOUT_IMAGE_CHW}};
     #[repr(C)]
     struct BNNSLayerParametersPooling {
         i_desc: BNNSNDArrayDescriptor,
@@ -1428,48 +1397,12 @@ fn bnns_pool_execute(
         pad: [usize; 8],
     }
 
-    type BNNSFilter = *mut c_void;
-    #[repr(C)]
-    struct BNNSFilterParameters {
-        _opaque: [u8; 0],
-    }
-
     #[link(name = "Accelerate", kind = "framework")]
     unsafe extern "C" {
         fn BNNSFilterCreateLayerPooling(
             params: *const BNNSLayerParametersPooling,
             filter_params: *const BNNSFilterParameters,
         ) -> BNNSFilter;
-        fn BNNSFilterApply(filter: BNNSFilter, input: *const c_void, output: *mut c_void) -> i32;
-        fn BNNSFilterDestroy(filter: BNNSFilter);
-    }
-
-    fn make_nd(
-        layout: u32,
-        sz: &[usize],
-        st: &[usize],
-        data: *mut c_void,
-    ) -> BNNSNDArrayDescriptor {
-        let mut size = [0usize; 8];
-        let mut stride = [0usize; 8];
-        for (i, (&s, &t)) in sz.iter().zip(st.iter()).enumerate() {
-            size[i] = s;
-            stride[i] = t;
-        }
-        BNNSNDArrayDescriptor {
-            flags: 0,
-            layout,
-            size,
-            stride,
-            data,
-            data_type: BNNS_DATA_TYPE_FLOAT32,
-            _pad0: 0,
-            table_data: std::ptr::null_mut(),
-            table_data_type: 0,
-            data_scale: 0.0,
-            data_bias: 0.0,
-            _pad1: 0,
-        }
     }
 
     // BNNS pooling function constants.
@@ -1515,17 +1448,7 @@ fn bnns_pool_execute(
             std::ptr::null_mut(),
         ),
         bias: make_nd(0, &[0], &[0], std::ptr::null_mut()),
-        activation: BNNSActivation {
-            function: 0,
-            alpha: 0.0,
-            beta: 0.0,
-            iscale: 0,
-            ioffset: 0,
-            ishift: 0,
-            iscale_per_channel: std::ptr::null(),
-            ioffset_per_channel: std::ptr::null(),
-            ishift_per_channel: std::ptr::null(),
-        },
+        activation: BNNSActivation::new(false),
         pooling_function,
         k_width: kw,
         k_height: kh,

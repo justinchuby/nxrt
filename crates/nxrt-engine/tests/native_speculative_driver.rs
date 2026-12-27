@@ -222,3 +222,29 @@ fn adaptive_p_uses_plain_native_sampling_when_speculation_cannot_run_processors(
     assert_eq!(stats.proposed_tokens, 0, "{stats:?}");
     Ok(())
 }
+
+#[test]
+fn speculative_callbacks_publish_each_committed_token_once() -> anyhow::Result<()> {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
+    for limit in [1, 8] {
+        let mut engine = native_engine(&fixture, None)?;
+        let request = with_prompt_lookup(
+            greedy_request(GeneratePrompt::TokenIds(vec![0]), limit),
+            1,
+            4,
+        );
+        let mut events = Vec::new();
+        let mut collect = |token: nxrt_engine::GenerateToken| {
+            events.push(token.token_id);
+            Ok(())
+        };
+        let result = engine.generate_with_callback(request, Some(&mut collect))?;
+        assert_eq!(events, result.token_ids);
+        assert_eq!(events.len(), limit);
+        if limit > 1 {
+            assert!(engine.last_speculative_stats().accepted_tokens > 0);
+        }
+    }
+    Ok(())
+}

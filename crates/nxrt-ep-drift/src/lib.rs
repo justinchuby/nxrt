@@ -14,6 +14,14 @@ use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 use nxrt_memory_api::DeviceAllocator;
 
+// Stitch static shader fragments before format! estimates capacity. Explicit
+// bindings let rustc check placeholders across the entire concatenated source.
+macro_rules! shader_template {
+    ($($binding:ident),*; $($part:expr),+ $(,)?) => {
+        format!(concat!($($part),+), $($binding = $binding),*)
+    };
+}
+
 #[path = "operators/affine_grid.rs"]
 mod affine_grid;
 #[path = "operators/affine_quantization.rs"]

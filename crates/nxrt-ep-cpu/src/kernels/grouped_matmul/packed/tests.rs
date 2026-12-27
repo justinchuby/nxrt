@@ -1888,3 +1888,55 @@ fn packed_grouped_matmul_accepts_uninit_output_and_guards_reversed_strided_input
         .unwrap();
     assert_eq!(bits(shared[..8].to_vec()), bits(expected_rev));
 }
+
+#[test]
+fn slotted_projection_preserves_routes_across_output_bindings() {
+    for format in [Format::Q4K, Format::Q8_0] {
+        let (depth, columns, tokens, slots, selections) = (512, 129, 3, 2, 4);
+        let mut k = kernel(format, [3, columns, depth]);
+        let (width, bytes) = format.block();
+        let x = Owned::f32(
+            &[tokens, slots, depth],
+            &(0..tokens * slots * depth)
+                .map(|i| (i as f32 % 17. - 8.) * 0.125)
+                .collect::<Vec<_>>(),
+        );
+        let w = Owned::u8(
+            &[3 * columns * depth / width * bytes],
+            &(0..3 * columns * depth / width * bytes)
+                .map(|i| (i % 61 + 17) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let routes = Owned::i64(&[tokens, selections], &[0, 1, 0, 1, 2, 0, 2, 0, 1, 2, 1, 2]);
+        let inputs = [x.view(), w.view(), routes.view()];
+        let mut expected = None;
+        for workspace in [false, true] {
+            // Permitting -1 requires staged publication even for valid routes.
+            k.skip_minus_one = workspace;
+            let mut y = Owned::zeros_f32(&[tokens, selections, columns]);
+            let capacity = requirement(&k, &inputs, &y.view_mut()).capacity.minimum() as usize;
+            let mut backing = vec![0u128; capacity.div_ceil(16)];
+            let mut run = || {
+                let lane = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), capacity);
+                k.execute_in_context(
+                    &inputs,
+                    &mut [y.view_mut()],
+                    nxrt_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+                )
+                .unwrap();
+            };
+            run();
+            let actual = bits(y.to_f32());
+            for token in actual.chunks_exact(selections * columns) {
+                let (first, repeated) = token.split_at(slots * columns);
+                assert_eq!(first, repeated);
+                assert_ne!(&first[..columns], &first[columns..]);
+            }
+            if let Some(ref direct) = expected {
+                assert_eq!(direct, &actual);
+            } else {
+                expected = Some(actual);
+            }
+        }
+    }
+}
