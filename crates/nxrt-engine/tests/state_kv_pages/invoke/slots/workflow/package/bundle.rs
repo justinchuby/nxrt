@@ -186,7 +186,7 @@ fn mixed_trajectory_retains_fixed_versions_at_whole_calls() -> anyhow::Result<()
     let feeds = [("x", &x)];
     let base = head.pin()?;
     let reserve = || head.reserve(base.version());
-    assert!(fixed.stage_kv_chunk(reserve()?, &feeds).is_err());
+    assert!(fixed.stage_append_chunk(reserve()?, &feeds).is_err());
     let pending = fixed.stage(reserve()?, &feeds)?.retain(2.try_into()?);
     assert_eq!(pending.cancellation().cancel(), WriteOutcome::Aborted);
     assert!(pending.publish(1.try_into()?).is_err());

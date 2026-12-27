@@ -33,7 +33,7 @@ mod shared_input;
 pub use shared_input::{SharedStateInput, StateMigration, StateOwner};
 mod slots;
 pub use slots::{
-    BoundInvocation, PendingInvocation, PendingKvChunk, SlotBinding, SlotRecovery, SlotResults,
+    BoundInvocation, PendingAppendChunk, PendingInvocation, SlotBinding, SlotRecovery, SlotResults,
     SlotTrajectory, StateSlots,
 };
 mod replacement;

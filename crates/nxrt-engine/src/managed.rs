@@ -8,7 +8,7 @@ use nxrt_metadata::{BranchAccess, SlotInitializer, WorkflowView};
 use nxrt_session::{
     HostTensorAllocator, SessionOutput, Tensor,
     state::{
-        BoundInvocation, ForkPoint, InvocationSession, InvocationType, PendingKvChunk,
+        BoundInvocation, ForkPoint, InvocationSession, InvocationType, PendingAppendChunk,
         SharedStateInput, SlotBinding, SlotTrajectory, StateHandle, StateInputs, StateSlots,
         StateValue, StateVersion, VersionPin, WriteCancellation,
     },
@@ -155,15 +155,15 @@ impl ManagedSnapshot {
     }
 }
 
-/// One provisional KV chunk. Its outputs belong to the full invocation.
+/// One provisional chunk of synchronized appends. Its outputs belong to the full invocation.
 /// Publishing an interior cut returns only a pin on the selected state.
-#[must_use = "publish a nonempty KV prefix or drop to reject the entire chunk"]
-pub struct ManagedKvChunk {
+#[must_use = "publish a nonempty row prefix or drop to reject the entire chunk"]
+pub struct ManagedAppendChunk {
     policy: Arc<BundlePolicy>,
-    staged: PendingKvChunk,
+    staged: PendingAppendChunk,
 }
 
-impl ManagedKvChunk {
+impl ManagedAppendChunk {
     pub fn rows(&self) -> NonZeroUsize {
         self.staged.rows()
     }
@@ -410,19 +410,19 @@ impl ManagedComponents {
     }
 
     /// Select a synchronized row prefix inside one invocation. The caller
-    /// determines row correspondence across all selected KV appends.
-    pub fn stage_kv_chunk<'a>(
+    /// determines row correspondence across all selected appends.
+    pub fn stage_append_chunk<'a>(
         &mut self,
         component: &str,
         state: &ManagedState,
         expected: &StateVersion,
         tensors: impl Into<StateInputs<'a>>,
-    ) -> Result<ManagedKvChunk> {
+    ) -> Result<ManagedAppendChunk> {
         let invocation = self.invocation(component, &state.policy)?;
         let staged = invocation
-            .stage_kv_chunk(state.head.reserve(expected)?, tensors)
-            .with_context(|| format!("staging KV chunk for component {component}"))?;
-        Ok(ManagedKvChunk {
+            .stage_append_chunk(state.head.reserve(expected)?, tensors)
+            .with_context(|| format!("staging append chunk for component {component}"))?;
+        Ok(ManagedAppendChunk {
             policy: state.policy.clone(),
             staged,
         })

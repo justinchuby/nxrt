@@ -153,9 +153,10 @@ impl SlotTrajectory {
             .map_err(|e| rejected(format!("cannot retain another invocation boundary: {e}")))?;
         let mut result = next.evaluate_writer(&self.ticket, &self.tip, tensors.into())?;
         for binding in &next.bindings {
-            let Some(name) = &binding.successor else {
+            let Some(index) = binding.successor else {
                 continue;
             };
+            let name = &next.session.outputs[index].name;
             let (slot, previous) = self
                 .tip
                 .0
