@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 mod bundle;
 mod tensor_control;
 pub use bundle::{BundleAppend, BundleField, BundleOp, BundleSpec, bundle_type};
-pub use tensor_control::{validate_tensor_if_branches, validate_tensor_loop_body};
+pub use tensor_control::{
+    tensor_scan_outputs, validate_tensor_if_branches, validate_tensor_loop_body,
+};
 mod conv;
 mod effects;
 mod visibility;

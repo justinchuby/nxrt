@@ -2527,8 +2527,9 @@ operators, local functions, custom domains and state overloads. Native
 graphs may also import standard `ai.onnx.ml` opsets 1 through 5.
 Those operators cannot consume opaque values. Structural recognition
 of tensor state retains its original domain restrictions. The only
-supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop)
-and [tensor branches](#select-a-state-transition-with-if).
+supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop),
+[sequence scans](#scan-a-sequence-under-one-checkpoint) and
+[tensor branches](#select-a-state-transition-with-if).
 Concrete shapes must agree with all declared symbols.
 
 |Operation|Contract|Standard expansion|
@@ -3757,8 +3758,8 @@ captures and counts both arms against construction limits. Both arms
 must return the same nonempty list of fixed tensor shapes and dtypes.
 Only the selected arm runs. Admission checks both arms for hidden state,
 even when the caller always selects the other one. Keep opaque operations
-outside the branches. Tensor branches and closed loops can nest within
-one another. The ONNX `Scan` operator remains unsupported in this profile.
+outside the branches. Tensor branches, closed loops and sequence scans
+can nest within one another.
 
 The [Native CPU test](../../crates/nxrt-mobius/src/state/tests/conformance/native_if.rs)
 round-trips the graph through ONNX. An invalid index is harmless when
@@ -3780,8 +3781,8 @@ StateRead ─► Loop (latent, stream, order) ─► StateReplace ─► one can
 ```
 
 A branch can capture a tensor used only in a deeper arm. Look up its
-definition through enclosing branches, stopping at the nearest loop.
-A tensor from outside that loop must first enter as a positional carry.
+definition through enclosing branches, stopping at the nearest Loop or Scan.
+A tensor from outside that scope must first enter through a positional input.
 Symbol IDs are local to each graph. Mobius gives definitions and all
 their lexical uses the same new name when attaching a subtree. The
 parent pays for every descendant node and inline constant, including
@@ -3796,6 +3797,56 @@ the original checkpoint intact. Cancelling after staging also discards
 the entire candidate. Retrying on a fresh session reproduces the trace.
 An implicit generator in either arm prevents replayable execution even
 if that arm would be skipped.
+
+### Scan a sequence under one checkpoint
+
+Use standard ONNX `Scan` when the inputs determine the number of steps.
+A stream may deliver different chunk lengths to different sessions. Only
+the final carried tensors need to survive the call. Request a stacked
+output when a reader also needs every intermediate result.
+
+```text
+checkpoint ─► StateRead ─► h₀ ──► step ──► step ──► h₂ ─► StateReplace
+                                  ▲  │      ▲  │
+frames [D,T]       forward        x₀ │      x₁ │
+order  [T,D]       reverse        p₁ │      p₀ │
+                                     ▼         ▼
+stacked output [T,D]                 y₀        y₁
+```
+
+```rust,ignore
+use nxrt_mobius::builder::ScanAxis::{Forward, Reverse};
+let fields = checkpoint.read(&mut op)?;
+let step = op.tensor_scan(
+    &[&fields[0]],
+    &[(&frames, Forward(-1)), (&order, Reverse(0))],
+    &[Forward(0)],
+    body,
+)?;
+let updated = checkpoint.replace(&mut op, &[("hidden", &step.carried[0])])?;
+root.bundle_output("updated", &updated)?;
+root.output("rows", &step.scans[0])?;
+```
+
+The body takes the current carries followed by one slice per input.
+Return the next carries followed by one row per requested output.
+An empty output-axis list requests final carries only. With no carries,
+the body maps each slice independently. Each axis addresses the full
+tensor. Output reversal changes row order only. Input reversal applies
+within the supplied chunk, so callers splitting a reversed stream must
+supply its chunks in execution order.
+
+The native profile requires the same declared iteration extent on every
+sequence. It can be symbolic. Per-step tensors have fixed shapes and each
+carry preserves dtype and shape. At zero steps the initial carries pass
+through unchanged and the stacked tensors have a zero iteration extent.
+A single-trip specialization requires exactly one step at dispatch.
+
+The [Native CPU test](../../crates/nxrt-mobius/src/state/tests/conformance/native_scan.rs)
+round-trips through ONNX and compares a three-step call with chunks of
+lengths one, zero and two across sessions. A failing final gather and
+cancellation after staging both leave the initial state available for
+retry. No intermediate step acquires publication rights.
 
 ### Cancel and replay a graph loop
 

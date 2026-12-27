@@ -11,6 +11,7 @@ mod denoising;
 mod frontier;
 mod native_if;
 mod native_loop;
+mod native_scan;
 mod positions;
 mod readers;
 mod rng_loop;

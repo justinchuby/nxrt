@@ -6,6 +6,7 @@ mod kv_state;
 mod tensor_if;
 mod tensor_loop;
 pub use kv_state::KvState;
+pub use nxrt_ir::scan::ScanAxis;
 pub use tensor_loop::LoopOutputs;
 
 use crate::{

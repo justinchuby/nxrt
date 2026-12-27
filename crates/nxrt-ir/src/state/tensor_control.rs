@@ -1,6 +1,8 @@
-//! Only the outer graph owns state effects. Loop takes positional tensors.
+//! Only the outer graph owns state effects. Loop and Scan take positional tensors.
 //! If captures immutable tensors by name. Neither can capture a state handle.
 use super::*;
+mod scan;
+pub use scan::tensor_scan_outputs;
 
 fn fail(detail: impl std::fmt::Display) -> String {
     format!(
@@ -50,7 +52,7 @@ pub(super) fn preflight(root: &Graph, depth: usize) -> Result<(), String> {
                 .try_node(*id)
                 .filter(|n| n.is_default_domain() && key.index.is_none());
             match (owner.map(|n| n.op_type.as_str()), key.name.as_str()) {
-                (Some("Loop"), "body") | (Some("If"), "then_branch" | "else_branch") => {}
+                (Some("Loop" | "Scan"), "body") | (Some("If"), "then_branch" | "else_branch") => {}
                 _ => return Err(fail(format!("unsupported subgraph {key} of {id:?}"))),
             }
             todo.push((body, depth + 1));
@@ -396,6 +398,8 @@ pub(super) fn check_node(g: &Graph, id: NodeId, node: &Node) -> Result<(), Strin
             .subgraph(id, &"body".into())
             .ok_or_else(|| fail(format!("{id:?} needs an indexed body")))?;
         check_loop(g, node, body).map_err(|e| format!("{id:?} {e}"))?;
+    } else if node.is_default_domain() && node.op_type == "Scan" {
+        scan::check(g, id, node).map_err(|e| format!("{id:?} Scan: {e}"))?;
     } else if node.is_default_domain() && node.op_type == "If" {
         check_if(g, id, node).map_err(|e| format!("{id:?} {e}"))?;
     } else if node.attributes.values().any(graph_attribute)
