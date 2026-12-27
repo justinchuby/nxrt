@@ -1,0 +1,112 @@
+use super::{
+    ExternalMaskFrame, ExternalMaskFrameInitializer, FrameBankRuntime, FrameHistory,
+    FrameMemoryEncoder, FramePropagation, FramePropagationInput, InitializedExternalMaskBatch,
+    PlannedFrameMemory, PropagatedFrame,
+};
+use anyhow::{Context, Result};
+
+/// Inputs for one track's prediction. Every track reads the same pinned version.
+pub struct FramePredictionRequest<'a> {
+    pub history: FrameHistory<'a>,
+    pub input: FramePropagationInput<'a>,
+}
+
+/// Policy-final memory inputs for one prediction retained by the caller.
+pub struct PropagatedFrameUpdate {
+    pub prediction_index: usize,
+    pub slot: usize,
+    pub mask_logits: nxrt_session::Tensor,
+    pub object_score_logits: nxrt_session::Tensor,
+}
+
+/// Decisions for one frame. Omitted predictions do not write memory.
+pub struct FrameUpdatePlan<'a, M> {
+    pub propagated: Vec<PropagatedFrameUpdate>,
+    pub external_masks: &'a [ExternalMaskFrame<'a>],
+    pub metadata: M,
+}
+
+pub struct FrameUpdateResult<M> {
+    /// Raw predictions in request order, returned only after commit.
+    pub propagated: Vec<PropagatedFrame>,
+    pub initialized: InitializedExternalMaskBatch<M>,
+}
+
+/// Execute a frame against one committed history, with caller-owned mask policy.
+pub struct FrameUpdateRuntime {
+    propagation: FramePropagation,
+    memory: FrameMemoryEncoder,
+    initialization: ExternalMaskFrameInitializer,
+}
+
+impl FrameUpdateRuntime {
+    pub fn new(
+        propagation: FramePropagation,
+        memory: FrameMemoryEncoder,
+        initialization: ExternalMaskFrameInitializer,
+    ) -> Self {
+        Self {
+            propagation,
+            memory,
+            initialization,
+        }
+    }
+
+    /// Predict from a common snapshot, apply policy, then publish all memory and
+    /// metadata together. Failed prediction, planning, or encoding commits nothing.
+    pub fn update<'a, M>(
+        &mut self,
+        bank: &mut FrameBankRuntime<M>,
+        requests: Vec<FramePredictionRequest<'_>>,
+        plan: impl FnOnce(&M, &[PropagatedFrame]) -> Result<FrameUpdatePlan<'a, M>>,
+    ) -> Result<FrameUpdateResult<M>> {
+        let prior = bank.pin()?;
+        let mut propagated = Vec::with_capacity(requests.len());
+        let mut raw_features = Vec::with_capacity(requests.len());
+        for (index, request) in requests.into_iter().enumerate() {
+            raw_features.push(request.input.vision_features);
+            propagated.push(
+                self.propagation
+                    .predict(bank, &prior, request.history, request.input)
+                    .with_context(|| {
+                        format!("predict continuing track at request index {index}")
+                    })?,
+            );
+        }
+        let plan = plan(prior.get().metadata(), &propagated)
+            .context("plan the frame update from its committed history and predictions")?;
+        let entries = plan
+            .propagated
+            .iter()
+            .map(|update| {
+                let index = update.prediction_index;
+                let prediction = propagated.get(index).with_context(|| {
+                    format!(
+                        "frame-bank slot {} references prediction {index}, but only {} predictions were made; use indices from this frame's request order",
+                        update.slot,
+                        propagated.len()
+                    )
+                })?;
+                Ok(PlannedFrameMemory {
+                    slot: update.slot,
+                    raw_vision_features: raw_features[index],
+                    mask_logits: &update.mask_logits,
+                    object_score_logits: &update.object_score_logits,
+                    pointer: &prediction.object_pointer,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let initialized = self.initialization.commit_planned_batch(
+            bank,
+            &prior,
+            &mut self.memory,
+            &entries,
+            plan.external_masks,
+            plan.metadata,
+        )?;
+        Ok(FrameUpdateResult {
+            propagated,
+            initialized,
+        })
+    }
+}
