@@ -219,6 +219,8 @@ pub(super) enum HostOrtValueStorage {
     },
     /// Original immutable bytes, including their actual map/grant/policy.
     Retained(nxrt_ir::TensorBytes),
+    /// Immutable, caller-owned Host payload retained until upload completion.
+    Upload(crate::HostOutputBytes),
     Staging(super::device::HostStaging),
     Device(super::device::DeviceBuffer),
     BoundDeviceOutput(std::rc::Rc<super::device::DeviceBuffer>),
@@ -254,6 +256,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Strings(_) => ptr::null(),
             HostOrtValueStorage::Borrowed { ptr, .. } => (*ptr).cast_const(),
             HostOrtValueStorage::Retained(bytes) => bytes.as_ptr().cast(),
+            HostOrtValueStorage::Upload(bytes) => bytes.as_ptr().cast(),
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token.cast_const(),
             HostOrtValueStorage::BoundDeviceOutput(buffer)
@@ -274,6 +277,7 @@ impl HostOrtValue {
             // refusing. The accessor turns this into an error status rather
             // than reporting success with a null pointer.
             HostOrtValueStorage::Retained(_)
+            | HostOrtValueStorage::Upload(_)
             | HostOrtValueStorage::Resident(_)
             | HostOrtValueStorage::ExternalDevice { .. } => ptr::null_mut(),
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
@@ -295,6 +299,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Strings(data) => data.iter().map(Vec::len).sum(),
             HostOrtValueStorage::Borrowed { len, .. } => *len,
             HostOrtValueStorage::Retained(bytes) => bytes.len(),
+            HostOrtValueStorage::Upload(bytes) => bytes.len(),
             HostOrtValueStorage::Staging(bytes) => bytes.len(),
             HostOrtValueStorage::Device(buffer) => buffer.len,
             HostOrtValueStorage::BoundDeviceOutput(buffer)

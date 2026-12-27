@@ -50,11 +50,11 @@ Delivery order and acceptance gates
    and ZIP loading offline, chat and non-language workflows, isolated requests,
    streaming and cancellation. Leave adaptive compression deferred.
 
-The initial native profile covers bounded FP32 append and attention. Its
-schema, [Mobius authoring](MOBIUS_MODELING.md#authoring-native-kv), shared
-plan, [raw invocation](#named-invocation-without-a-manifest), CPU page dispatch
-and tensor lowering are available. Managed packages and migration of
-existing tensor model families are separate delivery steps.
+Start with [Mobius authoring](MOBIUS_MODELING.md#authoring-native-kv),
+[raw invocation](#named-invocation-without-a-manifest) or
+[managed packages](#opening-a-managed-package). The
+[workload checks](../validation/state-kv/README.md#state-workload-checks)
+map each use case to runnable tests and describe what they establish.
 
 ## Fixed tensor bundles
 
@@ -2025,7 +2025,7 @@ use nxrt_session::state::ResidentTransferLimits;
 
 let saved = head.pin()?.host_checkpoint(&host, 20)?;
 // Later, after settling the failed submission and opening a compatible plan.
-let limits = ResidentTransferLimits { host_staging: 16, device_inputs: 20 };
+let limits = ResidentTransferLimits { host_staging: 0, device_inputs: 20 };
 let repair = replacement_plan.stage_repair(&head, &saved, limits)?;
 repair.install(&head)?;
 assert_eq!(&head.version()?, saved.version());
@@ -2041,10 +2041,37 @@ funding. [Fixture tests](../../crates/nxrt-session/src/state/feedback/resident/t
 check the actual destination address and the live Host charges in each case.
 
 Repair needs a matching spec and concrete profile. Only the destination
-runtime receives transfers. Staging checks the current lineage and epoch.
+runtime receives transfers. It reads directly from the immutable Host pin,
+so the 20-byte upload needs no temporary Host payload. The Device input
+limit still covers all 20 bytes. Staging checks the current lineage and epoch.
 Installation also checks that the representation seen when staging began
 is still current. Concurrent replacement, a new commit or revocation
 discards a late repair. Existing pins retain their original backing.
+
+The transfer owns a clone of the source pin for the duration of each
+synchronous upload. It exposes a read-only pointer. Success releases the
+clone immediately. If the Device cannot prove completion, quarantine
+retains the destination and the **whole pinned Host bundle** for the
+process lifetime. This keeps every byte accessible to the pending reader
+without granting write access. The caller can retry from its existing pin
+on a fresh runtime. Borrowed seeds passed to `start` still need a staging
+copy because their owners may disappear when the call returns.
+
+**Recovering captured execution.** The logical version survives repair.
+The captured calls still name buffers on the failed runtime. Discard the
+old cycle, supply the pending ordinary inputs again and call
+[`prepare_cycle`](#reuse-fixed-device-addresses-across-committed-steps)
+on the repaired head with fresh output allocations. When supported, the
+new cycle captures each direction on first use. The failed ticket stays
+aborted even when a new attempt commits the step.
+
+The [replay test](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
+loses the fence on step three, restores step two, then checks both the
+ordinary output and state after step five. The default test uses two
+C fixtures. To use a real CUDA destination, set `NXRT_CUDA_PLUGIN_PATH`
+to a trusted matching plugin with graph capture and run
+`cargo test --locked -p nxrt-session --lib cuda_recaptures_after_lost_replay -- --ignored`.
+The source failure is always injected.
 
 ### Require a checkpoint before publication
 
@@ -2110,7 +2137,7 @@ Host takeover shares the immutable checkpoint without reading the source
 device. Validate the exact version, spec, fixed extents and shared symbols
 among feedback inputs. Ordinary feeds and invocation-specific guards
 remain checks on the next run. Returning to a device requires a compatible
-concrete profile and explicit staging and upload budgets.
+concrete profile and a budget for the complete Device input payload.
 
 Each successful move keeps the lineage and epoch. All clones of the old
 handle become revoked. Pass the returned handle to every future writer.
@@ -2150,7 +2177,7 @@ let committed = parent.reserve(point.parent())?.promote(&point, &selected)?;
 ```
 
 Only the final promotion writes the parent. The upload checks the bound
-spec, concrete dimensions, staging space and destination budget. Reserve
+spec, concrete dimensions and destination budget. Reserve
 the parent after uploading to keep its writer available during the copy.
 If another writer advanced it, discard the uploaded candidate. Promotion
 also rejects a snapshot from a different child.
@@ -2290,7 +2317,9 @@ let next = ready.publish()?;
 The plan pins the checkpoint through staging. A stale epoch or another
 lineage fails before any transfer. Every slot comes from the same cut,
 including unchanged slots that could otherwise share a Device allocation.
-No command goes to the source runtime. Keep the checkpoint until success
+Upload unchanged slots directly from the pin. Only slots that need a new
+layout count toward the peak Host staging budget. No command goes to the
+source runtime. Keep the checkpoint until success
 to retry after a failed upload, lost fence or cancellation.
 
 [The C fixture](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)

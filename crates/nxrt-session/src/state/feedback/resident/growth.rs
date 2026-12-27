@@ -143,8 +143,10 @@ impl ResidentFeedbackSession {
                 .checked_add(download)
                 .ok_or_else(overflow)?;
             cost.upload_bytes = cost.upload_bytes.checked_add(upload).ok_or_else(overflow)?;
-            // Every bridge reads into the destination-sized upload range.
-            cost.peak_staging_bytes = cost.peak_staging_bytes.max(upload);
+            // Unchanged checkpoint slots already own their upload bytes.
+            if changes[i].is_some() || checkpoint.is_none() {
+                cost.peak_staging_bytes = cost.peak_staging_bytes.max(upload);
+            }
         }
         Ok(ResidentGrowth {
             target: self,
@@ -183,20 +185,22 @@ impl<'a> ResidentGrowth<'a> {
         for (i, (value, change)) in base.values.iter().zip(self.changes).enumerate() {
             self.ticket.ensure_active()?;
             let input = target.layout.slots[i].0.input;
-            let saved = self
-                .checkpoint
-                .as_ref()
-                .map(|pin| pin.get().values[i].try_as_host_bytes())
-                .transpose()?;
-            let transfer = match (change, saved) {
-                (None, Some(bytes)) => target.plan.upload_input(input, bytes, None),
+            let transfer = match (change, self.checkpoint.as_ref()) {
+                (None, Some(pin)) => {
+                    target
+                        .plan
+                        .upload_retained_input(input, pin.retained_slot(i), None)
+                }
                 (None, None) => target
                     .stream()
                     .import_resident(source, value, host_staging_limit),
                 (Some(fill), saved) => {
                     let seed = fill.seed().try_as_host_bytes()?;
                     let (initial, data) = match saved {
-                        Some(bytes) => (None, PrefixSource::Borrowed(bytes)),
+                        Some(pin) => (
+                            None,
+                            PrefixSource::Borrowed(pin.get().values[i].try_as_host_bytes()?),
+                        ),
                         None if fill.copied_bytes() == 0 => (None, PrefixSource::Borrowed(&[])),
                         None => (
                             Some((source, value)),

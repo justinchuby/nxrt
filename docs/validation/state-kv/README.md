@@ -236,6 +236,35 @@ operators. In particular the Metal run uses ordinary tensor expansion. An
 upstream proposal would still need independent backend review and a concrete
 case where bindings and existing operators cannot express the required result.
 
+## State workload checks
+
+Run the [state architecture](../../architecture/STATE_OPERATORS.md)
+checks from the repository root with Native CPU and local plugin fixtures.
+Each row covers a small workload from [#4186](https://github.com/justinchuby/nxrt/issues/4186).
+
+```sh
+bazelisk test --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  //:nxrt-executor-test //:nxrt-session-test //:nxrt-mobius-test \
+  //:nxrt-engine-test-state_kv_pages //:nxrt-engine-test-ace_music_v1_flash_e2e
+```
+
+|Workload|What the test checks|Limit of the evidence|
+|---|---|---|
+|Classifier|[Stateless admission](../../../crates/nxrt-executor/src/selected/tests/stateless.rs) allocates nothing. A [stateful classifier](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/collections.rs) returns ordinary collections alongside feedback.|The allocation check covers state admission and inventory visits only.|
+|Diffusion|A [solver loop](../../../crates/nxrt-mobius/src/state/tests/conformance/native_loop.rs) restores history and draws. An [untaken branch](../../../crates/nxrt-mobius/src/state/tests/conformance/native_if.rs) skips an invalid gather and consumes no randomness.|The loop can use tensor lowering. Fixed Device storage is tested separately.|
+|Music generation|[ACE fixtures](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs) resume and fork codes and compare windowed rendering with serial output.|Synthetic graphs exercise workflow semantics.|
+|Streaming audio|[Window tests](../../../crates/nxrt-mobius/src/state/tests/conformance.rs) check chunk boundaries and flush. [Filter chains](../../../crates/nxrt-mobius/src/state/tests/conformance/stream/chain.rs) advance both histories at the accepted cut.|No real-time latency bound.|
+|Sensors|[Borrowed frames](../../../crates/nxrt-session/src/state/feedback/tests/sensors.rs) can be reused before publication. Late and cancelled updates leave independent streams intact.|Synchronous Host loans only.|
+|Recommendation|[Indexed reads](../../../crates/nxrt-session/src/state/publication/tests/indexed.rs) combine shared weights with pinned row corrections under a buffer budget.|Demand paging of expert weights needs separate evidence.|
+|Transformer|[Projected decode](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs) checks traffic at 32K. [Forks](../../../crates/nxrt-engine/tests/state_kv_pages/batch/agents.rs) exercise tail copies, rewind and eviction.|Host counters exclude device-private allocations.|
+|Multi-model pipelines|[Mixed workflows](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs) hand off committed values under budget. [Device tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs) cover sharing, explicit copies and recovery after lost replay.|The default Device tests simulate transfers and completion.|
+
+For interoperability, [the two-step comparison](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/portable.rs)
+checks managed slots against explicit tensor feedback. Both paths use NXRT.
+For a second implementation see the [independent ONNX checks](onnx-feedback.md).
+Run [CUDA recovery](../../architecture/STATE_OPERATORS.md#repair-a-lost-device-runtime-from-host)
+separately to check recapture on hardware.
+
 ## Acceptance record for Mobius and functional state
 
 These local runs use the same host as the probe. Counts are per run.
