@@ -22,6 +22,8 @@ use std::sync::Arc;
 pub enum NoiseInput {
     /// Explicit FP32 NCHW latents before scheduler scaling.
     Supplied,
+    /// Supplied noise and a clean, scaled NCHW source_latent in scheduler space.
+    Edit { strength: f64 },
     /// A request-local UINT32[6] Philox stream. One normal draw covers the batch.
     Philox,
 }
@@ -261,7 +263,11 @@ fn assemble(
         (spatial, latent.to_vec(), None)
     };
     let assets = with_assets.then(|| i.tokenizers(&o)).transpose()?;
-    let schedule = i.schedule(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
+    let mut schedule = i.schedule(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
+    let edit = match o.noise {
+        NoiseInput::Edit { strength } => Some(schedule.start_from_source(strength)?),
+        _ => None,
+    };
     let evaluations = schedule.rows.len();
     let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);
     let denoiser = if let Some(grid) = geometry {
@@ -435,7 +441,7 @@ fn assemble(
         [("next_state", "updated")],
     ));
     workflow = match o.noise {
-        NoiseInput::Supplied => {
+        NoiseInput::Supplied | NoiseInput::Edit { .. } => {
             workflow.application_input("noise", "noise", contract("float32", &latent)?)
         }
         NoiseInput::Philox => {
@@ -457,6 +463,33 @@ fn assemble(
                 ))
         }
     };
+    if let Some(gains) = edit {
+        let mut g = GraphBuilder::new(limits);
+        let dims = || latent.iter().copied().map(Into::into).collect();
+        let source = g.input("source", f, dims())?;
+        let noise = g.input("noise", f, dims())?;
+        let mut op = g.ops();
+        let mut scale = |x: &_, v: f32| {
+            let k = op.constant(&TensorData::from_raw(f, vec![], v.to_le_bytes().to_vec()))?;
+            op.mul(x, &k)
+        };
+        let x = scale(&source, gains[0])?;
+        let z = scale(&noise, gains[1])?;
+        let mixed = op.add(&x, &z)?;
+        g.output("mixed", &mixed)?;
+        stages.push(Stage::policy("add_noise", g.finish()?));
+        workflow = workflow
+            .application_input(
+                "source_latent",
+                "source_latent",
+                contract("float32", &latent)?,
+            )
+            .step(invoke(
+                "add_noise",
+                [("source", "source_latent"), ("noise", "noise")],
+                [("mixed", if flow { "noised" } else { "initial" })],
+            ));
+    }
     if let Some(graph) = initial {
         ensure!(
             schedule.initial_noise_sigma == 1.,
@@ -466,10 +499,10 @@ fn assemble(
         stages.push(Stage::policy("unpack", spatial.unpack(limits)?));
         workflow = workflow.step(invoke(
             "pack",
-            [("latent", "noise")],
+            [("latent", if edit.is_some() { "noised" } else { "noise" })],
             [("tokens", "initial")],
         ));
-    } else {
+    } else if edit.is_none() {
         stages.push(transform(
             "initialize",
             limits,
