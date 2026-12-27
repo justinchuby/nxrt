@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ep_api::attention_window::AttentionWindow;
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef,
-    state::{BoundKvRows, KvHistory, KvRowCounts, KvRowInputs, KvRowRegion, KvScore},
+    state::{BoundKvRows, KvHistory, KvRowCounts, KvRowInputs, KvRowMask, KvRowRegion, KvScore},
     static_shape,
 };
 use nxrt_kv::{LayerKv, LayerTensorConfig};
@@ -52,6 +52,13 @@ pub(super) enum Refresh {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum MaskStage {
+    Repeated,
+    Padding,
+    Rows { align_in_graph: bool },
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Operand {
     Lengths {
         index: usize,
@@ -71,8 +78,7 @@ pub(super) enum Operand {
         shared: bool,
     },
     Mask {
-        align_in_graph: bool,
-        repeated: bool,
+        stage: MaskStage,
         rows: usize,
         index: usize,
         heads: usize,
@@ -188,8 +194,7 @@ impl Staged {
                 }
             }
             Operand::Mask {
-                align_in_graph,
-                repeated,
+                stage,
                 index,
                 heads,
                 rows: mask_rows,
@@ -197,11 +202,29 @@ impl Staged {
             } => {
                 let row_bytes = bytes.len() / rows.len();
                 for ((dst, row), range) in bytes.chunks_exact_mut(row_bytes).zip(rows).zip(ranges) {
-                    if repeated {
-                        fill_repeated(dst, heads, mask_rows, row.queries()[base + index].score)?;
-                        continue;
-                    }
                     let mut query = row.queries()[base + index];
+                    let align_in_graph = match stage {
+                        MaskStage::Repeated => {
+                            fill_repeated(dst, heads, mask_rows, query.score)?;
+                            continue;
+                        }
+                        MaskStage::Padding => {
+                            // Stage only the original holes. Applying the first query's
+                            // chronological bounds here would hide keys from later rows.
+                            let KvScore::Indices {
+                                visible: Some((shape @ [1, _, 1, _], data)),
+                                ..
+                            } = query.score
+                            else {
+                                anyhow::bail!(
+                                    "expected one Boolean validity row per head, rebuild the paged reader for these query axes"
+                                );
+                            };
+                            query.score = KvScore::Mask(KvRowMask::Boolean(shape, data));
+                            true
+                        }
+                        MaskStage::Rows { align_in_graph } => align_in_graph,
+                    };
                     if align_in_graph {
                         query.options.visibility = Default::default();
                         query.valid_keys = range.end;
@@ -970,13 +993,19 @@ fn reader_graph(
                 vec![batch, heads, policy.width, layer.key_width],
             )
         });
+        let mut padding = None;
         let mask = match policy.score {
             ScorePort::Lengths | ScorePort::Shared { .. } => None,
             ScorePort::Rows(dtype, heads) | ScorePort::Repeated(dtype, heads) => {
                 let repeated = matches!(policy.score, ScorePort::Repeated(..));
                 ports.stages.push(Operand::Mask {
-                    align_in_graph: policy.align_in_graph,
-                    repeated,
+                    stage: if repeated {
+                        MaskStage::Repeated
+                    } else {
+                        MaskStage::Rows {
+                            align_in_graph: policy.align_in_graph,
+                        }
+                    },
                     rows: policy.mask_rows,
                     index: i,
                     heads,
@@ -993,7 +1022,21 @@ fn reader_graph(
                     ],
                 ))
             }
-            ScorePort::Bounds(kind) => {
+            ScorePort::Bounds(kind, padding_heads) => {
+                if let Some(h) = padding_heads {
+                    ports.stages.push(Operand::Mask {
+                        stage: MaskStage::Padding,
+                        rows: 1,
+                        index: i,
+                        heads: h,
+                        shared: shared_mask,
+                    });
+                    padding = Some(input(
+                        port_name("padding", i),
+                        DataType::Bool,
+                        vec![batch, h, 1, time],
+                    ));
+                }
                 ports.stages.push(Operand::Bounds {
                     kind,
                     index: i,
@@ -1021,14 +1064,27 @@ fn reader_graph(
                 ))
             }
         };
-        readers.push((q, mask, policy));
+        readers.push((q, mask, policy, padding));
     }
     // Preserve ordinary ONNX Attention semantics on every provider.
     // A short vector without Expand would hide all subsequent keys.
-    for (_, mask, policy) in &mut readers {
-        if let ScorePort::Bounds(kind) = policy.score {
+    for (_, mask, policy, padding) in &mut readers {
+        if let ScorePort::Bounds(kind, heads) = policy.score {
             let bounds = mask.context("missing paged score bounds, rebuild the replica reader")?;
-            *mask = Some(kind.visibility(&mut g, bounds, batch, policy.width, time));
+            let visible = kind.visibility(&mut g, bounds, batch, policy.width, time);
+            *mask = Some(if let Some(h) = heads {
+                let result =
+                    g.create_value(DataType::Bool, static_shape([batch, h, policy.width, time]));
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "And",
+                    vec![Some(visible), *padding],
+                    vec![result],
+                ));
+                result
+            } else {
+                visible
+            });
         } else if let ScorePort::Repeated(dtype, heads) = policy.score {
             let target = g.create_value(DataType::Int64, static_shape([1]));
             g.set_initializer(
@@ -1090,7 +1146,7 @@ fn reader_graph(
             g.insert_node(transpose);
             out
         });
-    for (i, (&(q, mask, policy), source)) in readers
+    for (i, (&(q, mask, policy, _), source)) in readers
         .iter()
         .zip(region.reader_length_sources())
         .enumerate()

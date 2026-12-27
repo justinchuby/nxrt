@@ -68,7 +68,7 @@ fn private_broadcasts_read_only_the_original_score_row() -> anyhow::Result<()> {
             );
             assert_eq!(region.reader_options().count(), 2);
             for reader in region.reader_options() {
-                assert!(reader.shared_score_rows);
+                assert_eq!(reader.score_rows, nxrt_ir::state::KvScoreRows::Shared);
                 let kind = if dtype == DataType::Float32 {
                     KvScoreKind::Additive {
                         shared_heads: true,

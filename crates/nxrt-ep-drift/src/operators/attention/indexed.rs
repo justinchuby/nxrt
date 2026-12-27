@@ -26,6 +26,8 @@ pub(super) struct Pages {
     pub size: i32,
     pub columns: i32,
     pub mask_storage: MaskStorage,
+    // Signed [B,H,Q,1 or 2] exclusive ends or half-open intervals.
+    pub bounds: Option<[i32; 4]>,
 }
 
 /// Physical mask operand of an indexed call, when present.
@@ -33,8 +35,6 @@ pub(super) struct Pages {
 pub(super) enum MaskStorage {
     Bias,
     Packed,
-    RowEnds,
-    Intervals,
 }
 
 impl MaskStorage {
@@ -42,7 +42,6 @@ impl MaskStorage {
         match self {
             Self::Bias => DataType::Float32,
             Self::Packed => DataType::Bool,
-            Self::RowEnds | Self::Intervals => DataType::Int32,
         }
     }
 }
@@ -271,27 +270,25 @@ fn bound_column(g: &Graph, id: ValueId, index: i32) -> Option<(ValueId, NodeId)>
         .then_some((bounds, n.id()))
 }
 
+fn mask_node<'a>(g: &'a Graph, id: ValueId, op: &str, version: u64) -> Option<&'a Node> {
+    let n = g.node(g.value(id).producer()?);
+    (n.is_default_domain()
+        && n.op_type == op
+        && g.effective_opset(n)? >= version
+        && n.overload.is_empty()
+        && n.attributes.is_empty()
+        && !n.has_runtime_artifact()
+        && n.outputs() == [Some(id)]
+        && !g.outputs().contains(&id)
+        && !g.value(id).is_graph_input()
+        && !g.is_initializer(id))
+    .then_some(n)
+}
+
 /// Prove k < end or start <= k < end over the complete key axis.
 /// Both forms bind a single signed operand, with one or two words per row.
-fn row_bounds(
-    g: &Graph,
-    mask: ValueId,
-    scores: [usize; 4],
-) -> Option<(ValueId, MaskStorage, Vec<NodeId>)> {
-    let producer = |id, op: &str, version| {
-        let n = g.node(g.value(id).producer()?);
-        (n.is_default_domain()
-            && n.op_type == op
-            && g.effective_opset(n)? >= version
-            && n.overload.is_empty()
-            && n.attributes.is_empty()
-            && !n.has_runtime_artifact()
-            && n.outputs() == [Some(id)]
-            && !g.outputs().contains(&id)
-            && !g.value(id).is_graph_input()
-            && !g.is_initializer(id))
-        .then_some(n)
-    };
+fn row_bounds(g: &Graph, mask: ValueId, scores: [usize; 4]) -> Option<(ValueId, Vec<NodeId>)> {
+    let producer = |id, op: &str, version| mask_node(g, id, op, version);
     let mut nodes = Vec::new();
     let (lower, upper) = if let Some(and) = producer(mask, "And", 7) {
         let &[Some(a), Some(b)] = and.inputs() else {
@@ -323,7 +320,7 @@ fn row_bounds(
         return None;
     }
     nodes.push(less.id());
-    let (source, storage) = if let Some(lower) = lower {
+    let source = if let Some(lower) = lower {
         let ge = producer(lower, "GreaterOrEqual", 12)?;
         let &[Some(k), Some(starts)] = ge.inputs() else {
             return None;
@@ -351,9 +348,9 @@ fn row_bounds(
             return None;
         }
         nodes.extend([ge.id(), start_node, end_node]);
-        (bounds, MaskStorage::Intervals)
+        bounds
     } else {
-        (ends, MaskStorage::RowEnds)
+        ends
     };
     let literal = |id| {
         if !g.is_constant_initializer(id) {
@@ -394,7 +391,55 @@ fn row_bounds(
             nodes.push(range.id());
         }
     }
-    Some((source, storage, nodes))
+    Some((source, nodes))
+}
+
+struct BoundedMask {
+    bounds: ValueId,
+    padding: Option<ValueId>,
+    nodes: Vec<NodeId>,
+}
+
+// Factor a query-invariant key row out of an exact conjunction. Padding
+// and bounds may independently broadcast batch and head axes.
+fn bounded_mask(g: &Graph, mask: ValueId, scores: [usize; 4]) -> Option<BoundedMask> {
+    if let Some((bounds, nodes)) = row_bounds(g, mask, scores) {
+        return Some(BoundedMask {
+            bounds,
+            padding: None,
+            nodes,
+        });
+    }
+    let and = mask_node(g, mask, "And", 7)?;
+    let &[Some(a), Some(b)] = and.inputs() else {
+        return None;
+    };
+    for (grid, padding) in [(a, b), (b, a)] {
+        if g.uses(grid).len() != 1 || g.value(grid).tensor_dtype() != Some(DataType::Bool) {
+            continue;
+        }
+        let Some((bounds, mut nodes)) = row_bounds(g, grid, scores) else {
+            continue;
+        };
+        let dims = shape(g, padding, DataType::Bool)?;
+        let grid_shape = as_static_shape(g.value(grid).tensor_shape()?)?;
+        let output = as_static_shape(g.value(mask).tensor_shape()?)?;
+        if dims.len() != 4
+            || dims[2] != 1
+            || dims[3] != scores[3]
+            || nxrt_ir::broadcast_shapes(&dims, &grid_shape).ok()? != output
+            || nxrt_ir::broadcast_shapes(&output, &scores).ok()? != scores
+        {
+            return None;
+        }
+        nodes.push(and.id());
+        return Some(BoundedMask {
+            bounds,
+            padding: Some(padding),
+            nodes,
+        });
+    }
+    None
 }
 
 struct Candidate {
@@ -407,7 +452,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     if n.op_type != "Attention" || !n.overload.is_empty() || n.has_runtime_artifact() {
         return None;
     }
-    let spec = AttentionSpec::parse(n, g.effective_opset(n)?)?;
+    let mut spec = AttentionSpec::parse(n, g.effective_opset(n)?)?;
     let &[Some(q), Some(k), Some(v), ..] = n.inputs() else {
         return None;
     };
@@ -433,33 +478,35 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     let mut mask_projection = None;
     let mut inputs = vec![query, k.logical, v.logical];
     let mut mask_storage = MaskStorage::Bias;
+    let mut limits = None;
     if let Some(&Some(mask)) = n.inputs().get(3) {
         let dtype = g.value(mask).tensor_dtype()?;
         if !matches!(dtype, DataType::Float32 | DataType::Bool) {
             return None;
         }
-        let mask = if dtype == DataType::Bool
-            && let Some((source, storage, nodes)) = row_bounds(g, mask, scores)
+        let operand = if dtype == DataType::Bool
+            && let Some(proof) = bounded_mask(g, mask, scores)
         {
-            mask_storage = storage;
-            mask_projection = Some((mask, nodes));
-            source
+            mask_projection = Some((mask, proof.nodes));
+            limits = Some((proof.bounds, shape(g, proof.bounds, DataType::Int32)?));
+            proof.padding
+        } else if let Some((source, id)) = mask_broadcast(g, mask, dtype, scores) {
+            mask_projection = Some((mask, vec![id]));
+            Some(source)
         } else {
+            Some(mask)
+        };
+        spec.mask_present = operand.is_some();
+        if let Some(source) = operand {
             if dtype == DataType::Bool {
                 mask_storage = MaskStorage::Packed;
             }
-            if let Some((source, id)) = mask_broadcast(g, mask, dtype, scores) {
-                mask_projection = Some((mask, vec![id]));
-                source
-            } else {
-                mask
-            }
-        };
-        inputs.push(shape(g, mask, mask_storage.dtype())?);
-        ports.push(mask);
+            inputs.push(shape(g, source, dtype)?);
+            ports.push(source);
+        }
     }
-    // Geometry consumes ONNX positions. The fused kernel binds the
-    // present operands only, in shader order Q,K,V,[mask],[lengths],table.
+    // Geometry consumes ONNX positions. The kernel binds Q,K,V,
+    // [mask],[bounds],[lengths],table. Bounds never occupy the mask slot.
     if spec.external_cache {
         let lengths = n.inputs()[6]?;
         inputs.resize(6, Vec::new());
@@ -481,10 +528,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         return None;
     }
     let (mut geometry, mask) = (attention.geometry, attention.mask);
-    if mask_projection.is_some()
-        && matches!(mask_storage, MaskStorage::Bias | MaskStorage::Packed)
-        && inputs[3].last() == Some(&1)
-    {
+    if mask_projection.is_some() && limits.is_none() && inputs[3].last() == Some(&1) {
         // The scalar-mask flag selects key zero only. B/H/Q still index the operand.
         geometry[11] = 1;
     }
@@ -494,9 +538,18 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         size: k.physical[1] as i32,
         columns: table[1] as i32,
         mask_storage,
+        bounds: match &limits {
+            Some((_, shape)) => Some(checked_dims(shape)?.try_into().ok()?),
+            None => None,
+        },
     };
     if spec.external_cache {
         inputs.drain(3 + usize::from(spec.mask_present)..6);
+    }
+    if let Some((source, shape)) = limits {
+        let slot = 3 + usize::from(spec.mask_present);
+        inputs.insert(slot, shape);
+        ports.insert(slot, source);
     }
     inputs[1] = k.physical;
     inputs[2] = v.physical;
@@ -1171,7 +1224,7 @@ mod tests {
                 rewrite(&mut g);
                 let node = g.node(g.value(g.outputs()[0]).producer().unwrap());
                 let plan = Plan::resolve(&g, node).unwrap();
-                assert_eq!(plan.pages.mask_storage == MaskStorage::RowEnds, case == 0);
+                assert_eq!(plan.pages.bounds.is_some_and(|d| d[3] == 1), case == 0);
                 assert_eq!(g.num_nodes() == 1, case == 0);
                 if case != 0 {
                     assert_eq!(node.inputs()[3], Some(mask));
@@ -1228,7 +1281,7 @@ mod tests {
                 rewrite(&mut g);
                 let node = g.node(g.value(g.outputs()[0]).producer().unwrap());
                 let plan = Plan::resolve(&g, node).unwrap();
-                assert_eq!(plan.pages.mask_storage == MaskStorage::Intervals, case == 0);
+                assert_eq!(plan.pages.bounds.is_some_and(|d| d[3] == 2), case == 0);
                 assert_eq!(g.num_nodes() == 1, case == 0);
                 if case != 0 {
                     assert_eq!(node.inputs()[3], Some(mask));
@@ -1237,12 +1290,73 @@ mod tests {
         }
     }
 
+    fn add_padding(g: &mut Graph, rows: usize, width: usize, reverse: bool) -> (ValueId, ValueId) {
+        let att = g.value(g.outputs()[0]).producer().unwrap();
+        let grid = g.node(att).inputs()[3].unwrap();
+        let padding = g.create_value(DataType::Bool, static_shape([1, 2, rows, width]));
+        g.add_input(padding);
+        let out = g.create_value(
+            DataType::Bool,
+            g.value(grid).tensor_shape().unwrap().to_vec(),
+        );
+        let mut inputs = vec![Some(grid), Some(padding)];
+        if reverse {
+            inputs.reverse();
+        }
+        g.insert_node(Node::new(NodeId(0), "And", inputs, vec![out]));
+        g.replace_input(att, 3, Some(out));
+        (grid, out)
+    }
+
+    #[test]
+    fn indexed_bounds_factor_only_private_broadcast_padding() {
+        for interval in [false, true] {
+            for case in 0..6 {
+                let mut g = with_bounds(16, 3, false, interval);
+                let (grid, out) = add_padding(
+                    &mut g,
+                    if case == 2 { 3 } else { 1 },
+                    if case == 3 { 1 } else { 48 },
+                    case == 1,
+                );
+                if case == 4 {
+                    g.add_output(grid);
+                }
+                if case == 5 {
+                    g.add_output(out);
+                }
+                rewrite(&mut g);
+                let node = g.node(g.value(g.outputs()[0]).producer().unwrap());
+                let p = Plan::resolve(&g, node).unwrap();
+                assert_eq!(p.pages.bounds.is_some(), case <= 1);
+                assert_eq!(g.num_nodes() == 1, case <= 1);
+                if case <= 1 {
+                    assert_eq!(p.mask, Some([1, 2, 1, 48]));
+                    assert_eq!(p.inputs[4], [2, 2, 3, 1 + usize::from(interval)]);
+                } else {
+                    assert_eq!(node.inputs()[3], Some(out));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_broadcast_padding_skips_an_oversized_combined_grid() {
+        let mut g = with_bounds(65536, 4096, false, true);
+        add_padding(&mut g, 1, 3 * 65536, true);
+        Fuse { subgroup: true }
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+        g.validate().unwrap();
+        assert_eq!(g.num_nodes(), 1);
+        let p = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+        assert_eq!(p.inputs[3], [1, 2, 1, 3 * 65536]);
+        assert_eq!(p.inputs[4], [2, 2, 4096, 2]);
+    }
+
     #[test]
     fn streaming_row_bounds_never_require_an_addressable_visibility_grid() {
-        for (interval, storage, columns) in [
-            (false, MaskStorage::RowEnds, 1),
-            (true, MaskStorage::Intervals, 2),
-        ] {
+        for (interval, columns) in [(false, 1), (true, 2)] {
             let mut g = with_bounds(65536, 4096, false, interval);
             Fuse { subgroup: true }
                 .run(&mut g, &PassContext::new())
@@ -1250,7 +1364,7 @@ mod tests {
             g.validate().unwrap();
             assert_eq!(g.num_nodes(), 1);
             let p = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
-            assert!(p.pages.mask_storage == storage);
+            assert_eq!(p.pages.bounds, Some([2, 2, 4096, columns as i32]));
             assert_eq!(p.inputs[3], [2, 2, 4096, columns]);
         }
     }
@@ -1269,13 +1383,9 @@ mod tests {
             g.validate().unwrap();
             assert_eq!(g.num_nodes(), 1);
             let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
-            assert!(
-                plan.pages.mask_storage
-                    == if interval {
-                        MaskStorage::Intervals
-                    } else {
-                        MaskStorage::RowEnds
-                    }
+            assert_eq!(
+                plan.pages.bounds,
+                Some([2, 2, 3, if interval { 2 } else { 1 }])
             );
             let kernel = plan.prepare(backend.clone())?;
             let q = [0f32; 48];
@@ -1570,6 +1680,7 @@ mod tests {
             size: 2,
             columns: 3,
             mask_storage: MaskStorage::Bias,
+            bounds: None,
         };
         let indices = [0, 1, 2, 0, 0, 1];
         assert_eq!(

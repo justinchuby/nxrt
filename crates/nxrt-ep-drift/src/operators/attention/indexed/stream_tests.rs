@@ -80,6 +80,7 @@ fn compare<const D: usize, const V: usize>(
             size: 16,
             columns: columns as i32,
             mask_storage: MaskStorage::Packed,
+            bounds: None,
         },
         external_cache: true,
     };
@@ -322,6 +323,7 @@ fn metal_bias_and_unmasked_rows_skip_zero_weight_values() -> Result<()> {
                 size: 512,
                 columns: 1,
                 mask_storage: MaskStorage::Bias,
+                bounds: None,
             },
             external_cache: live,
         };

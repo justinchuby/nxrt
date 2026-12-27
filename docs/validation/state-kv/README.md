@@ -433,12 +433,21 @@ eight read the last eight keys. One pair of INT32 bounds per query
 costs 144 bytes for the batch. The fixture checks the exact binding
 budget, rejects one byte less and compares both heads against the
 expected averages (1 and 3 for the first value component).
+
+With distinct holes on two heads, the same case binds 65,536 bytes of
+padding and 144 bytes of bounds per call. Explicit per-query Boolean
+rows would take 1,179,648 bytes. The first head averages 1 and 9 across
+the two chunks. The second sees an empty first chunk and only the final
+key in the last chunk, returning 0 and 17. Swapping just the padding
+swaps those answers and writes zero KV pages on the second call.
 These counts describe input payloads. They exclude Q, page tables, KV
 updates, device padding and temporary buffers on unfused paths.
 
 The [indexed tests](../../../crates/nxrt-ep-drift/src/operators/attention/indexed.rs)
 reject changed comparisons, ramps and interval columns, preserve graph outputs and
 verify a streaming plan whose logical grid exceeds the tensor limit.
+The combined-mask test verifies both orders of the conjunction and
+retains the original mask for observed grids or varying query rows.
 The Metal case rebinds signed bounds across two heads and two lanes,
 with 48 and 768 keys to exercise both score paths.
 

@@ -2852,10 +2852,11 @@ the original predicate for the whole group so no second mask is staged.
 Drift uses the causal shader for an explicit zero right extent. Positive
 right extents without causality still require another implementation.
 
-For an unpadded group that still needs the predicate, the replica uploads
+For a group that still needs the predicate, the replica can upload
 one exclusive end per query as INT32 [B,1,U,1]. A single trailing query
-needs only the ordinary live length. Explicit holes combined with
-lookahead can still require per-query Boolean rows.
+needs only the ordinary live length to enforce the prefix. With holes,
+an independent padding row can broadcast over all queries. Explicit
+per-query holes still use Boolean rows.
 
 ```text
 observed version → max(P, q + 1) → clip and rebase to projected pages → ends
@@ -4378,6 +4379,30 @@ The indexed Drift kernels read the two columns directly when the
 comparisons and gathers are private and exact. The streaming kernel
 iterates only over the intersection with the reader's own window.
 Providers executing the standard ONNX expressions may build the grid.
+
+#### Shared key validity with query-dependent bounds
+
+The IR reports the strongest broadcast it can prove in
+`KvReaderOptions.score_rows`. `KvScoreRows::Shared` covers the entire
+operand. `SharedVisibility` means only the Boolean key validity is
+independent of the query. `PerQuery` makes no sharing promise. A symbolic
+query axis can change on the next invocation, even if it is currently one.
+
+For grouped prefix and same-chunk readers with shared validity, stage
+the projected holes once per stored head. Do not intersect the padding
+row with the first query's window. Later queries may need different keys.
+
+```text
+ends or intervals [B,1,U,1 or 2] ─► key comparisons ─┐
+padding           [B,H or 1,1,K] ────────────────────┴─ And → Attention
+```
+
+This replaces B×H×U×K Boolean bytes with B×H×K bytes plus 4 or 8
+bytes per query per batch member. Use separate operands only when the
+page size and query count guarantee that the input payload cannot grow.
+Keep per-head padding separate when packing queries from multiple readers.
+Drift packs the Boolean input into bits and reads the signed bounds
+independently. The fused kernels never write the combined grid.
 
 Readers in the same graph can share a Boolean mask or FP32 additive bias
 when they consume the same score edge of the same KV version. A matching

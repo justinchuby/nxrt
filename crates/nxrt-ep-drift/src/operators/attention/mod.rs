@@ -428,6 +428,7 @@ impl AttentionSpec {
                 },
                 key_prefix.unwrap_or_else(|| key_layout.into()),
                 mask_limit.clone(),
+                None,
             )?;
             let probability = if metal_subgroup
                 && queries > 1
@@ -895,7 +896,7 @@ impl Kernel for AttentionKernel {
                 && !view.is_absent())
             .then_some(view)
         };
-        let mut sources = Vec::with_capacity(6);
+        let mut sources = Vec::with_capacity(self.inputs.len());
         let bind_float = |index| {
             let view = input(index)
                 .filter(|view| view.dtype == DataType::Float32)
@@ -921,13 +922,6 @@ impl Kernel for AttentionKernel {
             }
             match mask.dtype {
                 DataType::Float32 => sources.push(bind_float(3)?),
-                DataType::Int32 if self.pages.is_some() => {
-                    let pointer = mask.data_ptr::<i32>();
-                    if pointer.is_null() || !pointer.is_aligned() {
-                        return Err(invalid());
-                    }
-                    sources.push(pointer.cast());
-                }
                 DataType::Bool => {
                     let pointer = mask.data_ptr::<u8>();
                     if pointer.is_null() {
@@ -953,6 +947,15 @@ impl Kernel for AttentionKernel {
                 _ => return Err(invalid()),
             }
         }
+        if self.pages.is_some_and(|p| p.bounds.is_some()) {
+            let bounds = input(sources.len()).filter(|v| v.dtype == DataType::Int32).ok_or_else(|| EpError::KernelFailed(
+                "Drift indexed Attention needs dense INT32 row bounds matching the compiled batch, head and query axes".into()))?;
+            let pointer = bounds.data_ptr::<i32>();
+            if pointer.is_null() || !pointer.is_aligned() {
+                return Err(invalid());
+            }
+            sources.push(pointer.cast());
+        }
         if self.has_past {
             for index in 4..6 {
                 if self.past > 0 {
@@ -969,7 +972,7 @@ impl Kernel for AttentionKernel {
             // Indexed graphs omit empty ONNX slots. The table follows
             // lengths in the backend graph built by compile_with_pages.
             let port = if self.pages.is_some() {
-                3 + usize::from(self.mask)
+                sources.len()
             } else {
                 6
             };
@@ -996,7 +999,7 @@ impl Kernel for AttentionKernel {
         }
         let normalized;
         if let Some(pages) = self.pages {
-            let table = input(3 + usize::from(self.mask) + usize::from(self.external_cache))
+            let table = input(sources.len())
                 .filter(|view| view.dtype == DataType::Int32)
                 .ok_or_else(invalid)?;
             // Gather must reject invalid indices even for fully masked blocks.
