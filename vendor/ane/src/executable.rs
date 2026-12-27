@@ -3,8 +3,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use objc2_foundation::NSQualityOfService;
-
 use crate::ir::MilProgram;
 use crate::{
     BoundExecution, CompilationReport, Error, ExecutionDescriptor, LoadedProgram, Procedure,
@@ -29,13 +27,13 @@ impl Executable {
     pub fn compile(
         functions: &[Program],
         graph_states: &HashMap<Tensor, StateData>,
-        qos: NSQualityOfService,
+        descriptor: &crate::CompilationDescriptor,
     ) -> Result<Vec<Self>, Error> {
         let operations: Arc<[String]> = functions.iter().flat_map(Program::operations).collect();
         let mil = MilProgram::new(functions)?;
         let mil_bytes = mil.text.len() + mil.weights.len();
         let outputs = mil.outputs.clone();
-        let program = Arc::new(LoadedProgram::new(mil, qos).map_err(|source| {
+        let program = Arc::new(LoadedProgram::new(mil, descriptor).map_err(|source| {
             Error::Compilation {
                 operations: operations
                     .iter()

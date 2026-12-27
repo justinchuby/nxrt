@@ -6,6 +6,14 @@ use crate::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(
+        "no cached ANE model for this program on this host. Warm the exact graph and weights with require_cached_model disabled"
+    )]
+    CacheMiss,
+    #[error(
+        "loading the cached ANE model failed. Retry with require_cached_model disabled to allow recompilation. Cause: {0}"
+    )]
+    CacheLoad(#[source] AneError),
     #[error("ANE program ({operations}) failed: {source}")]
     Compilation {
         operations: String,

@@ -60,6 +60,7 @@ pub unsafe extern "C" fn nxrt_get_semantic_state_api(
 #[derive(Default)]
 pub struct AneExecutionProvider {
     allow_fp16_compute: bool,
+    require_cached_model: bool,
 }
 
 fn error(message: impl std::fmt::Display) -> EpError {
@@ -98,16 +99,21 @@ impl ExecutionProvider for AneExecutionProvider {
         DeviceId::cpu()
     }
     fn plugin_session_option_keys(&self) -> &'static [&'static str] {
-        &["allow_fp16_compute"]
+        &["allow_fp16_compute", "require_cached_model"]
     }
     fn initialize(&mut self, config: &EpConfig) -> Result<()> {
-        self.allow_fp16_compute = match config.options.get("allow_fp16_compute").map(String::as_str)
-        {
-            None | Some("0") => false,
-            Some("1") => true,
-            _ => return Err(error("set ep.ane.allow_fp16_compute to 0 or 1")),
+        let flag = |key: &str| match config.options.get(key).map(String::as_str) {
+            None | Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            Some(value) => Err(error(format!("set ep.ane.{key} to 0 or 1, got {value:?}"))),
         };
-        probe()
+        let settings = Self {
+            allow_fp16_compute: flag("allow_fp16_compute")?,
+            require_cached_model: flag("require_cached_model")?,
+        };
+        probe()?;
+        *self = settings;
+        Ok(())
     }
     fn shutdown(&mut self) -> Result<()> {
         Ok(())
@@ -157,7 +163,12 @@ impl ExecutionProvider for AneExecutionProvider {
         probe()?;
         let g = &*current_opset(g)?;
         let (plan, dtype) = self.partition_plan(g, weights, true)?;
-        Ok(Some(Box::new(compile(g, &plan, dtype)?)))
+        Ok(Some(Box::new(compile(
+            g,
+            &plan,
+            dtype,
+            self.require_cached_model,
+        )?)))
     }
     fn allocate(&self, _: usize, _: usize) -> Result<DeviceBuffer> {
         Err(error(HOST_ONLY))
@@ -200,6 +211,7 @@ impl AneExecutionProvider {
             g,
             &specialize::plan(g)?,
             DataType::Float32,
+            self.require_cached_model,
         )?))
     }
 }
@@ -212,7 +224,12 @@ fn current_opset(g: &Graph) -> Result<std::borrow::Cow<'_, Graph>> {
         .map_err(|e| error(e.to_string()))
 }
 
-fn compile(g: &Graph, plan: &lower::Plan, dtype: DataType) -> Result<Partition> {
+fn compile(
+    g: &Graph,
+    plan: &lower::Plan,
+    dtype: DataType,
+    require_cached_model: bool,
+) -> Result<Partition> {
     let surface_dtype = if dtype == DataType::Float32 {
         ane::DataType::Float32
     } else {
@@ -220,12 +237,22 @@ fn compile(g: &Graph, plan: &lower::Plan, dtype: DataType) -> Result<Partition> 
     };
     let descriptor = ane::CompilationDescriptor {
         output_types: Some(vec![surface_dtype; plan.outputs.len()]),
+        require_cached_model,
         ..Default::default()
     };
-    let program = plan.graph.compile(&plan.outputs, &[], Some(&descriptor)).map_err(|e| {
+    let program = plan
+        .graph
+        .compile(&plan.outputs, &[], Some(&descriptor))
+        .map_err(|e| {
+            let hint = if require_cached_model {
+                "warm this partition with ep.ane.require_cached_model=0 on the same host"
+            } else {
+                "verify ANE access and supported shapes"
+            };
             error(format!(
-                "compiling {} nodes for {} outputs failed: {e}; verify ANE access and supported shapes",
-                g.num_nodes(), plan.outputs.len()
+                "preparing {} nodes for {} outputs failed. {e}. {hint}",
+                g.num_nodes(),
+                plan.outputs.len()
             ))
         })?;
     bind_partition(g, plan, dtype, program, InputStorage::Dedicated)

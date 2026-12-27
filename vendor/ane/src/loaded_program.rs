@@ -24,33 +24,40 @@ unsafe impl Send for LoadedProgram {}
 unsafe impl Sync for LoadedProgram {}
 
 impl LoadedProgram {
-    pub fn new(mil: MilProgram, qos: NSQualityOfService) -> Result<Self, Error> {
+    pub fn new(mil: MilProgram, descriptor: &crate::CompilationDescriptor) -> Result<Self, Error> {
         let _lifecycle = MODEL_LIFECYCLE.lock().map_err(|_| Error::Synchronization)?;
         let (program, model) =
-            objc2::rc::autoreleasepool(|_| catch_native(|| Self::load(mil, qos)))??;
+            objc2::rc::autoreleasepool(|_| catch_native(|| Self::load(mil, descriptor)))??;
         Ok(Self {
             program,
             model,
             client: ANEClient::shared()?,
-            qos,
+            qos: descriptor.quality_of_service,
             dispatch: Mutex::new(()),
         })
     }
     fn load(
         mil: MilProgram,
-        qos: NSQualityOfService,
+        descriptor: &crate::CompilationDescriptor,
     ) -> Result<(Retained<ANEInMemoryModel>, Retained<ANEModel>), Error> {
+        let qos = descriptor.quality_of_service;
         let text = NSData::from_vec(mil.text.into_bytes());
         let weights = NSData::from_vec(mil.weights);
         let program = ANEInMemoryModel::new(&*ANEInMemoryModelDescriptor::new(&text, &weights)?)?;
+        if program.is_compiled() {
+            match program.load(qos) {
+                Ok(()) => {
+                    let model = program.model()?;
+                    return Ok((program, model));
+                }
+                Err(e) if descriptor.require_cached_model => return Err(Error::CacheLoad(e)),
+                Err(_) => program.purge_compiled_model(),
+            }
+        } else if descriptor.require_cached_model {
+            return Err(Error::CacheMiss);
+        }
         let directory = std::env::temp_dir().join(program.identifier()?);
         let loaded: Result<(), Error> = (|| {
-            if program.is_compiled() {
-                if program.load(qos).is_ok() {
-                    return Ok(());
-                }
-                program.purge_compiled_model();
-            }
             stage(
                 &directory,
                 &[("model.mil", &text), ("weights/weight.bin", &weights)],
