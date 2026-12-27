@@ -1,12 +1,16 @@
 //! Compiled QNN binaries are immutable inputs to session preparation.
 //! Each private kernel pins the exact context that supplied its graph.
 
+use std::fmt::Write;
 use std::sync::Arc;
 
-use nxrt_ep_api::{EpContext, ExecutionProvider};
+use nxrt_ep_api::{
+    EpContext, ExecutionProvider, SharedEpContextArtifact, SharedWeightSessionGuard,
+};
 use nxrt_ir::{Graph, Node};
+use sha2::{Digest, Sha256};
 
-use super::QnnExecutionProvider;
+use super::{QnnContextBinding, QnnExecutionProvider};
 use crate::error::{QnnError, Result};
 use crate::kernel::QnnCompiledGraphKernel;
 use crate::runtime::{ContextGraphMetadata, QnnRuntime};
@@ -61,6 +65,33 @@ pub(super) fn validate_context_target(runtime: &QnnRuntime, ctx: &EpContext) -> 
     Ok(())
 }
 
+/// Separate from the mutable context used to compile fresh partitions.
+struct ReplayBinary {
+    key: String,
+    encoded_bytes: usize,
+    context: Arc<QnnSharedContext>,
+    kernels: crate::kernel::ReplayKernels,
+}
+
+impl SharedEpContextArtifact for ReplayBinary {
+    fn context_id(&self) -> &str {
+        &self.key
+    }
+
+    fn byte_size(&self) -> usize {
+        // Logical artifact size. QNN does not report physical residency here.
+        self.encoded_bytes
+    }
+
+    fn profile_count(&self) -> usize {
+        self.context.graph_names().len()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 impl QnnExecutionProvider {
     pub(super) fn serialize_context(
         &self,
@@ -79,14 +110,28 @@ impl QnnExecutionProvider {
 
     // Each restored binary has its own graph namespace and lifetime. Neither a
     // failed build nor another session can switch a live kernel to a new binary.
-    pub(super) fn bind_binary(&self, graph: &Graph, ctx: &EpContext) -> Result<Vec<Node>> {
-        let existing = self
-            .identity
-            .context
-            .lock()
-            .expect("QNN context mutex poisoned")
-            .active()
-            .map(|shared| Arc::clone(shared.runtime()));
+    pub(super) fn bind_binary(
+        &self,
+        graph: &Graph,
+        ctx: &EpContext,
+        session: Option<&SharedWeightSessionGuard>,
+    ) -> Result<Vec<Node>> {
+        let existing = {
+            let binding = self
+                .identity
+                .context
+                .lock()
+                .expect("QNN context mutex poisoned");
+            if let Some(session) = session
+                && !matches!(&*binding, QnnContextBinding::Grouped { guard, .. } if guard.group().ptr_eq(session.group()))
+            {
+                return Err(QnnError::SharedContext {
+                    resource: session.group().group_id().into(),
+                    reason: "session and provider have different owners; attach the provider to this exact weight group before binding".into(),
+                });
+            }
+            binding.active().map(|shared| Arc::clone(shared.runtime()))
+        };
         let runtime = match existing {
             Some(runtime) => runtime,
             None => QnnRuntime::new(self.identity.config.clone())?,
@@ -139,16 +184,18 @@ impl QnnExecutionProvider {
             validate_boundary(&runtime, graph, node, info)?;
             plans.push((node, info));
         }
-        let shared = QnnSharedContext::from_binary(runtime, &ctx.data)?;
+        // Validate every caller's declaration even on a cache hit. Only
+        // explicitly targeted, immutable binaries can enter a sharing group.
+        let session = session.filter(|_| {
+            metadata.supports_shared_replay
+                && !ctx.device_fingerprint.is_empty()
+                && !ctx.ep_version.is_empty()
+        });
+        let binary = self.open_binary(runtime, &ctx.data, session)?;
         plans
             .into_iter()
             .map(|(node, info)| {
-                let kernel = QnnCompiledGraphKernel::new(
-                    Arc::clone(&shared),
-                    info.name.clone(),
-                    info.inputs.clone(),
-                    info.outputs.clone(),
-                )?;
+                let kernel = binary.kernels.bind(&binary.context, info)?;
                 Ok(self.identity.executable_node(
                     node.inputs().to_vec(),
                     node.output_values().collect(),
@@ -156,6 +203,45 @@ impl QnnExecutionProvider {
                 ))
             })
             .collect()
+    }
+    fn open_binary(
+        &self,
+        runtime: Arc<QnnRuntime>,
+        data: &[u8],
+        session: Option<&SharedWeightSessionGuard>,
+    ) -> Result<Arc<ReplayBinary>> {
+        let open = |key| -> Result<_> {
+            Ok(Arc::new(ReplayBinary {
+                key,
+                encoded_bytes: data.len(),
+                context: QnnSharedContext::from_binary(runtime.clone(), data)?,
+                kernels: Default::default(),
+            }))
+        };
+        let Some(session) = session else {
+            return open(String::new());
+        };
+        let mut key = String::from("qnn-binary:");
+        for byte in Sha256::digest(data) {
+            let _ = write!(&mut key, "{byte:02x}");
+        }
+        let (shared, _) = session.get_or_create_ep_context(
+            &self.shared_weight_namespace(),
+            &key,
+            session.label(),
+            std::iter::empty(),
+            || -> Result<Arc<dyn SharedEpContextArtifact>> { Ok(open(key.clone())?) },
+        )?;
+        let artifact: Arc<dyn std::any::Any + Send + Sync> = shared;
+        artifact
+            .downcast::<ReplayBinary>()
+            .ok()
+            .filter(|cached| cached.key == key && Arc::ptr_eq(cached.context.runtime(), &runtime))
+            .ok_or_else(|| QnnError::SharedContext {
+                resource: key,
+                reason: "binary belongs to a different QNN runtime; use a separate weight group"
+                    .into(),
+            })
     }
 }
 

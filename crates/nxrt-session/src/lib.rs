@@ -2758,7 +2758,12 @@ impl InferenceSession {
             let eps: [(nxrt_ep_api::EpId, &dyn nxrt_ep_api::ExecutionProvider); 1] =
                 [(nxrt_ep_api::EpId(0), ep.as_ref())];
             let mut span = trace_span("session.epcontext_restore", "session");
-            nxrt_executor::bind_ep_context_nodes(&mut graph, model_dir, &eps)?;
+            nxrt_executor::bind_ep_context_nodes(
+                &mut graph,
+                model_dir,
+                &eps,
+                shared_weights.as_deref(),
+            )?;
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()

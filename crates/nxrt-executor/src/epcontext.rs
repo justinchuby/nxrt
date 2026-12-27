@@ -70,10 +70,11 @@ pub fn bind_ep_context_nodes(
     graph: &mut Graph,
     model_dir: &Path,
     eps: &[(EpId, &dyn ExecutionProvider)],
+    session: Option<&nxrt_ep_api::SharedWeightSessionGuard>,
 ) -> Result<()> {
     let mut groups = Vec::new();
     dispatch_contexts(graph, model_dir, eps, |ep, ctx| {
-        let nodes = ep.bind_context(graph, ctx)?;
+        let nodes = ep.bind_context(graph, ctx, session)?;
         if nodes.len() != ctx.covered_nodes.len() {
             return Err(PreparationError::Internal(format!(
                 "{} returned {} executable nodes for {} EPContext occurrences; bind each occurrence exactly once",

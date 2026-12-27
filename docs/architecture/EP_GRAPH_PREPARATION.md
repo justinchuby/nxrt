@@ -364,7 +364,7 @@ can bind different binaries with identical graph names through one provider.
 
 ```text
 EPContext occurrences -> resolve and group by source and bytes
-                      -> EP.bind_context(graph, context)
+                      -> EP.bind_context(graph, context, session_guard?)
                       -> one private node per occurrence
                       -> normal preparation and kernel dispatch
 ```
@@ -383,6 +383,20 @@ Provider validation outputs stay internal. Each executable holds the
 restored context until its last use. The vendor still checks device support.
 This path requires a matching compiled artifact. Automatic replanning on
 a cache miss requires a separately available source graph.
+
+A session can opt into replay sharing through its weight group. QNN checks
+the exact group owner, provider namespace, live runtime and target tags.
+It validates the requested graph and ports on every bind. A SHA-256 digest
+of the whole binary identifies all its named graphs. Only static context
+tensors, directional graph I/O and graphs without updateable tensors qualify.
+Incomplete tags or uncertain tensor roles keep the binary private.
+
+Each session leases the binary independently of the provider's compiler
+context. Live users of one graph synchronize access to its execution buffers.
+State slots, candidate outputs and publication rights stay with the caller.
+Cancelling a completed forward discards that candidate without invalidating
+a sibling session. The group evicts the binary on its last session release.
+Its encoded byte count does not measure physical device residency.
 
 ## Verification and retained paths
 
