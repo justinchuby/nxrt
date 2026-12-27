@@ -6,8 +6,8 @@ use nxrt_ep_api::attention_window::AttentionWindow;
 use nxrt_ir::{
     DataType,
     state::{
-        KvAttentionOptions, KvMaskKeys, KvPositionRule, KvQueryRow, KvRowMask, KvRowRegion,
-        KvScore, KvScoreKind, KvVisibility,
+        KvAttentionOptions, KvIndexRule, KvMaskKeys, KvPositionRule, KvQueryRow, KvRowMask,
+        KvRowRegion, KvScore, KvScoreKind, KvVisibility,
     },
 };
 use std::{num::NonZeroUsize, ops::Range};
@@ -44,7 +44,10 @@ impl Policy {
 
 fn chunk_size(score: Option<KvScoreKind>) -> Option<NonZeroUsize> {
     match score {
-        Some(KvScoreKind::SameChunk { size } | KvScoreKind::MaskedChunk { size, .. }) => Some(size),
+        Some(KvScoreKind::Indices {
+            rule: KvIndexRule::SameChunk { size },
+            ..
+        }) => Some(size),
         _ => None,
     }
 }
@@ -163,13 +166,21 @@ impl Policy {
                     shared_heads,
                     keys: KvMaskKeys::Singleton,
                 }) => ScorePort::Repeated(DataType::Float32, heads(shared_heads)),
-                Some(KvScoreKind::SameChunk { size }) if Some(size) == common_chunk => {
-                    ScorePort::Lengths
-                }
-                Some(KvScoreKind::SameChunk { .. }) => ScorePort::Rows(DataType::Bool, 1),
+                // A single trailing query is already at the last key.
+                // Its prefix-or-causal predicate cannot remove anything.
+                Some(KvScoreKind::Indices {
+                    rule: KvIndexRule::BidirectionalPrefix { .. },
+                    masked: false,
+                    ..
+                }) if width == 1 => ScorePort::Lengths,
+                Some(KvScoreKind::Indices {
+                    rule: KvIndexRule::SameChunk { size },
+                    masked: false,
+                    ..
+                }) if Some(size) == common_chunk => ScorePort::Lengths,
                 Some(
                     KvScoreKind::Visibility { shared_heads, .. }
-                    | KvScoreKind::MaskedChunk { shared_heads, .. },
+                    | KvScoreKind::Indices { shared_heads, .. },
                 ) => ScorePort::Rows(DataType::Bool, heads(shared_heads)),
                 // An unbounded reader with a common end needs no sibling
                 // proof and retains its own ramp even in a tight budget.
@@ -361,13 +372,13 @@ pub(super) fn fill_mask(
             visible.is_none_or(|([_, h, u, _], data)| data[offset(h, u, length) + k] != 0)
         };
         match query.score {
-            KvScore::SameChunk { visible: None, .. } => {
+            KvScore::Indices { visible: None, .. } => {
                 out[..span.start].fill(0);
                 out[span.clone()].fill(1);
                 out[span.end..].fill(0);
             }
             KvScore::Mask(KvRowMask::Boolean([_, h, u, l], data))
-            | KvScore::SameChunk {
+            | KvScore::Indices {
                 visible: Some(([_, h, u, l], data)),
                 ..
             } => {

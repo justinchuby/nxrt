@@ -119,6 +119,78 @@ impl Module for SlidingWindowMask {
     }
 }
 
+/// Prefix LM over a trailing query. Keys before `prefix_length` are
+/// bidirectional, later keys are causal. Use noncausal reader options to
+/// retain the prefix, since the reader intersects its own visibility.
+pub fn prefix_lm_mask(
+    op: &mut OpBuilder<'_>,
+    query: &Value,
+    history: &KvState,
+    prefix_length: usize,
+    keep: Option<&Value>,
+) -> Result<Value> {
+    let length = i64::try_from(prefix_length).map_err(|_| MobiusError::InvalidArgument(
+        format!("prefix_length {prefix_length} exceeds INT64. Supply a representable number of prefix keys")
+    ))?;
+    let (start, total) = history_bounds(op, query, history, keep)?;
+    let (keys, queries) = trailing_indices(op, &start, &total)?;
+    let prefix = op.onnx("Less", &[(&keys).into(), Input::I64(length)], &[])?;
+    let causal = op.onnx("LessOrEqual", &[(&keys).into(), (&queries).into()], &[])?;
+    let visible = op.onnx("Or", &[(&prefix).into(), (&causal).into()], &[])?;
+    let visible = op.onnx("Unsqueeze", &[(&visible).into(), Input::Ints(&[0, 1])], &[])?;
+    super::PositionMaskValue::restrict_visibility(op, visible, keep)
+}
+
+fn history_bounds(
+    op: &mut OpBuilder<'_>,
+    query: &Value,
+    history: &KvState,
+    keep: Option<&Value>,
+) -> Result<(Value, Value)> {
+    if !op.type_info(query)?.is_some_and(|ty| ty.rank() == 4) {
+        return Err(MobiusError::InvalidArgument(
+            "history mask requires a rank-four [B,H,U,D] query".into(),
+        ));
+    }
+    if let Some(keep) = keep
+        && !op
+            .type_info(keep)?
+            .is_some_and(|ty| ty.dtype == nxrt_ir::DataType::Bool && (1..=4).contains(&ty.rank()))
+    {
+        return Err(MobiusError::InvalidArgument(
+            "history mask requires Boolean visibility with one to four axes ending in key length. Supply projected padding or omit the mask".into(),
+        ));
+    }
+    let [keys, _] = history.read(op)?;
+    let total = op.axis_extent(&keys, 2)?;
+    let count = op.axis_extent(query, 2)?;
+    let start = op.sub(&total, &count)?;
+    Ok((start, total))
+}
+
+fn trailing_indices(
+    op: &mut OpBuilder<'_>,
+    past_length: &Value,
+    total: &Value,
+) -> Result<(Value, Value)> {
+    let query = op.onnx(
+        "Range",
+        &[
+            Input::Value(past_length),
+            Input::Value(total),
+            Input::I64(1),
+        ],
+        &[],
+    )?;
+    let query = op.onnx("Unsqueeze", &[Input::Value(&query), Input::Ints(&[1])], &[])?;
+    let keys = op.onnx(
+        "Range",
+        &[Input::I64(0), Input::Value(total), Input::I64(1)],
+        &[],
+    )?;
+    Ok((keys, query))
+}
+
 /// Portable causal chunked-attention mask (Llama 4): query `q` attends to key `k`
 /// iff `k <= q` and `floor(k / chunk_size) == floor(q / chunk_size)`.
 #[derive(Clone)]
@@ -152,24 +224,7 @@ impl ChunkedAttentionMask {
         history: &KvState,
         keep: Option<&Value>,
     ) -> Result<Value> {
-        if !op.type_info(query)?.is_some_and(|ty| ty.rank() == 4) {
-            return Err(MobiusError::InvalidArgument(
-                "chunked history requires a rank-four [B,H,U,D] query".into(),
-            ));
-        }
-        if let Some(keep) = keep
-            && !op.type_info(keep)?.is_some_and(|ty| {
-                ty.dtype == nxrt_ir::DataType::Bool && (1..=4).contains(&ty.rank())
-            })
-        {
-            return Err(MobiusError::InvalidArgument(
-                "chunked attention requires Boolean visibility with one to four axes ending in key length, supply projected padding or omit the mask".into(),
-            ));
-        }
-        let [keys, _] = history.read(op)?;
-        let total = op.axis_extent(&keys, 2)?;
-        let count = op.axis_extent(query, 2)?;
-        let start = op.sub(&total, &count)?;
+        let (start, total) = history_bounds(op, query, history, keep)?;
         let (same, _, _) = self.membership(op, &start, &total)?;
         let same = op.onnx("Unsqueeze", &[(&same).into(), Input::Ints(&[0, 1])], &[])?;
         super::PositionMaskValue::restrict_visibility(op, same, keep)
@@ -181,21 +236,7 @@ impl ChunkedAttentionMask {
         past_length: &Value,
         total: &Value,
     ) -> Result<(Value, Value, Value)> {
-        let query = op.onnx(
-            "Range",
-            &[
-                Input::Value(past_length),
-                Input::Value(total),
-                Input::I64(1),
-            ],
-            &[],
-        )?;
-        let query = op.onnx("Unsqueeze", &[Input::Value(&query), Input::Ints(&[1])], &[])?;
-        let keys = op.onnx(
-            "Range",
-            &[Input::I64(0), Input::Value(total), Input::I64(1)],
-            &[],
-        )?;
+        let (keys, query) = trailing_indices(op, past_length, total)?;
         let q_chunk = op.onnx(
             "Div",
             &[Input::Value(&query), Input::I64(self.chunk_size)],

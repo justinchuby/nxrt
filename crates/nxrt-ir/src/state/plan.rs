@@ -460,7 +460,7 @@ impl KvPlan {
                         } else if let Some(rule) = projection::broadcast(g, mask, query, state) {
                             Some(rule)
                         } else if dtype == DataType::Bool {
-                            projection::same_chunk(g, mask, state, query)
+                            projection::index_predicate(g, mask, state, query)
                         } else if g.value(mask).is_graph_input() {
                             None
                         } else {
@@ -1079,7 +1079,10 @@ impl KvPlan {
                         }
                         if matches!(
                             self.score_rule(id).map(|rule| rule.term),
-                            Some(projection::ScoreTerm::SameChunk(_))
+                            Some(
+                                projection::ScoreTerm::SameChunk(_)
+                                    | projection::ScoreTerm::BidirectionalPrefix(_)
+                            )
                         ) {
                             // Membership always spans every query. Only the
                             // optional visibility can widen batch and heads.

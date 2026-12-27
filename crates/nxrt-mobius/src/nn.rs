@@ -939,6 +939,7 @@ pub use indexed_sparse_attention::{
 mod attention_window;
 pub use attention_window::{
     ChunkedAttentionMask, PrefixWindowInputs, PrefixWindowMask, SlidingWindowMask, WindowInputs,
+    prefix_lm_mask,
 };
 
 mod projection;
