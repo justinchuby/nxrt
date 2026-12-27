@@ -429,47 +429,23 @@ impl PagedKvStore {
             (geometry(cache)?, cache.page_table.page_size)
         };
         let query_width = layout.query_width(&region, size)?;
-        let order = PageOrder::select(&region);
-        // Existing tensor replicas have already committed their physical
-        // layout. Only new bindings can shrink to the proven windows.
-        let layout = if limit.is_some() {
-            bounded_layout(layout, &region, size, query_width, order)
-        } else {
-            layout
-        };
         let read_counts = (!region.appends())
             .then(|| region.specialize_reads(query_width, layer.key_width))
             .transpose()
             .map_err(anyhow::Error::msg)?;
-        let width = query_width.get();
         let heads = region.query_heads();
         ensure!(
             heads > 0 && heads.is_multiple_of(layer.num_kv_heads),
             "cannot group {heads} query heads over {} KV heads, select a compatible replica",
             layer.num_kv_heads
         );
-        let capacity = size * layout.blocks_per_sequence;
-        let query_shape = [layout.batch, heads, width, layer.key_width];
-        for shape in [
-            query_shape,
-            [layout.batch, layer.num_kv_heads, capacity, layer.key_width],
-            [
-                layout.batch,
-                layer.num_kv_heads,
-                capacity,
-                layer.value_width,
-            ],
-            [layout.batch, heads, width, layer.value_width],
-            [layout.batch, heads, width, capacity],
-        ] {
-            ensure!(
-                nxrt_ir::checked_expected_bytes(DataType::Float32, &shape)
-                    .is_some_and(|n| n <= isize::MAX as usize),
-                "paged Attention shape {shape:?} exceeds addressable memory, reduce batch, heads or page capacity"
-            );
-        }
-        let (graph, ports, schedule) =
-            plan_readers(layout, layer, size, &region, query_width, limit)?;
+        let schedule::ReaderPlan {
+            layout,
+            order,
+            graph,
+            ports,
+            schedule,
+        } = plan_readers(layout, layer, size, &region, query_width, limit)?;
         let session = builder
             .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
             .build()
