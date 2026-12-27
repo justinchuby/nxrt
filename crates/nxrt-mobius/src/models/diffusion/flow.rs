@@ -216,6 +216,7 @@ impl<const N: usize> JointGrid<N> {
 
 pub enum HeadNorm {
     /// Normalize the complete projected feature axis before splitting heads.
+    AcrossRms([RmsNorm; 2]),
     Across(Box<[crate::nn::LayerNorm; 2]>),
     Rms([RmsNorm; 2]),
     Layer(crate::nn::LayerNorm),
@@ -285,6 +286,7 @@ impl JointAttention {
     ) -> Result<Value> {
         let y = match (norms, index) {
             (Some(HeadNorm::Across(pair)), Some(i)) => pair[i].forward(op, y)?,
+            (Some(HeadNorm::AcrossRms(pair)), Some(i)) => pair[i].forward(op, y)?,
             _ => y,
         };
         let y = op.reshape_to(&y, &[0, 0, -1, self.width])?;
@@ -1016,3 +1018,4 @@ fn caption_visibility(op: &mut OpBuilder<'_>, mask: &Value, images: usize) -> Re
 pub mod choice;
 pub mod interleaved;
 pub mod layered;
+pub mod layered_moe;
