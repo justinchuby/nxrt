@@ -270,6 +270,26 @@ latency belong to separate application experiments.
 |Device fixture|Check feedback bank ownership, replay eviction, recovery, cross-session staging and a local copy decline followed by explicit Host transfer. Check EPContext port order and plugin table compatibility.|
 |Rejected|Implicit draws in a closed loop, incompatible slot extents and incomplete API tables fail admission. A failed device copy or uncertain submission cannot be retried as a decline.|
 
+#### Compiled feedback reuse
+
+When a cached wrapper includes a compatibility sidecar, a Device plugin
+registers its hardware before validation. The factory can inspect the
+selected device without creating an EP. The [lookup test](../../../crates/nxrt-session/src/epcontext_cache.rs)
+covers both explicit selection and plugin enumeration. Discovery failure,
+an unsupported factory ABI, a negative verdict, an unknown result or a
+callback error causes a miss. Missing validators and an explicit
+`EP_NOT_APPLICABLE` leave the final decision to compilation. A Host
+interface that hides an accelerator supplies no accelerator descriptor.
+
+The [two-slot test](../../../crates/nxrt-session/src/state/feedback/resident/tests.rs)
+seeds an embedded EPContext for one of two additions. A matching sidecar
+keeps the wrapper and registers its profile. A wrong device or callback
+error withdraws the entry and compiles the source. In all three runs the
+stream finishes with the original epoch visible. One publish advances it
+to 1 and returns `v = 3` and `x = 4` from seeds 2 and 1. This C fixture
+exercises Native discovery, cache reload, compilation and state ownership.
+It does not measure a physical GPU or an external compiler.
+
 ### Publication failures
 
 The [architecture](../../architecture/STATE_OPERATORS.md) separates a
@@ -304,7 +324,7 @@ driver faults and independent runtimes need separate runs.
 |Sensors|[Borrowed frames](../../../crates/nxrt-session/src/state/feedback/tests/sensors.rs) can be reused before publication. Late and cancelled updates leave independent streams intact.|Synchronous Host loans only.|
 |Recommendation|[Indexed reads](../../../crates/nxrt-session/src/state/publication/tests/indexed.rs) combine shared weights with pinned row corrections under a buffer budget.|The mutable corrections are independent of immutable expert caching.|
 |Mixture of experts|[Cached programs](../../../crates/nxrt-executor/src/selected/expert_dispatch_tests/cache_selection.rs) protect selected experts through eviction, split CPU misses and retry failed cold builds. [Mapped reload](#mapped-expert-weights) preserves placement with external shape constants.|The portable adapter tests the rewrite. The MLX run also checks actual target calls. Neither counts OS page faults.|
-|Transformer|[Projected decode](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs) checks traffic at 32K. [Forks](../../../crates/nxrt-engine/tests/state_kv_pages/batch/agents.rs) exercise tail copies, rewind and eviction. [Eight Metal branches](fork.md#direct-indexed-pool-inputs) compare fixed and shared pool storage.|Device allocation snapshots exclude within-step peaks.|
+|Transformer|[Projected decode](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs) checks traffic at 32K. [Forks](../../../crates/nxrt-engine/tests/state_kv_pages/batch/agents.rs) exercise tail copies, rewind and eviction. [Eight Metal branches](fork.md#direct-indexed-pool-inputs) compare fixed and shared pool storage. [Alternating sessions](fork.md#alternating-sessions) measure reuse across batch widths.|Device allocation snapshots exclude within-step peaks.|
 |Multi-model pipelines|[Mixed workflows](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs) hand off committed values under budget. [Device tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs) cover sharing, explicit copies and recovery after lost replay.|The default Device tests simulate transfers and completion.|
 |Fixed pipeline inputs|[Two recurrent plans](../../../crates/nxrt-session/src/state/feedback/resident/tests/input/fixed.rs) exchange eight frames at stable addresses. Excluding diagnostic reads, each frame takes one local Device copy or two Host transfers. A declined copy preserves the old feed. Uncertain completion blocks replay.|The C fixture counts plugin calls and allocations. [The CUDA case](../../architecture/STATE_OPERATORS.md#feed-a-running-cycle-from-another-device-plan) needs hardware.|
 

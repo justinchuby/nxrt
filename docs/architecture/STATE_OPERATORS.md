@@ -5669,6 +5669,35 @@ Contexts follow ticket, token and graph output order. The same
 without replay. Drop the candidate to accept zero. See the
 [ragged and page-boundary tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/chunks.rs).
 
+#### Sharing a projection between sessions
+
+Two sessions that alternate can share one K/V allocation and its page
+placement. Each still compiles its own graph, schedule, staging and scratch.
+Start with a Host or plugin-shared replica sized for the widest batch.
+
+```rust
+let group = replica.into_reader_group();
+let mut wide = group.compile_rows(8, 8, wide_region, first_builder)?;
+let mut single = group.compile_rows(1, 1, single_region, second_builder)?;
+drop(group); // Both sessions retain the projection.
+```
+
+The counts are batch rows and total queries. Appending a chunk uses one
+table row per query. Smaller batches need an exact INT32 table allocated
+under the original budget. Reserve an additional
+`batch * blocks_per_sequence * 4` bytes per smaller session. An allocator
+may require a buffer matching the full compiled port. Equal batch sizes
+reuse the original table. Every dispatch updates its table against the
+current placement, including after another session moved or evicted pages.
+
+Keep the source store and history alive separately. Feed each session the
+appropriate pin or ticket. The projection confers no publication rights.
+A dispatch holds the projection through its last synchronous reader.
+Conflicting access returns `PagedStoreBusy`. Use independent replicas for
+overlapping execution. Failed staging discards the private candidate.
+Executor-owned persistent bindings and captured addresses stay local to
+one executor. See the [32K handoff](../validation/state-kv/fork.md#alternating-sessions).
+
 #### Reusing bindings across batches
 
 When the executor accepts persistent I/O and synchronous ranged writes,

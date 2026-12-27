@@ -116,10 +116,7 @@ use nxrt_mobius::{
         SelectedNormalization,
     },
 };
-use serde::{
-    Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, Visitor},
-};
+use serde::{Deserialize, de::IgnoredAny};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
@@ -257,7 +254,10 @@ pub use nemotron_speaker_fusion::{
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use rwkv::import_rwkv4_step_checkpoint;
 pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
-pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
+pub use t5::{
+    ImportedEncoderDecoderCheckpoint, ImportedT5Encoder, import_encoder_decoder_checkpoint,
+    import_t5_encoder_checkpoint,
+};
 pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
 pub use vision::cohere_compass::{
     CohereCompassMerger, CohereCompassPositionInputs, CohereCompassVisionInputs,
@@ -746,7 +746,7 @@ fn open_checkpoint_weights(
 struct ShardIndex {
     #[serde(rename = "metadata")]
     _metadata: Option<IgnoredAny>,
-    #[serde(deserialize_with = "unique_weight_map")]
+    #[serde(deserialize_with = "nxrt_loader::deserialize_safetensors_weight_map")]
     weight_map: BTreeMap<String, String>,
 }
 
@@ -774,31 +774,6 @@ impl ShardIndex {
             admission,
         )?)
     }
-}
-
-fn unique_weight_map<'de, D: Deserializer<'de>>(
-    input: D,
-) -> Result<BTreeMap<String, String>, D::Error> {
-    struct Weights;
-    impl<'de> Visitor<'de> for Weights {
-        type Value = BTreeMap<String, String>;
-        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            out.write_str("an object mapping each tensor key once to its original shard filename")
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
-            let mut keys = BTreeMap::new();
-            while let Some((key, value)) = entries.next_entry::<String, String>()? {
-                if keys.contains_key(&key) {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate weight_map key {key:?}; restore the original index"
-                    )));
-                }
-                keys.insert(key, value);
-            }
-            Ok(keys)
-        }
-    }
-    input.deserialize_map(Weights)
 }
 
 struct Roles<'a> {

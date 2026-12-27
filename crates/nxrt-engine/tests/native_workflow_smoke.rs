@@ -80,3 +80,59 @@ fn native_runs_static_cache_ar_package() -> anyhow::Result<()> {
     assert!(engine.native_component_run_count().unwrap_or(0) > 0);
     Ok(())
 }
+
+#[test]
+fn simultaneous_loop_carries_swap_independently_of_declaration_order() -> anyhow::Result<()> {
+    let metadata = r#"
+schema_version: v2
+pipeline:
+  workflow:
+    manifest: { adapter_abis: {} }
+    inputs:
+      left: { contract: { dtype: int64, shape: [1] }, role: { kind: opaque }, source: { kind: application, name: left }, required: true }
+      right: { contract: { dtype: int64, shape: [1] }, role: { kind: opaque }, source: { kind: application, name: right }, required: true }
+      count: { contract: { dtype: int64, shape: [] }, role: { kind: opaque }, source: { kind: application, name: count }, required: true }
+      again: { contract: { dtype: bool, shape: [] }, role: { kind: opaque }, source: { kind: application, name: again }, required: true }
+    outputs:
+      x: { contract: { dtype: int64, shape: [1] }, role: tensor, stage: pre_adapter }
+      y: { contract: { dtype: int64, shape: [1] }, role: tensor, stage: pre_adapter }
+      trace: { contract: { dtype: int64, shape: [generated] }, role: event, stage: pre_adapter }
+    components: {}
+    state:
+      a: {contract: {dtype: int64, shape: [1]}, scope: invocation, initializer: left, recurrence: {kind: invariant}}
+      b: {contract: {dtype: int64, shape: [1]}, scope: invocation, initializer: right, recurrence: {kind: invariant}}
+    steps:
+      - kind: loop
+        steps:
+          - {kind: emit, value: a, output: trace, mode: append}
+        continue_when: again
+        max_iterations: count
+        carried: [CARRIES]
+      - {kind: emit, value: a, output: x, mode: replace}
+      - {kind: emit, value: b, output: y, mode: replace}
+"#;
+    let a = "{cell: a, initial: left, next: b}";
+    let b = "{cell: b, initial: right, next: a}";
+    for order in [format!("{a}, {b}"), format!("{b}, {a}")] {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("inference_metadata.yaml"),
+            metadata.replace("CARRIES", &order),
+        )?;
+        let mut engine = Engine::from_dir(dir.path(), native())?;
+        let request =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input("left", Value::from_slice_i64(&[3], &[1])?)
+                .with_input("right", Value::from_slice_i64(&[8], &[1])?)
+                .with_input("count", Value::from_slice_i64(&[3], &[])?)
+                .with_input(
+                    "again",
+                    Value::from_raw_bytes(vec![1], &[], DataType::Bool)?,
+                );
+        let outputs = engine.run_pipeline(request)?;
+        assert_eq!(outputs["trace"].to_vec_i64()?, [3, 8, 3]);
+        assert_eq!(outputs["x"].to_vec_i64()?, [8]);
+        assert_eq!(outputs["y"].to_vec_i64()?, [3]);
+    }
+    Ok(())
+}
