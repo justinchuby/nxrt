@@ -25622,10 +25622,21 @@ fn declined_verify_recording_keeps_primary_replay_and_allows_explicit_retry() {
         outputs
     };
 
+    let overlaps = || {
+        events
+            .events()
+            .iter()
+            .filter(|e| e.name == "session.independent_cpu_regions")
+            .count()
+    };
     let primary_snapshot = step(&mut primary, 1.);
+    // Only the independent Gather may run during the first replay. The
+    // dependent Add needs the completed Device result.
+    assert_eq!(overlaps(), 1);
     assert_eq!(primary.captured_device_sequence_count(), 1);
     allow_recording(false);
     let verify_snapshot = step(&mut verify, 8.);
+    assert_eq!(overlaps(), 1, "a decline has no replay to overlap");
     assert_eq!(verify.captured_device_sequence_count(), 0);
     assert_eq!(recording_stats(), [1, 1]);
     step(&mut primary, 2.);
@@ -25639,7 +25650,13 @@ fn declined_verify_recording_keeps_primary_replay_and_allows_explicit_retry() {
     assert_eq!(verify.captured_device_sequence_count(), 0);
     assert_eq!(recording_stats(), [1, 2]);
     assert!(verify.request_fixed_sequence_recapture(0).unwrap());
+    let before = overlaps();
     step(&mut verify, 4.);
+    assert_eq!(
+        overlaps(),
+        before + 1,
+        "recapture must overlap exactly once"
+    );
     assert_eq!(verify.captured_device_sequence_count(), 1);
     assert_eq!(recording_stats(), [1, 3]);
     step(&mut primary, 5.);
@@ -35615,6 +35632,41 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         drop(lane);
         assert_eq!(ledger.used(Tier::Device), 0);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn first_replay_drains_on_independent_cpu_error_and_retries_with_current_inputs() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "first-replay-host-error",
+        "plugin_ordered_regions.c",
+    );
+    let (mut session, ledger, stats) = deferred_region_session(path, "record", true);
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_capture().unwrap();
+    let run = |lane: &mut SessionExecutionLane<'_>, value, index| {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+        let idx = Tensor::from_i64(&[1], &[index]).unwrap();
+        lane.run(&[("x", &x), ("a", &a), ("idx", &idx)])
+    };
+    let error = run(&mut lane, 2., 1).unwrap_err().to_string();
+    assert!(error.contains("out of"), "{error}");
+    assert_eq!(lane.captured_device_sequence_count(), 1);
+    let before = stats();
+    let outputs = run(&mut lane, 9., 0).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [14.]);
+    assert_eq!(outputs[1].to_vec_f32(), [10.]);
+    assert_eq!(
+        stats()[0],
+        before[0],
+        "retry must reuse the same Device ports"
+    );
+    assert_eq!(stats()[3], before[3], "retry must keep the compiled writer");
+    assert_eq!(lane.captured_device_sequence_count(), 1);
+    drop(lane);
+    assert_eq!(ledger.used(Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -939,6 +939,14 @@ impl FixedDeviceSequence {
     /// Execute an uncaptured sequence and attempt to record it. On success
     /// the outputs are ready for readback whether or not recording was admitted.
     pub fn run_with_capture_attempt(&mut self) -> Result<()> {
+        self.try_capture_and_run_during(|| {})
+    }
+
+    /// Fence warmup and recording before launching the first replay. Run
+    /// independent work only after a successful launch, before its fence.
+    /// A clean decline publishes the warmup and skips the callback. The
+    /// caller must still schedule any work that did not run.
+    pub fn try_capture_and_run_during(&mut self, on_replay: impl FnOnce()) -> Result<()> {
         if self.is_captured() {
             return Err(kernel_error(
                 "fixed Device sequence already has an executable; use run to replay it",
@@ -948,7 +956,7 @@ impl FixedDeviceSequence {
         // A clean decline preserves the fenced warmup. Only a successful
         // recording invalidates it and requires replay before publication.
         if self.capture()? {
-            self.run()?;
+            self.run_during(on_replay)?;
         }
         Ok(())
     }
