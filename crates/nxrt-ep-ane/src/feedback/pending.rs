@@ -106,7 +106,8 @@ impl PendingAneFeedback {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AneExecutionProvider, FeedbackCapacity};
+    use crate::AneExecutionProvider;
+    use nxrt_ep_api::state_region::FeedbackCapacity;
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::{DataType::Float16, DeviceId, Graph, Node, NodeId, static_shape};
     use std::{fs::OpenOptions, sync::mpsc};
@@ -174,7 +175,7 @@ mod tests {
             FeedbackCapacity {
                 banks: 2,
                 lanes: 1,
-                max_surface_bytes: 1 << 20,
+                max_buffer_bytes: 1 << 20,
             },
         )?;
         assert_eq!(plan.storage().staging_bytes, 0);

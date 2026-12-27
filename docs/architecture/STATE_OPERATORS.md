@@ -111,9 +111,22 @@ input with its single exported terminal replacement by source lineage,
 then maps each field to the actual tensor boundary indices. This preserves
 ordinary output order and works even when two bundles share a schema.
 Missing, ambiguous, pass-through or intermediate successors, symbolic
-fields and KV guards require a different plan. The
-[ANE provider](../../crates/nxrt-ep-ane/README.md#fixed-feedback-on-iosurfaces)
-uses this projection to bind resident state. Publication stays with the caller.
+fields and KV guards require a different plan.
+
+Use `FixedBundleProgram::select(&source, providers, capacity)` to request
+resident feedback from in-process Rust providers. The first provider with
+a `fixed_bundle_compiler` triggers a single shared projection. Probe in
+caller order. A decline permits another offer. If none accepts, inspect
+the declines and reuse the source for an explicit fallback. A compile
+error or a buffer limit violation after acceptance ends the attempt.
+
+The selected program owns execution resources. The caller owns each
+immutable version and publishes through a separate write ticket. Even
+identical programs on the same provider cannot exchange a snapshot
+implicitly. Read and seed explicitly after checking semantic compatibility.
+An asynchronous submission owns its input and output storage until drained.
+Cancellation can revoke publication while a complete forward finishes.
+See the [ANE implementation](../../crates/nxrt-ep-ane/README.md#fixed-feedback-on-iosurfaces).
 
 ```rust
 let owner = BundleOwner::new();

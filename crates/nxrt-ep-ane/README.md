@@ -80,16 +80,26 @@ Each needs one exported terminal replacement. The IR traces its lineage
 even if the graph returns two identical schemas in reverse order.
 
 ```rust,ignore
-use nxrt_ep_ane::FeedbackCapacity;
+use nxrt_ep_api::state_region::FeedbackCapacity;
 use nxrt_ir::state::NativeStateGraph;
+use nxrt_session::state::FixedBundleProgram;
 
 let source = NativeStateGraph::new(graph, &[])?;
-let capacity = FeedbackCapacity { banks: 2, lanes: 1, max_surface_bytes: surface_limit };
-let mut plan = provider.compile_bundle_feedback(source, capacity)?;
-// For a single bundle with fields [h, c] in that order.
-let base = plan.seed(&[h, c])?;
-let candidate = plan.stage(&base, &[x], &mut [y])?;
+let capacity = FeedbackCapacity { banks: 2, lanes: 1, max_buffer_bytes: surface_limit };
+let choice = FixedBundleProgram::select(&source, &[&provider], capacity)?;
+if let Some(mut plan) = choice.program {
+    // For a single bundle with fields [h, c] in that order.
+    let base = plan.seed(&[h, c])?;
+    let candidate = plan.stage(&base, &[x], &mut [y])?;
+    // Publish candidate or drop it to abort.
+}
 ```
+
+Pass providers in placement order. Inspect `choice.declines` for misses.
+With no accepted program the source remains available for an explicit
+fallback. ANE checks live inputs and minimum IOSurface sizes during the
+probe. Compilation checks final layout and actual allocations. A failure
+at this point propagates to the caller.
 
 Seed and read in opaque input order, then declared field order. State
 surfaces stay together in one immutable version. The caller chooses when
@@ -100,11 +110,11 @@ result after identity folding.
 For an ordinary tensor graph, supply explicit port links.
 
 ```rust,ignore
-use nxrt_ep_ane::FeedbackCapacity;
+use nxrt_ep_api::state_region::FeedbackCapacity;
 use nxrt_session::state::StateHandle;
 
 // Graph (x, prior) -> (y, next). Link input 1 to output 1.
-let capacity = FeedbackCapacity { banks: 3, lanes: 2, max_surface_bytes: surface_limit };
+let capacity = FeedbackCapacity { banks: 3, lanes: 2, max_buffer_bytes: surface_limit };
 let mut plan = provider.compile_feedback(&graph, &[(1, 1)], capacity)?;
 let head = StateHandle::new(plan.seed(&[initial_history])?);
 let ticket = head.reserve(&head.version()?)?;

@@ -1,0 +1,93 @@
+//! Fixed-bank feedback for whole, explicitly projected TensorBundle graphs.
+//! This in-process profile has its own private versions. It does not borrow a
+//! store or require a synchronous kernel to hold a borrow across completion.
+use super::StateSupport;
+use crate::{EpError, Result, TensorMut, TensorView};
+use nxrt_ir::state::FixedBundleFeedback;
+use std::{any::Any, time::Duration};
+
+#[derive(Clone, Copy, Debug)]
+pub struct FeedbackCapacity {
+    /// Include the committed base, retained snapshots and every in-flight write.
+    pub banks: usize,
+    /// Number of outstanding invocations, including unread results.
+    pub lanes: usize,
+    /// All banks and staging buffers. Excludes model, driver and caller memory.
+    pub max_buffer_bytes: usize,
+}
+
+impl FeedbackCapacity {
+    pub fn validate(self) -> Result<()> {
+        if self.banks < 2 {
+            return Err(EpError::KernelFailed(
+                "feedback needs at least two banks for private writes".into(),
+            ));
+        }
+        if self.lanes == 0 || self.lanes >= self.banks {
+            return Err(EpError::KernelFailed(format!(
+                "requested {} lanes with {} feedback banks. Reserve one base bank plus one bank per lane, with at least one lane",
+                self.lanes, self.banks
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Actual storage across all banks and lanes after binding.
+#[derive(Clone, Copy, Debug)]
+pub struct FeedbackStorage {
+    pub lanes: usize,
+    pub banks: usize,
+    /// Logical bytes of one complete state.
+    pub state_bytes: usize,
+    /// Physical bytes across all state banks, including padding.
+    pub bank_bytes: usize,
+    /// Physical bytes used by ordinary input and output buffers.
+    pub staging_bytes: usize,
+}
+
+pub trait FixedBundleCompiler: Send + Sync {
+    /// Inspect all ports and operations without compiling, reserving buffers
+    /// or touching request state. Decline unsupported precision or layout.
+    fn probe(&self, graph: &FixedBundleFeedback, capacity: FeedbackCapacity) -> StateSupport;
+    /// A compile error after acceptance is terminal. Own all dependencies.
+    fn compile(
+        &self,
+        graph: &FixedBundleFeedback,
+        capacity: FeedbackCapacity,
+    ) -> Result<Box<dyn FixedBundleKernel>>;
+}
+
+/// An immutable, pinned tuple. Read fields in source input order, then
+/// schema order. The version must remain readable after kernel destruction.
+pub trait FeedbackSnapshot: Any {
+    fn read(&self, fields: &mut [TensorMut]) -> Result<()>;
+}
+
+/// One accepted submission. Own every lease through completion, even when
+/// abandoned. Dropping a pending request may block. Never publish from here.
+pub trait FeedbackSubmission {
+    /// A timeout leaves the request intact. Readiness includes failure.
+    fn wait_timeout(&self, timeout: Duration) -> bool;
+    fn finish(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<Box<dyn FeedbackSnapshot>>;
+    fn discard(self: Box<Self>) -> Result<()>;
+}
+
+/// A local execution instance. State fields follow the projected links.
+/// Ordinary ports stay in graph order. Check all Host views and reject
+/// foreign versions before execution. Never retain borrowed Host storage.
+pub trait FixedBundleKernel {
+    fn storage(&self) -> FeedbackStorage;
+    fn seed(&mut self, fields: &[TensorView]) -> Result<Box<dyn FeedbackSnapshot>>;
+    fn stage(
+        &mut self,
+        base: &dyn FeedbackSnapshot,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+    ) -> Result<Box<dyn FeedbackSnapshot>>;
+    fn submit(
+        &mut self,
+        base: &dyn FeedbackSnapshot,
+        inputs: &[TensorView],
+    ) -> Result<Box<dyn FeedbackSubmission>>;
+}

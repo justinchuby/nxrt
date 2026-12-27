@@ -2506,14 +2506,21 @@ fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
         };
         let inputs = g.inputs().iter().map(layout).collect::<Vec<_>>();
         let outputs = g.outputs().iter().map(layout).collect::<Vec<_>>();
-        let mut plan = ep.compile_bundle_feedback(
-            bundle_source(g.clone(), &[(slot, 1)])?,
-            crate::FeedbackCapacity {
+        let source = bundle_source(g.clone(), &[(slot, 1)])?;
+        let disabled = crate::AneExecutionProvider::default();
+        let choice = nxrt_session::state::FixedBundleProgram::select(
+            &source,
+            &[&disabled, &ep],
+            nxrt_ep_api::state_region::FeedbackCapacity {
                 banks: 2,
                 lanes: 1,
-                max_surface_bytes: 1 << 20,
+                max_buffer_bytes: 1 << 20,
             },
         )?;
+        assert_eq!(choice.declines.len(), 1);
+        assert!(choice.declines[0].reason.contains("FP16"));
+        let mut plan = choice.program.unwrap();
+        assert_eq!(plan.provider(), "ane");
         let mut data = inputs
             .iter()
             .map(|(d, _)| vec![0f32; d.iter().product()])
@@ -2607,18 +2614,22 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     }
     let source = bundle_source(g, &[(2, 0), (0, 2)])?;
     let ep = crate::AneExecutionProvider::default();
-    let mut capacity = crate::FeedbackCapacity {
+    let mut capacity = nxrt_ep_api::state_region::FeedbackCapacity {
         banks: 2,
         lanes: 1,
-        max_surface_bytes: 127,
+        // The logical tuple fits. The mandatory surfaces do not.
+        max_buffer_bytes: 4096,
     };
-    let err = ep
-        .compile_bundle_feedback(source.clone(), capacity)
-        .err()
+    use nxrt_session::state::FixedBundleProgram;
+    let cpu = nxrt_ep_cpu::CpuExecutionProvider::new()?;
+    let declined = FixedBundleProgram::select(&source, &[&cpu, &ep], capacity)?;
+    assert!(declined.program.is_none());
+    assert_eq!(declined.declines.len(), 2);
+    assert!(declined.declines[1].reason.contains("budget"));
+    capacity.max_buffer_bytes = 1 << 20;
+    let mut plan = FixedBundleProgram::select(&source, &[&ep], capacity)?
+        .program
         .unwrap();
-    assert!(err.to_string().contains("budget"), "{err}");
-    capacity.max_surface_bytes = 1 << 20;
-    let mut plan = ep.compile_bundle_feedback(source, capacity)?;
     assert_eq!(plan.storage().state_bytes, 64);
     fn view(v: &[f16; 16]) -> TensorView<'_> {
         TensorView::new(
@@ -2641,6 +2652,9 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     let fill = |v| [f16::from_f32(v); 16];
     let head =
         nxrt_session::state::StateHandle::new(plan.seed(&[view(&fill(1.)), view(&fill(4.))])?);
+    let abandoned = plan.submit(head.pin()?.get(), &[view(&fill(3.))])?;
+    assert!(abandoned.wait_timeout(std::time::Duration::from_secs(5)));
+    abandoned.discard()?;
     let mut y = fill(0.);
     let (mut a, mut b) = (fill(0.), fill(0.));
     for (expected, before) in [(9., (1., 4.)), (14., (3., 7.))] {
@@ -2654,6 +2668,7 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         assert_eq!(y, fill(expected));
     }
     assert_eq!(head.version()?.epoch(), 2);
+    drop(plan);
     head.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
     assert_eq!((a, b), (fill(5.), fill(12.)));
     Ok(())

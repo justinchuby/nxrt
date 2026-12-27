@@ -1,6 +1,8 @@
 //! Ordered, whole-region selection. The provider receives an immutable proof,
 //! never a mutable graph or a store during probing and compilation.
+mod fixed;
 use super::{Result, SessionError, rejected};
+pub use fixed::{FixedBundleProgram, FixedBundleVersion, PendingFixedBundle};
 use nxrt_ep_api::{
     ExecutionProvider,
     state_region::{StateCompiler, StateKernel, StateRegion, StateSupport},

@@ -364,8 +364,10 @@ ordinary I/O. Neither column counts the compiled model or driver storage.
 |Two linked additions and a reader FP32|128|3|98,304|32,768|
 |Same FP32 graph with two staging lanes|128|3|98,304|65,536|
 
-For the first two graphs compile opaque `StateRead` and `StateReplace`
-ports via `compile_bundle_feedback`. Compare eight successive outputs and
+For the first two graphs select opaque `StateRead` and `StateReplace`
+ports via `FixedBundleProgram::select`. The default ANE instance declines
+FP32 ports. The second instance explicitly allows FP16 compute. Compare
+eight successive outputs and
 the final state to separate tensor-only ANE calls that read and upload
 the history each step.
 All values matched exactly. The resident path binds the state surfaces
@@ -373,8 +375,11 @@ directly across seven intermediate boundaries. This removes 1,792 and
 14,336 logical bytes of explicit state copies respectively (seven reads
 and seven writes). Physical bus traffic and latency were not measured.
 
-The FP16 opaque test feeds two fields through two asynchronous steps,
-checks both ordinary results and reads the final pair as one version.
+The FP16 opaque test first offers a 4 KiB budget. The logical state fits,
+but the minimum staging and bank allocations exceed it. With sufficient
+space, discard a completed request, then publish two asynchronous steps.
+Check the previous pair before each publication and read the final pair
+after dropping the program.
 The IR tests cover reversed equal-schema outputs, ambiguity, dynamic
 fields and a mixed graph whose KV guards must survive tensor fallback.
 
