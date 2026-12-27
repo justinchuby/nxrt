@@ -1,38 +1,40 @@
-//! Prefix cache using a radix trie.
+//! Compressed radix index over verified prefix keys. The caller defines the
+//! isolation scope and the semantic inputs in each key. A hit is a candidate.
+//! The caller must still validate the saved state and its recoverable cut.
 //!
-//! Prefix nodes reference physical `PageId`s owned by `PageTable`. Inserting a
-//! cached prefix retains the pages for the cache itself. Sharing a prefix via
-//! `lookup_shared` retains the same pages again for the borrowing sequence;
-//! callers must later `release_shared` when that sequence stops using them.
-//! Fork/write Copy-on-Write is page-table driven: shared pages have
-//! `ref_count > 1`, and writers must copy before mutating.
+//! One edge covers an entire unbranched token span. Arena links keep lookup,
+//! eviction and destruction independent of the thread stack, even with one
+//! checkpoint per token. Physical pages remain owned by the page table.
 
 use crate::{TokenId, page_table::PageId, page_table::PageTable};
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Longest-prefix cache lookup result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrefixMatch {
     pub matched_tokens: usize,
     pub page_ids: Vec<PageId>,
 }
 
-/// Radix trie for prefix caching.
-/// Shares KV pages for common token prefixes across sessions.
+type NodeId = usize;
+const ROOT: NodeId = 0;
+
+/// Longest-prefix index local to one sharing scope.
 pub struct PrefixCache {
-    root: TrieNode,
+    nodes: Vec<TrieNode>,
+    free: Vec<NodeId>,
     clock: u64,
 }
 
+#[derive(Default)]
 struct TrieNode {
-    children: HashMap<TokenId, Box<TrieNode>>,
-    /// KV page IDs for the full prefix ending at this node.
+    parent: NodeId,
+    // Incoming edge, empty only at the root or in a vacant slot.
+    label: Box<[TokenId]>,
+    children: HashMap<TokenId, NodeId>,
     page_ids: Vec<PageId>,
-    /// Optional non-KV state attached to the same semantic prefix.
     snapshot: Option<Arc<dyn Any + Send + Sync>>,
-    /// Number of active shared sequence references from `lookup_shared`.
     ref_count: usize,
     last_access: u64,
 }
@@ -40,75 +42,83 @@ struct TrieNode {
 impl PrefixCache {
     pub fn new() -> Self {
         Self {
-            root: TrieNode::new(0),
+            nodes: vec![TrieNode::default()],
+            free: Vec::new(),
             clock: 0,
         }
     }
 
-    /// Find the longest cached prefix for a token sequence without changing
-    /// page-table refcounts.
+    /// Find the longest cached page list without acquiring references.
     pub fn lookup(&self, tokens: &[TokenId]) -> (usize, Vec<PageId>) {
-        let mut node = &self.root;
-        let mut best = PrefixMatch {
-            matched_tokens: 0,
-            page_ids: Vec::new(),
-        };
-
-        for (idx, &token) in tokens.iter().enumerate() {
-            match node.children.get(&token) {
-                Some(child) => {
-                    node = child;
-                    if !node.page_ids.is_empty() {
-                        best = PrefixMatch {
-                            matched_tokens: idx + 1,
-                            page_ids: node.page_ids.clone(),
-                        };
-                    }
-                }
-                None => break,
-            }
-        }
-
-        (best.matched_tokens, best.page_ids)
+        self.longest(tokens, |node| !node.page_ids.is_empty())
+            .map(|(depth, id)| (depth, self.nodes[id].page_ids.clone()))
+            .unwrap_or_default()
     }
 
-    /// Insert a prefix with its computed KV pages without page-table refcount
-    /// changes. Prefer `insert_pages` when physical page ownership matters.
+    /// Index externally managed pages without changing refcounts. The owner
+    /// accounts for replacement and removal. Use a separate index for pages
+    /// retained by [Self::insert_pages]. An active borrow pins its entry.
     pub fn insert(&mut self, tokens: &[TokenId], page_ids: &[PageId]) {
-        self.insert_inner(tokens, page_ids);
+        if tokens.is_empty() || page_ids.is_empty() {
+            return;
+        }
+        let id = self.entry(tokens);
+        if self.nodes[id].ref_count == 0 {
+            self.nodes[id].page_ids = page_ids.to_vec();
+        }
     }
 
-    /// Insert a prefix and retain the physical pages for cache ownership.
+    /// Retain one cache reference per page. Return the actual installed
+    /// mapping. A live borrower releases by key, so replacement must wait
+    /// until the last borrower releases that mapping.
     pub fn insert_pages(
         &mut self,
         tokens: &[TokenId],
         page_ids: &[PageId],
         page_table: &mut PageTable,
     ) -> PrefixMatch {
-        for &page_id in page_ids {
-            page_table.retain(page_id);
+        // A stale page must never be revived from the allocator's free
+        // list. Validate the full replacement before acquiring references.
+        if tokens.is_empty()
+            || page_ids.is_empty()
+            || page_ids.iter().any(|id| {
+                page_table
+                    .pages
+                    .get(id)
+                    .is_none_or(|page| page.ref_count == 0)
+            })
+        {
+            return PrefixMatch::default();
         }
-        self.insert_inner(tokens, page_ids)
+        let id = self.entry(tokens);
+        let node = &mut self.nodes[id];
+        if node.ref_count == 0 && node.page_ids != page_ids {
+            // Overlapping generations must never transiently free a page.
+            for &page in page_ids {
+                page_table.retain(page);
+            }
+            for &page in &node.page_ids {
+                page_table.free(page);
+            }
+            node.page_ids = page_ids.to_vec();
+        }
+        PrefixMatch {
+            matched_tokens: tokens.len(),
+            page_ids: node.page_ids.clone(),
+        }
     }
 
-    /// Attach an opaque state snapshot to the trie node for `tokens`.
-    ///
-    /// The prefix cache owns one strong reference. Callers put any memory lease
-    /// required by the snapshot inside the value, so replacing or evicting the
-    /// node drops that lease through ordinary ownership.
-    pub fn insert_snapshot<T>(&mut self, tokens: &[TokenId], snapshot: Arc<T>) -> PrefixMatch
-    where
-        T: Any + Send + Sync + 'static,
-    {
-        self.clock += 1;
-        let mut node = &mut self.root;
-        for &token in tokens {
-            node = node
-                .children
-                .entry(token)
-                .or_insert_with(|| Box::new(TrieNode::new(self.clock)));
-            node.last_access = self.clock;
+    /// The snapshot owns its memory lease. An external pin survives eviction.
+    pub fn insert_snapshot<T: Any + Send + Sync>(
+        &mut self,
+        tokens: &[TokenId],
+        snapshot: Arc<T>,
+    ) -> PrefixMatch {
+        if tokens.is_empty() {
+            return PrefixMatch::default();
         }
+        let id = self.entry(tokens);
+        let node = &mut self.nodes[id];
         node.snapshot = Some(snapshot);
         PrefixMatch {
             matched_tokens: tokens.len(),
@@ -116,255 +126,223 @@ impl PrefixCache {
         }
     }
 
-    /// Find the longest cached prefix carrying a snapshot of type `T`.
-    pub fn lookup_snapshot<T>(&mut self, tokens: &[TokenId]) -> Option<(usize, Arc<T>)>
-    where
-        T: Any + Send + Sync + 'static,
-    {
-        self.clock += 1;
-        let mut node = &mut self.root;
-        let mut best_depth = 0;
-        let mut best_snapshot = None;
-
-        for (idx, &token) in tokens.iter().enumerate() {
-            match node.children.get_mut(&token) {
-                Some(child) => {
-                    node = child;
-                    node.last_access = self.clock;
-                    if let Some(snapshot) = &node.snapshot {
-                        best_depth = idx + 1;
-                        best_snapshot = Some(Arc::clone(snapshot));
-                    }
-                }
-                None => break,
-            }
-        }
-
-        best_snapshot.and_then(|snapshot| {
-            Arc::downcast::<T>(snapshot)
-                .ok()
-                .map(|snapshot| (best_depth, snapshot))
-        })
+    /// Find the longest complete prefix carrying the requested snapshot type.
+    pub fn lookup_snapshot<T: Any + Send + Sync>(
+        &mut self,
+        tokens: &[TokenId],
+    ) -> Option<(usize, Arc<T>)> {
+        let (depth, id) = self.longest(tokens, |node| {
+            node.snapshot.as_ref().is_some_and(|s| s.is::<T>())
+        })?;
+        self.touch(id);
+        let snapshot = self.nodes[id].snapshot.as_ref()?;
+        Some((depth, snapshot.clone().downcast::<T>().ok()?))
     }
 
-    /// Find the longest cached prefix and retain its pages for a sharing
-    /// sequence. The returned pages can be attached to the sequence page list.
+    /// Acquire a sequence reference per page. Pair with [Self::release_shared].
     pub fn lookup_shared(&mut self, tokens: &[TokenId], page_table: &mut PageTable) -> PrefixMatch {
-        self.clock += 1;
-        let mut node = &mut self.root;
-        let mut best_depth = 0;
-        let mut best_pages = Vec::new();
-
-        for (idx, &token) in tokens.iter().enumerate() {
-            match node.children.get_mut(&token) {
-                Some(child) => {
-                    node = child;
-                    node.last_access = self.clock;
-                    if !node.page_ids.is_empty() {
-                        best_depth = idx + 1;
-                        best_pages = node.page_ids.clone();
-                    }
-                }
-                None => break,
-            }
+        let Some((depth, id)) = self.longest(tokens, |node| !node.page_ids.is_empty()) else {
+            return PrefixMatch::default();
+        };
+        self.touch(id);
+        let node = &mut self.nodes[id];
+        node.ref_count += 1;
+        for &page in &node.page_ids {
+            page_table.retain(page);
         }
-
-        if best_depth > 0 {
-            if let Some(best_node) = self.find_node_mut(&tokens[..best_depth]) {
-                best_node.ref_count += 1;
-            }
-            for &page_id in &best_pages {
-                page_table.retain(page_id);
-            }
-        }
-
         PrefixMatch {
-            matched_tokens: best_depth,
-            page_ids: best_pages,
+            matched_tokens: depth,
+            page_ids: node.page_ids.clone(),
         }
     }
 
-    /// Release a previously shared prefix returned by `lookup_shared`.
+    /// Release a previously shared prefix returned by [Self::lookup_shared].
     pub fn release_shared(
         &mut self,
         tokens: &[TokenId],
         matched_tokens: usize,
         page_table: &mut PageTable,
     ) -> Vec<PageId> {
-        if matched_tokens == 0 || matched_tokens > tokens.len() {
-            return Vec::new();
-        }
-        let Some(node) = self.find_node_mut(&tokens[..matched_tokens]) else {
+        let Some(id) = tokens.get(..matched_tokens).and_then(|key| self.exact(key)) else {
             return Vec::new();
         };
-        if node.ref_count > 0 {
-            node.ref_count -= 1;
-            for &page_id in &node.page_ids {
-                page_table.free(page_id);
-            }
+        let node = &mut self.nodes[id];
+        if node.ref_count == 0 {
+            return Vec::new();
+        }
+        node.ref_count -= 1;
+        for &page in &node.page_ids {
+            page_table.free(page);
         }
         node.page_ids.clone()
     }
 
-    /// Evict least-recently-used inactive cached prefixes until at least
-    /// `target_pages` page references have been released from the cache.
+    /// Evict inactive prefixes in access order until enough references are released.
     pub fn evict_lru(&mut self, target_pages: usize, page_table: &mut PageTable) -> Vec<PageId> {
         let mut released = Vec::new();
-        while released.len() < target_pages {
-            let Some(path) = self.find_lru_evictable_path() else {
-                break;
-            };
-            let Some(node) = self.find_node_mut(&path) else {
-                break;
-            };
-            if node.ref_count != 0 || node.page_ids.is_empty() {
-                break;
-            }
-            let pages = std::mem::take(&mut node.page_ids);
-            node.snapshot = None;
-            for page_id in &pages {
-                page_table.free(*page_id);
+        if target_pages == 0 {
+            return released;
+        }
+        let mut victims: Vec<_> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.ref_count == 0 && !n.page_ids.is_empty())
+            .map(|(id, n)| (n.last_access, id))
+            .collect();
+        victims.sort_unstable();
+        for (_, id) in victims {
+            let pages = self.detach(id);
+            for &page in &pages {
+                page_table.free(page);
             }
             page_table.note_prefix_eviction(pages.len() as u64);
             released.extend(pages);
+            if released.len() >= target_pages {
+                break;
+            }
         }
         released
     }
 
-    /// Drop the least-recently-used inactive snapshot, if one exists.
+    /// Evict the least recently used inactive snapshot.
     pub fn evict_lru_snapshot(&mut self) -> bool {
-        let Some(path) = self.find_lru_snapshot_path() else {
+        let Some((id, _)) = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.ref_count == 0 && n.snapshot.is_some())
+            .min_by_key(|(_, n)| n.last_access)
+        else {
             return false;
         };
-        let Some(node) = self.find_node_mut(&path) else {
-            return false;
-        };
-        node.snapshot.take().is_some()
+        self.nodes[id].snapshot = None;
+        self.prune(id);
+        true
     }
 
-    /// Detach an exact cached prefix, returning the pages it referenced.
-    ///
-    /// Unlike [`evict_lru`](Self::evict_lru) this targets a specific prefix and
-    /// ignores `ref_count`, so it is the primitive an owner uses for an explicit
-    /// remove. It only clears the node's page list and shared ref count; it does
-    /// **not** touch page-table ref counts (the caller owns that accounting).
+    /// Detach an exact inactive prefix. The caller owns page accounting.
     pub fn remove(&mut self, tokens: &[TokenId]) -> Vec<PageId> {
-        let Some(node) = self.find_node_mut(tokens) else {
+        let Some(id) = self.exact(tokens) else {
             return Vec::new();
         };
-        node.ref_count = 0;
-        node.snapshot = None;
-        std::mem::take(&mut node.page_ids)
+        if self.nodes[id].ref_count != 0 {
+            return Vec::new();
+        }
+        self.detach(id)
     }
 
-    /// Number of trie nodes excluding the root.
+    /// Logical token positions in the trie, counting shared spans once.
     pub fn len(&self) -> usize {
-        Self::count_nodes(&self.root)
+        self.nodes.iter().map(|n| n.label.len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.root.children.is_empty()
+        self.nodes[ROOT].children.is_empty()
     }
 
-    fn insert_inner(&mut self, tokens: &[TokenId], page_ids: &[PageId]) -> PrefixMatch {
+    fn touch(&mut self, id: NodeId) {
         self.clock += 1;
-        let mut node = &mut self.root;
-        for &token in tokens {
-            node = node
-                .children
-                .entry(token)
-                .or_insert_with(|| Box::new(TrieNode::new(self.clock)));
-            node.last_access = self.clock;
-        }
-        node.page_ids = page_ids.to_vec();
-        PrefixMatch {
-            matched_tokens: tokens.len(),
-            page_ids: page_ids.to_vec(),
-        }
+        self.nodes[id].last_access = self.clock;
     }
 
-    fn find_node_mut(&mut self, tokens: &[TokenId]) -> Option<&mut TrieNode> {
-        let mut node = &mut self.root;
-        for &token in tokens {
-            node = node.children.get_mut(&token)?;
+    fn exact(&self, tokens: &[TokenId]) -> Option<NodeId> {
+        self.longest(tokens, |_| true)
+            .filter(|(depth, _)| *depth == tokens.len())
+            .map(|(_, id)| id)
+    }
+
+    fn longest(
+        &self,
+        tokens: &[TokenId],
+        accepts: impl Fn(&TrieNode) -> bool,
+    ) -> Option<(usize, NodeId)> {
+        let mut id = ROOT;
+        let mut rest = tokens;
+        let mut best = None;
+        loop {
+            let node = &self.nodes[id];
+            if accepts(node) {
+                best = Some((tokens.len() - rest.len(), id));
+            }
+            let Some(&child) = rest.first().and_then(|first| node.children.get(first)) else {
+                break;
+            };
+            let Some(tail) = rest.strip_prefix(self.nodes[child].label.as_ref()) else {
+                break;
+            };
+            rest = tail;
+            id = child;
         }
-        Some(node)
+        best
     }
 
-    fn find_lru_evictable_path(&self) -> Option<Vec<TokenId>> {
-        let mut best: Option<(u64, Vec<TokenId>)> = None;
-        let mut path = Vec::new();
-        Self::visit_evictable(&self.root, &mut path, &mut best);
-        best.map(|(_, path)| path)
+    fn link(&mut self, parent: NodeId, label: &[TokenId]) -> NodeId {
+        let id = self.free.pop().unwrap_or_else(|| {
+            self.nodes.push(TrieNode::default());
+            self.nodes.len() - 1
+        });
+        self.nodes[id].parent = parent;
+        self.nodes[id].label = label.into();
+        self.nodes[parent].children.insert(label[0], id);
+        id
     }
 
-    fn find_lru_snapshot_path(&self) -> Option<Vec<TokenId>> {
-        let mut best: Option<(u64, Vec<TokenId>)> = None;
-        let mut path = Vec::new();
-        Self::visit_snapshot_evictable(&self.root, &mut path, &mut best);
-        best.map(|(_, path)| path)
-    }
-
-    fn visit_evictable(
-        node: &TrieNode,
-        path: &mut Vec<TokenId>,
-        best: &mut Option<(u64, Vec<TokenId>)>,
-    ) {
-        if !node.page_ids.is_empty()
-            && node.ref_count == 0
-            && best
-                .as_ref()
-                .is_none_or(|(best_access, _)| node.last_access < *best_access)
-        {
-            *best = Some((node.last_access, path.clone()));
+    fn entry(&mut self, mut rest: &[TokenId]) -> NodeId {
+        let mut id = ROOT;
+        while let Some(first) = rest.first() {
+            let Some(&child) = self.nodes[id].children.get(first) else {
+                id = self.link(id, rest);
+                break;
+            };
+            let edge = &self.nodes[child].label;
+            let common = edge.iter().zip(rest).take_while(|(a, b)| a == b).count();
+            if common == edge.len() {
+                id = child;
+            } else {
+                // Split inside an edge. Keep the old endpoint, all its
+                // descendants and every active borrow at their original IDs.
+                let suffix: Box<[_]> = edge[common..].into();
+                id = self.link(id, &rest[..common]);
+                self.nodes[id].children.insert(suffix[0], child);
+                self.nodes[child].parent = id;
+                self.nodes[child].label = suffix;
+            }
+            rest = &rest[common..];
         }
-        let mut children = node.children.iter().collect::<Vec<_>>();
-        children.sort_by_key(|(token, _)| **token);
-        for (&token, child) in children {
-            path.push(token);
-            Self::visit_evictable(child, path, best);
-            path.pop();
-        }
+        self.touch(id);
+        id
     }
 
-    fn visit_snapshot_evictable(
-        node: &TrieNode,
-        path: &mut Vec<TokenId>,
-        best: &mut Option<(u64, Vec<TokenId>)>,
-    ) {
-        if node.snapshot.is_some()
-            && node.ref_count == 0
-            && best
-                .as_ref()
-                .is_none_or(|(best_access, _)| node.last_access < *best_access)
-        {
-            *best = Some((node.last_access, path.clone()));
-        }
-        let mut children = node.children.iter().collect::<Vec<_>>();
-        children.sort_by_key(|(token, _)| **token);
-        for (&token, child) in children {
-            path.push(token);
-            Self::visit_snapshot_evictable(child, path, best);
-            path.pop();
-        }
+    fn detach(&mut self, id: NodeId) -> Vec<PageId> {
+        let pages = std::mem::take(&mut self.nodes[id].page_ids);
+        self.nodes[id].snapshot = None;
+        self.prune(id);
+        pages
     }
 
-    fn count_nodes(node: &TrieNode) -> usize {
-        node.children
-            .values()
-            .map(|child| 1 + Self::count_nodes(child))
-            .sum()
-    }
-}
-
-impl TrieNode {
-    fn new(last_access: u64) -> Self {
-        Self {
-            children: HashMap::new(),
-            page_ids: Vec::new(),
-            snapshot: None,
-            ref_count: 0,
-            last_access,
+    // Retire only empty endpoints. A surviving child keeps its ID, including
+    // when it also appears later in the same LRU eviction batch.
+    fn prune(&mut self, mut id: NodeId) {
+        while id != ROOT {
+            let node = &self.nodes[id];
+            if !node.page_ids.is_empty() || node.snapshot.is_some() || node.children.len() > 1 {
+                break;
+            }
+            let node = std::mem::take(&mut self.nodes[id]);
+            self.free.push(id);
+            let parent = node.parent;
+            let first = node.label[0];
+            if let Some(&child) = node.children.values().next() {
+                let mut label = node.label.into_vec();
+                label.extend_from_slice(&self.nodes[child].label);
+                self.nodes[child].label = label.into_boxed_slice();
+                self.nodes[child].parent = parent;
+                self.nodes[parent].children.insert(first, child);
+                break;
+            }
+            self.nodes[parent].children.remove(&first);
+            id = parent;
         }
     }
 }
@@ -382,6 +360,108 @@ mod tests {
 
     fn page_table() -> PageTable {
         PageTable::new(2, 8)
+    }
+
+    #[test]
+    fn radix_long_history_splits_only_at_checkpoints_and_divergences() {
+        // Exercise eviction and destruction on a small stack. An uncompressed
+        // token chain would also retain every discarded branch here.
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let mut cache = PrefixCache::new();
+                let mut key = vec![7; 32768];
+                cache.insert_snapshot(&key, Arc::new(1u32));
+                assert_eq!(cache.nodes.len(), 2);
+                let cut = key.len() - 19;
+                cache.insert_snapshot(&key[..cut], Arc::new(2u32));
+                for turn in 1..=100 {
+                    key[cut + 1] = turn + 10;
+                    assert_eq!(cache.lookup_snapshot::<u32>(&key).unwrap().0, cut);
+                    cache.insert_snapshot(&key, Arc::new(turn));
+                    assert_eq!(*cache.lookup_snapshot::<u32>(&key).unwrap().1, turn);
+                    assert_eq!(cache.len(), key.len() + 18);
+                    assert!(cache.evict_lru_snapshot());
+                    assert_eq!(cache.len(), key.len());
+                    assert_eq!(cache.nodes.len(), 5);
+                }
+                cache.remove(&key[..cut]);
+                assert_eq!(cache.nodes[ROOT].children.len(), 1);
+                assert_eq!(cache.nodes.len() - cache.free.len(), 2);
+                assert_eq!(cache.lookup_snapshot::<u32>(&key).unwrap().0, key.len());
+                cache.remove(&key);
+                assert!(cache.is_empty());
+                assert_eq!(cache.len(), 0);
+                // A dense checkpoint chain cannot compress. Its drop must still
+                // use constant stack space.
+                for depth in 1..=2048 {
+                    cache.insert_snapshot(&key[..depth], Arc::new(depth));
+                }
+                assert_eq!(cache.len(), 2048);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn radix_overlap_reclaims_ancestors_and_children_in_one_batch() {
+        let mut cache = PrefixCache::new();
+        let mut table = page_table();
+        let p = table.allocate(Device::Gpu(0)).unwrap();
+        for key in [&[1, 2][..], &[1, 2, 3, 4], &[1, 2, 3, 5], &[1]] {
+            cache.insert_pages(key, &[p], &mut table);
+        }
+        assert_eq!(cache.evict_lru(4, &mut table), [p; 4]);
+        assert_eq!(table.pages[&p].ref_count, 1);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn radix_snapshot_eviction_unlinks_keys_and_keeps_external_pins() {
+        let mut cache = PrefixCache::new();
+        cache.insert_snapshot(&[1, 2], Arc::new(42u32));
+        cache.insert_snapshot(&[1, 2, 3, 4], Arc::new("unrelated"));
+        let (matched, pin) = cache.lookup_snapshot::<u32>(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(matched, 2);
+        assert!(cache.evict_lru_snapshot());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.evict_lru_snapshot());
+        assert!(cache.is_empty());
+        assert_eq!(*pin, 42);
+        assert_eq!(Arc::strong_count(&pin), 1);
+    }
+
+    #[test]
+    fn radix_page_replacement_preserves_the_borrowed_generation() {
+        let mut table = page_table();
+        let first = table.allocate(Device::Gpu(0)).unwrap();
+        let second = table.allocate(Device::Gpu(0)).unwrap();
+        let mut cache = PrefixCache::new();
+        let key = [4, 3, 2];
+        cache.insert_pages(&key, &[first], &mut table);
+        cache.insert_pages(&key, &[first], &mut table);
+        assert_eq!(table.pages[&first].ref_count, 2);
+        let retired = table.allocate(Device::Gpu(0)).unwrap();
+        table.free(retired);
+        for invalid in [retired, PageId::MAX] {
+            assert_eq!(
+                cache.insert_pages(&key, &[second, invalid], &mut table),
+                PrefixMatch::default()
+            );
+            assert_eq!(table.pages[&second].ref_count, 1);
+            assert_eq!(cache.lookup(&key), (key.len(), vec![first]));
+        }
+        let active = cache.lookup_shared(&key, &mut table);
+        assert_eq!(cache.insert_pages(&key, &[second], &mut table), active);
+        assert!(cache.remove(&key).is_empty());
+        assert_eq!(cache.release_shared(&key, 3, &mut table), [first]);
+        cache.insert_pages(&key, &[second], &mut table);
+        assert_eq!(table.pages[&first].ref_count, 1);
+        assert_eq!(table.pages[&second].ref_count, 2);
+        assert_eq!(cache.evict_lru(1, &mut table), [second]);
+        assert_eq!(table.pages[&second].ref_count, 1);
+        assert!(cache.is_empty());
     }
 
     #[test]

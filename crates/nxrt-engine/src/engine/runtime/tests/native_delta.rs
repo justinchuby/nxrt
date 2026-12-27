@@ -590,6 +590,113 @@ fn middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version() 
 }
 
 #[test]
+fn recurrent_radix_replays_only_the_gap_after_the_longest_saved_cut() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let reference_dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let mut oracle = compressed_native_engine(reference_dir.path(), true)?;
+    let id = engine.create_session()?;
+    let full = |ids: &[TokenId], boundary| {
+        let mut r = request(ids.to_vec(), SessionPromptMode::Full);
+        r.options.semantic_prefix_len = Some(boundary);
+        r
+    };
+
+    let original = [1, 2, 3, 4, 5, 6, 7];
+    let edited = [1, 2, 3, 14, 5, 6, 7];
+    engine.generate_in_session(id, full(&original, 3))?;
+    let version = engine.native_session_version(id)?;
+    let control = crate::GenerationControl::new();
+    let cancel = control.clone();
+    let control = control.with_checkpoint(move |point| {
+        if point == crate::GenerationBoundary::BeforeSemanticCommit {
+            assert!(cancel.cancel());
+        }
+        Ok(())
+    });
+    let err = engine
+        .generate_native_at_version(version, full(&edited, 5), Some(control))
+        .unwrap_err();
+    assert!(err.is::<crate::GenerationCancelled>(), "{err:#}");
+    assert_eq!(engine.native_session_version(id)?, version);
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 1);
+    // The cancelled capture must not leak a five-row checkpoint. A later
+    // edit inside that checkpoint can still reuse the three-row ancestor.
+    for (ids, boundary, hit) in [
+        (edited, 5, 3),
+        (original, 5, 3),
+        ([1, 2, 3, 14, 5, 16, 7], 6, 5),
+        ([1, 2, 3, 14, 5, 16, 8], 4, 3),
+        ([1, 12, 3, 14, 5, 16, 8], 5, 0),
+    ] {
+        let base = engine.native_session_version(id)?;
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = updates.clone();
+        let control = crate::GenerationControl::new().with_prompt_progress(move |progress| {
+            sink.lock()
+                .unwrap()
+                .push((progress.cache, progress.processed));
+            Ok(())
+        });
+        let got = engine.generate_native_at_version(base, full(&ids, boundary), Some(control))?;
+        assert_eq!(
+            *updates.lock().unwrap(),
+            [(hit, hit), (hit, boundary), (hit, ids.len())]
+        );
+        let timing = got.timings.unwrap();
+        assert_eq!(got.prefix_cache_hit_len, hit);
+        assert_eq!(timing.cached_prompt_tokens, hit);
+        assert_eq!(timing.prompt_tokens, ids.len() - hit);
+        let fresh_id = oracle.create_session()?;
+        let fresh =
+            oracle.generate_in_session(fresh_id, request(ids.to_vec(), SessionPromptMode::Full))?;
+        assert_eq!(fresh.prefix_cache_hit_len, 0);
+        assert_eq!(fresh.token_ids, got.token_ids);
+        let actual = engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .snapshot_past()?
+            .host_contents();
+        let reference = oracle.native_session.as_mut().unwrap();
+        let whole = reference.snapshot_past()?.host_contents();
+        assert_eq!(actual.len(), whole.len());
+        for (name, (shape, dtype, bytes)) in &actual {
+            let (dims, ty, expected) = &whole[name];
+            assert_eq!(
+                (shape, dtype, bytes.len()),
+                (dims, ty, expected.len()),
+                "{name}"
+            );
+            if *dtype == nxrt_ir::DataType::Float32 {
+                // Single-row and batched projections can round differently.
+                for (a, b) in bytes.chunks_exact(4).zip(expected.chunks_exact(4)) {
+                    let a = f32::from_ne_bytes(a.try_into().unwrap());
+                    let b = f32::from_ne_bytes(b.try_into().unwrap());
+                    assert!(
+                        a == b || (a - b).abs() <= f32::EPSILON,
+                        "{name}: {a} vs {b}"
+                    );
+                }
+            } else {
+                assert!(bytes == expected, "{name} differs from full prefill");
+            }
+        }
+        // Repeat the same forward shapes without any snapshot restore.
+        reference.reset()?;
+        for chunk in [&ids[..hit], &ids[hit..boundary], &ids[boundary..]] {
+            reference.prefill_prefix(chunk)?;
+        }
+        let split = reference.snapshot_past()?.host_contents();
+        assert!(
+            actual == split,
+            "state differs from fresh segmented execution at {hit}/{boundary}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn active_recurrent_edit_restores_only_an_exact_joint_boundary() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), true)?;

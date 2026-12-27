@@ -2832,8 +2832,7 @@ fn prompt_progress_distinguishes_new_semantic_prefill_from_reused_snapshot() -> 
 }
 
 #[test]
-fn native_semantic_prefix_rejects_foreign_state_and_requires_exact_boundary() -> anyhow::Result<()>
-{
+fn native_semantic_prefix_rejects_foreign_state_at_exact_and_shorter_cuts() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let mut source = compressed_native_engine(directory.path(), true)?;
     let mut destination = compressed_native_engine(directory.path(), true)?;
@@ -2865,11 +2864,18 @@ fn native_semantic_prefix_rejects_foreign_state_and_requires_exact_boundary() ->
     assert_eq!(destination.native_recurrent_prefix_stats.hits, 0);
 
     request.options.semantic_prefix_len = Some(4);
-    let result = destination.generate_in_session(target, request.clone())?;
-    assert_eq!(
-        result.prefix_cache_hit_len, 0,
-        "three tokens cannot supply a four-token boundary"
+    let error = destination
+        .generate_in_session(target, request.clone())
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("original physical owner"),
+        "{error:#}"
     );
+    assert_eq!(destination.session_token_count(target)?, 0);
+    assert_eq!(destination.native_recurrent_prefix_stats.hits, 0);
+    assert!(destination.prefix_cache.evict_lru_snapshot());
+    let result = destination.generate_in_session(target, request.clone())?;
+    assert_eq!(result.prefix_cache_hit_len, 0);
     assert_eq!(result.token_ids, expected);
     let peer = destination.create_session()?;
     let result = destination.generate_in_session(peer, request)?;
