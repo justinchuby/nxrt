@@ -856,6 +856,19 @@ Use `import_sam3_video_parent` to admit the streaming frame program, prompt,
 detector, tracker, external-mask initializer, and frame policy together.
 It checks the shared frame geometry and detector prompt width. It does not
 create sessions, tokenize prompts, or select storage slots.
+
+The Cargo example runs this composition on Native CPU over ordered PNG or
+JPEG frames and prints each frame's visible objects, scores, and pixel boxes.
+Pass token IDs from the checkpoint's tokenizer (without padding). The example
+uses one fixed prompt and forward-only history; it does not open video containers.
+
+```text
+cargo run -p onnx-transformers-importer --example sam3_video -- CHECKPOINT MAPPING_BYTES BANK_SLOTS SEED_BYTES OUTPUT_PIXELS TOKEN_IDS FRAME...
+```
+
+The limits bound retained checkpoint mappings, frame-bank slots and seed bytes,
+and total projected mask pixels per frame. Conditioning frames are retained;
+increase the slot budget if the stream cannot fit.
 `import_sam3_video_frame_program` imports the nested streaming image recipe
 from `processor_config.json`. It produces normalized Float32 NCHW pixels for
 the matching detector and Int64 `original_sizes` in height-width order.
