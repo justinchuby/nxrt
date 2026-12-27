@@ -28,8 +28,9 @@ pub use growth::{
 };
 mod handoff;
 pub use handoff::{
-    PendingHostCheckpoint, PendingResidentStandby, ResidentHandoff, ResidentPrefetch,
-    ResidentReplica, ResidentTransfer, StagedResidentStandby,
+    PendingHostCheckpoint, PendingResidentCheckpoint, PendingResidentStandby, ResidentHandoff,
+    ResidentPrefetch, ResidentReplica, ResidentTransfer, StagedResidentCheckpoint,
+    StagedResidentStandby,
 };
 
 /// Per-transfer payload ceilings in bytes. The default permits sharing
@@ -122,18 +123,24 @@ impl ResidentState {
     ) -> Result<TensorState> {
         let mut readback = self.readback(host);
         loop {
-            match readback.advance(&check)? {
+            match readback.advance(self, &check)? {
                 ControlFlow::Continue(next) => readback = next,
-                ControlFlow::Break(complete) => return Ok(complete),
+                ControlFlow::Break(complete) => return Ok(self.finish_readback(complete)),
             }
         }
     }
 
-    fn readback<'a>(&'a self, host: &'a HostTensorAllocator) -> Readback<'a> {
+    fn readback<'a>(&self, host: &'a HostTensorAllocator) -> Readback<'a> {
         Readback {
-            source: self,
             host,
             pending: Vec::with_capacity(self.values.len()),
+        }
+    }
+
+    fn finish_readback(&self, slots: Vec<PendingHostTensor>) -> TensorState {
+        TensorState {
+            spec: self.layout.spec.clone(),
+            values: slots.into_iter().map(PendingHostTensor::publish).collect(),
         }
     }
 
@@ -147,20 +154,31 @@ impl ResidentState {
 // Keep completed Host allocations provisional through the last authority
 // check. Dropping an incomplete readback refunds them without pooling.
 struct Readback<'a> {
-    source: &'a ResidentState,
     host: &'a HostTensorAllocator,
     pending: Vec<PendingHostTensor>,
 }
 
 impl Readback<'_> {
-    fn advance(mut self, check: impl Fn() -> Result<()>) -> Result<ControlFlow<TensorState, Self>> {
+    fn next_slot<'s>(&self, source: &'s ResidentState) -> (&'s str, usize) {
+        let i = self.pending.len();
+        (
+            &source.layout.spec.0.slots[i].name,
+            source.values[i].byte_len(),
+        )
+    }
+
+    fn advance(
+        mut self,
+        source: &ResidentState,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<ControlFlow<Vec<PendingHostTensor>, Self>> {
         check()?;
-        let spec = &self.source.layout.spec;
+        let spec = &source.layout.spec;
         let owner = self.host.provider();
         let i = self.pending.len();
-        let value = &self.source.values[i];
+        let value = &source.values[i];
         let slot = &spec.0.slots[i];
-        let dims = &self.source.layout.slots[i].1;
+        let dims = &source.layout.slots[i].1;
         if nxrt_ir::checked_expected_bytes(slot.dtype, dims) != Some(value.byte_len()) {
             return Err(rejected(format!(
                 "resident slot {:?} has {} bytes for {:?} {dims:?}. Bind a matching Device profile before download",
@@ -169,8 +187,7 @@ impl Readback<'_> {
                 slot.dtype
             )));
         }
-        let mut bytes = self
-            .source
+        let mut bytes = source
             .layout
             .stream
             .readback_in(value, owner)
@@ -189,18 +206,12 @@ impl Readback<'_> {
         let tensor =
             unsafe { Tensor::from_owned_buffer(owner.clone(), slot.dtype, dims.clone(), buffer) };
         self.pending.push(PendingHostTensor::new(tensor));
-        if self.pending.len() < self.source.values.len() {
-            return Ok(ControlFlow::Continue(self));
-        }
         check()?;
-        Ok(ControlFlow::Break(TensorState {
-            spec: spec.clone(),
-            values: self
-                .pending
-                .into_iter()
-                .map(PendingHostTensor::publish)
-                .collect(),
-        }))
+        if self.pending.len() < source.values.len() {
+            Ok(ControlFlow::Continue(self))
+        } else {
+            Ok(ControlFlow::Break(self.pending))
+        }
     }
 }
 

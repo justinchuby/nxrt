@@ -256,7 +256,9 @@ such as `--jobs=4` go to Bazel. The suite uses Native CPU and local plugin
 fixtures with ORT disabled. No weights, live tools or accelerator are required.
 
 The three [agent traces](delta.md) cover a 32K prompt with 100 tool returns,
-a simulated wait with peer traffic and a middle edit. The eight-way fork
+a simulated wait with peer traffic and a middle edit. A separate recurrent
+case extends a shorter saved prefix after cancellation and compares the
+result with fresh segmented and whole-prompt execution. The eight-way fork
 runs against the paged cache. Run [scheduler fairness](fair-prefill.md)
 separately. External tool journaling, compaction policy and end-to-end agent
 latency belong to separate application experiments.
@@ -332,6 +334,7 @@ completed invocation from the caller's decision to publish it.
 |Delayed tool result|Reject the old version even after slot reuse.|
 |Cancel after sampling|Accept two of four candidates. Retry and compare with uninterrupted generation.|
 |Sibling failure or veto|Retain the published output and state together. A lost transfer quarantines both endpoints.|
+|Host checkpoint before commit|Read a 4-byte slot then a 16-byte slot. Stop before either read or after both. Check no later transfer, no retained provisional storage and an intact replacement writer. Refuse the second allocation under a 19-byte grant. After growth, lose the Device fence before publication and retry on the original runtime.|
 |Random loop|Cancel, replay and compare draws and carried fields. Untaken branches consume no draws.|
 
 The suite also checks 19 rows across a 16-row page boundary, misaligned

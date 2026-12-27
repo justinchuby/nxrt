@@ -2435,6 +2435,47 @@ the version for the completed copy. A failed copy returns no output handles
 and leaves the old epoch current. A lost fence on the original runtime can
 still require its previous checkpoint. Ordinary publication adds no copy.
 
+To schedule work between slot reads, use the same path explicitly.
+`ReadyResidentStep::prefetch_checkpoint` reserves the candidate's writer
+throughout the copy. In contrast, `ResidentPin::prefetch_checkpoint` reads
+a previously committed version and holds no writer. Neither cursor holds a
+stream transaction across calls.
+
+```text
+fenced candidate    decision and whole-checkpoint budget
+        │
+        ├─ advance → Host slot 0 ─ pause ─ advance → Host slot 1
+        │                                                │
+        │             all reads complete, still private ─┘
+        │
+        └─ publish → Device version and Host recovery pin at the same epoch
+```
+
+```rust
+use std::ops::ControlFlow;
+if let Some(mut pending) = ready.prefetch_checkpoint(&host, limit, decide)? {
+    loop {
+        let (slot, bytes) = pending.next_slot();
+        schedule_read(slot, bytes)?;
+        match pending.advance()? {
+            ControlFlow::Continue(next) => pending = next,
+            ControlFlow::Break(staged) => {
+                let (step, saved) = staged.publish()?;
+                assert_eq!(step.state.version(), saved.version());
+                break;
+            }
+        }
+    }
+}
+```
+
+Each advance reads one slot synchronously into its final Host allocation.
+Dropping the cursor or the fully staged checkpoint aborts the attempt and
+refunds those allocations without pooling. The final commit rechecks the
+writer and Device health. A late cancellation or failed Device fence cannot
+turn the private copy into a recovery pin. Keep the prior pin through this
+decision.
+
 This is opt-in, in-process recovery. Repair and takeover reject an older
 checkpoint. Explicitly restoring older data through a write ticket commits
 a fresh epoch. A caller that needs every committed version recoverable must
@@ -2833,6 +2874,8 @@ upload, the first fence and an unrelated later fence.
 Run `cargo test --locked -p nxrt-session --lib resident::tests::growth`.
 On a CUDA runner with `NXRT_CUDA_PLUGIN_PATH` set, add the hardware check
 `cargo test --locked -p nxrt-session --lib cuda_growth_across_static_profiles -- --ignored`.
+The CUDA case also stages the new 4-byte carry and 32-byte state separately
+before publishing the grown Device version with its Host recovery pin.
 The fixture verifies transfer accounting and ordering. Hardware latency,
 physical peak memory and peer copies remain unverified.
 
