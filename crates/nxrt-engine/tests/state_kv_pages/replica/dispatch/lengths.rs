@@ -100,7 +100,112 @@ fn metal_independent_prefixes_rebase_shared_pages_masks_and_serial_inputs() -> a
     check_prefixes(Some(metal()?))
 }
 
+fn chunk_prefixes(
+    plugin: Option<&Arc<PluginExecutionProvider>>,
+    size: usize,
+    global: bool,
+    pages: usize,
+) -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=34 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let graph = build_graph(
+        [None; 2],
+        [1.; 2],
+        [None; 2],
+        Scores::Chunks {
+            size,
+            global,
+            holes: false,
+        },
+    )?;
+    let input = NativeKvInput {
+        input: graph.inputs()[0],
+        capacity: 64.try_into()?,
+    };
+    let region = with_reader_lengths(
+        nxrt_ir::state::NativeStateGraph::new(graph, &[input]).map_err(anyhow::Error::msg)?,
+    )?;
+    let layout = ReplicaLayout {
+        queries: 1,
+        batch: 1,
+        blocks: 3,
+        blocks_per_sequence: 3,
+    };
+    let placement = match plugin {
+        Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+        None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+    };
+    // KV pool, block table, lengths, Q, two outputs and optional mask.
+    let columns = pages * 16;
+    let mask_bytes = if size == 16 && !global { 0 } else { columns };
+    let limit = columns * 16 + pages * 4 + 16 + 16 + 32 + mask_bytes;
+    let mut reader = store.compile_bound_rows(layout, region, placement, limit, false)?;
+    let rows = [("q", &[0.; 4][..]), ("k", &[35., 1.]), ("v", &[35., -35.])];
+    let cases = [[17i64, 31], [1, 35], [32, 33], [34, 35], [35, 0], [16, 1]];
+    for (case, ends) in cases.into_iter().enumerate() {
+        let raw = ends.map(i64::to_le_bytes);
+        let masks = [
+            ("a", KvRowMask::ValidLength(&raw[0])),
+            ("b", KvRowMask::ValidLength(&raw[1])),
+        ];
+        let (pending, writes) = reader.stage_chunks([(
+            reserve(&head),
+            [KvRowInputs {
+                rows: &rows,
+                masks: &masks,
+            }],
+        )])?;
+        // The physical end 35 determines membership. Uniform logits
+        // give the mean of the remaining values after prefix clipping.
+        let start = (34 / size * size) as i64;
+        let mut empty = true;
+        assert_eq!(pending[0].contexts()[0].len(), 2);
+        for (i, (actual, end)) in pending[0].contexts()[0].iter().zip(ends).enumerate() {
+            assert_eq!(actual.len(), 4);
+            let lo = if global && i == 1 { 0 } else { start };
+            let x = if end <= lo {
+                0.
+            } else {
+                empty = false;
+                (lo + 1 + end) as f32 / 2.
+            };
+            assert!(
+                actual
+                    .iter()
+                    .zip([x, -x, x, -x])
+                    .all(|(got, want)| (got - want).abs() < 1e-5),
+                "chunk {size}, global {global}, ends {ends:?}, got {actual:?}, expected ±{x}"
+            );
+        }
+        if empty {
+            assert_eq!((writes.pages, writes.kv_bytes), (0, 0));
+        }
+        if case + 1 == cases.len() {
+            // Empty reads must not truncate the append.
+            let live = pending
+                .into_iter()
+                .next()
+                .unwrap()
+                .publish_prefix(1.try_into()?)?;
+            assert_eq!(live.get().rows(), 35);
+        }
+    }
+    let uploaded: u64 = reader
+        .binding_transfers()
+        .filter(|(name, _)| name.starts_with("mask"))
+        .map(|(_, stats)| stats.host_upload_bytes)
+        .sum();
+    assert_eq!(uploaded, (cases.len() * mask_bytes) as u64);
+    Ok(())
+}
+
 fn check_prefixes(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
+    for (size, global, pages) in [(16, false, 1), (8, false, 1), (15, false, 2), (16, true, 3)] {
+        chunk_prefixes(plugin.as_ref(), size, global, pages)?;
+    }
     let (store, cpu) = setup()?;
     let head = store.start()?;
     for i in 1..=48 {
@@ -272,12 +377,12 @@ enum Scores {
     },
 }
 
-fn region_with(
+fn build_graph(
     left: [Option<i64>; 2],
     scale: [f32; 2],
     caps: [Option<f32>; 2],
     scores: Scores,
-) -> anyhow::Result<KvRowRegion> {
+) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 40,
         max_inline_bytes: 512,
@@ -351,7 +456,16 @@ fn region_with(
         g.output(&format!("y{i}"), &y)?;
     }
     g.kv_state_output("next", &next)?;
-    let graph = g.finish()?;
+    Ok(g.finish()?)
+}
+
+fn region_with(
+    left: [Option<i64>; 2],
+    scale: [f32; 2],
+    caps: [Option<f32>; 2],
+    scores: Scores,
+) -> anyhow::Result<KvRowRegion> {
+    let graph = build_graph(left, scale, caps, scores)?;
     let input = NativeKvInput {
         input: graph.inputs()[0],
         capacity: (EDGE + 2).try_into()?,
