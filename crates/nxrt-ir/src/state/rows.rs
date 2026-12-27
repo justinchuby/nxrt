@@ -152,7 +152,7 @@ impl KvRowRegion {
                 ..
             } = op
             {
-                let (z, axis) = group::log_normalizer(g, *id, *mode)?;
+                let (z, axis) = mode.log_normalizer(g, *id)?;
                 axes.insert(axis);
                 reductions.insert(*output, z);
             }

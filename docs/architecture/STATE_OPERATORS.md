@@ -4367,19 +4367,20 @@ reader reserves at most three 16-key pages and uploads 48 padding bytes.
 The first query can straddle a different page from the last. These are
 input payloads. Provider-private score or KV temporaries depend on the EP.
 Drift can index the physical pages directly for multiple queries per
-lane when the graph supplies `nonpad_kv_seqlen`. Without lengths the
-multi-row case stays eligible for tiled attention. Drift packs each
+lane when the graph supplies `nonpad_kv_seqlen`. Without lengths a
+context-only multi-row read stays eligible for tiled attention. Drift packs each
 Boolean row into 32-bit words for indexed reads. At 32,768 keys the
 shader input for a full Boolean row is 4,096 bytes. For a repeated
 column it is one word per row. With two heads and 18 independent
 queries the repeated mask takes 36 binding bytes (144 for FP32),
 independent of key count.
 
-On a backend with 32-lane subgroups, Drift can stream an indexed FP32
-row with at least 512 logical key slots and key and value widths up to
-128 each. With live lengths the final query aligns with the final valid
-key. A fixed bank with one query uses the ONNX top-left causal origin,
-even if many keys are present.
+On a backend with 32-lane subgroups, Drift can stream indexed FP32
+attention with key and value widths up to 128 each. For context alone
+the threshold is 512 logical keys. When a reader also requests log Z,
+shorter rows use the same shader with one subgroup. With live lengths
+the final query aligns with the final valid key. A fixed bank without
+lengths uses the ONNX top-left causal origin.
 
 One workgroup owns a query and head. Multi-row reads use one subgroup
 per workgroup. For a single query, up to eight subgroups share a row
@@ -4392,6 +4393,15 @@ nonzero probability and merges the partial contexts in subgroup order.
 This trades a second K read for eliminating the two dense intermediate
 matrices. In particular, a NaN in V cannot poison a row after its weight
 has rounded to zero. Caller-supplied biases retain their declared shape.
+
+The [indexed rewrite](../../crates/nxrt-ep-drift/src/operators/attention/indexed.rs)
+can replace the only consumer of masked scores when it reduces the key
+axis with dimensions retained. Both present K/V ports must be absent or
+unused. After the stripe merge, one lane writes `maximum + log(total)`
+from the same shifted sum that normalizes the context. Empty rows return
+negative infinity. The extra output has shape `[B,H,U,1]` even when
+`[B,H,U,K]` would exceed the backend tensor limit. Unsupported shapes,
+observable scores or another score mode leave the original graph intact.
 
 The [Metal comparison](../validation/state-kv/README.md#streaming-indexed-attention)
 separates provider workspace from binding bytes. Other indexed shapes keep

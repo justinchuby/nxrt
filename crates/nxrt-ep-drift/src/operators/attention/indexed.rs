@@ -4,6 +4,7 @@ use super::*;
 use nxrt_ir::{
     Graph, NodeId, ValueId, WeightRef, as_static_shape,
     graph_rewrite::{self, OptimizationPass, PassContext},
+    state::KvScoreMode,
 };
 
 pub(crate) struct Fuse {
@@ -26,6 +27,7 @@ pub(super) struct Pages {
     pub size: i32,
     pub columns: i32,
     pub mask_storage: MaskStorage,
+    pub log_normalizer: bool,
     // Signed [B,H,Q,1 or 2] exclusive ends or half-open intervals.
     pub bounds: Option<[i32; 4]>,
 }
@@ -64,10 +66,15 @@ impl Plan {
             self.mask,
             Some(self.pages),
         )?;
+        let mut outputs = vec![self.output.clone()];
+        if self.pages.log_normalizer {
+            let [b, h, _, u, ..] = self.geometry;
+            outputs.push(vec![b as usize, h as usize, u as usize, 1]);
+        }
         Ok(Box::new(AttentionKernel {
             graph: DeviceGraph { handle, backend },
             inputs: self.inputs.clone(),
-            outputs: vec![self.output.clone()],
+            outputs,
             mask: self.mask.is_some(),
             has_past: false,
             past: 0,
@@ -443,6 +450,7 @@ fn bounded_mask(g: &Graph, mask: ValueId, scores: [usize; 4]) -> Option<BoundedM
 }
 
 struct Candidate {
+    reduction: Option<NodeId>,
     mask_projection: Option<(ValueId, Vec<NodeId>)>,
     reads: [(ValueId, Vec<NodeId>); 2],
     fused: Node,
@@ -452,7 +460,37 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     if n.op_type != "Attention" || !n.overload.is_empty() || n.has_runtime_artifact() {
         return None;
     }
-    let mut spec = AttentionSpec::parse(n, g.effective_opset(n)?)?;
+    let opset = g.effective_opset(n)?;
+    // Only remove the score port once its entire observable use is
+    // accounted for. Ordinary Attention still rejects fourth outputs.
+    let (mut spec, reduction) = if let [Some(y), _, _, Some(scores)] = n.outputs() {
+        if !subgroup || n.attr("qk_matmul_output_mode")?.as_int()? != KvScoreMode::Masked as i64 {
+            return None;
+        }
+        // The plugin bridge can assign SSA values to omitted optional
+        // outputs. They may disappear only if neither has an observer.
+        if n.outputs()[1..3]
+            .iter()
+            .flatten()
+            .any(|&id| g.value(id).is_graph_output() || !g.uses(id).is_empty())
+        {
+            return None;
+        }
+        let (z, _) = KvScoreMode::Masked.log_normalizer(g, *scores)?;
+        let id = g.value(z).producer()?;
+        if g.effective_opset(g.node(id))? < 18 {
+            return None;
+        }
+        let mut context = n.clone();
+        context.set_outputs(vec![Some(*y)]);
+        context.attributes.remove("qk_matmul_output_mode");
+        (
+            AttentionSpec::parse(&context, opset)?,
+            Some((*scores, z, id)),
+        )
+    } else {
+        (AttentionSpec::parse(n, opset)?, None)
+    };
     let &[Some(q), Some(k), Some(v), ..] = n.inputs() else {
         return None;
     };
@@ -466,15 +504,24 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         return None;
     }
     let mut ports = vec![q, k.pool, v.pool];
-    // Preserve tiled attention for multi-row queries without live lengths.
+    // Preserve tiled attention for context-only banks without live lengths.
     let query = shape(g, q, DataType::Float32)?;
     let &[batch, heads, rows, _] = query.as_slice() else {
         return None;
     };
-    if rows != 1 && !spec.external_cache {
+    if rows != 1 && !spec.external_cache && reduction.is_none() {
         return None;
     }
     let scores = [batch, heads, rows, k.logical[2]];
+    if let Some((id, z, _)) = reduction {
+        // The unmaterialized scores can exceed the backend tensor limit.
+        if g.value(id).tensor_dtype()? != DataType::Float32
+            || as_static_shape(g.value(id).tensor_shape()?)? != scores
+            || shape(g, z, DataType::Float32)? != [batch, heads, rows, 1]
+        {
+            return None;
+        }
+    }
     let mut mask_projection = None;
     let mut inputs = vec![query, k.logical, v.logical];
     let mut mask_storage = MaskStorage::Bias;
@@ -515,13 +562,13 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     }
     // Only the streaming shader can admit a logical score matrix larger
     // than a Drift tensor. Every actual port, including masks, passed shape().
-    let attention = spec.geometry(&inputs).or_else(|| {
-        if !subgroup {
-            return None;
-        }
+    let log_normalizer = reduction.is_some();
+    let attention = if !log_normalizer && let Some(a) = spec.geometry(&inputs) {
+        a
+    } else {
         let a = spec.geometry_with_options(&inputs, false)?;
-        lowering::stream::eligible(a.geometry).then_some(a)
-    })?;
+        (subgroup && lowering::stream::eligible(a.geometry, log_normalizer)).then_some(a)?
+    };
     let output = n.outputs()[0]?;
     let result = shape(g, output, DataType::Float32)?;
     if attention.outputs[0] != result {
@@ -538,6 +585,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         size: k.physical[1] as i32,
         columns: table[1] as i32,
         mask_storage,
+        log_normalizer,
         bounds: match &limits {
             Some((_, shape)) => Some(checked_dims(shape)?.try_into().ok()?),
             None => None,
@@ -559,7 +607,9 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         n.id(),
         OP,
         ports.into_iter().map(Some).collect(),
-        vec![output],
+        std::iter::once(output)
+            .chain(reduction.map(|(_, z, _)| z))
+            .collect(),
     );
     fused.set_domain(crate::drift::DRIFT_DOMAIN);
     fused.version = Some(1);
@@ -572,6 +622,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         external_cache: spec.external_cache,
     }));
     Some(Candidate {
+        reduction: reduction.map(|(_, _, id)| id),
         mask_projection,
         reads: [(key, k.nodes), (value, v.nodes)],
         fused,
@@ -608,6 +659,7 @@ impl OptimizationPass for Fuse {
                 .into_iter()
                 .map(|candidate| {
                     let mut nodes = vec![candidate.fused.id()];
+                    nodes.extend(candidate.reduction);
                     if let Some((mask, chain)) = candidate.mask_projection
                         && seen.insert(mask)
                         && private(mask)
@@ -1443,6 +1495,96 @@ mod tests {
         Ok(())
     }
 
+    fn with_normalizer(mut g: Graph, axis: i64, placeholders: bool) -> Graph {
+        let y = g.outputs()[0];
+        let id = g.value(y).producer().unwrap();
+        let [b, h, u, _] = as_static_shape(g.value(y).tensor_shape().unwrap()).unwrap()[..] else {
+            unreachable!()
+        };
+        let k = g.node(id).inputs()[1].unwrap();
+        let keys = as_static_shape(g.value(k).tensor_shape().unwrap()).unwrap()[2];
+        let scores = g.create_value(DataType::Float32, static_shape([b, h, u, keys]));
+        let [key, value] = [4, 3].map(|width| {
+            placeholders
+                .then(|| g.create_value(DataType::Float32, static_shape([b, 1, keys, width])))
+        });
+        g.set_node_outputs(id, vec![Some(y), key, value, Some(scores)]);
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("qk_matmul_output_mode".into(), nxrt_ir::Attribute::Int(2));
+        let axes = g.create_value(DataType::Int64, static_shape([1]));
+        g.set_initializer(
+            axes,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                axis.to_le_bytes().to_vec(),
+            ))),
+        );
+        let z = g.create_value(DataType::Float32, static_shape([b, h, u, 1]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "ReduceLogSumExp",
+            vec![Some(scores), Some(axes)],
+            vec![z],
+        ));
+        g.add_output(z);
+        g
+    }
+
+    #[test]
+    fn streaming_proves_the_entire_score_use_and_preserves_both_outputs() {
+        for (mut g, subgroup, accept) in [
+            (with_normalizer(graph(), -1, false), true, true),
+            (with_normalizer(with_rows(3), 3, true), true, true),
+            (with_normalizer(oversized_grid(4), -1, false), true, true),
+            (with_normalizer(oversized_grid(129), -1, false), true, false),
+            (with_normalizer(graph(), -1, false), false, false),
+            (with_normalizer(graph(), 2, false), true, false),
+        ] {
+            let original = g.outputs().to_vec();
+            let nodes = g.num_nodes();
+            Fuse { subgroup }.run(&mut g, &PassContext::new()).unwrap();
+            g.validate().unwrap();
+            assert_eq!(g.outputs(), original);
+            assert_eq!(g.num_nodes(), if accept { 1 } else { nodes });
+            if accept {
+                let node = g.node(g.value(original[0]).producer().unwrap());
+                assert_eq!(node.outputs(), [Some(original[0]), Some(original[1])]);
+                assert!(Plan::resolve(&g, node).unwrap().pages.log_normalizer);
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_never_hides_an_observed_present_or_score() {
+        for port in 1..=3 {
+            for public in [true, false] {
+                let mut g = with_normalizer(graph(), -1, true);
+                let id = g.value(g.outputs()[0]).producer().unwrap();
+                let v = g.node(id).outputs()[port].unwrap();
+                if public {
+                    g.add_output(v);
+                } else {
+                    let shape = g.value(v).tensor_shape().unwrap().to_vec();
+                    let copy = g.create_value(DataType::Float32, shape);
+                    g.insert_node(Node::new(NodeId(0), "Identity", vec![Some(v)], vec![copy]));
+                    g.add_output(copy);
+                }
+                assert!(group(&g, g.node(id), true).is_none());
+            }
+        }
+        let mut g = with_normalizer(graph(), -1, true);
+        let id = g.value(g.outputs()[0]).producer().unwrap();
+        for mode in [0, 1, 3] {
+            g.node_mut(id).attributes_mut().insert(
+                "qk_matmul_output_mode".into(),
+                nxrt_ir::Attribute::Int(mode),
+            );
+            assert!(group(&g, g.node(id), true).is_none());
+        }
+    }
+
     #[test]
     fn only_streaming_can_exceed_the_materialized_score_limit() {
         // The logical score count exceeds i32::MAX. All ports still fit.
@@ -1680,6 +1822,7 @@ mod tests {
             size: 2,
             columns: 3,
             mask_storage: MaskStorage::Bias,
+            log_normalizer: false,
             bounds: None,
         };
         let indices = [0, 1, 2, 0, 0, 1];

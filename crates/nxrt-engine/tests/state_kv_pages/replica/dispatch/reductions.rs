@@ -15,6 +15,16 @@ fn native(graph: &Graph) -> anyhow::Result<KvRowRegion> {
 
 #[test]
 fn mixed_outputs_survive_a_partial_cut_and_single_step_retry() -> anyhow::Result<()> {
+    mixed(None)
+}
+
+#[test]
+#[ignore = "requires the exclusive Drift Metal plugin with Host I/O"]
+fn metal_mixed_outputs_survive_a_partial_cut_and_single_step_retry() -> anyhow::Result<()> {
+    mixed(Some(metal()?))
+}
+
+fn mixed(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
     let graph = crate::batch::reduction_graph(KvScoreMode::Masked, -1)?;
     let (store, _) = setup()?;
     let values = [[2., 4.], [4., 6.]];
@@ -45,7 +55,10 @@ fn mixed_outputs_survive_a_partial_cut_and_single_step_retry() -> anyhow::Result
     }
     for bound in [false, true] {
         let head = store.start()?;
-        let builder = InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu);
+        let builder = match &plugin {
+            Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+            None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+        };
         let mut reader = if bound {
             store.compile_bound_rows(LAYOUT, native(&graph)?, builder, 4096, false)?
         } else {
@@ -53,6 +66,12 @@ fn mixed_outputs_survive_a_partial_cut_and_single_step_retry() -> anyhow::Result
                 .host_replica(LAYOUT, &HostTensorAllocator::standalone())?
                 .compile_rows(native(&graph)?, builder)?
         };
+        if plugin.is_some() {
+            assert!(
+                reader.graph().num_nodes() > 0
+                    && reader.graph().nodes().values().all(is_plugin_fused_node)
+            );
+        }
         assert_eq!(reader.runs_per_batch(), 1);
         let (mut pending, _) = reader.stage_chunks([(reserve(&head), steps)])?;
         let chunk = pending.pop().unwrap();
@@ -120,6 +139,16 @@ fn bank(repeat: bool) -> anyhow::Result<KvRowRegion> {
 
 #[test]
 fn grouped_reductions_follow_head_order_and_binding_budget() -> anyhow::Result<()> {
+    grouped(None)
+}
+
+#[test]
+#[ignore = "requires the exclusive Drift Metal plugin with Host I/O"]
+fn metal_grouped_reductions_follow_head_order_and_binding_budget() -> anyhow::Result<()> {
+    grouped(Some(metal()?))
+}
+
+fn grouped(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
     let (store, cpu) = setup()?;
     let head = store.start()?;
     append(&cpu, &head, 0.)?;
@@ -139,7 +168,10 @@ fn grouped_reductions_follow_head_order_and_binding_budget() -> anyhow::Result<(
         store.compile_bound_rows(
             layout,
             bank(repeat)?,
-            InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+            match &plugin {
+                Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+                None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+            },
             limit,
             false,
         )
@@ -156,6 +188,12 @@ fn grouped_reductions_follow_head_order_and_binding_budget() -> anyhow::Result<(
         (true, single, 1),
     ] {
         let mut reader = build(repeat, limit)?;
+        if plugin.is_some() {
+            assert!(
+                reader.graph().num_nodes() > 0
+                    && reader.graph().nodes().values().all(is_plugin_fused_node)
+            );
+        }
         assert_eq!(reader.runs_per_batch(), runs);
         let feeds = KvRowInputs::unmasked(&queries[..if repeat { 1 } else { 2 }]);
         let (outputs, _) = reader.read(&[(pin.get(), feeds)])?;
