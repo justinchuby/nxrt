@@ -753,6 +753,31 @@ or incompatible target leaves runtime planning available without reading
 any prepared member. Propagate a selected member's read or approval error.
 The application owns authorization and the provider owns executable loading.
 
+For a tensor graph whose approved member is an ONNX wrapper with embedded
+EPContext data, reuse the configured source builder. The host authenticates
+the graph, weights, semantics, target and any plugin compatibility string
+together with the bytes. A matching interface alone cannot prove equivalence.
+
+```rust,ignore
+use onnx_model_package::PreparedSelection;
+let builder = InferenceSession::builder()
+    .model_graph(graph, weights)
+    .execution_provider(provider)
+    .weight_sharing_group(&group);
+let session = match selection {
+    PreparedSelection::Absent | PreparedSelection::Incompatible => builder.build()?,
+    PreparedSelection::Admitted(bytes) => {
+        builder.build_with_embedded_ep_context(&bytes, compatibility.as_deref())?
+    }
+};
+```
+
+An explicit compatibility string requires a positive primary plugin verdict.
+Omit it for a native EP that validates its own binary. The session rejects
+external tensor data, external context blobs and incompatible ports. Keep
+disk caching, context export and compiled Host covers disabled for this call.
+Surface errors on the selected artifact to the host.
+
 The following higher-level session builder integration remains a proposal.
 
 ```rust,ignore

@@ -430,7 +430,44 @@ fn build_in_store(
     store: &mut WeightStore,
     limits: &OnnxLoadLimits,
 ) -> Result<Graph, LoaderError> {
-    let model = parse_model(bytes, limits)?;
+    build_decoded(
+        parse_model(bytes, limits, limits::TensorStorage::AllowExternal)?,
+        model_dir,
+        files,
+        mode,
+        store,
+        limits,
+    )
+}
+
+/// Load an executable ONNX graph with inline tensor data only. Reject
+/// external references anywhere in the protobuf before resolving any files.
+/// Operator-specific resources (such as EPContext blobs) need their own checks.
+pub fn load_inline_model_bytes(
+    bytes: &[u8],
+    limits: &OnnxLoadLimits,
+) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
+    let model = parse_model(bytes, limits, limits::TensorStorage::InlineOnly)?;
+    let mut store = WeightStore::new();
+    let graph = build_decoded(
+        model,
+        Path::new(""),
+        &[],
+        FunctionLoading::InlineAll,
+        &mut store,
+        limits,
+    )?;
+    Ok((graph, Arc::new(store)))
+}
+
+fn build_decoded(
+    model: proto::onnx::ModelProto,
+    model_dir: &Path,
+    files: &[KeyedWeightFile],
+    mode: FunctionLoading<'_>,
+    store: &mut WeightStore,
+    limits: &OnnxLoadLimits,
+) -> Result<Graph, LoaderError> {
     let preserve = matches!(mode, FunctionLoading::Preserve);
     if preserve {
         validate_source_model_proto(&model)?;
@@ -617,9 +654,10 @@ fn validate_source_model_proto(model: &proto::onnx::ModelProto) -> Result<(), Lo
 fn parse_model(
     bytes: &[u8],
     limits: &crate::OnnxLoadLimits,
+    storage: limits::TensorStorage,
 ) -> Result<proto::onnx::ModelProto, LoaderError> {
     let mut span = trace_span("load.parse_model", "load");
-    let model = proto::decode_model(bytes, limits)?;
+    let model = proto::decode_with_policy(bytes, limits, storage)?;
     if let Some(span) = span.as_mut() {
         span.set_args(Args::new().bytes(bytes.len() as u64));
     }

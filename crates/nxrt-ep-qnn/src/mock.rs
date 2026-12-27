@@ -7767,10 +7767,12 @@ mod tests {
             (
                 context_replay::wrapper(&graph, "first", &binary),
                 context_replay::wrapper(&graph, "next", &binary),
+                graph,
             )
         };
-        let (first, next) = compile(2.);
-        let (other, _) = compile(3.);
+        let (first, next, source) = compile(2.);
+        let (other, _, _) = compile(3.);
+        let compiled = stats().graphs_finalized;
         let group = SharedWeightGroup::new("feedback");
         let owner = Arc::new(QnnExecutionProvider::with_shared_context(
             QnnSharedContext::new(runtime.clone()).unwrap(),
@@ -7785,29 +7787,44 @@ mod tests {
             }],
         )
         .unwrap();
-        let bind = |graph: &Graph, ep: Arc<QnnExecutionProvider>| {
-            InferenceSession::builder()
-                .model_graph(graph.clone(), Default::default())
+        let bind = |wrapper: &Graph, ep: Arc<QnnExecutionProvider>, original: Option<&Graph>| {
+            let builder = InferenceSession::builder()
                 .execution_provider(ep)
-                .weight_sharing_group(&group)
-                .build()
-                .unwrap()
-                .bind_state(
-                    &spec,
-                    &[GraphStateBinding {
-                        slot: "history",
-                        input: "x",
-                        output: "y",
-                    }],
-                )
-                .unwrap()
+                .weight_sharing_group(&group);
+            match original {
+                Some(graph) => {
+                    let bytes =
+                        nxrt_loader::encode_model(&nxrt_loader::Model::new(wrapper)).unwrap();
+                    builder
+                        .model_graph(graph.clone(), Default::default())
+                        .build_with_embedded_ep_context(&bytes, None)
+                }
+                None => builder
+                    .model_graph(wrapper.clone(), Default::default())
+                    .build(),
+            }
+            .unwrap()
+            .bind_state(
+                &spec,
+                &[GraphStateBinding {
+                    slot: "history",
+                    input: "x",
+                    output: "y",
+                }],
+            )
+            .unwrap()
         };
-        let mut a = bind(&first, owner.clone());
-        let mut b = bind(&next, Arc::new(QnnExecutionProvider::new(QnnConfig::htp())));
-        let mut c = bind(&first, owner.clone());
+        let mut a = bind(&first, owner.clone(), None);
+        let mut b = bind(
+            &next,
+            Arc::new(QnnExecutionProvider::new(QnnConfig::htp())),
+            Some(&source),
+        );
+        let mut c = bind(&first, owner.clone(), Some(&source));
+        assert_eq!(stats().graphs_finalized, compiled);
         assert_eq!(stats().contexts_from_binary, 1);
         assert_eq!(stats().graphs_retrieved, 2);
-        let mut different = bind(&other, owner.clone());
+        let mut different = bind(&other, owner.clone(), None);
         assert_eq!(stats().contexts_from_binary, 2);
         assert_eq!(group.stats().ep_shared_contexts, 3);
 
@@ -7868,7 +7885,7 @@ mod tests {
         drop(different);
         assert_eq!(group.stats().ep_shared_contexts, 1);
         // The provider stays attached but cannot keep a dead binary resident.
-        drop(bind(&first, owner.clone()));
+        drop(bind(&first, owner.clone(), None));
         assert_eq!(stats().contexts_from_binary, 3);
     }
 
