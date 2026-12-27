@@ -3387,7 +3387,10 @@ row costs 32,768 binding bytes. With a zero-left causal window the same
 reader reserves at most three 16-key pages and uploads 48 padding bytes.
 The first query can straddle a different page from the last. These are
 input payloads. Provider-private score or KV temporaries depend on the EP.
-Drift's indexed fusion currently requires one query per lane.
+Drift can index the physical pages directly for multiple queries per
+lane when the graph supplies `nonpad_kv_seqlen`. Without lengths the
+multi-row case stays eligible for tiled attention. The indexed path
+still materializes scores and probabilities.
 
 For a graph with an append, reserve a writer per lineage. The engine
 appends each row to a private fork before serving the readers from a
