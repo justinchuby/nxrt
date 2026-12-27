@@ -5,7 +5,7 @@ use super::{
     TensorStateSpec, VersionPin, WriteTicket, rejected,
 };
 use crate::{
-    HostTensorAllocator, IoMeta, PluginExecutionProvider,
+    HostTensorAllocator, IoMeta, PendingHostTensor, PluginExecutionProvider, Tensor,
     plugin_interop::{
         CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream,
         PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
@@ -112,24 +112,48 @@ impl ResidentState {
         check: impl Fn() -> Result<()>,
     ) -> Result<TensorState> {
         let spec = &self.layout.spec;
-        let mut values = Vec::with_capacity(self.values.len());
+        let owner = host.provider();
+        let mut pending = Vec::with_capacity(self.values.len());
         for (i, value) in self.values.iter().enumerate() {
             check()?;
             let slot = &spec.0.slots[i];
-            let dims = self.layout.slots[i].1.clone();
-            values.push(
-                self.layout
-                    .stream
-                    .with_readback(value, |bytes| host.from_raw(slot.dtype, dims, bytes))
-                    .map_err(|source| crate::SessionError::ResidentHandoff {
-                        slot: slot.name.clone(),
-                        source,
-                    })??,
-            );
+            let dims = &self.layout.slots[i].1;
+            if nxrt_ir::checked_expected_bytes(slot.dtype, dims) != Some(value.byte_len()) {
+                return Err(rejected(format!(
+                    "resident slot {:?} has {} bytes for {:?} {dims:?}. Bind a matching Device profile before download",
+                    slot.name,
+                    value.byte_len(),
+                    slot.dtype
+                )));
+            }
+            let mut bytes = self
+                .layout
+                .stream
+                .readback_in(value, owner)
+                .map_err(|source| crate::SessionError::ResidentHandoff {
+                    slot: slot.name.clone(),
+                    source,
+                })?;
+            let buffer = bytes.take_allocation(owner).ok_or_else(|| rejected(format!(
+                "resident slot {:?} readback lost exclusive Host ownership. Use the same allocation provider throughout the transfer",
+                slot.name
+            )))?;
+            // SAFETY: readback_in returned a completed, initialized, exact
+            // nonempty Host allocation for this value. take_allocation
+            // proves exclusive ownership by the same provider. The static
+            // profile and checked byte count above establish its geometry.
+            let tensor = unsafe {
+                Tensor::from_owned_buffer(owner.clone(), slot.dtype, dims.clone(), buffer)
+            };
+            pending.push(PendingHostTensor::new(tensor));
         }
+        check()?;
         Ok(TensorState {
             spec: spec.clone(),
-            values,
+            values: pending
+                .into_iter()
+                .map(PendingHostTensor::publish)
+                .collect(),
         })
     }
 

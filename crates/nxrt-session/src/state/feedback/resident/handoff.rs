@@ -35,14 +35,10 @@ impl Payload {
         for value in &state.values {
             payload.add(value.byte_len())?;
         }
-        if payload
-            .bytes
-            .checked_add(payload.peak)
-            .is_none_or(|n| n > host_limit)
-        {
+        if payload.bytes > host_limit {
             return Err(rejected(format!(
-                "resident checkpoint needs {} retained and {} staging Host bytes, limit {host_limit}. Increase the budget or select a smaller profile",
-                payload.bytes, payload.peak
+                "resident checkpoint needs {} retained Host bytes, limit {host_limit}. Increase the budget or select a smaller profile",
+                payload.bytes
             )));
         }
         Ok(())
@@ -58,9 +54,9 @@ impl Payload {
 }
 
 impl ResidentPin {
-    /// Download a complete Host replica of this version. Admit the retained
-    /// bytes plus one temporary slot before readback. The resulting pin
-    /// retains neither the source allocations nor the Device plan.
+    /// Download directly into the final Host tensors. Admit the complete
+    /// retained payload before readback. The resulting pin retains neither
+    /// the source allocations nor the Device plan.
     pub fn host_checkpoint(
         &self,
         host: &HostTensorAllocator,
