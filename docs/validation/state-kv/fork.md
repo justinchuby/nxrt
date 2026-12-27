@@ -66,6 +66,13 @@ fixture measures neither long-context throughput nor full-model speed.
 
 ## Where bytes move
 
+The table records the original run. The current
+[fork test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/probe.rs)
+requires **40 later replica KV bytes at both cuts**. At 19 rows, the
+reader reuses the three committed rows copied from the same parent on
+the previous fork. The source store still copies a private 640-byte page.
+All timings and raw samples in this report predate this change.
+
 |Committed rows|Store peak B|COW B/fork|Rollback snapshot B/fork|First replica KV B|Later replica KV B|
 |---:|---:|---:|---:|---:|---:|
 |16|1,920|0|0|680|40|
