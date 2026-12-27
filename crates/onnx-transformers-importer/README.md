@@ -878,6 +878,8 @@ Use `output_masks` with the committed frame plan to select visible masks.
 `build_output_mask_projection` builds a portable graph that resizes visible
 Float32 logits to the original frame dimensions before thresholding at zero.
 Pass the original height and width as a rank-one `output_size` tensor.
+The engine's `FrameMaskProjector` binds that tensor and checks the combined
+output pixel budget before executing the graph.
 `finish_sam3_video_results` assembles boxes and scores from projected masks,
 drops initially empty masks, and resolves overlap separately for each prompt.
 Pass the frame plan's `output_scores` in the same object-ID order as
