@@ -97,7 +97,7 @@ fn incomplete_import_retires_its_pages_and_preserves_the_live_history() -> anyho
 #[test]
 fn resume_and_reorder_imported_branches() -> anyhow::Result<()> {
     for roots in [1, LANES] {
-        run(roots, 4 * PAGE, None)?;
+        run(roots, 4 * PAGE, Reader::Cpu)?;
     }
     Ok(())
 }
@@ -105,13 +105,19 @@ fn resume_and_reorder_imported_branches() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires exclusive Drift Metal placement and a fresh process"]
 fn metal_shared_prefix() -> anyhow::Result<()> {
-    run(1, EDGE, Some(metal()?))
+    run(1, EDGE, Reader::Metal)
 }
 
 #[test]
 #[ignore = "requires exclusive Drift Metal placement and a fresh process"]
 fn metal_independent_prefixes() -> anyhow::Result<()> {
-    run(LANES, EDGE, Some(metal()?))
+    run(LANES, EDGE, Reader::Metal)
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement with shared FP32 and INT32 storage"]
+fn metal_independent_shared_storage() -> anyhow::Result<()> {
+    run(LANES, EDGE, Reader::SharedMetal)
 }
 
 // Same default device as the Drift Metal backend. Observe only completed
@@ -140,11 +146,18 @@ fn metal_bytes() -> usize {
     }
 }
 
-fn run(
-    roots: usize,
-    edge: usize,
-    plugin: Option<Arc<PluginExecutionProvider>>,
-) -> anyhow::Result<()> {
+enum Reader {
+    Cpu,
+    Metal,
+    SharedMetal,
+}
+
+fn run(roots: usize, edge: usize, reader_kind: Reader) -> anyhow::Result<()> {
+    let shared = matches!(reader_kind, Reader::SharedMetal);
+    let plugin = match reader_kind {
+        Reader::Cpu => None,
+        _ => Some(metal()?),
+    };
     let full = edge / PAGE;
     let capacity = roots * full + 2 * LANES;
     let mut pool = leased(LayerTensorConfig::with_widths(1, WIDTH, WIDTH), capacity)?;
@@ -196,8 +209,33 @@ fn run(
         queries: LANES,
     };
     let table = LANES * (full + 1) * 4;
-    let budget = blocks * PAGE * ROW_BYTES + table + LANES * (8 + 4 * WIDTH * 4);
-    let mut reader = boundary_reader(&store, plugin.as_ref(), layout, region(edge + 1)?, budget)?;
+    let pool_bytes = blocks * PAGE * ROW_BYTES + table;
+    let (mut reader, budget) = if shared {
+        let ep = plugin.as_ref().unwrap();
+        let budget = pool_bytes + (3 * LANES + 1) * 4;
+        let replica = store.shared_replica(
+            layout,
+            &HostTensorAllocator::standalone(),
+            &ep.shared_tensor_allocator()?.unwrap(),
+            &nxrt_engine::ProcessorAllocationScope::standalone(budget as u64),
+        )?;
+        assert_eq!(replica.payload_bytes(), budget);
+        let reader = replica.compile_rows(
+            region(edge + 1)?,
+            InferenceSession::builder().execution_provider(ep.clone()),
+        )?;
+        assert!(
+            reader.graph().num_nodes() > 0
+                && reader.graph().nodes().values().all(is_plugin_fused_node)
+        );
+        (reader, budget)
+    } else {
+        let budget = pool_bytes + LANES * (8 + 4 * WIDTH * 4);
+        (
+            boundary_reader(&store, plugin.as_ref(), layout, region(edge + 1)?, budget)?,
+            budget,
+        )
+    };
     sample("compiled");
     for step in 0..2 {
         let lanes =
@@ -239,7 +277,11 @@ fn run(
         }
         let pages = if step == 0 { blocks - LANES } else { LANES };
         let copied = if step == 0 { pages * PAGE } else { LANES };
-        let indices = if step == 1 && roots == 1 {
+        let indices = if shared && step == 0 {
+            // Shared tensors start zeroed. Skip the padding column
+            // and occurrences of the first physical page.
+            table - (LANES + LANES / roots) * 4
+        } else if step == 1 && roots == 1 {
             LANES * 2 * 4
         } else {
             table
@@ -249,7 +291,7 @@ fn run(
             ReplicaWrites {
                 pages,
                 kv_bytes: copied * ROW_BYTES,
-                cleared_bytes: if step == 0 {
+                cleared_bytes: if step == 0 && !shared {
                     LANES * PAGE * ROW_BYTES
                 } else {
                     0
