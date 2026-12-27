@@ -210,8 +210,19 @@ impl InvocationSession {
             .enumerate()
             .map(|(i, p)| (p.name.clone(), i))
             .collect();
+        let replacements = match &admitted {
+            InvocationGraph::Paired(graph)
+                if owners.values().all(
+                    |owner| matches!(owner, StateOwner::Kv(kv) if kv.supports_replacements()),
+                ) =>
+            {
+                graph.replacements()
+            }
+            _ => None,
+        };
         let mut direct = None;
-        if admitted.source().1.kv().is_some()
+        if replacements.is_none()
+            && admitted.source().1.kv().is_some()
             && owners.values().all(|owner| match owner {
                 StateOwner::Kv(kv) => kv.supports_rows(),
                 StateOwner::Bundle(_) => true,
@@ -230,7 +241,14 @@ impl InvocationSession {
                 bindings.insert(port.id, input);
             }
         }
-        let execution = if let Some(rows) = direct {
+        let execution = if let Some(writes) = replacements {
+            let plan = admitted
+                .source()
+                .1
+                .kv_guards()
+                .expect("proven fixed writes");
+            Execution::Replacements { plan, writes }
+        } else if let Some(rows) = direct {
             let wider = rows
                 .dynamic_rows()
                 .then(|| Wider::new(admitted, weights, providers));

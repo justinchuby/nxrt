@@ -222,3 +222,6 @@ fn causal_fused_chunk_uses_step_alignment_and_keeps_its_parent() -> anyhow::Resu
     assert!(!s.has_tensor_projection());
     Ok(())
 }
+
+#[path = "paired/replacements.rs"]
+mod replacements;
