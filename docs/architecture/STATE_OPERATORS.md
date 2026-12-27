@@ -2655,8 +2655,10 @@ and reads key zero at the correct batch, head and query. An authored
 `Expand` can also repeat a complete padding or bias row over those three
 axes. In that case the indexed reader keeps the original row and uses
 the actual key index. Only the source must fit the device tensor limits
-when streaming eliminates the private grid. A plain short mask continues
-to hide the remaining keys. A symbolic width reserves
+when streaming eliminates the private grid. A declared scalar is one
+value for all keys, both as a direct input and behind a proven full-key
+expansion. Unknown rank cannot establish a scalar. An expansion to one
+key still produces a short mask and hides the remaining keys. A symbolic width reserves
 room for full rows so the same plan can rebind a longer operand.
 
 The selection may precede or follow expansion. Exact FP32 scalar zero
