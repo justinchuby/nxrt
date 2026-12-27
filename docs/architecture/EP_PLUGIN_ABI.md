@@ -358,16 +358,17 @@ notifications, streams and calls. Ordinary session scheduling, caller-certified
 unsafe dispatch and fixed graph capture still use one stream.
 
 `prepare_fixed_sequence` retains the same certified compiled states and Device
-bindings across fenced runs. The sequence exposes only owned Host snapshots
-of its outputs, so a later run can overwrite its private buffers at unchanged
-addresses. A submitted failure invalidates the plan; a missing completion
-fence quarantines the retained owners. The caller can refill resident inputs
+bindings across fenced runs. The sequence exposes outputs through owned
+Host snapshots or scoped reads, so a later run can overwrite its private
+buffers at unchanged addresses. A submitted failure invalidates the plan.
+A missing completion fence quarantines the retained owners.
+The caller can refill resident inputs
 at the same address only after outside owners and prepared readers release
 them. A refill updates every in-sequence reader of that input and invalidates
 the prior outputs. A forwarded input is not refillable.
 
-A resolved input upload and a fixed sequence refill share the issuing
-stream's private Host staging and transfer object. The stream must belong
+A resolved input upload, a fixed sequence refill and a scoped `with_readback`
+share the issuing stream's private Host staging. The stream must belong
 to the exact compiled runtime. These copies complete synchronously, so
 subsequent ports can reuse the same allocation. Capacity and alignment
 grow to the largest requirements observed on that stream. Only the current
@@ -375,7 +376,10 @@ port's initialized bytes are visible to the transfer. A failed copy
 quarantines the workspace with the bindings. The last stream or sequence
 owner releases idle storage. The stream also retains a separately checked
 transfer for readbacks. Cross-runtime handoff uses the source stream's
-readback and the target stream's upload. Output snapshots remain independent.
+readback and the target stream's upload. During a scoped read the callback
+holds the workspace exclusively. Nested reads need their own storage.
+Once the callback returns, the stream retains one idle workspace. Owned
+`readback` snapshots use independent staging and leave that workspace alone.
 
 An application can explicitly `capture()` a warmed fixed sequence if the
 pinned image advertises `CAP_BOUND_DEVICE_GRAPH_V1` and accepts every compiled

@@ -2045,11 +2045,13 @@ impl Executor {
         }
     }
 
-    /// Replay the installed device graph for one decode step. Returns `true` when
-    /// the graph remains installed and valid for the next step, or `false` when a
-    /// control-flow branch flip retired it mid-step (the token was still produced
-    /// correctly via an eager fallback) and the caller must re-warm/re-capture.
-    pub fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
+    /// Replay one invocation. A pre-submit retirement leaves the output
+    /// bindings untouched. A mid-plan retirement completes the eager suffix.
+    /// Never retry an error as the device may have executed a prefix.
+    pub fn replay_device_graph(
+        &mut self,
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<DeviceGraphReplayResult> {
         // Fast replay bypasses the scoped runner, so it must drive the same
         // executor-local authority that gates eager execution and capture.
         // Complete any transition published by binding preparation before
@@ -2069,39 +2071,18 @@ impl Executor {
         let token = self.cap().device_graph_token.ok_or_else(|| {
             RuntimeError::Internal("device graph replay has no installation token".into())
         })?;
-        // The installed graph for this slot can be reset out-of-band while our
-        // host-side signature/schedule stays live: a kernel-variant eviction
-        // retires kernels baked into a captured graph and resets BOTH the Primary
-        // (M=1 decode) and Verify (M=K speculative) EP slots. That desync is
-        // reachable only once both slots are populated (MTP: the M=1 base decode
-        // and the M=K verify each install a graph, doubling per-node kernel
-        // variants past the eviction bound). Replaying an emptied slot would
-        // hard-error ("no executable is installed"); detect it and report an
-        // invalidation so the caller re-warms and re-captures, exactly as it does
-        // for a control-flow branch flip.
+        // Eviction can remove the provider installation independently
+        // of our signature. Neither that loss nor a missing schedule can
+        // produce outputs. Retire before authorizing a fresh submission.
         let live = match &self.cap().device_graph_executable {
             Some(executable) => executable.is_live(),
             None => self.ep.has_owned_device_graph(token)?,
         };
-        if !live {
+        let Some(schedule) = self.cap().capture_schedule.as_ref().filter(|_| live) else {
             self.reset_device_graph()?;
-            return Ok(false);
-        }
-        // Whole-subgraph capture (a single graph, no eager seams) keeps the
-        // zero-host-work fast path: just relaunch the one installed graph.
-        // Segmented capture must re-establish the run context and interleave
-        // segment replays with eager seam-node execution, so it routes through
-        // the scoped runner in replay mode. A missing schedule means prior
-        // segmented state was lost — never assume whole-graph replay.
-        let Some(single_graph) = self
-            .cap()
-            .capture_schedule
-            .as_ref()
-            .map(CaptureSchedule::is_single_graph)
-        else {
-            self.reset_device_graph()?;
-            return Ok(false);
+            return Ok(DeviceGraphReplayResult::NotExecuted);
         };
+        let single_graph = schedule.is_single_graph();
         let exact_requirement = self.cap().provider_artifact_requirement.as_ref().ok_or_else(
             || RuntimeError::Internal(
                 "device graph has no captured provider-artifact requirement; retire and recapture the graph".into(),
@@ -2141,7 +2122,7 @@ impl Executor {
             };
             validation_submission.disarm();
             validation?;
-            return Ok(true);
+            return Ok(DeviceGraphReplayResult::Replayed);
         }
         let artifact_requirement = exact_requirement.clone();
         let validation_submission =
@@ -2161,7 +2142,11 @@ impl Executor {
         match result? {
             // `run_scoped_mode` clears `capture_schedule` when a branch flip
             // retired the graph this step; report that so the caller re-arms.
-            ScopedRunResult::Executed => Ok(self.cap().capture_schedule.is_some()),
+            ScopedRunResult::Executed => Ok(if self.cap().capture_schedule.is_some() {
+                DeviceGraphReplayResult::Replayed
+            } else {
+                DeviceGraphReplayResult::ExecutedAndRetired
+            }),
             ScopedRunResult::NotCapturable(reason) => {
                 self.reset_device_graph()?;
                 Err(RuntimeError::Internal(format!(

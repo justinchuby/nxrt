@@ -1,4 +1,5 @@
 use super::*;
+use nxrt_session::DeviceGraphReplayResult;
 
 pub(crate) use super::cuda_policy::{
     CudaDeviceMemorySnapshot, CudaKvCapacity, GraphCaptureDecision, GraphCaptureStructuralSafety,
@@ -401,10 +402,9 @@ pub struct CudaGraphDebugStats {
     /// Verify-slot replays — the proof the M=K verify graph is reused across
     /// steps instead of recaptured every verify (the pre-#1650 replays=0 pin).
     pub verify_replays: u64,
-    /// Verify-slot capture declines (forward ran eagerly).
+    /// Verify forwards run eagerly after capture decline or pre-submit retirement.
     pub verify_fallbacks: u64,
-    /// Verify-slot invalidations (a binding shape/pointer change retired the
-    /// captured verify graph; it re-warms and re-captures).
+    /// Verify recordings retired before submission or after completing a step.
     pub verify_invalidations: u64,
 }
 
@@ -414,6 +414,32 @@ enum DecodeCudaGraphPhase {
     Armed,
     Ready,
     Unsupported,
+}
+
+/// Finish exactly one bound forward. A failed submission can have side
+/// effects, so only a confirmed pre-submit retirement can run eagerly.
+fn finish_replay(
+    replay: std::result::Result<DeviceGraphReplayResult, nxrt_session::SessionError>,
+    eager: impl FnOnce() -> anyhow::Result<nxrt_session::DeviceBindingOutputs>,
+    replays: &mut u64,
+    fallbacks: &mut u64,
+) -> anyhow::Result<DecodeCudaGraphPhase> {
+    let phase = match replay? {
+        DeviceGraphReplayResult::NotExecuted => {
+            if let Some(index) = eager()?.iter().position(Option::is_some) {
+                bail!(
+                    "CUDA replay fallback returned output {index} on the host, leaving its device binding stale. Discard this step and rebuild the bindings for the current output shapes."
+                );
+            }
+            *fallbacks += 1;
+            // This eager invocation also warms the next recording.
+            return Ok(DecodeCudaGraphPhase::Armed);
+        }
+        DeviceGraphReplayResult::Replayed => DecodeCudaGraphPhase::Ready,
+        DeviceGraphReplayResult::ExecutedAndRetired => DecodeCudaGraphPhase::NeedsWarmup,
+    };
+    *replays += 1;
+    Ok(phase)
 }
 
 /// Result of a host-logits ragged batch step (stage 3b, #750): one `[vocab]` f32
@@ -5202,15 +5228,16 @@ impl DecodeCudaState {
                 }
             }
             DecodeCudaGraphPhase::Ready => {
-                let still_valid = session.replay_device_graph(&mut self.bindings)?;
-                self.graph_replays += 1;
-                if !still_valid {
-                    // A control-flow branch flip (e.g. LongRoPE short↔long at the
-                    // context threshold) changed a seeded output shape and retired
-                    // the captured graph after producing this token eagerly.
-                    // Re-warm and re-capture for the new branch.
-                    self.graph_phase = DecodeCudaGraphPhase::NeedsWarmup;
-                }
+                self.graph_phase = finish_replay(
+                    session.replay_device_graph(&mut self.bindings),
+                    || {
+                        session
+                            .run_with_device_bindings(&[], &mut self.bindings)
+                            .map_err(Into::into)
+                    },
+                    &mut self.graph_replays,
+                    &mut self.graph_fallbacks,
+                )?;
             }
             DecodeCudaGraphPhase::Unsupported => {
                 session.run_with_device_bindings(&[], &mut self.bindings)?;
@@ -5288,13 +5315,16 @@ impl DecodeCudaState {
                 }
             }
             DecodeCudaGraphPhase::Ready => {
-                let still_valid = session.replay_decode_inline_device_graph(&mut self.bindings)?;
-                self.graph_replays += 1;
-                if !still_valid {
-                    // A control-flow seam retired the sibling's captured graph
-                    // after producing this token eagerly; re-warm and re-capture.
-                    self.inline_graph_phase = DecodeCudaGraphPhase::NeedsWarmup;
-                }
+                self.inline_graph_phase = finish_replay(
+                    session.replay_decode_inline_device_graph(&mut self.bindings),
+                    || {
+                        session
+                            .run_decode_inline_with_device_bindings(&[], &mut self.bindings)
+                            .map_err(Into::into)
+                    },
+                    &mut self.graph_replays,
+                    &mut self.graph_fallbacks,
+                )?;
             }
             DecodeCudaGraphPhase::Unsupported => {
                 session.run_decode_inline_with_device_bindings(&[], &mut self.bindings)?;

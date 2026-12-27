@@ -100,6 +100,52 @@ fn pipeline(
 }
 
 #[test]
+fn scoped_decisions_share_the_feed_workspace_across_veto_and_replay() {
+    let (_dir, plugin) = pair_fixture("inspect-refill", "feedback-feed");
+    let stats = probe(&plugin);
+    let (plan, head) = paired_plan(plugin, true);
+    let mut cycle = cycle(&plan, &head, 0.);
+    let mut x = 1f32;
+    let mut workspace = None;
+    for (feed, publish) in [(2f32, false), (2., true), (3., true), (1., true)] {
+        cycle.refill_input(1, &feed.to_ne_bytes()).unwrap();
+        let address = stats().from;
+        assert_eq!(*workspace.get_or_insert(address), address);
+        let base = head.version().unwrap();
+        let expected = x + feed;
+        let result = cycle
+            .run(reserve(&head))
+            .unwrap()
+            .publish_with_decision(|candidate| {
+                candidate.with_readback(0, 4, |bytes| {
+                    assert_eq!(bytes.as_ptr().addr(), address);
+                    assert_eq!(bytes, expected.to_ne_bytes());
+                })?;
+                Ok(if publish {
+                    StateDecision::Publish
+                } else {
+                    StateDecision::Abort
+                })
+            })
+            .unwrap();
+        assert_eq!(result.is_some(), publish);
+        if publish {
+            x += expected;
+        } else {
+            assert_eq!(head.version().unwrap(), base);
+        }
+    }
+    assert_eq!(cycle.captured_count(), 2);
+    assert_eq!(head.version().unwrap().epoch(), 3);
+    assert_eq!(
+        plan.stream()
+            .readback(head.pin().unwrap().get().get("x").unwrap())
+            .unwrap(),
+        x.to_ne_bytes()
+    );
+}
+
+#[test]
 fn repeated_refills_reuse_the_host_workspace_and_both_captured_banks() {
     use std::cell::Cell;
     let (_a, source) = pair_fixture("fixed-source", "feedback-feed");

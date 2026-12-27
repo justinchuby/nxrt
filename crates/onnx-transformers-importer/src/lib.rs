@@ -146,7 +146,7 @@ pub use encodec::{
 };
 pub use encoder::clip_text::{
     ImportedClipText, ImportedSam3Prompt, import_clip_text_checkpoint,
-    import_sam3_prompt_checkpoint,
+    import_clip_text_conditioning, import_sam3_prompt_checkpoint,
 };
 pub use encoder::embedding_gemma2::audio_conv::{
     EmbeddingGemma2AudioFeedForward, ImportedEmbeddingGemma2AudioAttention,
@@ -254,7 +254,10 @@ pub use nemotron_speaker_fusion::{
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use rwkv::import_rwkv4_step_checkpoint;
 pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
-pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
+pub use t5::{
+    ImportedEncoderDecoderCheckpoint, ImportedT5Encoder, import_encoder_decoder_checkpoint,
+    import_t5_encoder_checkpoint,
+};
 pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
 pub use vision::cohere_compass::{
     CohereCompassMerger, CohereCompassPositionInputs, CohereCompassVisionInputs,

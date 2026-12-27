@@ -57,7 +57,7 @@ impl SpatialProjection {
         self.forward_typed(op, tensors, x, channels, DataType::Float32)
     }
 
-    fn forward_typed(
+    pub(super) fn forward_typed(
         &self,
         op: &mut OpBuilder<'_>,
         tensors: &BTreeMap<String, TensorBinding>,
