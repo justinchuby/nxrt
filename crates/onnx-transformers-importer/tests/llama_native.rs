@@ -2023,7 +2023,7 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
     );
     let mut padded = vec![0.; plan.padded_samples];
     padded[plan.left_samples..][..waveform.len()].copy_from_slice(&waveform);
-    let waveform_features = LogMelExtractor::from_config(LogMelConfig {
+    let mel_config = LogMelConfig {
         projection: SpectrumProjection::Power,
         logarithm: MelLogarithm::default(),
         center_padding: CenterPadding::Reflect,
@@ -2037,10 +2037,12 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
         n_fft: profile.fft_length,
         hop_length: profile.hop_length,
         win_length: profile.fft_length,
-    })
-    .unwrap()
-    .extract_with_log_reference(&padded, profile.sample_rate, profile.log_reference.unwrap())
-    .unwrap();
+    };
+    let centered = LogMelExtractor::from_config(mel_config).unwrap();
+    let reference = profile.log_reference.unwrap();
+    let waveform_features = centered
+        .extract_with_log_reference(&padded, profile.sample_rate, reference)
+        .unwrap();
     assert_eq!(waveform_features.shape(), [1, 1, 64]);
     assert_eq!(profile.mel_frames_per_token, 4);
     assert_eq!(waveform_features.data[0], -0.625);
@@ -2102,6 +2104,19 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
         Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap(),
         Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap(),
     ];
+    let mut run = |rows: &[f32], offset: i64, [h1, h2, k, v]: [&Tensor; 4]| {
+        let offset = Tensor::from_raw(DataType::Int64, vec![], &offset.to_le_bytes()).unwrap();
+        audio
+            .run(&[
+                ("input_features", &input(rows, 4)),
+                ("position_offset", &offset),
+                ("past_state.0.convolution", h1),
+                ("past_state.1.convolution", h2),
+                ("past_state.0.key", k),
+                ("past_state.0.value", v),
+            ])
+            .unwrap()
+    };
     let mut check_audio = |samples: &[f32], audio_tokens, split| {
         let stem_out = stem
             .run(&[
@@ -2130,19 +2145,6 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
         )
         .unwrap();
         let projected = projector.run(&[("audio_hidden_states", &packed)]).unwrap();
-        let mut run = |rows: &[f32], offset: i64, [h1, h2, k, v]: [&Tensor; 4]| {
-            let offset = Tensor::from_raw(DataType::Int64, vec![], &offset.to_le_bytes()).unwrap();
-            audio
-                .run(&[
-                    ("input_features", &input(rows, 4)),
-                    ("position_offset", &offset),
-                    ("past_state.0.convolution", h1),
-                    ("past_state.1.convolution", h2),
-                    ("past_state.0.key", k),
-                    ("past_state.0.value", v),
-                ])
-                .unwrap()
-        };
         let all = run(samples, 0, [&h1, &h2, &k, &v]);
         assert_eq!(all[0].shape, [1, audio_tokens, 4]);
         for (actual, expected) in all.iter().zip([
@@ -2169,13 +2171,78 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
         all
     };
     check_audio(&prepared, 2, 4);
-    let audio = check_audio(&waveform_features.data, 16, 8);
+    let offline = check_audio(&waveform_features.data, 16, 8);
+    assert_eq!(
+        offline[0].shape[1],
+        plan.padded_samples / profile.padding.samples_per_token.get()
+    );
     voxtral_realtime_text::assert_waveform_generation(
         root.path(),
         &profile.padding,
-        &plan,
-        &audio[0],
+        plan.streaming_pad_tokens,
+        &offline[0],
+        |start, count| voxtral_realtime_text::audio_rows(&offline[0], start, count),
     );
+
+    let live = profile.streaming_plan().unwrap();
+    let wave = (0..live.continuation_range(1).unwrap().end)
+        .map(|i| ((i * 31 % 101) as f32 - 50.) / 100.)
+        .collect::<Vec<_>>();
+    let mut live_pcm = vec![0.; live.left_samples];
+    live_pcm.extend_from_slice(&wave);
+    let uncentered = LogMelExtractor::from_config(LogMelConfig {
+        center_padding: CenterPadding::None,
+        frame_count: AnalysisFrameCount::CompleteWindows,
+        ..mel_config
+    })
+    .unwrap();
+    let prefill = live.first_mel_frames / profile.mel_frames_per_token;
+    let frames = (prefill + 2) * profile.mel_frames_per_token;
+    let continuous = centered
+        .extract_with_log_reference(&live_pcm, profile.sample_rate, reference)
+        .unwrap();
+    let all = run(&continuous.data[..frames], 0, [&h1, &h2, &k, &v]);
+    let mut state = [h1, h2, k, v];
+    voxtral_realtime_text::assert_waveform_generation(
+        root.path(),
+        &profile.padding,
+        profile.padding.left_pad_tokens + profile.padding.delay_tokens,
+        &all[0],
+        |start, count| {
+            let features = if start == 0 {
+                assert_eq!(count, prefill);
+                centered.extract_with_log_reference(
+                    &live_pcm[..live.left_samples + live.first_samples],
+                    profile.sample_rate,
+                    reference,
+                )
+            } else {
+                assert_eq!(count, 1);
+                let range = live.continuation_range(start - prefill).unwrap();
+                uncentered.extract_with_log_reference(
+                    &wave[range.start..range.end - profile.hop_length],
+                    profile.sample_rate,
+                    reference,
+                )
+            }
+            .unwrap();
+            assert_eq!(features.n_frames, count * profile.mel_frames_per_token);
+            let chunk = run(
+                &features.data,
+                i64::try_from(start * 2).unwrap(),
+                state.each_ref(),
+            );
+            let expected = voxtral_realtime_text::audio_rows(&all[0], start, count);
+            assert_eq!(chunk[0].shape, expected.shape);
+            assert_eq!(chunk[0].as_bytes(), expected.as_bytes());
+            state = std::array::from_fn(|i| chunk[i + 1].clone());
+            chunk[0].clone()
+        },
+    );
+    for (actual, expected) in state.iter().zip(&all[1..]) {
+        assert_eq!(actual.shape, expected.shape);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
 }
 
 #[test]
