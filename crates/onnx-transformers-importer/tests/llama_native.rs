@@ -2252,7 +2252,9 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
 
 #[test]
 fn voxtral_offline_adds_original_float32_positions_before_bf16_rounding() {
-    use onnx_transformers_importer::import_voxtral_audio_checkpoint;
+    use onnx_transformers_importer::{
+        import_voxtral_audio_checkpoint, import_voxtral_encoder_checkpoint,
+    };
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({
         "model_type":"voxtral", "torch_dtype":"bfloat16",
@@ -2341,7 +2343,7 @@ fn voxtral_offline_adds_original_float32_positions_before_bf16_rounding() {
         let x = [bf(conv[0] + p[0]), bf(conv[1] + p[1])];
         let mean = (x[0] + x[1]) * 0.5;
         let var = ((x[0] - mean).powi(2) + (x[1] - mean).powi(2)) * 0.5;
-        bf((x[lane] - mean) / (var + 1e-5).sqrt()).max(0.)
+        bf((x[lane] - mean) / (var + 1e-5).sqrt())
     };
     let expect = [norm(&positions[..2], 0), norm(&positions[2..], 1)];
     assert_ne!(
@@ -2362,7 +2364,49 @@ fn voxtral_offline_adds_original_float32_positions_before_bf16_rounding() {
         .run(&[("input_features", &input)])
         .unwrap();
     assert_eq!(out[0].shape, [1, 2]);
-    assert_eq!(out[0].as_bytes(), enc(&expect));
+    assert_eq!(out[0].as_bytes(), enc(&expect.map(|v| v.max(0.))));
+
+    let standalone = tempfile::tempdir().unwrap();
+    let mut audio_cfg = cfg["audio_config"].clone();
+    audio_cfg["architectures"] = json!(["VoxtralEncoder"]);
+    audio_cfg["dtype"] = json!("bfloat16");
+    let bare_tensors = tensors
+        .iter()
+        .filter_map(|tensor| {
+            Some(SourceTensor {
+                name: tensor.name.strip_prefix("audio_tower.")?.into(),
+                shape: tensor.shape.clone(),
+                dtype: tensor.dtype,
+                bytes: tensor.bytes.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    write_checkpoint(standalone.path(), &audio_cfg, &bare_tensors, true);
+    let (graph, weights) = import_voxtral_encoder_checkpoint(
+        standalone.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for tensor in &bare_tensors {
+        let weight = weights.named_initializer(&tensor.name).unwrap();
+        assert_eq!(weights.bytes(weight.weight()).unwrap(), tensor.bytes);
+        assert!(weights.external_mmap_provenance(weight.weight()).is_some());
+    }
+    let raw = session(graph, weights, "none")
+        .run(&[("input_features", &input)])
+        .unwrap();
+    assert_eq!(raw[0].shape, [1, 2, 2]);
+    assert_eq!(raw[0].dtype, DataType::BFloat16);
+    assert_eq!(
+        raw[0].as_bytes(),
+        enc(&[
+            expect[0],
+            norm(&positions[..2], 1),
+            norm(&positions[2..], 0),
+            expect[1],
+        ])
+    );
 }
 
 #[test]

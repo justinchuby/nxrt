@@ -1754,7 +1754,11 @@ and multimodal MLP. Feed checkpoint-dtype `audio_hidden_states` in
 `[clips, frames, hidden]` order. `audio_embeds` contains all groups in
 clip/frame order; the released 1,500-frame encoder output packs four frames
 per row. This import does not run the encoder or language model.
-`import_voxtral_audio_checkpoint` combines the offline encoder and projector.
+`import_voxtral_encoder_checkpoint` imports a standalone offline `VoxtralEncoder`.
+It accepts padded checkpoint-dtype `input_features` and returns unprojected
+`last_hidden_state` in clip, frame, hidden order.
+`import_voxtral_audio_checkpoint` combines the parent checkpoint's offline
+encoder and projector.
 Pass padded `input_features` in `[clips, mel_bins, mel_frames]` order and
 checkpoint dtype. It preserves the original Float32 position table and
 returns packed `audio_embeds`; waveform preprocessing and text decoding

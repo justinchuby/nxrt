@@ -128,6 +128,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     crate::vision::superpoint::REGISTRATION,
     crate::cohere_compass_text::REGISTRATION,
     crate::voxtral::REGISTRATION,
+    crate::voxtral::ENCODER_REGISTRATION,
     crate::voxtral::REALTIME_REGISTRATION,
     FamilyRegistration::new("albert").with_encoder(albert::prepare, true),
     crate::ast::REGISTRATION,
