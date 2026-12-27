@@ -402,6 +402,26 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         policy: Sam3VideoFrameState,
         slots: FrameBankSlots,
     }
+    impl History {
+        fn placements(
+            &self,
+            object: usize,
+        ) -> anyhow::Result<(Vec<Sam3TrackerStoredFrame>, Vec<Sam3TrackerStoredFrame>)> {
+            let mut conditioning = Vec::new();
+            let mut tracked = Vec::new();
+            for entry in self.slots.object_history(object) {
+                let frame = Sam3TrackerStoredFrame {
+                    frame: entry.frame,
+                    slot: i64::try_from(entry.slot)?,
+                };
+                match entry.kind {
+                    FrameHistoryKind::Conditioning => conditioning.push(frame),
+                    FrameHistoryKind::Tracked => tracked.push(frame),
+                }
+            }
+            Ok((conditioning, tracked))
+        }
+    }
     let mut bank = FrameBankRuntime::new(
         native(reader.graph.clone(), reader.weights.clone()),
         native(writer.graph.clone(), writer.weights.clone()),
@@ -841,31 +861,27 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 .unwrap()
         } else {
             let history = driver_prior.get().metadata();
-            let mut conditioning = Vec::new();
-            let mut tracked = Vec::new();
-            for entry in history.slots.object_history(0) {
-                let frame = Sam3TrackerStoredFrame {
-                    frame: entry.frame,
-                    slot: entry.slot as i64,
-                };
-                match entry.kind {
-                    FrameHistoryKind::Conditioning => conditioning.push(frame),
-                    FrameHistoryKind::Tracked => tracked.push(frame),
-                }
-            }
-            let selection = selector
-                .select(frame, false, None, &conditioning, &tracked)
+            let selections = history
+                .policy
+                .select_histories(&selector, frame, false, None, |object| {
+                    history.placements(object)
+                })
                 .unwrap();
             let new_prompts = [second.as_prompt()];
             let request = || TrackingFrameRequest {
                 pixels: &pixels,
                 prompts: if frame == 4 { &new_prompts } else { &[] },
-                histories: vec![FrameHistory {
-                    slots: &selection.read_slots,
-                    relative_offsets: &selection.relative_offsets,
-                    pointer_slots: &selection.read_pointer_slots,
-                    normalized_pointer_offsets: None,
-                }],
+                histories: selections
+                    .iter()
+                    .map(|(_, selection)| FrameHistory {
+                        slots: &selection.read_slots,
+                        relative_offsets: &selection.relative_offsets,
+                        pointer_slots: &selection.read_pointer_slots,
+                        normalized_pointer_offsets: selection
+                            .normalized_temporal_offsets
+                            .as_deref(),
+                    })
+                    .collect(),
             };
             let mut attempt = |force_bad_slot, bank: &mut FrameBankRuntime<History>| {
                 driver.run(bank, request(), |metadata, prepared, predictions| {
@@ -878,7 +894,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     assert!(metadata.policy.active_objects().eq([(0, 7)]));
                     let mask_logits = raw_mask.to_vec_f32();
                     let tracks = [Sam3VideoTrackPrediction {
-                        object_id: 0,
+                        object_id: selections[0].0,
                         mask_logits: &mask_logits,
                         score_logit: raw.object_score_logits.to_vec_f32()[0],
                     }];
@@ -1073,6 +1089,33 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         }
         if frame == 4 {
             assert_eq!(version.get().metadata().slots.slot(1, frame), Some(2));
+            let history = version.get().metadata();
+            let selected = history
+                .policy
+                .select_histories(&selector, frame + 1, false, None, |object| {
+                    history.placements(object)
+                })
+                .unwrap();
+            assert_eq!(
+                selected
+                    .iter()
+                    .map(|(object, _)| *object)
+                    .collect::<Vec<_>>(),
+                [0, 1]
+            );
+            assert_eq!(selected[0].1.read_slots, [0, 1]);
+            assert_eq!(selected[1].1.read_slots, [2]);
+            assert_eq!(selected[1].1.read_pointer_slots, [2]);
+            let aliased =
+                history
+                    .policy
+                    .select_histories(&selector, frame + 1, false, None, |_| history.placements(0));
+            assert!(
+                aliased
+                    .unwrap_err()
+                    .to_string()
+                    .contains("objects 0 and 1 share frame-bank slot")
+            );
             let mut new_history = version.get().metadata().slots.object_history(1);
             let seed = new_history.next().unwrap();
             assert_eq!(
