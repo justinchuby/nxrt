@@ -1884,9 +1884,10 @@ cargo run -p onnx-transformers-importer --example voxtral_realtime -- CHECKPOINT
 ```
 
 The CPU example takes audio at the checkpoint's 16 kHz rate and prints a
-JSON array of greedy token IDs, including streaming control tokens. It uses
-the full finalization budget rather than stopping on a token, and does not
-decode Tekken tokens or expose a live request API.
+JSON array of greedy token IDs, including streaming control tokens. Add
+`--text` after the audio path to decode the original Tekken v7 vocabulary
+and omit control tokens. Both modes use the full finalization budget rather
+than stopping on a token. The example does not expose a live request API.
 
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,

@@ -2,15 +2,18 @@
 //! GGUF metadata and inference-only models live under `gguf`.
 
 pub mod asset;
+mod base64;
 pub mod decoder;
 pub mod gguf;
 mod program;
 mod string_bound;
+mod tekken;
 pub mod token_event_decode;
 
 pub use nxrt_metadata::TokenIdInventory;
 pub use program::{ByteDecoderInfo, Encoding, TokenizerProgram};
 use std::{path::Path, sync::Arc};
+pub use tekken::TekkenDecoder;
 
 use crate::{ModelIoError, Result};
 use serde_json::Value;
