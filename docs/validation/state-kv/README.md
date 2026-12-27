@@ -399,13 +399,15 @@ Drift can lower both private Gather → Reshape chains into the score and
 value shaders. The exported graph stays unchanged. For a single KV head
 each query head maps to a batch row. The entry at
 `blocks[batch, token / page_size]` selects the physical page and
-`token % page_size` selects the row. The logical length still comes from
-the number of columns and the page size. The mask hides unused rows.
+`token % page_size` selects the row. The number of columns times the
+page size gives capacity. Live lengths and masks hide unused rows.
 
-The pass requires whole partition compilation enabled, a static single
-query per head, FP32 pools, one shared INT32 table, immutable exact shapes
-and an optional FP32 bias or Boolean visibility mask. Any visible intermediate or unproven shape
-preserves the source operators. Each call checks every index before
+The pass requires whole partition compilation enabled, FP32 pools,
+one shared INT32 table and immutable exact shapes. It accepts an optional
+FP32 bias or Boolean visibility mask. Multiple queries per head require
+one INT64 live length per batch member (`nonpad_kv_seqlen`). That input
+already excludes tiled attention. Any visible intermediate or unproven
+shape preserves the source operators. Each call checks every index before
 dispatch. Negative indices use the ordinary Gather normalization rule.
 
 |Backing|Query gather|Indexed attention|Total repacked bytes per call|
@@ -800,6 +802,25 @@ cargo test --locked -p nxrt-ep-drift --no-default-features --lib -- \
 The latter test requires the indexed kernel directly. It rejects invalid
 lengths and block indices, reuses the kernel with new valid lengths and
 checks the result against the selected physical rows.
+
+### Multiple queries per history
+
+Run the same engine test binary with `--ignored --exact
+replica::dispatch::groups::metal_grouped_bank_keeps_one_table_and_compact_padding`
+under the lock. Enable both timing variables above with partition
+compilation on. Sum `repacked_bytes` across the `drift-metal inputs=`
+lines. The fixture reads two histories (2 and 17 tokens), four query
+positions each and two readers. It covers plain, padding, bias and chunk
+rules with dynamic and bound readers, eight calls in total.
+
+|Debug plugin on the same Metal backend|Graph executions|Repacked input bytes|
+|---|---:|---:|
+|`4a972edc8` with separate gathers|32|38,272|
+|Indexed multi-row reads|16|27,776|
+
+Each reader still binds the page pools separately and materializes scores
+and probabilities. The counts measure this fixture's input packing only.
+They exclude device-local traffic and give no model latency estimate.
 
 ## Streaming convolution across sessions
 

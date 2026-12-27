@@ -189,10 +189,13 @@ fn group(g: &Graph, n: &Node) -> Option<Candidate> {
         return None;
     }
     let mut ports = vec![q, k.pool, v.pool];
-    // Keep multi-token queries eligible for tiled attention. This path
-    // materializes scores and should only need one row per query head.
+    // Indexed attention materializes scores. Preserve the tiled path for
+    // multi-row queries unless live lengths already rule it out.
     let query = shape(g, q, DataType::Float32)?;
-    if !matches!(query.as_slice(), [_, _, 1, _]) {
+    let &[_, _, rows, _] = query.as_slice() else {
+        return None;
+    };
+    if rows != 1 && !spec.external_cache {
         return None;
     }
     let mut inputs = vec![query, k.logical, v.logical];
@@ -351,6 +354,14 @@ mod tests {
     // Two query heads, unequal K/V widths and an index crossing an int4 boundary.
     fn graph() -> Graph {
         with_heads(1, 2)
+    }
+
+    fn with_rows(rows: usize) -> Graph {
+        let mut g = graph();
+        let (q, y) = (g.inputs()[0], g.outputs()[0]);
+        g.value_mut(q).set_shape(static_shape([2, 2, rows, 4]));
+        g.value_mut(y).set_shape(static_shape([2, 2, rows, 3]));
+        g
     }
 
     fn with_heads(heads: usize, queries: usize) -> Graph {
@@ -536,8 +547,8 @@ mod tests {
             (DataType::Int64, 1),
             (DataType::Int32, 2),
         ] {
-            for masked in [true, false] {
-                let mut g = graph();
+            for (rows, masked) in [(1, true), (1, false), (4, true), (4, false)] {
+                let mut g = with_rows(rows);
                 let id = g.value(g.outputs()[0]).producer().unwrap();
                 let mut inputs = g.node(id).inputs().to_vec();
                 inputs.resize(6, None);
@@ -556,6 +567,7 @@ mod tests {
                     let n = g.nodes().values().next().unwrap();
                     let plan = Plan::resolve(&g, n).unwrap();
                     assert!(plan.external_cache);
+                    assert_eq!(plan.geometry[3], rows as i32);
                     assert_eq!(plan.inputs.len(), 5 + usize::from(masked));
                     assert_eq!(n.inputs()[3 + usize::from(masked)], Some(lengths));
                 } else {
@@ -566,8 +578,16 @@ mod tests {
     }
 
     #[test]
+    fn multi_row_without_lengths_remains_eligible_for_tiling() {
+        let mut g = with_rows(4);
+        let before = g.num_nodes();
+        rewrite(&mut g);
+        assert_eq!(g.num_nodes(), before);
+    }
+
+    #[test]
     fn preserve_observable_or_unproven_reads() {
-        for case in 0..7 {
+        for case in 0..6 {
             let mut g = graph();
             let id = |op: &str| g.nodes().values().find(|n| n.op_type == op).unwrap().id();
             let (gather, reshape) = (id("Gather"), id("Reshape"));
@@ -583,11 +603,6 @@ mod tests {
                     g.replace_input(gather, 1, Some(other));
                 }
                 4 => g.node_mut(gather).set_overload("other"),
-                5 => {
-                    let (q, y) = (g.inputs()[0], g.outputs()[0]);
-                    g.value_mut(q).set_shape(static_shape([2, 2, 4, 4]));
-                    g.value_mut(y).set_shape(static_shape([2, 2, 4, 3]));
-                }
                 _ => {
                     let out = g.create_value(DataType::Float32, g.value(rows).shape().to_vec());
                     g.insert_node(Node::new(
@@ -643,12 +658,13 @@ mod tests {
     fn metal_rebinds_across_invalid_and_negative_tables() -> Result<()> {
         let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
         let backend = Arc::new(Backend::load(&path)?);
-        check_rebinding(backend.clone(), false)?;
-        check_rebinding(backend, true)
+        check_rebinding(backend.clone(), false, 1)?;
+        check_rebinding(backend.clone(), true, 1)?;
+        check_rebinding(backend, true, 4)
     }
 
-    fn check_rebinding(backend: Arc<Backend>, external: bool) -> Result<()> {
-        let mut g = graph();
+    fn check_rebinding(backend: Arc<Backend>, external: bool, rows: usize) -> Result<()> {
+        let mut g = with_rows(rows);
         if external {
             let id = g.value(g.outputs()[0]).producer().unwrap();
             let mut inputs = g.node(id).inputs().to_vec();
@@ -661,18 +677,21 @@ mod tests {
         rewrite(&mut g);
         let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
         let kernel = plan.prepare(backend)?;
-        let q = [1_f32; 16];
+        let q = vec![1_f32; 16 * rows];
+        let n = rows as i64;
+        let q_shape = [2, 2, rows, 4];
+        let q_strides = [8 * n, 4 * n, 4, 1];
         let k = [1_f32; 24];
         let v: Vec<_> = (0..6).flat_map(|x| [x as f32, 1., -1.]).collect();
         let host = DeviceId::cpu();
-        let run = |blocks: &[i32; 6], lengths: [i64; 2]| -> Result<[f32; 12]> {
-            let mut out = [f32::NAN; 12];
+        let run = |blocks: &[i32; 6], lengths: [i64; 2]| -> Result<Vec<f32>> {
+            let mut out = vec![f32::NAN; 12 * rows];
             let mut inputs = vec![
                 TensorView::new(
                     DevicePtr(q.as_ptr().cast()),
                     DataType::Float32,
-                    &[2, 2, 1, 4],
-                    &[8, 4, 4, 1],
+                    &q_shape,
+                    &q_strides,
                     host,
                 ),
                 TensorView::new(
@@ -705,8 +724,8 @@ mod tests {
                 &mut [TensorMut::new(
                     DevicePtrMut(out.as_mut_ptr().cast()),
                     DataType::Float32,
-                    &[2, 2, 1, 3],
-                    &[6, 3, 3, 1],
+                    &[2, 2, rows, 3],
+                    &[6 * n, 3 * n, 3, 1],
                     host,
                 )],
             )?;
@@ -722,7 +741,10 @@ mod tests {
             let out = run(&blocks, [3, 1])?;
             // First sequence sees values 4,5,0 and second sees only 2.
             for (i, c) in out.chunks_exact(3).enumerate() {
-                assert!((c[0] - if i < 2 { 3. } else { 2. }).abs() < 1e-5, "{out:?}");
+                assert!(
+                    (c[0] - if i < 2 * rows { 3. } else { 2. }).abs() < 1e-5,
+                    "{out:?}"
+                );
             }
         }
         for (blocks, means) in [
@@ -731,7 +753,7 @@ mod tests {
         ] {
             let out = run(&blocks, [6, 6])?;
             for (i, chunk) in out.chunks_exact(3).enumerate() {
-                for (&x, y) in chunk.iter().zip([means[i / 2], 1., -1.]) {
+                for (&x, y) in chunk.iter().zip([means[i / (2 * rows)], 1., -1.]) {
                     assert!((x - y).abs() < 1e-5, "{out:?}");
                 }
             }
