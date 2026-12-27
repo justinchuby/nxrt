@@ -34,6 +34,9 @@ pub struct ManagedWorkflowState {
     policy: Arc<BundlePolicy>,
     slots: Arc<StateSlots>,
     runtime: WorkflowRuntime,
+    // Only an explicit candidate records its immediate parent's fork point.
+    // The interpreter stamp pins an identity, never a worker or its state.
+    parent: Option<pipeline::SessionTurnVersion>,
 }
 
 /// An exclusive, checked handoff of one committed workflow boundary.
@@ -87,12 +90,20 @@ impl WorkflowHandoff<'_> {
             policy: self.target.graphs.policy.clone(),
             slots,
             runtime,
+            parent: None,
         };
         Ok(())
     }
 }
 
 impl ManagedWorkflowState {
+    // A private worker has its own fresh incarnation, even at the same turn.
+    // Preserve our right to compete one level up, never the child's right.
+    fn replace_committed(&mut self, mut next: Self) -> Self {
+        next.parent = self.parent.take();
+        std::mem::replace(self, next)
+    }
+
     /// Logical payload bytes of one Host export of this committed slot.
     /// Querying a paged history never reads its pages.
     pub fn export_bytes(&self, slot: &str) -> Result<usize> {
@@ -380,6 +391,7 @@ impl ManagedWorkflow {
             policy: self.graphs.policy.clone(),
             slots: Arc::new(self.graphs.initial_slots(initial)?),
             runtime: self.plan.worker(),
+            parent: None,
         })
     }
 
@@ -489,7 +501,42 @@ impl ManagedWorkflow {
             policy: source.policy.clone(),
             slots: source.slots.clone(),
             runtime: self.plan.fork(&source.runtime, SESSION)?,
+            parent: None,
         })
+    }
+
+    /// Fork a candidate that can later replace this exact committed parent.
+    /// Independent forks and handoffs carry no promotion rights.
+    pub fn fork_for_promotion(
+        &self,
+        parent: &ManagedWorkflowState,
+    ) -> Result<ManagedWorkflowState> {
+        let mut child = self.fork(parent)?;
+        child.parent = Some(parent.runtime.bind_session_turn_version(SESSION)?);
+        Ok(child)
+    }
+
+    /// Publish a direct candidate's complete committed turn, keeping it
+    /// independently runnable. Finish any partial selection on the child
+    /// first. The caller coordinates external effects and output delivery.
+    /// A stale parent or staging error leaves both states unchanged.
+    pub fn promote(
+        &self,
+        parent: &mut ManagedWorkflowState,
+        child: &ManagedWorkflowState,
+    ) -> Result<()> {
+        self.check(parent)?;
+        self.check(child)?;
+        let point = child.parent.as_ref().context(
+            "workflow state has no parent, use fork_for_promotion on the intended destination",
+        )?;
+        ensure!(
+            parent.runtime.session_version_matches(SESSION, point),
+            "stale or unrelated workflow parent, fork a fresh candidate from the destination or promote nested choices one level at a time"
+        );
+        let next = self.fork(child)?;
+        parent.replace_committed(next);
+        Ok(())
     }
 
     /// Run a tensor workflow without constructing a generation prompt.

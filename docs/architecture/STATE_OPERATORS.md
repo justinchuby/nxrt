@@ -1038,6 +1038,28 @@ program reuses the compiled plan and graph sessions serially. Fork copies
 committed tensor state and output cursors and shares immutable slot values.
 Every group must allow the fork.
 
+When several branches compete to continue the same workflow, keep the
+parent available while evaluating candidates. Choose a complete turn on
+the child first, optionally using a bounded `attempt`.
+
+```rust,ignore
+let mut candidate = program.fork_for_promotion(&state)?;
+let proposed = program.run_tensors(&mut candidate, inputs)?;
+if accept(&proposed) {
+    program.promote(&mut state, &candidate)?;
+    deliver(proposed)?;
+}
+```
+
+The candidate remembers only its direct parent's interpreter identity and
+turn. Promotion stages a normal fork of the winner, including tensor carries
+and output cursors, then replaces the parent under exclusive access. The
+child remains runnable. Failed staging leaves both branches available for
+retry. A successful replacement invalidates sibling candidates even when
+the turn number stays the same. Promote nested choices from the leaves up.
+Ordinary forks and handoffs start independent lineages. The caller must
+withhold speculative outputs and external effects until selection succeeds.
+
 Use `run` with a generation control for cancellation. The state already
 identifies the session. A failed graph, invalid output or cancellation before
 commit drops the private frame. The final slot swap is infallible and runs
