@@ -99,16 +99,15 @@ fn compact_additive_bias_is_borrowed_after_softcap() -> anyhow::Result<()> {
 #[test]
 fn equal_size_head_and_query_masks_keep_their_axes_across_calls() -> anyhow::Result<()> {
     for dtype in [DataType::Bool, DataType::Float32] {
-        for rank in 1..=4 {
-            check_broadcast(dtype, rank)?;
+        for rank in 0..=4 {
+            check_broadcast(ranked_readers(dtype, 2, None, rank)?, dtype, rank)?;
         }
     }
     Ok(())
 }
 
-fn check_broadcast(dtype: DataType, rank: usize) -> anyhow::Result<()> {
+fn check_broadcast(graph: Graph, dtype: DataType, rank: usize) -> anyhow::Result<()> {
     let cap = 8.try_into()?;
-    let graph = ranked_readers(dtype, 2, None, rank)?;
     let counts = StoreCounts::chunks();
     let owner = KvOwner::with_store(cap, counts.observe(pool(6)?));
     let q = Tensor::zeros(DataType::Float32, vec![1, 2, 2, 2])?;
@@ -126,10 +125,10 @@ fn check_broadcast(dtype: DataType, rank: usize) -> anyhow::Result<()> {
         )?;
         // A declaration binds its original axes at the graph boundary.
         // An extra or omitted leading one has the same bytes but wrong rank.
-        let other = if rank == 4 {
-            vec![1, 1, 4]
-        } else {
-            vec![1, 1, 1, 4]
+        let other = match rank {
+            0 => vec![1],
+            4 => vec![1, 1, 4],
+            _ => vec![1, 1, 1, 4],
         };
         let wrong = Tensor::zeros(dtype, other)?;
         let err = s
@@ -137,6 +136,31 @@ fn check_broadcast(dtype: DataType, rank: usize) -> anyhow::Result<()> {
             .err()
             .expect("wrong rank");
         assert!(format!("{err:#}").contains("mask"), "{err:#}");
+        if rank == 0 {
+            // One scalar serves both readers, all heads and every key. The
+            // causal window still excludes the first key on the second row.
+            for keep in [true, false] {
+                let mask = if dtype == DataType::Bool {
+                    Tensor::from_raw(dtype, vec![], &[u8::from(keep)])?
+                } else {
+                    Tensor::from_f32(&[], &[if keep { 0.5 } else { f32::NEG_INFINITY }])?
+                };
+                let out = s.invoke(&[("q", &q), ("mask", &mask)], &[("kv_tensor_0", &history)])?;
+                assert_eq!(s.has_tensor_projection(), !paged);
+                for (name, row) in [("plain", [2.5, 1., 2.5, 1.]), ("capped", [2., 1., 3., 1.])] {
+                    let expected = if keep { row.repeat(2) } else { vec![0.; 8] };
+                    let actual = out.tensor(name)?.to_vec_f32();
+                    assert_eq!(actual.len(), expected.len());
+                    for (got, want) in actual.into_iter().zip(expected) {
+                        assert!(
+                            (got - want).abs() < 1e-6,
+                            "{name} {dtype:?} paged={paged}: {got} vs {want}"
+                        );
+                    }
+                }
+            }
+            continue;
+        }
         for (heads, tokens, expected) in [
             (1, 1, [1., 1., 1., 1.]),
             (2, 1, [1., 1., 0., 0.]),
@@ -180,9 +204,9 @@ fn check_broadcast(dtype: DataType, rank: usize) -> anyhow::Result<()> {
 }
 
 #[test]
-fn a_public_mask_needs_a_key_axis_and_at_most_four_dimensions() -> anyhow::Result<()> {
+fn a_public_mask_rejects_more_than_four_dimensions() -> anyhow::Result<()> {
     use nxrt_ir::state::{NativeKvInput, NativeStateGraph};
-    for dims in [vec![], vec![1, 1, 1, 1, 4]] {
+    for dims in [vec![1, 1, 1, 1, 4], vec![1, 1, 1, 1, 1, 4]] {
         let mut g = graph(DataType::Bool)?;
         let input = NativeKvInput {
             input: g.inputs()[0],
@@ -661,6 +685,11 @@ fn shared_bias_on_a_private_append_keeps_each_readers_window_and_softcap() -> an
 
 #[test]
 fn requested_score_stage_survives_projection_without_present_outputs() -> anyhow::Result<()> {
+    check_score_stages(None)?;
+    check_score_stages(Some(0.25))
+}
+
+fn check_score_stages(bias: Option<f32>) -> anyhow::Result<()> {
     use nxrt_ir::state::KvScoreMode;
     let counts = StoreCounts::chunks();
     let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(4)?));
@@ -682,6 +711,9 @@ fn requested_score_stage_survives_projection_without_present_outputs() -> anyhow
         scale: Some(0.5),
         softcap: Some(1.),
     };
+    let scalar = bias
+        .map(|_| g.input("bias", DataType::Float32, vec![]))
+        .transpose()?;
     let modes = [
         KvScoreMode::Raw,
         KvScoreMode::Capped,
@@ -689,7 +721,8 @@ fn requested_score_stage_survives_projection_without_present_outputs() -> anyhow
         KvScoreMode::Probabilities,
     ];
     for (i, mode) in modes.into_iter().enumerate() {
-        let [y, scores] = past.attention_with_scores(&mut g.ops(), &q, options, None, mode)?;
+        let [y, scores] =
+            past.attention_with_scores(&mut g.ops(), &q, options, scalar.as_ref(), mode)?;
         g.output(&format!("y{i}"), &y)?;
         g.output(&format!("s{i}"), &scores)?;
     }
@@ -706,14 +739,20 @@ fn requested_score_stage_survives_projection_without_present_outputs() -> anyhow
             [matrix(&[2., 0., -2., 0.])?, matrix(&[1., 0., 0., 1.])?],
         )?;
         let query = matrix(&[1., 0., -1., 0.])?;
-        let out = s.invoke(&[("q", &query)], &[("kv_tensor_0", &prior)])?;
+        let offset = bias.unwrap_or_default();
+        let value = Tensor::from_f32(&[], &[offset])?;
+        let feeds = [("q", &query), ("bias", &value)];
+        let out = s.invoke(
+            &feeds[..1 + usize::from(bias.is_some())],
+            &[("kv_tensor_0", &prior)],
+        )?;
         let cap = 1f32.tanh();
         let a = 1. / (1. + (2. * cap).exp());
         let probs = [1., 0., a, 1. - a];
         let expected = [
             [1., -1., -1., 1.],
             [cap, -cap, -cap, cap],
-            [cap, f32::NEG_INFINITY, -cap, cap],
+            [cap + offset, f32::NEG_INFINITY, -cap + offset, cap + offset],
             probs,
         ];
         for (i, stage) in expected.into_iter().enumerate() {

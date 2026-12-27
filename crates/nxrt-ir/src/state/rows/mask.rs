@@ -3,7 +3,7 @@
 use super::*;
 
 /// Contiguous [1, H or 1, U or 1, L] in chronological key order.
-/// Only a reader with explicit key broadcasting permits a stored
+/// Only a scalar or a reader with explicit key broadcasting permits a stored
 /// last extent of one when L exceeds one.
 /// Boolean values use canonical bytes (0 hidden, 1 visible).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -259,7 +259,7 @@ impl ScoreSource {
             })
         };
         let Some(rule) = plan.score_rule(id) else {
-            return direct(id, false);
+            return direct(id, plan.scalar_score(id));
         };
         let visible = match rule.visible {
             Some(id) if inputs.contains(&id) => Some(g.value(id).name.clone()?),
@@ -268,7 +268,7 @@ impl ScoreSource {
         };
         let term = match rule.term {
             projection::ScoreTerm::Broadcast(input, target) => {
-                return direct(input, target.repeats_keys());
+                return direct(input, plan.scalar_score(id) || target.repeats_keys());
             }
             projection::ScoreTerm::SameChunk(size) => RowTerm::SameChunk(size.try_into().ok()?),
             projection::ScoreTerm::Positions(keys, rule) => {

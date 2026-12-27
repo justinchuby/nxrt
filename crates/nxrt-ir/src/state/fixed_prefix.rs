@@ -234,18 +234,19 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
                 [Some(_), Some(_), Some(_), operand, None, None, Some(end)],
                 Some(Attribute::Int(1)),
             ) => {
-                // Lengths alone prove the frontier. Other operands can vary
-                // per reader, but their last axis must index the same bank.
+                // Lengths prove the frontier. A scalar has no key axis to
+                // slice. All other operands must index the same bank.
                 if let Some(mask) = operand {
                     let value = graph.value(*mask);
                     if !matches!(
                         value.tensor_dtype(),
                         Some(DataType::Bool | DataType::Float32)
-                    ) || !matches!(value.tensor_shape().and_then(|shape| super::kv_mask_axes(shape, Dim::Static(1))),
-                            Some([_, _, _, Dim::Static(n)]) if n == capacity)
-                    {
+                    ) || !value.tensor_shape().is_some_and(|shape| {
+                        shape.is_empty()
+                            || (shape.len() <= 4 && shape.last() == Some(&Dim::Static(capacity)))
+                    }) {
                         return Err(format!(
-                            "fixed Attention {id:?} needs a Boolean mask or FP32 bias with one to four axes ending in capacity {capacity} at {mask:?}. Use full reads for other broadcasts"
+                            "fixed Attention {id:?} needs a Boolean mask or FP32 bias, scalar or with one to four axes ending in capacity {capacity} at {mask:?}. Use full reads for other broadcasts"
                         ));
                     }
                 }
@@ -339,8 +340,9 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
     let mut score_axis = None;
     for (id, key, value) in verified {
         let mut node = graph.node(id).clone();
-        if let Some(operand) = node.inputs()[3] {
-            let key_axis = graph.value(operand).shape().len() - 1;
+        if let Some(operand) = node.inputs()[3]
+            && let Some(key_axis) = graph.value(operand).shape().len().checked_sub(1)
+        {
             let axis = *score_axis.get_or_insert_with(|| i64_vector(graph, &[-1]));
             node.set_input(3, Some(slice(graph, operand, axis, key_axis)));
         }
