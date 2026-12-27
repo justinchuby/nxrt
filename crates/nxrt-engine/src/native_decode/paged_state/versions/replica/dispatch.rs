@@ -36,7 +36,8 @@ struct RowReader {
     storage: Storage,
     layout: ReplicaLayout,
     store: std::sync::Weak<std::sync::Mutex<super::super::Pool>>,
-    capacity: usize,
+    layer: LayerTensorConfig,
+    page_size: usize,
     staging: Vec<Staged>,
     initialized: bool,
     schedule: Schedule,
@@ -217,10 +218,6 @@ impl PagedKvStore {
         storage: impl FnOnce(&InferenceSession, &ReaderPorts) -> Result<Storage>,
     ) -> Result<ReplicaRowSession> {
         ensure!(
-            region.appends(),
-            "paged replica steps require an append, use InvocationSession for read-only attention"
-        );
-        ensure!(
             layout.queries == layout.batch,
             "paged row dispatch needs one table row per query, set batch and queries to the total token count"
         );
@@ -270,7 +267,8 @@ impl PagedKvStore {
                 store: Arc::downgrade(&self.0),
                 layout,
                 session,
-                capacity,
+                layer,
+                page_size: size,
                 schedule,
                 initialized: false,
                 staging: ports
@@ -331,6 +329,61 @@ impl ReplicaRowSession {
         self.reader.session.captured_graph_segment_count()
     }
 
+    /// Run independent one-row queries on borrowed, nonempty histories.
+    /// Each query aligns to the last key of its own history. Repeating a
+    /// history does not advance it. Results are in query, reader, head,
+    /// then value-component order. No writer or successor is created.
+    /// ReplicaWrites counts changes to the replica alone.
+    pub fn read(
+        &mut self,
+        batch: &[(&PagedHistory, KvRowInputs<'_>)],
+    ) -> Result<(Vec<Vec<Vec<f32>>>, ReplicaWrites)> {
+        ensure!(
+            !self.region.appends(),
+            "this paged region appends KV, use stage or stage_chunks with a write ticket"
+        );
+        let total = self.reader.layout.queries;
+        ensure!(
+            batch.len() == total,
+            "paged batch has {} queries, supply exactly {total}",
+            batch.len()
+        );
+        let store = PagedKvStore(self.reader.store.upgrade().ok_or(StateConflict::Foreign)?);
+        let mut rows = Vec::with_capacity(total);
+        self.ranges.clear();
+        // Geometry was fixed at compilation. The only cache loan needed
+        // is the one that validates and projects all pages together.
+        let layer = self.reader.layer;
+        for (index, &(history, feeds)) in batch.iter().enumerate() {
+            if !Arc::ptr_eq(&history.store.0, &store.0) {
+                return Err(StateConflict::Foreign.into());
+            }
+            let row = self
+                .region
+                .bind(
+                    history.rows(),
+                    layer.num_kv_heads,
+                    layer.key_width,
+                    layer.value_width,
+                    feeds,
+                )
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("bind paged read {index} at length {}", history.rows()))?;
+            self.ranges.push(self.reader.project(&row, index)?);
+            rows.push(row);
+        }
+        let mut reads = Borrowed {
+            batch,
+            contexts: (0..total)
+                .map(|_| Vec::with_capacity(self.region.readers()))
+                .collect(),
+        };
+        let writes = self
+            .reader
+            .dispatch(&store, &rows, &self.ranges, &mut reads)?;
+        Ok((reads.contexts, writes))
+    }
+
     /// A failed batch returns no publication rights. After successful
     /// completion, each independent lineage can accept or discard its result.
     /// Replica writes are shared across the batch and all attention readers.
@@ -359,11 +412,14 @@ impl ReplicaRowSession {
         &mut self,
         batch: impl IntoIterator<Item = (WriteTicket<PagedHistory>, T)>,
     ) -> Result<(Vec<PendingPagedChunk>, ReplicaWrites)> {
+        ensure!(
+            self.region.appends(),
+            "this paged region only reads history, use read with borrowed versions instead of reserving a writer"
+        );
         let total = self.reader.layout.queries;
         let store = PagedKvStore(self.reader.store.upgrade().ok_or(StateConflict::Foreign)?);
         let mut loan = store.write()?;
         let cache = loan.cache();
-        let capacity = self.reader.capacity;
         let mut rows = Vec::new();
         self.ranges.clear();
         let mut members = Vec::new();
@@ -379,24 +435,8 @@ impl ReplicaRowSession {
             );
             let start = rows.len();
             store.bind_chunk_rows(cache, &self.region, index, base, chunk, &mut rows)?;
-            // Every reader sees a suffix of this query's prefix, possibly
-            // with holes. Only skip whole pages excluded by every reader.
-            // Keep the logical coordinates for mask strides and chunk math.
-            let size = cache.page_table.page_size;
             for (offset, row) in rows[start..].iter().enumerate() {
-                let end = row.prefix() + 1;
-                let first = row
-                    .queries()
-                    .iter()
-                    .map(|q| AttentionWindow::reader_range(q, end, 1).0)
-                    .min()
-                    .unwrap_or(0);
-                let range = first - first % size..end;
-                ensure!(
-                    range.len() <= capacity,
-                    "paged row {index} token {offset} needs rows {range:?} in {capacity} replica slots, increase blocks_per_sequence before appending"
-                );
-                self.ranges.push(range);
+                self.ranges.push(self.reader.project(row, start + offset)?);
             }
             // Dense fallback can multiply a hidden future value by zero.
             // A nonfinite suffix would then corrupt an earlier context.
@@ -447,37 +487,89 @@ impl ReplicaRowSession {
         drop(loan);
         let writes = self
             .reader
-            .dispatch(&store, &rows, &self.ranges, &mut pending)?;
-        for step in &pending {
-            step.ticket.ensure_active()?;
-            ensure!(
-                step.contexts
-                    .iter()
-                    .all(|c| c.len() == self.region.readers()),
-                "incomplete paged KV outputs, check provider completion before retrying"
-            );
-        }
+            .dispatch(&store, &rows, &self.ranges, pending.as_mut_slice())?;
         Ok((pending, writes))
     }
 }
 
+// Flatten query rows without copying contexts or manufacturing tickets
+// for immutable histories. Both paths validate the same output contract.
+trait QueryBatch {
+    fn histories(&self) -> impl Iterator<Item = &PagedHistory>;
+    fn contexts(&mut self) -> impl Iterator<Item = &mut Vec<Vec<f32>>>;
+    fn ensure_active(&self) -> Result<()>;
+}
+
+struct Borrowed<'a> {
+    batch: &'a [(&'a PagedHistory, KvRowInputs<'a>)],
+    contexts: Vec<Vec<Vec<f32>>>,
+}
+
+impl QueryBatch for Borrowed<'_> {
+    fn histories(&self) -> impl Iterator<Item = &PagedHistory> {
+        self.batch.iter().map(|(history, _)| *history)
+    }
+    fn contexts(&mut self) -> impl Iterator<Item = &mut Vec<Vec<f32>>> {
+        self.contexts.iter_mut()
+    }
+    fn ensure_active(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl QueryBatch for [PendingPagedChunk] {
+    fn histories(&self) -> impl Iterator<Item = &PagedHistory> {
+        self.iter()
+            .flat_map(|p| std::iter::repeat_n(&p.next, p.contexts.len()))
+    }
+    fn contexts(&mut self) -> impl Iterator<Item = &mut Vec<Vec<f32>>> {
+        self.iter_mut().flat_map(|chunk| &mut chunk.contexts)
+    }
+    fn ensure_active(&self) -> Result<()> {
+        for chunk in self {
+            chunk.ticket.ensure_active()?;
+        }
+        Ok(())
+    }
+}
+
 impl RowReader {
+    // The observed version determines the last key both for a borrowed bank
+    // and for each cut of a private append. Keep absolute coordinates for
+    // mask strides and skip only whole pages excluded by every reader.
+    fn project(&self, row: &BoundKvRows<'_>, index: usize) -> Result<Range<usize>> {
+        let page = self.page_size;
+        let capacity = page * self.layout.blocks_per_sequence;
+        let end = row.read_len();
+        let first = row
+            .queries()
+            .iter()
+            .map(|q| AttentionWindow::reader_range(q, end, 1).0)
+            .min()
+            .unwrap_or(0);
+        let range = first - first % page..end;
+        ensure!(
+            range.len() <= capacity,
+            "paged query {index} needs rows {range:?} in {capacity} replica slots, increase blocks_per_sequence"
+        );
+        Ok(range)
+    }
+
     // No cache loan or mutable page access survives into reader execution.
     fn dispatch(
         &mut self,
         store: &PagedKvStore,
         rows: &[BoundKvRows<'_>],
         ranges: &[Range<usize>],
-        pending: &mut [PendingPagedChunk],
+        batch: &mut (impl QueryBatch + ?Sized),
     ) -> Result<ReplicaWrites> {
         let session = &mut self.session;
         let heads = self.schedule.heads(rows[0].region());
-        // Each query projects its own range of the frozen fork. Placement
+        // Each query projects its own range of the frozen history. Placement
         // deduplicates shared pages across queries and independent lineages.
         // The read graph never consumes write slots or sequence cursors.
-        let inputs = pending
-            .iter()
-            .flat_map(|p| std::iter::repeat_n(&p.next, p.contexts.len()))
+        let inputs = batch
+            .histories()
             .zip(ranges)
             .map(|(history, range)| ReplicaInput {
                 history,
@@ -510,9 +602,7 @@ impl RowReader {
         };
 
         for base in 0..self.schedule.runs(readers) {
-            for chunk in pending.iter() {
-                chunk.ticket.ensure_active()?;
-            }
+            batch.ensure_active()?;
             let refresh = if !self.initialized {
                 Refresh::Initial
             } else if base == 0 {
@@ -568,12 +658,17 @@ impl RowReader {
                 );
                 let bytes = context.try_as_host_bytes()?;
                 let stride = heads * rows[0].value_width() * size_of::<f32>();
-                let outputs = pending.iter_mut().flat_map(|chunk| &mut chunk.contexts);
+                let outputs = batch.contexts();
                 for (contexts, part) in outputs.zip(bytes.chunks_exact(stride)) {
                     self.schedule.unpack(part, readers, contexts)?;
                 }
             }
         }
+        batch.ensure_active()?;
+        ensure!(
+            batch.contexts().all(|c| c.len() == readers),
+            "incomplete paged KV outputs, check provider completion before retrying"
+        );
         Ok(writes)
     }
 }

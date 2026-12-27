@@ -3324,11 +3324,45 @@ for the difference between binding writes and backend packing.
 
 ### Run the reader before publication
 
-A caller that needs the device to compute the new context can give an
-unbound replica and a proven `KvRowRegion` to
-[`compile_rows`](../../crates/nxrt-engine/src/native_decode/paged_state/versions/replica/dispatch.rs).
-The engine appends each row to a private fork. It can then serve every
-reader from one frozen replica without computing CPU attention first.
+The [replica reader](../../crates/nxrt-engine/src/native_decode/paged_state/versions/replica/dispatch.rs)
+uses a proven `KvRowRegion` to determine which version each query sees.
+Both `compile_rows` and `compile_bound_rows` retain that decision.
+
+An encoder can finish before any decoder runs. Each decoder can keep a
+pin and query the same bank independently, including while another caller
+holds a write reservation. For a graph with only attention reads, supply
+one nonempty history and one set of query inputs per row.
+
+```rust
+let mut reader = replica.compile_rows(read_only_region, builder)?;
+let (contexts, writes) = reader.read(&[
+    (bank.get(), feeds_a),
+    (bank.get(), feeds_b),
+])?;
+consume(&contexts[0], &contexts[1]);
+```
+
+Each row is an independent one-query invocation aligned to the last key
+of its own version. Repeating a bank does not advance a query position.
+Use a multi-query invocation when relative positions must span a chunk.
+The output order is batch row, graph reader, then flattened head and value
+component. The reader acquires no ticket, creates no fork and returns no
+successor. The caller's borrow covers synchronous execution. A resident
+replica retains no pin. `writes` measures changes to replica backing only.
+
+```text
+pin A ─► query 0 ─┐
+pin A ─► query 1 ─┼─► project distinct pages ─► run readers ─► contexts
+pin B ─► query 2 ─┘       once per batch
+```
+
+The [bank tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/borrow.rs)
+check a shared page across two versions, no repeat KV upload on a warm
+read and fresh values after the source pool reuses its only page.
+
+For a graph with an append, reserve a writer per lineage. The engine
+appends each row to a private fork before serving the readers from a
+frozen replica. The two APIs reject a mismatched graph before dispatch.
 
 ```text
 standard graph + feedback    native opaque ports
@@ -3463,7 +3497,12 @@ split a session run into several device submissions.
   within each KV group. Any score input must broadcast over the head axis.
   This leaves the page table, K/V, logical positions and mask unchanged.
   Unpack each result using the value width, which may differ from the key width.
-* If the larger Q and output exceed the binding limit, reuse one set of
+* When only the left windows differ, a common explicit score input can
+  look like two identical programs after folding each window into a mask.
+  Prefer a joint graph that stages the widest mask once and uses the
+  projected lengths for narrower windows. Budget the additional contexts
+  and lengths before compilation.
+* If the combined bindings exceed the limit, reuse one set of
   bindings serially. The same applies to compatible programs that need
   different staged masks. Refresh a dynamic input for every batch and
   again within the batch when its source or staged window changes.
