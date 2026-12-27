@@ -12,7 +12,10 @@ pub use gguf_group::{
 };
 mod safetensors;
 mod safetensors_set;
-pub use safetensors_set::{AdmittedSafeTensors, SafeTensorsLayout};
+pub use safetensors_set::{
+    AdmittedSafeTensors, InspectedSafeTensors, SafeTensorsLayout,
+    deserialize_safetensors_weight_map,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Format {

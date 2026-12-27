@@ -226,3 +226,96 @@ do
     --test-threads=1 --nocapture --exact "replica::dispatch::import::metal_$arm"
 done
 ```
+
+### Direct indexed pool inputs
+
+Drift now presents an aligned FP32 pool as a flat port. The shader uses
+the page table, token offset and KV head to address a vector in place.
+This keeps Metal from allocating a second pool to rearrange channel
+slices. A regular Host binding can still require a full upload. Use
+`shared_replica` with the plugin allocator for directly accessible storage.
+Widths with a partial final vector keep per-row padding independently for
+K and V. The public pool shapes and logical attention lengths are unchanged.
+
+Repeat the procedure above for each arm below in old/new/new/old order,
+changing only `NXRT_TEST_PLUGIN_PATH` between processes. Use the same
+updated test executable throughout. The third arm uses eight distinct
+roots with plugin-shared buffers. All values are bytes. Each Metal entry
+gives the sample after binding followed by the sample after the first
+append. Both repetitions matched and reordering kept the latter value.
+
+|Exact suffix after `metal_`|Old Metal|Flat Metal|Old process peak range|Flat process peak range|
+|---|---:|---:|---:|---:|
+|`shared_prefix`|8,912,896 → 17,711,104|458,752 → 8,994,816|1,022,412,480–1,023,428,192|1,007,535,640–1,007,617,632|
+|`independent_prefixes`|67,616,768 → 135,102,464|458,752 → 67,682,304|1,210,320,600–1,214,007,024|1,137,772,200–1,139,000,976|
+|`independent_shared_storage`|134,840,320 → 135,102,464|67,682,304 → 67,682,304|1,213,728,448–1,214,842,656|1,134,036,576–1,142,114,008|
+
+In the shared-storage arm the 67,207,300-byte grant covers KV, block
+table, slot map, past lengths and cumulative lengths. The allocator
+zeroes these buffers. The first step writes 65,532 table bytes and
+clears no additional KV. Reordering still writes 2,048 KV bytes and
+65,568 table bytes. All twelve runs ended at 458,752 Metal bytes after
+release. Compare process footprints only within this sweep. Neither
+counter measures transfer traffic inside the driver.
+
+Same machine, backend and old plugin as above. SHA-256 for the new plugin
+was `5d1fa5ca981bcdcc36103ed16dc9c2c8481085f2085cf1ac1b6f6427afbd9557`
+and for the Bazel test executable
+`7e75dbd802b27363cd6389bf67ef543f63b23f10ad87bfaa43ee98bdc84242cc`.
+
+## Alternating sessions
+
+How much work does the first single-row call repeat after a wider session
+has populated the same 32K history? The [test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/import/sessions.rs)
+imports 32,760 FP32 rows with zero keys and unit values. Two independently
+compiled Metal sessions append 8, 1, 8 and 1 rows to one committed history.
+Both use pages of 16 rows, one KV head of width 32 and two query heads.
+Each query checks all 64 outputs against the running mean and each publish
+checks the new length. Drop the wide session before the last call.
+
+|Measurement|Private replicas|One shared replica|
+|---|---:|---:|
+|First single-row call, ms|53.004–54.546|12.879–13.557|
+|K/V bytes written on that call|8,388,864|256|
+|K/V bytes written on the other three calls, in order|8,388,608 / 2,304 / 2,560|8,388,608 / 2,048 / 256|
+|External grant, bytes|16,859,288|8,466,568|
+|Metal bytes sampled after first single-row call|17,645,568|9,224,192|
+|Metal bytes sampled after last call|9,142,272|9,224,192|
+|Process peak footprint, bytes|1,227,442,000–1,231,177,528|1,218,955,064–1,222,264,656|
+
+The shared group retains the wide table until the last session drops.
+The smaller session needs its own 8,196-byte table. Both arms wrote
+65,504 / 8,192 / 32 / 0 index bytes. The budget test checks denial,
+release and retry. Both arms can reserve the full grant again after drop.
+Metal samples exclude within-call peaks. Process peaks include compilation
+and host memory.
+
+These are host writes into the replica. Separate runs with
+`NXRT_DRIFT_METAL_TIMING=1` reported one submission per call in both arms
+and first single-row waits of 4.676 / 4.676 ms versus 4.551 / 4.582 ms.
+Adding `NXRT_DRIFT_METAL_TRANSFER_TIMING=1` split submissions and reported
+the same host input counts in both arms (2,080 bytes wide and 260 single).
+Neither diagnostic enters the wall times.
+
+On the same M5 Ultra with the plugin and backend above, run the Bazel
+debug test binary (SHA-256
+`99ff856c77435fc99195de0ba5e2714086600ea91c65233fd6d3fd9bc4d8a90a`)
+under the Darwin host lock with an idle GPU and no competing builds.
+Set the backend library to the trusted local build. Start with other NXRT
+flags unset. Each process measures `stage_chunks` including reservation,
+projection and synchronous execution. Compilation, import, checks and
+publication fall outside the interval. This measures a single reader
+handoff and gives no end-to-end model throughput estimate.
+
+```sh
+export NXRT_TEST_PLUGIN_PATH="$PWD/target/debug/libnxrt_ep_drift.dylib"
+export NXRT_ML_DRIFT_BACKEND_LIBRARY=/trusted/path/libnxrt_drift_metal.dylib
+export RUST_MIN_STACK=16777216 NXRT_ORT_LIB=/nonexistent/nxrt-no-ort NXRT_DRIFT_COMPILE_PARTITION=1
+p=private_replicas
+s=one_replica
+for arm in sibling_table_budget_released_on_drop "$p" "$s" "$s" "$p" "$s" "$p" "$p" "$s"; do
+  /usr/bin/time -l bazel-bin/_nxrt-engine-test-state_kv_pages \
+    --exact "replica::dispatch::import::sessions::metal_$arm" \
+    --ignored --test-threads=1 --nocapture || exit 1
+done
+```

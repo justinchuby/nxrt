@@ -29,9 +29,17 @@ impl PreNormText {
         source: &'a AdmittedSafeTensors,
         prefix: &str,
     ) -> Result<(EncoderStack, Roles<'a>)> {
+        self.bind_typed(source, prefix, DataType::Float32)
+    }
+    pub(super) fn bind_typed<'a>(
+        &self,
+        source: &'a AdmittedSafeTensors,
+        prefix: &str,
+        dtype: DataType,
+    ) -> Result<(EncoderStack, Roles<'a>)> {
         let name = |role: &str| format!("{prefix}{role}");
         let hidden = self.hidden;
-        let mut roles = Roles::new(source, &name(TOKENS), Some(DataType::Float32))?;
+        let mut roles = Roles::new(source, &name(TOKENS), Some(dtype))?;
         let embedding = roles.take(&name(TOKENS), &[self.vocab, hidden])?;
         let position = roles.take(
             &name("embeddings.position_embedding.weight"),

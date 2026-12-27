@@ -244,6 +244,53 @@ impl AbsoluteSequence {
         graph.finish()
     }
 
+    /// Expose the unnormalized input of a block counted from the end.
+    /// Only a projected pooled readout requires evaluating the remaining blocks.
+    pub fn build_text_conditioning(
+        &self,
+        encoder: &EncoderStack,
+        from_end: NonZeroUsize,
+        pool: TokenPool,
+        projection: Option<&LinearWeights>,
+        limits: Limits,
+    ) -> Result<Graph> {
+        let n = encoder
+            .layers
+            .len()
+            .checked_sub(from_end.get())
+            .ok_or_else(|| invalid("selected text block exceeds encoder depth"))?;
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("absolute_text_conditioning");
+        let (ids, x, bias, _) = self.token_features(&mut graph, &encoder.input, true)?;
+        let stack = &encoder.input.stack_norm;
+        let heads = encoder.input.heads;
+        let mut layers = encoder.layers.iter().enumerate();
+        let rows = self.encode_blocks(
+            &mut graph.ops(),
+            x,
+            layers.by_ref().take(n),
+            stack,
+            heads,
+            &bias,
+        )?;
+        if let Some(weights) = projection {
+            let mut op = graph.ops();
+            let final_rows =
+                self.encode_blocks(&mut op, rows.clone(), layers, stack, heads, &bias)?;
+            let normalized = self.finish_stack(&mut op, final_rows, stack)?;
+            let pooled = Self::pool_text(
+                &mut op,
+                &ids,
+                &normalized,
+                pool,
+                Some(&self.linear(weights)?),
+            )?;
+            graph.output("text_embeds", &pooled)?;
+        }
+        graph.output("hidden_states", &rows)?;
+        graph.finish()
+    }
+
     pub(crate) fn encode_pooled_text(
         &self,
         graph: &mut GraphBuilder,
@@ -316,7 +363,7 @@ impl AbsoluteSequence {
         hidden = self.encode_blocks(
             &mut op,
             hidden,
-            &encoder.layers,
+            encoder.layers.iter().enumerate(),
             &encoder.input.stack_norm,
             encoder.input.heads,
             &bias,
@@ -426,21 +473,21 @@ impl AbsoluteSequence {
         heads: usize,
         bias: &Value,
     ) -> Result<Value> {
-        let x = self.encode_blocks(op, x, layers, stack, heads, bias)?;
+        let x = self.encode_blocks(op, x, layers.iter().enumerate(), stack, heads, bias)?;
         self.finish_stack(op, x, stack)
     }
 
-    fn encode_blocks(
+    fn encode_blocks<'a>(
         &self,
         op: &mut OpBuilder<'_>,
         mut x: Value,
-        layers: &[Seq2SeqLayer],
+        layers: impl Iterator<Item = (usize, &'a Seq2SeqLayer)>,
         stack: &StackNormalization,
         heads: usize,
         bias: &Value,
     ) -> Result<Value> {
         let geometry = self.geometry(heads, AttentionScale::Scores)?;
-        for (i, layer) in layers.iter().enumerate() {
+        for (i, layer) in layers {
             x = op.with_scope(format!("encoder/layers/{i}"), |op| {
                 let weights = &layer.self_attention;
                 let input = self.branch_input(op, &x, &weights.norm, stack)?;
@@ -592,7 +639,7 @@ impl AbsoluteSequence {
         self.tensors
             .get(name)
             .filter(|binding| {
-                binding.storage_dtype == FLOAT
+                matches!(binding.storage_dtype,DataType::Float16|DataType::BFloat16|DataType::Float32)
                     && binding.packed_format.is_none()
                     && binding.logical_shape == binding.storage_shape
             })
@@ -600,7 +647,7 @@ impl AbsoluteSequence {
             .map(Parameter::new)
             .ok_or_else(|| {
                 invalid(format!(
-                    "parameter {name:?} must have an original unpacked Float32 binding"
+                    "parameter {name:?} must have an original unpacked Float16, BFloat16 or Float32 binding"
                 ))
             })
     }

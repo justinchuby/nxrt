@@ -275,8 +275,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let oversized = Tensor::zeros(DataType::Float32, vec![3, 1, 8, 8]).unwrap();
     let error = projector
         .project(&oversized, size)
-        .err()
-        .expect("combined output budget must reject three masks");
+        .expect_err("combined output budget must reject three masks");
     assert!(error.to_string().contains("70-pixel output budget"));
     let mut complete_output =
         |plan: &Sam3VideoFramePlan, visible: BTreeMap<usize, Vec<f32>>, size| {

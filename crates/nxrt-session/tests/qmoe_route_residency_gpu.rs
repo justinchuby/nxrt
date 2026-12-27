@@ -521,10 +521,11 @@ fn run_fault_case(fixture: &Fixture, quarantine: bool, position: FaultMember) {
         .read_bytes()
         .expect("consume capture validation receipt");
     for _ in 0..3 {
-        assert!(
+        assert_eq!(
             case.session
                 .replay_device_graph(&mut case.bindings)
-                .expect("fault replay")
+                .expect("fault replay"),
+            nxrt_session::DeviceGraphReplayResult::Replayed
         );
         assert_eq!(
             case.bindings[output_index]
@@ -600,10 +601,11 @@ fn run_fault_case(fixture: &Fixture, quarantine: bool, position: FaultMember) {
         assert_eq!(diag.quarantined_blocks(), quarantine_before);
         match boundary_result {
             Ok(()) => {
-                assert!(
+                assert_eq!(
                     case.session
                         .replay_device_graph(&mut case.bindings)
-                        .expect("replay after range rollback")
+                        .expect("replay after range rollback"),
+                    nxrt_session::DeviceGraphReplayResult::Replayed
                 );
                 let post_rollback = case.bindings[output_index]
                     .read_bytes()
@@ -1065,11 +1067,12 @@ fn symbolic_real_qmoe_route_residency_lifecycle() {
         .len() as u64;
     let boundaries_before_replays = diag.boundaries();
     for _ in 0..3 {
-        assert!(
+        assert_eq!(
             primary
                 .session
                 .replay_device_graph(&mut primary.bindings)
-                .expect("capture replay")
+                .expect("capture replay"),
+            nxrt_session::DeviceGraphReplayResult::Replayed
         );
         assert_eq!(
             primary.bindings[output_index]
@@ -1088,11 +1091,12 @@ fn symbolic_real_qmoe_route_residency_lifecycle() {
     let touched_before = diag.values_touched();
     let boundaries_before_decode = diag.boundaries();
     for _ in 0..16 {
-        assert!(
+        assert_eq!(
             primary
                 .session
                 .replay_device_graph(&mut primary.bindings)
-                .expect("decode through remapped stable VA")
+                .expect("decode through remapped stable VA"),
+            nxrt_session::DeviceGraphReplayResult::Replayed
         );
         assert_eq!(
             primary.bindings[output_index]
