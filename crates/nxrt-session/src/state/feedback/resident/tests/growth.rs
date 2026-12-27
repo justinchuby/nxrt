@@ -1098,7 +1098,8 @@ fn cuda_growth_across_static_profiles() {
         .unwrap()
         .state;
     check_values(&next, &[3., 13., 14., 15., 1., 23., 24., 25.], 4.);
-    let recovered = target
+    let host = HostTensorAllocator::standalone();
+    let pending = target
         .plan_growth_from_checkpoint(reserve(&branch), &checkpoint, &[change(&seed)])
         .unwrap()
         .stage(ResidentTransferLimits {
@@ -1108,8 +1109,21 @@ fn cuda_growth_across_static_profiles() {
         .unwrap()
         .warmup(&[], &mut outputs(&target), 65536)
         .unwrap()
-        .publish()
+        .prefetch_checkpoint(&host, 36, |_| Ok(StateDecision::Publish))
+        .unwrap()
         .unwrap();
+    assert_eq!(pending.next_slot(), ("v", 4));
+    let pending = pending.advance().unwrap().continue_value().unwrap();
+    assert_eq!(pending.next_slot(), ("x", 32));
+    let staged = pending.advance().unwrap().break_value().unwrap();
+    assert_eq!(&branch.version().unwrap(), checkpoint.version());
+    let (recovered, saved) = staged.publish().unwrap();
+    assert_eq!(recovered.state.version(), saved.version());
+    assert_eq!(saved.get().get("v").unwrap().to_vec_f32(), [4.]);
+    assert_eq!(
+        saved.get().get("x").unwrap().to_vec_f32(),
+        [3., 13., 14., 15., 1., 23., 24., 25.]
+    );
     check_values(
         &recovered.state,
         &[3., 13., 14., 15., 1., 23., 24., 25.],
@@ -1914,6 +1928,173 @@ fn checkpoint_cancellation_retires_even_the_last_completed_destination() {
         assert_eq!(&head.version().unwrap(), base.version());
         f.plan.stream().ensure_idle().unwrap();
     }
+}
+
+#[test]
+fn candidate_checkpoint_keeps_every_read_private_and_refunds_on_abort() {
+    let (group, spec) = profiles();
+    let (_dir, f) = fixture("checkpoint-yield", "growth-source", &group, &spec, 2);
+    let head = start(&f.plan, &spec);
+    let base = head.pin().unwrap();
+    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(20);
+    let host = HostTensorAllocator::new(cpu).unwrap();
+    let decisions = std::cell::Cell::new(0);
+    let begin = |ticket| {
+        f.plan
+            .warmup(ticket, &[], &mut f.outputs(), 65536)
+            .unwrap()
+            .prefetch_checkpoint(&host, 20, |_| {
+                decisions.set(decisions.get() + 1);
+                Ok(StateDecision::Publish)
+            })
+            .unwrap()
+            .unwrap()
+    };
+    for (attempt, (stop, cancel)) in [(0, true), (1, false), (1, true), (2, false), (2, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let ticket = reserve(&head);
+        let receipt = ticket.receipt();
+        let cancellation = ticket.cancellation();
+        let before = f.bytes();
+        let pending = begin(ticket);
+        let paused = |bytes| {
+            assert_eq!(decisions.get(), attempt + 1);
+            assert_eq!(f.bytes(), before + bytes);
+            assert_eq!(governor.used(Tier::Host), bytes as u64);
+            assert!(receipt.outcome().is_none());
+            f.plan.stream().ensure_idle().unwrap();
+            head.check_replica_source(&base).unwrap();
+            assert!(matches!(
+                head.reserve(base.version()),
+                Err(StateConflict::Busy)
+            ));
+        };
+        assert_eq!(pending.next_slot(), ("v", 4));
+        paused(0);
+        if stop == 0 {
+            cancellation.cancel();
+            assert!(matches!(
+                pending.advance(),
+                Err(SessionError::StateConflict(StateConflict::Cancelled))
+            ));
+        } else {
+            let pending = pending.advance().unwrap().continue_value().unwrap();
+            paused(4);
+            assert_eq!(pending.next_slot(), ("x", 16));
+            match (stop, cancel) {
+                (1, false) => drop(pending),
+                (1, true) => {
+                    cancellation.cancel();
+                    let retry = reserve(&head);
+                    assert!(matches!(
+                        pending.advance(),
+                        Err(SessionError::StateConflict(StateConflict::Cancelled))
+                    ));
+                    retry.ensure_active().unwrap();
+                }
+                _ => {
+                    let staged = pending.advance().unwrap().break_value().unwrap();
+                    paused(20);
+                    if cancel {
+                        std::thread::spawn(move || cancellation.cancel())
+                            .join()
+                            .unwrap();
+                        let retry = reserve(&head);
+                        assert!(matches!(
+                            staged.publish(),
+                            Err(SessionError::StateConflict(StateConflict::Cancelled))
+                        ));
+                        retry.ensure_active().unwrap();
+                    } else {
+                        drop(staged);
+                    }
+                }
+            }
+        }
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+        assert_eq!(f.bytes(), before + [0, 4, 20][stop]);
+        assert_eq!(f.live_allocations(), 2);
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(memory.retained_bytes(), 0);
+        head.check_replica_source(&base).unwrap();
+    }
+    let pending = begin(reserve(&head))
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap();
+    let staged = pending.advance().unwrap().break_value().unwrap();
+    let before = f.bytes();
+    let (step, pin) = staged.publish().unwrap();
+    assert_eq!(decisions.get(), 6);
+    assert_eq!(f.bytes(), before);
+    assert_eq!(step.state.version(), pin.version());
+    assert_eq!(pin.version().epoch(), 1);
+    assert_eq!(pin.get().get("v").unwrap().to_vec_f32(), [4.]);
+    assert_eq!(pin.get().get("x").unwrap().to_vec_f32(), [3., 93., 1., 94.]);
+    assert_eq!(
+        f.last_destination(),
+        pin.get()
+            .get("x")
+            .unwrap()
+            .try_as_host_bytes()
+            .unwrap()
+            .as_ptr() as usize
+    );
+    check_values(&step.state, &[3., 93., 1., 94.], 4.);
+}
+
+#[test]
+fn staged_checkpoint_rechecks_device_health_before_commit() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("checkpoint-old", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("checkpoint-loss", "growth-late-failure", &group, &spec, 4);
+    let head = start(&a.plan, &spec);
+    let original = head.pin().unwrap();
+    let seed = initializer();
+    let run = |ticket| {
+        b.plan
+            .plan_growth(ticket, &[change(&seed)])
+            .unwrap()
+            .stage(LIMITS)
+            .unwrap()
+            .warmup(&[], &mut b.outputs(), 65536)
+    };
+    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(36);
+    let host = HostTensorAllocator::new(cpu).unwrap();
+    let ticket = reserve(&head);
+    let receipt = ticket.receipt();
+    let pending = run(ticket)
+        .unwrap()
+        .prefetch_checkpoint(&host, 36, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    let pending = pending.advance().unwrap().continue_value().unwrap();
+    let staged = pending.advance().unwrap().break_value().unwrap();
+    assert_eq!(governor.used(Tier::Host), 36);
+    let branch = original.fork();
+    let err = run(reserve(&branch)).err().unwrap();
+    assert!(
+        err.to_string().contains("fixture replay fence failed"),
+        "{err}"
+    );
+    let error = staged.publish().err().unwrap();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert_eq!(governor.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(memory.retained_bytes(), 0);
+    head.check_replica_source(&original).unwrap();
+    let retry = a
+        .plan
+        .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+    check_values(&retry.state, &[3., 93., 1., 94.], 4.);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use super::{
     Result, StateDecision, VersionPin, rejected,
 };
 use crate::{
-    HostTensorAllocator,
+    HostTensorAllocator, PendingHostTensor,
     state::{FeedbackSession, StateHandle, TensorState},
 };
 use std::{ops::ControlFlow, sync::Arc};
@@ -135,12 +135,7 @@ pub struct PendingHostCheckpoint<'a> {
 impl PendingHostCheckpoint<'_> {
     /// Next slot in schema order and its Host payload size in bytes.
     pub fn next_slot(&self) -> (&str, usize) {
-        let i = self.readback.pending.len();
-        let state = self.expected.get();
-        (
-            &state.layout.spec.0.slots[i].name,
-            state.values[i].byte_len(),
-        )
+        self.readback.next_slot(self.expected.get())
     }
 
     /// Complete one synchronous read directly into its final Host tensor.
@@ -151,7 +146,7 @@ impl PendingHostCheckpoint<'_> {
             expected,
             readback,
         } = self;
-        let next = readback.advance(|| {
+        let next = readback.advance(expected.get(), || {
             head.check_replica_source(expected)?;
             Ok(())
         })?;
@@ -161,7 +156,9 @@ impl PendingHostCheckpoint<'_> {
                 expected,
                 readback,
             }),
-            ControlFlow::Break(state) => ControlFlow::Break(expected.verified_replica(state)),
+            ControlFlow::Break(slots) => {
+                ControlFlow::Break(expected.verified_replica(expected.get().finish_readback(slots)))
+            }
         })
     }
 }
@@ -264,6 +261,26 @@ impl ReadyResidentStep {
         }
     }
 
+    /// Decide once and admit the whole checkpoint before any state read.
+    /// Advance one slot per call, then publish the candidate and the Host
+    /// recovery pin together. Dropping either stage aborts the write.
+    pub fn prefetch_checkpoint(
+        self,
+        host: &HostTensorAllocator,
+        host_limit: usize,
+        decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
+    ) -> Result<Option<PendingResidentCheckpoint<'_>>> {
+        let Some(ready) = self.accepted(decide)? else {
+            return Ok(None);
+        };
+        ready.ticket.ensure_active()?;
+        ready.state.admit_checkpoint(host_limit)?;
+        Ok(Some(PendingResidentCheckpoint {
+            readback: ready.state.readback(host),
+            ready,
+        }))
+    }
+
     /// Require an independent Host checkpoint for this commit. Decide first
     /// so a veto copies no state. Budget the new checkpoint independently
     /// of any previous one the caller keeps until this method succeeds.
@@ -277,15 +294,15 @@ impl ReadyResidentStep {
         host_limit: usize,
         decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
     ) -> Result<Option<(PublishedResidentStep, VersionPin<TensorState>)>> {
-        let Some(ready) = self.accepted(decide)? else {
+        let Some(mut pending) = self.prefetch_checkpoint(host, host_limit, decide)? else {
             return Ok(None);
         };
-        ready.state.admit_checkpoint(host_limit)?;
-        let host = ready.state.download_checked(host, || {
-            ready.ticket.ensure_active()?;
-            Ok(())
-        })?;
-        ready.publish_backed(host).map(Some)
+        loop {
+            match pending.advance()? {
+                ControlFlow::Continue(next) => pending = next,
+                ControlFlow::Break(staged) => return staged.publish().map(Some),
+            }
+        }
     }
 
     fn publish_backed<T, G>(self, backup: T) -> Result<(PublishedResidentStep, VersionPin<T, G>)> {
@@ -293,6 +310,64 @@ impl ReadyResidentStep {
         // Only the successful commit supplies a version. Never predict
         // an epoch or sample the latest head after releasing the ticket.
         let step = self.publish()?;
+        let checkpoint = step.state.verified_replica(backup);
+        Ok((step, checkpoint))
+    }
+}
+
+/// A private Host recovery copy for an unpublished Device step. The writer
+/// stays reserved between reads. No stream transaction crosses a yield.
+#[must_use = "advance the checkpoint or drop it to abort the candidate"]
+pub struct PendingResidentCheckpoint<'a> {
+    ready: ReadyResidentStep,
+    readback: Readback<'a>,
+}
+
+impl PendingResidentCheckpoint<'_> {
+    /// Next slot in schema order and its Host payload size in bytes.
+    pub fn next_slot(&self) -> (&str, usize) {
+        self.readback.next_slot(&self.ready.state)
+    }
+
+    /// Complete one synchronous read into its final allocation. The last
+    /// read leaves both representations private until explicit publication.
+    pub fn advance(self) -> Result<ControlFlow<StagedResidentCheckpoint, Self>> {
+        let Self { ready, readback } = self;
+        let next = readback.advance(&ready.state, || {
+            ready.ticket.ensure_active()?;
+            Ok(())
+        })?;
+        Ok(match next {
+            ControlFlow::Continue(readback) => ControlFlow::Continue(Self { ready, readback }),
+            ControlFlow::Break(slots) => {
+                ControlFlow::Break(StagedResidentCheckpoint { ready, slots })
+            }
+        })
+    }
+}
+
+/// All slots are fenced. Until the Device commit succeeds, even a complete
+/// checkpoint must refund its provisional allocations on drop.
+#[must_use = "publish the backed candidate or drop it to abort"]
+pub struct StagedResidentCheckpoint {
+    ready: ReadyResidentStep,
+    slots: Vec<PendingHostTensor>,
+}
+
+impl StagedResidentCheckpoint {
+    /// Revalidate the writer and Device health at the actual commit.
+    pub fn publish(self) -> Result<(PublishedResidentStep, VersionPin<TensorState>)> {
+        // Reserve descriptors before commit. Afterwards only move already
+        // owned tensors and stamp the pin with this exact publication.
+        let mut backup = Arc::new(TensorState {
+            spec: self.ready.state.layout.spec.clone(),
+            values: Vec::with_capacity(self.slots.len()),
+        });
+        let unique = Arc::get_mut(&mut backup).expect("private checkpoint");
+        let step = self.ready.publish()?;
+        unique
+            .values
+            .extend(self.slots.into_iter().map(PendingHostTensor::publish));
         let checkpoint = step.state.verified_replica(backup);
         Ok((step, checkpoint))
     }
