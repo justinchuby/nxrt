@@ -1877,6 +1877,17 @@ Transformers live feature generator, replaying the audio and text state
 at each continuation. Both live runs used a bounded zero tail for that
 comparison; this does not validate production scheduling.
 
+To run the live-window graphs locally on an already recorded clip:
+
+```text
+cargo run -p onnx-transformers-importer --example voxtral_realtime -- CHECKPOINT_DIRECTORY AUDIO_FILE
+```
+
+The CPU example takes audio at the checkpoint's 16 kHz rate and prints a
+JSON array of greedy token IDs, including streaming control tokens. It uses
+the full finalization budget rather than stopping on a token, and does not
+decode Tekken tokens or expose a live request API.
+
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,
 hidden]` in checkpoint dtype. It preserves streams and accepts a dynamic
