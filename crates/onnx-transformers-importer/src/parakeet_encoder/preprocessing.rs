@@ -33,11 +33,12 @@ pub fn import_parakeet_preprocessing(directory: &Path) -> Result<AudioPreprocess
     let encoder = match resolver::checkpoint_identity(&model)?.model_type.as_str() {
         "parakeet_ctc" => Parent::parse_layout(&model, "ParakeetForCTC")?.encoder_config,
         "parakeet_tdt" => Parent::parse_layout(&model, "ParakeetForTDT")?.encoder_config,
+        "parakeet_rnnt" => Parent::parse_layout(&model, "ParakeetForRNNT")?.encoder_config,
         "parakeet_encoder" => {
             serde_json::from_slice(&model).context("read standalone Parakeet encoder geometry")?
         }
         other => anyhow::bail!(
-            "Parakeet preprocessing cannot read model_type {other:?}; supply a parakeet_encoder, parakeet_tdt or parakeet_ctc checkpoint"
+            "Parakeet preprocessing cannot read model_type {other:?}; supply a parakeet_encoder, parakeet_tdt, parakeet_rnnt or parakeet_ctc checkpoint"
         ),
     };
     let feature: FeatureExtractor = if directory

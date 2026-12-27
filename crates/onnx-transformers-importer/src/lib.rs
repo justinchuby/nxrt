@@ -45,9 +45,10 @@ pub use omniasr_audio::{
     import_omniasr_ctc_checkpoint,
 };
 pub use parakeet_encoder::{
-    ImportedParakeetCtc, ImportedParakeetTdtStep, import_parakeet_attention_checkpoint,
-    import_parakeet_ctc_checkpoint, import_parakeet_encoder_checkpoint,
-    import_parakeet_preprocessing, import_parakeet_subsampler_checkpoint,
+    ImportedParakeetCtc, ImportedParakeetRnntStep, ImportedParakeetTdtStep,
+    import_parakeet_attention_checkpoint, import_parakeet_ctc_checkpoint,
+    import_parakeet_encoder_checkpoint, import_parakeet_preprocessing,
+    import_parakeet_rnnt_step_checkpoint, import_parakeet_subsampler_checkpoint,
     import_parakeet_tdt_step_checkpoint,
 };
 mod mistral_large4_projector;
