@@ -79,8 +79,9 @@ mod whisper;
 
 pub use voxtral::{
     ImportedVoxtralProjector, ImportedVoxtralRealtimeProjector, ImportedVoxtralText,
-    import_voxtral_audio_checkpoint, import_voxtral_projector_checkpoint,
-    import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
+    VoxtralRealtimeOfflinePlan, VoxtralRealtimePadding, import_voxtral_audio_checkpoint,
+    import_voxtral_projector_checkpoint, import_voxtral_realtime_audio_checkpoint,
+    import_voxtral_realtime_encoder_checkpoint, import_voxtral_realtime_padding,
     import_voxtral_realtime_projector_checkpoint, import_voxtral_realtime_stem_checkpoint,
     import_voxtral_realtime_text_checkpoint, import_voxtral_text_checkpoint,
 };

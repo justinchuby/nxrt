@@ -1765,8 +1765,12 @@ For centered Voxtral Realtime feature extraction on already padded mono
 16 kHz PCM, use `LogMelExtractor::new(128, 16000)` and
 `extract_with_log_reference` with the processor's `global_log_mel_max`
 (1.5 for the pinned profile). This clamps the quiet bins against a fixed
-reference rather than the clip peak. Processor prompt/delay padding and
-streaming window scheduling are separate.
+reference rather than the clip peak. `import_voxtral_realtime_padding`
+reads original `tekken.json` timing and control IDs. Its `offline_plan`
+returns the silence to prepend and append at the tokenizer sample rate,
+including alignment to a whole audio token. The prefix is BOS followed
+by the planned number of streaming-pad IDs. Live chunk scheduling and
+transcription execution are separate.
 
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,
