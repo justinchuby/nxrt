@@ -81,11 +81,11 @@ pub use voxtral::{
     ImportedVoxtralProjector, ImportedVoxtralRealtimeProjector, ImportedVoxtralText,
     VoxtralRealtimeInputProfile, VoxtralRealtimeOfflinePlan, VoxtralRealtimePadding,
     VoxtralRealtimeStreamEnd, VoxtralRealtimeStreamingPlan, import_voxtral_audio_checkpoint,
-    import_voxtral_projector_checkpoint, import_voxtral_realtime_audio_checkpoint,
-    import_voxtral_realtime_encoder_checkpoint, import_voxtral_realtime_input_profile,
-    import_voxtral_realtime_padding, import_voxtral_realtime_projector_checkpoint,
-    import_voxtral_realtime_stem_checkpoint, import_voxtral_realtime_text_checkpoint,
-    import_voxtral_text_checkpoint,
+    import_voxtral_encoder_checkpoint, import_voxtral_projector_checkpoint,
+    import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
+    import_voxtral_realtime_input_profile, import_voxtral_realtime_padding,
+    import_voxtral_realtime_projector_checkpoint, import_voxtral_realtime_stem_checkpoint,
+    import_voxtral_realtime_text_checkpoint, import_voxtral_text_checkpoint,
 };
 
 use anyhow::{Context, Result, ensure};

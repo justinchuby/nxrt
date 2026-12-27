@@ -31,6 +31,9 @@ use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 pub(crate) const REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("voxtral").with_explicit_component("import_voxtral_audio_checkpoint");
+pub(crate) const ENCODER_REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("voxtral_encoder")
+        .with_explicit_component("import_voxtral_encoder_checkpoint");
 pub(crate) const REALTIME_REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("voxtral_realtime")
         .with_explicit_component("import_voxtral_realtime_audio_checkpoint");
@@ -49,6 +52,7 @@ struct Config {
 
 #[derive(Deserialize)]
 struct Audio {
+    architectures: Option<Vec<String>>,
     model_type: String,
     #[serde(alias = "d_model")]
     hidden_size: NonZeroUsize,
@@ -112,6 +116,41 @@ pub fn import_voxtral_audio_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedVoxtralProjector> {
     import_audio(directory, admission, options, true)
+}
+
+/// Import a standalone offline `VoxtralEncoder` without the multimodal projector.
+/// Feed padded checkpoint-dtype `input_features` in `[clips, mel_bins, mel_frames]`
+/// order; `last_hidden_state` is `[clips, frames, hidden]`.
+pub fn import_voxtral_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Voxtral offline encoder uses fixed clip geometry; omit text context_limit"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    ensure!(
+        resolver::checkpoint_identity(&bytes)?.model_type == "voxtral_encoder",
+        "Voxtral standalone encoder requires model_type=voxtral_encoder; supply the original offline encoder checkpoint"
+    );
+    let audio: Audio =
+        serde_json::from_slice(&bytes).context("read standalone Voxtral encoder geometry")?;
+    ensure!(
+        audio
+            .architectures
+            .as_deref()
+            .is_none_or(|a| a == ["VoxtralEncoder"]),
+        "Voxtral standalone encoder must declare VoxtralEncoder; restore the original offline encoder config"
+    );
+    let dtype = declared_dtype(audio.dtype.as_deref(), audio.torch_dtype.as_deref())?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let graph = bind_encoder(&audio, &source, "", dtype)?
+        .build("input_features", "last_hidden_state", options.graph_limits)
+        .context("build the standalone Voxtral offline encoder")?;
+    let (artifact, weights) = bind_component("voxtral_encoder", graph, &source, admission)?;
+    Ok((artifact.into_parts().0, weights))
 }
 
 fn audio_prefix(mut has: impl FnMut(&str) -> bool) -> Result<&'static str> {
@@ -226,7 +265,7 @@ fn import_audio(
     let (component, graph) = if let Some(prefix) = audio_namespace {
         (
             "voxtral_audio",
-            bind_encoder(&audio, &source, prefix, dtype)?
+            bind_encoder(&audio, &source, prefix, Some(dtype))?
                 .build_projected(
                     "input_features",
                     "audio_embeds",
@@ -299,7 +338,7 @@ fn bind_encoder(
     audio: &Audio,
     source: &AdmittedSafeTensors,
     prefix: &str,
-    dtype: DataType,
+    declared_dtype: Option<DataType>,
 ) -> Result<MelTransformerEncoder> {
     use crate::whisper::{affine_norm, encoder_layer};
     let h = audio.hidden_size.get();
@@ -337,7 +376,8 @@ fn bind_encoder(
         "Voxtral requires the original exact-GELU, unscaled encoder with matching head counts and bounded clip attention"
     );
     let pos = "embed_positions.weight";
-    let mut roles = Roles::in_namespace(source, prefix, "conv1.weight", Some(dtype))?;
+    let mut roles = Roles::in_namespace(source, prefix, "conv1.weight", declared_dtype)?;
+    let dtype = roles.dtype;
     let positions = Roles::in_namespace(source, prefix, pos, Some(DataType::Float32))?
         .take_parameter(pos, &[positions, h])?;
     roles.source.remove(pos);
