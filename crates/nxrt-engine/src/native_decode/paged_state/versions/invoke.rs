@@ -50,10 +50,25 @@ impl KvRowStore for PagedKvStore {
     }
 
     fn import(&self, history: KvHistory, tensors: &[Tensor; 2]) -> Result<Box<dyn StoredKv>> {
-        let mut loan = self.write().map_err(failure)?;
+        Ok(Box::new(
+            self.import_history(history, tensors).map_err(failure)?,
+        ))
+    }
+}
+
+impl PagedKvStore {
+    /// Restore a complete single-layer prefix from contiguous Host FP32
+    /// `[1, heads, length, width]` keys and values without replaying the model.
+    /// The store copies the rows, so callers may release both source tensors
+    /// after return. Wrap the history in a new `StateHandle` for a fresh lineage.
+    pub fn import_history(
+        &self,
+        h: KvHistory,
+        tensors: &[Tensor; 2],
+    ) -> anyhow::Result<PagedHistory> {
+        let mut loan = self.write()?;
         let cache = loan.cache();
-        check(cache, history).map_err(failure)?;
-        let h = history;
+        check(cache, h)?;
         let component = |index: usize, width: usize| -> anyhow::Result<&[f32]> {
             let t = &tensors[index];
             let expected = [1, h.heads, h.length, width];
@@ -73,17 +88,17 @@ impl KvRowStore for PagedKvStore {
                 )
             })
         };
-        let k = component(0, h.key_width).map_err(failure)?;
-        let v = component(1, h.value_width).map_err(failure)?;
+        let k = component(0, h.key_width)?;
+        let v = component(1, h.value_width)?;
         // Dropping a partial import retires the sequence, even on pressure.
         let mut child = PagedHistory {
             store: self.clone(),
             sequence: cache.create_sequence(),
             length: 0,
         };
-        append_block(cache, child.sequence, h, [k, v]).map_err(failure)?;
+        append_block(cache, child.sequence, h, [k, v])?;
         child.length = h.length;
-        Ok(Box::new(child))
+        Ok(child)
     }
 }
 

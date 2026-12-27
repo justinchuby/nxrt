@@ -178,3 +178,51 @@ python3 docs/validation/state-kv/fork_probe.py "$TEST_BINARY" /tmp/fork-results 
 |state_kv_pages-5a0eb4012448d6b6|d85fc9437e8c795062edfa12a7a0df49ae0035a17655957cda2628d2645fcecc|
 |libnxrt_ep_drift.dylib|8c137ca0561629279122c4acf5ea83c0d93b246b1b44cc1f00c9dcf5f92724f3|
 |libnxrt_drift_metal.dylib|a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d|
+
+## Resuming eight branches on Metal
+
+Start with one or eight independent imports of the same 32,767-row
+snapshot. Keep the parents pinned. Append one distinct value per branch,
+reverse the batch and cross the 32K boundary. Each query sees the first
+and last restored values and its own new rows. Both arms check all output
+channels and release every page. There is one FP32 KV head of width 32,
+two query heads, 16 rows per page and a fixed replica binding per run.
+
+|Bytes|One shared root|Eight independent roots|
+|---|---:|---:|
+|Host page store peak|8,454,144|67,174,400|
+|Replica binding budget|8,519,776|67,211,360|
+|Host tail copies, eight pages|32,768|32,768|
+|First replica KV writes|8,417,280|67,108,864|
+|First clear / table writes|32,768 / 65,568|32,768 / 65,568|
+|Reordered KV / table writes|2,048 / 64|2,048 / 65,568|
+|Metal after binding, before first step|8,912,896|67,616,768|
+|Metal after either completed step|17,711,104|135,102,464|
+|Process peak footprint, two runs|1,183,451,032 / 1,186,678,680|1,370,441,720 / 1,319,765,912|
+
+The shared case changes only two page IDs per lane. Replica counters
+measure writes into the binding. Metal can allocate additional storage
+on first use. The default device's `currentAllocatedSize` was 65,536 bytes
+after import and 458,752 after teardown in all four processes. These are
+samples of resource allocation, without physical residency or within-step
+peak information. Process footprint includes compilation and Host data.
+The columns cover separate accounting scopes and should not be added.
+
+Baseline at efbc3b6c3 on M5 Ultra, macOS 27.2.1, debug plugin SHA-256
+`3302e031a275297bac8c920bfbd017b6b3dc69794c8b6f4fadf6e2bb05ff126f`,
+same Metal backend digest as above. Run on an idle device under the host
+lock, with Metal timing disabled and one exact test per process.
+
+```sh
+cargo build --locked -p nxrt-ep-drift --lib
+bazelisk test //:nxrt-engine-test-state_kv_pages
+export NXRT_TEST_PLUGIN_PATH="$PWD/target/debug/libnxrt_ep_drift.dylib"
+export NXRT_ML_DRIFT_BACKEND_LIBRARY=/trusted/path/libnxrt_drift_metal.dylib
+export NXRT_DRIFT_COMPILE_PARTITION=1 NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+export RUST_MIN_STACK=16777216
+for arm in shared_prefix independent_prefixes independent_prefixes shared_prefix
+do
+  /usr/bin/time -l bazel-bin/_nxrt-engine-test-state_kv_pages --ignored \
+    --test-threads=1 --nocapture --exact "replica::dispatch::import::metal_$arm"
+done
+```
