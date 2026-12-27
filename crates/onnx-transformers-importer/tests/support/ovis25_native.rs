@@ -209,7 +209,7 @@ fn ovis25_tokenizer_groups_rows_and_excludes_reserved_lanes_from_softmax() {
     ) else {
         panic!("visual vocabulary needs at least one non-indicator lane");
     };
-    assert!(error.to_string().contains("four reserved indicator lanes"));
+    assert!(error.to_string().contains("reserved indicator lanes"));
     assert_eq!(admission.calls.load(Ordering::SeqCst), 0);
     cfg["visual_vocab_size"] = json!(7);
     let weight = [[1., 0., 0., 0.5], [0., 2., 0., 0.], [0., 0., -1., 0.]];
@@ -270,6 +270,33 @@ fn ovis25_tokenizer_groups_rows_and_excludes_reserved_lanes_from_softmax() {
         .run(&[("pre_norm_hidden_states", &input)])
         .unwrap();
     assert_eq!(out[0].shape, [2, 7]);
+    let published = tempfile::tempdir().unwrap();
+    let published_cfg = json!({
+        "model_type": "ovis2_5", "architectures": ["Ovis2_5ForConditionalGeneration"],
+        "vision_config": {"model_type": "ovis2_5_vision", "hidden_size": 1,
+            "spatial_merge_size": 2, "vocab_size": 5, "num_visual_indicator_tokens": 2}
+    });
+    write_checkpoint(published.path(), &published_cfg, &tensors, true);
+    fs::remove_file(published.path().join(SHARD_B)).unwrap();
+    let (graph, weights) =
+        onnx_transformers_importer::import_ovis25_transformers_visual_tokenizer_checkpoint(
+            published.path(),
+            admission.clone(),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let published_out = session(graph, weights, "none")
+        .run(&[("pre_norm_hidden_states", &input)])
+        .unwrap();
+    assert_eq!(published_out[0].shape, [2, 5]);
+    for (published, legacy) in published_out[0]
+        .as_bytes()
+        .chunks_exact(10)
+        .zip(out[0].as_bytes().chunks_exact(14))
+    {
+        assert_eq!(&published[..6], &legacy[..6]);
+        assert_eq!(&published[6..], &[0; 4]);
+    }
     let bf = |x| half::bf16::from_f32(x).to_f32();
     let expected = states.map(|row| {
         let raw = weight.map(|w| bf(w.into_iter().zip(row).map(|(a, b)| a * b).sum::<f32>()));
