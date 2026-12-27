@@ -271,11 +271,19 @@ The optional `metal_chain_commits_solver_and_draws_together` case uses
 the trusted Drift Metal setup and exclusive lock described below. Run the
 ignored case in `bazel-bin/_nxrt-mobius-test` with
 `NXRT_DRIFT_COMPILE_PARTITION=0` and `1`. The sampler and readout run on CPU.
-All solver nodes must run on Metal for the first two committed iterations.
-The last two iterations use a freshly loaded CPU session. The test checks
-the exact FP32 recurrence and Philox counter after each commit, including
-a cancelled first attempt. The plugin uses Host I/O. This checks continuity
-and placement without claiming Device-resident state or transfer overlap.
+The CPU encoder exits before the first iteration. The same conditioning
+tensor feeds every branch. After a cancelled attempt, the solver runs on
+Metal for steps 1–2 and a fresh CPU session for steps 3–15. Four children
+then share the exact step-15 slot snapshot. The parent is dropped and
+the sampler, solver and readout sessions are replaced. The solver returns
+to Metal for steps 16–17, with a different gain per child and reversed
+execution order on the second step.
+
+Each child starts at epoch zero while its Philox counter continues from
+15. Compare every draw with an uninterrupted sampler and every latent,
+prior and image with the FP32 recurrence. The ordinary CPU case runs the
+same checks. The plugin uses Host I/O. This checks state continuity and
+placement without claiming Device residency or allocation-free execution.
 
 For interoperability, [the two-step comparison](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/portable.rs)
 checks managed slots against explicit tensor feedback. Both paths use NXRT.
