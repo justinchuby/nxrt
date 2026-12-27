@@ -265,7 +265,7 @@ fn projected_prefix_matches_a_shorter_run_and_resumes_in_a_second_session() -> a
         for accepted in 1..=4usize {
             let branch = root.fork();
             let oracle = root.fork();
-            let chunk = producer.stage_kv_chunk(
+            let chunk = producer.stage_append_chunk(
                 branch.reserve(&branch.version()?)?,
                 &[("hidden", &input(4)?), ("visible", &visible(4, 0)?)],
             )?;

@@ -79,6 +79,102 @@ fn coords(x: &[i32]) -> anyhow::Result<Tensor> {
     )?)
 }
 
+fn position_writer(
+    owner: &KvOwner,
+    bundle: &BundleOwner,
+    paged: bool,
+) -> anyhow::Result<nxrt_session::state::BoundInvocation> {
+    let session = InvocationSession::new(
+        model()?,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        cpu()?,
+        &[
+            ("kv", StateOwner::Kv(owner.clone())),
+            ("coordinates", StateOwner::Bundle(bundle.clone())),
+        ],
+    )?;
+    assert_eq!(session.row_provider().is_some(), paged);
+    Ok(session.bind_slots(&[
+        binding("data", "kv", Some("next")),
+        binding("pos", "coordinates", Some("extended")),
+    ])?)
+}
+
+#[test]
+fn interior_cuts_keep_kv_and_positions_at_one_decision() -> anyhow::Result<()> {
+    let store = pool(24)?;
+    let cap = 8.try_into()?;
+    for (paged, owner) in [
+        (true, KvOwner::with_store(cap, Arc::new(store.clone()))),
+        (false, KvOwner::dense(cap)),
+    ] {
+        let bundle = BundleOwner::new();
+        let mut writer = position_writer(&owner, &bundle, paged)?;
+        let mut reader = position_writer(&owner, &bundle, paged)?;
+        let zeros = |n| Tensor::zeros(DataType::Float32, vec![1, 1, n, 2]);
+        let kv = writer.session().initial(
+            "kv",
+            [
+                zeros(2)?,
+                Tensor::from_f32(&[1, 1, 2, 2], &[1., 0., 3., 0.])?,
+            ],
+        )?;
+        let pos = writer
+            .session()
+            .initial_fields("coordinates", vec![("rows", coords(&[3, 1])?)])?;
+        let head = StateSlots::start(&[("pos", pos), ("data", kv)])?;
+        let initial = head.pin()?;
+        let q = zeros(3)?;
+        let v = Tensor::from_f32(&[1, 1, 3, 2], &[10., 0., 30., 0., 200., 0.])?;
+        let ids = coords(&[5, 9, 2])?;
+        let feeds = [("k", &q), ("v", &v), ("q", &q), ("ids", &ids)];
+        let short = coords(&[5, 9])?;
+        let bad = [("k", &q), ("v", &v), ("q", &q), ("ids", &short)];
+        let error = writer
+            .stage_append_chunk(head.reserve(initial.version())?, &bad)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("synchronized"), "{error}");
+        for n in 0..=3usize {
+            let branch = initial.fork();
+            let base = branch.version()?;
+            let proposal = writer.stage_append_chunk(branch.reserve(&base)?, &feeds)?;
+            // The last row is visible to the first query despite being a
+            // later decision. Its contribution is provisional.
+            let output = proposal.inspect()?["y"].as_tensor().unwrap().to_vec_f32();
+            assert!((output[0] - 53.5).abs() < 1e-4);
+            if n == 0 {
+                assert_eq!(proposal.cancellation().cancel(), WriteOutcome::Aborted);
+                assert!(proposal.publish(NonZeroUsize::MIN).is_err());
+                assert_eq!(branch.version()?, base);
+                continue;
+            }
+            let cut = proposal.publish(n.try_into()?)?;
+            assert_eq!(cut.version().epoch(), base.epoch() + 1);
+            let saved = cut.get().get("pos")?.export_fields()?;
+            assert_eq!(
+                saved[0].1.as_bytes(),
+                coords(&[3, 1, 5, 9, 2][..2 + n])?.as_bytes()
+            );
+            assert_eq!(cut.get().get("data")?.history()?.length, 2 + n);
+            // A new query can see all accepted rows. Rejected rows must
+            // affect neither its denominator nor its weighted sum.
+            let q = zeros(1)?;
+            let ids = coords(&[10])?;
+            let out = reader.run(
+                branch.reserve(cut.version())?,
+                &[("k", &q), ("q", &q), ("v", &q), ("ids", &ids)],
+            )?;
+            let expected = [14., 44., 244.][n - 1] / (3 + n) as f32;
+            let y = out.outputs["y"].as_tensor().unwrap().to_vec_f32();
+            assert!((y[0] - expected).abs() < 1e-4, "{y:?} vs {expected}");
+        }
+        assert_eq!(head.version()?, *initial.version());
+    }
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
 #[test]
 fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result<()> {
     let cap = 8.try_into()?;
@@ -88,22 +184,7 @@ fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result
         (false, KvOwner::dense(cap)),
     ] {
         let bundle = BundleOwner::new();
-        let open = || -> anyhow::Result<_> {
-            let session = InvocationSession::new(
-                model()?,
-                Arc::new(nxrt_loader::WeightStore::new()),
-                cpu()?,
-                &[
-                    ("kv", StateOwner::Kv(owner.clone())),
-                    ("coordinates", StateOwner::Bundle(bundle.clone())),
-                ],
-            )?;
-            assert_eq!(session.row_provider().is_some(), paged);
-            Ok(session.bind_slots(&[
-                binding("data", "kv", Some("next")),
-                binding("pos", "coordinates", Some("extended")),
-            ])?)
-        };
+        let open = || position_writer(&owner, &bundle, paged);
         let mut prefill = open()?;
         let empty = prefill.session().empty_with(
             "kv",

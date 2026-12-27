@@ -1,4 +1,4 @@
-//! Interior cuts of one graph invocation. Only KV is prefix-stable.
+//! Interior cuts of one graph invocation with proven row-local KV appends.
 //! Compare every cut and its first dependent read with a shorter execution.
 use super::*;
 
@@ -48,8 +48,8 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
         for accepted in 0usize..=4 {
             let branch = original.fork();
             let base = branch.version()?;
-            let proposal =
-                bound.stage_kv_chunk(branch.reserve(&base)?, &[("k", &k), ("q", &q), ("v", &v)])?;
+            let proposal = bound
+                .stage_append_chunk(branch.reserve(&base)?, &[("k", &k), ("q", &q), ("v", &v)])?;
             assert_eq!(proposal.rows().get(), 4);
             let observed = proposal.inspect()?["y"].as_tensor().unwrap().to_vec_f32();
             assert_eq!(branch.version()?, base);
@@ -224,7 +224,11 @@ fn negotiate_chunk_support_per_store_before_any_private_write() -> anyhow::Resul
         let y = batch(&[3.])?;
         let feeds = [("x", &x), ("y", &y)];
         // Independent widths do not authorize a common interior cut.
-        assert!(bound.stage_kv_chunk(head.reserve(&base)?, &feeds).is_err());
+        assert!(
+            bound
+                .stage_append_chunk(head.reserve(&base)?, &feeds)
+                .is_err()
+        );
         assert_eq!(head.version()?, base);
         let out = bound.run(head.reserve(&base)?, &feeds)?;
         assert_eq!(out.state.get().get("first")?.history()?.length, 2);
@@ -280,19 +284,19 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     let live = store.live_page_counts()?;
     let partial = batch(&[2., 6.])?;
     let error = p
-        .stage_kv_chunk("populate", &state, &base, &[("x", &x), ("y", &partial)])
+        .stage_append_chunk("populate", &state, &base, &[("x", &x), ("y", &partial)])
         .err()
         .unwrap();
     assert!(format!("{error:#}").contains("synchronized"), "{error:#}");
-    let rejected = p.stage_kv_chunk("populate", &state, &base, &feeds)?;
+    let rejected = p.stage_append_chunk("populate", &state, &base, &feeds)?;
     assert!(rejected.publish(5.try_into()?).is_err());
-    let cancelled = p.stage_kv_chunk("populate", &state, &base, &feeds)?;
+    let cancelled = p.stage_append_chunk("populate", &state, &base, &feeds)?;
     assert_eq!(cancelled.cancellation().cancel(), WriteOutcome::Aborted);
     assert!(cancelled.inspect().is_err());
     assert!(cancelled.publish(2.try_into()?).is_err());
     assert_eq!(state.version()?, base);
     assert_eq!(store.live_page_counts()?, live);
-    let proposal = p.stage_kv_chunk(
+    let proposal = p.stage_append_chunk(
         "populate",
         &state,
         &base,
@@ -302,7 +306,10 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     assert!(proposal.inspect()?.is_empty());
     let saved = proposal.publish(2.try_into()?)?;
     assert_eq!(saved.version().epoch(), base.epoch() + 1);
-    assert!(p.stage_kv_chunk("populate", &state, &base, &feeds).is_err());
+    assert!(
+        p.stage_append_chunk("populate", &state, &base, &feeds)
+            .is_err()
+    );
     let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
     for (component, mean) in [("inspect", 2.), ("other", 6.)] {
         assert_eq!(
@@ -330,7 +337,7 @@ fn chained_successor_is_not_a_single_append() -> anyhow::Result<()> {
     let x = batch(&[1., 2.])?;
     let feeds = [("x", &x), ("y", &x)];
     let error = bound
-        .stage_kv_chunk(head.reserve(&base)?, &feeds)
+        .stage_append_chunk(head.reserve(&base)?, &feeds)
         .err()
         .unwrap();
     assert!(error.to_string().contains("direct append"), "{error}");

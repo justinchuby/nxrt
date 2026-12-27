@@ -89,7 +89,7 @@ fn windowed_chunk_retains_global_history_across_fork_cancel_and_decode() -> anyh
             // This wrapper promises only whole versions. A rejected cut
             // request must not even export the input to the tensor provider.
             let err = prefill
-                .stage_kv_chunk(head.reserve(base.version())?, &inputs)
+                .stage_append_chunk(head.reserve(base.version())?, &inputs)
                 .err()
                 .unwrap();
             assert!(err.to_string().contains("exact imported prefixes"), "{err}");

@@ -5,12 +5,33 @@ use nxrt_mobius::state::{BundleField, BundleSpec};
 use nxrt_session::{HostTensorAllocator, state::BundleOwner};
 
 fn writer(owner: &BundleOwner, expose: bool) -> anyhow::Result<InvocationSession> {
+    field_writer(owner, expose, 1, false)
+}
+
+fn field_writer(
+    owner: &BundleOwner,
+    expose: bool,
+    axis: usize,
+    dynamic: bool,
+) -> anyhow::Result<InvocationSession> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
         max_inline_bytes: 32,
     });
     let p = g.symbol("previous")?;
     let n = g.symbol("count")?;
+    let other = if dynamic {
+        g.symbol("other")?
+    } else {
+        2.into()
+    };
+    let shape = |length| {
+        if axis == 1 {
+            vec![other, length]
+        } else {
+            vec![length, other]
+        }
+    };
     let prior = g.bundle_input(
         "prior",
         BundleSpec {
@@ -18,19 +39,19 @@ fn writer(owner: &BundleOwner, expose: bool) -> anyhow::Result<InvocationSession
             fields: vec![BundleField {
                 name: "frames".into(),
                 dtype: DataType::Float32,
-                shape: vec![2.into(), p],
+                shape: shape(p),
             }],
         },
     )?;
-    let step = g.input("x", DataType::Float32, vec![2.into(), n])?;
+    let step = g.input("x", DataType::Float32, shape(n))?;
     let mut op = g.ops();
     let old = prior.read(&mut op)?.remove(0);
     let all = op.onnx(
         "Concat",
         &[(&old).into(), (&step).into()],
-        &[("axis", Attribute::Int(1))],
+        &[("axis", Attribute::Int(axis.try_into()?))],
     )?;
-    g.bundle_append_output("next", &prior, 1, &all)?;
+    g.bundle_append_output("next", &prior, axis, &all)?;
     if expose {
         g.output("all", &all)?;
     }
@@ -137,6 +158,86 @@ fn append_cost_is_independent_of_prefix_and_cancellation_discards_only_the_tail(
     head.reserve(result.state.version())?
         .restore(&start.state)?;
     assert_eq!(head.pin()?.get().get("carry")?.export_bytes()?, 8 * n);
+    Ok(())
+}
+
+#[test]
+fn interior_cuts_detach_only_accepted_columns_across_projections() -> anyhow::Result<()> {
+    let owner = BundleOwner::new();
+    let mut storage =
+        writer(&owner, false)?.bind_slots(&[binding("data", "prior", Some("next"))])?;
+    let mut visible =
+        writer(&owner, true)?.bind_slots(&[binding("data", "prior", Some("next"))])?;
+    let head = StateSlots::start(&[("data", storage.session().empty("prior")?)])?;
+    let empty = Tensor::zeros(DataType::Float32, vec![2, 0])?;
+    let base = head.version()?;
+    assert!(
+        storage
+            .stage_append_chunk(head.reserve(&base)?, &[("x", &empty)])
+            .is_err()
+    );
+    let mut expected = [Vec::new(), Vec::new()];
+    for (writer, a) in [(&mut storage, 1.), (&mut visible, 3.)] {
+        for b in [a, a + 1.] {
+            let old = head.pin()?;
+            let input = Tensor::from_f32(&[2, 3], &[b, -8., -9., b * 10., -80., -90.])?;
+            let staged = writer.stage_append_chunk(
+                head.reserve(old.version())?,
+                StateInputs::ScopedHost(&[("x", input.borrow_host()?)]),
+            )?;
+            drop(input);
+            assert_eq!(staged.rows().get(), 3);
+            let saved = staged.publish(NonZeroUsize::MIN)?;
+            assert_eq!(frames(old.get().get("data")?)?, expected.concat());
+            expected[0].push(b);
+            expected[1].push(b * 10.);
+            assert_eq!(frames(saved.get().get("data")?)?, expected.concat());
+        }
+    }
+    let n = 32768;
+    let large = Tensor::zeros(DataType::Float32, vec![2, n])?;
+    let start = storage.run(head.reserve(&head.version()?)?, &[("x", &large)])?;
+    let staged =
+        storage.stage_append_chunk(head.reserve(start.state.version())?, &[("x", &large)])?;
+    let (saved, [total, largest]) = allocation_observer::requested_bytes(|| {
+        staged
+            .publish(NonZeroUsize::MIN)
+            .map_err(anyhow::Error::from)
+    });
+    let saved = saved?;
+    assert!(
+        total < n,
+        "requested {total} bytes to retain 8 bytes, largest {largest}"
+    );
+    assert_eq!(saved.get().get("data")?.export_bytes()?, (n + 5) * 8);
+    Ok(())
+}
+
+#[test]
+fn changing_append_axis_rebases_only_the_accepted_rectangle() -> anyhow::Result<()> {
+    let owner = BundleOwner::new();
+    let columns = field_writer(&owner, false, 1, true)?;
+    let rows = field_writer(&owner, false, 0, true)?;
+    let seed = columns.initial_fields(
+        "prior",
+        vec![("frames", Tensor::from_f32(&[2, 1], &[1., 3.])?)],
+    )?;
+    let head = StateSlots::start(&[("data", seed)])?;
+    let ports = [binding("data", "prior", Some("next"))];
+    let mut cols = columns.bind_slots(&ports)?;
+    let mut rows = rows.bind_slots(&ports)?;
+    let x = Tensor::from_f32(&[2, 2], &[2., -1., 4., -2.])?;
+    let first = cols
+        .stage_append_chunk(head.reserve(&head.version()?)?, &[("x", &x)])?
+        .publish(NonZeroUsize::MIN)?;
+    let y = Tensor::from_f32(&[2, 2], &[5., 6., -3., -4.])?;
+    let second = rows
+        .stage_append_chunk(head.reserve(first.version())?, &[("x", &y)])?
+        .publish(NonZeroUsize::MIN)?;
+    assert_eq!(frames(first.get().get("data")?)?, [1., 2., 3., 4.]);
+    let value = second.get().get("data")?.export_fields()?;
+    assert_eq!(value[0].1.shape, [3, 2]);
+    assert_eq!(value[0].1.to_vec_f32(), [1., 2., 3., 4., 5., 6.]);
     Ok(())
 }
 

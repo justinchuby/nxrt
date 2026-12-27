@@ -23,8 +23,8 @@ impl<'a, T: AsRef<[(&'a str, &'a Tensor)]> + ?Sized> From<&'a T> for StateInputs
 mod invoke;
 pub use invoke::{
     BoundInvocation, BundleOwner, CollectionType, ExactKvPrefixes, InvocationOutputs,
-    InvocationPort, InvocationSession, InvocationType, KvOwner, KvRowStore, PendingInvocation,
-    PendingKvChunk, RowAppend, RowRead, RowReplacement, SharedStateInput, SlotBinding,
+    InvocationPort, InvocationSession, InvocationType, KvOwner, KvRowStore, PendingAppendChunk,
+    PendingInvocation, RowAppend, RowRead, RowReplacement, SharedStateInput, SlotBinding,
     SlotRecovery, SlotResults, SlotTrajectory, StateMigration, StateOwner, StateRequirements,
     StateSlots, StateValue, StoredKv, TensorKvBinding,
 };

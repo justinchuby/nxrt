@@ -48,7 +48,8 @@ impl StateSlots {
 struct Resolved {
     slot: String,
     input: String,
-    successor: Option<String>,
+    /// Index of the selected output, including its exact transition proof.
+    successor: Option<usize>,
 }
 
 pub struct BoundInvocation {
@@ -105,7 +106,7 @@ impl Candidate {
 }
 
 mod chunk;
-pub use chunk::PendingKvChunk;
+pub use chunk::PendingAppendChunk;
 mod trajectory;
 pub use trajectory::{SlotRecovery, SlotTrajectory};
 
@@ -121,7 +122,8 @@ impl InvocationSession {
         let outputs = self
             .outputs
             .iter()
-            .map(|p| (p.name.as_str(), p))
+            .enumerate()
+            .map(|(i, p)| (p.name.as_str(), i))
             .collect::<HashMap<_, _>>();
         for (i, binding) in bindings.iter().enumerate() {
             let SlotBinding {
@@ -146,25 +148,28 @@ impl InvocationSession {
                     "bindings {first} and {i} both use state input {input:?}, bind it once"
                 )));
             }
-            if let Some(name) = successor {
-                let Some(port) = outputs
-                    .get(name)
-                    .filter(|p| p.lineage.is_some_and(|v| v.root == root) && p.id != root)
-                else {
+            let successor = if let Some(name) = successor {
+                let Some(&index) = outputs.get(name).filter(|&&i| {
+                    let p = &self.outputs[i];
+                    p.lineage.is_some_and(|v| v.root == root) && p.id != root
+                }) else {
                     return Err(rejected(format!(
                         "slot {slot:?} cannot publish {name:?}, choose a state output descended from input {input:?}"
                     )));
                 };
-                selected.insert(port.id);
+                selected.insert(self.outputs[index].id);
+                Some(index)
             } else if source.lineage.is_some_and(|v| v.updated) {
                 return Err(rejected(format!(
                     "slot {slot:?} advances input {input:?}, select an explicit successor or use raw invocation"
                 )));
-            }
+            } else {
+                None
+            };
             resolved.push(Resolved {
                 slot: slot.into(),
                 input: input.into(),
-                successor: successor.map(str::to_owned),
+                successor,
             });
         }
         if let Some(p) = self
@@ -212,9 +217,12 @@ impl BoundInvocation {
         // Validate all successors before changing any member. Binding proved
         // distinct successor lineages and evaluate resolved every input.
         for b in &self.bindings {
-            if let Some(name) = &b.successor
-                && !result.states.contains_key(name)
+            if let Some(index) = b.successor
+                && !result
+                    .states
+                    .contains_key(&self.session.outputs[index].name)
             {
+                let name = &self.session.outputs[index].name;
                 return Err(rejected(format!(
                     "missing successor {name:?} for slot {:?}, check the execution result",
                     b.slot
@@ -302,10 +310,10 @@ impl BoundInvocation {
 
     fn replace(&self, candidate: &mut StateSlots, result: &mut InvocationOutputs) {
         for b in &self.bindings {
-            if let Some(name) = &b.successor {
+            if let Some(index) = b.successor {
                 let value = result
                     .states
-                    .remove(name)
+                    .remove(&self.session.outputs[index].name)
                     .expect("validated distinct successor");
                 *candidate
                     .0

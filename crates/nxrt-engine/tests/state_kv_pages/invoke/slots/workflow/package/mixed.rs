@@ -220,7 +220,7 @@ fn mixed_successors_cross_sessions_and_publish_together() -> anyhow::Result<()> 
         let reserve = || head.reserve(base.version());
         let x = row([3., 4.])?;
         let feeds = [("kv_tensor_0", &x)];
-        assert!(bound.stage_kv_chunk(reserve()?, &feeds).is_err());
+        assert!(bound.stage_append_chunk(reserve()?, &feeds).is_err());
         let ticket = reserve()?;
         let cancel = ticket.cancellation();
         let pending = bound.stage(ticket, &feeds)?;
@@ -290,7 +290,7 @@ fn direct_append_cannot_cut_across_a_fixed_replacement() -> anyhow::Result<()> {
     let x = row([1., 2.])?;
     let feeds = [("kv_tensor_0", &x)];
     let error = bound
-        .stage_kv_chunk(head.reserve(&base)?, &feeds)
+        .stage_append_chunk(head.reserve(&base)?, &feeds)
         .err()
         .unwrap();
     assert!(error.to_string().contains("full bundle"), "{error}");

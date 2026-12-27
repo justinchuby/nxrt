@@ -270,10 +270,11 @@ fn chunk_cut_and_capacity_use_the_whole_plan() -> anyhow::Result<()> {
     assert!(s.row_provider().is_some());
     let head = StateSlots::start(&[("left", s.empty("a")?), ("right", s.empty("b")?)])?;
     let mut bound = s.bind_slots(&SLOTS)?;
-    let chunk = bound.stage_kv_chunk(head.reserve(&head.version()?)?, &feeds(&inputs(2, 2)?))?;
+    let chunk =
+        bound.stage_append_chunk(head.reserve(&head.version()?)?, &feeds(&inputs(2, 2)?))?;
     let cut = chunk.publish(1.try_into()?)?;
     let next = bound
-        .stage_kv_chunk(head.reserve(cut.version())?, &feeds(&inputs(1, 2)?))?
+        .stage_append_chunk(head.reserve(cut.version())?, &feeds(&inputs(1, 2)?))?
         .publish(1.try_into()?)?;
     for slot in ["left", "right"] {
         assert_eq!(cut.get().get(slot)?.history()?.length, 1);
