@@ -105,6 +105,10 @@ For [cross-session recovery](../../docs/architecture/STATE_OPERATORS.md#fixed-bu
 replace `&[]` with a `FixedBundleBinding` for each opaque input. ANE preserves
 the original FP16 or FP32 field bits on upload and readback even when the
 graph allows FP16 arithmetic. Save a Host checkpoint before losing the device.
+Dense Host outputs and checkpoint fields receive the logical bytes directly,
+including from padded surfaces. One read lease covers the copy. Strided Host
+outputs can require a dense temporary before scattering. See the
+[readback measurements](../../docs/validation/state-kv/README.md#ane-readback).
 
 Seed and read in opaque input order, then declared field order. State
 surfaces stay together in one immutable version. The caller chooses when

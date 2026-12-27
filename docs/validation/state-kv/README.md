@@ -423,6 +423,42 @@ with no claim about process RSS. The shared-event test also destroys
 the plan before releasing the device. Both banks stay charged until
 completion, then only the readable successor remains.
 
+#### ANE readback
+
+On Apple Silicon macOS, run the following in isolation. The test takes the
+Darwin benchmark lock after the release build.
+
+```sh
+cargo test --release -p nxrt-ane-bindings --lib -- --ignored --exact \
+  tensor_data::transfer_tests::completed_fp16_readback --nocapture --test-threads=1
+```
+
+The binding runs an FP16 ReLU on the ANE with shape `[1,128,1,1024]`.
+Each completion yields one contiguous 256 KiB output. Read it twice in
+alternating order. Direct readback writes into caller storage. Staged
+readback allocates a 256 KiB temporary with `read_bytes` and copies it
+to the same destination. Both paths use the same binding revision.
+Change an input each step, fill the destination with a sentinel before
+each read and compare every output byte after timing.
+
+Local M5 Ultra, macOS build 26B131. Three runs of 10 warmups and 100
+measured submissions each. Times in microseconds, p50 / p95 per run.
+
+|Phase|Run 1|Run 2|Run 3|
+|---|---:|---:|---:|
+|Submit|47.9 / 54.7|51.0 / 74.9|47.1 / 60.6|
+|Wait for completion|120.1 / 135.5|109.0 / 125.0|123.3 / 134.0|
+|Direct read|5.5 / 6.5|4.8 / 6.5|5.0 / 7.1|
+|Staged read|10.0 / 11.3|9.7 / 12.1|10.2 / 12.3|
+
+These are warm binding costs. Compilation, allocation of reusable storage,
+input writes and validation are outside the timed sections. Wait includes
+host synchronization. The probe measures neither model throughput nor
+physical bus traffic. For layout coverage, run
+`bazelisk test //:nxrt-ane-bindings-test //:nxrt-ep-ane-test`. The tests
+check scalar addresses, padding, lock refusal, Host offsets and strides,
+uninitialized outputs, NaN restoration and exact state bits.
+
 #### ANE system compiler cache
 
 On Apple Silicon with access to AppleNeuralEngine and IOSurface, run the

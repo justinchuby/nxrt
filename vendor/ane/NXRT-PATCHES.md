@@ -22,6 +22,11 @@ asynchronous submission through completion. A caller draining it after
 cache eviction or executable destruction can then release surface grants
 without racing deferred request cleanup.
 
+Preserve `TensorData::read_bytes_into` for direct readback into uninitialized
+Host storage. Both copy directions use the contiguous suffix of a validated
+layout and skip padding. Keep the independent address and lease tests in
+`tensor_data/transfer_tests.rs` when refreshing the bindings.
+
 To refresh, copy the upstream crates/ane/src directory, README.md and LICENSE
 from a reviewed revision, reapply the library root changes, reconcile
 the upstream Cargo manifests, and test nxrt-ep-ane on Apple Silicon.
