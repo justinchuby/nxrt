@@ -1,6 +1,7 @@
 use super::{
-    DetectedFrame, ExternalFrameUpdate, FrameDetectorPrompt, FramePropagationInput,
-    PyramidFrameDetector, clone_output, output_indices,
+    DetectedFrame, ExternalFrameUpdate, FrameBankRuntime, FrameDetectorPrompt, FrameHistory,
+    FramePredictionRequest, FramePropagationInput, FrameUpdatePlan, FrameUpdateResult,
+    FrameUpdateRuntime, PropagatedFrame, PyramidFrameDetector, clone_output, output_indices,
 };
 use anyhow::{Context, Result};
 use nxrt_session::{InferenceSession, Tensor};
@@ -70,7 +71,57 @@ impl TrackingFrameVision {
             detector,
         })
     }
+}
 
+/// Prepared inputs for one normalized frame. Histories select continuing tracks
+/// in caller order; an empty prompt list skips detection.
+pub struct TrackingFrameRequest<'a> {
+    pub pixels: &'a Tensor,
+    pub prompts: &'a [FrameDetectorPrompt<'a>],
+    pub histories: Vec<FrameHistory<'a>>,
+}
+
+/// Run prepared frame vision, tracking and atomic publication without making
+/// model-specific association or history-placement decisions.
+pub struct TrackingFrameRuntime {
+    vision: TrackingFrameVision,
+    update: FrameUpdateRuntime,
+}
+
+impl TrackingFrameRuntime {
+    pub fn new(vision: TrackingFrameVision, update: FrameUpdateRuntime) -> Self {
+        Self { vision, update }
+    }
+
+    /// Return the prepared frame output only after its bank update commits.
+    /// The plan may borrow the current raw maps when seeding new tracks.
+    pub fn run<M, O>(
+        &mut self,
+        bank: &mut FrameBankRuntime<M>,
+        request: TrackingFrameRequest<'_>,
+        plan: impl for<'frame> FnOnce(
+            &M,
+            &'frame PreparedTrackingFrame,
+            &[PropagatedFrame],
+        ) -> Result<(FrameUpdatePlan<'frame, M>, O)>,
+    ) -> Result<(FrameUpdateResult<M>, O)> {
+        let frame = self.vision.prepare(request.pixels, request.prompts)?;
+        let requests = request
+            .histories
+            .into_iter()
+            .map(|history| FramePredictionRequest {
+                history,
+                input: frame.propagation_input(),
+            })
+            .collect();
+        self.update
+            .update_with_output(bank, requests, |metadata, predictions| {
+                plan(metadata, &frame, predictions)
+            })
+    }
+}
+
+impl TrackingFrameVision {
     /// Preserve prompt order. An empty prompt list runs only tracker vision.
     pub fn prepare(
         &mut self,

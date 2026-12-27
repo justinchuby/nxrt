@@ -2,9 +2,9 @@ use super::*;
 use nxrt_engine::pipeline::frame_bank::FrameMaskProjector;
 use nxrt_engine::pipeline::frame_bank::{
     ExternalMaskFrameInitializer, FrameBankRuntime, FrameDetector, FrameHistory,
-    FrameMemoryEncoder, FramePredictionRequest, FramePromptEncoder, FramePropagation,
-    FrameUpdatePlan, FrameUpdateRuntime, PropagatedFrameUpdate, PyramidFrameDetector,
-    TrackingFrameVision,
+    FrameMemoryEncoder, FramePromptEncoder, FramePropagation, FrameUpdatePlan, FrameUpdateRuntime,
+    PreparedTrackingFrame, PropagatedFrameUpdate, PyramidFrameDetector, TrackingFrameRequest,
+    TrackingFrameRuntime, TrackingFrameVision,
 };
 use nxrt_preprocess::{
     image::{ImagePreprocessor, ImageTensorData},
@@ -418,7 +418,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         History::default(),
     )
     .unwrap();
-    let mut driver = FrameUpdateRuntime::new(
+    let update = FrameUpdateRuntime::new(
         FramePropagation::new(
             session(packing.graph.clone(), packing.weights.clone(), "none"),
             session(attention.graph.clone(), attention.weights.clone(), "none"),
@@ -450,11 +450,12 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         .unwrap();
     let mut initial_masks = session(initial.graph, initial.weights, "none");
     let mut vision_session = session(vision.graph, vision.weights, "none");
-    let mut frame_vision = TrackingFrameVision::new(
+    let frame_vision = TrackingFrameVision::new(
         session(parent_vision.graph, parent_vision.weights, "none"),
         detector,
     )
     .unwrap();
+    let mut driver = TrackingFrameRuntime::new(frame_vision, update);
     let mut masks = session(masks.graph, masks.weights, "none");
     let mut readout = session(readout.graph, readout.weights, "none");
     let mut external = session(external.graph, external.weights, "none");
@@ -516,31 +517,24 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         };
         let pixels = Tensor::from_f32(&[1, 3, 4, 4], nchw).unwrap();
         let prompts = [prompt.as_prompt(), second.as_prompt()];
-        if frame == 0 {
-            let error = frame_vision
-                .prepare(&pixels, &[prompt.as_prompt(), prompt.as_prompt()])
-                .err()
-                .expect("duplicate prompt IDs must fail before execution");
-            assert!(error.to_string().contains("duplicate detector prompt ID 7"));
-        }
-        let prepared_frame = frame_vision
-            .prepare(&pixels, if frame == 0 { &prompts } else { &[] })
-            .unwrap();
-        let raw_features = prepared_frame.propagation_input();
-        let features = [
-            raw_features.fine_features,
-            raw_features.middle_features,
-            prepared_frame.image_embeddings(),
-            raw_features.vision_features,
-            raw_features.vision_positions,
-        ];
         let standalone = vision_session.run(&[("pixel_values", &pixels)]).unwrap();
-        assert_eq!(features.len(), standalone.len());
-        for (actual, expected) in features.iter().zip(standalone) {
-            assert_eq!(actual.shape, expected.shape);
-            assert_eq!(actual.as_bytes(), expected.as_bytes());
-        }
-        let [fine, middle, coarse, vision, vision_pos] = features;
+        let [fine, middle, coarse, vision, vision_pos] = standalone.as_slice() else {
+            panic!("expected three maps and two raster outputs");
+        };
+        let assert_prepared = |prepared: &PreparedTrackingFrame| {
+            let raw = prepared.propagation_input();
+            let actual = [
+                raw.fine_features,
+                raw.middle_features,
+                prepared.image_embeddings(),
+                raw.vision_features,
+                raw.vision_positions,
+            ];
+            for (actual, expected) in actual.into_iter().zip(&standalone) {
+                assert_eq!(actual.shape, expected.shape);
+                assert_eq!(actual.as_bytes(), expected.as_bytes());
+            }
+        };
         let decoded = if frame == 0 {
             let mut feeds = decoder_feeds(coarse, fine, middle).to_vec();
             feeds.extend([("input_points", &points), ("input_labels", &labels)]);
@@ -713,89 +707,113 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             slot: frame as i64,
         };
         let (result, (visible, regions, binary)) = if frame == 0 {
-            let detected = &prepared_frame.detections;
-            assert_eq!(
-                detected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                [7, 2]
-            );
-            let detected = &detected[0].1;
-            assert_eq!(detected.mask_logits.shape, [1, 2, 8, 8]);
-            let pixels = policy.association_pixels([8, 8]).unwrap();
-            let detector_masks = detected.mask_logits.to_vec_f32();
-            let detections = filter
-                .select_for_prompt(
-                    7,
-                    &detected.class_logits.to_vec_f32(),
-                    detected.presence_logits.to_vec_f32()[0],
-                    &detector_masks,
-                    pixels,
+            let repeated = [prompt.as_prompt(), prompt.as_prompt()];
+            let error = driver
+                .run(
+                    &mut bank,
+                    TrackingFrameRequest {
+                        pixels: &pixels,
+                        prompts: &repeated,
+                        histories: vec![],
+                    },
+                    |_, _, _| -> anyhow::Result<(_, ())> {
+                        panic!("invalid prompts must not reach policy")
+                    },
                 )
-                .unwrap();
-            assert_eq!(detections.len(), 1);
-            assert_eq!(detections[0].query, 0);
-            let detections = std::slice::from_ref(&detections[0].detection);
+                .err()
+                .expect("duplicate prompt IDs must fail before execution");
+            assert!(error.to_string().contains("duplicate detector prompt ID 7"));
+            assert_eq!(bank.pin().unwrap().version(), driver_prior.version());
             driver
-                .update_with_output(&mut bank, vec![], |prior, predictions| {
-                    assert!(predictions.is_empty());
-                    assert!(prior.conditioning.is_empty());
-                    let first = policy.plan(
-                        &prior.policy,
-                        Sam3VideoFrame {
-                            index: frame,
-                            reverse: false,
-                            streaming: false,
-                            mask_shape: [8, 8],
-                            detections,
-                            tracks: &[],
-                            tracker_scores: &Default::default(),
-                        },
-                    )?;
-                    assert_eq!(first.update.new_objects.len(), 1);
-                    assert_eq!(first.update.new_objects[0].object_id, 0);
-                    let external_masks = policy
-                        .initialization_masks(&first, detections)?
-                        .into_iter()
-                        .map(|(object, mask)| {
-                            assert_eq!(object.object_id, 0);
-                            Ok(prepared_frame
-                                .external_update(0, Tensor::from_f32(&[1, 1, 8, 8], &mask)?))
-                        })
-                        .collect::<anyhow::Result<Vec<_>>>()?;
-                    let visible = complete_output(
-                        &first,
-                        policy.output_masks(&first, &[], detections)?,
-                        original_size,
-                    )?;
-                    Ok((
-                        FrameUpdatePlan {
-                            propagated: vec![],
-                            external_masks,
-                            metadata: History {
-                                conditioning: vec![stored],
-                                tracked: vec![],
-                                policy: first.next,
+                .run(
+                    &mut bank,
+                    TrackingFrameRequest {
+                        pixels: &pixels,
+                        prompts: &prompts,
+                        histories: vec![],
+                    },
+                    |prior, prepared_frame, predictions| {
+                        assert_prepared(prepared_frame);
+                        let detected = &prepared_frame.detections;
+                        assert_eq!(
+                            detected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                            [7, 2]
+                        );
+                        let detected = &detected[0].1;
+                        assert_eq!(detected.mask_logits.shape, [1, 2, 8, 8]);
+                        let pixels = policy.association_pixels([8, 8]).unwrap();
+                        let detector_masks = detected.mask_logits.to_vec_f32();
+                        let detections = filter
+                            .select_for_prompt(
+                                7,
+                                &detected.class_logits.to_vec_f32(),
+                                detected.presence_logits.to_vec_f32()[0],
+                                &detector_masks,
+                                pixels,
+                            )
+                            .unwrap();
+                        assert_eq!(detections.len(), 1);
+                        assert_eq!(detections[0].query, 0);
+                        let detections = std::slice::from_ref(&detections[0].detection);
+                        assert!(predictions.is_empty());
+                        assert!(prior.conditioning.is_empty());
+                        let first = policy.plan(
+                            &prior.policy,
+                            Sam3VideoFrame {
+                                index: frame,
+                                reverse: false,
+                                streaming: false,
+                                mask_shape: [8, 8],
+                                detections,
+                                tracks: &[],
+                                tracker_scores: &Default::default(),
                             },
-                        },
-                        visible,
-                    ))
-                })
+                        )?;
+                        assert_eq!(first.update.new_objects.len(), 1);
+                        assert_eq!(first.update.new_objects[0].object_id, 0);
+                        let external_masks = policy
+                            .initialization_masks(&first, detections)?
+                            .into_iter()
+                            .map(|(object, mask)| {
+                                assert_eq!(object.object_id, 0);
+                                Ok(prepared_frame
+                                    .external_update(0, Tensor::from_f32(&[1, 1, 8, 8], &mask)?))
+                            })
+                            .collect::<anyhow::Result<Vec<_>>>()?;
+                        let visible = complete_output(
+                            &first,
+                            policy.output_masks(&first, &[], detections)?,
+                            original_size,
+                        )?;
+                        Ok((
+                            FrameUpdatePlan {
+                                propagated: vec![],
+                                external_masks,
+                                metadata: History {
+                                    conditioning: vec![stored],
+                                    tracked: vec![],
+                                    policy: first.next,
+                                },
+                            },
+                            visible,
+                        ))
+                    },
+                )
                 .unwrap()
         } else {
-            assert!(prepared_frame.detections.is_empty());
             let history = driver_prior.get().metadata();
             let selection = selector
                 .select(frame, false, None, &history.conditioning, &history.tracked)
                 .unwrap();
-            let request = || {
-                vec![FramePredictionRequest {
-                    history: FrameHistory {
-                        slots: &selection.read_slots,
-                        relative_offsets: &selection.relative_offsets,
-                        pointer_slots: &selection.read_pointer_slots,
-                        normalized_pointer_offsets: None,
-                    },
-                    input: prepared_frame.propagation_input(),
-                }]
+            let request = || TrackingFrameRequest {
+                pixels: &pixels,
+                prompts: &[],
+                histories: vec![FrameHistory {
+                    slots: &selection.read_slots,
+                    relative_offsets: &selection.relative_offsets,
+                    pointer_slots: &selection.read_pointer_slots,
+                    normalized_pointer_offsets: None,
+                }],
             };
             let mut plan = |slot, metadata: &History, predictions: &[nxrt_engine::pipeline::frame_bank::PropagatedFrame]| {
                 let raw = &predictions[0];
@@ -848,7 +866,8 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             };
             if frame == 1 {
                 let error = driver
-                    .update_with_output(&mut bank, request(), |metadata, predictions| {
+                    .run(&mut bank, request(), |metadata, prepared, predictions| {
+                        assert!(prepared.detections.is_empty());
                         plan(3, metadata, predictions)
                     })
                     .err()
@@ -859,7 +878,9 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 assert!(unchanged.get().metadata().tracked.is_empty());
             }
             driver
-                .update_with_output(&mut bank, request(), |metadata, predictions| {
+                .run(&mut bank, request(), |metadata, prepared, predictions| {
+                    assert_prepared(prepared);
+                    assert!(prepared.detections.is_empty());
                     plan(frame as usize, metadata, predictions)
                 })
                 .unwrap()
