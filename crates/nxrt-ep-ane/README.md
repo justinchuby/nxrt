@@ -45,6 +45,26 @@ The CPU provider supplies host resources and runs a separate reference session.
 The test requires exactly one fused plugin node. `NXRT_ANE_PLUGIN` is a test
 variable pointing to trusted native code.
 
+## Reusing a warmed graph on the same host
+
+By default each new ANE partition attempts to load its compiled model from
+the macOS compiler cache. A miss permits compilation. If a cached entry
+fails to load, the binding purges that entry and attempts a fresh build.
+
+For a session that must avoid compiling ANE programs, set
+`ep.ane.require_cached_model=1` in `PluginSessionOptions` and use exclusive
+placement. Warm the exact partition and weights on this host first with
+the option omitted or set to `0`. On a miss or a load failure the strict
+path returns an error without staging MIL files, compiling or purging.
+The caller can choose to prepare again with the default policy. An OS
+update, eviction or changed specialization can invalidate a warmup.
+
+The plugin still lowers the source graph to MIL, supplies its constants to
+macOS and binds new IOSurfaces. The system owns the compiled program cache.
+Keep feedback in explicit ports and bind each request's current state.
+The [hardware test](../../docs/validation/state-kv/README.md#ane-system-compiler-cache)
+checks both reuse and isolation in fresh processes.
+
 ## Admission and execution
 
 - One or more computed outputs, statically shaped FP16 tensors of rank 1–4 with

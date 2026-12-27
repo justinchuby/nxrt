@@ -8,6 +8,11 @@ uses the nxrt version, expands upstream workspace dependencies and omits
 upstream examples and doctests. Omit the unused private event_sequence
 and w8a8 modules and their imports. Run rustfmt on the retained sources. This package uses private Apple APIs.
 
+Pass the compilation descriptor through to the model loader. NXRT adds
+`require_cached_model` for strict, local reuse of a warmed program.
+Only the normal compile path may stage and clean up source files or purge
+a stale entry. Preserve the explicit cache miss and load errors on refresh.
+
 To refresh, copy the upstream crates/ane/src directory, README.md and LICENSE
 from a reviewed revision, reapply the library root changes, reconcile
 the upstream Cargo manifests, and test nxrt-ep-ane on Apple Silicon.

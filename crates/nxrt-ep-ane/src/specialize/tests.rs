@@ -2323,6 +2323,7 @@ fn plugin_precision_requires_opt_in_and_preserves_boundary_slots() {
     g.set_outputs(vec![y]);
     let provider = crate::AneExecutionProvider {
         allow_fp16_compute: true,
+        ..Default::default()
     };
     for materialize in [false, true] {
         assert!(
@@ -2409,4 +2410,20 @@ fn static_shape_program_is_folded_only_on_the_private_partition() {
     assert_eq!(g.num_nodes(), 3);
     assert!(g.value(shape).producer().is_some());
     assert!(g.initializer(shape).is_none());
+}
+
+#[test]
+fn invalid_compiler_policy_is_rejected_before_probing_ane() {
+    use nxrt_ep_api::{EpConfig, ExecutionProvider};
+    let mut provider = crate::AneExecutionProvider::default();
+    for key in ["allow_fp16_compute", "require_cached_model"] {
+        let config = EpConfig {
+            options: [(key.into(), "true".into())].into(),
+        };
+        let error = provider.initialize(&config).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("ep.ane.{key} to 0 or 1")),
+            "{error}"
+        );
+    }
 }

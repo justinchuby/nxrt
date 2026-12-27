@@ -332,6 +332,41 @@ both updates to graph kernels and resolves their output sizes from tensor
 metadata. Compare output and complete K/V bytes to a CPU planning miss
 across widths 2, 1 and 2. Require one successful lookup across these calls.
 
+#### ANE system compiler cache
+
+On Apple Silicon with access to AppleNeuralEngine and IOSurface, run the
+[feedback test](../../../crates/nxrt-ep-ane/tests/transformer/cache.rs)
+with the matching trusted plugin. The parent takes the Darwin lock.
+
+```sh
+bazelisk build //:nxrt-ep-ane-cdylib //:_nxrt-ep-ane-test-transformer
+export NXRT_ANE_PLUGIN="$PWD/bazel-bin/libnxrt_ep_ane.dylib"
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort RUST_MIN_STACK=16777216
+bazel-bin/_nxrt-ep-ane-test-transformer --ignored --exact \
+  cache::system_cache_reloads_graph_without_request_state --test-threads=1 --nocapture
+```
+
+Five processes use the same static opset 29 graph computing
+`next = Conv(x, filter) + prior`. A fresh diagonal filter establishes a
+cold control without deleting shared cache entries. Require a strict miss,
+warm with runtime compilation enabled, reload in strict mode, negate one
+coefficient and require a miss, then reload the original in strict mode.
+Strict mode requires a positive system cache query and successful load.
+It cannot invoke the binding's compiler path.
+
+Each successful process requires one exclusive ANE partition, FP32 ports,
+explicit FP16 compute and zero fallback. It starts with a different
+history, aborts one complete forward, advances two forks independently
+and resumes the first fork. Check every state element and the original
+pin exactly. Values are representable in FP16.
+
+All five checks passed on Apple M5 Ultra, OS build `26B131`, plugin SHA-256
+`58960f4f4b8a2ff2a4d79b075fac4ec946a0b358e5959d40434cd00536fcb701`.
+This covers local reuse of an entire compiled feedback graph. MIL lowering
+and surface binding still run. The system cache supplies no distributable
+binary through this API. Cross-host replay and a damaged system entry
+remain unverified.
+
 #### Distributing Metal pipeline archives
 
 On macOS, set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the absolute path of a
@@ -546,10 +581,12 @@ python3 .github/scripts/verify_hotpath_invariants.py
   reads and explicit host exports still cost work.
 - Package tests cover an encoder, denoiser and VAE fixture, shared external
   ranges and guarded prepared-artifact selection. The host approves exact
-  bytes after matching its own target. No vendor binary was executed.
+  bytes after matching its own target. The CPU tests use inert payloads.
+  See [Metal pipeline distribution](#distributing-metal-pipeline-archives)
+  for the hardware check.
 
 This evidence is limited to the tested profiles. GPU-native paged execution,
-GPU Philox replay, direct ANE and CUDA execution, asynchronous publication
+GPU Philox replay, device-resident ANE feedback, CUDA execution, asynchronous publication
 across providers and large-checkpoint throughput remain unverified. The
 assembly and decoder fixtures are deliberately small.
 

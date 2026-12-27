@@ -37,7 +37,7 @@ impl AneProgramCache {
         {
             let count = requested.min(engine_count()?).get();
             let plan = specialize::plan(graph)?;
-            let first = compile(graph, &plan, DataType::Float32)?;
+            let first = compile(graph, &plan, DataType::Float32, false)?;
             let mut lanes = vec![first];
             for _ in 1..count {
                 lanes.push(bind_partition(
