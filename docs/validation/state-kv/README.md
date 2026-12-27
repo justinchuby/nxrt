@@ -831,9 +831,49 @@ word. The 32,768-key packing test checks a 4,096-byte payload. Run both
 indexed kernel tests by replacing the exact filter with
 `attention::indexed::tests::metal_` and removing `--exact`.
 
-Each reader still binds the page pools separately and materializes scores
+Each reader in this small fixture binds the page pools separately and materializes scores
 and probabilities. The counts measure this fixture's input packing only.
 They exclude device-local traffic and give no model latency estimate.
+
+### Streaming indexed attention
+
+The [direct test](../../../crates/nxrt-ep-drift/src/operators/attention/indexed/stream_tests.rs)
+uses two histories, four Q heads grouped over two KV heads, 16 query rows,
+key width 32 and value width 64. It maps 32,768 logical keys onto five
+repeated 16-token pages. A short Boolean mask, causal alignment and softcap
+are all active. The FP64 reference checks every output, including empty
+rows. The second call rebinds the same kernel with different lengths.
+
+|Apple M5 Ultra, 32K capacity|Metal nodes|Buffer plan live peak (bytes)|Second call GPU ms, median (range)|
+|---|---:|---:|---:|
+|`33ba271fb` with the same fixture|3|33,595,392|15.86 (15.83–15.91)|
+|Streaming|1|118,800|5.25 (5.24–6.36)|
+
+The two full FP32 intermediates alone would require 32 MiB. The live peak
+includes buffers in the backend plan and excludes other process memory.
+Both runs reported 102,408 host input bytes. Page reuse is high and only
+one batch member has a long history. The GPU times describe this fixture
+only. They exclude compilation, CPU work and model scheduling.
+
+Use the Metal backend and exclusive lock described above. Build the Bazel
+`//:nxrt-ep-drift-test` target on both revisions. For the baseline add only
+the test file linked above and its module declaration in `indexed.rs`.
+Run each binary in a fresh process with `NXRT_DRIFT_METAL_TIMING=1` and
+transfer timing off. Alternate baseline and streaming in ABBA order four
+times, discarding the first quartet. In each of six measured processes per
+revision take the first `live_peak` and the second `drift-metal inputs=`
+line's `gpu_ms`. The 528-key windowed case follows those two 32K calls.
+
+```sh
+bazel-bin/_nxrt-ep-drift-test --ignored --exact --nocapture \
+    attention::indexed::stream_tests::metal_grouped_long_history
+```
+
+The engine test `replica::dispatch::lengths::metal_reads_committed_32k_bank`
+reads a real published 32K history with 18 queries and one compact mask.
+Run it with partition compilation both on and off. With compilation on,
+the full reader emitted one node. The 48-key local view retained the
+three-stage fallback. Both preserve the version and exact binding limits.
 
 ## Streaming convolution across sessions
 

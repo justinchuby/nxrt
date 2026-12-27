@@ -217,7 +217,11 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
 }
 
 // Reuse the aligned 32K fixture. Only the last value is [17, -17].
-pub(super) fn long_bank(store: &PagedKvStore, pin: &PagedHistory) -> anyhow::Result<()> {
+pub(super) fn long_bank(
+    store: &PagedKvStore,
+    pin: &PagedHistory,
+    plugin: Option<Arc<PluginExecutionProvider>>,
+) -> anyhow::Result<()> {
     let n = pin.rows();
     assert_eq!(n, 32768);
     let queries = 18;
@@ -242,7 +246,10 @@ pub(super) fn long_bank(store: &PagedKvStore, pin: &PagedHistory) -> anyhow::Res
             store.compile_bound_rows(
                 layout,
                 bank(Score::Padding, None, &[rule])?,
-                InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+                match &plugin {
+                    Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+                    None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+                },
                 limit,
                 false,
             )
@@ -250,6 +257,12 @@ pub(super) fn long_bank(store: &PagedKvStore, pin: &PagedHistory) -> anyhow::Res
         let error = compile(budget - 1).err().expect("one byte short");
         assert!(error.to_string().contains("binding bytes"), "{error:#}");
         let mut reader = compile(budget)?;
+        if plugin.is_some() {
+            assert!(
+                reader.graph().num_nodes() > 0
+                    && reader.graph().nodes().values().all(is_plugin_fused_node)
+            );
+        }
         let mut keep = vec![u8::from(local); n];
         keep[n - 1] = 1;
         let masks = [("keep", KvRowMask::padding(&keep))];
