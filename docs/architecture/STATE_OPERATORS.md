@@ -4601,9 +4601,10 @@ page ID, allocation generation and visible row count. Writers detach
 before changing a frozen page. With the same ID and a matching known
 generation, keep the overlap and write only newly visible rows or clear
 the newly hidden suffix. Use the longest visible prefix across readers
-of that page. A different allocation or unknown generation requires
-rewriting all live rows and clearing any stale tail. A lost residency
-map requires a full refresh including padding. Updating
+of that page. A different allocation needs a full rewrite of live rows
+unless a [direct append](#independent-paged-chunks) proves inheritance.
+An unknown previous generation prevents reuse. Clear any stale tail.
+A lost residency map requires a full refresh including padding. Updating
 the replica never publishes model state. The view borrows the replica
 exclusively until its last use. The source may retire after binding because
 the projection owns its backing. No raw buffer may escape for asynchronous
@@ -5122,6 +5123,25 @@ read. When the provider accepts a shared pool directly, consider
 counters. See the [binding checks](../validation/state-kv/README.md#persistent-reader-bindings).
 
 ### Independent paged chunks
+
+An append to a partial page creates a private copy. The reader can keep
+the parent's rows in place even though the child has a new page ID.
+The pending chunk lends its pinned parent to placement for this call.
+The old replica slot must match the parent's page ID and known allocation
+generation. Reuse at most the minimum of the resident extent, the committed
+parent extent and the requested child extent on that page.
+
+```text
+last proposal in replica     [ a b X ]     X was rejected
+ticket's committed parent    [ a b   ]
+next private append          [ a b c d ]
+binding writes                   [ c d ]
+```
+
+One child can inherit the slot. Other siblings receive separate storage.
+Ordinary reads and arbitrary replacements supply no append proof.
+The replica retains no parent pin after dispatch. The source store still
+performs its own copy on write. See the [ragged test](../validation/state-kv/README.md#ragged-prefix-decisions).
 
 The scheduler may reorder requests and choose different proposal counts.
 A batch position is temporary. The expected version identifies the lineage

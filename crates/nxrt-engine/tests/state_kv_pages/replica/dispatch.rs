@@ -218,14 +218,16 @@ fn exercise_dispatch(
     };
     let want = [check(&b, b_feed)?, check(&a, next)?];
     let (staged, changes) = reader.stage(vec![(reserve(&b), b_feed), (reserve(&a), next)])?;
-    assert_eq!(changes.kv_bytes, 3 * 40);
+    // B restarts from a page boundary. A inherits one row from its
+    // committed tail even though its private append changed page ID.
+    assert_eq!(changes.kv_bytes, 2 * 40);
     assert_eq!(changes.cleared_bytes, 0);
     if bound {
         let stats = reader
             .binding_transfers()
             .collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(stats["keys"].host_upload_bytes, 768 + 48);
-        assert_eq!(stats["values"].host_upload_bytes, 1152 + 72);
+        assert_eq!(stats["keys"].host_upload_bytes, 768 + 32);
+        assert_eq!(stats["values"].host_upload_bytes, 1152 + 48);
         assert_eq!(
             stats["blocks"].host_upload_bytes,
             16 + changes.index_bytes as u64
