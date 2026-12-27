@@ -100,7 +100,8 @@ pub(super) fn plan_readers(
     limit: Option<usize>,
 ) -> Result<(Graph, ReaderPorts, Schedule)> {
     let plan = |pin_ramps| {
-        let policies = Policy::resolve(region, size, widest, pin_ramps)?;
+        let policies =
+            Policy::resolve(region, size, layout.blocks_per_sequence, widest, pin_ramps)?;
         select(layout, layer, size, region, policies, limit)
     };
     // A fixed bias can replace a serial scratch binding with several
@@ -156,7 +157,7 @@ fn select(
         }
         if matches!(
             first.score,
-            ScorePort::Lengths
+            ScorePort::Plain
                 | ScorePort::Bounds(_, None | Some(1))
                 | ScorePort::Rows(_, 1)
                 | ScorePort::Repeated(_, 1)

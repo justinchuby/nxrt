@@ -471,6 +471,21 @@ impl KvRowRegion {
         self.queries.len()
     }
 
+    /// Exact observed key count when a tensor lane fixes it. All readers
+    /// in a row region see one version. Binding verifies both lanes against
+    /// the actual read extent, including the append for successor reads.
+    pub fn fixed_read_len(&self) -> Option<NonZeroUsize> {
+        let state = self.plan.operations().iter().find_map(|op| match op {
+            KvOp::Attention { state, .. } => Some(*state),
+            _ => None,
+        })?;
+        let KvSource::Tensors(pair) = self.plan.source(state) else {
+            return None;
+        };
+        pair.into_iter()
+            .find_map(|id| NonZeroUsize::new(self.plan.operand_axes(id)?[2].as_static()?))
+    }
+
     /// Resolve each query independently. A fixed extent belongs to its
     /// own reader. Only symbolic axes use the requested specialization.
     pub fn reader_widths(&self, dynamic: NonZeroUsize) -> impl Iterator<Item = NonZeroUsize> + '_ {

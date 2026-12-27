@@ -98,14 +98,24 @@ fn start_aligned_readers_project_only_the_visible_leading_keys() -> anyhow::Resu
             blocks: 3,
             blocks_per_sequence: 3,
         };
-        // One 16-key page, table, Q, Y, two bounds and at most one FP32 bias row.
+        // Exactly one 16-key page, table, Q, Y and the original mask row.
+        // No spare bytes for a query endpoint or a length binding.
+        let mask_bytes = match dtype {
+            None => 0,
+            Some(DataType::Bool) => 16,
+            _ => 64,
+        };
         let mut reader = store.compile_bound_rows(
             layout,
             region,
             InferenceSession::builder(),
-            256 + 4 + 32 + 32 + 16 + 64,
+            256 + 4 + 32 + 32 + mask_bytes,
             false,
         )?;
+        assert!(reader.graph().nodes().values().all(|n| !matches!(
+            n.op_type.as_str(),
+            "Range" | "Less" | "GreaterOrEqual" | "And" | "Where"
+        )));
         let masks = match dtype {
             None => vec![],
             Some(DataType::Bool) => vec![("mask", KvRowMask::padding(&keep))],
@@ -123,6 +133,184 @@ fn start_aligned_readers_project_only_the_visible_leading_keys() -> anyhow::Resu
         assert_eq!(writes.pages, 1);
         assert_eq!(writes.kv_bytes, if mask.is_none() { 32 } else { 48 });
         assert_eq!(pin.get().rows(), 48);
+    }
+    Ok(())
+}
+
+#[test]
+fn single_step_past_reader_projects_only_the_new_page() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=16 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [past, step, next] =
+        ["past", "step", "next"].map(|s| nxrt_ir::Dim::Symbolic(g.intern_symbol(s)));
+    let mut pair = |names: [&str; 2], length| {
+        let mut shape = static_shape([1, 1, 1, 2]);
+        shape[2] = length;
+        names.map(|name| g.create_named_value(name, DataType::Float32, shape.clone()))
+    };
+    let [pk, pv] = pair(["pk", "pv"], past);
+    let [k, v] = pair(["k", "v"], step);
+    let [nk, nv] = pair(["nk", "nv"], next);
+    let [q, y] = pair(["q", "y"], 1.into());
+    g.set_inputs(vec![pk, pv, q, k, v]);
+    let mut read = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), None, Some(pk), Some(pv)],
+        vec![y, nk, nv],
+    );
+    for name in ["left_window_size", "right_window_size"] {
+        read.attributes.insert(name.into(), Attribute::Int(0));
+    }
+    g.insert_node(read);
+    g.set_outputs(vec![y, nk, nv]);
+    let binding = nxrt_ir::state::KvBinding {
+        past: [pk, pv],
+        present: Some([nk, nv]),
+        capacity: 48.try_into()?,
+    };
+    let region = KvRowRegion::probe(&g, binding).unwrap();
+    assert_eq!(
+        region.reader_options().next().unwrap().alignment,
+        nxrt_ir::state::KvAlignment::AfterPast
+    );
+    let layout = ReplicaLayout {
+        batch: 1,
+        queries: 1,
+        blocks: 3,
+        blocks_per_sequence: 3,
+    };
+    let mut reader = store.compile_bound_rows(
+        layout,
+        region,
+        InferenceSession::builder(),
+        256 + 4 + 8 + 8 + 8,
+        false,
+    )?;
+    let rows = [("q", &[0., 0.][..]), ("k", &[0., 0.]), ("v", &[17., -17.])];
+    let (pending, writes) = reader.stage(vec![(reserve(&head), KvRowInputs::unmasked(&rows))])?;
+    assert_eq!((writes.pages, writes.kv_bytes), (1, 16));
+    assert_eq!(pending[0].contexts()[0], [17., -17.]);
+    assert_eq!(head.pin()?.get().rows(), 16);
+    drop(pending);
+    assert_eq!(head.pin()?.get().rows(), 16);
+    Ok(())
+}
+
+#[test]
+fn ragged_start_windows_share_one_padding_limit_per_lane() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    let short = append(&cpu, &head, 1.)?;
+    for x in 2..=4 {
+        append(&cpu, &head, x as f32)?;
+    }
+    let long = head.pin()?;
+    for dtype in [None, Some(DataType::Float32), Some(DataType::Bool)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let mut shape = static_shape([1, 1, 1, 2]);
+        shape[2] = nxrt_ir::Dim::Symbolic(g.intern_symbol("keys"));
+        let [k, v] =
+            ["k", "v"].map(|name| g.create_named_value(name, DataType::Float32, shape.clone()));
+        let dims = static_shape([1, 2, 3, 2]);
+        let q = g.create_named_value("q", DataType::Float32, dims.clone());
+        g.set_inputs(vec![q, k, v]);
+        let mask = dtype.map(|ty| {
+            let id = g.create_named_value("gate", ty, static_shape([]));
+            g.add_input(id);
+            id
+        });
+        for causal in [true, false] {
+            let y = g.create_named_value(
+                if causal { "causal" } else { "local" },
+                DataType::Float32,
+                dims.clone(),
+            );
+            let mut read = Node::new(
+                NodeId(0),
+                "Attention",
+                vec![Some(q), Some(k), Some(v), mask],
+                vec![y],
+            );
+            if causal {
+                read.attributes
+                    .insert("is_causal".into(), Attribute::Int(1));
+            } else {
+                read.attributes
+                    .insert("left_window_size".into(), Attribute::Int(0));
+                read.attributes
+                    .insert("right_window_size".into(), Attribute::Int(1));
+            }
+            g.insert_node(read);
+            g.add_output(y);
+        }
+        let binding = nxrt_ir::state::KvBinding {
+            past: [k, v],
+            present: None,
+            capacity: 48.try_into()?,
+        };
+        let graph =
+            nxrt_ir::state::RecognizedKvGraph::new(g, &[binding]).map_err(anyhow::Error::msg)?;
+        let region = graph.partition_kv_rows().unwrap().regions.pop().unwrap().0;
+        assert_eq!(region.fixed_read_len(), None);
+        let layout = ReplicaLayout {
+            batch: 2,
+            queries: 6,
+            blocks: 6,
+            blocks_per_sequence: 3,
+        };
+        // Two pages, two table entries, one shared Q, two Y and two INT32 limits.
+        let (gate_bytes, masks) = match dtype {
+            None => (0, vec![]),
+            Some(DataType::Bool) => (2, vec![("gate", KvRowMask::Boolean([1; 4], &[1]))]),
+            _ => (8, vec![("gate", KvRowMask::Additive([1; 4], &[1.5]))]),
+        };
+        let mut reader = store.compile_bound_rows(
+            layout,
+            region,
+            InferenceSession::builder(),
+            512 + 8 + 3 * 96 + 8 + gate_bytes,
+            false,
+        )?;
+        assert_eq!(reader.runs_per_batch(), 1);
+        let rows = [("q", &[0.; 12][..])];
+        let feeds = KvRowInputs {
+            rows: &rows,
+            masks: &masks,
+        };
+        let both = |values: [f32; 3]| {
+            values
+                .into_iter()
+                .flat_map(|x| [x, -x])
+                .collect::<Vec<_>>()
+                .repeat(2)
+        };
+        for (run, short_lane) in [0, 1, 0].into_iter().enumerate() {
+            let mut batch = [(short.get(), feeds), (long.get(), feeds)];
+            batch.swap(0, short_lane);
+            let (result, _) = reader.read(&batch)?;
+            assert_eq!(
+                result.contexts[short_lane],
+                [both([1.; 3]), both([1., 0., 0.])]
+            );
+            assert_eq!(
+                result.contexts[1 - short_lane],
+                [both([1., 1.5, 2.]), both([1.5, 2.5, 3.5])]
+            );
+            let uploaded = reader
+                .binding_transfers()
+                .find(|(name, _)| *name == "prefix")
+                .unwrap()
+                .1
+                .host_upload_bytes;
+            assert_eq!(uploaded, 8 * (run as u64 + 1));
+        }
     }
     Ok(())
 }
@@ -199,8 +387,15 @@ fn mixed_origins_preserve_independent_windows_over_the_same_query_and_mask() -> 
         blocks: 3,
         blocks_per_sequence: 3,
     };
-    let mut reader =
-        store.compile_bound_rows(layout, region, InferenceSession::builder(), 2048, false)?;
+    // Both origins borrow the same raw padding edge, with one length
+    // for the tail and no per-query endpoints for the leading reader.
+    let mut reader = store.compile_bound_rows(
+        layout,
+        region,
+        InferenceSession::builder(),
+        768 + 12 + 32 + 64 + 48 + 8,
+        false,
+    )?;
     let mut keep = [1; 48];
     keep[0] = 0;
     let rows = [("q", &[0.; 8][..])];

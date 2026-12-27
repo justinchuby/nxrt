@@ -27,7 +27,7 @@ use nxrt_session::{
 };
 use output::{Kind, Output};
 use schedule::{Schedule, plan_readers};
-use score::{Policy, RowBounds, ScorePort, bounded_layout, fill_mask, fill_repeated};
+use score::{Policy, RowBounds, ScorePort, Window, bounded_layout, fill_mask, fill_repeated};
 use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
 /// Explicit synchronous placement for one KV pair and fixed per-reader extents.
@@ -69,6 +69,7 @@ pub(super) enum MaskStage {
 
 #[derive(Clone, Copy)]
 pub(super) enum Operand {
+    Prefix,
     Lengths {
         index: usize,
         shared: bool,
@@ -100,7 +101,7 @@ impl Operand {
     pub(super) fn active(self, refresh: Refresh) -> bool {
         match self {
             Self::Linear(_) => matches!(refresh, Refresh::Initial),
-            Self::PackedQueries { .. } => !matches!(refresh, Refresh::Reader),
+            Self::Prefix | Self::PackedQueries { .. } => !matches!(refresh, Refresh::Reader),
             Self::Lengths { shared, .. }
             | Self::Query { shared, .. }
             | Self::Bounds { shared, .. }
@@ -129,6 +130,11 @@ impl Staged {
         self.changes.clear();
         let bytes = self.tensor.unique_host_bytes_mut()?;
         match self.source {
+            Operand::Prefix => {
+                for (dst, range) in bytes.chunks_exact_mut(4).zip(ranges) {
+                    dst.copy_from_slice(&(range.len() as i32).to_le_bytes());
+                }
+            }
             Operand::Lengths { index, .. } => {
                 for ((dst, row), range) in bytes.chunks_exact_mut(8).zip(rows).zip(ranges) {
                     // Intersect the prefix with the projection. Even a nonzero
@@ -502,7 +508,7 @@ impl ReplicaRowSession {
     }
 
     /// Read each compiled query group over every borrowed, nonempty history.
-    /// Each reader aligns its final query to its own valid end. Within each
+    /// Each reader keeps its declared query alignment. Within each
     /// group Q and contexts use head, query, component order. The result
     /// groups follow batch order, then graph reader order. No writer or successor is created.
     /// Requested log normalizers follow head and query order within each reader.
@@ -1018,6 +1024,15 @@ fn reader_graph(
             });
         }
     }
+    // All leading readers see the same projection starting at key zero.
+    // A single padding row covers every query even for ragged histories.
+    let prefix = policies
+        .iter()
+        .any(|p| p.window == Window::PaddedStart)
+        .then(|| {
+            ports.stages.push(Operand::Prefix);
+            input("prefix".into(), DataType::Int32, vec![batch, 1, 1, 1])
+        });
     let shared_query = serial && identical(region.reader_queries());
     let shared_mask = serial
         && identical(
@@ -1047,7 +1062,7 @@ fn reader_graph(
         });
         let mut padding = None;
         let mask = match policy.score {
-            ScorePort::Lengths | ScorePort::Shared { .. } => None,
+            ScorePort::Plain | ScorePort::Shared { .. } => None,
             ScorePort::Rows(dtype, heads) | ScorePort::Repeated(dtype, heads) => {
                 let repeated = matches!(policy.score, ScorePort::Repeated(..));
                 ports.stages.push(Operand::Mask {
@@ -1055,7 +1070,7 @@ fn reader_graph(
                         MaskStage::Repeated
                     } else {
                         MaskStage::Rows {
-                            align_in_graph: policy.align_in_graph,
+                            align_in_graph: policy.window != Window::InMask,
                         }
                     },
                     rows: policy.mask_rows,
@@ -1117,7 +1132,7 @@ fn reader_graph(
                 ))
             }
         };
-        let window = policy.window.map(|kind| {
+        let window = if let Window::Rebased(kind) = policy.window {
             ports.stages.push(Operand::Bounds {
                 kind,
                 window: true,
@@ -1129,10 +1144,13 @@ fn reader_graph(
                 DataType::Int32,
                 vec![batch, 1, policy.width, kind.words()],
             );
-            (kind, id)
-        });
+            Some((kind, id))
+        } else {
+            None
+        };
         readers.push((q, mask, policy, padding, window));
     }
+    let padding_row = prefix.map(|end| RowBounds::End.visibility(&mut g, end, batch, 1, time));
     // Preserve ordinary ONNX Attention semantics on every provider.
     // A short vector without Expand would hide all subsequent keys.
     for (_, mask, policy, padding, window) in &mut readers {
@@ -1172,8 +1190,17 @@ fn reader_graph(
             ));
             *mask = Some(expanded);
         }
-        if let Some((kind, bounds)) = *window {
-            let visible = kind.visibility(&mut g, bounds, batch, policy.width, time);
+        let visibility = if let Some((kind, bounds)) = *window {
+            Some((
+                kind.visibility(&mut g, bounds, batch, policy.width, time),
+                policy.width,
+            ))
+        } else if policy.window == Window::PaddedStart {
+            padding_row.map(|row| (row, 1))
+        } else {
+            None
+        };
+        if let Some((visible, rows)) = visibility {
             *mask = Some(match *mask {
                 None => visible,
                 Some(operand) => {
@@ -1182,8 +1209,10 @@ fn reader_graph(
                     let h = value.shape()[1]
                         .as_static()
                         .context("missing replica score heads")?;
-                    let result =
-                        g.create_value(dtype, static_shape([batch, h, policy.width, time]));
+                    let u = value.shape()[2]
+                        .as_static()
+                        .context("missing replica score rows")?;
+                    let result = g.create_value(dtype, static_shape([batch, h, u.max(rows), time]));
                     let mut inputs = vec![Some(visible), Some(operand)];
                     let op = if dtype == DataType::Bool {
                         "And"
