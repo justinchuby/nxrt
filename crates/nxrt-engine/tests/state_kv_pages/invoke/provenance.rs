@@ -101,7 +101,11 @@ fn failed_lazy_preparation_leaves_the_row_path_and_parent_intact() -> anyhow::Re
     ))?;
     let counts = Arc::new(StoreCounts::default());
     let owner = KvOwner::with_store(8.try_into()?, counts.observe(store));
-    let mut s = session(dynamic()?, rewriting(swap_results)?, &owner)?;
+    let group = nxrt_session::SharedWeightGroup::new("retry");
+    let resources =
+        nxrt_session::SessionResources::from(rewriting(swap_results)?).weight_sharing_group(&group);
+    let mut s = session(dynamic()?, resources, &owner)?;
+    assert_eq!(group.stats().active_sessions, 0);
     assert!(s.row_provider().is_some());
     let empty = s.empty("kv_tensor_0")?;
     let first = chunk(&mut s, &empty, 1, 1.)?;
@@ -109,6 +113,8 @@ fn failed_lazy_preparation_leaves_the_row_path_and_parent_intact() -> anyhow::Re
     let before = (counts.calls(), counts.reads());
     for _ in 0..2 {
         rejected_port(chunk(&mut s, parent, 2, 3.), "output");
+        assert_eq!(group.stats().active_sessions, 0);
+        assert_eq!(group.stats().unique_weights, 0);
         assert_eq!((counts.calls(), counts.reads()), before);
         assert!(!s.has_tensor_projection());
     }

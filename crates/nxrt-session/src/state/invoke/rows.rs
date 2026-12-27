@@ -160,7 +160,7 @@ impl Rows {
     pub(super) fn select(
         graph: &InvocationGraph,
         outputs: &[InvocationPort],
-        providers: &ExecutionProviderOrder,
+        resources: &SessionResources,
         weights: &Arc<WeightStore>,
         stores_support_chunks: bool,
     ) -> Result<Option<Self>> {
@@ -177,6 +177,7 @@ impl Rows {
             }
         }
         let needs_chunks = required.is_some_and(|n| n.get() > 1);
+        let providers = &resources.providers;
         let mut order = std::iter::once(&providers.primary).chain(&providers.additional);
         let Some((offer, chunks)) = order.find_map(|provider| {
             let ep = provider.as_ref();
@@ -234,7 +235,7 @@ impl Rows {
                 wiring,
             })
             .collect();
-        let prepare = |stage| TensorStage::new(stage, providers.clone(), weights.clone());
+        let prepare = |stage| TensorStage::new(stage, resources, weights.clone());
         let waves = partition
             .waves
             .into_iter()

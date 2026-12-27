@@ -152,7 +152,7 @@ fn one_native_artifact_branches_on_rows_and_tensor_projection() -> anyhow::Resul
         assert_eq!(raw.row_provider().is_some(), direct);
         let mut opts = options(Arc::default())?;
         if direct {
-            opts.providers = tensor()?;
+            opts.resources = tensor()?.into();
         }
         opts.owners.insert("prefix".into(), other.into());
         let mut program = ManagedWorkflow::open_package(&zip, None, opts)?;

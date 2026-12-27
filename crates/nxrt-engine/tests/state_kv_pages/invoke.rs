@@ -43,7 +43,7 @@ fn pool(pages: usize) -> anyhow::Result<PagedKvStore> {
 
 fn session(
     graph: Graph,
-    providers: ExecutionProviderOrder,
+    providers: impl Into<nxrt_session::SessionResources>,
     owner: &KvOwner,
 ) -> anyhow::Result<InvocationSession> {
     Ok(InvocationSession::new(
