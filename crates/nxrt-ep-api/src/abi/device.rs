@@ -4328,7 +4328,9 @@ mod tests {
             let releases = STATE_RELEASES.load(Relaxed);
             // The image certifies ordered Compute but has no graph API.
             // A decline must publish the warmup without a second submission.
-            fixed.run_with_capture_attempt().unwrap();
+            fixed
+                .try_capture_and_run_during(|| panic!("declined capture has no replay"))
+                .unwrap();
             assert!(!fixed.is_captured());
             assert_eq!(fixed.readback(2, 0).unwrap(), 8_u32.to_ne_bytes());
             assert_eq!(COMPUTES.load(Relaxed), computes + 3);

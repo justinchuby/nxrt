@@ -2857,15 +2857,15 @@ fn mixed_cuda_independent_host_runs_before_eager_and_replay_fences()
     }
     drop(lane);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), baseline);
-    // One ordinary submission, two prepared eager runs, and one steady
-    // replay can overlap independent Host work. Recording is fenced.
+    // Each step has one independent region. Initial recording and
+    // recapture overlap it on the first replay, after the recording fence.
     let spans = events.events();
     assert_eq!(
         spans
             .iter()
             .filter(|e| e.name == "session.independent_cpu_regions")
             .count(),
-        4
+        6
     );
     assert_eq!(
         spans
