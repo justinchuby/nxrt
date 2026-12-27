@@ -147,16 +147,23 @@ the draw. Use distinct seeds or split labels for independent requests.
 Transcendental rounding can vary by provider. Use identical supplied noise
 when comparing implementations with different RNG algorithms.
 
-## Editing an existing latent
+## Editing RGB or an existing latent
 
-Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, leading Euler or flow
+Use `NoiseInput::ImageEdit { strength: 0.6 }` for an FP32 `source_image`
+in [0,1] with shape [batch,3,height,width] at the decoded resolution.
+Supply independent `noise` at latent resolution. The workflow normalizes
+the input and uses the deterministic VAE posterior mean. Both directions
+share the admitted original VAE files. Text-only generation omits the encoder.
+
+
+Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, skipped-PRK PNDM, leading Euler or flow
 matching. Supply FP32 `source_latent` and independent standard normal `noise`,
 both NCHW at latent resolution. The source is already in scheduler coordinates
 after applying the VAE shift and scale. The workflow keeps the final
 `floor(steps * strength)` evaluations and adds noise at the first retained
 coordinate before any packing. The strength must be at most one and retain
-at least one step. A partial PNDM history is unsupported. This entry point
-does not encode RGB or consume a mask.
+at least one step. PNDM retains one additional startup
+evaluation and starts with fresh history. Neither mode needs a mask.
 
 ## Video frame walks
 
@@ -169,3 +176,23 @@ sine gains over a quarter turn, preserving unit variance for independent
 inputs. Read `image` as [frames,3,height,width] at an application-selected
 frame rate. This is an image model animation technique. It adds no temporal
 attention, optical flow or container encoding.
+
+For SD and SDXL, `NoiseInput::AnchoredFrameWalk` uses the same input and
+output layout. At each UNet self-attention layer, all frame queries attend
+to keys and values from the first frame of their own guidance group. Text
+cross-attention remains per frame. The first frame therefore influences
+later frames, and changing the last endpoint cannot affect the first frame.
+The joint FLUX transformer requires the ordinary frame walk.
+
+## Dance Diffusion music and sound
+
+Call `inspect_dance_diffusion(root, limits)` on a local
+`DanceDiffusionPipeline` with a Fourier-conditioned `UNet1DModel` and
+analytic `IPNDMScheduler`. Use the resulting inventory's `sample_rate()`,
+`sample_size()` and `channels()` for the audio contract. Call
+`import_pipeline(steps, weight_limits, graph_limits, admission)` to assemble
+the Native workflow. It takes standard normal FP32 `noise` and returns
+clipped FP32 `audio` in [-1, 1], both [1,channels,samples]. Each invocation
+starts fresh. The model generates an unconditional clip at the checkpoint
+length. There is no text encoder. Use original FP32 SafeTensors weights.
+PyTorch pickle files, custom betas and variable-length cropping are unsupported.

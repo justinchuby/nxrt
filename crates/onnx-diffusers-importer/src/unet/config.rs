@@ -2,6 +2,7 @@ use super::*;
 use serde_json::json;
 
 pub(super) struct Config {
+    pub frame_layout: Option<[std::num::NonZeroUsize; 2]>,
     pub widths: Vec<usize>,
     pub heads: Vec<usize>,
     pub depths: Vec<usize>,
@@ -188,6 +189,7 @@ impl Config {
         );
         let time = widths[0] * 4;
         Ok(Self {
+            frame_layout: None,
             widths,
             heads,
             depths,

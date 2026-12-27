@@ -3841,11 +3841,31 @@ pub trait ExecutionProvider: Send + Sync {
         })
     }
 
-    /// Restore this EP from a runtime [`EpContext`], skipping convert+compile
-    /// (the EPContext load path calls this). Default: unsupported — an EP that does
-    /// not consume `EPContext` returns [`EpError::UnsupportedContext`].
+    /// Export the binary that owns this exact executable partition. Providers
+    /// with graph-local contexts must use the pinned resource on the nodes.
+    fn save_partition_context(
+        &self,
+        _graph: &Graph,
+        _nodes: &[NodeId],
+        _partition_name: &str,
+    ) -> Result<EpContext> {
+        self.save_context()
+    }
+
+    /// Explicitly replace the provider's active context. Session replay uses
+    /// [`Self::bind_context`] to keep the executable local to its graph.
     fn load_context(&self, ctx: &EpContext) -> Result<()> {
         let _ = ctx;
+        Err(EpError::UnsupportedContext {
+            ep: self.name().to_string(),
+        })
+    }
+
+    /// Bind one resolved binary to every node in `ctx.covered_nodes` in order.
+    /// Return one private executable node per occurrence, preserving the exact
+    /// boundary. Pin the binary's resources on those nodes without changing
+    /// shared provider state. A failed session build can drop them all.
+    fn bind_context(&self, _graph: &Graph, _ctx: &EpContext) -> Result<Vec<Node>> {
         Err(EpError::UnsupportedContext {
             ep: self.name().to_string(),
         })

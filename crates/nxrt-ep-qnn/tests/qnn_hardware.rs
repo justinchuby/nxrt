@@ -9,6 +9,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[path = "common/context_replay.rs"]
+mod context_replay;
+
 use nxrt_ep_qnn::{
     BwFloatBlockBitwidth, GpuPrecision, HtpPerformanceMode, HtpPrecision, QnnCompiledGraphKernel,
     QnnConfig, QnnRuntime, QnnSharedContext, compile_partition, partition_graph,
@@ -2149,6 +2152,24 @@ fn htp_real_hardware_fp16_and_cross_session_shared_context() {
         y64_bytes, y64_rel,
         "reloaded AR-64 output must match live output bit-for-bit"
     );
+
+    // Replay both named partitions using only the packaged boundary and
+    // QnnSystem metadata. Keep the low-level test above as an independent oracle.
+    let owner = Arc::new(ep);
+    for (graph, name, rows, x, y) in [
+        (&g_ar1, "ar1_decode", 1, &x1_bytes, &y1_bytes),
+        (&g_ar64, "ar64_prefill", 64, &x64_bytes, &y64_bytes),
+    ] {
+        let model = context_replay::wrapper(graph, name, &saved);
+        let mut replay = nxrt_session::InferenceSession::builder()
+            .model_graph(model, Default::default())
+            .execution_provider(owner.clone())
+            .build()
+            .unwrap();
+        let input =
+            nxrt_session::Tensor::from_raw(DataType::Float16, vec![1, rows, hidden], x).unwrap();
+        assert_eq!(replay.run(&[("x", &input)]).unwrap()[0].as_bytes(), y);
+    }
 
     // Warm latency measurement on HTP.
     for _ in 0..5 {

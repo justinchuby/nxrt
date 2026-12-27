@@ -7,7 +7,7 @@
 //! typed *view* over that node (`EpContextNode`) and resolves its blob
 //! (`EpContextBlob`). This module owns the **runtime** form: the in-memory
 //! [`EpContext`] an EP produces via [`ExecutionProvider::save_context`] and
-//! consumes via [`ExecutionProvider::load_context`], plus the registry that maps
+//! binds via [`ExecutionProvider::bind_context`], plus the registry that maps
 //! a node's `source` attribute → the [`EpId`] that owns it.
 //!
 //! ## Model-agnostic dispatch (hard rule)
@@ -28,7 +28,7 @@ use crate::provider::{EpId, ExecutionProvider};
 ///
 /// This is the in-memory representation an EP produces from a freshly compiled
 /// subgraph ([`ExecutionProvider::save_context`]) or restores at load
-/// ([`ExecutionProvider::load_context`]), skipping the expensive
+/// ([`ExecutionProvider::bind_context`]), skipping the expensive
 /// convert+compile step. It is distinct from the loader's on-disk
 /// `EpContextNode`/`EpContextBlob` (which is the serialized, in-graph,
 /// tool-portable interchange form); the session maps between the two.
@@ -41,7 +41,8 @@ pub struct EpContext {
     pub ep_version: String,
     /// Opaque compiled vendor blob (maps to the node's `ep_cache_context`).
     pub data: Vec<u8>,
-    /// Graph nodes this context covers (the partition boundary it replaces).
+    /// Nodes this context covers. During binding these are the graph-local
+    /// EPContext occurrences for one binary, including resolved references.
     pub covered_nodes: Vec<nxrt_ir::NodeId>,
     /// Device/target fingerprint the blob was compiled for; filled and
     /// validated by the owning EP to reject a mismatched load.

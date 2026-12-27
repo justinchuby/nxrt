@@ -24,8 +24,12 @@ pub enum NoiseInput {
     Supplied,
     /// One video clip. Batch is the frame count. Interpolate independent noise endpoints.
     FrameWalk,
+    /// Frame walk with first-frame self-attention within each independent CFG group.
+    AnchoredFrameWalk,
     /// Supplied noise and a clean, scaled NCHW source_latent in scheduler space.
     Edit { strength: f64 },
+    /// FP32 source_image in [0,1] and supplied noise. Use the VAE posterior mode.
+    ImageEdit { strength: f64 },
     /// A request-local UINT32[6] Philox stream. One normal draw covers the batch.
     Philox,
 }
@@ -62,12 +66,15 @@ impl Stage {
         }
     }
     fn learned(name: &'static str, component: ComponentGraph) -> Result<Self> {
-        let (graph, weights) = bind_graph_keyed_weights(
-            component.graph,
-            &component.weights.keyed_files(),
-            None,
-            &Default::default(),
-        )?;
+        Self::bind(name, component.graph, &component.weights)
+    }
+    fn bind(
+        name: &'static str,
+        graph: Graph,
+        source: &nxrt_loader::AdmittedSafeTensors,
+    ) -> Result<Self> {
+        let (graph, weights) =
+            bind_graph_keyed_weights(graph, &source.keyed_files(), None, &Default::default())?;
         Ok(Self {
             name,
             graph,
@@ -264,16 +271,33 @@ fn assemble(
     } else {
         (spatial, latent.to_vec(), None)
     };
-    if matches!(o.noise, NoiseInput::FrameWalk) {
+    if matches!(
+        o.noise,
+        NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk
+    ) {
         ensure!(
             (2..=4096).contains(&b),
             "FrameWalk batch must contain 2 to 4096 frames"
         );
     }
+    let frame_layout = if matches!(o.noise, NoiseInput::AnchoredFrameWalk) {
+        ensure!(
+            !flow,
+            "first-frame attention requires an SD or SDXL UNet. Use FrameWalk for joint flow transformers"
+        );
+        Some([
+            (if guided { 2usize } else { 1usize }).try_into()?,
+            b.try_into()?,
+        ])
+    } else {
+        None
+    };
     let assets = with_assets.then(|| i.tokenizers(&o)).transpose()?;
     let mut schedule = i.schedule(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
     let edit = match o.noise {
-        NoiseInput::Edit { strength } => Some(schedule.start_from_source(strength)?),
+        NoiseInput::Edit { strength } | NoiseInput::ImageEdit { strength } => {
+            Some(schedule.start_from_source(strength)?)
+        }
         _ => None,
     };
     let evaluations = schedule.rows.len();
@@ -286,10 +310,22 @@ fn assemble(
     } else {
         Stage::learned(
             "unet",
-            i.import_unet(None, o.weight_limits, limits, admission.clone())?,
+            i.unet_with_layout(
+                None,
+                o.weight_limits,
+                limits,
+                admission.clone(),
+                frame_layout,
+            )?,
         )?
     };
-    let decoder = i.import_decoder(None, o.weight_limits, limits, admission.clone())?;
+    let (decoder, encoder) = i.autoencoder(
+        None,
+        o.weight_limits,
+        limits,
+        admission.clone(),
+        matches!(o.noise, NoiseInput::ImageEdit { .. }),
+    )?;
     let factor = decoder.spatial_factor;
     let image = [
         b,
@@ -298,6 +334,9 @@ fn assemble(
         w.checked_mul(factor).context("image width overflow")?,
     ];
 
+    let encoder = encoder
+        .map(|g| Stage::bind("encoder", g, &decoder.component.weights))
+        .transpose()?;
     let vae = Stage::learned("vae", decoder.component)?;
     ensure!(
         denoiser
@@ -449,10 +488,10 @@ fn assemble(
         [("next_state", "updated")],
     ));
     workflow = match o.noise {
-        NoiseInput::Supplied | NoiseInput::Edit { .. } => {
+        NoiseInput::Supplied | NoiseInput::Edit { .. } | NoiseInput::ImageEdit { .. } => {
             workflow.application_input("noise", "noise", contract("float32", &latent)?)
         }
-        NoiseInput::FrameWalk => {
+        NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk => {
             let endpoint = [1, c, h, w];
             let angles = (0..b)
                 .map(|frame| {
@@ -506,17 +545,49 @@ fn assemble(
             "add_noise",
             mix_latents(limits, latent, &[gains])?,
         ));
-        workflow = workflow
-            .application_input(
+        workflow = if let Some(encoder) = encoder {
+            let scale = decoder.scaling_factor;
+            stages.extend([
+                transform("scale_rgb", limits, &image, 2., -1., false)?,
+                encoder,
+                transform(
+                    "scale_source",
+                    limits,
+                    &latent,
+                    scale,
+                    -decoder.shift_factor * scale,
+                    false,
+                )?,
+            ]);
+            workflow
+                .application_input("source_image", "source_image", contract("float32", &image)?)
+                .step(invoke(
+                    "scale_rgb",
+                    [("x", "source_image")],
+                    [("y", "normalized_rgb")],
+                ))
+                .step(invoke(
+                    "encoder",
+                    [("rgb", "normalized_rgb")],
+                    [("mean", "posterior_mean")],
+                ))
+                .step(invoke(
+                    "scale_source",
+                    [("x", "posterior_mean")],
+                    [("y", "source_latent")],
+                ))
+        } else {
+            workflow.application_input(
                 "source_latent",
                 "source_latent",
                 contract("float32", &latent)?,
             )
-            .step(invoke(
-                "add_noise",
-                [("source", "source_latent"), ("noise", "noise")],
-                [("mixed", if flow { "noised" } else { "initial" })],
-            ));
+        }
+        .step(invoke(
+            "add_noise",
+            [("source", "source_latent"), ("noise", "noise")],
+            [("mixed", if flow { "noised" } else { "initial" })],
+        ));
     }
     if let Some(graph) = initial {
         ensure!(
@@ -541,21 +612,7 @@ fn assemble(
         )?);
         workflow = workflow.step(invoke("initialize", [("x", "noise")], [("y", "initial")]));
     }
-    workflow = workflow.onnx_component("clip", "clip.onnx", clip.ports()?);
-    let mut model = ModelAssembly::new(
-        "clip",
-        ComponentArtifact::from_graph(clip.graph),
-        clip.weights,
-    );
-    for stage in stages {
-        workflow =
-            workflow.onnx_component(stage.name, format!("{}.onnx", stage.name), stage.ports()?);
-        model = model.component(
-            stage.name,
-            ComponentArtifact::from_graph(stage.graph),
-            stage.weights,
-        )?;
-    }
+    let (mut workflow, mut model) = register_stages(workflow, clip, stages)?;
     workflow = workflow.step(WorkflowStep::Loop {
         setup: vec![],
         steps: body,
@@ -851,4 +908,32 @@ fn mix_latents(limits: GraphLimits, latent: [usize; 4], gains: &[[f32; 2]]) -> R
     let mixed = op.add(&x, &z)?;
     g.output("mixed", &mixed)?;
     Ok(g.finish()?)
+}
+mod audio;
+
+fn register_stages(
+    mut workflow: WorkflowBuilder,
+    primary: Stage,
+    stages: impl IntoIterator<Item = Stage>,
+) -> Result<(WorkflowBuilder, ModelAssembly<WeightStore>)> {
+    workflow = workflow.onnx_component(
+        primary.name,
+        format!("{}.onnx", primary.name),
+        primary.ports()?,
+    );
+    let mut model = ModelAssembly::new(
+        primary.name,
+        ComponentArtifact::from_graph(primary.graph),
+        primary.weights,
+    );
+    for stage in stages {
+        workflow =
+            workflow.onnx_component(stage.name, format!("{}.onnx", stage.name), stage.ports()?);
+        model = model.component(
+            stage.name,
+            ComponentArtifact::from_graph(stage.graph),
+            stage.weights,
+        )?;
+    }
+    Ok((workflow, model))
 }

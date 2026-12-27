@@ -218,6 +218,34 @@ fn native_token_pipeline() -> Result<()> {
                 [801., 601., 601., 401., 201., 1.]
             );
             assert_eq!(schedule.rows[0][2..], schedule.rows[1][2..]);
+            // Diffusers 0.35.2 PNDM add_noise and step, constant prediction 0.2.
+            for (strength, expected) in [
+                (
+                    0.8,
+                    &[
+                        -0.3583651, -0.7292095, -0.9765952, -1.4054929, -1.7256846, -1.728851,
+                    ][..],
+                ),
+                (
+                    0.6,
+                    &[-0.3583651, -0.7292095, -0.7292095, -0.946558, -0.9493911][..],
+                ),
+                (0.2, &[-0.0321107, -0.1434502, -0.1434502][..]),
+            ] {
+                let mut edit = inventory.schedule(steps, None)?;
+                let [a, b] = edit.start_from_source(strength)?;
+                let initial = 0.25 * a - 0.5 * b;
+                assert!((initial - expected[0]).abs() < 2e-5);
+                assert_eq!(edit.rows.len() + 1, expected.len());
+                let mut x = initial;
+                for (index, row) in edit.rows.iter().enumerate() {
+                    x = row[2] * (if index == 1 { initial } else { x }) + row[3] * 0.2;
+                    assert!(
+                        (x - expected[index + 1]).abs() < 2e-5,
+                        "strength {strength} row {index}: {x}"
+                    );
+                }
+            }
         }
         let model = import_token_pipeline(
             path,
@@ -351,6 +379,7 @@ fn package_with_trace(
     model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
     estimate: Option<&str>,
 ) -> Result<Engine> {
+    let audio = !model.components().any(|(n, _)| n == "clip");
     let flow = model.components().any(|(name, _)| name == "transformer");
     let xl = model.components().any(|(name, _)| name == "clip2");
     let variant = path.join("portable");
@@ -379,6 +408,9 @@ fn package_with_trace(
         if flow { "t5" } else { "clip2" },
         "text_encoder_2/model.safetensors",
     ))) {
+        if audio && name != "unet" {
+            continue;
+        }
         let source = path.join(file).canonicalize()?;
         let target = format!("{name}.safetensors");
         fs::hard_link(&source, variant.join(&target))?;
@@ -422,21 +454,13 @@ fn package_with_trace(
         variant.join("assembly.json"),
         serde_json::to_vec(&metadata)?,
     )?;
-    if model.assets().is_empty() {
-        write(
-            &variant,
-            "tokenizer.json",
-            json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}}),
-        );
-    } else {
-        for (name, bytes) in model.assets() {
-            fs::write(variant.join(name), &bytes[..])?;
-        }
+    for (name, bytes) in model.assets() {
+        fs::write(variant.join(name), &bytes[..])?;
     }
     write(
         path,
         "manifest.json",
-        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":"clip.onnx","inference_metadata":"assembly.json"}}}}}}}),
+        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":if audio {"unet.onnx"} else {"clip.onnx"},"inference_metadata":"assembly.json"}}}}}}}),
     );
     open_engine(path)
 }
@@ -871,5 +895,197 @@ fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Res
                 .all(|(a, b)| (a - b).abs() < 2e-5)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn native_audio_replays_five_ipndm_steps() -> Result<()> {
+    let root = dance::snapshot();
+    let d = inspect_dance_diffusion(root.path(), Limits::default())?;
+    let build = |n| {
+        d.import_pipeline(
+            n,
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    assert!(build(0).is_err());
+    let mut engine = package(root.path(), build(5)?)?;
+    let expected: [f32; 64] = [
+        -0.2900089, -0.2532775, -0.2653009, -0.2541113, -0.2444577, -0.2315181, -0.2198541,
+        -0.2088699, -0.197704, -0.1862045, -0.1737744, -0.1601023, -0.1449939, -0.1303826,
+        -0.1162659, -0.1026631, -0.0894044, -0.0759349, -0.0606845, -0.3289861, -0.3129963,
+        -0.2973874, -0.2834379, -0.2735646, -0.265846, -0.2558921, -0.2444687, -0.2323073,
+        -0.2103796, -0.200536, -0.1641448, -0.1630615, 0.4764406, 0.4754743, 0.4669063, 0.4800615,
+        0.4974857, 0.5173064, 0.2842455, 0.3031565, 0.3206611, 0.3366355, 0.3512523, 0.3653551,
+        0.3787746, 0.3919736, 0.4049319, 0.4161087, 0.42667, 0.4368865, 0.4464781, 0.4754699,
+        0.4845614, 0.4941395, 0.5058293, 0.5187612, 0.5323201, 0.2938209, 0.3076264, 0.3213396,
+        0.3309398, 0.3220196, 0.2637693, 0.2054281,
+    ];
+    for _ in 0..2 {
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "noise",
+            Tensor::from_slice_f32(&dance::signal(64), &[1, 2, 32])?,
+        );
+        let actual = engine
+            .run_pipeline_outputs(request)?
+            .aggregate("audio")
+            .unwrap()
+            .to_vec_f32()?;
+        assert_eq!(actual.len(), expected.len());
+        for (i, (x, y)) in actual.iter().zip(expected).enumerate() {
+            assert!((x - y).abs() < 2e-5, "audio sample {i}: {x} vs {y}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rgb_edit_matches_diffusers_posterior_mode() -> Result<()> {
+    // Diffusers 0.35.2 AutoencoderKL.encode(2*image-1).latent_dist.mode()*0.18215
+    let reference: [f32; 60] = [
+        -0.01233921,
+        -0.01511691,
+        -0.01070002,
+        -0.01101501,
+        -0.01501396,
+        -0.00815925,
+        -0.01435363,
+        -0.0202,
+        -0.02202366,
+        -0.02522887,
+        -0.01799776,
+        -0.02120723,
+        -0.02384343,
+        -0.02131775,
+        -0.01973352,
+        -0.07081194,
+        -0.06760641,
+        -0.07762854,
+        -0.0802334,
+        -0.07085904,
+        -0.07675079,
+        -0.08623834,
+        -0.08214762,
+        -0.0761519,
+        -0.061025,
+        -0.07540867,
+        -0.06668322,
+        -0.05616811,
+        -0.05429817,
+        -0.05441456,
+        -0.05731061,
+        -0.05805185,
+        -0.0692353,
+        -0.06902501,
+        -0.06544841,
+        -0.06787669,
+        -0.07261191,
+        -0.0662365,
+        -0.0572095,
+        -0.0575086,
+        -0.0526754,
+        -0.039823,
+        -0.03314342,
+        -0.03763912,
+        -0.04919083,
+        0.00426452,
+        0.00297351,
+        0.00760531,
+        0.00749228,
+        0.00255523,
+        0.00879285,
+        0.00472972,
+        0.00124387,
+        -0.00196172,
+        -0.00641054,
+        0.00025972,
+        -0.00372815,
+        -0.00838248,
+        -0.00568806,
+        -0.00266751,
+    ];
+    let render = |rgb: bool| -> Result<Vec<f32>> {
+        let root = snapshot(false);
+        let mode = if rgb {
+            NoiseInput::ImageEdit { strength: 0.5 }
+        } else {
+            NoiseInput::Edit { strength: 0.5 }
+        };
+        let model =
+            import_token_pipeline(root.path(), Arc::new(Admission), media_options(mode, 1, 4))?;
+        assert_eq!(model.components().any(|(n, _)| n == "encoder"), rgb);
+        let mut engine = package(root.path(), model)?;
+        let req = media_request(1)?
+            .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+        let req = if rgb {
+            let pixels: Vec<_> = (0..180).map(|i| (i % 17) as f32 / 16.).collect();
+            req.with_input(
+                "source_image",
+                Tensor::from_slice_f32(&pixels, &[1, 3, 6, 10])?,
+            )
+        } else {
+            req.with_input(
+                "source_latent",
+                Tensor::from_slice_f32(&reference, &[1, 4, 3, 5])?,
+            )
+        };
+        Ok(engine
+            .run_pipeline_outputs(req)?
+            .aggregate("image")
+            .unwrap()
+            .to_vec_f32()?)
+    };
+    let actual = render(true)?;
+    let expected = render(false)?;
+    assert_eq!(actual.len(), 180);
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < 2e-5, "pixel {i}: {a} vs {b}");
+    }
+    Ok(())
+}
+
+#[test]
+fn anchored_walk_only_uses_first_frame_as_reference() -> Result<()> {
+    let root = snapshot(false);
+    let mut options = media_options(NoiseInput::AnchoredFrameWalk, 2, 2);
+    options.guidance_scale = Some(2.);
+    let model = import_token_pipeline(root.path(), Arc::new(Admission), options)?;
+    let mut engine = package(root.path(), model)?;
+    let render = |engine: &mut Engine, first: &[f32], last: &[f32]| -> Result<Vec<f32>> {
+        let req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "input_ids",
+            Tensor::from_slice_i64(&[1, 2, 2, 1, 2, 2, 1, 7, 2, 1, 7, 2], &[4, 3])?,
+        )
+        .with_input("start_noise", Tensor::from_slice_f32(first, &[1, 4, 3, 5])?)
+        .with_input("end_noise", Tensor::from_slice_f32(last, &[1, 4, 3, 5])?);
+        Ok(engine
+            .run_pipeline_outputs(req)?
+            .aggregate("image")
+            .unwrap()
+            .to_vec_f32()?)
+    };
+    let a = data(60);
+    let b: Vec<_> = a.iter().map(|x| -x).collect();
+    let ab = render(&mut engine, &a, &b)?;
+    let aa = render(&mut engine, &a, &a)?;
+    let bb = render(&mut engine, &b, &b)?;
+    assert_eq!(ab.len(), 360);
+    assert_eq!(ab[..180], aa[..180]);
+    assert!(
+        ab[180..]
+            .iter()
+            .zip(&bb[180..])
+            .any(|(x, y)| (x - y).abs() > 1e-6)
+    );
     Ok(())
 }
