@@ -608,6 +608,7 @@ pub(super) enum CacheLayout<P> {
         pages: super::indexed::Pages,
         batches: i32,
         kv_heads: i32,
+        width: i32,
     },
     Flat([i32; 4], super::FlatCache),
     Append {
@@ -622,22 +623,39 @@ impl<P> From<Option<([i32; 4], super::FlatCache)>> for CacheLayout<P> {
     }
 }
 
+// Drift stores channel slices ahead of spatial rows. A flat port keeps
+// the caller's [page, token, head, vector] order and permits direct upload.
+// An incomplete vector needs Drift's per-row padding instead. Decide
+// separately for K and V, which can have different head widths.
+fn indexed_shape(pages: super::indexed::Pages, heads: i32, width: i32) -> [i32; 4] {
+    // The planner checks the entire physical pool against the i32 limit.
+    let rows = pages.size * heads;
+    if width % 4 == 0 {
+        [1, 1, 1, pages.count * rows * width]
+    } else {
+        [1, pages.count, rows, width]
+    }
+}
+
 // The batch selects the table row, the local KV head selects the
 // interleaved vector within each physical token.
 fn indexed_read(
     pages: super::indexed::Pages,
     kv_heads: i32,
-    tensor: &str,
-    position: &str,
-    head: &str,
-    slice: &str,
+    width: i32,
+    [tensor, position, head, slice]: [&str; 4],
 ) -> String {
     let size = pages.size;
     let cols = pages.columns;
     let index = format!("({head} / {kv_heads} * {cols} + {position} / {size})");
     let page = format!("args.blocks.Read(0, 0, {index} / 4, 0)[{index} % 4]");
     let row = format!("({position} % {size}) * {kv_heads} + {head} % {kv_heads}");
-    format!("args.{tensor}.Read({row}, {page}, {slice}, 0)")
+    if width % 4 == 0 {
+        let physical = format!("{page} * {} + {row}", size * kv_heads);
+        flat_cache_read(tensor, &physical, slice, width, super::FlatCache::Float32)
+    } else {
+        format!("args.{tensor}.Read({row}, {page}, {slice}, 0)")
+    }
 }
 
 impl<P> CacheLayout<P> {
@@ -659,12 +677,13 @@ impl<P> CacheLayout<P> {
                 pages,
                 batches,
                 kv_heads,
+                width,
             } => {
                 inputs.push((c"blocks", table));
                 let cols = pages.columns;
                 let size = pages.size;
-                let read = indexed_read(pages, kv_heads, tensor, position, head, slice);
-                return ([1, batches * kv_heads, cols * size, shape[3]], Some(read));
+                let read = indexed_read(pages, kv_heads, width, [tensor, position, head, slice]);
+                return ([1, batches * kv_heads, cols * size, width], Some(read));
             }
             Self::Flat(full, kind) => {
                 shape = full;
@@ -703,6 +722,39 @@ pub(super) fn flat_prefix(
     let prefix = port.storage_view()?;
     let shape = prefix.shape();
     Ok(CacheLayout::append(prefix, shape, heads, tokens, width))
+}
+
+#[test]
+fn indexed_ports_keep_logical_width_and_time_independent_of_storage() {
+    use super::indexed::{MaskStorage, Pages};
+    let pages = Pages {
+        count: 5,
+        size: 16,
+        columns: 3,
+        mask_storage: MaskStorage::Bias,
+        log_normalizer: false,
+        bounds: None,
+    };
+    for (width, expected) in [(12, [1, 1, 1, 5 * 16 * 2 * 12]), (7, [1, 5, 32, 7])] {
+        let physical = indexed_shape(pages, 2, width);
+        assert_eq!(physical, expected);
+        let layout = CacheLayout::Indexed {
+            table: 2,
+            pages,
+            batches: 2,
+            kv_heads: 2,
+            width,
+        };
+        let mut inputs = vec![(c"values", 1)];
+        let (logical, read) = layout.bind(
+            physical,
+            &mut inputs,
+            ["values", "token", "value_head", "slice"],
+        );
+        assert_eq!(logical, [1, 4, 48, width]);
+        assert_eq!(inputs, [(c"values", 1), (c"blocks", 2)]);
+        assert!(read.is_some());
+    }
 }
 
 #[test]
@@ -3182,8 +3234,8 @@ pub(super) fn compile_with_pages(
     let (q, mut k, mut v) = if let Some(pages) = pages {
         (
             bind(&mut builder, qh, queries, depth)?,
-            builder.float_input([1, pages.count, pages.size * kh, depth])?,
-            builder.float_input([1, pages.count, pages.size * kh, value_depth])?,
+            builder.float_input(indexed_shape(pages, kh, depth))?,
+            builder.float_input(indexed_shape(pages, kh, value_depth))?,
         )
     } else if packed {
         let input =
@@ -3294,12 +3346,13 @@ pub(super) fn compile_with_pages(
     {
         return Err(EpError::KernelFailed("indexed Attention scores exceed the Drift tensor limit on this backend, reduce the query batch or use a streaming provider".into()));
     }
-    let layout = || match table {
+    let layout = |width| match table {
         Some((pages, table)) => CacheLayout::Indexed {
             table,
             pages,
             batches: batch,
             kv_heads: kh,
+            width,
         },
         None => CacheLayout::Dense,
     };
@@ -3323,12 +3376,20 @@ pub(super) fn compile_with_pages(
             exporter_bias: false,
             empty_external_bias: false,
         },
-        layout(),
+        layout(depth),
         None,
         limits,
     )?;
     let probability = softmax(&mut builder, logits, None, false)?;
-    let mut output = values_with_bound(&mut builder, probability, v, false, None, false, layout())?;
+    let mut output = values_with_bound(
+        &mut builder,
+        probability,
+        v,
+        false,
+        None,
+        false,
+        layout(value_depth),
+    )?;
     if sequence_first && queries > 1 && qh > 1 {
         output = builder.reshape(output, [batch, qh, queries, value_depth])?;
         output = builder.transpose(output, [0, 2, 1, 3], [batch, queries, qh, value_depth])?;

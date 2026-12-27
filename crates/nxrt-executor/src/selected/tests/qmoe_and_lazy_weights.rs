@@ -2041,7 +2041,7 @@ fn sealed_bqmoe_executes_through_production_session_path() {
     let route_boundary_calls = cuda.route_request_boundary_call_count();
     let (replayed, host_allocations) =
         count_host_allocations(|| executor.replay_device_graph(&mut bindings));
-    assert!(replayed.unwrap());
+    assert_eq!(replayed.unwrap(), DeviceGraphReplayResult::Replayed);
     assert_eq!(
         host_allocations,
         0,
@@ -2092,7 +2092,10 @@ fn sealed_bqmoe_executes_through_production_session_path() {
         let validation_registry_locks = runtime.validation_registry_lock_acquisition_count();
         let submissions = runtime.validation_submission_count();
         let (_, replay_allocations) = count_host_allocations(|| {
-            assert!(executor.replay_device_graph(&mut bindings).unwrap());
+            assert_eq!(
+                executor.replay_device_graph(&mut bindings).unwrap(),
+                DeviceGraphReplayResult::Replayed
+            );
         });
         host_allocations += replay_allocations;
         assert_eq!(runtime.allocation_counts(), allocations);
@@ -2224,11 +2227,17 @@ fn sealed_bqmoe_supported_observer_accumulates_eager_and_replay() {
     observer
         .reset_phase(nxrt_session::BlockQuantizedMoeTrafficPhase::Decode)
         .unwrap();
-    assert!(observer.replay_device_graph(&mut bindings).unwrap());
+    assert_eq!(
+        observer.replay_device_graph(&mut bindings).unwrap(),
+        nxrt_session::DeviceGraphReplayResult::Replayed
+    );
     let replay = observer.snapshot().unwrap();
     assert_eq!(replay.traffic.logical_route_demand_bytes, ROUTE_BYTES);
     assert_eq!(replay.traffic.unique_selected_expert_bytes, ROUTE_BYTES);
-    assert!(observer.replay_device_graph(&mut bindings).unwrap());
+    assert_eq!(
+        observer.replay_device_graph(&mut bindings).unwrap(),
+        nxrt_session::DeviceGraphReplayResult::Replayed
+    );
     let repeated = observer.snapshot().unwrap();
     assert_eq!(repeated.traffic.logical_route_demand_bytes, ROUTE_BYTES * 2);
     assert_eq!(repeated.traffic.unique_selected_expert_bytes, ROUTE_BYTES);
@@ -2277,9 +2286,15 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
         .expect("independent capture must publish a direct replay executable");
     assert_ne!(first_token.owner(), second_token.owner());
 
-    assert!(first.replay_device_graph(&mut first_bindings).unwrap());
+    assert_eq!(
+        first.replay_device_graph(&mut first_bindings).unwrap(),
+        DeviceGraphReplayResult::Replayed
+    );
     first_bindings[2].read_bytes_range(0, 4).unwrap();
-    assert!(second.replay_device_graph(&mut second_bindings).unwrap());
+    assert_eq!(
+        second.replay_device_graph(&mut second_bindings).unwrap(),
+        DeviceGraphReplayResult::Replayed
+    );
     second_bindings[2].read_bytes_range(0, 4).unwrap();
 
     let wrong_owner = nxrt_ep_api::DeviceGraphToken::new(
@@ -2309,7 +2324,10 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
         recaptured.generation() > first_token.generation(),
         "repeated capture must mint a new installation generation"
     );
-    assert!(second.replay_device_graph(&mut second_bindings).unwrap());
+    assert_eq!(
+        second.replay_device_graph(&mut second_bindings).unwrap(),
+        DeviceGraphReplayResult::Replayed
+    );
     second_bindings[2].read_bytes_range(0, 4).unwrap();
 
     first_bindings[2].set_logical_shape(vec![1, 16]).unwrap();
@@ -2327,7 +2345,10 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
             .unwrap(),
         DeviceGraphCaptureResult::Captured(_)
     ));
-    assert!(first.replay_device_graph(&mut first_bindings).unwrap());
+    assert_eq!(
+        first.replay_device_graph(&mut first_bindings).unwrap(),
+        DeviceGraphReplayResult::Replayed
+    );
     first_bindings[2].read_bytes_range(0, 4).unwrap();
 }
 
@@ -3327,7 +3348,10 @@ fn glm52_real_gated_top8_runs_through_production_session_with_f64_oracle() {
         observer
             .reset_phase(nxrt_session::BlockQuantizedMoeTrafficPhase::Decode)
             .unwrap();
-        assert!(observer.replay_device_graph(&mut bindings).unwrap());
+        assert_eq!(
+            observer.replay_device_graph(&mut bindings).unwrap(),
+            nxrt_session::DeviceGraphReplayResult::Replayed
+        );
         let actual_low = output_values(&mut bindings[2]);
         let decode_single_traffic = observer.snapshot().unwrap().traffic;
         assert_traffic("decode single", decode_single_traffic, 8, 8);
@@ -3336,21 +3360,30 @@ fn glm52_real_gated_top8_runs_through_production_session_with_f64_oracle() {
             "{} eager/captured parity",
             case.label
         );
-        assert!(observer.replay_device_graph(&mut bindings).unwrap());
+        assert_eq!(
+            observer.replay_device_graph(&mut bindings).unwrap(),
+            nxrt_session::DeviceGraphReplayResult::Replayed
+        );
         let repeat_low = output_values(&mut bindings[2]);
         let decode_repeated_traffic = observer.snapshot().unwrap().traffic;
         assert_traffic("decode repeated", decode_repeated_traffic, 16, 8);
         observer
             .reset_phase(nxrt_session::BlockQuantizedMoeTrafficPhase::Decode)
             .unwrap();
-        assert!(observer.replay_device_graph(&mut bindings).unwrap());
+        assert_eq!(
+            observer.replay_device_graph(&mut bindings).unwrap(),
+            nxrt_session::DeviceGraphReplayResult::Replayed
+        );
         let _ = output_values(&mut bindings[2]);
         let high_bytes = router_for(&high)
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect::<Vec<_>>();
         bindings[1].write_bytes(0, &high_bytes).unwrap();
-        assert!(observer.replay_device_graph(&mut bindings).unwrap());
+        assert_eq!(
+            observer.replay_device_graph(&mut bindings).unwrap(),
+            nxrt_session::DeviceGraphReplayResult::Replayed
+        );
         let actual_high = output_values(&mut bindings[2]);
         let decode_broad_traffic = observer.snapshot().unwrap().traffic;
         assert_traffic("decode broad", decode_broad_traffic, 16, 16);

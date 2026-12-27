@@ -1399,6 +1399,14 @@ together with the tied Qwen3 decoder. Feed `inputs_embeds` and positions
 to the decoder and carry its declared KV state into continuation; use
 empty image and video features for ordinary text steps.
 
+On one synthetic PNG with the original `ovis-community/Ovis2.5-2B` shards
+at the revision above, Native CPU and Transformers 5.27.1 eager BF16
+matched the 231-token image prompt and the first four greedy continuation
+IDs. The Native run decoded the PNG, projected 836 patches through the
+visual tokenizer and embedding table, and replayed the Qwen3 KV state.
+This short generation check does not establish vision-feature parity or
+general image-understanding accuracy.
+
 For the published image processor's resize geometry, use the
 program returned by `import_ovis25_transformers_image_program`, which reads
 `config.json` and `processor_config.json` without loading weights. For manual
@@ -1430,6 +1438,12 @@ The resulting `pixel_values_videos` are in frame order. Call `clip_grid`
 with the `frame_grid_thw` rows to validate and combine them into one
 `[frames, H, W]` grid for the vision input planner. This path does not stack
 multiple frames into one temporal patch.
+On a lossless 19-frame FFV1 clip, the released video recipe sampled the
+same eight frame indices as Transformers 5.27.1 and matched its
+`[8, 22, 38]` grid and all 5,136,384 Float32 patch values byte-for-byte.
+The reference processor took the original RGB frames; Native decoded
+the encoded clip with FFmpeg 9.1. This compares video preprocessing,
+not the vision tower or video-conditioned generation.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from

@@ -1525,6 +1525,12 @@ impl HostStaging {
     pub(super) fn len(&self) -> usize {
         self.len
     }
+
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: allocation zeroes the full capacity. Transfers retain
+        // exclusive ownership until completion. Only expose the active range.
+        unsafe { std::slice::from_raw_parts(self.ptr(), self.len()) }
+    }
 }
 
 impl Drop for HostStaging {
@@ -1675,17 +1681,16 @@ impl ReadbackTarget for StagedReadback {
         let HostOrtValueStorage::Staging(bytes) = host.storage else {
             unreachable!("private Host staging")
         };
-        // SAFETY: the completed transfer initialized the owned staging range.
-        unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec()
+        bytes.as_bytes().to_vec()
     }
 }
 
-/// A complete read into the receiving stream's reusable upload workspace.
+/// A complete read into a stream's reusable synchronous transfer workspace.
 /// Never use this for a prefix, whose suffix must be initialized separately.
 #[derive(Clone, Copy)]
-struct RefillReadback<'a>(&'a SyncTransfers);
+struct WorkspaceReadback<'a>(&'a SyncTransfers);
 
-impl ReadbackTarget for RefillReadback<'_> {
+impl ReadbackTarget for WorkspaceReadback<'_> {
     type Output = HostStaging;
 
     fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue> {
@@ -1787,9 +1792,7 @@ fn seal_host_indices(staged: &HostOrtValue, spec: &TensorSpec, bound: i64) -> Re
         ));
     }
 
-    // SAFETY: staging owns the initialized logical prefix checked above.
-    let bytes = unsafe { std::slice::from_raw_parts(storage.ptr(), storage.len()) };
-    for (offset, word) in bytes.chunks_exact(width).enumerate() {
+    for (offset, word) in storage.as_bytes().chunks_exact(width).enumerate() {
         let raw = if spec.dtype == DataType::Int32 {
             i64::from(i32::from_ne_bytes(
                 word.try_into().expect("four-byte Index32"),
@@ -2550,11 +2553,7 @@ pub(super) fn execute_external_to_host(
         SubmissionCompletion::Selective(vec![(0, staging)]),
         |_| Ok(()),
     )?;
-    let HostOrtValueStorage::Staging(bytes) = values.pop().expect("one checked output").storage
-    else {
-        unreachable!("selected Host output");
-    };
-    Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+    Ok(StagedReadback.finish(values.pop().expect("one checked output")))
 }
 
 pub(super) fn execute(
@@ -4306,6 +4305,7 @@ mod tests {
             let result = result.pop().unwrap();
             assert_eq!(token_of(&result), output_token);
             let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let staging = STAGING_ALLOCS.with(Cell::get);
             let word = stream
                 .with_readback(&result, |bytes| {
                     u32::from_ne_bytes(bytes.try_into().unwrap())
@@ -4313,6 +4313,23 @@ mod tests {
                 .unwrap();
             assert_eq!(word, 12);
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
+            assert_eq!(STAGING_ALLOCS.with(Cell::get), staging);
+            // A nested read cannot borrow the outer callback's workspace.
+            stream
+                .with_readback(&result, |outer| {
+                    stream
+                        .with_readback(&input, |inner| {
+                            assert_eq!(inner, 11_u32.to_ne_bytes());
+                            assert_eq!(outer, 12_u32.to_ne_bytes());
+                        })
+                        .unwrap();
+                })
+                .unwrap();
+            assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
+            stream
+                .with_readback(&result, |bytes| assert_eq!(bytes, 12_u32.to_ne_bytes()))
+                .unwrap();
+            assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
             assert_eq!(stream.readback(&result).unwrap(), 12_u32.to_ne_bytes());
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             let prepare = |stream: &PluginDeviceStream, input, scratch_bytes| {
@@ -4673,10 +4690,12 @@ mod tests {
                     .unwrap();
                 assert!(ran);
                 assert_eq!(fixed.readback(0, 0).unwrap(), 8_u32.to_ne_bytes());
+                let staging = STAGING_ALLOCS.with(Cell::get);
                 let word = fixed
                     .with_readback(1, 0, |bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
                     .unwrap();
                 assert_eq!(word, 9);
+                assert_eq!(STAGING_ALLOCS.with(Cell::get), staging);
             }
             assert_eq!(COMPUTES.load(Relaxed), computes + 9);
             assert_eq!(FLUSHES.load(Relaxed), flushes + 3);
@@ -6765,7 +6784,7 @@ mod tests {
         let owner = HostStaging::refill(None, &[42; 64], 8).unwrap();
         let address = owner.ptr();
         transfers.staging.set(Some(owner));
-        let target = RefillReadback(&transfers);
+        let target = WorkspaceReadback(&transfers);
         let before = STAGING_ALLOCS.with(Cell::get);
         for len in [64, 4, 32, 8, 64] {
             let frame = TensorSpec {
@@ -6784,6 +6803,7 @@ mod tests {
             unsafe { range.ptr().write_bytes(7, len) };
             let staged = target.finish(host);
             assert_eq!(staged.len(), len);
+            assert_eq!(staged.as_bytes(), vec![7; len]);
             assert_eq!(staged.layout.size(), 64);
             transfers.staging.set(Some(staged));
         }

@@ -31,6 +31,7 @@ pub mod dense;
 pub mod dense_mask_prompts;
 pub mod depthformer;
 pub mod dflash2;
+pub mod diffusion;
 pub mod dilated_spatial_grid;
 pub mod document_embeddings;
 pub mod dsa_mhc;

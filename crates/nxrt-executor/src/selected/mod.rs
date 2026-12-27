@@ -954,8 +954,8 @@ pub use build::{
 use capture::*;
 pub use capture::{
     CaptureDecline, CaptureDeclineReport, CapturePathKind, ControlFlowStats,
-    DeviceAllocationCounts, DeviceGraphCaptureResult, ExecutionProviderDecline,
-    ExecutionProviderFallbackReport, SeamReason,
+    DeviceAllocationCounts, DeviceGraphCaptureResult, DeviceGraphReplayResult,
+    ExecutionProviderDecline, ExecutionProviderFallbackReport, SeamReason,
 };
 pub use kernel_cache::CacheStats;
 use kernel_cache::*;

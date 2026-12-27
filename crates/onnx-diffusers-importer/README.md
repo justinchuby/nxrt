@@ -23,3 +23,41 @@ Supply materialized component directories and regular JSON files. The caller
 must keep the snapshot immutable. Symlinked members, custom code and unknown
 pipeline declarations are rejected. The inspector records declared safety
 and watermark requirements. It does not execute them.
+
+Use `model.inspect_weights(Role::Denoiser, Some("fp16"), WeightLimits::default())`
+to pin the exact component files and inspect bounded tensor headers. Passing
+`None` selects the unsuffixed checkpoint. An ambiguous single-file and indexed
+layout fails. Variant names select files and never control arithmetic or rewrite
+storage. Call `admit` with the application mapping authority on the returned
+inventory to map its original handles. Tensor bytes borrow those mappings.
+
+## Conditional UNet component
+
+Call `model.import_unet(variant, weight_limits, graph_limits, admission)` for a
+validated SD or SDXL denoiser. Supply a mapping authority and explicit Mobius
+graph budgets. Pass the result's `graph` and `weights.keyed_files()` together
+to the session builder. Storage must have one floating dtype across the UNet
+(F16, BF16 or F32). The importer keeps original layouts and rejects unused
+parameters before requesting bulk mappings.
+
+The component predicts `noise_pred` for a single model evaluation. Supply
+`sample` in NCHW, `encoder_hidden_states` in batch, sequence, channel order,
+and an F32 `timestep` vector with one coordinate per batch row. SDXL also
+takes projected `text_embeds` and six F32 `time_ids` per row (original height
+and width, crop top and left, target height and width). Supply samples and
+text in the checkpoint dtype. Scheduling, classifier-free guidance, text
+encoding, decoding and safety checks belong to the enclosing workflow.
+
+## Decode-only AutoencoderKL
+
+`model.import_decoder(variant, weight_limits, graph_limits, admission)` returns
+a component and its latent contract. Supply NCHW `latent` values after applying
+`latents / scaling_factor + shift_factor` in the workflow. The `image` output
+is raw NCHW decoder output. The workflow applies final image normalization.
+Only SD 1.x can omit the scaling factor in this profile. FLUX requires an
+explicit shift. FP16 checkpoints requesting upcast use FP32 graph arithmetic
+while retaining FP16 source storage.
+
+The importer skips the encoder namespace and enabled encoder-side quantization
+projection. Every other weight must be used. Supported attention keys are
+`to_q`, `to_k`, `to_v` and `to_out.0`. Legacy aliases are not inferred.

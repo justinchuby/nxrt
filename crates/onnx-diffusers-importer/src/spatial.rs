@@ -1,0 +1,171 @@
+//! Original parameter contracts shared by spatial components.
+use super::*;
+use nxrt_ir::{DataType, Graph, WeightRef};
+use nxrt_loader::{AdmittedSafeTensors, ExternalMappingAdmission, InspectedSafeTensors};
+use nxrt_mobius::{
+    builder::Parameter,
+    component::TensorBinding,
+    models::{
+        diffusion::{GroupNorm, ResidualBlock},
+        spatial_conv::SpatialProjection,
+    },
+    nn::Linear,
+};
+use std::sync::Arc;
+
+pub struct ComponentGraph {
+    pub graph: Graph,
+    pub weights: AdmittedSafeTensors,
+}
+pub(crate) trait SpatialProfile {
+    fn groups(&self) -> usize;
+    fn epsilon(&self) -> f32;
+    fn time_width(&self) -> Option<usize> {
+        None
+    }
+    fn skip(&self, _name: &str) -> bool {
+        false
+    }
+    fn compute_dtype(&self, stored: DataType) -> DataType {
+        stored
+    }
+}
+pub(crate) struct Bindings<'a, C> {
+    pub config: &'a C,
+    pub tensors: BTreeMap<String, TensorBinding>,
+    pub dtype: DataType,
+}
+
+impl<'a, C: SpatialProfile> Bindings<'a, C> {
+    pub fn parameter(&self, name: String, shape: &[usize]) -> Result<Parameter> {
+        let t = self
+            .tensors
+            .get(&name)
+            .with_context(|| format!("missing original parameter {name}"))?;
+        ensure!(
+            t.logical_shape == shape,
+            "{name} expected {shape:?}, got {:?}",
+            t.logical_shape
+        );
+        Ok(Parameter::new(t.clone()))
+    }
+
+    pub fn linear(&self, n: &str, input: usize, out: usize, bias: bool) -> Result<Linear> {
+        let w = self.parameter(format!("{n}.weight"), &[out, input])?;
+        let b = bias
+            .then(|| self.parameter(format!("{n}.bias"), &[out]))
+            .transpose()?;
+        Ok(Linear::new(w, b, self.dtype)?)
+    }
+
+    pub fn conv(
+        &self,
+        n: &str,
+        input: usize,
+        out: usize,
+        k: usize,
+        stride: usize,
+    ) -> Result<SpatialProjection> {
+        let weight = format!("{n}.weight");
+        let bias = format!("{n}.bias");
+        self.parameter(weight.clone(), &[out, input, k, k])?;
+        self.parameter(bias.clone(), &[out])?;
+        Ok(SpatialProjection {
+            weight,
+            bias,
+            stride,
+            padding: k / 2,
+            groups: 1,
+        })
+    }
+
+    pub fn norm(&self, n: &str, epsilon: f32) -> GroupNorm {
+        GroupNorm {
+            scale: format!("{n}.weight"),
+            bias: format!("{n}.bias"),
+            groups: self.config.groups(),
+            epsilon,
+        }
+    }
+
+    pub fn residual(&self, n: &str, input: usize, out: usize) -> Result<ResidualBlock> {
+        Ok(ResidualBlock {
+            norms: [1, 2].map(|j| self.norm(&format!("{n}.norm{j}"), self.config.epsilon())),
+            convolutions: [
+                self.conv(&format!("{n}.conv1"), input, out, 3, 1)?,
+                self.conv(&format!("{n}.conv2"), out, out, 3, 1)?,
+            ],
+            time: self
+                .config
+                .time_width()
+                .map(|d| self.linear(&format!("{n}.time_emb_proj"), d, out, true))
+                .transpose()?,
+            shortcut: (input != out)
+                .then(|| self.conv(&format!("{n}.conv_shortcut"), input, out, 1, 1))
+                .transpose()?,
+        })
+    }
+
+    pub fn new(config: &'a C, inspected: &InspectedSafeTensors) -> Result<Self> {
+        let dtype = inspected
+            .tensors()
+            .find(|(name, _)| !config.skip(name))
+            .context("empty spatial component")?
+            .1
+            .dtype;
+        ensure!(
+            matches!(
+                dtype,
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16
+            ),
+            "unsupported spatial component dtype {dtype:?}"
+        );
+        let mut tensors = BTreeMap::new();
+        for (name, t) in inspected.tensors() {
+            if config.skip(name) {
+                continue;
+            }
+            ensure!(
+                t.dtype == dtype,
+                "mixed spatial component precision at {name}, expected {dtype:?}"
+            );
+            tensors.insert(
+                name.to_owned(),
+                TensorBinding {
+                    name: name.to_owned(),
+                    storage_dtype: dtype,
+                    storage_shape: t.shape.clone(),
+                    logical_shape: t.shape.clone(),
+                    packed_format: None,
+                },
+            );
+        }
+
+        Ok(Self {
+            config,
+            tensors,
+            dtype: config.compute_dtype(dtype),
+        })
+    }
+    pub fn finish(
+        &self,
+        graph: Graph,
+        inspected: InspectedSafeTensors,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<ComponentGraph> {
+        let used = graph
+            .initializers()
+            .values()
+            .filter(|w| matches!(w, WeightRef::Unresolved { .. }))
+            .count();
+        ensure!(
+            used == self.tensors.len(),
+            "spatial component consumed {used} of {} tensors, check for incompatible or extra parameters",
+            self.tensors.len()
+        );
+        Ok(ComponentGraph {
+            graph,
+            weights: inspected.admit(admission)?,
+        })
+    }
+}

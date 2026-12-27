@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 
 mod recipe;
 mod schedule;
+mod weights;
 pub use recipe::{Pipeline, Role};
 pub use schedule::Schedule;
+pub use weights::WeightLimits;
+
 
 /// Bounds each JSON document. The recipe limits the number of documents.
 #[derive(Debug, Clone, Copy)]
@@ -127,3 +130,11 @@ impl Component {
 
 #[cfg(test)]
 mod tests;
+
+mod unet;
+pub use unet::UnetGraph;
+
+mod spatial;
+pub use spatial::ComponentGraph;
+mod vae;
+pub use vae::DecoderGraph;

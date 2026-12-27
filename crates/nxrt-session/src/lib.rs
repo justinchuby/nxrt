@@ -35,8 +35,8 @@ pub use epcontext_cache::{
 pub use error::SessionError;
 pub use executor::{
     ActivationMemoryPlanStats, CacheStats, CaptureDecline, CaptureDeclineReport, CapturePathKind,
-    ControlFlowStats, DeviceAllocationCounts, DeviceGraphCaptureResult, ExecutionProviderDecline,
-    ExecutionProviderFallbackReport, SeamReason,
+    ControlFlowStats, DeviceAllocationCounts, DeviceGraphCaptureResult, DeviceGraphReplayResult,
+    ExecutionProviderDecline, ExecutionProviderFallbackReport, SeamReason,
 };
 pub use nxrt_cost_model::{
     DynamicShapeSupport, EpHardwareProfile, ExecutionPhase, MemoryTopology, PhaseKind,
@@ -2433,7 +2433,10 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
             .try_capture_with_device_bindings(inputs, bindings)?)
     }
 
-    pub fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
+    pub fn replay_device_graph(
+        &mut self,
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<DeviceGraphReplayResult> {
         Ok(self.exec.replay_device_graph(bindings)?)
     }
 
@@ -3241,15 +3244,13 @@ impl InferenceSession {
     }
 
     /// Replay the decode-inline sibling's installed device graph. Mirrors
-    /// [`Self::replay_device_graph`] on the sibling executor. Returns `false`
-    /// when a control-flow seam retired the graph this step (token produced
-    /// eagerly; caller re-warms/re-captures).
+    /// [`Self::replay_device_graph`] on the sibling executor.
     ///
     /// Errors if [`Self::enable_decode_inline`] has not built a sibling.
     pub fn replay_decode_inline_device_graph(
         &mut self,
         bindings: &mut [DeviceIoBinding],
-    ) -> Result<bool> {
+    ) -> Result<DeviceGraphReplayResult> {
         let exec = self.decode_inline_exec.as_deref_mut().ok_or_else(|| {
             SessionError::Internal(
                 "decode-inline replay requested but no sibling built; call enable_decode_inline first"
@@ -3357,13 +3358,13 @@ impl InferenceSession {
     }
 
     /// Replay the verify-dedicated sibling's installed `Verify`-slot device graph.
-    /// Returns `false` when a seam retired the graph this step (logits produced
-    /// eagerly; caller re-warms/re-captures). Errors if
+    /// Only [`DeviceGraphReplayResult::NotExecuted`] permits an eager retry.
+    /// Errors if
     /// [`Self::enable_verify_sibling`] has not built a sibling.
     pub fn replay_verify_sibling_device_graph(
         &mut self,
         bindings: &mut [DeviceIoBinding],
-    ) -> Result<bool> {
+    ) -> Result<DeviceGraphReplayResult> {
         let exec = self.verify_exec.as_deref_mut().ok_or_else(|| {
             SessionError::Internal(
                 "verify sibling replay requested but no sibling built; call enable_verify_sibling first".into(),
@@ -3561,11 +3562,13 @@ impl InferenceSession {
     }
 
     /// Replay the installed device graph after the caller has refreshed any
-    /// persistent scalar inputs. Returns `true` when the graph is still valid for
-    /// the next step, or `false` when a control-flow branch flip retired it this
-    /// step (the token was produced correctly via eager fallback) and the caller
-    /// should re-warm and re-capture.
-    pub fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
+    /// persistent scalar inputs. Only [`DeviceGraphReplayResult::NotExecuted`]
+    /// permits an eager retry. A retired graph may have completed this step.
+    /// On error, discard the result and propagate the failure.
+    pub fn replay_device_graph(
+        &mut self,
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<DeviceGraphReplayResult> {
         self.exec.replay_device_graph(bindings)
     }
 
@@ -4013,7 +4016,10 @@ mod device_binding_tests {
 
         let before = session.device_allocation_counts().unwrap();
         input_write(&mut bindings[0], 23);
-        session.replay_device_graph(&mut bindings).unwrap();
+        assert_eq!(
+            session.replay_device_graph(&mut bindings).unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         assert_eq!(read_bound_f32(&mut bindings[1]), 23.0);
         assert_eq!(session.device_allocation_counts().unwrap(), before);
         assert!(session.reset_device_graph().unwrap());
@@ -4027,7 +4033,10 @@ mod device_binding_tests {
         ));
         assert_eq!(read_bound_f32(&mut bindings[1]), 31.0);
         input_write(&mut bindings[0], 47);
-        session.replay_device_graph(&mut bindings).unwrap();
+        assert_eq!(
+            session.replay_device_graph(&mut bindings).unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         assert_eq!(read_bound_f32(&mut bindings[1]), 47.0);
         assert!(session.reset_device_graph().unwrap());
     }
@@ -4113,7 +4122,10 @@ mod device_binding_tests {
 
         let before = session.device_allocation_counts().unwrap();
         input_write(&mut bindings[0], 23);
-        session.replay_device_graph(&mut bindings).unwrap();
+        assert_eq!(
+            session.replay_device_graph(&mut bindings).unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         assert_eq!(read_bound_f32(&mut bindings[1]), 23.0);
         assert_eq!(session.device_allocation_counts().unwrap(), before);
         assert!(session.reset_device_graph().unwrap());
@@ -4133,7 +4145,10 @@ mod device_binding_tests {
         ));
         assert_eq!(read_bound_f32(&mut bindings[1]), 31.0);
         input_write(&mut bindings[0], 47);
-        session.replay_device_graph(&mut bindings).unwrap();
+        assert_eq!(
+            session.replay_device_graph(&mut bindings).unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         assert_eq!(read_bound_f32(&mut bindings[1]), 47.0);
         assert!(session.reset_device_graph().unwrap());
     }
@@ -4257,7 +4272,10 @@ mod device_binding_tests {
         // segment graphs with the eager Clip seam, and stays token-exact.
         let values_b = [7i64, -1, 0, -8];
         write_bound_i64(&mut bindings[0], &values_b);
-        session.replay_device_graph(&mut bindings).unwrap();
+        assert_eq!(
+            session.replay_device_graph(&mut bindings).unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         let replay_b = read_bound_i64_vec(&mut bindings[1]);
 
         // Independent eager reference for input B.
@@ -4460,9 +4478,12 @@ mod device_binding_tests {
         );
 
         // Replay stays byte-exact for the same inputs.
-        session
-            .replay_decode_inline_device_graph(&mut bindings)
-            .unwrap();
+        assert_eq!(
+            session
+                .replay_decode_inline_device_graph(&mut bindings)
+                .unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         assert_eq!(read_f32(&mut bindings[2]), eager_present);
         assert_eq!(read_f32(&mut bindings[3]), eager_scan);
 
