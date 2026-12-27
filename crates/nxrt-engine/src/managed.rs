@@ -18,7 +18,7 @@ use std::{
     num::NonZeroUsize,
     sync::Arc,
 };
-pub(crate) use workflow::ManagedBackend;
+pub(crate) use workflow::{ManagedBackend, ManagedFork};
 pub use workflow::{
     ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,
     ProvisionalTensor, WorkflowAttempt, WorkflowHandoff,

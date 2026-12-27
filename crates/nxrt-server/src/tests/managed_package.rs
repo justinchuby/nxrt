@@ -26,15 +26,21 @@ fn local(root: &Path) -> anyhow::Result<String> {
 }
 
 async fn post(url: &str, body: Value) -> anyhow::Result<String> {
-    let response = reqwest::Client::builder()
+    post_turn(url, body, None).await
+}
+
+async fn post_turn(url: &str, body: Value, session: Option<&str>) -> anyhow::Result<String> {
+    let mut request = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(30))
         .build()?
         .post(url)
         .header("Content-Type", "application/json")
-        .body(body.to_string())
-        .send()
-        .await?;
+        .body(body.to_string());
+    if let Some(id) = session {
+        request = request.header("X-Session-Id", id);
+    }
+    let response = request.send().await?;
     let status = response.status();
     let text = response.text().await?;
     anyhow::ensure!(status.is_success(), "{url} returned {status}: {text}");
@@ -61,6 +67,37 @@ async fn exercise(root: &Path, expected: &str) -> anyhow::Result<()> {
     let completion = format!("http://{address}/v1/completions");
     let request =
         json!({"model":"served","messages":[{"role":"user","content":"hello"}],"max_tokens":3});
+    // The session route appends the message content directly. Bind three
+    // tokens, matching the fixed prefill width of the test graph.
+    let mut turn = request.clone();
+    turn["messages"][0]["content"] = json!("user user assistant");
+    let first: Value = serde_json::from_str(&post_turn(&chat, turn.clone(), Some("a")).await?)?;
+    assert_eq!(session_tokens(&first), 1);
+    let fork = format!("http://{address}/v1/sessions/a/fork");
+    let child: Value =
+        serde_json::from_str(&post(&fork, json!({"position":session_tokens(&first)})).await?)?;
+    let id = child["id"]
+        .as_str()
+        .expect("fork returns the new session ID");
+    assert_ne!(id, "a");
+
+    // The negative sum stored in KV keeps this prompt negative (EOS).
+    // The same prompt in an independent session selects "reply".
+    turn["messages"][0]["content"] = json!("user hello assistant");
+    for session in [id, "a"] {
+        let next: Value =
+            serde_json::from_str(&post_turn(&chat, turn.clone(), Some(session)).await?)?;
+        assert_eq!(session_tokens(&next), 2);
+        assert_eq!(next["usage"]["completion_tokens"], 1, "{next}");
+        assert_ne!(next["choices"][0]["message"]["content"], expected, "{next}");
+    }
+    let fresh: Value = serde_json::from_str(&post_turn(&chat, turn, Some("b")).await?)?;
+    assert_eq!(session_tokens(&fresh), 2);
+    assert_eq!(
+        fresh["choices"][0]["message"]["content"], expected,
+        "{fresh}"
+    );
+
     let mut streaming = request.clone();
     streaming["stream"] = json!(true);
     let mut invalid = request.clone();

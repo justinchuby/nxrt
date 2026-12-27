@@ -662,6 +662,19 @@ pub(crate) struct WorkflowRuntime {
     backend: runtime_state::WorkerBackend,
 }
 
+pub(crate) fn plan_carries_session_state(
+    plan: &nxrt_metadata::state_plan::ResolvedStatePlan,
+) -> bool {
+    let slots = plan.opaque_slots();
+    slots.components().any(|component| {
+        slots
+            .bindings(component)
+            .any(|(_, binding)| binding.successor.is_some())
+    }) || plan
+        .session_cells()
+        .any(|(_, state)| state.transaction.required)
+}
+
 /// A bounded live owner slot. Prepared plans retain its allocation identity;
 /// final close can delete the slot without allowing old zero-version plans to
 /// reappear when the same raw workflow name is later bound again.
@@ -2062,6 +2075,13 @@ impl WorkflowRuntime {
         self.plan.workflow.outputs.keys().cloned().collect()
     }
 
+    pub(crate) fn session_name_bound(&self, session_id: &str) -> bool {
+        self.worker
+            .session_turn_versions
+            .borrow()
+            .contains_key(session_id)
+    }
+
     pub(crate) fn session_turn_version(&self, session_id: &str) -> u64 {
         self.worker
             .session_turn_versions
@@ -2142,7 +2162,7 @@ impl WorkflowRuntime {
     fn require_tensor_checkpoint(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.backend.managed.is_none(),
-            "tensor checkpoints cannot capture or restore opaque slots, use ManagedWorkflow::fork for explicit branches"
+            "tensor checkpoints cannot capture or restore opaque slots, use Engine::prepare_session_fork or ManagedWorkflow::fork for in-memory branches"
         );
         Ok(())
     }
@@ -2152,7 +2172,6 @@ impl WorkflowRuntime {
         session_id: &str,
         scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<CommittedWorkflowSessionState> {
-        self.require_tensor_checkpoint()?;
         anyhow::ensure!(
             !self.session_has_active_turn(session_id),
             "cannot capture workflow session '{session_id}' during an active turn; wait for commit or abort"
@@ -2270,6 +2289,17 @@ impl WorkflowRuntime {
         session_id: &str,
         scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<WorkflowSessionSnapshot> {
+        let managed = self
+            .backend
+            .managed
+            .as_ref()
+            .map(|backend| {
+                backend
+                    .try_borrow()
+                    .context("wait for the active managed turn before forking")?
+                    .capture_fork(session_id)
+            })
+            .transpose()?;
         let maps = self.capture_committed_maps(session_id, scope)?;
         let native_components = self
             .backend
@@ -2280,6 +2310,7 @@ impl WorkflowRuntime {
             .flatten();
         Ok(WorkflowSessionSnapshot {
             maps,
+            managed,
             native_components,
         })
     }
@@ -2289,7 +2320,6 @@ impl WorkflowRuntime {
         session_id: &str,
         snapshot: WorkflowSessionSnapshot,
     ) -> anyhow::Result<()> {
-        self.require_tensor_checkpoint()?;
         self.require_session_idle(session_id)?;
         anyhow::ensure!(
             !self
@@ -2313,6 +2343,19 @@ impl WorkflowRuntime {
             "workflow session '{session_id}' already owns semantic state"
         );
 
+        let mut backend;
+        let publish_slots = match (&self.backend.managed, snapshot.managed) {
+            (None, None) => None,
+            (Some(target), Some(frame)) => {
+                backend = target
+                    .try_borrow_mut()
+                    .context("wait for the active managed turn before installing a fork")?;
+                Some(backend.prepare_fork(session_id, frame)?)
+            }
+            _ => anyhow::bail!(
+                "opaque slot ownership differs for session {session_id:?}, fork within the original workflow"
+            ),
+        };
         let replacement = PreparedSessionVersionReplacement::prepare(
             &self.worker,
             session_id,
@@ -2331,6 +2374,9 @@ impl WorkflowRuntime {
             .install(&self.worker, session_id, replacement)?;
         if let Some((set, prepared)) = component_publication {
             set.borrow_mut().publish_fork_snapshot(prepared);
+        }
+        if let Some(publish) = publish_slots {
+            publish();
         }
         Ok(())
     }

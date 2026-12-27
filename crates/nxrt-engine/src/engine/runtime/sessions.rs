@@ -66,6 +66,17 @@ impl Engine {
         )
     }
 
+    // Raw named workflows share the interpreter namespace. A number
+    // can already identify a live owner before this mint reaches it.
+    pub(in crate::engine) fn fresh_workflow_session_id(&self) -> SessionId {
+        loop {
+            let id = self.workflow_session_ids.mint();
+            if !self.workflow.session_name_bound(&id.to_string()) {
+                return id;
+            }
+        }
+    }
+
     /// Create a new generation session.
     pub fn create_session(&mut self) -> anyhow::Result<SessionId> {
         // A package whose components the interpreter invokes has no paged KV
@@ -86,7 +97,9 @@ impl Engine {
                 .outputs
                 .values()
                 .any(|output| output.role == nxrt_metadata::WorkflowOutputRole::Tokens);
-            if publishes_tokens && !crate::pipeline::workflow_carries_session_state(workflow) {
+            if publishes_tokens
+                && !crate::pipeline::plan_carries_session_state(self.workflow.resolved_state_plan())
+            {
                 // A typed refusal, not a formatted string: what a front end has
                 // to decide is whether the caller asked for something this
                 // package cannot do, or whether the server failed. Matching on
@@ -94,7 +107,7 @@ impl Engine {
                 // 500 for a package that is simply stateless.
                 return Err(PackageExecutionError::NoSessionState.into());
             }
-            let id = self.workflow_session_ids.mint();
+            let id = self.fresh_workflow_session_id();
             self.workflow_sessions.insert(id, 0);
             return Ok(id);
         }
