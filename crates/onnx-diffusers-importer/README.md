@@ -251,3 +251,14 @@ and unmasked caption sequence per clip. The fixed square profile uses
 single adaptive normalization and approximate GELU with alternating spatial
 and temporal attention. It emits one prediction for the entire clip.
 Text encoding, scheduling and video decoding remain caller responsibilities.
+
+### Allegro video predictions
+
+Use `PatchImageModel::Allegro { text_tokens }` for a fixed rectangular
+NCTHW latent grid with `patch_size_t = 1`. The graph uses the configured
+sample dimensions and three interpolation scales for full-grid rotary
+positions. Supply FP32 `sample`, raw `timestep` per clip, caption states
+`encoder_hidden_states` and a [batch, tokens] FP32 `encoder_attention_mask`
+with one for retained tokens and zero for padding. The output is a single
+`noise_pred` tensor in NCTHW order. Spatial masks, custom crops, text
+encoding, sampling and video decoding are outside this prediction profile.

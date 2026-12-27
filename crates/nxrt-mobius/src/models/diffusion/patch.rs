@@ -39,14 +39,29 @@ pub(super) fn residual(op: &mut OpBuilder<'_>, x: &Value, gate: &Value, y: Value
     op.add(x, &delta)
 }
 
+mod rotary;
+use rotary::VolumeRotation;
+
+#[derive(Clone, Copy)]
+pub enum PatchPositions {
+    Spatial {
+        interpolation: f32,
+    },
+    /// All frames share one attention sequence. Axes are time, height, width.
+    Volume {
+        frames: usize,
+        scales: [f32; 3],
+    },
+}
+
 /// Project non-overlapping NCHW patches in raster order.
 pub struct PatchGrid {
     pub batch: usize,
     pub channels: usize,
-    pub size: usize,
+    pub extent: [usize; 2],
     pub patch: usize,
     pub width: usize,
-    pub interpolation: f32,
+    pub positions: PatchPositions,
     pub kernel: Parameter,
     pub bias: Parameter,
 }
@@ -69,15 +84,9 @@ fn position_bank(count: usize, width: usize, scale: f32) -> Vec<u8> {
 
 impl PatchGrid {
     fn embed(&self, op: &mut OpBuilder<'_>, sample: Value) -> Result<Value> {
-        let side = self.size / self.patch;
-        let count = side * side;
+        let [rows, columns] = self.extent.map(|n| n / self.patch);
+        let count = rows * columns;
         let d = self.width;
-        let bytes = count
-            .checked_mul(d)
-            .and_then(|n| n.checked_mul(4))
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or_else(|| invalid("patch position cache overflow"))?;
-        op.check_inline_budget(bytes)?;
         let kernel = read_parameter(op, &self.kernel, F)?;
         let bias = read_parameter(op, &self.bias, F)?;
         let y = op.onnx(
@@ -87,9 +96,18 @@ impl PatchGrid {
         )?;
         let y = op.reshape_to(&y, &[0, d as i64, count as i64])?;
         let y = op.transpose(&y, &[0, 2, 1])?;
+        let PatchPositions::Spatial { interpolation } = self.positions else {
+            return Ok(y);
+        };
+        let bytes = count
+            .checked_mul(d)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| invalid("patch position cache overflow"))?;
+        op.check_inline_budget(bytes)?;
         // Both axes reuse the same bank. Store all sines before all cosines.
         let stride = d / 2 * 4;
-        let bank = position_bank(side, d / 2, self.interpolation);
+        let bank = position_bank(rows, d / 2, interpolation);
         let mut data = Vec::with_capacity(bytes);
         for y in bank.chunks_exact(stride) {
             for x in bank.chunks_exact(stride) {
@@ -102,13 +120,13 @@ impl PatchGrid {
     }
 
     fn restore(&self, op: &mut OpBuilder<'_>, rows: Value, channels: usize) -> Result<Value> {
-        let side = (self.size / self.patch) as i64;
+        let [h, w] = self.extent.map(|n| n as i64);
         let p = self.patch as i64;
-        let s = self.size as i64;
+
         let c = channels as i64;
-        let y = op.reshape_to(&rows, &[0, side, side, p, p, c])?;
+        let y = op.reshape_to(&rows, &[0, h / p, w / p, p, p, c])?;
         let y = op.transpose(&y, &[0, 5, 1, 3, 2, 4])?;
-        op.reshape_to(&y, &[0, c, s, s])
+        op.reshape_to(&y, &[0, c, h, w])
     }
 }
 
@@ -137,6 +155,7 @@ pub enum PatchConditioning {
     },
     Caption {
         tokens: usize,
+        masked: bool,
         channels: usize,
         projection: Mlp,
         time: Box<Mlp>,
@@ -182,12 +201,11 @@ impl PatchTransformer {
         let b = grid.batch;
         let n = self.blocks.len();
         let bad = || invalid("invalid patch geometry or conditioning layer count");
-        if [b, d, grid.size, grid.patch, grid.channels, self.heads, n].contains(&0)
-            || !d.is_multiple_of(4)
+        let [h, w] = grid.extent;
+        if [b, d, h, w, grid.patch, grid.channels, self.heads, n].contains(&0)
             || !d.is_multiple_of(self.heads)
-            || !grid.size.is_multiple_of(grid.patch)
-            || !grid.interpolation.is_finite()
-            || grid.interpolation <= 0.
+            || !h.is_multiple_of(grid.patch)
+            || !w.is_multiple_of(grid.patch)
         {
             return Err(bad());
         }
@@ -209,14 +227,31 @@ impl PatchTransformer {
             PatchConditioning::Caption { temporal, .. } => temporal.as_ref(),
             _ => None,
         };
-        let frames = temporal.map_or(1, |v| v.frames);
+        let (frames, rotation) = match grid.positions {
+            PatchPositions::Spatial { interpolation }
+                if h == w
+                    && d.is_multiple_of(4)
+                    && interpolation.is_finite()
+                    && interpolation > 0. =>
+            {
+                (temporal.map_or(1, |v| v.frames), None)
+            }
+            PatchPositions::Volume { frames, scales }
+                if temporal.is_none()
+                    && matches!(self.conditioning, PatchConditioning::Caption { .. }) =>
+            {
+                (frames, Some(scales))
+            }
+            _ => return Err(bad()),
+        };
+        let video = rotation.is_some() || temporal.is_some();
         if frames == 0 || temporal.is_some_and(|v| v.layers.len() != n) {
             return Err(bad());
         }
-        check(&[b, frames, grid.size, grid.size, grid.channels.max(channels)])?;
-        let side = grid.size / grid.patch;
-        check(&[b, frames, side, side, d, 6])?;
-        let patches = side * side;
+        check(&[b, frames, h, w, grid.channels.max(channels)])?;
+        let [rows, columns] = grid.extent.map(|n| n / grid.patch);
+        check(&[b, frames, rows, columns, d, 6])?;
+        let patches = rows * columns;
         if let PatchConditioning::Caption {
             tokens, channels, ..
         } = &self.conditioning
@@ -224,13 +259,8 @@ impl PatchTransformer {
             check(&[b, *tokens, (*channels).max(d)])?;
         }
         let mut g = GraphBuilder::new(limits);
-        let mut shape = vec![
-            b.into(),
-            grid.channels.into(),
-            grid.size.into(),
-            grid.size.into(),
-        ];
-        if temporal.is_some() {
+        let mut shape = vec![b.into(), grid.channels.into(), h.into(), w.into()];
+        if video {
             shape.insert(2, frames.into());
         }
         let x = g.input("sample", F, shape)?;
@@ -255,19 +285,52 @@ impl PatchTransformer {
             ),
             _ => return Err(bad()),
         };
+        let mask = if let PatchConditioning::Caption {
+            masked: true,
+            tokens,
+            ..
+        } = &self.conditioning
+        {
+            Some(g.input(
+                "encoder_attention_mask",
+                F,
+                vec![b.into(), (*tokens).into()],
+            )?)
+        } else {
+            None
+        };
         let op = &mut g.ops();
-        let size = grid.size as i64;
-        let x = if temporal.is_some() {
+        let mask = mask
+            .map(|mask| -> Result<_> {
+                let delta = op.onnx("Sub", &[(&mask).into(), Input::F32(1.)], &[])?;
+                let bias = op.onnx("Mul", &[(&delta).into(), Input::F32(10000.)], &[])?;
+                unsqueeze(op, &bias, &[1, 2])
+            })
+            .transpose()?;
+        let rotation = rotation
+            .map(|scales| {
+                VolumeRotation::new(
+                    op,
+                    b,
+                    [frames, rows, columns],
+                    scales,
+                    self.heads,
+                    d / self.heads,
+                )
+            })
+            .transpose()?;
+        let x = if video {
             let x = op.transpose(&x, &[0, 2, 1, 3, 4])?;
-            op.reshape_to(&x, &[-1, grid.channels as i64, size, size])?
+            op.reshape_to(&x, &[-1, grid.channels as i64, h as i64, w as i64])?
         } else {
             x
         };
         let mut x = grid.embed(op, x)?;
         if temporal.is_some() {
             x = op.reshape_to(&x, &[b as i64, frames as i64, patches as i64, d as i64])?;
+        } else if video {
+            x = op.reshape_to(&x, &[b as i64, -1, d as i64])?;
         }
-
         let features = TimeFeatures {
             width: 256,
             frequency_shift,
@@ -324,6 +387,8 @@ impl PatchTransformer {
                 width: d as i64,
                 sequence: patches as i64,
                 video: temporal.is_some(),
+                rotation: rotation.as_ref(),
+                mask: mask.as_ref(),
                 epsilon: self.epsilon,
             };
             x = spatial.apply(op, block, x, params, eps, cross)?;
@@ -354,14 +419,17 @@ impl PatchTransformer {
         let [shift, scale] = finish.ok_or_else(bad)?;
         let x = affine(op, &x, &shift, &scale, 1e-6)?;
         let y = self.output.forward(op, x)?;
-        let y = if temporal.is_some() {
+        let y = if video {
             op.reshape_to(&y, &[-1, patches as i64, self.output.output_width() as i64])?
         } else {
             y
         };
         let y = grid.restore(op, y, channels)?;
-        let y = if temporal.is_some() {
-            let y = op.reshape_to(&y, &[b as i64, frames as i64, channels as i64, size, size])?;
+        let y = if video {
+            let y = op.reshape_to(
+                &y,
+                &[b as i64, frames as i64, channels as i64, h as i64, w as i64],
+            )?;
             op.transpose(&y, &[0, 2, 1, 3, 4])?
         } else {
             y
@@ -373,14 +441,16 @@ impl PatchTransformer {
 
 // Video rows keep [batch, groups, sequence, width] between attention calls.
 // Modulation broadcasts across groups without expanding per-video tensors.
-struct BlockLayout {
+struct BlockLayout<'a> {
+    rotation: Option<&'a VolumeRotation>,
+    mask: Option<&'a Value>,
     heads: i64,
     width: i64,
     sequence: i64,
     video: bool,
     epsilon: f32,
 }
-impl BlockLayout {
+impl BlockLayout<'_> {
     fn apply(
         &self,
         op: &mut OpBuilder<'_>,
@@ -402,9 +472,16 @@ impl BlockLayout {
         } else {
             norm
         };
-        let y = block
-            .attention
-            .forward(op, [&norm, &norm, &norm], self.heads, None)?;
+        let y = block.attention.with_positions(
+            op,
+            [&norm, &norm, &norm],
+            self.heads,
+            None,
+            |op, x| match self.rotation {
+                Some(rot) => rot.apply(op, x),
+                None => Ok(x),
+            },
+        )?;
         let y = if let Some(shape) = &shape {
             op.reshape(&y, shape)?
         } else {
@@ -418,7 +495,7 @@ impl BlockLayout {
             } else {
                 x.clone()
             };
-            let y = attention.forward(op, [&queries, text, text], self.heads, None)?;
+            let y = attention.forward(op, [&queries, text, text], self.heads, self.mask)?;
             let y = if let Some(shape) = &shape {
                 op.reshape(&y, shape)?
             } else {

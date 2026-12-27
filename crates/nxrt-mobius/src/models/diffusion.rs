@@ -15,6 +15,35 @@ fn invalid(reason: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("diffusion conditioning: {reason}"))
 }
 
+/// Store a single copy of each phase table, independent of batch size.
+fn phase_tables(
+    op: &mut OpBuilder<'_>,
+    dtype: DataType,
+    batch: usize,
+    sequence: usize,
+    width: usize,
+    [cos, sin]: [Vec<u8>; 2],
+) -> Result<[Value; 2]> {
+    use crate::builder::Input;
+    let mut cache = |bytes| -> Result<Value> {
+        let tensor = TensorData::from_raw(DataType::Float32, vec![1, sequence, width / 2], bytes);
+        let v = op.constant(&tensor)?;
+        let v = op.cast(&v, dtype)?;
+        if batch == 1 {
+            return Ok(v);
+        }
+        op.onnx(
+            "Expand",
+            &[
+                (&v).into(),
+                Input::Ints(&[batch as i64, sequence as i64, (width / 2) as i64]),
+            ],
+            &[],
+        )
+    };
+    Ok([cache(cos)?, cache(sin)?])
+}
+
 /// Project FP32 coordinates [batch] to a bank of sinusoidal features.
 /// Coordinates are actual noise levels or timesteps, independent of loop indices.
 pub struct TimeFeatures {

@@ -3,15 +3,36 @@ use super::*;
 fn snapshot(kind: PatchImageModel) -> TempDir {
     let caption = !matches!(kind, PatchImageModel::DiT);
     let video = matches!(kind, PatchImageModel::Latte { .. });
+    let volume = matches!(kind, PatchImageModel::Allegro { .. });
+    let d = if volume { 24 } else { 16 };
     let root = tempdir().unwrap();
     let p = root.path();
     let mut cfg = json!({"num_attention_heads":2,"attention_head_dim":8,"in_channels":2,"out_channels":4,"num_layers":2,"attention_bias":true,"sample_size":4,"patch_size":2,"activation_fn":"gelu-approximate","num_embeds_ada_norm":10,"upcast_attention":false,"norm_elementwise_affine":false,"dropout":0.0,"norm_num_groups":32});
     if caption {
-        cfg["cross_attention_dim"] = json!(16);
+        cfg["cross_attention_dim"] = json!(d);
         cfg["caption_channels"] = json!(12);
         cfg["norm_type"] = json!("ada_norm_single");
         cfg["norm_eps"] = json!(1e-6);
-        if video {
+        if volume {
+            for key in [
+                "norm_num_groups",
+                "upcast_attention",
+                "norm_type",
+                "sample_size",
+                "num_embeds_ada_norm",
+            ] {
+                cfg.as_object_mut().unwrap().remove(key);
+            }
+            cfg["_class_name"] = json!("AllegroTransformer3DModel");
+            cfg["attention_head_dim"] = json!(12);
+            cfg["sample_height"] = json!(4);
+            cfg["sample_width"] = json!(6);
+            cfg["sample_frames"] = json!(2);
+            cfg["patch_size_t"] = json!(1);
+            cfg["interpolation_scale_t"] = json!(1.25);
+            cfg["interpolation_scale_h"] = json!(2.);
+            cfg["interpolation_scale_w"] = json!(1.5);
+        } else if video {
             cfg["_class_name"] = json!("LatteTransformer3DModel");
             cfg["video_length"] = json!(3);
             cfg["num_embeds_ada_norm"] = json!(null);
@@ -46,15 +67,15 @@ fn snapshot(kind: PatchImageModel) -> TempDir {
                 tensor(&format!("{name}.weight"), dims);
                 tensor(&format!("{name}.bias"), &dims[..1]);
             };
-            pair("pos_embed.proj", &[16, 2, 2, 2]);
+            pair("pos_embed.proj", &[d, 2, 2, 2]);
             let mut block = |n: String, cross: bool| {
                 for j in 1..=if cross { 2 } else { 1 } {
                     for key in ["to_q", "to_k", "to_v", "to_out.0"] {
-                        pair(&format!("{n}.attn{j}.{key}"), &[16, 16]);
+                        pair(&format!("{n}.attn{j}.{key}"), &[d, d]);
                     }
                 }
-                pair(&format!("{n}.ff.net.0.proj"), &[64, 16]);
-                pair(&format!("{n}.ff.net.2"), &[16, 64]);
+                pair(&format!("{n}.ff.net.0.proj"), &[4 * d, d]);
+                pair(&format!("{n}.ff.net.2"), &[d, 4 * d]);
             };
             for i in 0..2 {
                 block(format!("transformer_blocks.{i}"), caption);
@@ -67,25 +88,25 @@ fn snapshot(kind: PatchImageModel) -> TempDir {
             } else {
                 vec!["transformer_blocks.0.norm1", "transformer_blocks.1.norm1"]
             } {
-                pair(&format!("{n}.emb.timestep_embedder.linear_1"), &[16, 256]);
-                pair(&format!("{n}.emb.timestep_embedder.linear_2"), &[16, 16]);
-                pair(&format!("{n}.linear"), &[96, 16]);
+                pair(&format!("{n}.emb.timestep_embedder.linear_1"), &[d, 256]);
+                pair(&format!("{n}.emb.timestep_embedder.linear_2"), &[d, d]);
+                pair(&format!("{n}.linear"), &[6 * d, d]);
             }
             if caption {
-                pair("caption_projection.linear_1", &[16, 12]);
-                pair("caption_projection.linear_2", &[16, 16]);
-                pair("proj_out", &[16, 16]);
-                tensor("scale_shift_table", &[2, 16]);
+                pair("caption_projection.linear_1", &[d, 12]);
+                pair("caption_projection.linear_2", &[d, d]);
+                pair("proj_out", &[16, d]);
+                tensor("scale_shift_table", &[2, d]);
                 for i in 0..2 {
                     if video {
                         tensor(
                             &format!("temporal_transformer_blocks.{i}.scale_shift_table"),
-                            &[6, 16],
+                            &[6, d],
                         );
                     }
                     tensor(
                         &format!("transformer_blocks.{i}.scale_shift_table"),
-                        &[6, 16],
+                        &[6, d],
                     );
                 }
             } else {
@@ -301,5 +322,102 @@ fn native_latte_mixes_frames_within_each_clip() -> Result<()> {
     cfg["video_length"] = json!(0);
     write(&dir, "config.json", cfg);
     assert!(build().is_err());
+    Ok(())
+}
+
+// Diffusers 0fe91f0, get_3d_rotary_pos_embed_allegro with full-grid
+// coordinates and unequal scales. Same parameter fill as the image tests.
+#[test]
+fn native_allegro_rotates_rectangular_clips_and_masks_padding() -> Result<()> {
+    let kind = PatchImageModel::Allegro { text_tokens: 3 };
+    let root = snapshot(kind);
+    let dir = root.path().join("transformer");
+    let build = || {
+        kind.import(
+            &dir,
+            1,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    let mut engine = package(root.path(), build()?.into_transformer()?)?;
+    let mut run = |text: &[f32]| -> Result<Vec<f32>> {
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&flow::weights(96), &[1, 2, 2, 4, 6])?,
+        )
+        .with_input("timestep", Tensor::from_slice_f32(&[731.], &[1])?)
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(text, &[1, 3, 12])?,
+        )
+        .with_input(
+            "encoder_attention_mask",
+            Tensor::from_slice_f32(&[1., 1., 0.], &[1, 3])?,
+        );
+        Ok(engine
+            .run_pipeline_outputs(request)?
+            .aggregate("noise_pred")
+            .unwrap()
+            .to_vec_f32()?)
+    };
+    let mut text = flow::weights(36);
+    let actual = run(&text)?;
+    let expected: [f32; 192] = [
+        0.524378, 0.642639, 0.525171, 0.680138, 0.511277, 0.693093, 0.482053, 0.25009, 0.549087,
+        0.260693, 0.581935, 0.229926, 0.546678, 0.739778, 0.554563, 0.739979, 0.570304, 0.731522,
+        0.654185, 0.268983, 0.630626, 0.294129, 0.640679, 0.303761, 0.518461, 0.688065, 0.535471,
+        0.679097, 0.563535, 0.762677, 0.585592, 0.233483, 0.593478, 0.240911, 0.671814, 0.250483,
+        0.578712, 0.726772, 0.524155, 0.642076, 0.52493, 0.679585, 0.645511, 0.308704, 0.481256,
+        0.249366, 0.548328, 0.259969, -0.314245, -0.287535, -0.286703, -0.196702, -0.301349,
+        -0.162187, -0.628758, -0.571219, -0.513604, -0.537237, -0.466002, -0.44271, -0.346531,
+        -0.206824, -0.385169, -0.272979, -0.368106, -0.282146, -0.424269, -0.391118, -0.524142,
+        -0.456273, -0.503714, -0.456574, -0.292557, -0.165653, -0.272664, -0.172196, -0.321971,
+        -0.165067, -0.455658, -0.442137, -0.433294, -0.441761, -0.405019, -0.350599, -0.359505,
+        -0.28716, -0.31459, -0.288138, -0.287114, -0.197387, -0.493694, -0.456412, -0.629501,
+        -0.569705, -0.514361, -0.535921, -0.407928, -0.617064, -0.472904, -0.660383, -0.478765,
+        -0.658672, -0.494634, -0.153893, -0.525852, -0.152883, -0.52128, -0.120179, -0.596813,
+        -0.791894, -0.526205, -0.715062, -0.521917, -0.730671, -0.67291, -0.25779, -0.635949,
+        -0.239753, -0.62969, -0.251478, -0.474553, -0.663475, -0.468949, -0.67711, -0.626392,
+        -0.807625, -0.517336, -0.124327, -0.508692, -0.134214, -0.682337, -0.259644, -0.517616,
+        -0.736622, -0.406557, -0.616054, -0.471642, -0.659447, -0.626522, -0.256972, -0.495504,
+        -0.153322, -0.526373, -0.152173, -0.526469, 0.303362, -0.628368, 0.228105, -0.715002,
+        0.158894, 1.067132, 1.562521, 0.947236, 1.504919, 0.824936, 1.425113, -0.578905, 0.357856,
+        -0.571229, 0.343325, -0.600682, 0.32506, 0.830756, 1.50716, 0.922056, 1.560855, 0.928952,
+        1.541278, -0.729777, 0.147105, -0.758639, 0.124845, -0.642399, 0.277753, 0.826305,
+        1.412145, 0.826883, 1.384523, 0.830793, 1.496804, -0.616365, 0.313664, -0.527027, 0.302899,
+        -0.62877, 0.227776, 0.931937, 1.529424, 1.067382, 1.562056, 0.947566, 1.5045,
+    ];
+    assert_eq!(actual.len(), expected.len());
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < 2e-5, "{i}: {a} vs {b}");
+    }
+    text[24..].fill(1.);
+    assert_eq!(run(&text)?, actual);
+    text[..12].fill(1.);
+    assert!(
+        run(&text)?
+            .iter()
+            .zip(actual)
+            .any(|(a, b)| (a - b).abs() > 1e-4)
+    );
+    let cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
+    for (name, value) in [
+        ("sample_width", json!(5)),
+        ("patch_size_t", json!(2)),
+        ("interpolation_scale_h", json!(0.)),
+        ("sample_frames", json!(usize::MAX)),
+    ] {
+        let mut bad = cfg.clone();
+        bad[name] = value;
+        write(&dir, "config.json", bad);
+        assert!(build().is_err(), "{name}");
+    }
     Ok(())
 }
