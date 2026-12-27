@@ -2735,6 +2735,7 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     let cpu = Arc::new(cpu);
     let host = HostTensorAllocator::new(cpu.clone())?;
     let old = head.pin()?;
+    assert!(old.host_standby().is_none());
     assert!(old.host_checkpoint(&host, 63).is_err());
     let cut = old.host_checkpoint(&host, 64)?;
     // With a single old pin, the last bank of the replacement plan is
@@ -2794,11 +2795,29 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     assert!(cut.take_over_fixed(&restored).is_err());
     let ticket = restored.reserve(result.state.version())?;
     let candidate = next.stage(ticket.base().get(), &[view(&fill(2.))], &mut [out(&mut y)])?;
-    assert_eq!(ticket.publish(candidate)?.epoch(), 4);
+    assert_eq!(
+        ticket
+            .publish(candidate.with_host_standby(&host, 64)?)?
+            .epoch(),
+        4
+    );
     assert_eq!(y, fill(30.));
     old.get().read(&mut [out(&mut a), out(&mut b)])?;
     assert_eq!((a, b), (fill(5.), fill(12.)));
-    drop(restored);
+    // A different caller can recover the published pair from the head,
+    // even without the original writer's receipt or another device read.
+    let standby = restored.pin()?.host_standby().unwrap();
+    let cpu_head = standby.take_over_fixed(&restored)?;
+    assert_eq!(restored.version(), Err(StateConflict::Revoked));
+    let resumed = invocation.run(cpu_head.reserve(standby.version())?, &[(input, &x)])?;
+    assert_eq!(resumed.state.version().epoch(), 5);
+    assert_eq!(
+        resumed.outputs[output]
+            .as_tensor()
+            .unwrap()
+            .try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(41.))
+    );
     drop(old);
     books.check(total);
 

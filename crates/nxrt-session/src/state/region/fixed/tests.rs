@@ -249,7 +249,7 @@ fn same_provider_and_shape_never_authorize_foreign_versions() {
 
 use crate::{
     HostTensorAllocator,
-    state::{BundleOwner, StateConflict, StateHandle, StateSlots},
+    state::{BundleOwner, StateConflict, StateHandle, WriteCancellation, WriteOutcome},
 };
 use nxrt_ep_api::{DevicePtr, DevicePtrMut};
 
@@ -360,6 +360,76 @@ fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Resul
         .get()
         .read(&mut [output(&mut x), output(&mut y)])?;
     assert_eq!((x, y), (right, left));
+    Ok(())
+}
+
+#[test]
+fn standby_and_device_share_one_publication_decision() -> Result<()> {
+    struct ReadOnce {
+        used: std::cell::Cell<bool>,
+        byte: u8,
+        cancel: Option<WriteCancellation>,
+    }
+    impl FeedbackSnapshot for ReadOnce {
+        fn read(&self, out: &mut [TensorMut]) -> EpResult<()> {
+            assert!(!self.used.replace(true), "read back twice");
+            nxrt_ep_api::tensor::host::write_dense_bytes(&mut out[0], &[self.byte; 16])?;
+            if let Some(cancel) = &self.cancel {
+                assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+            }
+            Ok(())
+        }
+    }
+    let host = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new().unwrap()))?;
+    let owner = BundleOwner::new();
+    let mut plan = bound(
+        &["a"],
+        &[FixedBundleBinding {
+            input: "a",
+            slot: "left",
+            owner: &owner,
+        }],
+    )?;
+    let candidate = |byte, cancel| {
+        plan.origin.version(Box::new(ReadOnce {
+            used: false.into(),
+            byte,
+            cancel,
+        }))
+    };
+    let head = StateHandle::new(candidate(1, None).with_host_standby(&host, 16)?);
+    let base = head.pin()?.host_standby().unwrap();
+    for limit in [15, 16] {
+        let write = head.reserve(base.version())?;
+        let receipt = write.receipt();
+        let attempt = || -> Result<()> {
+            let failed = plan.origin.version(Box::new(Snapshot(vec![])));
+            write.publish(failed.with_host_standby(&host, limit)?)?;
+            Ok(())
+        };
+        let err = attempt().unwrap_err();
+        let reason = if limit < 16 { "limit 15" } else { "read fault" };
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    }
+    let late = head.reserve(base.version())?;
+    let stale = candidate(2, Some(late.cancellation())).with_host_standby(&host, 16)?;
+    let write = head.reserve(base.version())?;
+    let ready = candidate(7, None)
+        .with_host_standby(&host, 16)?
+        .with_host_standby(&host, 16)?;
+    let committed = write.publish(ready)?;
+    assert_eq!(late.publish(stale), Err(StateConflict::Cancelled));
+    assert_eq!(committed.epoch(), 1);
+    assert!(base.take_over_fixed(&head).is_err());
+    let cut = head.pin()?.host_standby().unwrap();
+    assert_eq!(cut.version(), &committed);
+    let cpu = cut.take_over_fixed(&head)?;
+    let resumed = plan.take_over_host(&cpu, &cut, 16)?;
+    let mut data = [0; 4];
+    resumed.pin()?.get().read(&mut [output(&mut data)])?;
+    assert_eq!(data, [0x07070707; 4]);
+    assert!(resumed.pin()?.host_standby().is_none());
     Ok(())
 }
 

@@ -202,6 +202,30 @@ The final handoff rechecks the idle head after upload. Success retires
 the old handle, preserves pinned reads and keeps the same lineage and
 epoch. A failed upload or a competing commit cannot publish stale state.
 
+When losing the device immediately after a commit must be recoverable,
+prepare the Host copy **before** publishing. A later reader can retrieve
+it from the head even if the writer lost its reply.
+
+```rust,ignore
+let write = head.reserve(&head.version()?)?;
+let candidate = plan.submit(write.base().get(), &inputs)?.finish(&mut outputs)?;
+write.ensure_active()?;
+write.publish(candidate.with_host_standby(&host, limit)?)?;
+// Only now expose ordinary outputs. On device loss, inspect the current head.
+if let Some(copy) = head.pin()?.host_standby() {
+    let cpu_head = copy.take_over_fixed(&head)?;
+}
+```
+
+Readback failure drops the private candidate. Cancellation can still win
+at publication. A successful commit exposes both representations under
+one version. Only preparing the standby reads device memory. Retrieving it
+requires no device access and retains no device bank. Use the same builder
+on a seed to protect epoch zero. Each new step or upload starts device-only,
+so opt in at every required recovery point and budget live copies across
+pins. This protects in-process handoff only. An older cut cannot take over
+a newer head.
+
 ### Returning model predictions with state
 
 A classifier can accumulate observations in a bundle and return scores,

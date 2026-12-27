@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     HostTensorAllocator, Tensor,
-    state::{BundleOwner, SharedStateInput, StateHandle, StateSlots, VersionPin},
+    state::{BundleOwner, SharedStateInput, StateHandle, VersionPin},
 };
 use nxrt_ep_api::{DevicePtr, DevicePtrMut};
 use nxrt_ir::{DataType, as_static_shape, checked_expected_bytes, compute_contiguous_strides};
@@ -164,16 +164,19 @@ impl Origin {
     }
 }
 
-impl VersionPin<FixedBundleVersion> {
-    /// Export an independent Host cut, without moving or reserving a writer.
-    /// The limit covers the complete logical payload, excluding allocator
-    /// padding and any provider-private scratch.
-    pub fn host_checkpoint(
-        &self,
-        host: &HostTensorAllocator,
-        limit: usize,
-    ) -> Result<VersionPin<StateSlots>> {
-        let layout = self.get().origin.transfer(limit)?;
+impl FixedBundleVersion {
+    /// Prepare a complete Host replica before installing a seed or publishing a
+    /// candidate. The limit covers logical field bytes. A later step starts
+    /// device-only again. Reapplying this to the same value reuses the copy.
+    pub fn with_host_standby(mut self, host: &HostTensorAllocator, limit: usize) -> Result<Self> {
+        let layout = self.origin.transfer(limit)?;
+        if self.standby.is_none() {
+            self.standby = Some(Arc::new(self.read_slots(host, layout)?));
+        }
+        Ok(self)
+    }
+
+    fn read_slots(&self, host: &HostTensorAllocator, layout: &Slots) -> Result<StateSlots> {
         let mut tensors = layout
             .fields
             .iter()
@@ -184,7 +187,7 @@ impl VersionPin<FixedBundleVersion> {
             .zip(&layout.fields)
             .map(|(t, f)| f.destination(t))
             .collect::<Result<Vec<_>>>()?;
-        self.get().read(&mut outputs)?;
+        self.read(&mut outputs)?;
         drop(outputs);
         let mut tensors = tensors.into_iter();
         let mut values = Vec::with_capacity(layout.slots.len());
@@ -198,7 +201,30 @@ impl VersionPin<FixedBundleVersion> {
                 .collect();
             values.push((slot.name.as_str(), slot.binding.initial_fields(named)?));
         }
-        Ok(self.verified_replica(StateSlots::new(&values)?))
+        StateSlots::new(&values)
+    }
+}
+
+impl VersionPin<FixedBundleVersion> {
+    /// Pin this version's prepared Host replica without touching the provider.
+    /// The returned pin retains no device bank.
+    pub fn host_standby(&self) -> Option<VersionPin<StateSlots>> {
+        self.get()
+            .standby
+            .as_ref()
+            .map(|copy| self.verified_replica(copy.clone()))
+    }
+
+    /// Export a fresh Host cut, without moving or reserving a writer.
+    /// The limit covers the complete logical payload, excluding allocator
+    /// padding and any provider-private scratch.
+    pub fn host_checkpoint(
+        &self,
+        host: &HostTensorAllocator,
+        limit: usize,
+    ) -> Result<VersionPin<StateSlots>> {
+        let layout = self.get().origin.transfer(limit)?;
+        Ok(self.verified_replica(self.get().read_slots(host, layout)?))
     }
 }
 

@@ -2,6 +2,7 @@
 //! identity check. Only the provider understands the state representation.
 mod checkpoint;
 use super::*;
+use crate::state::StateSlots;
 pub use checkpoint::FixedBundleBinding;
 use nxrt_ep_api::{
     EpError, TensorMut, TensorView,
@@ -34,6 +35,7 @@ impl Origin {
         FixedBundleVersion {
             origin: self.clone(),
             value,
+            standby: None,
         }
     }
 }
@@ -43,6 +45,7 @@ impl Origin {
 pub struct FixedBundleVersion {
     origin: Arc<Origin>,
     value: Box<dyn FeedbackSnapshot>,
+    standby: Option<Arc<StateSlots>>,
 }
 
 impl FixedBundleVersion {
