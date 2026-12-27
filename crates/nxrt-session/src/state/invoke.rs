@@ -3,7 +3,7 @@
 use super::{
     Binding, DataType, Graph, InferenceSession, Result, StateProgram, Tensor, WeightStore, rejected,
 };
-use crate::SessionResources;
+use crate::{SessionOutput, SessionResources};
 use nxrt_ir::{
     Shape, ValueId,
     state::{
@@ -17,6 +17,8 @@ use std::{
     sync::Arc,
 };
 
+mod collection;
+pub use collection::CollectionType;
 mod bundle;
 use bundle::BundleBinding;
 pub use bundle::BundleOwner;
@@ -47,6 +49,8 @@ pub enum StateRequirements {
 
 #[derive(Debug)]
 pub enum InvocationType {
+    /// Ordinary ONNX collection output, never a feedback field.
+    Collection(CollectionType),
     Tensor {
         dtype: DataType,
         shape: Option<Shape>,
@@ -70,14 +74,22 @@ pub struct InvocationPort {
 
 #[derive(Default)]
 pub struct InvocationOutputs {
-    tensors: HashMap<String, Tensor>,
+    outputs: HashMap<String, SessionOutput>,
     states: HashMap<String, StateValue>,
 }
 impl InvocationOutputs {
     pub fn tensor(&self, name: &str) -> Result<&Tensor> {
-        self.tensors.get(name).ok_or_else(|| {
+        self.output(name)?.as_tensor().ok_or_else(|| {
             rejected(format!(
-                "no tensor output {name:?}, check outputs() for its name and type"
+                "output {name:?} is a collection, use output() to read it"
+            ))
+        })
+    }
+    /// Ordinary graph result, independent of any state successor.
+    pub fn output(&self, name: &str) -> Result<&SessionOutput> {
+        self.outputs.get(name).ok_or_else(|| {
+            rejected(format!(
+                "no ordinary output {name:?}, check outputs() for its name and type"
             ))
         })
     }
@@ -88,8 +100,8 @@ impl InvocationOutputs {
             ))
         })
     }
-    pub fn into_parts(self) -> (HashMap<String, Tensor>, HashMap<String, StateValue>) {
-        (self.tensors, self.states)
+    pub fn into_parts(self) -> (HashMap<String, SessionOutput>, HashMap<String, StateValue>) {
+        (self.outputs, self.states)
     }
 }
 

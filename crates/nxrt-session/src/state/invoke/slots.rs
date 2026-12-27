@@ -59,13 +59,13 @@ pub struct BoundInvocation {
 
 /// The exact version used by a reader or committed by a writer.
 pub struct SlotResults {
-    pub outputs: HashMap<String, Tensor>,
+    pub outputs: HashMap<String, SessionOutput>,
     pub state: VersionPin<StateSlots>,
 }
 
 struct Candidate {
     state: StateSlots,
-    outputs: HashMap<String, Tensor>,
+    outputs: HashMap<String, SessionOutput>,
 }
 
 /// Owned synchronous results stay private through cancellation and commit.
@@ -78,7 +78,7 @@ pub struct PendingInvocation {
 impl PendingInvocation {
     /// Provisional outputs for the decision maker. Drop to abort. Only
     /// publish() returns results that may be delivered to consumers.
-    pub fn inspect(&self) -> Result<&HashMap<String, Tensor>> {
+    pub fn inspect(&self) -> Result<&HashMap<String, SessionOutput>> {
         self.ticket.ensure_active()?;
         Ok(&self.point.outputs)
     }
@@ -237,7 +237,7 @@ impl BoundInvocation {
         }
         let result = self.evaluate(base.get(), tensors)?;
         Ok(SlotResults {
-            outputs: result.tensors,
+            outputs: result.outputs,
             state: base.clone(),
         })
     }
@@ -263,7 +263,7 @@ impl BoundInvocation {
         self.replace(&mut state, &mut result);
         let point = Candidate {
             state,
-            outputs: result.tensors,
+            outputs: result.outputs,
         };
         Ok(PendingInvocation { ticket, point })
     }
@@ -292,12 +292,12 @@ impl BoundInvocation {
         &mut self,
         frame: &mut Arc<StateSlots>,
         tensors: &[(&str, &Tensor)],
-    ) -> Result<HashMap<String, Tensor>> {
+    ) -> Result<HashMap<String, SessionOutput>> {
         let mut result = self.evaluate(frame, tensors)?;
         if !self.is_read_only() {
             self.replace(Arc::make_mut(frame), &mut result);
         }
-        Ok(result.tensors)
+        Ok(result.outputs)
     }
 
     fn replace(&self, candidate: &mut StateSlots, result: &mut InvocationOutputs) {

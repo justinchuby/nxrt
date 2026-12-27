@@ -214,7 +214,10 @@ fn mixed_successors_cross_sessions_and_publish_together() -> anyhow::Result<()> 
         assert_eq!(head.version()?, *base.version());
         let committed = bound.run(reserve()?, &feeds)?;
         close(
-            &committed.outputs["state_field_0"].to_vec_f32(),
+            &committed.outputs["state_field_0"]
+                .as_tensor()
+                .unwrap()
+                .to_vec_f32(),
             second([3., 4.]),
         );
         if paged {

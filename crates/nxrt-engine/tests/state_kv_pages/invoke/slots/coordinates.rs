@@ -134,7 +134,10 @@ fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result
         assert!(prefill.run(wrong.reserve(&bad)?, &feeds).is_err());
         assert_eq!(wrong.version()?, bad);
         let base = prefill.run(head.reserve(&head.version()?)?, &feeds)?;
-        assert_eq!(base.outputs["y"].to_vec_f32(), [2., 0., 3., 0.]);
+        assert_eq!(
+            base.outputs["y"].as_tensor().unwrap().to_vec_f32(),
+            [2., 0., 3., 0.]
+        );
         assert_eq!(base.outputs.len(), 1);
         assert_eq!(prefill.session().has_tensor_projection(), !paged);
         drop(prefill);
@@ -147,7 +150,10 @@ fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result
         let a = [("k", &q), ("q", &q), ("v", &v), ("ids", &high)];
         let b = [("k", &q), ("q", &q), ("v", &v), ("ids", &low)];
         let pending = decode.stage(head.reserve(base.state.version())?, &a)?;
-        assert_eq!(pending.inspect()?["y"].to_vec_f32(), [3., 0.]);
+        assert_eq!(
+            pending.inspect()?["y"].as_tensor().unwrap().to_vec_f32(),
+            [3., 0.]
+        );
         drop(pending);
         assert_eq!(head.version()?, *base.state.version());
         // Both histories must recover the same invocation, including when
@@ -163,7 +169,10 @@ fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result
         );
         let left = chain.publish(first)?;
         let right = decode.run(branch.reserve(&branch.version()?)?, &a)?;
-        assert_eq!(left.outputs["y"].to_vec_f32(), [5., 0.]);
+        assert_eq!(
+            left.outputs["y"].as_tensor().unwrap().to_vec_f32(),
+            [5., 0.]
+        );
         for (state, want) in [
             (&left.state, &[3, 1, 0][..]),
             (&right.state, &[3, 1, 8][..]),
@@ -178,13 +187,13 @@ fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result
         let follow = [("k", &q), ("q", &q), ("v", &v), ("ids", &middle)];
         let x = decode.run(head.reserve(left.state.version())?, &follow)?;
         let y = decode.run(branch.reserve(right.state.version())?, &follow)?;
-        assert!((x.outputs["y"].to_vec_f32()[0] - 13. / 3.).abs() < 1e-5);
-        assert_eq!(y.outputs["y"].to_vec_f32(), [4., 0.]);
+        assert!((x.outputs["y"].as_tensor().unwrap().to_vec_f32()[0] - 13. / 3.).abs() < 1e-5);
+        assert_eq!(y.outputs["y"].as_tensor().unwrap().to_vec_f32(), [4., 0.]);
         head.reserve(x.state.version())?.restore(&base.state)?;
         let retry = decode.run(head.reserve(&head.version()?)?, &a)?;
         assert_eq!(
-            retry.outputs["y"].to_vec_f32(),
-            right.outputs["y"].to_vec_f32()
+            retry.outputs["y"].as_tensor().unwrap().to_vec_f32(),
+            right.outputs["y"].as_tensor().unwrap().to_vec_f32()
         );
         assert_eq!(decode.session().has_tensor_projection(), !paged);
     }

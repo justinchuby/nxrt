@@ -131,7 +131,16 @@ impl Inventory {
                 .or_else(|| inherited.get(node.domain()).copied());
             let outcome = opset.ok_or_else(|| EpError::KernelFailed(format!(
                 "semantic node '{}' ({}::{}) has no imported opset; declare its model domain before capturing state", node.name, node.domain(), node.op_type)))
-                .and_then(|opset| provider.create_node_run_state(node, opset));
+                .and_then(|opset| {
+                    // Containers are executed directly, even in a mixed plan.
+                    // Their values belong to this call. No provider kernel
+                    // exists to own or restore state between invocations.
+                    if nxrt_ep_api::capability::is_container_op(&node.op_type, node.domain()) {
+                        Ok(None)
+                    } else {
+                        provider.create_node_run_state(node, opset)
+                    }
+                });
             match outcome {
                 Ok(Some(state)) => {
                     states.insert(id, Arc::from(state));

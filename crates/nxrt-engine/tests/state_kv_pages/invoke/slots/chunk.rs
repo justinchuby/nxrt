@@ -51,7 +51,7 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
             let proposal =
                 bound.stage_kv_chunk(branch.reserve(&base)?, &[("k", &k), ("q", &q), ("v", &v)])?;
             assert_eq!(proposal.rows().get(), 4);
-            let observed = proposal.inspect()?["y"].to_vec_f32();
+            let observed = proposal.inspect()?["y"].as_tensor().unwrap().to_vec_f32();
             assert_eq!(branch.version()?, base);
             if accepted == 0 {
                 drop(proposal);
@@ -74,7 +74,10 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
             // The unmasked verifier read every row, including the rejected
             // suffix. Even its first query is invalid as committed output.
             if accepted < 4 {
-                assert!((observed[0] - exact.outputs["y"].to_vec_f32()[0]).abs() > 0.1);
+                assert!(
+                    (observed[0] - exact.outputs["y"].as_tensor().unwrap().to_vec_f32()[0]).abs()
+                        > 0.1
+                );
             }
             let check = |a: &StateSlots, b: &StateSlots| -> anyhow::Result<()> {
                 for (actual, want) in a
@@ -95,9 +98,11 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
             check(actual.state.get(), expected.state.get())?;
             check(cut.get(), exact.state.get())?;
             for (x, y) in actual.outputs["y"]
+                .as_tensor()
+                .unwrap()
                 .to_vec_f32()
                 .into_iter()
-                .zip(expected.outputs["y"].to_vec_f32())
+                .zip(expected.outputs["y"].as_tensor().unwrap().to_vec_f32())
             {
                 assert!((x - y).abs() < 2e-5, "{x} vs {y}");
             }
@@ -208,7 +213,10 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
     for (component, mean) in [("inspect", 2.), ("other", 6.)] {
         assert_eq!(
-            p.run(component, &state, &[("query", &q)])?["result"].to_vec_f32(),
+            p.run(component, &state, &[("query", &q)])?["result"]
+                .as_tensor()
+                .unwrap()
+                .to_vec_f32(),
             [mean; 4]
         );
     }

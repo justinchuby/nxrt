@@ -179,21 +179,41 @@ fn require_scope(g: &Graph) -> Result<(), String> {
     if !g.subgraphs().is_empty() {
         return Err("tensor recognition requires a flat graph".into());
     }
+    // Structural tensor recognition assumes only standard tensor operators.
+    if g.opset_import(crate::ml_maps::DOMAIN).is_some() {
+        return Err("tensor recognition requires the default tensor domain".into());
+    }
     require_revisions(g)
 }
 
 fn require_revisions(g: &Graph) -> Result<(), String> {
     if g.opset_import("") != Some(29)
-        || g.opset_imports()
-            .keys()
-            .any(|d| !d.is_empty() && d != DOMAIN)
-        || g.nodes()
-            .values()
-            .any(|n| !n.is_default_domain() && n.domain() != DOMAIN)
         || !g.model_functions.is_empty()
         || g.conflicting_opset().is_some()
     {
         return Err("expected a graph with default opset 29, no local functions and consistent node revisions".into());
+    }
+    // Native graphs may compose standard ONNX-ML operations with the
+    // tensor projection. Their operators cannot consume opaque values.
+    for (domain, &version) in g.opset_imports() {
+        match domain.as_str() {
+            "" | DOMAIN => {}
+            crate::ml_maps::DOMAIN if (1..=5).contains(&version) => {}
+            _ => {
+                return Err(format!(
+                    "unsupported import {domain:?} opset {version}, use standard opset 29, ai.onnx.ml 1 through 5 and {DOMAIN} opset {VERSION}"
+                ));
+            }
+        }
+    }
+    for (id, n) in g.nodes().iter() {
+        if g.opset_import(n.domain()).is_none() {
+            return Err(format!(
+                "node {id:?} {} requires an opset import for {:?}",
+                n.op_type,
+                n.domain()
+            ));
+        }
     }
     g.validate()
         .map_err(|e| format!("invalid source graph {e:?}"))

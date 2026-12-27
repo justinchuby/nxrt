@@ -6,7 +6,7 @@ mod workflow;
 use anyhow::{Context, Result, ensure};
 use nxrt_metadata::{BranchAccess, SlotInitializer, WorkflowView};
 use nxrt_session::{
-    Tensor,
+    SessionOutput, Tensor,
     state::{
         BoundInvocation, InvocationSession, InvocationType, PendingKvChunk, SharedStateInput,
         SlotBinding, SlotTrajectory, StateHandle, StateSlots, StateValue, StateVersion, VersionPin,
@@ -141,7 +141,7 @@ impl ManagedKvChunk {
         self.staged.cancellation()
     }
 
-    pub fn inspect(&self) -> Result<&HashMap<String, Tensor>> {
+    pub fn inspect(&self) -> Result<&HashMap<String, SessionOutput>> {
         Ok(self.staged.inspect()?)
     }
 
@@ -189,13 +189,16 @@ impl ManagedTrajectory {
     }
 
     /// Borrow provisional decision inputs. Do not stream these to consumers.
-    pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, Tensor>> {
+    pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, SessionOutput>> {
         Ok(self.staged.inspect(step)?)
     }
 
     /// The returned pin identifies exactly the outcome that was published,
     /// even if another writer advances the same head immediately afterwards.
-    pub fn publish(self, step: NonZeroUsize) -> Result<(ManagedSnapshot, HashMap<String, Tensor>)> {
+    pub fn publish(
+        self,
+        step: NonZeroUsize,
+    ) -> Result<(ManagedSnapshot, HashMap<String, SessionOutput>)> {
         let result = self.staged.publish(step)?;
         Ok((
             ManagedSnapshot {
@@ -440,7 +443,7 @@ impl ManagedComponents {
         component: &str,
         state: &ManagedState,
         tensors: &[(&str, &Tensor)],
-    ) -> Result<HashMap<String, Tensor>> {
+    ) -> Result<HashMap<String, SessionOutput>> {
         let invocation = self.invocation(component, &state.policy)?;
         let base = state.head.pin()?;
         let result = if invocation.is_read_only() {

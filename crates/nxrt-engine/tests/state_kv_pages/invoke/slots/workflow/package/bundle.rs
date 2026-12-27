@@ -208,7 +208,13 @@ fn mixed_trajectory_retains_fixed_versions_at_whole_calls() -> anyhow::Result<()
         attempt.recovery(2.try_into()?, "carry")?,
         SlotRecovery::Retained
     );
-    assert_eq!(attempt.inspect(3.try_into()?)?["score"].to_vec_f32(), [8.]);
+    assert_eq!(
+        attempt.inspect(3.try_into()?)?["score"]
+            .as_tensor()
+            .unwrap()
+            .to_vec_f32(),
+        [8.]
+    );
     let cut = attempt.publish(2.try_into()?)?;
     let state = cut.state.get();
     verify(state.get("carry")?.export_fields()?, 5., 3., 1);

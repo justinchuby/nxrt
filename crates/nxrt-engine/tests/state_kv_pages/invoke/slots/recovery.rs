@@ -36,7 +36,10 @@ fn row(x: f32) -> anyhow::Result<Tensor> {
 fn read(components: &mut ManagedComponents, state: &ManagedState) -> anyhow::Result<[Vec<f32>; 2]> {
     let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
     let mut one = |name| -> anyhow::Result<_> {
-        Ok(components.run(name, state, &[("query", &q)])?["result"].to_vec_f32())
+        Ok(components.run(name, state, &[("query", &q)])?["result"]
+            .as_tensor()
+            .unwrap()
+            .to_vec_f32())
     };
     Ok([one("inspect")?, one("inspect_aux")?])
 }
@@ -76,8 +79,17 @@ fn every_retained_boundary_matches_serial_on_rows_and_tensor_lowering() -> anyho
                 };
                 assert_eq!(next.steps().get(), i);
                 if i <= accepted {
-                    let y = components.run(name, &serial, feeds)?[output].to_vec_f32();
-                    assert_eq!(next.inspect(next.steps())?[output].to_vec_f32(), y);
+                    let y = components.run(name, &serial, feeds)?[output]
+                        .as_tensor()
+                        .unwrap()
+                        .to_vec_f32();
+                    assert_eq!(
+                        next.inspect(next.steps())?[output]
+                            .as_tensor()
+                            .unwrap()
+                            .to_vec_f32(),
+                        y
+                    );
                     expected = Some((output, y));
                 }
                 attempt = Some(next);
@@ -108,7 +120,7 @@ fn every_retained_boundary_matches_serial_on_rows_and_tensor_lowering() -> anyho
             assert!(attempt.recovery(1.try_into()?, "missing").is_err());
             if let Some((name, y)) = expected {
                 let (published, outputs) = attempt.publish(accepted.try_into()?)?;
-                assert_eq!(outputs[name].to_vec_f32(), y);
+                assert_eq!(outputs[name].as_tensor().unwrap().to_vec_f32(), y);
                 assert_eq!(published.version(), &state.version()?);
                 assert_eq!(published.version().epoch(), 1);
                 assert_eq!(

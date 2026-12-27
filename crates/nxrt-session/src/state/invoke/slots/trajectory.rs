@@ -50,7 +50,7 @@ fn resolve<'a>(
 }
 
 /// Exact post-invocation outcomes under one reservation. Only displaced
-/// slots need records. The output tensors remain private until publication.
+/// slots need records. The outputs remain private until publication.
 #[must_use = "publish one retained boundary or drop to abort"]
 pub struct SlotTrajectory {
     ticket: WriteTicket<StateSlots>,
@@ -58,7 +58,7 @@ pub struct SlotTrajectory {
     tip: StateSlots,
     // Resolve participants in stable slot order, independent of graph traversal.
     changes: BTreeMap<Arc<str>, Vec<Change>>,
-    outputs: Vec<HashMap<String, Tensor>>,
+    outputs: Vec<HashMap<String, SessionOutput>>,
     pins: usize,
     max_pins: usize,
 }
@@ -119,7 +119,7 @@ impl SlotTrajectory {
     }
 
     /// Provisional outputs for the decision maker only.
-    pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, Tensor>> {
+    pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, SessionOutput>> {
         Ok(&self.outputs[self.index(step)?])
     }
 
@@ -180,7 +180,7 @@ impl SlotTrajectory {
             changes.push(Change { through, before });
         }
         next.replace(&mut self.tip, &mut result);
-        self.outputs.push(result.tensors);
+        self.outputs.push(result.outputs);
         Ok(self)
     }
 

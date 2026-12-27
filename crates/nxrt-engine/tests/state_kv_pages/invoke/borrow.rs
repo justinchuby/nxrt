@@ -226,9 +226,18 @@ fn immutable_bank_survives_a_private_append_and_rollback() -> anyhow::Result<()>
         assert_eq!(counts.reads(), reads);
         let pending = run(&mask)?;
         let outputs = pending.inspect()?;
-        assert_eq!(outputs["old"].to_vec_f32(), [2., 4., 2., 4.]);
-        assert_eq!(outputs["new"].to_vec_f32(), [4., 7., 4., 7.]);
-        assert_eq!(outputs["cross"].to_vec_f32(), [2., 3., 4., 2., 3., 4.]);
+        assert_eq!(
+            outputs["old"].as_tensor().unwrap().to_vec_f32(),
+            [2., 4., 2., 4.]
+        );
+        assert_eq!(
+            outputs["new"].as_tensor().unwrap().to_vec_f32(),
+            [4., 7., 4., 7.]
+        );
+        assert_eq!(
+            outputs["cross"].as_tensor().unwrap().to_vec_f32(),
+            [2., 3., 4., 2., 3., 4.]
+        );
         drop(pending);
         assert_eq!(branch.version()?, version);
         assert_eq!(counts.calls(), (i, e, a + 1));

@@ -126,7 +126,7 @@ impl PendingKvChunk {
     }
 
     /// Whole-chunk decision inputs only. Even an early query can see rejected rows.
-    pub fn inspect(&self) -> Result<&HashMap<String, Tensor>> {
+    pub fn inspect(&self) -> Result<&HashMap<String, SessionOutput>> {
         self.pending.inspect()
     }
 
