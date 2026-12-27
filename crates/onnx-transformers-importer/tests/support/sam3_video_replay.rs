@@ -18,15 +18,10 @@ use nxrt_session::{
 };
 use onnx_transformers_importer::{
     ImportedSam3TrackerVideoComponents, ImportedSam3TrackerVideoExternalMaskComponents,
-    Sam3VideoAssociationTrack, Sam3VideoFrame, Sam3VideoFrameState,
-    import_sam3_image_head_checkpoint, import_sam3_prompt_checkpoint,
-    import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_checkpoint,
-    import_sam3_tracker_video_external_mask_components, import_sam3_video_detection_filter,
-    import_sam3_video_detector_vision_checkpoint, import_sam3_video_frame_planner,
+    ImportedSam3VideoParent, Sam3VideoAssociationTrack, Sam3VideoFrame, Sam3VideoFrameState,
+    import_sam3_tracker_video_external_mask_components, import_sam3_video_parent,
 };
-use onnx_transformers_importer::{
-    Sam3VideoFramePlan, finish_sam3_video_results, import_sam3_video_frame_program,
-};
+use onnx_transformers_importer::{Sam3VideoFramePlan, finish_sam3_video_results};
 use std::{borrow::Cow, collections::BTreeMap, num::NonZeroUsize};
 
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
@@ -243,9 +238,25 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         .to_string(),
     )
     .unwrap();
-    let program = import_sam3_video_frame_program(&path, options).unwrap();
+    let ImportedSam3VideoParent {
+        frame_program: program,
+        prompt,
+        detector_vision,
+        detector_head: detector,
+        detection_filter: filter,
+        tracker,
+        external_mask: composed_external,
+        planner: policy,
+    } = import_sam3_video_parent(
+        &path,
+        admission.clone(),
+        NonZeroUsize::new(3).unwrap(),
+        Sam3TrackerSparsePrompts::Points,
+        false,
+        options,
+    )
+    .unwrap_or_else(|error| panic!("{error:#}"));
     let preprocessor = ImagePreprocessor::from_input_and_program(&[1, 3, 4, 4], &program).unwrap();
-    let policy = import_sam3_video_frame_planner(&path, options).unwrap();
     let projection = policy
         .build_output_mask_projection(options.graph_limits)
         .unwrap();
@@ -291,12 +302,8 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 bytes,
             ))
         };
-    let filter = import_sam3_video_detection_filter(&path, options).unwrap();
-    let detector = import_sam3_image_head_checkpoint(&path, admission.clone(), options).unwrap();
     let skip_levels = detector.skip_levels;
     let detector = FrameDetector::new(session(detector.graph, detector.weights, "none")).unwrap();
-    let detector_vision =
-        import_sam3_video_detector_vision_checkpoint(&path, admission.clone(), options).unwrap();
     assert!(
         detector_vision
             .weights
@@ -315,7 +322,6 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         skip_levels,
     )
     .unwrap();
-    let prompt = import_sam3_prompt_checkpoint(&path, admission.clone(), options).unwrap();
     let mut prompt_encoder = FramePromptEncoder::new(
         session(prompt.graph, prompt.weights, "none"),
         "pooler_output",
@@ -343,15 +349,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         writer,
         selector,
         ..
-    } = import_sam3_tracker_video_components(
-        &path,
-        admission.clone(),
-        3.try_into().unwrap(),
-        Sam3TrackerSparsePrompts::Points,
-        false,
-        options,
-    )
-    .unwrap_or_else(|e| panic!("{e:#}"));
+    } = tracker;
     assert!(
         parent_vision
             .weights
@@ -370,9 +368,6 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         pointer_gate: gate,
     } = import_sam3_tracker_video_external_mask_components(&path, admission.clone(), options)
         .unwrap_or_else(|e| panic!("{e:#}"));
-    let composed_external =
-        import_sam3_tracker_video_external_mask_checkpoint(&path, admission.clone(), options)
-            .unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(writer.graph.inputs().len(), 5);
     assert_eq!(writer.graph.outputs().len(), 1);
     let mut invalid = config;
