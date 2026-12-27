@@ -185,18 +185,108 @@ impl Prefix {
     }
 }
 
+// A causal exclusion can move into Attention only if the other factor
+// remains an equivalent score operand by itself. In particular a final
+// axis of one broadcasts in And/Where but may be a short Attention mask.
+fn check_operand(graph: &Graph, id: NodeId, mask: ValueId, capacity: usize) -> Result<(), String> {
+    let value = graph.value(mask);
+    if !matches!(
+        value.tensor_dtype(),
+        Some(DataType::Bool | DataType::Float32)
+    ) || !value.tensor_shape().is_some_and(|shape| {
+        shape.is_empty() || (shape.len() <= 4 && shape.last() == Some(&Dim::Static(capacity)))
+    }) {
+        return Err(format!(
+            "fixed Attention {id:?} needs a Boolean mask or FP32 bias, scalar or with one to four axes ending in capacity {capacity} at {mask:?}. Use full reads for other broadcasts"
+        ));
+    }
+    Ok(())
+}
+
+// Peel Where(keep, 0, -inf) as Boolean visibility. A nonzero bias
+// instead occupies the one remaining score input. Only remove bypassed
+// nodes after all readers have been checked and rewired.
+#[derive(Default)]
+struct Compositions {
+    selections: std::collections::BTreeSet<ValueId>,
+    intersections: std::collections::BTreeSet<ValueId>,
+}
+
+impl Compositions {
+    fn factors(
+        &mut self,
+        graph: &Graph,
+        mask: ValueId,
+    ) -> Result<(ValueId, Option<ValueId>), String> {
+        let mut keep = mask;
+        if graph.value(mask).tensor_dtype() == Some(DataType::Float32) {
+            let Some((visible, bias)) = super::projection::restricted(graph, mask)
+                .filter(|&(_, b)| graph.value(b).tensor_dtype() == Some(DataType::Float32))
+            else {
+                return Err(format!(
+                    "fixed Attention bias {mask:?} must use Where(visibility, bias, -infinity) with an immutable FP32 scalar exclusion. Keep full reads for finite or dynamic fills"
+                ));
+            };
+            self.selections.insert(mask);
+            if !super::projection::is_zero(graph, bias) {
+                return Ok((visible, Some(bias)));
+            }
+            keep = visible;
+        }
+        if let Some((comparison, operand)) = intersection(graph, keep) {
+            self.intersections.insert(keep);
+            return Ok((comparison, Some(operand)));
+        }
+        Ok((keep, None))
+    }
+}
+
+fn intersection(graph: &Graph, mask: ValueId) -> Option<(ValueId, ValueId)> {
+    let and = graph.node(graph.value(mask).producer()?);
+    if and.op_type != "And" {
+        return None;
+    }
+    let [Some(a), Some(b)] = and.inputs() else {
+        return None;
+    };
+    if !super::standard_output(and, mask)
+        || !and.attributes.is_empty()
+        || graph.value(mask).tensor_dtype() != Some(DataType::Bool)
+    {
+        return None;
+    }
+    [(*a, *b), (*b, *a)].into_iter().find(|&(keep, operand)| {
+        graph.value(operand).tensor_dtype() == Some(DataType::Bool)
+            && producer(graph, keep, "LessOrEqual")
+                .and_then(|cmp| input(cmp, 1))
+                .and_then(|rhs| position_rows(graph, rhs))
+                .is_ok()
+    })
+}
+
 // Under the contiguous-write contract, row i of a U-row query sees
 // slots through end - U + i. The equivalence needs one position per
 // query. Broadcasting one position over many queries is different, as
 // is shifting the anchor of a pre-existing Attention window.
-fn can_use_lengths(graph: &Graph, node: &Node, positions: ValueId) -> bool {
+fn can_use_lengths(
+    graph: &Graph,
+    node: &Node,
+    positions: ValueId,
+    residual: Option<ValueId>,
+) -> bool {
     graph.effective_opset(node).is_some_and(|v| v >= 24)
         && node.attr("left_window_size").is_none()
         && node.attr("right_window_size").is_none()
         && matches!(
             (node.inputs()[0].and_then(|q| graph.value(q).tensor_shape()).map(Vec::as_slice),
              graph.value(positions).tensor_shape().map(Vec::as_slice)),
-            (Some([Dim::Static(1), _, queries, _]), Some([Dim::Static(1), tokens])) if queries == tokens
+            (Some([Dim::Static(1), _, queries, _]), Some([Dim::Static(1), tokens]))
+                if queries == tokens && residual.is_none_or(|operand| {
+                    // Do not erase a runtime broadcast check between an
+                    // independent row dimension and the causal comparison.
+                    !matches!(graph.value(operand).shape(), [.., rows, _]
+                        if *rows != Dim::Static(1) && rows != tokens)
+                })
         )
 }
 
@@ -253,47 +343,39 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
         .into_values()
         .flatten()
         .collect();
-    let private_to = |id, readers| {
+    let private_to = |graph: &Graph, id, readers| {
         !graph.value(id).is_graph_output()
             && !captured.contains(&id)
             && graph.num_uses(id) == readers
     };
     enum Scores {
         Operand,
-        Implicit,
+        Implicit(Option<ValueId>),
         Comparison,
     }
     let mut verified = Vec::new();
     let mut controls = std::collections::BTreeMap::new();
+    let mut compositions = Compositions::default();
     let mut shared = None;
     let mut length = None;
     for id in attention {
         let node = graph.node(id);
-        let prefix = match (node.inputs(), node.attr("is_causal")) {
+        let (prefix, residual) = match (node.inputs(), node.attr("is_causal")) {
             (
                 [Some(_), Some(_), Some(_), operand, None, None, Some(end)],
                 Some(Attribute::Int(1)),
             ) => {
-                // Lengths prove the frontier. A scalar has no key axis to
-                // slice. All other operands must index the same bank.
                 if let Some(mask) = operand {
-                    let value = graph.value(*mask);
-                    if !matches!(
-                        value.tensor_dtype(),
-                        Some(DataType::Bool | DataType::Float32)
-                    ) || !value.tensor_shape().is_some_and(|shape| {
-                        shape.is_empty()
-                            || (shape.len() <= 4 && shape.last() == Some(&Dim::Static(capacity)))
-                    }) {
-                        return Err(format!(
-                            "fixed Attention {id:?} needs a Boolean mask or FP32 bias, scalar or with one to four axes ending in capacity {capacity} at {mask:?}. Use full reads for other broadcasts"
-                        ));
-                    }
+                    check_operand(graph, id, *mask, capacity)?;
                 }
-                Prefix::Lengths(*end)
+                (Prefix::Lengths(*end), None)
             }
             ([Some(_), Some(_), Some(_), Some(mask)], None | Some(Attribute::Int(0))) => {
-                Prefix::Mask(*mask)
+                let (comparison, operand) = compositions.factors(graph, *mask)?;
+                if let Some(value) = operand {
+                    check_operand(graph, id, value, capacity)?;
+                }
+                (Prefix::Mask(comparison), operand)
             }
             _ => {
                 return Err(format!(
@@ -308,11 +390,9 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
         }
         // The identity that matters is the write sequence. Different
         // layers can build their own comparisons or compute its length.
-        let readers = controls.entry(prefix).or_insert(0);
-        *readers += 1;
-        let positions = match shared {
-            Some(previous) if *readers > 1 => previous,
-            _ => {
+        let (positions, readers) = match controls.entry(prefix) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
                 let source = prefix.positions(graph, capacity)?;
                 let previous = *shared.get_or_insert(source);
                 if previous != source {
@@ -320,9 +400,10 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
                         "fixed Attention {id:?} derives its prefix from {source:?}, expected {previous:?}. Use the same position tensor for all fixed reads and writes"
                     ));
                 }
-                source
+                e.insert((source, 0))
             }
         };
+        let positions = *positions;
         let verify_read = |slot| {
             let output = input(node, slot)?;
             let cast = producer(graph, output, "Cast").ok();
@@ -342,8 +423,9 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
                 || !matches!(graph.value(present).tensor_shape().map(Vec::as_slice), Some([Dim::Static(1), _, Dim::Static(n), _]) if *n == capacity)
                 || graph.value(output).tensor_dtype() != Some(DataType::Float32)
                 || graph.value(output).tensor_shape() != graph.value(present).tensor_shape()
-                || cast
-                    .is_some_and(|n| !super::standard_output(n, output) || !private_to(output, 1))
+                || cast.is_some_and(|n| {
+                    !super::standard_output(n, output) || !private_to(graph, output, 1)
+                })
             {
                 return Err(format!(
                     "logical prefix requires fixed BNSH K/V, exclusive casts and shared linear write positions at {id:?} input {slot}"
@@ -356,8 +438,15 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
                 length.get_or_insert(end);
                 Scores::Operand
             }
-            Prefix::Mask(_) if can_use_lengths(graph, node, positions) => Scores::Implicit,
-            Prefix::Mask(_) => Scores::Comparison,
+            Prefix::Mask(_) if can_use_lengths(graph, node, positions, residual) => {
+                Scores::Implicit(residual)
+            }
+            Prefix::Mask(mask) if node.inputs()[3] == Some(mask) => {
+                *readers += 1;
+                Scores::Comparison
+            }
+            // Preserve the complete composition for independent query anchors.
+            Prefix::Mask(_) => Scores::Operand,
         };
         verified.push((id, verify_read(1)?, verify_read(2)?, scores));
     }
@@ -370,13 +459,33 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
     {
         return Err("logical prefix requires INT64 positions shaped [1, tokens]".into());
     }
-    // All comparisons have the same slots and positions. Share one
-    // bounded comparison among readers that cannot use implicit causality.
-    // Never change the shape of a captured or otherwise observable mask.
+    // Separate implicit causality first. Remove unused selections
+    // before intersections, since a selection may consume an intersection.
+    // Graph outputs, captures and all ordinary consumers keep their shapes.
+    for &(id, _, _, ref scores) in &verified {
+        if let Scores::Implicit(operand) = scores {
+            graph.replace_input(id, 3, *operand);
+        }
+    }
+    for output in compositions
+        .selections
+        .into_iter()
+        .chain(compositions.intersections)
+    {
+        if private_to(graph, output, 0) {
+            graph.remove_node(
+                graph
+                    .value(output)
+                    .producer()
+                    .expect("verified score composition"),
+            );
+        }
+    }
+    // Share one bounded comparison among the remaining direct readers.
     let private: Vec<_> = controls
         .into_iter()
-        .filter_map(|(control, readers)| match control {
-            Prefix::Mask(mask) if private_to(mask, readers) => Some(mask),
+        .filter_map(|(control, (_, readers))| match control {
+            Prefix::Mask(mask) if private_to(graph, mask, readers) => Some(mask),
             _ => None,
         })
         .collect();
@@ -400,12 +509,12 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
     let mut score_axis = None;
     for (id, key, value, scores) in verified {
         let mut node = graph.node(id).clone();
-        if matches!(scores, Scores::Implicit) {
+        if matches!(scores, Scores::Implicit(_)) {
             node.attributes
                 .insert("is_causal".into(), Attribute::Int(1));
-            node.set_input(3, None);
             node.extend_inputs([None, None, Some(end)]);
-        } else if matches!(scores, Scores::Comparison)
+        }
+        if matches!(scores, Scores::Comparison)
             && let Some(&mask) = private.first()
         {
             node.set_input(3, Some(mask));
