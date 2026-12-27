@@ -20,6 +20,9 @@ pub use text::{ImportedFunAsrNanoText, import_fun_asr_nano_text_checkpoint};
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("fun_asr_nano")
     .with_explicit_component("import_fun_asr_nano_audio_checkpoint");
+pub(crate) const ENCODER_REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("fun_asr_nano_encoder")
+        .with_explicit_component("import_fun_asr_nano_encoder_checkpoint");
 
 #[derive(Deserialize)]
 struct Config {
@@ -56,6 +59,7 @@ struct Adaptor {
 
 #[derive(Deserialize)]
 struct Audio {
+    architectures: Option<Vec<String>>,
     model_type: String,
     num_mel_bins: NonZeroUsize,
     num_stacked_frames: NonZeroUsize,
@@ -81,7 +85,7 @@ pub struct ImportedFunAsrNanoEncoder {
     pub output_dtype: DataType,
 }
 
-/// Import the original parent audio encoder without its adaptor or text decoder.
+/// Import the standalone or nested audio encoder without its adaptor or text decoder.
 pub fn import_fun_asr_nano_encoder_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -106,13 +110,35 @@ fn import_audio(
     with_adaptor: bool,
 ) -> Result<ImportedFunAsrNanoEncoder> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == "fun_asr_nano",
-        "Fun-ASR-Nano encoder requires the original fun_asr_nano parent config"
-    );
-    let cfg: Config =
-        serde_json::from_slice(&bytes).context("read original Fun-ASR-Nano audio configuration")?;
-    let a = cfg.audio_config;
+    let identity = resolver::checkpoint_identity(&bytes)?;
+    let (a, parent_dtype, namespace) = match identity.model_type.as_str() {
+        "fun_asr_nano" => {
+            let cfg: Config = serde_json::from_slice(&bytes)
+                .context("read original Fun-ASR-Nano parent audio configuration")?;
+            (
+                cfg.audio_config,
+                declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?,
+                "model.audio_tower.",
+            )
+        }
+        "fun_asr_nano_encoder" if !with_adaptor => {
+            let a: Audio = serde_json::from_slice(&bytes)
+                .context("read original standalone Fun-ASR-Nano encoder configuration")?;
+            ensure!(
+                a.architectures
+                    .as_deref()
+                    .is_none_or(|a| a == ["FunAsrNanoEncoder"]),
+                "standalone Fun-ASR-Nano audio must declare FunAsrNanoEncoder; restore the original config"
+            );
+            (a, None, "")
+        }
+        other if with_adaptor => anyhow::bail!(
+            "Fun-ASR-Nano audio with adaptor requires the fun_asr_nano parent, got {other:?}; supply the checkpoint with the adaptor"
+        ),
+        other => anyhow::bail!(
+            "Fun-ASR-Nano encoder cannot read model_type {other:?}; supply the original fun_asr_nano_encoder or fun_asr_nano config"
+        ),
+    };
     let depth = a.num_hidden_layers.get();
     ensure!(
         a.model_type == "fun_asr_nano_encoder"
@@ -141,13 +167,11 @@ fn import_audio(
             "unsupported Fun-ASR-Nano activation {other:?}; use the original ReLU encoder"
         ),
     };
-    let declared = declared_dtype(a.dtype.as_deref(), a.torch_dtype.as_deref())?.or(
-        declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?,
-    );
+    let declared = declared_dtype(a.dtype.as_deref(), a.torch_dtype.as_deref())?.or(parent_dtype);
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut roles = Roles::in_namespace(
         &source,
-        "model.audio_tower.",
+        namespace,
         "layers.0.input_layernorm.weight",
         declared,
     )?;

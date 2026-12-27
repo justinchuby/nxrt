@@ -1546,9 +1546,10 @@ returns frame-wise Float32 `logits` from the original CTC head instead of
 hidden states, with the vocabulary size and blank token ID as metadata.
 Waveform normalization and transcript decoding are caller-owned.
 
-`import_fun_asr_nano_encoder_checkpoint` imports the audio tower from the
-original Fun-ASR-Nano parent. Feed Float32 stacked mel `input_features` shaped
-`[batch, frames, feature_width]` and a binary Int64 `input_features_mask`.
+`import_fun_asr_nano_encoder_checkpoint` accepts a standalone `FunAsrNanoEncoder`
+or the audio tower of the original Fun-ASR-Nano parent. Feed Float32 stacked mel
+`input_features` shaped `[batch, frames, feature_width]` and a binary Int64
+`input_features_mask`.
 Each row needs at least one valid frame; enforce the returned `max_frames`
 before running the graph. `last_hidden_state` uses checkpoint precision.
 Waveform processing and the text decoder are separate.
