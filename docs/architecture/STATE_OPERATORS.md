@@ -358,6 +358,19 @@ resource group. Only immutable compiled resources can be reused this way.
 Each session still binds its own feedback and each writer still needs a ticket.
 An artifact grants no access to a live version or authority to publish it.
 
+`SessionResources::ep_context_resolver` applies to each actual tensor stage.
+Keep the host's package index alive until that stage is needed. A native row
+can finish before the first lookup. On a later width decline, lower the
+admitted source, match the effective tensor graph and weights, then restore
+or plan that stage. Install it only after all signature and state checks.
+Failure leaves the row path and its original graph available for retry.
+
+ONNX serializes repeated anonymous dimensions as independent unknowns.
+Give K and V the same fresh length name at each cut. Keep the next cut
+distinct and reuse unknown geometry across the lineage. A wrapper that
+splits a required equality during inference must be recompiled with a
+compatible boundary. The runtime still checks the actual append length.
+
 An explicit checkpoint must cover every advancing cursor. The prepared
 tensor projection, guarded KV session and tensor feedback binding check
 the provider's logical state inventory before the first call. A seeded

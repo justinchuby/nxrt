@@ -386,17 +386,17 @@ pub struct SelectedVariant {
 }
 
 /// Selected index facts whose executable payloads have not yet been inspected.
-/// The borrow binds every later path resolution to its admitted package owner.
+/// Keep the admitted root, path policy and parsed manifest for deferred reads.
 #[derive(Debug)]
-pub struct SelectedVariantIndex<'a> {
-    package: &'a ModelPackage,
+pub struct SelectedVariantIndex {
+    package: ModelPackage,
     component_name: String,
     variant_name: String,
     variant_directory: PathBuf,
     executor_info: ExecutorInfo,
 }
 
-impl SelectedVariantIndex<'_> {
+impl SelectedVariantIndex {
     pub fn variant_directory(&self) -> &Path {
         &self.variant_directory
     }
@@ -508,7 +508,7 @@ impl SelectedVariantIndex<'_> {
 #[derive(Debug, Clone)]
 pub struct ModelPackage {
     root: PathBuf,
-    manifest: Manifest,
+    manifest: std::sync::Arc<Manifest>,
     trust: HostTrust,
     json_limit: u64,
 }
@@ -554,7 +554,7 @@ impl ModelPackage {
         manifest.validate_index()?;
         Ok(Self {
             root,
-            manifest,
+            manifest: manifest.into(),
             trust,
             json_limit,
         })
@@ -580,7 +580,7 @@ impl ModelPackage {
         &self,
         component_name: &str,
         request: &SelectionRequest,
-    ) -> Result<SelectedVariantIndex<'_>, PackageError> {
+    ) -> Result<SelectedVariantIndex, PackageError> {
         let component = self.load_component(component_name)?;
         let (variant_name, variant) = component.select_variant(request)?;
         self.describe_selected(component_name, variant_name, variant)
@@ -620,7 +620,7 @@ impl ModelPackage {
         component_name: &str,
         variant_name: &str,
         variant: &Variant,
-    ) -> Result<SelectedVariantIndex<'_>, PackageError> {
+    ) -> Result<SelectedVariantIndex, PackageError> {
         let variant_directory = self.resolve_path(&self.root, &variant.variant_directory, true)?;
         if !variant_directory.is_dir() {
             return Err(PackageError::Invalid(format!(
@@ -633,7 +633,7 @@ impl ModelPackage {
             read_json(&path, self.json_limit)
         })?;
         Ok(SelectedVariantIndex {
-            package: self,
+            package: self.clone(),
             component_name: component_name.to_owned(),
             variant_name: variant_name.to_owned(),
             variant_directory,

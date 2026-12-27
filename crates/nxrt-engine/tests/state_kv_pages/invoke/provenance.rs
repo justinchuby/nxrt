@@ -158,3 +158,147 @@ fn new_graph_local_ids_preserve_the_source_versions() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow::Result<()> {
+    use nxrt_ir::{
+        Attribute,
+        state::{NativeKvInput, NativeStateGraph},
+    };
+    use nxrt_loader::{Model, encode_model};
+    use nxrt_session::{EmbeddedEpContext, SessionResources};
+    use onnx_model_package::{PreparedSelection, PreparedTarget, SelectionRequest};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let original = dynamic()?;
+    let capacity = 8.try_into()?;
+    let source = encode_model(&Model::new(&original))?;
+    let input = NativeKvInput {
+        input: original.inputs()[0],
+        capacity,
+    };
+    let mut projection = NativeStateGraph::new(original, &[input])
+        .and_then(NativeStateGraph::lower)
+        .map_err(anyhow::Error::msg)?
+        .graph;
+    let expected = encode_model(&Model::new(&projection))?;
+    // Cover both updates. Leaving one inferred Concat would split
+    // the shared successor symbol across the compiled boundary.
+    let pair = projection
+        .nodes()
+        .iter()
+        .filter_map(|(id, n)| (n.op_type == "Concat").then_some(id))
+        .collect::<Vec<_>>();
+    assert_eq!(pair.len(), 2);
+    projection.set_opset_import(nxrt_ir::EP_CONTEXT_DOMAIN, 1);
+    for id in pair {
+        let mut n = projection.node_mut(id);
+        n.set_domain(nxrt_ir::EP_CONTEXT_DOMAIN);
+        n.set_op_type(nxrt_ir::EP_CONTEXT_OP);
+        let attrs = n.attributes_mut();
+        attrs.clear();
+        attrs.insert("source".into(), Attribute::String(b"test-concat".to_vec()));
+        attrs.insert(
+            "ep_cache_context".into(),
+            Attribute::String(b"concat-axis-2".to_vec()),
+        );
+    }
+    let wrapper = encode_model(&Model::new(&projection))?;
+    let target = PreparedTarget {
+        graph: "dynamic-projection-v1".into(),
+        weights: "none-v1".into(),
+        semantics: "causal-v1".into(),
+        provider_abi: "test-concat-v1".into(),
+        compiler_abi: "concat-v1".into(),
+        runtime_abi: "tensor-v1".into(),
+        device: "cpu".into(),
+        precision: "fp32".into(),
+        shape: "dynamic".into(),
+        capacity: capacity.to_string(),
+        options: "default".into(),
+    };
+    let (dir, archive) = native::write_package(&source, &wrapper, &target)?;
+    for path in [dir.path(), archive.as_path()] {
+        let (graph, weights, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
+            path,
+            None,
+            &SelectionRequest::named("cpu"),
+            &Default::default(),
+            None,
+        )?;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = attempts.clone();
+        let (profile, authorized, stage) = (target.clone(), wrapper.clone(), expected.clone());
+        let resources = SessionResources::from(negotiation::replay_concat()?).ep_context_resolver(
+            move |graph, _| {
+                assert_eq!(encode_model(&Model::new(graph))?, stage);
+                let attempt = seen.fetch_add(1, SeqCst);
+                let selection = artifacts.load_prepared(
+                    &profile,
+                    authorized.len() as u64,
+                    |actual, bytes| attempt != 0 && actual == &profile && bytes == authorized,
+                )?;
+                let PreparedSelection::Admitted(wrapper) = selection else {
+                    panic!("exact stage must have a prepared member")
+                };
+                Ok(Some(EmbeddedEpContext {
+                    wrapper,
+                    compatibility: None,
+                }))
+            },
+        );
+        let counts = Arc::new(StoreCounts::default());
+        let store = limited_pool(10, nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3))?;
+        let owner = KvOwner::with_store(capacity, counts.observe(store));
+        let misses = Arc::new(AtomicUsize::new(0));
+        let count = misses.clone();
+        let fallback = SessionResources::from(cpu()?).ep_context_resolver(move |_, _| {
+            count.fetch_add(1, SeqCst);
+            Ok(None)
+        });
+        let mut reference = session(graph.clone(), fallback, &KvOwner::dense(capacity))?;
+        assert_eq!(misses.load(SeqCst), 1);
+        let mut s = InvocationSession::new(graph, weights, resources, &[("kv_tensor_0", owner)])?;
+        let empty = s.empty("kv_tensor_0")?;
+        let first = chunk(&mut s, &empty, 1, 1.)?;
+        let parent = first.state("next")?;
+        assert_eq!(attempts.load(SeqCst), 0);
+        #[cfg(unix)]
+        if path == archive {
+            std::fs::rename(path, dir.path().join("original"))?;
+            std::fs::write(path, b"replaced after first row")?;
+        }
+        let before = (counts.calls(), counts.reads());
+        let error = chunk(&mut s, parent, 2, 3.).err().expect("approval denied");
+        assert!(format!("{error:#}").contains("prepared"), "{error:#}");
+        assert_eq!((counts.calls(), counts.reads()), before);
+        assert!(!s.has_tensor_projection());
+        assert_eq!(attempts.load(SeqCst), 1);
+        let start = reference.empty("kv_tensor_0")?;
+        let mut oracle = chunk(&mut reference, &start, 1, 1.)?.state("next")?.clone();
+        let mut past = parent.clone();
+        for (width, offset) in [(2, 3.), (1, 9.), (2, 12.)] {
+            let result = chunk(&mut s, &past, width, offset)?;
+            let control = chunk(&mut reference, &oracle, width, offset)?;
+            assert_eq!(
+                result.tensor("y")?.to_vec_f32(),
+                control.tensor("y")?.to_vec_f32()
+            );
+            past = result.state("next")?.clone();
+            oracle = control.state("next")?.clone();
+            for (a, b) in past.export()?.iter().zip(oracle.export()?) {
+                assert_eq!(a.as_bytes(), b.as_bytes());
+            }
+        }
+        assert_eq!(parent.history()?.length, 1);
+        assert_eq!(attempts.load(SeqCst), 2);
+        assert!(
+            s.tensor_projection_graph()
+                .unwrap()
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "BoundConcat")
+        );
+    }
+    Ok(())
+}

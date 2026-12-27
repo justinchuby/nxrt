@@ -732,9 +732,8 @@ A provider can still make its own packed copy.
 
 Applications may serialize an array of `onnx_model_package::PreparedArtifact`
 as `executor_info.nxrt.prepared_v1`. For both directory and ZIP packages,
-[`with_package_graph`](../genai/MODEL_PACKAGE.md#44-session-loading)
-binds the source and lets the caller request a prepared payload from
-that variant. The host independently establishes the following identities
+[`open_package_graph_with_artifacts`](../genai/MODEL_PACKAGE.md#44-session-loading)
+binds the source and retains the selected variant for deferred payload reads. The host independently establishes the following identities
 from the admitted graph and live target.
 
 |PreparedTarget fields|What must agree|

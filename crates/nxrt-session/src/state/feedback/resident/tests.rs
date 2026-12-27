@@ -664,6 +664,18 @@ fn embedded_feedback_requires_the_exact_target_and_source_before_publication() {
             .execution_provider(provider.clone())
             .weight_sharing_group(&group)
     };
+    let resources =
+        crate::SessionResources::from(crate::ExecutionProviderOrder::new(provider.clone()))
+            .ep_context_resolver(|_, _| {
+                panic!("ambiguous configuration must not read an artifact")
+            });
+    let error = resources
+        .builder()
+        .model_graph(paired_graph(), Default::default())
+        .build_with_embedded_ep_context(&[], None)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("two context sources"), "{error}");
     let encode = |g: &Graph| nxrt_loader::encode_model(&nxrt_loader::Model::new(g)).unwrap();
     let bytes = encode(&paired_wrapper());
     let reject = |wrapper: &[u8], info, reason: &str| {

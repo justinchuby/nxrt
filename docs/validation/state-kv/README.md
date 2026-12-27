@@ -323,6 +323,15 @@ cargo test -p nxrt-ep-qnn --test qnn_hardware -- --ignored --exact htp_real_hard
 Require one passing test. An ignored test on another host proves only that
 the harness built.
 
+The [lazy projection test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/provenance.rs)
+opens a native opaque graph from a directory and a ZIP. One row runs without
+artifact access. On Unix, replace the ZIP pathname before the first wider
+input. Deny the first authorization and check that the store counters stay
+unchanged. Retry against the original open file. A mock provider binds
+both updates to graph kernels and resolves their output sizes from tensor
+metadata. Compare output and complete K/V bytes to a CPU planning miss
+across widths 2, 1 and 2. Require one successful lookup across these calls.
+
 #### Embedded Metal state kernels
 
 The [MLX build](../../../crates/nxrt-ep-mlx/build_metal.rs) embeds

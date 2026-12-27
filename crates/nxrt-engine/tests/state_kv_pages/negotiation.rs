@@ -21,6 +21,7 @@ enum Fault {
     SecondTensorRead(&'static str, Arc<std::sync::atomic::AtomicUsize>),
     NoInventory,
     Rewrite(fn(&mut nxrt_ir::Graph)),
+    ReplayConcat,
 }
 
 struct Mock {
@@ -38,10 +39,62 @@ impl ExecutionProvider for Mock {
         if matches!(self.fault, Fault::NoInventory) {
             return None;
         }
-        if matches!(self.fault, Fault::Rewrite(_)) {
+        if matches!(self.fault, Fault::Rewrite(_) | Fault::ReplayConcat) {
             return self.inner.kv_row_compiler();
         }
         Some(self)
+    }
+
+    fn claim_graph(&self, graph: &nxrt_ir::Graph) -> EpResult<Vec<NodeId>> {
+        Ok(graph
+            .nodes()
+            .iter()
+            .filter_map(|(id, n)| is_bound(n).then_some(id))
+            .collect())
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: nxrt_ep_api::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        _: u64,
+    ) -> EpResult<Box<dyn Kernel>> {
+        let node = bound_concat(request.node).expect("claimed a bound concat");
+        Ok(Box::new(BoundConcat(
+            self.inner.get_kernel(&node, shapes, 29)?,
+        )))
+    }
+
+    fn context_source_keys(&self) -> Vec<String> {
+        if matches!(self.fault, Fault::ReplayConcat) {
+            vec!["test-concat".into()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn bind_context(
+        &self,
+        graph: &nxrt_ir::Graph,
+        ctx: &nxrt_ep_api::EpContext,
+        _: Option<&nxrt_ep_api::SharedWeightSessionGuard>,
+    ) -> EpResult<Vec<Node>> {
+        assert!(matches!(self.fault, Fault::ReplayConcat));
+        assert_eq!(ctx.data, b"concat-axis-2");
+        assert_eq!(ctx.covered_nodes.len(), 2);
+        Ok(ctx
+            .covered_nodes
+            .iter()
+            .map(|&id| {
+                let mut node = graph.node(id).clone();
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+                node.op_type = "BoundConcat".into();
+                node.attributes.clear();
+                node.attributes
+                    .insert("axis".into(), nxrt_ir::Attribute::Int(2));
+                node
+            })
+            .collect())
     }
 
     fn optimize_graph(
@@ -67,6 +120,9 @@ impl ExecutionProvider for Mock {
                 "test_state_ep cannot inventory {}, select a provider with replay support",
                 node.op_type
             )));
+        }
+        if let Some(concat) = bound_concat(node) {
+            return self.inner.create_node_run_state(&concat, 29);
         }
         self.inner.create_node_run_state(node, opset)
     }
@@ -699,6 +755,48 @@ impl Kernel for FailSecondRead {
         }
         self.0.execute(inputs, outputs)
     }
+}
+
+struct BoundConcat(Box<dyn Kernel>);
+
+impl Kernel for BoundConcat {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> EpResult<Option<Vec<Vec<usize>>>> {
+        let mut output = inputs[0].shape.to_vec();
+        output[2] += inputs[1].shape[2];
+        Ok(Some(vec![output]))
+    }
+
+    fn execute(
+        &self,
+        inputs: &[nxrt_ep_api::TensorView<'_>],
+        outputs: &mut [nxrt_ep_api::TensorMut<'_>],
+    ) -> EpResult<()> {
+        self.0.execute(inputs, outputs)
+    }
+}
+
+fn is_bound(op: &Node) -> bool {
+    op.domain() == nxrt_ir::RUNTIME_DOMAIN && op.op_type == "BoundConcat"
+}
+
+fn bound_concat(op: &Node) -> Option<Node> {
+    is_bound(op).then(|| {
+        let mut node = op.clone();
+        node.set_domain("");
+        node.op_type = "Concat".into();
+        node
+    })
+}
+
+pub(super) fn replay_concat() -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
+    order(Fault::ReplayConcat)
 }
 
 pub(super) fn rewriting(
