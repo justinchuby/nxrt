@@ -890,11 +890,44 @@ isolation and independent forks.
 
 ### Handing a committed bundle to another workflow
 
-Two independently loaded workflows can advance the same history. Bind
-the same owner for each logical slot in both workflows (for packages,
-use `ManagedLoadOptions::owners`). The application must ensure that cell
-and slot names refer to the same model state, including weights and position
-conventions. Matching shapes alone cannot establish this.
+A streaming encoder can pass history to a later processing stage. A prompt
+processor can pass a prefix to a token generator. In both cases the application
+must know that corresponding cells and slots describe the same model state,
+including weights and position conventions. Matching shapes alone cannot
+establish this.
+
+For two entrypoints in one immutable package, select them together. The
+result follows request order. Grouping asserts that equal slot IDs mean the
+same resource. The loader rejects conflicting qualified types before mapping
+weights. It creates one owner per slot ID or uses the supplied
+`ManagedLoadOptions::owners` override. Separate loads can also hand off
+history when the caller supplies matching owners.
+
+```rust,ignore
+let programs = ManagedWorkflow::open_package_group(root, &[None, Some("next")], options)?;
+let mut programs = programs.into_iter();
+let mut producer = programs.next().unwrap();
+let mut consumer = programs.next().unwrap();
+```
+
+```text
+                 one package and allocation scope
+                  /                            \
+         producer sessions                consumer sessions
+           private cursor                   private cursor
+                  \                            /
+                   shared external weight maps
+                     and logical slot owners
+
+  producer state ── fork ──► independent branch on producer
+         │
+         └── plan_handoff + install ──► consumer state
+```
+
+Each graph retains only the external files it uses. The last reference
+releases the mapping and its grant. Kernels can still prepare their own
+packed weights. A failed group load returns no programs. Opening a group
+does not start a run or transfer ownership of live values.
 
 ```rust,ignore
 let mut state = producer.start(&seeds)?;
