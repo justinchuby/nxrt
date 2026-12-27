@@ -180,17 +180,19 @@ fn bind_host(
         .unwrap()
 }
 
+fn initial_bundle(spec: &TensorStateSpec) -> TensorState {
+    spec.initial(vec![
+        (
+            "x",
+            Tensor::from_f32(&[2, 2], &[1., 91., -1., 92.]).unwrap(),
+        ),
+        ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
+    ])
+    .unwrap()
+}
+
 fn start(a: &ResidentFeedbackSession, spec: &TensorStateSpec) -> StateHandle<ResidentState> {
-    let source = spec
-        .initial(vec![
-            (
-                "x",
-                Tensor::from_f32(&[2, 2], &[1., 91., -1., 92.]).unwrap(),
-            ),
-            ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
-        ])
-        .unwrap();
-    StateHandle::new(a.upload(&source).unwrap())
+    StateHandle::new(a.upload(&initial_bundle(spec)).unwrap())
 }
 
 fn check_values(pin: &VersionPin<ResidentState>, x: &[f32], v: f32) {
@@ -667,15 +669,13 @@ fn checkpoint_repairs_a_lost_fence_without_replaying_the_committed_step() {
     let first = run(&a, &head).unwrap().publish().unwrap().state;
     let host = HostTensorAllocator::standalone();
     let bytes = a.bytes();
-    let denied = ResidentCheckpoint::capture(&first, &host, 35)
-        .err()
-        .unwrap();
+    let denied = first.host_checkpoint(&host, 35).err().unwrap();
     assert!(
         denied.to_string().contains("20 retained and 16 staging"),
         "{denied}"
     );
     assert_eq!(a.bytes(), bytes);
-    let checkpoint = ResidentCheckpoint::capture(&first, &host, 36).unwrap();
+    let checkpoint = first.host_checkpoint(&host, 36).unwrap();
     assert_eq!(a.bytes(), bytes + 20);
     assert_eq!(checkpoint.version(), first.version());
     let error = run(&a, &head).err().unwrap();
@@ -694,15 +694,15 @@ fn checkpoint_repairs_a_lost_fence_without_replaying_the_committed_step() {
         device_inputs: 20,
     };
     assert!(matches!(
-        checkpoint.stage(&first.fork(), &b.plan, limits),
+        b.plan.stage_repair(&first.fork(), &checkpoint, limits),
         Err(SessionError::StateConflict(StateConflict::Foreign))
     ));
     for (host_staging, device_inputs) in [(15, 20), (16, 19)] {
         assert!(
-            checkpoint
-                .stage(
+            b.plan
+                .stage_repair(
                     &head,
-                    &b.plan,
+                    &checkpoint,
                     ResidentTransferLimits {
                         host_staging,
                         device_inputs
@@ -712,7 +712,7 @@ fn checkpoint_repairs_a_lost_fence_without_replaying_the_committed_step() {
         );
     }
     assert_eq!(b.bytes(), 0);
-    let repair = checkpoint.stage(&head, &b.plan, limits).unwrap();
+    let repair = b.plan.stage_repair(&head, &checkpoint, limits).unwrap();
     assert_eq!(b.bytes(), 20);
     assert!(head.pin().unwrap().get().download(&host).is_err());
     repair.install(&head).unwrap();
@@ -732,7 +732,7 @@ fn checkpoint_repairs_a_lost_fence_without_replaying_the_committed_step() {
     }
     let before = b.bytes();
     assert!(matches!(
-        checkpoint.stage(&head, &b.plan, limits),
+        b.plan.stage_repair(&head, &checkpoint, limits),
         Err(SessionError::StateConflict(StateConflict::Stale { .. }))
     ));
     assert_eq!(b.bytes(), before);
@@ -744,10 +744,11 @@ fn checkpoint_rejects_partial_repairs_and_superseded_placements() {
     let (_a, a) = fixture("repair-live", "growth-source", &group, &spec, 2);
     let head = start(&a.plan, &spec);
     let base = head.pin().unwrap();
-    let snapshot =
-        ResidentCheckpoint::capture(&base, &HostTensorAllocator::standalone(), 36).unwrap();
+    let snapshot = base
+        .host_checkpoint(&HostTensorAllocator::standalone(), 36)
+        .unwrap();
     let (_b, b) = fixture("repair-fail", "growth-upload-failure", &group, &spec, 2);
-    let err = snapshot.stage(&head, &b.plan, LIMITS).err().unwrap();
+    let err = b.plan.stage_repair(&head, &snapshot, LIMITS).err().unwrap();
     assert!(
         matches!(&err, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
         "{err}"
@@ -756,11 +757,11 @@ fn checkpoint_rejects_partial_repairs_and_superseded_placements() {
     check_values(&head.pin().unwrap(), &[1., 91., -1., 92.], 2.);
 
     let (_c, c) = fixture("repair-other", "growth-target", &group, &spec, 4);
-    assert!(snapshot.stage(&head, &c.plan, LIMITS).is_err());
+    assert!(c.plan.stage_repair(&head, &snapshot, LIMITS).is_err());
     assert_eq!(c.bytes(), 0);
     let (_d, d) = fixture("repair-good", "growth-target", &group, &spec, 2);
     let baseline = d.live_allocations();
-    let late = snapshot.stage(&head, &d.plan, LIMITS).unwrap();
+    let late = d.plan.stage_repair(&head, &snapshot, LIMITS).unwrap();
     a.plan
         .plan_handoff(&base)
         .unwrap()
@@ -773,7 +774,7 @@ fn checkpoint_rejects_partial_repairs_and_superseded_placements() {
         Err(SessionError::StateConflict(StateConflict::Replaced))
     ));
     assert_eq!(d.live_allocations(), baseline);
-    let later = snapshot.stage(&head, &d.plan, LIMITS).unwrap();
+    let later = d.plan.stage_repair(&head, &snapshot, LIMITS).unwrap();
     let next = a
         .plan
         .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
@@ -796,7 +797,8 @@ fn failed_checkpoint_capture_identifies_the_unreadable_slot() {
     let (_dir, a) = fixture("repair-read", "growth-read-failure", &group, &spec, 2);
     let head = start(&a.plan, &spec);
     let base = head.pin().unwrap();
-    let error = ResidentCheckpoint::capture(&base, &HostTensorAllocator::standalone(), 36)
+    let error = base
+        .host_checkpoint(&HostTensorAllocator::standalone(), 36)
         .err()
         .expect("the second slot lost its readback");
     assert!(
@@ -903,8 +905,8 @@ fn growth_publishes_only_with_a_complete_recoverable_successor() {
     drop(published);
     drop(c);
     let (_d, d) = fixture("commit-reload", "growth-target", &group, &spec, 4);
-    saved
-        .stage(&head, &d.plan, LIMITS)
+    d.plan
+        .stage_repair(&head, &saved, LIMITS)
         .unwrap()
         .install(&head)
         .unwrap();
@@ -1010,16 +1012,142 @@ fn lost_device_continues_on_cpu_then_returns_without_replay_or_a_second_writer()
 }
 
 #[test]
+fn original_host_pin_recovers_the_first_failed_device_step_without_readback() {
+    let (group, spec) = profiles();
+    let mut cpu = host_profile(&group, &spec, 2);
+    let head = StateHandle::new(initial_bundle(&spec));
+    let original = head.pin().unwrap();
+    let saved = cpu
+        .run(head.reserve(original.version()).unwrap(), &[])
+        .unwrap()
+        .state;
+    let (_dir, device) = fixture("first-fence", "growth-fence-failure", &group, &spec, 2);
+    let active = device.plan.take_over_host(&head, &saved, LIMITS).unwrap();
+    assert_eq!(head.version(), Err(StateConflict::Revoked));
+    assert_eq!(device.bytes(), 20);
+    let ticket = reserve(&active);
+    let receipt = ticket.receipt();
+    let error = device
+        .plan
+        .warmup(ticket, &[], &mut device.outputs(), 65536)
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("fixture replay fence failed"),
+        "{error}"
+    );
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert!(device.plan.stream().ensure_idle().is_err());
+    let bytes = device.bytes();
+    let (_other, replacement) = fixture("first-repair", "growth-target", &group, &spec, 2);
+    assert!(matches!(
+        replacement.plan.stage_repair(&active, &original, LIMITS),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert_eq!(replacement.bytes(), 0);
+    replacement
+        .plan
+        .stage_repair(&active, &saved, LIMITS)
+        .unwrap()
+        .install(&active)
+        .unwrap();
+    assert_eq!(replacement.bytes(), 20);
+    assert_eq!(device.bytes(), bytes);
+    assert_eq!(active.version().unwrap(), *saved.version());
+    // The same Host pin can resume the writer after repair, without
+    // reading either device or duplicating even one tensor.
+    let recovered = cpu.take_over_checkpoint(&active, &saved).unwrap();
+    assert!(std::ptr::eq(recovered.pin().unwrap().get(), saved.get()));
+    assert_eq!(replacement.bytes(), 20);
+    let step = cpu
+        .run(recovered.reserve(saved.version()).unwrap(), &[])
+        .unwrap();
+    assert_eq!(step.state.version().epoch(), 2);
+    assert_eq!(
+        step.state.get().get("x").unwrap().to_vec_f32(),
+        [7., 97., 5., 98.]
+    );
+}
+
+#[test]
+fn host_and_device_can_promote_each_others_children_at_the_exact_fork_point() {
+    let (group, spec) = profiles();
+    let mut cpu = host_profile(&group, &spec, 2);
+    let (_dir, device) = fixture("promotion", "growth-target", &group, &spec, 2);
+    let host = HostTensorAllocator::standalone();
+    let parent = start(&device.plan, &spec);
+    let base = parent.pin().unwrap();
+    let snapshot = base.host_checkpoint(&host, 36).unwrap();
+    let (child, point) = snapshot.fork_for_promotion();
+    let next = cpu
+        .run(child.reserve(&child.version().unwrap()).unwrap(), &[])
+        .unwrap()
+        .state;
+    assert_eq!(parent.version().unwrap(), *base.version());
+    let bytes = device.bytes();
+    assert!(
+        device
+            .plan
+            .upload_checkpoint(&next, ResidentTransferLimits::default())
+            .is_err()
+    );
+    assert_eq!(device.bytes(), bytes);
+    let candidate = device.plan.upload_checkpoint(&next, LIMITS).unwrap();
+    assert_eq!(candidate.version(), next.version());
+    assert_eq!(child.version().unwrap(), *next.version());
+    let selected = parent
+        .reserve(point.parent())
+        .unwrap()
+        .promote(&point, &candidate)
+        .unwrap();
+    assert_eq!(selected.version().epoch(), 1);
+    assert!(matches!(
+        parent.reserve(point.parent()),
+        Err(StateConflict::Stale { .. })
+    ));
+    check_values(&base, &[1., 91., -1., 92.], 2.);
+    check_values(&selected, &[3., 93., 1., 94.], 4.);
+
+    // Reverse the route. A checkpoint taken before Device publication
+    // carries the child's committed version back to its Host parent.
+    let (branch, fork) = candidate.fork_for_promotion();
+    let (step, saved) = device
+        .plan
+        .warmup(reserve(&branch), &[], &mut device.outputs(), 65536)
+        .unwrap()
+        .publish_with_checkpoint(&host, 36, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.state.version(), saved.version());
+    assert!(matches!(
+        child
+            .reserve(fork.parent())
+            .unwrap()
+            .promote(&fork, &snapshot),
+        Err(StateConflict::WrongBranch)
+    ));
+    let promoted = child
+        .reserve(fork.parent())
+        .unwrap()
+        .promote(&fork, &saved)
+        .unwrap();
+    assert!(std::ptr::eq(promoted.get(), saved.get()));
+    assert_eq!(promoted.version().epoch(), 2);
+    assert_eq!(promoted.get().get("v").unwrap().to_vec_f32(), [8.]);
+    assert_eq!(next.get().get("v").unwrap().to_vec_f32(), [4.]);
+    assert_eq!(parent.version().unwrap(), *selected.version());
+}
+
+#[test]
 fn takeover_rejects_a_shared_symbol_conflict_before_retiring_device_access() {
     let (group, spec) = profiles();
     let (_dir, f) = fixture("fallback-symbol", "growth-source", &group, &spec, 2);
     let source = start(&f.plan, &spec);
-    let checkpoint = ResidentCheckpoint::capture(
-        &source.pin().unwrap(),
-        &HostTensorAllocator::standalone(),
-        36,
-    )
-    .unwrap();
+    let checkpoint = source
+        .pin()
+        .unwrap()
+        .host_checkpoint(&HostTensorAllocator::standalone(), 36)
+        .unwrap();
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let shared = graph.intern_symbol("shared");
