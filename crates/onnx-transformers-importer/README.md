@@ -1761,6 +1761,13 @@ are separate.
 audio-placeholder graph. Feed `audio_embeds` as `projected_features` in
 placeholder order; pass zero rows for text-only steps. The resulting
 `inputs_embeds` feed the decoder with ordinary positions and explicit KV.
+For centered Voxtral Realtime feature extraction on already padded mono
+16 kHz PCM, use `LogMelExtractor::new(128, 16000)` and
+`extract_with_log_reference` with the processor's `global_log_mel_max`
+(1.5 for the pinned profile). This clamps the quiet bins against a fixed
+reference rather than the clip peak. Processor prompt/delay padding and
+streaming window scheduling are separate.
+
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,
 hidden]` in checkpoint dtype. It preserves streams and accepts a dynamic
