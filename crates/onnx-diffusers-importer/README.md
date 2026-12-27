@@ -885,3 +885,18 @@ Both direct and bottleneck patch projections support optional resolution
 conditioning. The graph derives height and width from the input grid
 before patching. Text encoding, scheduling and any latent decoding
 remain external.
+
+### Krea 2
+
+Use `import_krea2` with `FlowGeometry` and `into_transformer()` for one
+packed prediction. Supply FP32 `hidden_states` in [batch, image tokens,
+channels] order, `encoder_hidden_states` in [batch, text tokens, encoder
+layers, text width] order, `encoder_attention_mask` as [batch, text
+tokens] with 1 for visible keys, and one `timestep` per batch row.
+Use the same text layer ordering as the checkpoint. Read `noise_pred`
+in image token order.
+
+The graph fuses encoder layers at each token, refines the caption and
+runs joint attention with the pipeline's rectangular grid coordinates.
+Text positions are at the origin. Text encoding, image packing, sampling
+and decoding remain external.

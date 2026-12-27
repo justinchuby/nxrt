@@ -1283,6 +1283,7 @@ mod joint;
 mod joint_video;
 mod joy;
 mod kandinsky;
+mod krea;
 mod ltx;
 mod lumina;
 mod prior;
