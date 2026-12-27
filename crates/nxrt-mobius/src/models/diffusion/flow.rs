@@ -429,7 +429,11 @@ impl JointAttention {
                 right_aligned_causal: causal,
             },
         )?;
-        let y = op.transpose(&y, &[0, 2, 1, 3])?;
+        self.merge_heads(op, &y)
+    }
+
+    fn merge_heads(&self, op: &mut OpBuilder<'_>, y: &Value) -> Result<Value> {
+        let y = op.transpose(y, &[0, 2, 1, 3])?;
         op.reshape_to(&y, &[0, 0, self.heads as i64 * self.width])
     }
 }
@@ -1009,4 +1013,5 @@ fn caption_visibility(op: &mut OpBuilder<'_>, mask: &Value, images: usize) -> Re
     let mask = op.cast(&mask, DataType::Bool)?;
     super::unsqueeze(op, &mask, &[1, 2])
 }
+pub mod interleaved;
 pub mod layered;

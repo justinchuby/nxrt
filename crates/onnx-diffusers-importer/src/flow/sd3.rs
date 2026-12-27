@@ -146,7 +146,10 @@ pub fn import_sd3(
             p,
             d,
             side,
-            PatchStorage::Convolution,
+            PatchStorage::Convolution {
+                projection: "pos_embed.proj",
+                bank: "pos_embed.pos_embed",
+            },
         )?,
         heads: c.num_attention_heads,
         text_tokens,

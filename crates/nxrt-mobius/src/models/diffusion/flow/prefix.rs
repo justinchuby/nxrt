@@ -34,17 +34,55 @@ impl JointAttention {
         let [q, k, v] = self.project(op, stream, x)?;
         let q = self.rotate(op, &q)?;
         let k = self.rotate(op, &k)?;
-        let tq = slice_axis(op, &q, 0, split, 2)?;
-        let tk = slice_axis(op, &k, 0, split, 2)?;
-        let tv = slice_axis(op, &v, 0, split, 2)?;
-        let text = self.attend(op, &tq, &tk, &tv, Some(true))?;
-        let iq = slice_axis(op, &q, split, i64::MAX, 2)?;
-        let image = self.attend(op, &iq, &k, &v, None)?;
-        op.onnx(
-            "Concat",
-            &[(&text).into(), (&image).into()],
-            &[("axis", Attribute::Int(1))],
-        )
+        self.attend_spans(op, [q, k, v], &[(split, true)])
+    }
+
+    // Each span sees the keys through its own end. Right-aligned causal
+    // attention accounts for all earlier spans. The target sees all keys.
+    pub(super) fn attend_spans(
+        &self,
+        op: &mut OpBuilder<'_>,
+        [q, k, v]: [Value; 3],
+        spans: &[(i64, bool)],
+    ) -> Result<Value> {
+        let mut start = 0;
+        let mut outputs = Vec::with_capacity(spans.len() + 1);
+        for &(end, causal) in spans {
+            let query = slice_axis(op, &q, start, end, 2)?;
+            let key = slice_axis(op, &k, 0, end, 2)?;
+            let value = slice_axis(op, &v, 0, end, 2)?;
+            let rows = if causal && start > 0 {
+                // A sliced causal query starts after earlier image/text spans.
+                // Attention input 7 moves the diagonal by valid_keys - query_len.
+                let batch = op
+                    .type_info(&query)?
+                    .and_then(|t| t.shape.first()?.as_const())
+                    .ok_or_else(|| invalid("prefix attention requires a fixed batch"))?;
+                let lengths = op.onnx("Expand", &[Input::I64(end), Input::Ints(&[batch])], &[])?;
+                let y = op.onnx(
+                    "Attention",
+                    &[
+                        (&query).into(),
+                        (&key).into(),
+                        (&value).into(),
+                        Input::Missing,
+                        Input::Missing,
+                        Input::Missing,
+                        (&lengths).into(),
+                    ],
+                    &[("is_causal", Attribute::Int(1))],
+                )?;
+                self.merge_heads(op, &y)?
+            } else {
+                self.attend(op, &query, &key, &value, causal.then_some(true))?
+            };
+            outputs.push(rows);
+            start = end;
+        }
+        let target = slice_axis(op, &q, start, i64::MAX, 2)?;
+        outputs.push(self.attend(op, &target, &k, &v, None)?);
+        let inputs: Vec<_> = outputs.iter().map(Input::Value).collect();
+        op.onnx("Concat", &inputs, &[("axis", Attribute::Int(1))])
     }
 }
 
