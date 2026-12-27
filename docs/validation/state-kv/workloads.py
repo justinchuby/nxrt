@@ -16,8 +16,10 @@ CASES = {
         "selected::tests::stateless::container_predictions_need_no_state_scope_and_do_not_hide_mutable_nodes",
     ],
     "nxrt-session-test": [
+        "epcontext_cache::tests::device_cache_validates_registered_hardware_before_creating_an_ep",
         "epcontext_cache::tests::reload_restores_varying_axes_and_requires_the_ordered_feedback_interface",
         "plugin_interop::cuda::tests::runtime_api_table_validation_rejects_incomplete_or_mismatched_tables",
+        "state::feedback::resident::tests::cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch",
         "state::feedback::resident::tests::captured_banks_follow_actual_base_and_wait_for_readers",
         "state::feedback::resident::tests::declined_and_disabled_capture_keep_fixed_feedback",
         "state::feedback::resident::tests::growth::prefetch_budgets_the_full_destination_and_reclaims_cancelled_slots",

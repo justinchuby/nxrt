@@ -408,7 +408,10 @@ impl EpContextDiskCache {
     /// `plugin` implements `ValidateCompiledModelCompatibilityInfo`, delegates
     /// hardware/driver/SDK compatibility checks directly to the EP.
     /// A present sidecar requires a plugin and readable compatibility data.
-    /// A missing validator on a loaded EP defers to its compile callback.
+    /// Device profiles register hardware before validation without creating
+    /// an execution instance. A registration error or a negative verdict
+    /// means a cache miss. A missing validator on a loaded EP defers to its
+    /// compile callback.
     /// This path is a snapshot. SessionBuilder holds the entry through reload.
     pub fn lookup(
         &self,
@@ -1245,6 +1248,69 @@ mod tests {
         assert!(!entry.compat_path.exists());
         assert!(matches!(lookup(), EpContextCacheLookup::Hit(_)));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn device_cache_validates_registered_hardware_before_creating_an_ep() {
+        use nxrt_ep_api::abi::{
+            PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+            PluginHardwareDevice, StrictDevicePluginSpec,
+        };
+        let (_cleanup, path) = crate::plugin_provider::domain_tests::device_fixture("context");
+        let cache = EpContextDiskCache::new(path.parent().unwrap());
+        let graph = make_graph(1, 1.);
+        let device = nxrt_ir::DeviceType::Custom(42);
+        let probe = |name: &str, enumeration, info: &str| {
+            // SAFETY: the test owns the compiled fixture and uses only its
+            // discovery and validation hooks. No execution buffers are bound.
+            let (spec, library) = unsafe {
+                let spec = StrictDevicePluginSpec::new(
+                    path.clone(),
+                    Some(name.into()),
+                    "fixture",
+                    device,
+                    Default::default(),
+                    PluginDeviceFactory::Standard(enumeration),
+                    PluginDeviceGeometry::Static,
+                )
+                .unwrap();
+                let library = PluginLibrary::open_native(spec.spec()).unwrap();
+                (spec, library)
+            };
+            let spec = spec.spec();
+            let key = compute_model_fingerprint(&graph, &WeightStore::new(), spec).unwrap();
+            let entry = cache.entry(&key);
+            let writer = entry.try_read().unwrap().try_replace().unwrap();
+            publish_context(&entry.ctx_onnx_path, b"fixture", Some(info)).unwrap();
+            drop(writer);
+            matches!(
+                cache.lookup(&key, Some(&library), spec.registration(), device),
+                EpContextCacheLookup::Hit(_)
+            )
+        };
+        let explicit = |ordinal| {
+            PluginDeviceEnumeration::Explicit(PluginHardwareDevice::new(
+                nxrt_api::OrtHardwareDeviceType_GPU,
+                42,
+                ordinal,
+            ))
+        };
+        let automatic = PluginDeviceEnumeration::Plugin;
+        assert!(probe("whole", automatic, "no validator"));
+        for (name, selection) in [
+            ("validate-auto", automatic),
+            ("validate-explicit", explicit(7)),
+        ] {
+            assert!(probe(name, selection, " gpu:7 "));
+            for info in ["gpu:8", "callback-error", "future-result"] {
+                assert!(!probe(name, selection, info), "{name} accepted {info}");
+            }
+            assert!(probe(name, selection, "defer"));
+            assert!(probe(name, selection, " gpu:7 "));
+        }
+        assert!(!probe("validate-explicit", explicit(8), " gpu:7 "));
+        assert!(!probe("validate-future-abi", automatic, " gpu:7 "));
     }
 
     #[test]

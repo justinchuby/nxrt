@@ -270,6 +270,26 @@ latency belong to separate application experiments.
 |Device fixture|Check feedback bank ownership, replay eviction, recovery, cross-session staging and a local copy decline followed by explicit Host transfer. Check EPContext port order and plugin table compatibility.|
 |Rejected|Implicit draws in a closed loop, incompatible slot extents and incomplete API tables fail admission. A failed device copy or uncertain submission cannot be retried as a decline.|
 
+#### Compiled feedback reuse
+
+When a cached wrapper includes a compatibility sidecar, a Device plugin
+registers its hardware before validation. The factory can inspect the
+selected device without creating an EP. The [lookup test](../../../crates/nxrt-session/src/epcontext_cache.rs)
+covers both explicit selection and plugin enumeration. Discovery failure,
+an unsupported factory ABI, a negative verdict, an unknown result or a
+callback error causes a miss. Missing validators and an explicit
+`EP_NOT_APPLICABLE` leave the final decision to compilation. A Host
+interface that hides an accelerator supplies no accelerator descriptor.
+
+The [two-slot test](../../../crates/nxrt-session/src/state/feedback/resident/tests.rs)
+seeds an embedded EPContext for one of two additions. A matching sidecar
+keeps the wrapper and registers its profile. A wrong device or callback
+error withdraws the entry and compiles the source. In all three runs the
+stream finishes with the original epoch visible. One publish advances it
+to 1 and returns `v = 3` and `x = 4` from seeds 2 and 1. This C fixture
+exercises Native discovery, cache reload, compilation and state ownership.
+It does not measure a physical GPU or an external compiler.
+
 ### Publication failures
 
 The [architecture](../../architecture/STATE_OPERATORS.md) separates a
