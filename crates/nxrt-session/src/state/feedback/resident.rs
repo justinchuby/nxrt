@@ -10,6 +10,7 @@ use crate::{
         CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream,
         PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
     },
+    state::{PublicationGuard, StateHandle},
 };
 use nxrt_ep_api::abi::FixedFeedbackRun;
 use std::{rc::Rc, sync::Arc};
@@ -60,6 +61,39 @@ struct Layout {
 pub struct ResidentState {
     layout: Rc<Layout>,
     values: Vec<PluginDeviceTensor>,
+}
+
+/// Device pins keep their publication checks across clones and forks.
+pub type ResidentPin = VersionPin<ResidentState, ResidentPublication>;
+/// A lineage with Device publication checks.
+pub type ResidentHandle = StateHandle<ResidentState, ResidentPublication>;
+/// Only this ticket can publish a step on a resident plan.
+///
+/// ```compile_fail
+/// use nxrt_session::state::{ResidentState, ResidentTicket, WriteTicket};
+/// fn bypass(ticket: WriteTicket<ResidentState>) -> ResidentTicket {
+///     ticket
+/// }
+/// ```
+pub type ResidentTicket = WriteTicket<ResidentState, ResidentPublication>;
+
+pub enum ResidentPublication {}
+
+impl PublicationGuard<ResidentState> for ResidentPublication {
+    type Error = crate::SessionError;
+
+    fn check(base: &ResidentState, candidate: &ResidentState) -> Result<()> {
+        if Rc::ptr_eq(&base.layout, &candidate.layout) {
+            // A fenced result can coexist with another reader of this plan.
+            candidate.layout.stream.ensure_not_quarantined()?;
+        } else {
+            if !Arc::ptr_eq(&base.layout.spec.0, &candidate.layout.spec.0) {
+                return Err(rejected("foreign resident state. Bind both plans with the same TensorStateSpec and weight group".into()));
+            }
+            candidate.layout.stream.ensure_idle()?;
+        }
+        Ok(())
+    }
 }
 
 impl ResidentState {
@@ -184,8 +218,12 @@ impl ResidentFeedbackSession {
         Ok(self.plan.upload_input(input, bytes, None)?)
     }
 
-    /// Seed a new device lineage or stage an explicit representation change.
-    pub fn upload(&self, source: &TensorState) -> Result<ResidentState> {
+    /// Upload a seed and bind publication checks for the new lineage.
+    pub fn start(&self, source: &TensorState) -> Result<ResidentHandle> {
+        Ok(ResidentHandle::with_guard(self.upload(source)?))
+    }
+
+    fn upload(&self, source: &TensorState) -> Result<ResidentState> {
         if !Arc::ptr_eq(&self.layout.spec.0, &source.spec.0) {
             return Err(rejected(
                 "foreign Host state, use the spec that authorized this Device plan".into(),
@@ -290,7 +328,7 @@ impl ResidentFeedbackSession {
     /// this invocation. A later request exceeding its loans fails closed.
     pub fn warmup(
         &self,
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch_byte_limit: usize,
@@ -300,7 +338,7 @@ impl ResidentFeedbackSession {
 
     fn warmup_from(
         &self,
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
         grown: Option<&ResidentState>,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
@@ -324,7 +362,7 @@ impl ResidentFeedbackSession {
     /// Successful binding transfers those loans to the dispatch.
     pub fn enqueue(
         &self,
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch: &mut Vec<PluginDeviceAllocation>,
@@ -334,7 +372,7 @@ impl ResidentFeedbackSession {
 
     fn enqueue_from(
         &self,
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
         grown: Option<&ResidentState>,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
@@ -374,7 +412,7 @@ pub enum ResidentCycleRun {
     Pinned {
         /// First pinned output in compiled graph order, including feedback.
         output: usize,
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
     },
 }
 
@@ -398,7 +436,7 @@ impl ResidentFeedbackCycle {
 
     /// Run and fence synchronously, leaving publication to the caller.
     /// Abort the reservation if any destination is still pinned.
-    pub fn run(&mut self, ticket: WriteTicket<ResidentState>) -> Result<ReadyResidentStep> {
+    pub fn run(&mut self, ticket: ResidentTicket) -> Result<ReadyResidentStep> {
         match self.try_run(ticket)? {
             ResidentCycleRun::Ready(step) => Ok(step),
             ResidentCycleRun::Pinned { output, .. } => Err(rejected(format!(
@@ -410,7 +448,7 @@ impl ResidentFeedbackCycle {
     /// Like [Self::run], but return the original ticket on destination
     /// contention. The same receipt and cancellation handle remain valid.
     /// Invalid bindings and execution failures always consume the ticket.
-    pub fn try_run(&mut self, ticket: WriteTicket<ResidentState>) -> Result<ResidentCycleRun> {
+    pub fn try_run(&mut self, ticket: ResidentTicket) -> Result<ResidentCycleRun> {
         ticket.ensure_active()?;
         let base = ticket.base().get();
         if !Rc::ptr_eq(&self.layout, &base.layout) {
@@ -439,7 +477,7 @@ pub struct PendingResidentStep {
     // A growth step runs on the destination, while the ticket still pins
     // the source profile until publication.
     layout: Rc<Layout>,
-    submitted: Option<(WriteTicket<ResidentState>, PendingDeviceDispatch)>,
+    submitted: Option<(ResidentTicket, PendingDeviceDispatch)>,
 }
 
 impl PendingResidentStep {
@@ -452,7 +490,7 @@ impl PendingResidentStep {
 
 impl ReadyResidentStep {
     fn new(
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
         layout: Rc<Layout>,
         completed: CompletedDeviceDispatch,
     ) -> Result<Self> {
@@ -503,7 +541,7 @@ impl Drop for PendingResidentStep {
 /// Dropping this value aborts without mutating the committed state.
 #[must_use = "publish or discard the completed step"]
 pub struct ReadyResidentStep {
-    ticket: WriteTicket<ResidentState>,
+    ticket: ResidentTicket,
     state: ResidentState,
     outputs: Vec<PluginDeviceTensor>,
     /// Exclusive scratch returned after completion.
@@ -513,7 +551,7 @@ pub struct ReadyResidentStep {
 /// Successful commit with the exact version, ordinary outputs in graph
 /// order and any scratch that was not already reclaimed after the fence.
 pub struct PublishedResidentStep {
-    pub state: VersionPin<ResidentState>,
+    pub state: ResidentPin,
     pub outputs: Vec<PluginDeviceTensor>,
     pub scratch: Vec<PluginDeviceAllocation>,
 }
@@ -565,18 +603,6 @@ impl ResidentCandidate<'_> {
 }
 
 impl ReadyResidentStep {
-    fn check_destination(&self) -> Result<()> {
-        self.ticket.ensure_active()?;
-        let stream = &self.state.layout.stream;
-        if Rc::ptr_eq(&self.ticket.base().get().layout, &self.state.layout) {
-            // Already fenced on the same plan. Independent work may be pending.
-            stream.ensure_not_quarantined()?;
-        } else {
-            stream.ensure_idle()?;
-        }
-        Ok(())
-    }
-
     /// Decide once outside coordinator locks. Returning Abort, an error or
     /// unwinding discards all candidate outputs. Do not perform external
     /// effects here. Only a successful publication authorizes delivery.
@@ -591,7 +617,8 @@ impl ReadyResidentStep {
         self,
         decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
     ) -> Result<Option<Self>> {
-        self.check_destination()?;
+        self.ticket.ensure_active()?;
+        ResidentPublication::check(self.ticket.base().get(), &self.state)?;
         match decide(ResidentCandidate(&self))? {
             StateDecision::Abort => Ok(None),
             StateDecision::Publish => Ok(Some(self)),
@@ -599,8 +626,7 @@ impl ReadyResidentStep {
     }
 
     pub fn publish(self) -> Result<PublishedResidentStep> {
-        // A later submission can quarantine the runtime even during a decision.
-        self.check_destination()?;
+        self.ticket.ensure_active()?;
         Ok(PublishedResidentStep {
             state: self.ticket.publish_pinned(self.state)?,
             outputs: self.outputs,

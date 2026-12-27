@@ -35,8 +35,9 @@ pub use feedback::growth::{FeedbackGrowth, GrowthCost, HostPrefixCopy, PrefixGro
 pub use feedback::resident::{
     PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
     ResidentCycleRun, ResidentFeedbackCycle, ResidentFeedbackSession, ResidentGrowth,
-    ResidentGrowthCost, ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentState,
-    ResidentTransfer, ResidentTransferLimits, StagedResidentGrowth,
+    ResidentGrowthCost, ResidentHandle, ResidentHandoff, ResidentPin, ResidentPrefetch,
+    ResidentReplica, ResidentState, ResidentTicket, ResidentTransfer, ResidentTransferLimits,
+    StagedResidentGrowth,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,
@@ -47,8 +48,8 @@ mod region;
 pub use region::{StateDecline, StateProgram, StateSelection};
 mod publication;
 pub use publication::{
-    ForkPoint, StateConflict, StateHandle, StateVersion, VersionPin, WriteCancellation,
-    WriteOutcome, WriteReceipt, WriteTicket,
+    ForkPoint, PublicationGuard, StateConflict, StateHandle, StateVersion, VersionPin,
+    WriteCancellation, WriteOutcome, WriteReceipt, WriteTicket,
 };
 
 use crate::{HostTensorRef, InferenceSession, Result, SessionBuilder, SessionError, Tensor};
