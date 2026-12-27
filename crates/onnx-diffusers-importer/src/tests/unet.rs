@@ -8,7 +8,7 @@ fn data(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i % 19) as f32 - 9.) / 32.).collect()
 }
 
-fn checkpoint(xl: bool, dtype: &str) -> TempDir {
+pub(super) fn checkpoint(xl: bool, dtype: &str) -> TempDir {
     let (root, _) = fixture(if xl {
         Pipeline::StableDiffusionXLPipeline
     } else {
