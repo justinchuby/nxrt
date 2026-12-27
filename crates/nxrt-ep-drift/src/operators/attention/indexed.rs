@@ -62,10 +62,12 @@ impl Plan {
 
 fn shape(g: &Graph, id: ValueId, dtype: DataType) -> Option<Vec<usize>> {
     let v = g.value(id);
-    if v.dtype() != dtype {
+    if v.tensor_dtype()? != dtype {
         return None;
     }
-    let dims = as_static_shape(v.shape())?;
+    // Unknown rank also has an empty raw shape. Only a known rank of
+    // zero authorizes one scalar read across every row and key.
+    let dims = as_static_shape(v.tensor_shape()?)?;
     checked_dims(&dims)?;
     Some(dims)
 }
@@ -213,12 +215,13 @@ fn mask_broadcast(
         .collect::<std::result::Result<Vec<_>, _>>()
         .ok()?;
     let input = shape(g, source, dtype)?;
-    let output = as_static_shape(g.value(mask).shape())?;
+    let output = as_static_shape(g.value(mask).tensor_shape()?)?;
     // The two broadcasts prove every source axis is either singleton
     // or the corresponding score extent. Preserve per-key addressing
     // when the author expanded only the batch, head or query axes.
-    (!input.is_empty()
-        && output.last() == Some(&scores[3])
+    // Rank zero broadcasts over every key. Expanding it to a short
+    // vector still hides the suffix, so prove the full key extent too.
+    (output.last() == Some(&scores[3])
         && nxrt_ir::broadcast_shapes(&input, &target).ok()? == output
         && nxrt_ir::broadcast_shapes(&output, &scores).ok()? == scores)
         .then_some((source, n.id()))
@@ -261,7 +264,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     let mut inputs = vec![query, k.logical, v.logical];
     let mut boolean_mask = false;
     if let Some(&Some(mask)) = n.inputs().get(3) {
-        let dtype = g.value(mask).dtype();
+        let dtype = g.value(mask).tensor_dtype()?;
         if !matches!(dtype, DataType::Float32 | DataType::Bool) {
             return None;
         }
@@ -880,6 +883,138 @@ mod tests {
             g.validate().unwrap();
             assert_eq!(g.num_nodes() == 1, fused);
         }
+    }
+
+    #[test]
+    fn scalar_addressing_requires_known_rank_and_full_expansion() {
+        for (known, keys) in [(false, None), (false, Some(6)), (true, Some(1))] {
+            let mut g = graph();
+            let source = g.create_value(DataType::Bool, vec![]);
+            g.add_input(source);
+            if !known {
+                g.value_mut(source).clear_shape();
+            }
+            let mask = keys.map_or(source, |k| expand_row(&mut g, source, [2, 2, 1, k]));
+            let id = g.value(g.outputs()[0]).producer().unwrap();
+            let mut inputs = g.node(id).inputs().to_vec();
+            inputs.push(Some(mask));
+            g.set_node_inputs(id, inputs);
+            rewrite(&mut g);
+            if keys.is_none() {
+                assert_eq!(g.node(id).op_type, "Attention");
+            } else {
+                // Keep the Expand. A one-key result still excludes the
+                // other keys even when it was produced from a scalar.
+                let node = g.node(g.value(g.outputs()[0]).producer().unwrap());
+                let plan = Plan::resolve(&g, node).unwrap();
+                assert_eq!(node.inputs()[3], Some(mask));
+                assert_eq!(plan.geometry[11], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_masks_stream_without_a_materializable_score_grid() {
+        for dtype in [DataType::Bool, DataType::Float32] {
+            for expanded in [false, true] {
+                for subgroup in [false, true] {
+                    let mut g = oversized_grid(4);
+                    let scalar = g.create_value(dtype, vec![]);
+                    g.add_input(scalar);
+                    let mask = if expanded {
+                        expand_row(&mut g, scalar, [2, 2, 4096, 196608])
+                    } else {
+                        scalar
+                    };
+                    let id = g.value(g.outputs()[0]).producer().unwrap();
+                    g.replace_input(id, 3, Some(mask));
+                    let before = g.num_nodes();
+                    Fuse { subgroup }.run(&mut g, &PassContext::new()).unwrap();
+                    g.validate().unwrap();
+                    if !subgroup {
+                        assert_eq!(g.num_nodes(), before);
+                        continue;
+                    }
+                    assert_eq!(g.num_nodes(), 1, "{dtype:?}, expanded={expanded}");
+                    let node = g.nodes().values().next().unwrap();
+                    let plan = Plan::resolve(&g, node).unwrap();
+                    assert_eq!(node.inputs()[3], Some(scalar));
+                    assert!(plan.inputs[3].is_empty());
+                    assert_eq!(plan.mask, Some([1; 4]));
+                    assert_eq!(plan.geometry[11], 1);
+                    assert_eq!(plan.pages.boolean_mask, dtype == DataType::Bool);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a built Drift Metal backend with subgroup support"]
+    fn metal_expanded_scalar_rebinds_over_paged_prefixes() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+        let backend = Arc::new(Backend::load(&path)?);
+        assert!(backend.builder_api.supports_subgroup());
+        const PAGE: usize = 16_384;
+        let q = [0f32; 16];
+        let k = vec![0f32; 3 * PAGE * 4];
+        let v: Vec<_> = [2f32, 6., 10.]
+            .into_iter()
+            .flat_map(|value| std::iter::repeat_n(value, PAGE * 3))
+            .collect();
+        let table = [0i32, 1, 2, 2, 1, 0];
+        let lengths = [2 * PAGE as i64, PAGE as i64];
+        let fp = DataType::Float32;
+        for dtype in [DataType::Bool, fp] {
+            let mut g = with_pages(1, 2, PAGE);
+            let scalar = g.create_value(dtype, vec![]);
+            g.add_input(scalar);
+            let grid = expand_row(&mut g, scalar, [2, 2, 1, 3 * PAGE]);
+            let end = g.create_value(DataType::Int64, static_shape([2]));
+            g.add_input(end);
+            let id = g.value(g.outputs()[0]).producer().unwrap();
+            let mut inputs = g.node(id).inputs().to_vec();
+            inputs.extend([Some(grid), None, None, Some(end)]);
+            g.set_node_inputs(id, inputs);
+            Fuse { subgroup: true }
+                .run(&mut g, &PassContext::new())
+                .unwrap();
+            g.validate().unwrap();
+            assert_eq!(g.num_nodes(), 1);
+            let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+            assert!(plan.inputs[3].is_empty());
+            let kernel = plan.prepare(backend.clone())?;
+            for visible in [true, false, true] {
+                let keep = u8::from(visible);
+                let bias = if visible { 2f32 } else { f32::NEG_INFINITY };
+                let mask = if dtype == fp {
+                    std::ptr::from_ref(&bias).cast()
+                } else {
+                    std::ptr::from_ref(&keep).cast()
+                };
+                let result = stream_tests::run(
+                    plan,
+                    kernel.as_ref(),
+                    &[
+                        (q.as_ptr().cast(), fp),
+                        (k.as_ptr().cast(), fp),
+                        (v.as_ptr().cast(), fp),
+                        (mask, dtype),
+                        (lengths.as_ptr().cast(), DataType::Int64),
+                        (table.as_ptr().cast(), DataType::Int32),
+                    ],
+                )?;
+                // Lane zero averages two pages. Lane one starts at page two.
+                assert_eq!(result.len(), 12);
+                for (lane, want) in result.chunks_exact(6).zip([4., 10.]) {
+                    let expected = if visible { want } else { 0. };
+                    assert!(
+                        lane.iter().all(|&v| (v - expected).abs() < 1e-4),
+                        "{dtype:?} {visible} {lane:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

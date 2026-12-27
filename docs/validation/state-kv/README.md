@@ -827,7 +827,7 @@ rows added 8 bytes instead of 256. Eight chunk rows added 32 instead of
 keeps one byte per key. Drift writes one bit per key to a private INT32
 input, rounding each row up to a whole word. The scalar mask broadcasts.
 A short vector hides every missing key, including unused bits in its last
-word. The 32,768-key packing test checks a 4,096-byte payload. Run both
+word. The 32,768-key packing test checks a 4,096-byte payload. Run the
 indexed kernel tests by replacing the exact filter with
 `attention::indexed::tests::metal_` and removing `--exact`.
 
@@ -878,6 +878,34 @@ engine binding before any provider packing.
 Run it with partition compilation both on and off. With compilation on,
 the full reader emitted one node. The 48-key local view retained the
 three-stage fallback. Both preserve the version and exact binding limits.
+
+#### Scalar visibility and bias
+
+The [indexed tests](../../../crates/nxrt-ep-drift/src/operators/attention/indexed.rs)
+separate two checks.
+
+- The rewrite test uses a logical `[2,2,4096,196608]` score grid
+  (3,221,225,472 elements). Direct and expanded Boolean and FP32 scalars
+  each bind a single value. Only a streaming-capable plan may fuse this
+  graph. This test inspects the plan without executing that workload.
+- On Apple M5 Ultra, `metal_expanded_scalar_rebinds_over_paged_prefixes`
+  runs a smaller graph with three physical pages of 16,384 keys each.
+  Each of two heads reads the same pages in opposite order across two
+  sequences. The first sequence sees two pages and averages 2 and 6.
+  The second sees only the page containing 10. Rebinding the same kernel
+  from visible to hidden and back returns (4, 10), (0, 0), (4, 10)
+  for both a Boolean mask and FP32 bias. This checks addressing and
+  rebinding. No timing or peak-memory claim follows from this test.
+
+Use the backend setup above and run the correctness checks under the
+shared host lock with ORT unavailable.
+
+```sh
+cargo test --locked -p nxrt-ep-drift --no-default-features --lib -- \
+    --ignored --test-threads=1 attention::indexed::
+cargo test --locked -p nxrt-engine --test state_kv_pages -- \
+    --ignored --test-threads=1 replica:: --skip probe::
+```
 
 #### Single query over paged KV
 
