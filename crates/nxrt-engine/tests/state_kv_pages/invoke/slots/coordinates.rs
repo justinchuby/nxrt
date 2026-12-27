@@ -310,7 +310,12 @@ fn empty_needs_an_append_and_fixed_remaining_axes_in_every_consumer() -> anyhow:
         fixed.intersect(growing)?,
         variable_width,
     ] {
-        assert!(needs_seed.requires_bundle_seed());
+        assert!(!needs_seed.supports_empty_bundle());
+        assert!(
+            needs_seed
+                .zeroed_fields(&nxrt_session::HostTensorAllocator::standalone())
+                .is_err()
+        );
         assert!(
             needs_seed
                 .empty()

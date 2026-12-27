@@ -504,3 +504,6 @@ mod portable;
 
 #[path = "slots/coordinates.rs"]
 mod coordinates;
+
+#[path = "slots/latent.rs"]
+mod latent;

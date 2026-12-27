@@ -672,28 +672,6 @@ fn normalize_axis(axis: i64, rank: usize) -> Option<usize> {
     }
 }
 
-fn scan_list_attr(node: &Node, name: &str, count: usize, default: i64) -> Result<Vec<i64>> {
-    match node.attr(name) {
-        None => Ok(vec![default; count]),
-        Some(attr) => {
-            let values = attr.as_ints().ok_or_else(|| RuntimeError::ControlFlow {
-                op: "Scan".to_string(),
-                reason: format!("attribute '{name}' must be an INTS list"),
-            })?;
-            if values.len() != count {
-                return Err(RuntimeError::ControlFlow {
-                    op: "Scan".to_string(),
-                    reason: format!(
-                        "attribute '{name}' has {} value(s), expected {count}",
-                        values.len()
-                    ),
-                });
-            }
-            Ok(values.to_vec())
-        }
-    }
-}
-
 pub use crate::is_control_flow_op;
 
 use nxrt_ep_api::capability::{is_cast_map, is_dict_vectorizer, is_zip_map};

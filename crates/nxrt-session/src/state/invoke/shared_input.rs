@@ -163,9 +163,38 @@ impl SharedStateInput {
         }
     }
 
-    /// True when an empty initializer cannot supply the bundle fields.
-    pub fn requires_bundle_seed(&self) -> bool {
-        matches!(self.0, Input::Bundle(_, None))
+    /// All consumers agree on a zero-length append history.
+    pub fn supports_empty_bundle(&self) -> bool {
+        matches!(self.0, Input::Bundle(_, Some(_)))
+    }
+
+    /// Create a fresh immutable value only on explicit request. A fixed
+    /// shape proves the size, never that zeros are a meaningful seed.
+    pub fn zeroed_fields(&self, allocator: &crate::HostTensorAllocator) -> Result<StateValue> {
+        let Input::Bundle(binding, _) = &self.0 else {
+            return Err(rejected(
+                "zero initialization requires a TensorBundle, use empty or initial for KVCache"
+                    .into(),
+            ));
+        };
+        let shapes = binding
+            .spec
+            .fields
+            .iter()
+            .map(|f| {
+                nxrt_ir::as_static_shape(&f.shape).ok_or_else(|| {
+                    rejected(format!(
+                        "cannot zero symbolic field {:?}, supply initial_fields",
+                        f.name
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut fields = Vec::with_capacity(shapes.len());
+        for (field, shape) in binding.spec.fields.iter().zip(shapes) {
+            fields.push(allocator.zeros(field.dtype, shape)?);
+        }
+        binding.retain(fields, None)
     }
 
     pub fn initial_fields(&self, fields: Vec<(&str, Tensor)>) -> Result<StateValue> {

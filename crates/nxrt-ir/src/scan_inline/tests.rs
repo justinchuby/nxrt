@@ -332,6 +332,29 @@ fn assert_unchanged(before: &Graph, after: &Graph) {
 }
 
 #[test]
+fn empty_or_invalid_scans_cannot_run_as_one_iteration() {
+    let empty = build_hybrid(0);
+    assert_unchanged(&empty.graph, &inline_single_trip_scan_bodies(&empty.graph));
+    let mut mismatch = build_hybrid(1);
+    mismatch
+        .graph
+        .value_mut(mismatch.scan_out)
+        .set_shape(static_shape([0, 2, 4]));
+    assert_unchanged(
+        &mismatch.graph,
+        &inline_single_trip_scan_bodies(&mismatch.graph),
+    );
+    for name in ["scan_input_directions", "scan_output_directions"] {
+        let mut h = build_hybrid(1);
+        h.graph
+            .node_mut(h.scan)
+            .attributes_mut()
+            .insert(name.into(), Attribute::Ints(vec![2]));
+        assert_unchanged(&h.graph, &inline_single_trip_scan_bodies(&h.graph));
+    }
+}
+
+#[test]
 fn leaves_multi_trip_scan_untouched() {
     // Recurrent, but the scan axis is a concrete extent 3 (a real multi-trip /
     // prefill Scan) — must NOT be statically collapsed to one iteration.

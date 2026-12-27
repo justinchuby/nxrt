@@ -96,8 +96,8 @@ the entire pattern of equalities. For example, [B,H] and [B,H] cannot be
 shared with [X,H] and [Y,H] even if X and Y happen to be equal today.
 
 [Mobius](MOBIUS_MODELING.md#authoring-a-fixed-bundle) checks declarations
-and cross-component slot compatibility. A shared bundle requires an
-explicit seed. `NativeStateGraph::new` retains the source and validated
+and cross-component slot compatibility. A shared bundle needs an explicit
+initialization policy. `NativeStateGraph::new` retains the source and validated
 plan. Calling `lower()` explicitly expands each opaque port in place into
 ordered tensor ports and returns their IDs keyed by source version.
 For named calls, pass the original graph to `InvocationSession`. It checks
@@ -124,11 +124,22 @@ A clone pins one immutable version. Explicit export returns new writable
 Host tensors, including a copy of the stream. The caller chooses which
 version to consume next.
 
-A managed workflow declares a fixed `TensorBundle` slot with `initializer: required`.
-Use `ManagedWorkflow::initial_fields` followed by `start`. A package creates a
-fresh owner per slot by default. Set `ManagedLoadOptions::owners` to the
-same owner used by a raw session for an explicit handoff. The engine entry
-point that requires empty initialization cannot start such a program.
+Choose the initialization policy per slot. Static shapes establish how
+much storage a field needs. Only the caller or workflow knows its initial value.
+
+| Workflow declaration | Bare graph equivalent | When to use it |
+| --- | --- | --- |
+| `initializer: zero` | `session.shared_state_input("prior")?.zeroed_fields(&allocator)?` | Every field has a static shape and the model specifies all-zero bits, such as an initial Scan carry. |
+| `initializer: required` | `session.initial_fields("prior", fields)?` | A caller supplies a full snapshot, learned initial state, runtime dimensions or an explicit RNG seed. |
+| `initializer: empty` | `session.empty("prior")?` | All consumers prove an empty history with known remaining dimensions. |
+
+Each `start(&[])` creates fresh automatic values using the workflow's
+allocator for zeroed fields. Only `required` slots accept overrides via
+`ManagedWorkflow::initial_fields` and `start`. Automatic engine startup
+rejects those slots. A package creates a fresh owner per slot by default.
+Set `ManagedLoadOptions::owners` to the same owner used by a raw session
+for an explicit handoff to a required slot.
+
 A single slot trajectory can include calls to KV and fixed-state graphs.
 For an earlier cut, retain each overwritten fixed value. A row prefix
 cannot restore it. A snapshot limit failure aborts the entire attempt.
@@ -2527,8 +2538,9 @@ operators, local functions, custom domains and state overloads. Native
 graphs may also import standard `ai.onnx.ml` opsets 1 through 5.
 Those operators cannot consume opaque values. Structural recognition
 of tensor state retains its original domain restrictions. The only
-supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop)
-and [tensor branches](#select-a-state-transition-with-if).
+supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop),
+[sequence scans](#scan-a-sequence-under-one-checkpoint) and
+[tensor branches](#select-a-state-transition-with-if).
 Concrete shapes must agree with all declared symbols.
 
 |Operation|Contract|Standard expansion|
@@ -2606,6 +2618,37 @@ Indexed banks and quantized caches use standard tensor
 paths. Linear attention, causal convolution, forward recurrent cells,
 streaming windows and Philox streams use the [bundle contract](#fixed-tensor-bundles) with standard tensor export.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
+
+### Choosing the persistent representation
+
+Start with the smallest value a future query will need. The graph describes
+the computation on that value. Check the chosen provider separately.
+
+| Persistent state | Reader | Native CPU evidence and boundary |
+| --- | --- | --- |
+| K and V rows | `KVAttention` per layer | [Window, bias and sink combinations](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs) can stay on pages. [Public score stages](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs) can require a dense result. |
+| K and V rows | `KVRead` followed by custom math | [Old and new versions](../../crates/nxrt-engine/tests/state_kv_pages/invoke/read.rs) agree across dense and paged stores. Projection can copy the history. |
+| Shared latent and rotated position rows | Ordinary tensor math | [Multi-head latent attention](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/latent.rs) uses a growing `TensorBundle`. Host concatenation can copy the prefix. |
+| A recurrent matrix and convolution history | A state transition per chunk | [Linear attention and causal convolution](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/sequence.rs) publish both at the selected cut. Recovery needs the corresponding matrix. |
+
+In the latent example each row of H contains two content coordinates and
+two already rotated position coordinates shared by both heads. For each
+head let A expand the row into a key and B project its content into a value.
+The position rows of B are zero. For the last query in a chunk, all rows
+are visible. Associativity gives two equivalent computations.
+
+```text
+Expanded   softmax(q (H A)ᵀ / 2) (H B)
+Absorbed   (softmax((q Aᵀ / 2) Hᵀ) H) B
+```
+
+The graph uses the second form. An independent FP64 reference explicitly
+expands each key and value. The test changes content and position separately,
+drops both writers and queries every branch again from a read-only session.
+At FP32 the logical history is 16 bytes per token, compared with 48 for two
+heads each storing a four-element key and a two-element value. These counts
+exclude workspace, copies and allocator overhead. The fixture exercises
+state composition and provides no evidence of a fused MLA kernel.
 
 ### Producers without a local reader
 
@@ -3757,8 +3800,8 @@ captures and counts both arms against construction limits. Both arms
 must return the same nonempty list of fixed tensor shapes and dtypes.
 Only the selected arm runs. Admission checks both arms for hidden state,
 even when the caller always selects the other one. Keep opaque operations
-outside the branches. Tensor branches and closed loops can nest within
-one another. The ONNX `Scan` operator remains unsupported in this profile.
+outside the branches. Tensor branches, closed loops and sequence scans
+can nest within one another.
 
 The [Native CPU test](../../crates/nxrt-mobius/src/state/tests/conformance/native_if.rs)
 round-trips the graph through ONNX. An invalid index is harmless when
@@ -3780,8 +3823,8 @@ StateRead ─► Loop (latent, stream, order) ─► StateReplace ─► one can
 ```
 
 A branch can capture a tensor used only in a deeper arm. Look up its
-definition through enclosing branches, stopping at the nearest loop.
-A tensor from outside that loop must first enter as a positional carry.
+definition through enclosing branches, stopping at the nearest Loop or Scan.
+A tensor from outside that scope must first enter through a positional input.
 Symbol IDs are local to each graph. Mobius gives definitions and all
 their lexical uses the same new name when attaching a subtree. The
 parent pays for every descendant node and inline constant, including
@@ -3796,6 +3839,56 @@ the original checkpoint intact. Cancelling after staging also discards
 the entire candidate. Retrying on a fresh session reproduces the trace.
 An implicit generator in either arm prevents replayable execution even
 if that arm would be skipped.
+
+### Scan a sequence under one checkpoint
+
+Use standard ONNX `Scan` when the inputs determine the number of steps.
+A stream may deliver different chunk lengths to different sessions. Only
+the final carried tensors need to survive the call. Request a stacked
+output when a reader also needs every intermediate result.
+
+```text
+checkpoint ─► StateRead ─► h₀ ──► step ──► step ──► h₂ ─► StateReplace
+                                  ▲  │      ▲  │
+frames [D,T]       forward        x₀ │      x₁ │
+order  [T,D]       reverse        p₁ │      p₀ │
+                                     ▼         ▼
+stacked output [T,D]                 y₀        y₁
+```
+
+```rust,ignore
+use nxrt_mobius::builder::ScanAxis::{Forward, Reverse};
+let fields = checkpoint.read(&mut op)?;
+let step = op.tensor_scan(
+    &[&fields[0]],
+    &[(&frames, Forward(-1)), (&order, Reverse(0))],
+    &[Forward(0)],
+    body,
+)?;
+let updated = checkpoint.replace(&mut op, &[("hidden", &step.carried[0])])?;
+root.bundle_output("updated", &updated)?;
+root.output("rows", &step.scans[0])?;
+```
+
+The body takes the current carries followed by one slice per input.
+Return the next carries followed by one row per requested output.
+An empty output-axis list requests final carries only. With no carries,
+the body maps each slice independently. Each axis addresses the full
+tensor. Output reversal changes row order only. Input reversal applies
+within the supplied chunk, so callers splitting a reversed stream must
+supply its chunks in execution order.
+
+The native profile requires the same declared iteration extent on every
+sequence. It can be symbolic. Per-step tensors have fixed shapes and each
+carry preserves dtype and shape. At zero steps the initial carries pass
+through unchanged and the stacked tensors have a zero iteration extent.
+A single-trip specialization requires exactly one step at dispatch.
+
+The [Native CPU test](../../crates/nxrt-mobius/src/state/tests/conformance/native_scan.rs)
+round-trips through ONNX and compares a three-step call with chunks of
+lengths one, zero and two across sessions. A failing final gather and
+cancellation after staging both leave the initial state available for
+retry. No intermediate step acquires publication rights.
 
 ### Cancel and replay a graph loop
 

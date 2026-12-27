@@ -128,6 +128,7 @@ pub const TARGET_ONNX_OPSET: u64 = 29;
 /// Descriptor for the same vendored schema that defines [`onnx`].
 pub const ONNX_FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/onnx_descriptor.bin"));
+pub mod scan;
 mod scan_inline;
 mod shape;
 pub mod shape_transform;
