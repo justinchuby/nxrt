@@ -4,16 +4,31 @@ use super::*;
 use nxrt_mobius::builder::Limits as GraphLimits;
 use nxrt_session::{InferenceSession, Tensor};
 use std::sync::Arc;
-fn weights(n: usize) -> Vec<f32> {
+pub(super) fn weights(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i % 19) as f32 - 9.) / 64.).collect()
 }
 pub(super) fn checkpoint(guided: bool) -> TempDir {
+    packed_checkpoint(guided, None)
+}
+
+pub(super) fn packed_checkpoint(guided: bool, bria: Option<BriaModel>) -> TempDir {
     let (root, _) = fixture(Pipeline::FluxPipeline);
-    write(
-        root.path(),
-        "transformer/config.json",
-        json!({"_class_name":"FluxTransformer2DModel","num_layers":1,"num_single_layers":1,"attention_head_dim":8,"num_attention_heads":2,"patch_size":1,"in_channels":16,"joint_attention_dim":32,"pooled_projection_dim":8,"axes_dims_rope":[2,2,4],"guidance_embeds":guided}),
-    );
+    let mut cfg = json!({"num_layers":1,"num_single_layers":1,"attention_head_dim":8,"num_attention_heads":2,"patch_size":1,"in_channels":16,"joint_attention_dim":32,"axes_dims_rope":[2,2,4],"guidance_embeds":guided});
+    if let Some(model) = bria {
+        cfg["_class_name"] = json!(match model {
+            BriaModel::Bria => "BriaTransformer2DModel",
+            BriaModel::Fibo => "BriaFiboTransformer2DModel",
+        });
+        cfg["rope_theta"] = json!(400);
+        cfg["time_theta"] = json!(800);
+        if matches!(model, BriaModel::Fibo) {
+            cfg["text_encoder_dim"] = json!(12);
+        }
+    } else {
+        cfg["_class_name"] = json!("FluxTransformer2DModel");
+        cfg["pooled_projection_dim"] = json!(8);
+    }
+    write(root.path(), "transformer/config.json", cfg);
     component_weights(
         &root
             .path()
@@ -21,13 +36,18 @@ pub(super) fn checkpoint(guided: bool) -> TempDir {
         "F32",
         weights,
         |pair| {
+            let prefix = if bria.is_some() {
+                "time_embed"
+            } else {
+                "time_text_embed"
+            };
             pair(
-                "time_text_embed.timestep_embedder.linear_1",
+                &format!("{prefix}.timestep_embedder.linear_1"),
                 &[16, 256],
                 true,
             );
             pair(
-                "time_text_embed.timestep_embedder.linear_2",
+                &format!("{prefix}.timestep_embedder.linear_2"),
                 &[16, 16],
                 true,
             );
@@ -37,16 +57,20 @@ pub(super) fn checkpoint(guided: bool) -> TempDir {
                     &[16, 256],
                     true,
                 );
-            }
-            if guided {
                 pair(
                     "time_text_embed.guidance_embedder.linear_2",
                     &[16, 16],
                     true,
                 );
             }
-            pair("time_text_embed.text_embedder.linear_1", &[16, 8], true);
-            pair("time_text_embed.text_embedder.linear_2", &[16, 16], true);
+            if bria.is_none() {
+                pair("time_text_embed.text_embedder.linear_1", &[16, 8], true);
+                pair("time_text_embed.text_embedder.linear_2", &[16, 16], true);
+            }
+            if matches!(bria, Some(BriaModel::Fibo)) {
+                pair("caption_projection.0.linear", &[8, 12], false);
+                pair("caption_projection.1.linear", &[8, 12], false);
+            }
             pair("context_embedder", &[16, 32], true);
             pair("x_embedder", &[16, 16], true);
             pair("transformer_blocks.0.norm1.linear", &[96, 16], true);

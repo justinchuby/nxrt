@@ -33,7 +33,10 @@ struct Config {
     attention_head_dim: usize,
     num_attention_heads: usize,
     joint_attention_dim: usize,
-    pooled_projection_dim: usize,
+    pooled_projection_dim: Option<usize>,
+    time_theta: Option<f32>,
+    rope_theta: Option<f64>,
+    text_encoder_dim: Option<usize>,
     guidance_embeds: bool,
     axes_dims_rope: [usize; 3],
 }
@@ -61,10 +64,54 @@ impl Inventory {
             .components
             .get(&Role::Denoiser)
             .context("missing transformer")?;
-        let c: Config =
-            serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
         ensure!(
-            c._class_name == "FluxTransformer2DModel"
+            source.class == "FluxTransformer2DModel",
+            "expected a FLUX transformer"
+        );
+        source.packed_flow(geometry, variant, limits, budget, admission)
+    }
+}
+
+/// Packed image denoisers with external prompt embeddings and raw scheduler time.
+#[derive(Clone, Copy)]
+pub enum BriaModel {
+    Bria,
+    Fibo,
+}
+
+impl BriaModel {
+    /// Read a standalone transformer directory. FIBO also requires
+    /// text_encoder_layers [dual + single, batch, tokens, text_encoder_dim].
+    pub fn import(
+        self,
+        dir: &Path,
+        geometry: FlowGeometry,
+        config: Limits,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<ComponentGraph> {
+        let class = match self {
+            Self::Bria => "BriaTransformer2DModel",
+            Self::Fibo => "BriaFiboTransformer2DModel",
+        };
+        Component::read(dir.into(), Role::Denoiser, class.into(), config)?
+            .packed_flow(geometry, None, limits, budget, admission)
+    }
+}
+impl Component {
+    fn packed_flow(
+        &self,
+        geometry: FlowGeometry,
+        variant: Option<&str>,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<ComponentGraph> {
+        let c: Config =
+            serde_json::from_value(self.config.clone()).context("transformer/config.json")?;
+        ensure!(
+            c._class_name == self.class
                 && c.patch_size == 1
                 && c.out_channels.unwrap_or(c.in_channels) == c.in_channels
                 && c.in_channels > 0,
@@ -89,6 +136,26 @@ impl Inventory {
             .checked_mul(c.num_attention_heads)
             .filter(|&w| (1..=65536).contains(&w))
             .context("invalid flow hidden width")?;
+        let valid = match c._class_name.as_str() {
+            "FluxTransformer2DModel" => {
+                c.pooled_projection_dim.is_some_and(|n| n > 0)
+                    && c.time_theta.is_none()
+                    && c.rope_theta.is_none()
+                    && c.text_encoder_dim.is_none()
+            }
+            "BriaTransformer2DModel" => {
+                !c.guidance_embeds
+                    && c.text_encoder_dim.is_none()
+                    && c.pooled_projection_dim.is_none()
+            }
+            "BriaFiboTransformer2DModel" => {
+                !c.guidance_embeds
+                    && c.text_encoder_dim.is_some_and(|n| n > 0)
+                    && c.pooled_projection_dim.is_none()
+            }
+            _ => false,
+        };
+        ensure!(valid, "unsupported flow conditioning");
         let inspected = self.inspect_weights(Role::Denoiser, variant, limits)?;
         let bindings = Bindings::new(&c, &inspected)?;
         let graph = bindings.model(geometry, width)?.build(budget)?;
@@ -101,12 +168,17 @@ impl Bindings<'_, Config> {
         let c = self.config;
         let linear = |name: &str, i, o| self.linear(name, i, o, true);
         let embed = |name: &str| -> Result<_> {
-            let stem = format!("time_text_embed.{name}_embedder");
+            let prefix = if c.pooled_projection_dim.is_some() {
+                "time_text_embed"
+            } else {
+                "time_embed"
+            };
+            let stem = format!("{prefix}.{name}_embedder");
             Ok(TimeEmbedding {
                 features: TimeFeatures {
                     width: 256,
                     frequency_shift: 0.,
-                    max_period: 10000.,
+                    max_period: c.time_theta.unwrap_or(10000.),
                     cosine_first: true,
                 },
                 input: linear(&format!("{stem}.linear_1"), 256, d)?,
@@ -186,14 +258,28 @@ impl Bindings<'_, Config> {
             text: linear("context_embedder", c.joint_attention_dim, d)?,
             time: embed("timestep")?,
             guidance: c.guidance_embeds.then(|| embed("guidance")).transpose()?,
-            pooled: [
-                linear(
-                    "time_text_embed.text_embedder.linear_1",
-                    c.pooled_projection_dim,
-                    d,
-                )?,
-                linear("time_text_embed.text_embedder.linear_2", d, d)?,
-            ],
+            rotary_base: c.rope_theta.unwrap_or(10000.),
+            conditioning: if let Some(pooled) = c.pooled_projection_dim {
+                FlowConditioning::Pooled([
+                    linear("time_text_embed.text_embedder.linear_1", pooled, d)?,
+                    linear("time_text_embed.text_embedder.linear_2", d, d)?,
+                ])
+            } else {
+                let captions = match c.text_encoder_dim {
+                    Some(dim) => (0..dual.len() + single.len())
+                        .map(|i| {
+                            self.linear(
+                                &format!("caption_projection.{i}.linear"),
+                                dim,
+                                d / 2,
+                                false,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    None => Vec::new(),
+                };
+                FlowConditioning::RawTime { captions }
+            },
             dual,
             single,
             final_modulation: linear("norm_out.linear", d, 2 * d)?,

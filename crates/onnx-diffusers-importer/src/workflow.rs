@@ -944,3 +944,40 @@ fn sampling_loop(body: Vec<WorkflowStep>, carried: Vec<WorkflowCarry>) -> Result
         carried_groups: vec![],
     })
 }
+
+impl ComponentGraph {
+    /// Package a standalone transformer invocation. The caller supplies the
+    /// graph inputs by name and owns the scheduler and any surrounding codecs.
+    pub fn into_transformer(self) -> Result<ModelArtifact<WeightStore>> {
+        let stage = Stage::learned("transformer", self)?;
+        let ports = stage.ports()?;
+        let (mut wf, model) = register_stages(WorkflowBuilder::new(), stage, [])?;
+        let mut inputs = BTreeMap::new();
+        for (name, port) in ports.inputs {
+            wf = wf.application_input(name.clone(), name.clone(), port);
+            inputs.insert(name.clone(), name);
+        }
+        let outputs = ports
+            .outputs
+            .keys()
+            .map(|k| (k.clone(), format!("prediction_{k}")))
+            .collect();
+        wf = wf.step(WorkflowStep::Invoke {
+            component: "transformer".into(),
+            inputs,
+            outputs,
+            state_groups: Default::default(),
+        });
+        for (name, port) in ports.outputs {
+            wf = wf.output(name.clone(), WorkflowOutputRole::Tensor, port);
+            wf = wf.emit(
+                name.clone(),
+                format!("prediction_{name}"),
+                WorkflowEmitMode::Replace,
+            );
+        }
+        Ok(model
+            .metadata(MetadataBuilder::new().workflow(wf.build()?).build()?)?
+            .finish()?)
+    }
+}

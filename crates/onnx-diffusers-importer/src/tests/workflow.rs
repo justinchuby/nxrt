@@ -379,36 +379,26 @@ fn package_with_trace(
     model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
     estimate: Option<&str>,
 ) -> Result<Engine> {
-    let standalone_unet = !model.components().any(|(n, _)| n == "clip");
-    let flow = model.components().any(|(name, _)| name == "transformer");
-    let xl = model.components().any(|(name, _)| name == "clip2");
+    let primary = ["clip", "transformer", "unet"]
+        .into_iter()
+        .find(|name| model.component(name).is_some())
+        .unwrap();
     let variant = path.join("portable");
     fs::create_dir(&variant)?;
     let mut locations = BTreeMap::new();
     for (name, file) in [
         ("clip", "text_encoder/model.safetensors"),
-        if flow {
-            (
-                "transformer",
-                "transformer/diffusion_pytorch_model.safetensors",
-            )
-        } else {
-            ("unet", "unet/diffusion_pytorch_model.safetensors")
-        },
+        (
+            "transformer",
+            "transformer/diffusion_pytorch_model.safetensors",
+        ),
+        ("unet", "unet/diffusion_pytorch_model.safetensors"),
         ("vae", "vae/diffusion_pytorch_model.safetensors"),
-    ]
-    .into_iter()
-    .chain(
-        model
-            .components()
-            .any(|(n, _)| n == "checker")
-            .then_some(("checker", "safety_checker/model.safetensors")),
-    )
-    .chain((xl || flow).then_some((
-        if flow { "t5" } else { "clip2" },
-        "text_encoder_2/model.safetensors",
-    ))) {
-        if standalone_unet && name != "unet" {
+        ("checker", "safety_checker/model.safetensors"),
+        ("clip2", "text_encoder_2/model.safetensors"),
+        ("t5", "text_encoder_2/model.safetensors"),
+    ] {
+        if model.component(name).is_none() {
             continue;
         }
         let source = path.join(file).canonicalize()?;
@@ -460,7 +450,7 @@ fn package_with_trace(
     write(
         path,
         "manifest.json",
-        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":if standalone_unet {"unet.onnx"} else {"clip.onnx"},"inference_metadata":"assembly.json"}}}}}}}),
+        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":format!("{primary}.onnx"),"inference_metadata":"assembly.json"}}}}}}}),
     );
     open_engine(path)
 }
@@ -1140,5 +1130,90 @@ fn native_pixel_ddim_matches_three_steps() -> Result<()> {
     cfg["attention_head_dim"] = json!(3);
     write(root.path(), "unet/config.json", cfg);
     assert!(format!("{:#}", build(16).err().unwrap()).contains("head"));
+    Ok(())
+}
+
+// Diffusers 0fe91f0, raw time, zero text positions, raster image IDs.
+// Every parameter and each input tensor starts its own flow::weights sequence.
+#[test]
+fn native_packed_predictions_match_bria_and_fibo() -> Result<()> {
+    let expected: [[f32; 64]; 2] = [
+        [
+            0.5895895, -0.121873, -0.8312371, -0.4355498, -0.5506154, 0.5714911, 0.6968478,
+            0.2771024, -0.9436694, -0.4947966, -0.5422636, 0.3546053, 0.8041061, 0.6691214,
+            -0.3831551, -0.4296441, 0.5974754, 0.1184995, -0.8111763, -0.338498, -0.6011565,
+            0.4395692, 0.7014581, 0.3998289, -0.7056967, -0.5770535, -0.3547524, -0.0074889,
+            0.8054408, 0.4794185, -0.0568333, -0.6823061, 0.5962361, 0.0614133, -0.5905405,
+            -0.3479428, -0.4083802, 0.0963784, 0.6962942, 0.0791565, -0.4720112, -0.7664177,
+            -0.1637549, -0.1779191, 0.7963524, 0.3916034, 0.0628322, -0.5944468, 0.6241584,
+            -0.3824893, -0.5455084, -0.5813473, -0.1142738, 0.1438749, 0.7243475, -0.1354655,
+            -0.453961, -0.8590554, -0.0004178, 0.0194778, 0.8245366, 0.3264742, -0.0879739,
+            -0.5375813,
+        ],
+        [
+            0.5890865, -0.1224241, -0.8265439, -0.43754, -0.5564845, 0.5714743, 0.6964046,
+            0.2705771, -0.9403448, -0.4786842, -0.5453606, 0.3492539, 0.8037226, 0.6697667,
+            -0.3884445, -0.4253547, 0.5986016, 0.1184226, -0.8091721, -0.3407273, -0.6080483,
+            0.4409189, 0.7026765, 0.3943891, -0.704659, -0.5623379, -0.357744, -0.0121388,
+            0.8067514, 0.4806148, -0.0624508, -0.6805061, 0.5984845, 0.0613322, -0.5884557,
+            -0.3504927, -0.4142537, 0.0964631, 0.6986283, 0.0730005, -0.4710297, -0.7553199,
+            -0.1662208, -0.1829554, 0.7987721, 0.3928301, 0.0582848, -0.5934505, 0.6267916,
+            -0.3855644, -0.5429767, -0.5858397, -0.1187547, 0.1444245, 0.7270764, -0.1435767,
+            -0.4530321, -0.8476526, -0.0018778, 0.0152534, 0.8273611, 0.3275196, -0.0939215,
+            -0.5361073,
+        ],
+    ];
+    for (model, reference) in [BriaModel::Bria, BriaModel::Fibo].into_iter().zip(expected) {
+        let root = flow::packed_checkpoint(false, Some(model));
+        let build = |kind: BriaModel| {
+            kind.import(
+                &root.path().join("transformer"),
+                FlowGeometry {
+                    batch: 1,
+                    text_tokens: 3,
+                    rows: 2,
+                    columns: 2,
+                },
+                Limits::default(),
+                WeightLimits::default(),
+                dance::limits(),
+                Arc::new(Admission),
+            )
+        };
+        let wrong = match model {
+            BriaModel::Bria => BriaModel::Fibo,
+            BriaModel::Fibo => BriaModel::Bria,
+        };
+        assert!(build(wrong).is_err());
+        let mut engine = package(root.path(), build(model)?.into_transformer()?)?;
+        let mut req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&flow::weights(64), &[1, 4, 16])?,
+        )
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&flow::weights(96), &[1, 3, 32])?,
+        )
+        .with_input("timestep", Tensor::from_slice_f32(&[731.], &[1])?);
+        if matches!(model, BriaModel::Fibo) {
+            req = req.with_input(
+                "text_encoder_layers",
+                Tensor::from_slice_f32(&flow::weights(72), &[2, 1, 3, 12])?,
+            );
+        }
+        let actual = engine
+            .run_pipeline_outputs(req)?
+            .aggregate("noise_pred")
+            .unwrap()
+            .to_vec_f32()?;
+        assert_eq!(actual.len(), reference.len());
+        for (i, (a, b)) in actual.iter().zip(reference).enumerate() {
+            assert!((a - b).abs() < 2e-5, "{i}: {a} vs {b}");
+        }
+    }
     Ok(())
 }

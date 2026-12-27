@@ -209,3 +209,16 @@ resolution changes, optional raster attention and no class labels.
 Sampling is deterministic with eta zero. This workflow needs no tokenizer
 or autoencoder. The importer interprets the unconditional attention field
 as width per head and the SD field as number of heads.
+
+### Packed Bria and FIBO predictions
+
+Use `BriaModel::Bria.import(...)` or `BriaModel::Fibo.import(...)` on the
+local transformer directory. Call `into_transformer()` on the result to
+package one prediction with named tensor inputs and a `noise_pred` output.
+The caller supplies packed `sample` rows in raster order, `encoder_hidden_states`
+and raw scheduler `timestep` values. FIBO additionally consumes
+`text_encoder_layers` in [block, batch, token, channel] order, dual blocks
+first. Both profiles use stationary text coordinates, patch size one and
+no guidance embedding. Prompt encoding, sampling and decoding are external.
+The offline Native tests compare tiny FP32 predictions with Diffusers
+0fe91f0 using distinct time and rotary bases.
