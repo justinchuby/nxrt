@@ -60,8 +60,8 @@ fn snapshot() -> TempDir {
 #[test]
 fn native_token_pipeline() -> Result<()> {
     // Diffusers 0.35.2 DDIM eta=0 and Transformers 4.56.2 CLIPTextModel,
-    // identical synthetic parameters and noise, two denoising steps.
-    let references: [[f32; 180]; 2] = [
+    // identical synthetic parameters and noise, two DDIM steps or five PNDM steps with six evaluations.
+    let references: [[f32; 180]; 3] = [
         [
             0.38386, 0.401976, 0.378911, 0.376963, 0.388933, 0.389135, 0.387089, 0.392742,
             0.386293, 0.382908, 0.363457, 0.375241, 0.375651, 0.386602, 0.399986, 0.399231,
@@ -110,10 +110,54 @@ fn native_token_pipeline() -> Result<()> {
             0.421009, 0.430365, 0.428617, 0.381008, 0.426313, 0.455125, 0.436202, 0.414036,
             0.405889, 0.417449, 0.431245, 0.429916, 0.418535, 0.42516,
         ],
+        [
+            0.39844, 0.425101, 0.398235, 0.377027, 0.374094, 0.366188, 0.360619, 0.363241,
+            0.365113, 0.369716, 0.364736, 0.341475, 0.332714, 0.335054, 0.358796, 0.363605,
+            0.366655, 0.380172, 0.37522, 0.358568, 0.244391, 0.213264, 0.263194, 0.323836,
+            0.372253, 0.381441, 0.394977, 0.404438, 0.38669, 0.381841, 0.315643, 0.363541,
+            0.407795, 0.429923, 0.434268, 0.439265, 0.445845, 0.450464, 0.408512, 0.395673,
+            0.434547, 0.50981, 0.518678, 0.519631, 0.525394, 0.531314, 0.513759, 0.510928,
+            0.455128, 0.38869, 0.428768, 0.455979, 0.411213, 0.399158, 0.395819, 0.383894,
+            0.352339, 0.34292, 0.353844, 0.323842, 0.358873, 0.321032, 0.30122, 0.337619, 0.372535,
+            0.381551, 0.401831, 0.395808, 0.397153, 0.392176, 0.280559, 0.310817, 0.37155,
+            0.421883, 0.394907, 0.396447, 0.416173, 0.404033, 0.39762, 0.39203, 0.461667, 0.536986,
+            0.536841, 0.473602, 0.434372, 0.424197, 0.425214, 0.400075, 0.398042, 0.405171,
+            0.467785, 0.460453, 0.429917, 0.403518, 0.392856, 0.382012, 0.37821, 0.368319,
+            0.366126, 0.366791, 0.363435, 0.290425, 0.240051, 0.234333, 0.229684, 0.202507,
+            0.19707, 0.196581, 0.222719, 0.291459, 0.289607, 0.198637, 0.257682, 0.277615,
+            0.262081, 0.264537, 0.319032, 0.357266, 0.357715, 0.409881, 0.374303, 0.419874,
+            0.453569, 0.406554, 0.359194, 0.360697, 0.34593, 0.334139, 0.350619, 0.357288,
+            0.460003, 0.509405, 0.458411, 0.406323, 0.386495, 0.383019, 0.361737, 0.345431,
+            0.364206, 0.386761, 0.387119, 0.313715, 0.274274, 0.287558, 0.311944, 0.313777,
+            0.319328, 0.329427, 0.33048, 0.348607, 0.32883, 0.268494, 0.273696, 0.310239, 0.320744,
+            0.320309, 0.337733, 0.351463, 0.370305, 0.363561, 0.325697, 0.366679, 0.438911,
+            0.437221, 0.43283, 0.45864, 0.508102, 0.491076, 0.522459, 0.45368, 0.435143, 0.491487,
+            0.503507, 0.502677, 0.504675, 0.512426, 0.503739, 0.495213, 0.451811, 0.438751,
+        ],
     ];
-    for (guided, expected) in [true, false].into_iter().zip(references) {
+    for ((guided, steps, count), expected) in [(true, 2, 13), (false, 2, 11), (true, 5, 35)]
+        .into_iter()
+        .zip(references)
+    {
         let root = snapshot();
         let path = root.path();
+        if steps == 5 {
+            let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
+            index["scheduler"] = json!(["diffusers", "PNDMScheduler"]);
+            write(path, "model_index.json", index);
+            write(
+                path,
+                "scheduler/scheduler_config.json",
+                json!({"_class_name":"PNDMScheduler","num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"skip_prk_steps":true}),
+            );
+            let inventory = inspect_diffusers(path, Limits::default())?;
+            let schedule = inventory.schedule(steps, None)?;
+            assert_eq!(
+                schedule.rows.iter().map(|r| r[0]).collect::<Vec<_>>(),
+                [801., 601., 601., 401., 201., 1.]
+            );
+            assert_eq!(schedule.rows[0][2..], schedule.rows[1][2..]);
+        }
         let model = import_token_pipeline(
             path,
             Arc::new(Admission),
@@ -128,7 +172,7 @@ fn native_token_pipeline() -> Result<()> {
                 batch: 1,
                 latent_height: 3,
                 latent_width: 5,
-                steps: 2,
+                steps,
                 guidance_scale: guided.then_some(2.),
             },
         )?;
@@ -191,10 +235,7 @@ fn native_token_pipeline() -> Result<()> {
         let outputs = engine.run_pipeline_outputs(request)?;
         let image = outputs.aggregate("image").unwrap();
         assert_eq!(image.shape(), [1, 3, 6, 10]);
-        assert_eq!(
-            engine.native_component_run_count(),
-            Some(if guided { 13 } else { 11 })
-        );
+        assert_eq!(engine.native_component_run_count(), Some(count));
         assert!(image.to_vec_f32()?.iter().all(|v| (0.0..=1.).contains(v)));
         for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
             assert!(

@@ -67,7 +67,7 @@ projection. Every other weight must be used. Supported attention keys are
 `import_token_pipeline(root, admission, options)` assembles a portable model
 with a CLIP text encoder, conditional UNet, deterministic scheduler, decode-only
 VAE and RGB normalization. This initial reference profile accepts an SD
-pipeline with an unclipped epsilon DDIM scheduler, FP32 model inputs and no
+pipeline with an unclipped epsilon DDIM or skipped-PRK PNDM scheduler, FP32 model inputs and no
 required output processing. A declared safety checker prevents import.
 All components use the unsuffixed checkpoint. The model does not tokenize
 prompts or generate random noise.
@@ -84,3 +84,9 @@ prompts or generate random noise.
 The offline Native Engine regression serializes the assembled components,
 references original SafeTensors through hard links, loads a temporary package
 and checks every pixel against a two-step synthetic reference.
+
+With skipped-PRK PNDM, N requested steps require N+1 denoiser evaluations.
+The correction uses the initial sample, preserves the first prediction and
+repeats the second model timestep. Three invocation-local history cells feed
+the subsequent multistep estimates. The pipeline still rejects a declared
+safety checker until its processing is supported.
