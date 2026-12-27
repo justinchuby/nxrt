@@ -381,7 +381,42 @@ fn reject_incompatible_query_groups_before_allocating() -> anyhow::Result<()> {
         assert!(err.to_string().contains("divisible by batch"), "{err:#}");
     }
     let err = compile(8, bank(Score::Plain, Some(3), &rules)?);
-    assert!(err.to_string().contains("requires 3 queries"), "{err:#}");
+    assert!(
+        err.to_string().contains("requires query width 3"),
+        "{err:#}"
+    );
+    // Checking only the largest static extent would accept this region.
+    // Each history gets four queries in this particular replica layout.
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let past = g.kv_state_input("bank")?;
+    for (name, width) in [("long", 4usize), ("short", 1)] {
+        let q = g.input(
+            name,
+            DataType::Float32,
+            vec![1.into(), 2.into(), width.into(), 2.into()],
+        )?;
+        let y = past.attention(&mut g.ops(), &q, None)?;
+        g.output(&format!("{name}_out"), &y)?;
+    }
+    let graph = g.finish()?;
+    let bank = NativeKvInput {
+        input: graph.inputs()[0],
+        capacity: 32768.try_into()?,
+    };
+    let graph = NativeStateGraph::new(graph, &[bank]).map_err(anyhow::Error::msg)?;
+    let mut regions = graph
+        .partition_kv_rows()
+        .expect("valid independent readers")
+        .regions;
+    assert_eq!(regions.len(), 1);
+    let err = compile(8, regions.pop().unwrap().0);
+    assert!(
+        err.to_string().contains("requires query width 1"),
+        "{err:#}"
+    );
     let err = compile(8, super::region()?);
     assert!(
         err.to_string().contains("one table row per query"),

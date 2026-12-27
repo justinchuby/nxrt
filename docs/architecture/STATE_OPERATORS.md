@@ -483,24 +483,29 @@ Ordinary tensor-only applications continue using `InferenceSession::run`.
 
 The store and the selected EP must both opt into multi-row calls through
 `KvRowStore::supports_chunks` and `ExecutionProvider::supports_kv_chunks`.
-This applies to both fixed and dynamic row counts. Each query and write
-must have batch one and the same positive token count T. Histories can
-start at different lengths. If an input has a different number of queries
-and writes, or a participant declines chunks, keep tensor execution
-available. A fixed multi-row graph needs a complete chunk claim up front.
-A dynamic graph can keep a singleton claim alongside a lazy tensor plan.
+Each batch-one append writes a positive number of rows W. Every reader
+chooses its own positive query count U. Only K and V of the same write
+must agree on W. Check the fixed extents before compiling a region and
+all dynamic extents before staging any write. A dynamic graph can keep a
+singleton claim alongside a lazy tensor plan if a participant declines chunks.
 
 ```text
-                 incoming version with P rows
-                     /                 \
-   borrow, read T queries          fork once per append
-       mask [T,P]                 stage all T new K/V rows
-                                             |
-                                  read T queries over P+T
-                                    mask [T,P+T] if present
-                                             |
-                                    immutable successor
+                     incoming version with P rows
+                         /                \
+              borrow P keys          append W rows once
+                      |                   |
+                U queries          borrow P+W keys
+                                     /          \
+                              1 query          3 queries
+                             [1,H,1,Dv]       [1,H,3,Dv]
 ```
+
+Both successor readers see the same complete version. They can share a
+single padding row of length P+W. Each aligns its own final query with
+its last valid key. Its context and optional log normalizer keep that
+reader's query axis. For example, the [shared mask test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/normalizer.rs)
+uses four Boolean values across two heads and readers of length one and
+three. The readers share a single store borrow. No query grid is needed.
 
 Rows arrive in head-major order. The page store reuses at most one
 token of staging space for reordering. It retires the private sequence
@@ -668,7 +673,7 @@ prevents the direct claim. Each input may have its own capacity, length and quer
 geometry. Region-local version numbers apply only inside that region.
 Use source IDs to wire the results and the full plan for recovery rights.
 
-Match row counts within each observed version. For example, a graph can
+A graph can
 [read one row from a parent and two from its successor](../../crates/nxrt-engine/tests/state_kv_pages/invoke/borrow.rs).
 Sibling appends can also use different widths. Each causal window aligns
 to its own history. Only regions with multiple rows require chunk support
@@ -2649,11 +2654,10 @@ indices ─► Gather ─► RMSNormalization ─► Q/K/V ─► KVAppend + KVA
               └──► logits projection ◄── feed-forward + residual
 ```
 
-For direct execution the bound KV plan requires batch one and a common
-positive row count for the write and all queries of each version. A
-two-row append followed by a single-row query of that successor needs
-the wider path. Other versions can have different counts. Index rank
-and unrelated scalar output selectors do not affect this decision.
+The bound plan keeps one count when all rows agree. Otherwise it keeps
+the resolved axes of each Q/K/V source. A two-row append with one query
+can run on pages, including when a projection produces the query. Index
+rank and unrelated scalar output selectors do not affect this decision.
 
 The [Native CPU fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)
 reloads three blocks with a tied table, normalization, gated feed-forward
@@ -2699,8 +2703,8 @@ from the same state after a failed lookup.
 
 #### Paged execution with tensor producers
 
-When each version has a compatible row count, a graph can run its
-projections without exporting the history. The [IR partition](../../crates/nxrt-ir/src/state/rows/wiring.rs)
+A graph can run its projections without exporting the history.
+The [IR partition](../../crates/nxrt-ir/src/state/rows/wiring.rs)
 accounts for each source node and each visible output before placement.
 
 ```text
@@ -3869,7 +3873,9 @@ consume(&contexts[0], &contexts[1]);
 For read-only regions `ReplicaLayout.batch` counts histories and
 `queries` is the total number of queries. Each history supplies the same
 positive width `U = queries / batch`. This must match any fixed query
-axis in the region. Use the row partition of `NativeStateGraph` for a
+axis in the region. If readers have different fixed widths, this layout
+declines before allocation. Use `InvocationSession` for independent query
+widths. Use the row partition of `NativeStateGraph` for a
 fixed multi-row graph. A symbolic axis can use different widths in
 different compiled sessions. Query and result tensors preserve the
 `[head, U, component]` order within each lane. Contexts are returned in

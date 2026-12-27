@@ -2025,8 +2025,9 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// Opt into fixed or dynamic batch-one KV chunks on a claimed region.
-    /// The compiled kernel must consume head-major inputs and apply each
-    /// query mask to the complete observed version.
+    /// The compiled kernel must consume head-major inputs. Each query
+    /// has its own row count and mask over the complete observed version,
+    /// independent of how many rows were appended.
     fn supports_kv_chunks(&self, _region: &nxrt_ir::state::KvRowRegion) -> bool {
         false
     }
