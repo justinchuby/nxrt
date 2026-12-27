@@ -5,13 +5,19 @@ fn snapshot(model: VideoDenoiser, depth: usize) -> TempDir {
 }
 
 fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
+    let far = matches!(model, VideoDenoiser::AnyFlowFar { .. });
+    let dual = far || matches!(model, VideoDenoiser::AnyFlow { .. });
     let paired = image && matches!(model, VideoDenoiser::Wan { .. });
     let edit = matches!(model, VideoDenoiser::ChronoEdit { .. });
     let sky = matches!(model, VideoDenoiser::SkyReelsV2 { .. });
     let vace = matches!(model, VideoDenoiser::WanVace { .. });
     let root = tempdir().unwrap();
-    let t = if sky || image { 1 } else { 2 };
-    let name = if edit {
+    let t = if dual || sky || image { 1 } else { 2 };
+    let name = if far {
+        "AnyFlowFARTransformer3DModel"
+    } else if dual {
+        "AnyFlowTransformer3DModel"
+    } else if edit {
         "ChronoEditTransformer3DModel"
     } else if sky {
         "SkyReelsV2Transformer3DModel"
@@ -39,6 +45,20 @@ fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
             cfg["pos_embed_seq_len"] = json!(6);
         }
     }
+    if dual {
+        let obj = cfg.as_object_mut().unwrap();
+        for k in ["qk_norm", "added_kv_proj_dim", "pos_embed_seq_len"] {
+            obj.remove(k);
+        }
+        cfg["gate_value"] = json!(0.375);
+        cfg["deltatime_type"] = json!(if image || far { "t-r" } else { "r" });
+        cfg["cross_attn_norm"] = json!(!image);
+        if far {
+            cfg["compressed_patch_size"] = json!([1, 4, 4]);
+            cfg["full_chunk_limit"] = json!(2);
+            cfg["chunk_partition"] = json!([1, 2, 1]);
+        }
+    }
     write(root.path(), "transformer/config.json", cfg);
     let names = || {
         (0..depth)
@@ -57,7 +77,7 @@ fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
             }
             tensor("scale_shift_table", &[1, 2, 16]);
             for n in names() {
-                if image {
+                if image && !dual {
                     tensor(&format!("{n}.attn2.norm_added_k.weight"), &[16]);
                 }
                 tensor(&format!("{n}.scale_shift_table"), &[1, 6, 16]);
@@ -77,10 +97,19 @@ fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
                 pair(&format!("{n}.ff.net.0.proj"), &[12, 12]);
                 pair(&format!("{n}.ff.net.2"), &[16, 12]);
                 pair(&format!("{n}.norm2"), &[16]);
-                for n in names() {
-                    pair(&format!("{n}.attn2.add_k_proj"), &[16, 16]);
-                    pair(&format!("{n}.attn2.add_v_proj"), &[16, 16]);
+                if !dual {
+                    for n in names() {
+                        pair(&format!("{n}.attn2.add_k_proj"), &[16, 16]);
+                        pair(&format!("{n}.attn2.add_v_proj"), &[16, 16]);
+                    }
                 }
+            }
+            if dual {
+                pair("condition_embedder.delta_embedder.linear_1", &[16, 8]);
+                pair("condition_embedder.delta_embedder.linear_2", &[16, 16]);
+            }
+            if far {
+                pair("far_patch_embedding", &[16, 2, 1, 4, 4]);
             }
             pair("patch_embedding", &[16, 2, t, 2, 2]);
             if vace {
@@ -103,7 +132,7 @@ fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
                 );
             }
             for n in names() {
-                if !sky {
+                if !(sky || dual && image) {
                     pair(&format!("{n}.norm2"), &[16]);
                 }
                 for a in ["attn1", "attn2"] {
@@ -538,6 +567,151 @@ fn native_image_attention_and_edit_positions() -> Result<()> {
             changed[k] = v;
             write(&dir, "config.json", changed);
             assert!(build().is_err(), "{k}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn anyflow_dual_timesteps_and_compressed_chunk_visibility() -> Result<()> {
+    // Diffusers 0fe91f03 CPU. The final case prefills [1,2] then predicts [1] using its KV cache.
+    let references: [&[f32]; 4] = [
+        &[
+            1.0683589, -0.6115469, 1.0686139, -0.5634714, -1.3121617, -0.9952526, -1.3496418,
+            -1.017332, 1.1346846, -0.5798868, 1.1678638, -0.6124029, -1.4769034, -1.0657611,
+            -1.5198183, -1.0788491, 1.178369, -0.6661871, 1.1528308, -0.5154279, -1.5494946,
+            -1.055898, -1.4268732, -0.9470571, 1.0399182, -0.571389, 1.0375586, -0.5154252,
+            -1.3139333, -0.9874889, -1.3491442, -1.010944,
+        ],
+        &[
+            1.0379424, -0.5939728, 1.0370326, -0.5477409, -1.3067863, -0.9662259, -1.3432031,
+            -0.9857317, 1.102938, -0.5656023, 1.1368442, -0.5979443, -1.4686623, -1.0330122,
+            -1.5113435, -1.0471113, 1.1346519, -0.6565576, 1.1097739, -0.5048109, -1.5321321,
+            -0.9983952, -1.4057573, -0.8915329, 0.9960172, -0.559532, 0.9926201, -0.5038424,
+            -1.2934787, -0.9309515, -1.3290238, -0.953776,
+        ],
+        &[
+            1.0905039, -0.550759, 1.1237799, -0.5852913, 1.1001117, -0.4341539, 1.1311679,
+            -0.4662859, -1.4895885, -1.084295, -1.536_735, -1.0966319, -1.4028529, -0.9780616,
+            -1.4485576, -0.9872003, 1.1055017, -0.6800665, 1.0734591, -0.5329791, 1.107353,
+            -0.5681437, 1.0814011, -0.4373959, -1.424708, -1.033461, -1.4647882, -1.0775493,
+            -1.5137607, -1.0906608, -1.4368749, -1.0152663, 1.1864276, -0.4783323, 1.2303715,
+            -0.5534924, 1.1627617, -0.625172, 1.1022606, -0.6162425, -1.5097779, -1.0580451,
+            -1.5458653, -1.1895316, -1.4934905, -1.0902058, -1.4101112, -1.0898948, 1.1384561,
+            -0.4323542, 1.1707942, -0.463157, 1.2016466, -0.4931739, 1.2233546, -0.5998499,
+            -1.4459158, -1.0401237, -1.4891447, -1.052_28, -1.5297909, -1.0634773, -1.5070279,
+            -1.1823488, 1.0742271, -0.6647949, 1.1034017, -0.6975005, 1.0761888, -0.5535241,
+            1.1090837, -0.5885147, -1.3681799, -1.0231934, -1.4095528, -1.0313274, -1.4497037,
+            -1.0770869, -1.4980699, -1.0888655, 1.1155397, -0.6536236, 1.059104, -0.6476738,
+            1.089016, -0.6813498, 1.0931652, -0.6292816, -1.421653, -1.0222781, -1.3464125,
+            -1.0186204, -1.3892784, -1.0274551, -1.4346372, -1.0570505,
+        ],
+        &[
+            1.0488497, -0.7916248, 1.0849941, -0.8289802, 1.0437074, -0.6416848, 1.0818841,
+            -0.6868969, -1.4875143, -1.247672, -1.5366617, -1.2602682, -1.5883403, -1.3175371,
+            -1.6491365, -1.3368909, 1.0684855, -0.7600158, 1.0309405, -0.7703538, 1.0669415,
+            -0.8109726, 1.065026, -0.745671, -1.5230156, -1.230002, -1.4605889, -1.240158,
+            -1.5129288, -1.2545228, -1.5714285, -1.2944732,
+        ],
+    ];
+    for (case, expected) in references.into_iter().enumerate() {
+        let far = case >= 2;
+        let image = case == 1;
+        let f = if far { 4 } else { 2 };
+        let width = if far { 8 } else { 4 };
+        let extent = [f, 4, width];
+        let model = if far {
+            VideoDenoiser::AnyFlowFar {
+                extent,
+                last_only: case == 3,
+            }
+        } else {
+            VideoDenoiser::AnyFlow { extent }
+        };
+        let root = fixture(model, 2, image);
+        let dir = root.path().join("transformer");
+        let build = || {
+            model.import(
+                &dir,
+                1,
+                Limits::default(),
+                WeightLimits::default(),
+                dance::limits(),
+                Arc::new(Admission),
+            )
+        };
+        let graph = build()?;
+        assert_eq!(
+            graph
+                .graph
+                .nodes()
+                .values()
+                .filter(|n| n.op_type == "Attention")
+                .count(),
+            if far { 8 } else { 4 }
+        );
+        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        for change in 0..if case == 2 { 2 } else { 1 } {
+            let mut x = values(f * 8 * width);
+            if change == 1 {
+                for v in &mut x[3 * 8 * width..] {
+                    *v += 2.;
+                }
+            }
+            let mut req = PipelineGenerateRequest::new(GenerateRequest {
+                prompt: GeneratePrompt::TokenIds(vec![]),
+                options: Default::default(),
+            })
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&x, &[1, f as i64, 2, 4, width as i64])?,
+            )
+            .with_input(
+                "timestep",
+                Tensor::from_slice_f32(&[3.51, 0.6, 4., 0.3][..f], &[1, f as i64])?,
+            )
+            .with_input(
+                "r_timestep",
+                Tensor::from_slice_f32(&[0.71, 0.1, 0.9, 0.29][..f], &[1, f as i64])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+            );
+            if image {
+                req = req.with_input(
+                    "encoder_hidden_states_image",
+                    Tensor::from_slice_f32(&values(24), &[1, 2, 12])?,
+                );
+            }
+            let result = engine.run_pipeline_outputs(req)?;
+            let y = result.aggregate("noise_pred").unwrap();
+            assert_eq!(
+                y.shape(),
+                [1, (expected.len() / (4 * width)) as i64, 1, 4, width as i64]
+            );
+            let y = y.to_vec_f32()?;
+            for (i, (a, b)) in y.iter().zip(expected).enumerate() {
+                if change == 1 && i >= 8 * width {
+                    break;
+                }
+                assert!(
+                    (a - b).abs() < 4e-5,
+                    "case {case} change {change} at {i}: {a} vs {b}"
+                );
+            }
+        }
+        let cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+        for (key, v) in [
+            ("deltatime_type", json!("other")),
+            ("chunk_partition", json!([1, 0, 3])),
+            ("compressed_patch_size", json!([1, 3, 3])),
+        ] {
+            let mut bad = cfg.clone();
+            bad[key] = v;
+            write(&dir, "config.json", bad);
+            assert!(build().is_err(), "{key}");
         }
     }
     Ok(())

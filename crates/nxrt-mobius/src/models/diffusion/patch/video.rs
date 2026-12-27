@@ -2,6 +2,8 @@
 use super::super::{StreamAttention, TimeEmbedding, attend};
 use super::*;
 use crate::nn::RmsNorm;
+mod dual;
+pub use dual::{DualTime, History};
 
 pub struct ImageCondition {
     pub width: usize,
@@ -82,20 +84,38 @@ fn prefix_attention(
     [q, k, v]: [Value; 3],
     heads: usize,
     tokens: i64,
-    group: i64,
+    ends: impl Iterator<Item = i64>,
+    padding: i64,
 ) -> Result<Value> {
-    if tokens == group {
-        return attend(op, &q, &k, &v, heads, heads, None);
-    }
     let mut outputs = Vec::new();
-    for start in (0..tokens).step_by(group as usize) {
-        let end = start + group;
+    let mut start = 0;
+    for end in ends {
+        if start == 0 && end == tokens && padding == 0 {
+            return attend(op, &q, &k, &v, heads, heads, None);
+        }
         let query = rows(op, &q, start, end)?;
         let (keys, values) = if end == tokens {
-            (k.clone(), v.clone())
+            if padding > 0 {
+                let mut pad = |x: &Value| {
+                    op.onnx(
+                        "Pad",
+                        &[
+                            x.into(),
+                            Input::Ints(&[0, padding]),
+                            Input::F32(0.),
+                            Input::Ints(&[1]),
+                        ],
+                        &[],
+                    )
+                };
+                (pad(&k)?, pad(&v)?)
+            } else {
+                (k.clone(), v.clone())
+            }
         } else {
             (rows(op, &k, 0, end)?, rows(op, &v, 0, end)?)
         };
+        start = end;
         outputs.push(attend(op, &query, &keys, &values, heads, heads, None)?);
     }
     let inputs = outputs.iter().map(Input::from).collect::<Vec<_>>();
@@ -104,6 +124,21 @@ fn prefix_attention(
 
 impl VideoTransformer {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        self.build_inner(limits, None)
+    }
+    pub fn build_dual(&self, limits: Limits, dual: &DualTime) -> Result<Graph> {
+        if self.patch[0] != 1
+            || self.patch[1] != self.patch[2]
+            || self.frame_group.is_some()
+            || self.control.is_some()
+        {
+            return Err(invalid(
+                "dual time requires per-frame square patches without control blocks",
+            ));
+        }
+        self.build_inner(limits, Some(dual))
+    }
+    fn build_inner(&self, limits: Limits, dual: Option<&DualTime>) -> Result<Graph> {
         let d = self.output.input_width();
         let b = self.batch;
         let bad = || invalid("invalid video patch, frame group or attention geometry");
@@ -135,6 +170,11 @@ impl VideoTransformer {
         }
         let grid = std::array::from_fn(|i| self.extent[i] / self.patch[i]);
         let [f, h, w] = grid;
+        let schedule = dual.map(|m| m.schedule(grid)).transpose()?;
+        let compressed = schedule.as_ref().map_or(0, |s| s.compressed);
+        let output_frames = schedule
+            .as_ref()
+            .map_or(self.extent[0], |s| s.output_frames);
         let group = self.frame_group.unwrap_or(f);
         if group == 0 || !f.is_multiple_of(group) {
             return Err(bad());
@@ -153,7 +193,7 @@ impl VideoTransformer {
             ));
         }
         let mut g = GraphBuilder::new(limits);
-        let s = if let Some(image) = &self.image {
+        let s = if let Some(image) = self.image.as_ref().filter(|_| dual.is_none()) {
             image.text_tokens.into()
         } else {
             g.symbol("tokens")?
@@ -177,23 +217,31 @@ impl VideoTransformer {
             None
         };
         let [frames, height, width] = self.extent;
-        let x = g.input(
-            "sample",
-            F,
-            vec![
-                b.into(),
-                self.channels.into(),
-                frames.into(),
-                height.into(),
-                width.into(),
-            ],
-        )?;
+        let mut shape = vec![
+            b.into(),
+            self.channels.into(),
+            frames.into(),
+            height.into(),
+            width.into(),
+        ];
+        if dual.is_some() {
+            shape.swap(1, 2);
+        }
+        let x = g.input("sample", F, shape)?;
         let text = g.input(
             "encoder_hidden_states",
             F,
             vec![b.into(), s, self.text_width.into()],
         )?;
-        let t = g.input("timestep", F, vec![b.into()])?;
+        let tshape = if dual.is_some() {
+            vec![b.into(), frames.into()]
+        } else {
+            vec![b.into()]
+        };
+        let t = g.input("timestep", F, tshape.clone())?;
+        let delta = dual
+            .map(|m| g.input("r_timestep", F, tshape).map(|r| (m, r)))
+            .transpose()?;
         let inputs = if let Some(c) = &self.control {
             let z = g.input(
                 "control_hidden_states",
@@ -220,16 +268,58 @@ impl VideoTransformer {
             op,
             b,
             grid,
-            rotary::Coordinates::StridedTime(self.temporal_stride),
+            if compressed > 0 {
+                rotary::Coordinates::CompressedPrefix(compressed)
+            } else {
+                rotary::Coordinates::StridedTime(self.temporal_stride)
+            },
             self.heads,
             d / self.heads,
         )?;
+        let mut x = if dual.is_some() {
+            op.transpose(&x, &[0, 2, 1, 3, 4])?
+        } else {
+            x
+        };
+        let prefix = if let Some(proj) = dual
+            .and_then(|m| m.history.as_ref())
+            .and_then(|h| h.projection.as_ref())
+        {
+            let [past, current] = op
+                .onnx_multi(
+                    "Split",
+                    2,
+                    &[
+                        (&x).into(),
+                        Input::Ints(&[compressed as i64, (frames - compressed) as i64]),
+                    ],
+                    &[("axis", Attribute::Int(2))],
+                )?
+                .try_into()
+                .map_err(|_| bad())?;
+            x = current;
+            Some(project(
+                op,
+                past,
+                [&proj[0], &proj[1]],
+                [1, 2 * self.patch[1], 2 * self.patch[2]],
+            )?)
+        } else {
+            None
+        };
         let mut x = project(
             op,
             x,
             [&self.projection[0], &self.projection[1]],
             self.patch,
         )?;
+        if let Some(past) = prefix {
+            x = op.onnx(
+                "Concat",
+                &[(&past).into(), (&x).into()],
+                &[("axis", Attribute::Int(1))],
+            )?;
+        }
         let mut control = if let Some((c, z, scales)) = inputs {
             let mut z = project(op, z, [&c.projection[0], &c.projection[1]], self.patch)?;
             // Short clips are padded after the biased patch projection.
@@ -255,8 +345,8 @@ impl VideoTransformer {
         } else {
             None
         };
-        let text = self.text.forward(op, text)?;
-        let image = if let Some((image, mut states)) = image {
+        let mut text = self.text.forward(op, text)?;
+        let mut image = if let Some((image, mut states)) = image {
             if let Some((len, param)) = &image.paired_positions {
                 let pos = read_parameter(op, param, F)?;
                 states = op.reshape_to(&states, &[b as i64, *len as i64, image.width as i64])?;
@@ -268,26 +358,83 @@ impl VideoTransformer {
         } else {
             None
         };
-        let time = self.time.forward(op, t)?;
-        let active = Activation::Silu.forward(op, time.clone())?;
-        let params = self.modulation.forward(op, active)?;
-        let params = op.reshape_to(&params, &[0, 6, d as i64])?;
+        let (time, params) = if let Some((m, r)) = delta {
+            if let Some(states) = image.take() {
+                text = op.onnx(
+                    "Concat",
+                    &[(&states).into(), (&text).into()],
+                    &[("axis", Attribute::Int(1))],
+                )?;
+            }
+            m.condition(op, self, t, r, compressed)?
+        } else {
+            let time = self.time.forward(op, t)?;
+            let active = Activation::Silu.forward(op, time.clone())?;
+            let params = self.modulation.forward(op, active)?;
+            let params = op.reshape_to(&params, &[0, 6, d as i64])?;
+            (unsqueeze(op, &time, &[1])?, params)
+        };
+        // Broadcast per-frame modulation over spatial rows. Keep the shared
+        // single-timestep path and attention projections in their original layout.
+        let span = if schedule.is_none() {
+            1
+        } else if compressed == 0 {
+            h * w
+        } else {
+            h * w / 4
+        };
+        let grouped = [0, -1, span as i64, d as i64];
+        let flat = [0, -1, d as i64];
+        let modulate = |op: &mut OpBuilder<'_>, x: &Value, shift: &Value, scale: &Value| {
+            if span == 1 {
+                return affine(op, x, shift, scale, self.epsilon);
+            }
+            let x = op.reshape_to(x, &grouped)?;
+            let shift = unsqueeze(op, shift, &[2])?;
+            let scale = unsqueeze(op, scale, &[2])?;
+            let y = affine(op, &x, &shift, &scale, self.epsilon)?;
+            op.reshape_to(&y, &flat)
+        };
+        let gated = |op: &mut OpBuilder<'_>, x: &Value, gate: &Value, y: Value| {
+            if span == 1 {
+                return residual(op, x, gate, y);
+            }
+            let x = op.reshape_to(x, &grouped)?;
+            let y = op.reshape_to(&y, &grouped)?;
+            let gate = unsqueeze(op, gate, &[2])?;
+            let y = residual(op, &x, &gate, y)?;
+            op.reshape_to(&y, &flat)
+        };
         let apply = |op: &mut OpBuilder<'_>, block: &VideoBlock, mut x: Value| -> Result<Value> {
             let [shift, scale, gate, ff_shift, ff_scale, ff_gate] =
                 table(op, &block.table, &params, d, false)?;
-            let y = affine(op, &x, &shift, &scale, self.epsilon)?;
+            let y = modulate(op, &x, &shift, &scale)?;
             let [q, k, v] = block.attention.project(op, y.clone(), y)?;
             let q = rope.apply(op, q)?;
             let k = rope.apply(op, k)?;
-            let y = prefix_attention(
-                op,
-                [q, k, v],
-                self.heads,
-                (f * h * w) as i64,
-                (group * h * w) as i64,
-            )?;
+            let y = if let Some(s) = &schedule {
+                prefix_attention(
+                    op,
+                    [q, k, v],
+                    self.heads,
+                    *s.ends.last().ok_or_else(bad)?,
+                    s.ends.iter().copied(),
+                    s.padding,
+                )?
+            } else {
+                let tokens = (f * h * w) as i64;
+                let step = group * h * w;
+                prefix_attention(
+                    op,
+                    [q, k, v],
+                    self.heads,
+                    tokens,
+                    (step as i64..=tokens).step_by(step),
+                    0,
+                )?
+            };
             let y = block.attention.projection.output.forward(op, y)?;
-            x = residual(op, &x, &gate, y)?;
+            x = gated(op, &x, &gate, y)?;
             let query = match &block.cross_norm {
                 Some(norm) => norm.forward(op, x.clone())?,
                 None => x.clone(),
@@ -313,9 +460,9 @@ impl VideoTransformer {
             };
             let y = block.cross.projection.output.forward(op, y)?;
             x = op.add(&x, &y)?;
-            let y = affine(op, &x, &ff_shift, &ff_scale, self.epsilon)?;
+            let y = modulate(op, &x, &ff_shift, &ff_scale)?;
             let y = block.ff.forward(op, y)?;
-            residual(op, &x, &ff_gate, y)
+            gated(op, &x, &ff_gate, y)
         };
         // Only retain the current control state. Each stage consumes the previous
         // control state, never the updated backbone or the previous scaled hint.
@@ -334,11 +481,32 @@ impl VideoTransformer {
                 x = residual(op, &x, &scale, hint)?;
             }
         }
-        let time = unsqueeze(op, &time, &[1])?;
+
         let [shift, scale] = table(op, &self.table, &time, d, false)?;
-        let y = affine(op, &x, &shift, &scale, self.epsilon)?;
+        let y = modulate(op, &x, &shift, &scale)?;
+        let y = if let Some(s) = &schedule {
+            let end = *s.ends.last().ok_or_else(bad)?;
+            if output_frames != frames {
+                rows(op, &y, end - (output_frames * h * w) as i64, end)?
+            } else {
+                y
+            }
+        } else {
+            y
+        };
         let y = self.output.forward(op, y)?;
-        let y = restore(op, y, self.extent, self.patch, self.output_channels)?;
+        let y = restore(
+            op,
+            y,
+            [output_frames, height, width],
+            self.patch,
+            self.output_channels,
+        )?;
+        let y = if dual.is_some() {
+            op.transpose(&y, &[0, 2, 1, 3, 4])?
+        } else {
+            y
+        };
         g.output("noise_pred", &y)?;
         g.finish()
     }
