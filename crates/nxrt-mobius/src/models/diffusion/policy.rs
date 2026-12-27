@@ -26,6 +26,29 @@ pub enum LatentShape {
 }
 
 impl LatentShape {
+    fn patch_extents(self) -> Result<[i64; 4]> {
+        self.extents(false)?;
+        let Self::Spatial {
+            batch,
+            channels,
+            height,
+            width,
+        } = self
+        else {
+            return Err(invalid("expected spatial latents for 2x2 patch geometry"));
+        };
+        if !height.is_multiple_of(2) || !width.is_multiple_of(2) {
+            return Err(invalid("2x2 patches require even latent height and width"));
+        }
+        // The checked FP32 storage bound also bounds every partial product.
+        Ok([
+            batch as i64,
+            channels as i64,
+            (height / 2) as i64,
+            (width / 2) as i64,
+        ])
+    }
+
     fn extents(self, duplicate: bool) -> Result<Vec<usize>> {
         let mut shape = match self {
             Self::Spatial {
@@ -62,6 +85,64 @@ impl LatentShape {
             .into_iter()
             .map(Into::into)
             .collect())
+    }
+
+    /// Pack each nonoverlapping 2x2 patch in channel, row, column order.
+    /// The sequence visits patch rows from top to bottom and columns left to right.
+    pub fn pack(self, limits: Limits) -> Result<(Self, Graph)> {
+        let [b, c, h, w] = self.patch_extents()?;
+        let mut graph = GraphBuilder::new(limits);
+        let x = graph.input("latent", F, self.dims(false)?)?;
+        let mut op = graph.ops();
+        let split = op.onnx(
+            "Reshape",
+            &[(&x).into(), Input::Ints(&[b, c, h, 2, w, 2])],
+            &[],
+        )?;
+        let ordered = op.transpose(&split, &[0, 2, 4, 1, 3, 5])?;
+        let y = op.onnx(
+            "Reshape",
+            &[(&ordered).into(), Input::Ints(&[b, h * w, c * 4])],
+            &[],
+        )?;
+        graph.output("tokens", &y)?;
+        Ok((
+            Self::Packed {
+                batch: b as usize,
+                sequence: (h * w) as usize,
+                width: (c * 4) as usize,
+            },
+            graph.finish()?,
+        ))
+    }
+
+    /// Restore this spatial geometry from packed tokens before VAE decoding.
+    pub fn unpack(self, limits: Limits) -> Result<Graph> {
+        let [b, c, h, w] = self.patch_extents()?;
+        let mut graph = GraphBuilder::new(limits);
+        let x = graph.input(
+            "tokens",
+            F,
+            vec![
+                (b as usize).into(),
+                ((h * w) as usize).into(),
+                ((c * 4) as usize).into(),
+            ],
+        )?;
+        let mut op = graph.ops();
+        let split = op.onnx(
+            "Reshape",
+            &[(&x).into(), Input::Ints(&[b, h, w, c, 2, 2])],
+            &[],
+        )?;
+        let ordered = op.transpose(&split, &[0, 3, 1, 4, 2, 5])?;
+        let y = op.onnx(
+            "Reshape",
+            &[(&ordered).into(), Input::Ints(&[b, c, h * 2, w * 2])],
+            &[],
+        )?;
+        graph.output("latent", &y)?;
+        graph.finish()
     }
 
     /// Scale and optionally duplicate the batch. A training timestep can be fractional.
@@ -346,6 +427,41 @@ mod tests {
                 "evaluation {step}"
             );
             history = [y[2].to_vec_f32()[0], history[0], history[1]];
+        }
+    }
+    #[test]
+    fn patches_preserve_batch_channel_and_scan_order() {
+        let shape = |height, width| LatentShape::Spatial {
+            batch: 2,
+            channels: 2,
+            height,
+            width,
+        };
+        let spatial = shape(4, 6);
+        let (packed, graph) = spatial.pack(LIMITS).unwrap();
+        assert_eq!(packed.extents(false).unwrap(), [2, 6, 8]);
+        let data = (0..96).map(|x| x as f32).collect::<Vec<_>>();
+        let x = Tensor::from_f32(&[2, 2, 4, 6], &data).unwrap();
+        let tokens = session(graph).run(&[("latent", &x)]).unwrap();
+        let expected = [0, 2, 4, 12, 14, 16, 48, 50, 52, 60, 62, 64]
+            .into_iter()
+            .flat_map(|base| [0, 1, 6, 7, 24, 25, 30, 31].map(|offset| (base + offset) as f32))
+            .collect::<Vec<_>>();
+        assert_eq!(tokens[0].to_vec_f32(), expected);
+        let out = session(spatial.unpack(LIMITS).unwrap())
+            .run(&[("tokens", &tokens[0])])
+            .unwrap();
+        assert_eq!(out[0].shape, [2, 2, 4, 6]);
+        assert_eq!(out[0].to_vec_f32(), data);
+        for bad in [
+            shape(1, 2),
+            shape(2, 3),
+            shape(0, 4),
+            shape(usize::MAX, 2),
+            packed,
+        ] {
+            assert!(bad.pack(LIMITS).is_err());
+            assert!(bad.unpack(LIMITS).is_err());
         }
     }
 }

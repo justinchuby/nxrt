@@ -1,0 +1,467 @@
+//! Joint text and image attention for flow transformers.
+use super::invalid;
+use crate::{
+    Result,
+    builder::{Input, Module, OpBuilder, Value},
+    functional::{SdpaLayout, SdpaOptions, sdpa},
+    models::dense::{Rotary, RotaryLayout},
+    nn::{Linear, RmsNorm},
+};
+use nxrt_ir::{Attribute, DataType, TensorData};
+
+/// Text tokens have zero coordinates. Image tokens follow in raster order.
+#[derive(Clone, Copy)]
+pub struct JointGrid {
+    pub batch: usize,
+    pub text: usize,
+    pub rows: usize,
+    pub columns: usize,
+    pub heads: usize,
+    /// Channel counts for frame, row, and column rotations respectively.
+    pub axes: [usize; 3],
+}
+
+pub struct JointAttention {
+    cos: Value,
+    sin: Value,
+    heads: usize,
+    width: i64,
+}
+
+impl JointGrid {
+    /// Build one shared phase table for all dual and single stream blocks.
+    pub fn attention(self, op: &mut OpBuilder<'_>, dtype: DataType) -> Result<JointAttention> {
+        let Self {
+            batch,
+            text,
+            rows,
+            columns,
+            heads,
+            axes,
+        } = self;
+        let bad = || {
+            invalid(
+                "expected positive joint grid extents and even rotary axis widths fitting the graph budget",
+            )
+        };
+        if [batch, text, rows, columns, heads].contains(&0)
+            || axes.iter().any(|&d| d == 0 || !d.is_multiple_of(2))
+        {
+            return Err(bad());
+        }
+        let width = axes
+            .iter()
+            .try_fold(0usize, |n, &x| n.checked_add(x))
+            .ok_or_else(bad)?;
+        let sequence = rows
+            .checked_mul(columns)
+            .and_then(|n| n.checked_add(text))
+            .ok_or_else(bad)?;
+        [batch, sequence, heads, width, 4]
+            .into_iter()
+            .try_fold(1usize, |n, d| n.checked_mul(d))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(bad)?;
+        op.check_inline_budget(sequence * width * 4)?;
+        let mut cos = Vec::with_capacity(sequence * width * 2);
+        let mut sin = Vec::with_capacity(sequence * width * 2);
+        for token in 0..sequence {
+            let patch = token.saturating_sub(text);
+            for (axis, dim) in [0, patch / columns, patch % columns].into_iter().zip(axes) {
+                for index in (0..dim).step_by(2) {
+                    let angle = (axis as f64) * 10000f64.powf(-(index as f64) / dim as f64);
+                    let (s, c) = angle.sin_cos();
+                    cos.extend((c as f32).to_le_bytes());
+                    sin.extend((s as f32).to_le_bytes());
+                }
+            }
+        }
+        let mut cache = |bytes| -> Result<Value> {
+            let tensor =
+                TensorData::from_raw(DataType::Float32, vec![1, sequence, width / 2], bytes);
+            let v = op.constant(&tensor)?;
+            let v = op.cast(&v, dtype)?;
+            if batch == 1 {
+                return Ok(v);
+            }
+            op.onnx(
+                "Expand",
+                &[
+                    (&v).into(),
+                    Input::Ints(&[batch as i64, sequence as i64, (width / 2) as i64]),
+                ],
+                &[],
+            )
+        };
+        Ok(JointAttention {
+            cos: cache(cos)?,
+            sin: cache(sin)?,
+            heads,
+            width: width as i64,
+        })
+    }
+}
+
+pub struct AttentionStream {
+    pub query: Linear,
+    pub key: Linear,
+    pub value: Linear,
+    pub query_norm: RmsNorm,
+    pub key_norm: RmsNorm,
+}
+
+impl JointAttention {
+    fn project(
+        &self,
+        op: &mut OpBuilder<'_>,
+        stream: &AttentionStream,
+        x: &Value,
+    ) -> Result<[Value; 3]> {
+        let mut project = |linear: &Linear, norm: Option<&RmsNorm>| -> Result<Value> {
+            if linear.output_width() != self.heads * self.width as usize {
+                return Err(invalid(
+                    "joint projection width must equal heads times rotary width",
+                ));
+            }
+            let y = linear.forward(op, x.clone())?;
+            let y = op.reshape_to(&y, &[0, 0, self.heads as i64, self.width])?;
+            let y = match norm {
+                Some(norm) => norm.forward(op, y)?,
+                None => y,
+            };
+            op.transpose(&y, &[0, 2, 1, 3])
+        };
+        Ok([
+            project(&stream.query, Some(&stream.query_norm))?,
+            project(&stream.key, Some(&stream.key_norm))?,
+            project(&stream.value, None)?,
+        ])
+    }
+
+    fn rotate(&self, op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
+        Rotary::apply_phases(
+            op,
+            x,
+            &self.cos,
+            &self.sin,
+            self.heads,
+            self.width,
+            RotaryLayout::AdjacentPairs,
+        )
+    }
+
+    /// When supplied, the independent context projection precedes image rows.
+    /// Otherwise the caller supplies an already joined stream.
+    pub fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        stream: &AttentionStream,
+        x: &Value,
+        context: Option<(&AttentionStream, &Value)>,
+    ) -> Result<Value> {
+        let mut parts = self.project(op, stream, x)?;
+        if let Some((text, rows)) = context {
+            let prefix = self.project(op, text, rows)?;
+            for (tail, head) in parts.iter_mut().zip(prefix) {
+                *tail = op.onnx(
+                    "Concat",
+                    &[(&head).into(), (&*tail).into()],
+                    &[("axis", Attribute::Int(2))],
+                )?;
+            }
+        }
+        let [q, k, v] = parts;
+        let q = self.rotate(op, &q)?;
+        let k = self.rotate(op, &k)?;
+        let y = sdpa(
+            op,
+            &q,
+            &k,
+            &v,
+            SdpaOptions {
+                layout: SdpaLayout::ExplicitHeads,
+                mask: None,
+                scale: None,
+                right_aligned_causal: None,
+            },
+        )?;
+        let y = op.transpose(&y, &[0, 2, 1, 3])?;
+        op.reshape_to(&y, &[0, 0, self.heads as i64 * self.width])
+    }
+}
+
+use super::{TimeEmbedding, unsqueeze};
+use crate::{
+    builder::{GraphBuilder, Limits},
+    nn::{Activation, LayerNorm, split_last},
+};
+use nxrt_ir::Graph;
+
+pub struct DualStream {
+    pub modulation: Linear,
+    pub attention: AttentionStream,
+    pub output: Linear,
+    pub up: Linear,
+    pub down: Linear,
+}
+pub struct DualBlock {
+    pub text: DualStream,
+    pub image: DualStream,
+}
+pub struct SingleBlock {
+    pub modulation: Linear,
+    pub attention: AttentionStream,
+    pub up: Linear,
+    pub output: Linear,
+}
+
+/// A reference FP32 compute graph. Parameter layouts and storage types are independent.
+pub struct FlowTransformer {
+    pub grid: JointGrid,
+    pub image: Linear,
+    pub text: Linear,
+    pub time: TimeEmbedding,
+    pub guidance: Option<TimeEmbedding>,
+    pub pooled: [Linear; 2],
+    pub dual: Vec<DualBlock>,
+    pub single: Vec<SingleBlock>,
+    pub final_modulation: Linear,
+    pub output: Linear,
+}
+
+const F: DataType = DataType::Float32;
+
+fn modulate<const N: usize>(
+    op: &mut OpBuilder<'_>,
+    linear: &Linear,
+    conditioning: &Value,
+    width: usize,
+) -> Result<[Value; N]> {
+    let y = linear.forward(op, conditioning.clone())?;
+    let y = unsqueeze(op, &y, &[1])?;
+    split_last(op, &y, &[width; N])?
+        .try_into()
+        .map_err(|_| invalid("unexpected modulation width"))
+}
+
+fn affine(op: &mut OpBuilder<'_>, x: &Value, shift: &Value, scale: &Value) -> Result<Value> {
+    let x = LayerNorm::without_affine(1e-6, F)?.forward(op, x.clone())?;
+    let factor = op.onnx("Add", &[scale.into(), Input::F32(1.)], &[])?;
+    let y = op.mul(&x, &factor)?;
+    op.add(&y, shift)
+}
+
+fn residual(op: &mut OpBuilder<'_>, x: &Value, gate: &Value, y: Value) -> Result<Value> {
+    let delta = op.mul(gate, &y)?;
+    op.add(x, &delta)
+}
+
+fn slice(op: &mut OpBuilder<'_>, x: &Value, start: i64, end: i64) -> Result<Value> {
+    op.onnx(
+        "Slice",
+        &[
+            x.into(),
+            Input::Ints(&[start]),
+            Input::Ints(&[end]),
+            Input::Ints(&[1]),
+        ],
+        &[],
+    )
+}
+
+impl DualStream {
+    fn finish(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        attention: Value,
+        params: [Value; 6],
+    ) -> Result<Value> {
+        let [_, _, gate, shift, scale, ff_gate] = params;
+        let y = self.output.forward(op, attention)?;
+        let x = residual(op, &x, &gate, y)?;
+        let norm = affine(op, &x, &shift, &scale)?;
+        let y = self.up.forward(op, norm)?;
+        let y = Activation::GeluTanh.forward(op, y)?;
+        let y = self.down.forward(op, y)?;
+        residual(op, &x, &ff_gate, y)
+    }
+}
+
+impl FlowTransformer {
+    pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut g = GraphBuilder::new(limits);
+        let grid = self.grid;
+        let attention = grid.attention(&mut g.ops(), F)?;
+        let width = attention.heads * attention.width as usize;
+        if self.dual.is_empty()
+            || self.single.is_empty()
+            || self.image.output_width() != width
+            || self.text.output_width() != width
+            || self.output.output_width() != self.image.input_width()
+        {
+            return Err(invalid(
+                "flow transformer requires matching stream widths, packed channels and both block types",
+            ));
+        }
+        let b = grid.batch;
+        let mut input = |name: &str, n: usize, linear: &Linear| {
+            g.input(
+                name,
+                F,
+                vec![b.into(), n.into(), linear.input_width().into()],
+            )
+        };
+        let image = input("sample", grid.rows * grid.columns, &self.image)?;
+        let text = input("encoder_hidden_states", grid.text, &self.text)?;
+        let pooled = g.input(
+            "pooled_projections",
+            F,
+            vec![b.into(), self.pooled[0].input_width().into()],
+        )?;
+        let time = g.input("timestep", F, vec![b.into()])?;
+        let guidance = self
+            .guidance
+            .as_ref()
+            .map(|layer| g.input("guidance", F, vec![b.into()]).map(|x| (layer, x)))
+            .transpose()?;
+        let op = &mut g.ops();
+        let mut image = self.image.forward(op, image)?;
+        let mut text = self.text.forward(op, text)?;
+        let mut embed = |layer: &TimeEmbedding, x: Value| {
+            let scaled = op.onnx("Mul", &[(&x).into(), Input::F32(1000.)], &[])?;
+            layer.forward(op, scaled)
+        };
+        let mut cond = embed(&self.time, time)?;
+        if let Some((layer, v)) = guidance {
+            let extra = embed(layer, v)?;
+            cond = op.add(&cond, &extra)?;
+        }
+        let pooled = self.pooled[0].forward(op, pooled)?;
+        let pooled = Activation::Silu.forward(op, pooled)?;
+        let pooled = self.pooled[1].forward(op, pooled)?;
+        let cond = op.add(&cond, &pooled)?;
+        let cond = Activation::Silu.forward(op, cond)?;
+        let split = grid.text as i64;
+        for block in &self.dual {
+            let t = modulate::<6>(op, &block.text.modulation, &cond, width)?;
+            let i = modulate::<6>(op, &block.image.modulation, &cond, width)?;
+            let a = affine(op, &text, &t[0], &t[1])?;
+            let z = affine(op, &image, &i[0], &i[1])?;
+            let joined = attention.forward(
+                op,
+                &block.image.attention,
+                &z,
+                Some((&block.text.attention, &a)),
+            )?;
+            let left = slice(op, &joined, 0, split)?;
+            let right = slice(op, &joined, split, i64::MAX)?;
+            text = block.text.finish(op, text, left, t)?;
+            image = block.image.finish(op, image, right, i)?;
+        }
+        let mut x = op.onnx(
+            "Concat",
+            &[(&text).into(), (&image).into()],
+            &[("axis", Attribute::Int(1))],
+        )?;
+        for block in &self.single {
+            let [shift, scale, gate] = modulate(op, &block.modulation, &cond, width)?;
+            let norm = affine(op, &x, &shift, &scale)?;
+            let attended = attention.forward(op, &block.attention, &norm, None)?;
+            let up = block.up.forward(op, norm)?;
+            let up = Activation::GeluTanh.forward(op, up)?;
+            let joined = op.onnx(
+                "Concat",
+                &[(&attended).into(), (&up).into()],
+                &[("axis", Attribute::Int(2))],
+            )?;
+            let y = block.output.forward(op, joined)?;
+            x = residual(op, &x, &gate, y)?;
+        }
+        let image = slice(op, &x, split, i64::MAX)?;
+        // The output modulation stores scale first, unlike the block projections.
+        let [scale, shift] = modulate(op, &self.final_modulation, &cond, width)?;
+        let image = affine(op, &image, &shift, &scale)?;
+        let prediction = self.output.forward(op, image)?;
+        g.output("noise_pred", &prediction)?;
+        g.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::{GraphBuilder, Limits};
+    use nxrt_session::{InferenceSession, Tensor};
+    use std::sync::Arc;
+
+    #[test]
+    fn text_is_stationary_and_each_image_axis_restarts_frequencies() {
+        let grid = JointGrid {
+            batch: 2,
+            text: 2,
+            rows: 2,
+            columns: 3,
+            heads: 1,
+            axes: [2, 4, 2],
+        };
+        let mut g = GraphBuilder::new(Limits {
+            max_nodes: 32,
+            max_inline_bytes: 1024,
+        });
+        let f = DataType::Float32;
+        let x = g
+            .input("x", f, vec![2.into(), 1.into(), 8.into(), 8.into()])
+            .unwrap();
+        let mut op = g.ops();
+        for bad in [
+            JointGrid {
+                axes: [1, 2, 2],
+                ..grid
+            },
+            JointGrid {
+                rows: usize::MAX,
+                ..grid
+            },
+            JointGrid {
+                columns: 100,
+                ..grid
+            },
+        ] {
+            assert!(bad.attention(&mut op, f).is_err());
+        }
+        let y = grid
+            .attention(&mut op, f)
+            .unwrap()
+            .rotate(&mut op, &x)
+            .unwrap();
+        g.output("y", &y).unwrap();
+        let mut session = InferenceSession::builder()
+            .model_graph(
+                g.finish().unwrap(),
+                Arc::new(nxrt_loader::WeightStore::new()),
+            )
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
+            .build()
+            .unwrap();
+        let input = Tensor::from_f32(&[2, 1, 8, 8], &[1., 0.].repeat(64)).unwrap();
+        let out = session.run(&[("x", &input)]).unwrap();
+        for (i, row) in out[0].to_vec_f32().chunks_exact(8).enumerate() {
+            let (r, c) = [
+                (0., 0.),
+                (0., 0.),
+                (0., 0.),
+                (0., 1.),
+                (0., 2.),
+                (1., 0.),
+                (1., 1.),
+                (1., 2.),
+            ][i % 8];
+            for (pair, angle) in row.chunks_exact(2).zip([0f32, r, r * 0.01, c]) {
+                assert!(
+                    (pair[0] - angle.cos()).abs() < 1e-6 && (pair[1] - angle.sin()).abs() < 1e-6
+                );
+            }
+        }
+    }
+}
