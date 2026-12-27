@@ -75,6 +75,30 @@ for many steps. The graph must have inline constants. FP16 is the default.
 For FP32 ports, initialize the provider with `allow_fp16_compute=1` in its
 `EpConfig`. The usual FP16 compute and local compiler cache policies apply.
 
+For a native graph, opt into feedback for all fixed `TensorBundle` inputs.
+Each needs one exported terminal replacement. The IR traces its lineage
+even if the graph returns two identical schemas in reverse order.
+
+```rust,ignore
+use nxrt_ep_ane::FeedbackCapacity;
+use nxrt_ir::state::NativeStateGraph;
+
+let source = NativeStateGraph::new(graph, &[])?;
+let capacity = FeedbackCapacity { banks: 2, lanes: 1, max_surface_bytes: surface_limit };
+let mut plan = provider.compile_bundle_feedback(source, capacity)?;
+// For a single bundle with fields [h, c] in that order.
+let base = plan.seed(&[h, c])?;
+let candidate = plan.stage(&base, &[x], &mut [y])?;
+```
+
+Seed and read in opaque input order, then declared field order. State
+surfaces stay together in one immutable version. The caller chooses when
+to publish. Use a guarded state invocation for KV, changing shapes or
+explicit branch selection. Each native target needs a distinct computed
+result after identity folding.
+
+For an ordinary tensor graph, supply explicit port links.
+
 ```rust,ignore
 use nxrt_ep_ane::FeedbackCapacity;
 use nxrt_session::state::StateHandle;
@@ -88,7 +112,7 @@ let candidate = plan.stage(ticket.base().get(), &[x], &mut [y])?;
 ticket.publish(candidate)?;
 ```
 
-Provide state tensors in link order. Supply the remaining ports in graph
+Provide linked tensors in link order. Supply the remaining ports in graph
 order. Each output surface must also satisfy the input's physical layout.
 Use Host feedback if a link needs conversion. Reserve two banks for a
 linear sequence and enough extra banks for retained versions. A fork can

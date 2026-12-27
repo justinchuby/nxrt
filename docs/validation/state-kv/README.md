@@ -345,6 +345,7 @@ export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort RUST_MIN_STACK=16777216
 bazelisk build //:_nxrt-ep-ane-test //:_nxrt-ep-ane-test-transformer
 bazel-bin/_nxrt-ep-ane-test --ignored --exact --test-threads=1 --nocapture \
   specialize::tests::resident_history_and_linear_attention_match_host_feedback \
+  specialize::tests::opaque_fp16_fields_share_one_publication \
   feedback::pending::tests::delayed_completion_holds_both_banks
 bazel-bin/_nxrt-ep-ane-test-transformer --ignored --exact --test-threads=1 --nocapture \
   feedback::resident_feedback_keeps_pinned_versions_across_abort_and_reuse \
@@ -363,12 +364,19 @@ ordinary I/O. Neither column counts the compiled model or driver storage.
 |Two linked additions and a reader FP32|128|3|98,304|32,768|
 |Same FP32 graph with two staging lanes|128|3|98,304|65,536|
 
-For the first two graphs compare eight successive outputs and the final
-state to separate ANE calls that read and upload the history each step.
+For the first two graphs compile opaque `StateRead` and `StateReplace`
+ports via `compile_bundle_feedback`. Compare eight successive outputs and
+the final state to separate tensor-only ANE calls that read and upload
+the history each step.
 All values matched exactly. The resident path binds the state surfaces
 directly across seven intermediate boundaries. This removes 1,792 and
 14,336 logical bytes of explicit state copies respectively (seven reads
 and seven writes). Physical bus traffic and latency were not measured.
+
+The FP16 opaque test feeds two fields through two asynchronous steps,
+checks both ordinary results and reads the final pair as one version.
+The IR tests cover reversed equal-schema outputs, ambiguity, dynamic
+fields and a mixed graph whose KV guards must survive tensor fallback.
 
 The [two-slot case](../../../crates/nxrt-ep-ane/tests/transformer/feedback.rs)
 uses reversed input order and an ordinary output between the state outputs.

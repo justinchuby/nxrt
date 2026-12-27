@@ -590,6 +590,8 @@ pub(super) fn op(
             .map_or(Ok(-1), |a| a.as_int().ok_or_else(unsupported))
     };
     match (n.op_type.as_str(), args) {
+        // StateRead and StateReplace project to ordinary identity edges.
+        ("Identity", [x]) if n.attributes.is_empty() => Ok(*x),
         ("SwiGLU" | "GeGLU", [x, up]) if x.shape() == up.shape() => {
             use nxrt_ir::standard_math::{Math, gated};
             let activated = match gated(n, version) {
@@ -862,6 +864,34 @@ mod tests {
                 .expect("must decline")
                 .to_string();
             assert!(err.contains(reason), "{err}");
+        }
+    }
+
+    #[test]
+    fn identity_can_forward_a_computed_target_but_cannot_duplicate_it() {
+        for dtype in [DataType::Float16, DataType::Float32] {
+            let ep = crate::AneExecutionProvider {
+                allow_fp16_compute: true,
+                ..Default::default()
+            };
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let [x, a, y, z] =
+                std::array::from_fn(|_| g.create_value(dtype, static_shape([1, 16])));
+            g.add_input(x);
+            for (op, input, output) in [("Identity", x, a), ("Relu", a, y), ("Identity", y, z)] {
+                g.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+            }
+            for materialize in [false, true] {
+                let check = |g: &Graph| ep.partition_plan(g, &Default::default(), materialize);
+                g.set_outputs(vec![z]);
+                check(&g).unwrap();
+                for outputs in [vec![z, y], vec![a, z]] {
+                    g.set_outputs(outputs);
+                    let err = check(&g).err().unwrap();
+                    assert!(err.to_string().contains("aliases"), "{err}");
+                }
+            }
         }
     }
 

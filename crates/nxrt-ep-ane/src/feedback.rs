@@ -256,6 +256,18 @@ pub struct AneFeedback {
 }
 
 impl AneExecutionProvider {
+    /// Opt into whole-graph feedback for fixed pkg.nxrt.state TensorBundles.
+    /// Seed and read in source input order, then field order within a bundle.
+    /// Ordinary ports retain their graph order. The caller controls publication.
+    pub fn compile_bundle_feedback(
+        &self,
+        source: nxrt_ir::state::NativeStateGraph,
+        capacity: FeedbackCapacity,
+    ) -> Result<AneFeedback> {
+        let fixed = source.lower_fixed_feedback().map_err(error)?;
+        self.compile_feedback(&fixed.projection.graph, &fixed.links, capacity)
+    }
+
     /// Compile a closed static graph with inline constants. Each link is
     /// (graph input index, graph output index). Link order defines the state
     /// tuple. Remaining host ports retain their relative graph order.

@@ -198,11 +198,22 @@ impl AneExecutionProvider {
         weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
         materialize: bool,
     ) -> Result<(lower::Plan, DataType)> {
-        if self.borrow_partition_initializers(g) {
-            Ok((specialize::borrowed_plan(g, weights)?, DataType::Float32))
+        let (plan, dtype) = if self.borrow_partition_initializers(g) {
+            (specialize::borrowed_plan(g, weights)?, DataType::Float32)
         } else {
-            Ok((lower::plan(g, materialize)?, DataType::Float16))
+            (lower::plan(g, materialize)?, DataType::Float16)
+        };
+        // Identity edges can collapse distinct ONNX values onto one MIL
+        // tensor. Separate destination surfaces need distinct computed targets.
+        let mut seen = std::collections::HashSet::new();
+        for (i, &target) in plan.outputs.iter().enumerate() {
+            if plan.inputs.contains_key(&target) || !seen.insert(target) {
+                return Err(error(format!(
+                    "ANE output {i} aliases an input or another output after lowering. Bind distinct computed results or use host feedback"
+                )));
+            }
         }
+        Ok((plan, dtype))
     }
 
     /// Explicit FP16 compute with FP32 ports and optional singleton INT64
