@@ -111,6 +111,30 @@ impl<const N: usize> JointGrid<N> {
         self.continuous_attention(op, dtype, base, sequence, |i| coords(i).map(|x| x as f64))
     }
 
+    /// Distinct row coordinates for each batch sample, shared by all blocks.
+    pub(super) fn batched_attention(
+        self,
+        op: &mut OpBuilder<'_>,
+        dtype: DataType,
+        base: f64,
+        sequence: usize,
+        coords: impl Fn(usize, usize) -> [f64; 4],
+    ) -> Result<JointAttention> {
+        let batch = self.batch;
+        let count = batch
+            .checked_mul(sequence)
+            .ok_or_else(|| invalid("rotary batch overflow"))?;
+        let mut attention =
+            Self { batch: 1, ..self }.continuous_attention(op, dtype, base, count, |i| {
+                coords(i / sequence, i % sequence)
+            })?;
+        if let Some(phases) = &mut attention.phases {
+            for x in phases {
+                *x = op.reshape_to(x, &[batch as i64, sequence as i64, -1])?;
+            }
+        }
+        Ok(attention)
+    }
     pub(super) fn continuous_attention(
         self,
         op: &mut OpBuilder<'_>,
@@ -279,9 +303,40 @@ impl JointAttention {
         x: &Value,
         context: Option<(&AttentionStream, &Value)>,
     ) -> Result<Value> {
-        let mut parts = self.project(op, stream, x)?;
-        if let Some((text, rows)) = context {
-            let prefix = self.project(op, text, rows)?;
+        let parts = self.project(op, stream, x)?;
+        let prefix = context
+            .map(|(text, rows)| self.project(op, text, rows))
+            .transpose()?;
+        self.join_projected(op, prefix, parts)
+    }
+    pub(super) fn fused_streams(
+        &self,
+        op: &mut OpBuilder<'_>,
+        streams: [(&Linear, &HeadNorm, Value); 2],
+    ) -> Result<Value> {
+        let mut project = |(qkv, norm, x): (&Linear, &HeadNorm, Value)| -> Result<_> {
+            let y = qkv.forward(op, x)?;
+            let [q, k, v] = crate::nn::split_last(op, &y, &[self.heads * self.width as usize; 3])?
+                .try_into()
+                .map_err(|_| invalid("invalid fused projections"))?;
+            Ok([
+                self.prepare(op, q, Some(norm), Some(0))?,
+                self.prepare(op, k, Some(norm), Some(1))?,
+                self.prepare(op, v, None, None)?,
+            ])
+        };
+        let [first, second] = streams;
+        let prefix = project(first)?;
+        let parts = project(second)?;
+        self.join_projected(op, Some(prefix), parts)
+    }
+    fn join_projected(
+        &self,
+        op: &mut OpBuilder<'_>,
+        prefix: Option<[Value; 3]>,
+        mut parts: [Value; 3],
+    ) -> Result<Value> {
+        if let Some(prefix) = prefix {
             for (tail, head) in parts.iter_mut().zip(prefix) {
                 *tail = op.onnx(
                     "Concat",
