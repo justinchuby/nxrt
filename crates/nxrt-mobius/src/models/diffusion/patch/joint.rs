@@ -1,6 +1,7 @@
 //! Joint text and video blocks with independent residual gates.
 use super::super::flow::{AttentionStream, JointAttention, JointGrid};
 use super::*;
+pub mod identity;
 
 pub struct ModulatedPair {
     pub norm: LayerNorm,
@@ -53,6 +54,7 @@ pub enum Positions {
     Rotary { base: [usize; 2] },
 }
 pub struct JointVideo {
+    pub identity: Option<Box<identity::Identity>>,
     pub batch: usize,
     pub frames: usize,
     pub extent: [usize; 2],
@@ -245,6 +247,11 @@ impl JointVideo {
             .as_ref()
             .map(|m| -> Result<_> { Ok((m, g.input("ofs", F, vec![b.into()])?)) })
             .transpose()?;
+        let face = self
+            .identity
+            .as_ref()
+            .map(|m| m.extract(&mut g, b, self.layers.len()))
+            .transpose()?;
         let op = &mut g.ops();
         let time = self.features.forward(op, time)?;
         let mut time = self.time.forward(op, time)?;
@@ -279,7 +286,7 @@ impl JointVideo {
             .try_into()
             .map_err(|_| bad())
         };
-        for l in &self.layers {
+        for (i, l) in self.layers.iter().enumerate() {
             let [video, caption, gate, tgate] = l.attention_norm.apply(op, &time, &x, &text, d)?;
             let y = if let TextProjection::Separate(other) = &l.text {
                 attention.forward(op, &l.stream, &video, Some((&other.stream, &caption)))?
@@ -317,6 +324,9 @@ impl JointVideo {
             let ty = after(op, ty)?;
             x = residual(op, &x, &gate, y)?;
             text = residual(op, &text, &tgate, ty)?;
+            if let (Some(m), Some(features)) = (&self.identity, &face) {
+                x = m.inject(op, i, features, x)?;
+            }
         }
         let x = self.final_norm.forward(op, x)?;
         let x = self.output_norm.forward(op, x)?;

@@ -2,10 +2,7 @@
 //! alternating bidirectional delta and softmax attention.
 use super::linear::GatedSpatialConv;
 use super::*;
-use crate::{
-    functional::{SdpaLayout, SdpaOptions, sdpa},
-    nn::RmsNorm,
-};
+use crate::nn::RmsNorm;
 mod delta;
 pub use delta::Delta;
 
@@ -67,29 +64,6 @@ pub struct WorldVideo {
     pub output: Linear,
 }
 
-fn attention(
-    op: &mut OpBuilder<'_>,
-    [q, k, v]: [Value; 3],
-    heads: usize,
-    mask: Option<&Value>,
-) -> Result<Value> {
-    let heads = heads as i64;
-    sdpa(
-        op,
-        &q,
-        &k,
-        &v,
-        SdpaOptions {
-            layout: SdpaLayout::Packed {
-                query_heads: heads,
-                kv_heads: heads,
-            },
-            mask,
-            scale: None,
-            right_aligned_causal: None,
-        },
-    )
-}
 impl WorldLayer {
     fn mix(
         &self,
