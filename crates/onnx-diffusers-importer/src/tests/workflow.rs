@@ -1,3 +1,4 @@
+mod traces;
 use super::*;
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
@@ -188,7 +189,7 @@ fn native_token_pipeline() -> Result<()> {
             0.446523, 0.435031, 0.448651, 0.458056, 0.453487, 0.427068, 0.425996,
         ],
     ];
-    for ((xl, guided, steps, count), expected) in [
+    for (((xl, guided, steps, count), expected), trace) in [
         (false, true, 2, 13),
         (false, false, 2, 11),
         (false, true, 5, 35),
@@ -196,6 +197,7 @@ fn native_token_pipeline() -> Result<()> {
     ]
     .into_iter()
     .zip(references)
+    .zip(traces::STEPS)
     {
         let root = snapshot(xl);
         let path = root.path();
@@ -236,7 +238,11 @@ fn native_token_pipeline() -> Result<()> {
                 guidance_scale: guided.then_some(2.),
             },
         )?;
-        let mut engine = package(path, model)?;
+        let mut engine = package_with_trace(
+            path,
+            model,
+            Some(if guided { "guided" } else { "prediction" }),
+        )?;
         let request = PipelineGenerateRequest::new(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(Vec::new()),
             options: Default::default(),
@@ -259,6 +265,36 @@ fn native_token_pipeline() -> Result<()> {
             request
         };
         let outputs = engine.run_pipeline_outputs(request)?;
+        let mut actual = Vec::new();
+        for publication in outputs.publications() {
+            if let nxrt_engine::pipeline::WorkflowOutputPublication::Materialized {
+                output,
+                payload,
+                ..
+            } = publication
+                && output != "image"
+            {
+                assert_eq!(
+                    output,
+                    if actual.len() % 2 == 0 {
+                        "estimate_trace"
+                    } else {
+                        "latent_trace"
+                    }
+                );
+                actual.push(payload.to_vec_f32()?);
+            }
+        }
+        assert_eq!(actual.len(), trace.len());
+        for (index, (row, target)) in actual.iter().zip(trace).enumerate() {
+            assert_eq!(row.len(), target.len());
+            for (j, (&v, &reference)) in row.iter().zip(target).enumerate() {
+                assert!(
+                    (v - reference).abs() <= 2e-5 + 2e-5 * reference.abs(),
+                    "steps={steps}, xl={xl}, guided={guided}, trace {index} at {j}: {v} vs {reference}"
+                );
+            }
+        }
         let image = outputs.aggregate("image").unwrap();
         assert_eq!(image.shape(), [1, 3, 6, 10]);
         assert_eq!(engine.native_component_run_count(), Some(count));
@@ -306,6 +342,14 @@ fn package(
     path: &Path,
     model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
 ) -> Result<Engine> {
+    package_with_trace(path, model, None)
+}
+
+fn package_with_trace(
+    path: &Path,
+    model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
+    estimate: Option<&str>,
+) -> Result<Engine> {
     let flow = model.components().any(|(name, _)| name == "transformer");
     let xl = model.components().any(|(name, _)| name == "clip2");
     let variant = path.join("portable");
@@ -340,9 +384,36 @@ fn package(
             encode_model_with_external_data(&graph, &locations)?,
         )?;
     }
+    let mut metadata = model.metadata().unwrap().clone();
+    if let Some(estimate) = estimate {
+        use nxrt_metadata::{WorkflowEmitMode, WorkflowStep};
+        let workflow = &mut metadata.pipeline.as_mut().unwrap().workflow;
+        let steps = workflow
+            .steps
+            .iter_mut()
+            .find_map(|step| match step {
+                WorkflowStep::Loop { steps, .. } => Some(steps),
+                _ => None,
+            })
+            .unwrap();
+        for (output, value) in [("estimate_trace", estimate), ("latent_trace", "updated")] {
+            let mut port = workflow.outputs["image"].clone();
+            port.contract = workflow.state["state"].contract.clone();
+            workflow.outputs.insert(output.into(), port);
+            steps.push(WorkflowStep::Emit {
+                output: output.into(),
+                value: value.into(),
+                when: None,
+                valid_length: None,
+                stream: None,
+                mode: WorkflowEmitMode::Replace,
+                axis: None,
+            });
+        }
+    }
     fs::write(
         variant.join("assembly.json"),
-        serde_json::to_vec(model.metadata().unwrap())?,
+        serde_json::to_vec(&metadata)?,
     )?;
     write(
         &variant,
@@ -354,6 +425,10 @@ fn package(
         "manifest.json",
         json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":"clip.onnx","inference_metadata":"assembly.json"}}}}}}}),
     );
+    open_engine(path)
+}
+
+fn open_engine(path: &Path) -> Result<Engine> {
     Engine::from_dir(
         path,
         EngineConfig {
@@ -508,7 +583,7 @@ fn seeded_noise_is_request_local_and_replays_after_bad_input() -> Result<()> {
         },
     )?;
     let mut engine = package(root.path(), model)?;
-    let mut run = |seed: u64, valid: bool| -> Result<Vec<f32>> {
+    let request = |seed: u64, valid: bool| -> Result<PipelineGenerateRequest> {
         let words = PhiloxSeed::new(seed).root();
         let stream = if valid { &words[..] } else { &words[..5] };
         let bytes = stream.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -525,14 +600,46 @@ fn seeded_noise_is_request_local_and_replays_after_bad_input() -> Result<()> {
                 nxrt_model_io::DataType::Uint32,
             )?,
         );
+        Ok(request)
+    };
+    let run = |engine: &mut Engine, request| -> Result<Vec<f32>> {
         let result = engine.run_pipeline_outputs(request)?;
         Ok(result.aggregate("image").unwrap().to_vec_f32()?)
     };
-    let first = run(42, true)?;
+    let first = run(&mut engine, request(42, true)?)?;
     assert!(first.iter().all(|v| v.is_finite()));
-    let second = run((1 << 32) + 42, true)?;
+    let other = (1 << 32) + 42;
+    let second = run(&mut engine, request(other, true)?)?;
     assert_ne!(first, second);
-    assert!(run(42, false).is_err());
-    assert_eq!(first, run(42, true)?);
-    Ok(())
+    assert!(run(&mut engine, request(42, false)?).is_err());
+
+    use nxrt_engine::{GenerationBoundary, GenerationCancelled, GenerationControl};
+    let authority = GenerationControl::new();
+    let cancel = authority.clone();
+    let control = authority.with_checkpoint(move |at| {
+        if at == GenerationBoundary::BeforeSemanticCommit {
+            assert!(cancel.cancel());
+        }
+        Ok(())
+    });
+    let cancelled = run(
+        &mut engine,
+        request(42, true)?.with_generation_control(control),
+    )
+    .unwrap_err();
+    assert!(cancelled.is::<GenerationCancelled>(), "{cancelled:#}");
+    assert_eq!(first, run(&mut engine, request(42, true)?)?);
+
+    // Two independent runtimes open the same immutable package. Neither
+    // request may observe the other's stream or carried latents.
+    let path = root.path();
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| -> Result<Vec<f32>> {
+            let mut peer = open_engine(path)?;
+            run(&mut peer, request(other, true)?)
+        });
+        assert_eq!(first, run(&mut engine, request(42, true)?)?);
+        assert_eq!(second, worker.join().unwrap()?);
+        Ok(())
+    })
 }
