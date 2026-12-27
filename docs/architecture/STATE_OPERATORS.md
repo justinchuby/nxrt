@@ -1383,6 +1383,34 @@ let restored = state.reserve(&committed)?.restore(&saved)?;
 assert!(restored.epoch() > committed.epoch());
 ```
 
+### Reading selected rows together
+
+Suppose a writer updates A and then B. Two separate reads could return
+old A and new B, a pair that never existed. Use `pin_many` when one
+invocation needs a consistent view across independent heads.
+
+```rust
+// Resolve and authorize the requested IDs in the caller first.
+let selected = StateHandle::pin_many(&[&b, &a, &b])?;
+assert_eq!(selected[0].version(), selected[2].version());
+let update = b.reserve(selected[0].version())?;
+```
+
+The coordinator briefly locks the distinct selected heads in a common
+order. It returns pins in request order, or fails the whole read with
+the first revoked input index. The caller can reuse the pins in another
+session. The directory mapping IDs to handles must itself be stable
+during selection. Independent commits remain visible individually, so
+new A with old B is valid. Put coupled writes under a single bundle root.
+
+The [indexed CPU test](../../crates/nxrt-session/src/state/publication/tests/indexed.rs)
+shares a frozen embedding table across two sessions. ONNX Gather selects
+the requested rows and Add applies only their pinned corrections. A
+256 KiB table exceeds the 64 KiB governed CPU buffer budget. This bound
+covers tensor payload staging, excluding model weights and caller memory.
+
+### Publishing a single successor
+
 ```text
                  handle + clone
                        |
