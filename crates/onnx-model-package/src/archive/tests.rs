@@ -367,10 +367,8 @@ fn graph_selection_reads_only_selected_descriptors_and_excludes_host_paths() {
     );
 }
 
-#[test]
-fn prepared_selection_checks_only_the_exact_member_before_approval() {
-    use crate::{PreparedSelection, PreparedTarget, SelectionRequest};
-    let target = PreparedTarget {
+fn prepared_target() -> crate::PreparedTarget {
+    crate::PreparedTarget {
         graph: "g1".into(),
         weights: "w1".into(),
         semantics: "s1".into(),
@@ -382,7 +380,13 @@ fn prepared_selection_checks_only_the_exact_member_before_approval() {
         shape: "row".into(),
         capacity: "8".into(),
         options: "opt1".into(),
-    };
+    }
+}
+
+#[test]
+fn prepared_selection_checks_only_the_exact_member_before_approval() {
+    use crate::{PreparedSelection, PreparedTarget, SelectionRequest};
+    let target = prepared_target();
     let other = PreparedTarget {
         capacity: "16".into(),
         ..target.clone()
@@ -454,4 +458,131 @@ fn prepared_selection_checks_only_the_exact_member_before_approval() {
     let mut corrupt = open(bytes).unwrap();
     let error = load(&mut corrupt, 4, |_, _| panic!("corrupt payload")).unwrap_err();
     assert!(error.to_string().contains("assets/plan"), "{error}");
+}
+
+#[test]
+fn repack_preserves_shared_executor_and_verifies_all_source_members() {
+    use crate::{PreparedArtifact, PreparedSelection, SelectionRequest};
+    let mut w = PackageWriter::new(Cursor::new(Vec::new()));
+    let variant =
+        serde_json::json!({"variant_directory":"v", "executor_info":{"nxrt":"exec.json"}});
+    let component =
+        serde_json::json!({"component_name":"model","variants":{"warm":variant, "other":variant}})
+            .to_string();
+    let executor = r#"{"model_file":"source.onnx","opaque_provider_option":[42,true]}"#;
+    for (name, bytes) in [
+        ("components/component.json", component.as_str()),
+        (
+            "manifest.json",
+            r#"{"schema_version":"1.0","components":{"model":"components"},"extension":{"keep":7}}"#,
+        ),
+        ("v/exec.json", executor),
+        ("v/source.onnx", "graph"),
+        ("weights.bin", "data"),
+    ] {
+        w = w
+            .add_file(name, bytes.len() as u64, bytes.as_bytes())
+            .unwrap();
+    }
+    let mut bytes = w.finish().unwrap().into_inner();
+    let mut original = open(bytes.clone()).unwrap();
+    let artifact = PreparedArtifact {
+        target: prepared_target(),
+        file: "a/plan.bin".into(),
+    };
+    let repack = |archive: &mut PackageArchive<Cursor<Vec<u8>>>, artifact: &PreparedArtifact| {
+        archive
+            .repack_with_prepared(Cursor::new(Vec::new()), "model", "warm", artifact, b"plan")
+            .map(Cursor::into_inner)
+    };
+    for file in [
+        "../escape",
+        "EXEC.json",
+        "source.onnx",
+        "source.onnx/nested",
+        "sha256:bad",
+    ] {
+        let invalid = PreparedArtifact {
+            file: file.into(),
+            ..artifact.clone()
+        };
+        assert!(repack(&mut original, &invalid).is_err(), "{file}");
+    }
+    let not_empty = original
+        .repack_with_prepared(Cursor::new(vec![1]), "model", "warm", &artifact, b"plan")
+        .unwrap_err();
+    assert!(not_empty.to_string().contains("empty destination"));
+    let result = repack(&mut original, &artifact).unwrap();
+    assert_eq!(result, repack(&mut original, &artifact).unwrap());
+    let mut updated = open(result).unwrap();
+    updated.verify_all().unwrap();
+    assert!(
+        repack(&mut updated, &artifact)
+            .unwrap_err()
+            .to_string()
+            .contains("already has")
+    );
+    let select = |archive: &mut PackageArchive<Cursor<Vec<u8>>>, variant| {
+        let index = archive
+            .select_graph_index(None, &SelectionRequest::named(variant), 4096)
+            .unwrap();
+        index
+            .load_prepared(
+                &artifact.target,
+                4,
+                |name, limit| archive.read(name, limit),
+                |_, b| b == b"plan",
+            )
+            .unwrap()
+    };
+    assert_eq!(select(&mut original, "warm"), PreparedSelection::Absent);
+    assert_eq!(select(&mut updated, "other"), PreparedSelection::Absent);
+    assert_eq!(
+        select(&mut updated, "warm"),
+        PreparedSelection::Admitted(b"plan".to_vec())
+    );
+    assert_eq!(
+        updated.read("v/exec.json", 4096).unwrap(),
+        executor.as_bytes()
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&updated.read("manifest.json", 4096).unwrap()).unwrap();
+    assert_eq!(doc["extension"]["keep"], 7);
+    assert_eq!(
+        doc["components"]["model"]["variants"]["warm"]["executor_info"]["nxrt"]["opaque_provider_option"]
+            [0],
+        42
+    );
+    // Adding another profile to the now-inline executor retains the first.
+    let mut second = artifact.clone();
+    second.file = "z/second.bin".into();
+    second.target.shape = "wide".into();
+    let mut both = open(repack(&mut updated, &second).unwrap()).unwrap();
+    assert_eq!(
+        select(&mut both, "warm"),
+        PreparedSelection::Admitted(b"plan".to_vec())
+    );
+    let index = both
+        .select_graph_index(None, &SelectionRequest::named("warm"), 4096)
+        .unwrap();
+    assert_eq!(
+        index
+            .load_prepared(
+                &second.target,
+                4,
+                |name, limit| {
+                    assert_eq!(name, "v/z/second.bin");
+                    both.read(name, limit)
+                },
+                |_, b| b == b"plan"
+            )
+            .unwrap(),
+        PreparedSelection::Admitted(b"plan".to_vec())
+    );
+    let span = original
+        .stored_range_unverified_full("weights.bin")
+        .unwrap();
+    bytes[span.start as usize] ^= 1;
+    let err = repack(&mut open(bytes).unwrap(), &artifact).unwrap_err();
+    assert!(err.to_string().contains("weights.bin"), "{err}");
 }
