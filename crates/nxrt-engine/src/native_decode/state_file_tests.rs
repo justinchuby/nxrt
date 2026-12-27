@@ -723,6 +723,66 @@ fn state_file_writer_io_failure_does_not_change_or_retain_session_state() -> any
 }
 
 #[test]
+fn dormant_export_needs_real_state_and_preserves_both_owners_on_failure() -> anyhow::Result<()> {
+    let mut engine = load(&path("tiny-native-engine"))?;
+    let waiting = engine.create_session()?;
+    let peer = engine.create_session()?;
+    engine.generate_in_session(waiting, request([0], 3))?;
+    let base = engine.native_session_version(waiting)?;
+    engine.generate_in_session(peer, request([1], 2))?;
+    let peer_version = engine.native_session_version(peer)?;
+    let tokens = engine.native_sessions[&peer].tokens.clone();
+    let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
+    let mut out = Vec::new();
+    let limits = NativeStateFileLimits {
+        max_tokens: 1,
+        ..Default::default()
+    };
+    let error = engine
+        .write_native_session_state(waiting, &mut out, limits)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("max_tokens"), "{error:#}");
+    assert!(out.is_empty());
+
+    // A bounded sink fails after part of the header has already escaped.
+    let mut partial = [0u8; 12];
+    let error = engine
+        .write_native_session_state(waiting, &mut partial.as_mut_slice(), Default::default())
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("write complete Native state header"),
+        "{error:#}"
+    );
+    assert_eq!(&partial[..8], b"NXRTNC01");
+    let retained = engine
+        .native_sessions
+        .get_mut(&waiting)
+        .unwrap()
+        .retained_execution
+        .take();
+    let error = engine
+        .write_native_session_state(waiting, &mut out, Default::default())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no retained executable Host boundary"),
+        "{error:#}"
+    );
+    assert!(out.is_empty());
+    engine
+        .native_sessions
+        .get_mut(&waiting)
+        .unwrap()
+        .retained_execution = retained;
+    save(&mut engine, waiting)?;
+    assert_eq!(engine.native_session_version(waiting)?, base);
+    assert_eq!(engine.native_session_version(peer)?, peer_version);
+    assert_eq!(engine.native_active_session, Some(peer));
+    assert_state(&mut engine, &baseline, &tokens, peer)
+}
+
+#[test]
 fn state_file_configuration_requires_native_and_admits_interpreted_cpu() -> anyhow::Result<()> {
     let error = Engine::from_dir(
         &path("tiny-native-engine"),

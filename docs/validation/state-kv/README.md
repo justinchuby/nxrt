@@ -250,6 +250,10 @@ bazelisk test --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   //:nxrt-engine-test-state_kv_pages //:nxrt-engine-test-ace_music_v1_flash_e2e
 ```
 
+For the coding-agent workload also run the [versioned returns, wait and edit
+traces](delta.md) and [continuous backfill traces](fair-prefill.md). Those
+use the Engine unit test target and the scheduler outside this list.
+
 |Workload|What the test checks|Limit of the evidence|
 |---|---|---|
 |Classifier|[Stateless admission](../../../crates/nxrt-executor/src/selected/tests/stateless.rs) allocates nothing. A [stateful classifier](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/collections.rs) returns ordinary collections alongside feedback.|The allocation check covers state admission and inventory visits only.|
