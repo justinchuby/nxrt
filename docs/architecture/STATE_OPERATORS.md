@@ -2595,11 +2595,33 @@ supply destination output loans in the new graph's order. A fixed capture
 on the old addresses stays with that profile. Prepare any new cycle using
 the committed destination state.
 
+To yield between copies, replace `plan.stage(limits)` with the following
+loop. The synchronous path drives the same cursor to completion.
+
+```rust
+let mut cursor = plan.prefetch(limits)?;
+let inputs = loop {
+    let (slot, transfer) = cursor.next_transfer();
+    // The caller can schedule this transfer now, pause or drop the cursor.
+    match cursor.advance()? {
+        std::ops::ControlFlow::Continue(next) => cursor = next,
+        std::ops::ControlFlow::Break(inputs) => break inputs,
+    }
+};
+```
+
+Each advance shares one allocation or completes one synchronous readback
+or upload. A paused cursor holds the writer and its private inputs. It
+holds no stream transaction. Other calls can use the streams. A lost
+destination fence stops the next readback. Cancellation cannot interrupt
+a submitted copy. It prevents the next advance and publication. Drop the
+cursor promptly to release the staged bytes and provisional Device inputs.
+
 - Stage one slot at a time. Read a changed slot into the start of its
   destination-sized Host buffer. Stop at the last live element. A single
   contiguous copy includes gaps between rows and skips the final padding.
-  After completion, move live spans from last to
-  first and fill each suffix from the destination seed. Upload the same
+  After completion, move live spans from last to first and fill each
+  suffix from the destination seed. Upload the same
   allocation with the new shape. Skip readback for an empty live prefix.
   An unchanged slot follows the same rules as an equal-shape handoff.
 - Check both budgets before transfers. The Host limit covers the largest
@@ -2629,7 +2651,10 @@ The plugin API's `upload_input_with` accepts an optional issuing stream,
 resident tensor and prefix length in bytes. Pass `None` for an entirely
 zeroed buffer. The fill runs outside both transactions. A fill error
 skips upload. An ambiguous copy quarantines the allocation with the
-runtime responsible for that copy.
+runtime responsible for that copy. To defer upload, use `stage_input`
+and edit the initialized range through `StagedDeviceInput::bytes_mut`.
+The upload consumes the range. Its temporary allocation is released on
+success, leaving the stream's ordinary reusable input workspace intact.
 
 #### Recover directly on a larger profile
 

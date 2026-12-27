@@ -1403,7 +1403,7 @@ pub(super) fn run_inline(
                 transfers: &resources.transfers,
                 allocator: Some(&resources.allocator),
             },
-            |transfers| staged_value(spec, bytes, transfers.staging.take()),
+            UploadSource::Borrowed(bytes),
         )?);
     }
     let mut call = prepare_call(

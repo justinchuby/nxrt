@@ -19,7 +19,10 @@ use std::{ops::ControlFlow, rc::Rc, sync::Arc};
 mod tests;
 
 mod growth;
-pub use growth::{ResidentGrowth, ResidentGrowthCost, StagedResidentGrowth};
+pub use growth::{
+    GrowthTransfer, ResidentGrowth, ResidentGrowthCost, ResidentGrowthPrefetch,
+    StagedResidentGrowth,
+};
 mod handoff;
 pub use handoff::{
     PendingHostCheckpoint, ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentTransfer,

@@ -7,7 +7,8 @@ use super::{
     ResidentFeedbackSession, ResidentPin, ResidentState, ResidentTicket, ResidentTransferLimits,
     Result, TensorState, VersionPin, rejected,
 };
-use std::sync::Arc;
+use nxrt_ep_api::abi::StagedDeviceInput;
+use std::{ops::ControlFlow, sync::Arc};
 
 /// Payload bytes for migration only. Existing checkpoints, seeds, graph
 /// outputs, scratch and provider-private allocations are outside these counts.
@@ -148,7 +149,6 @@ impl ResidentFeedbackSession {
             )?);
         }
         let input = source.input(&ticket);
-        let shared = input.shares_with(self);
         let mut cost = ResidentGrowthCost::default();
         for (i, (_, shape)) in self.layout.slots.iter().enumerate() {
             let previous = &base.layout.slots[i].1;
@@ -159,30 +159,20 @@ impl ResidentFeedbackSession {
                     spec.0.slots[i].name
                 )));
             }
-            let old = base.values[i].byte_len();
-            let (download, upload, staging) = match (&changes[i], input) {
-                (Some(p), source) => {
-                    let read = match source {
-                        HandoffInput::Device(_) => p.readback_bytes(),
-                        HandoffInput::Host(_) => 0,
-                    };
-                    let bytes = p.destination_bytes();
-                    (read, bytes, bytes)
-                }
-                // An unchanged Host slot already owns its upload bytes.
-                (None, HandoffInput::Host(_)) => (0, old, 0),
-                (None, _) if shared => {
-                    cost.shared_bytes = cost.shared_bytes.checked_add(old).ok_or_else(overflow)?;
-                    continue;
-                }
-                (None, HandoffInput::Device(_)) => (old, old, old),
-            };
+            let slot = input.growth_cost(self, i, changes[i].as_ref());
+            cost.shared_bytes = cost
+                .shared_bytes
+                .checked_add(slot.shared_bytes)
+                .ok_or_else(overflow)?;
             cost.readback_bytes = cost
                 .readback_bytes
-                .checked_add(download)
+                .checked_add(slot.readback_bytes)
                 .ok_or_else(overflow)?;
-            cost.upload_bytes = cost.upload_bytes.checked_add(upload).ok_or_else(overflow)?;
-            cost.peak_staging_bytes = cost.peak_staging_bytes.max(staging);
+            cost.upload_bytes = cost
+                .upload_bytes
+                .checked_add(slot.upload_bytes)
+                .ok_or_else(overflow)?;
+            cost.peak_staging_bytes = cost.peak_staging_bytes.max(slot.peak_staging_bytes);
         }
         Ok(ResidentGrowth {
             target: self,
@@ -194,15 +184,75 @@ impl ResidentFeedbackSession {
     }
 }
 
+impl HandoffInput<'_> {
+    // Schedule and admission derive from the same immutable source and fill.
+    fn growth_cost(
+        self,
+        target: &ResidentFeedbackSession,
+        i: usize,
+        fill: Option<&PrefixFill<'_>>,
+    ) -> ResidentGrowthCost {
+        let mut cost = ResidentGrowthCost::default();
+        if let Some(fill) = fill {
+            if matches!(self, Self::Device(_)) {
+                cost.readback_bytes = fill.readback_bytes();
+            }
+            cost.upload_bytes = fill.destination_bytes();
+            cost.peak_staging_bytes = cost.upload_bytes;
+        } else {
+            match self {
+                Self::Host(pin) => cost.upload_bytes = pin.get().values[i].as_bytes().len(),
+                Self::Device(state) if self.shares_with(target) => {
+                    cost.shared_bytes = state.values[i].byte_len()
+                }
+                Self::Device(state) => {
+                    let bytes = state.values[i].byte_len();
+                    cost.readback_bytes = bytes;
+                    cost.upload_bytes = bytes;
+                    cost.peak_staging_bytes = bytes;
+                }
+            }
+        }
+        cost
+    }
+}
+
+/// Next operation and payload bytes. Sharing does not transfer the payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrowthTransfer {
+    Share(usize),
+    Readback(usize),
+    Upload(usize),
+}
+
+/// A single writer owns all private inputs and at most one Host range.
+/// Dropping this cursor discards the growth without publishing a version.
+#[must_use = "advance the transfer or drop it to abort growth"]
+pub struct ResidentGrowthPrefetch<'a> {
+    plan: ResidentGrowth<'a>,
+    values: Vec<PluginDeviceTensor>,
+    staged: Option<StagedDeviceInput<'a>>,
+}
+
 impl<'a> ResidentGrowth<'a> {
     pub fn cost(&self) -> ResidentGrowthCost {
         self.cost
     }
 
-    /// Reject insufficient budgets before the first provider call. Populate
-    /// the destination one slot at a time, preserving both transfer owners
-    /// in the provider's quarantine if completion cannot be established.
+    /// Populate every input synchronously, checking cancellation between copies.
     pub fn stage(self, limits: ResidentTransferLimits) -> Result<StagedResidentGrowth<'a>> {
+        let mut pending = self.prefetch(limits)?;
+        loop {
+            match pending.advance()? {
+                ControlFlow::Break(ready) => return Ok(ready),
+                ControlFlow::Continue(next) => pending = next,
+            }
+        }
+    }
+
+    /// Admit the full growth before transferring anything. The cursor holds
+    /// the write reservation, including while paused between transfers.
+    pub fn prefetch(self, limits: ResidentTransferLimits) -> Result<ResidentGrowthPrefetch<'a>> {
         self.ticket.ensure_active()?;
         limits.check(
             "growth",
@@ -215,51 +265,98 @@ impl<'a> ResidentGrowth<'a> {
             state.layout.stream.ensure_idle()?;
         }
         target.stream().ensure_idle()?;
-        let mut values = Vec::with_capacity(self.changes.len());
-        for (i, change) in self.changes.into_iter().enumerate() {
-            self.ticket.ensure_active()?;
-            let input = target.layout.slots[i].0.input;
-            let transfer = match change {
-                None => source.import(target, i, limits.host_staging),
-                Some(fill) => {
-                    let seed = fill.seed().try_as_host_bytes()?;
-                    let (initial, data) = match source {
-                        HandoffInput::Host(pin) => (
-                            None,
-                            PrefixSource::Borrowed(pin.get().values[i].try_as_host_bytes()?),
-                        ),
-                        HandoffInput::Device(state) => {
-                            let bytes = fill.readback_bytes();
-                            let initial = (bytes != 0).then_some((
-                                &state.layout.stream,
-                                &state.values[i],
-                                bytes,
-                            ));
-                            (initial, PrefixSource::Staged(bytes))
-                        }
-                    };
-                    target.plan.upload_input_with(input, None, initial, |out| {
-                        fill.write(data, seed, out)
-                            .map_err(|e| nxrt_ep_api::EpError::KernelFailed(e.to_string()))
-                    })
-                }
+        Ok(ResidentGrowthPrefetch {
+            values: Vec::with_capacity(self.changes.len()),
+            plan: self,
+            staged: None,
+        })
+    }
+}
+
+impl<'a> ResidentGrowthPrefetch<'a> {
+    pub fn next_transfer(&self) -> (&str, GrowthTransfer) {
+        let i = self.values.len();
+        let plan = &self.plan;
+        let source = plan.source.input(&plan.ticket);
+        let cost = source.growth_cost(plan.target, i, plan.changes[i].as_ref());
+        let action = if cost.shared_bytes != 0 {
+            GrowthTransfer::Share(cost.shared_bytes)
+        } else if cost.readback_bytes != 0 && self.staged.is_none() {
+            GrowthTransfer::Readback(cost.readback_bytes)
+        } else {
+            GrowthTransfer::Upload(cost.upload_bytes)
+        };
+        (&plan.target.layout.spec.0.slots[i].name, action)
+    }
+
+    /// Complete a single synchronous copy or share. No transaction remains
+    /// active between calls. Only a complete bundle can run the larger graph.
+    pub fn advance(mut self) -> Result<ControlFlow<StagedResidentGrowth<'a>, Self>> {
+        let plan = &self.plan;
+        plan.ticket.ensure_active()?;
+        let source = plan.source.input(&plan.ticket);
+        let target = plan.target;
+        let i = self.values.len();
+        let input = target.layout.slots[i].0.input;
+        let failure = |source| crate::SessionError::ResidentHandoff {
+            slot: target.layout.spec.0.slots[i].name.clone(),
+            source,
+        };
+        // A different call could have lost a fence while this cursor was
+        // paused. Do not read another source slot for a failed destination.
+        target.stream().ensure_not_quarantined().map_err(failure)?;
+        let (_, action) = self.next_transfer();
+        if let GrowthTransfer::Readback(bytes) = action {
+            let HandoffInput::Device(state) = source else {
+                unreachable!("only Device slots need readback")
             };
-            values.push(
-                transfer.map_err(|source| crate::SessionError::ResidentHandoff {
-                    slot: target.layout.spec.0.slots[i].name.clone(),
-                    source,
-                })?,
+            let initial = (&state.layout.stream, &state.values[i], bytes);
+            self.staged = Some(
+                target
+                    .plan
+                    .stage_input(input, None, Some(initial))
+                    .map_err(failure)?,
             );
+            plan.ticket.ensure_active()?;
+            return Ok(ControlFlow::Continue(self));
         }
-        self.ticket.ensure_active()?;
-        Ok(StagedResidentGrowth {
+        let transfer = if let Some(fill) = &plan.changes[i] {
+            let mut prepared = match self.staged.take() {
+                Some(staged) => staged,
+                None => target
+                    .plan
+                    .stage_input(input, None, None)
+                    .map_err(failure)?,
+            };
+            let data = match source {
+                HandoffInput::Host(pin) => {
+                    PrefixSource::Borrowed(pin.get().values[i].try_as_host_bytes()?)
+                }
+                HandoffInput::Device(_) => PrefixSource::Staged(fill.readback_bytes()),
+            };
+            fill.write(data, fill.seed().try_as_host_bytes()?, prepared.bytes_mut())
+                .map_err(|e| failure(nxrt_ep_api::EpError::KernelFailed(e.to_string())))?;
+            plan.ticket.ensure_active()?;
+            prepared.upload(Some(target.stream()))
+        } else if let Some(staged) = self.staged.take() {
+            staged.upload(Some(target.stream()))
+        } else {
+            // A zero staging limit permits only sharing or direct pinned upload.
+            source.import(target, i, 0)
+        };
+        self.values.push(transfer.map_err(failure)?);
+        plan.ticket.ensure_active()?;
+        if self.values.len() < plan.changes.len() {
+            return Ok(ControlFlow::Continue(self));
+        }
+        Ok(ControlFlow::Break(StagedResidentGrowth {
             target,
-            ticket: self.ticket,
+            ticket: self.plan.ticket,
             inputs: ResidentState {
                 layout: target.layout.clone(),
-                values,
+                values: self.values,
             },
-        })
+        }))
     }
 }
 

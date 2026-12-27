@@ -1065,9 +1065,25 @@ impl PreparedDeviceInvocation {
         )>,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<super::PluginDeviceTensor> {
-        let shared = &self.kernel.shared;
+        let mut staged = self.stage_input(slot, extents, initial)?;
+        fill(staged.bytes_mut())?;
+        staged.upload(None)
+    }
+
+    /// Prepare the same bytes as [Self::upload_input_with] but allow a
+    /// scheduling or cancellation decision between readback and upload.
+    pub fn stage_input(
+        &self,
+        slot: usize,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        initial: Option<(
+            &super::PluginDeviceStream,
+            &super::PluginDeviceTensor,
+            usize,
+        )>,
+    ) -> Result<super::StagedDeviceInput<'_>> {
         let contract = self.geometry().invocation_partition(extents)?;
-        super::device::upload_filled_input(shared, &contract, slot, initial, fill)
+        super::StagedDeviceInput::new(&self.kernel.shared, contract, slot, initial)
     }
 
     /// Synchronously upload an input into exact caller-owned Device
