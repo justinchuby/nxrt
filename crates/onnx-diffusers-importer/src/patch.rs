@@ -9,7 +9,7 @@ use nxrt_mobius::{
     models::diffusion::patch::*,
     nn::{Activation, Mlp},
 };
-pub use sana::SanaImage;
+pub use sana::{SanaImage, SanaVideo};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]

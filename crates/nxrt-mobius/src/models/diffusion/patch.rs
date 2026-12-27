@@ -281,7 +281,8 @@ pub(super) fn table<const N: usize>(
     let y = if video {
         op.reshape_to(&y, &[0, 1, 1, width])?
     } else {
-        op.reshape_to(&y, &[0, 1, width])?
+        // A leading patch axis carries independent timesteps for conditioned clips.
+        op.reshape_to(&y, &[0, -1, width])?
     };
     split_last(op, &y, &[d; N])?
         .try_into()

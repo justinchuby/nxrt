@@ -47,6 +47,16 @@ impl<'a, C: SourceProfile> Bindings<'a, C> {
         epsilon: f32,
         norms: Option<[&str; 2]>,
     ) -> Result<StreamAttention> {
+        self.stream_attention_with_bias(name, d, epsilon, norms, true)
+    }
+    pub fn stream_attention_with_bias(
+        &self,
+        name: &str,
+        d: usize,
+        epsilon: f32,
+        norms: Option<[&str; 2]>,
+        bias: bool,
+    ) -> Result<StreamAttention> {
         let rms = |key: &str| -> Result<_> {
             Ok(RmsNorm::new(
                 self.parameter(format!("{name}.{key}.weight"), &[d])?,
@@ -55,7 +65,7 @@ impl<'a, C: SourceProfile> Bindings<'a, C> {
             )?)
         };
         Ok(StreamAttention {
-            projection: self.prompt_attention(name, d, d, true)?,
+            projection: self.prompt_attention(name, d, d, bias)?,
             norms: match norms {
                 Some([q, k]) => Some([rms(q)?, rms(k)?]),
                 None => None,
