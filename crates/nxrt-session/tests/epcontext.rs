@@ -154,6 +154,25 @@ impl ExecutionProvider for MockCompiledEp {
         ))
     }
 
+    fn bind_context(&self, graph: &Graph, ctx: &EpContext) -> EpResult<Vec<Node>> {
+        if ctx.data == b"missing" {
+            return Ok(Vec::new());
+        }
+        Ok(ctx
+            .covered_nodes
+            .iter()
+            .map(|&id| {
+                let mut node = graph.node(id).clone();
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+                node.op_type = "MockExecutable".into();
+                if ctx.data == b"rewired" {
+                    node.set_inputs(Vec::new());
+                }
+                node
+            })
+            .collect())
+    }
+
     fn load_context(&self, ctx: &EpContext) -> EpResult<()> {
         // Record the exact bytes we were asked to restore.
         self.loaded.lock().unwrap().push(ctx.clone());
@@ -411,12 +430,72 @@ fn main_context_dedup_and_reference_resolution() {
 
     // All three nodes bypass placement.
     assert_eq!(placement.handled.len(), 3);
+    assert_eq!(
+        mock.loaded.lock().unwrap()[0].covered_nodes,
+        placement.handled
+    );
     // Identical payload deduped → loaded exactly once; the reference adds no load.
     assert_eq!(
         mock.loaded(),
         vec![shared],
         "identical payload loaded once; reference resolved without a second load"
     );
+}
+
+#[test]
+fn binding_rejects_missing_or_rewired_executables_without_partial_replacement() {
+    for (bad, expected) in [("missing", "exactly once"), ("rewired", "ordered inputs")] {
+        let (mut graph, x) = graph_with_input();
+        for tag in ["first", bad] {
+            add_epctx_node(
+                &mut graph,
+                x,
+                tag,
+                vec![
+                    ("source", s_attr("MOCK")),
+                    ("ep_cache_context", s_attr(tag)),
+                ],
+            );
+        }
+        let mock = MockCompiledEp::new();
+        let err = nxrt_executor::bind_ep_context_nodes(&mut graph, Path::new("."), &eps(&mock))
+            .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+        assert_eq!(loader_ep_context_nodes(&graph).count(), 2);
+        assert!(mock.loaded().is_empty());
+    }
+}
+
+#[test]
+fn context_reference_requires_an_unambiguous_binary() {
+    let (mut g, x) = graph_with_input();
+    for tag in ["a", "b"] {
+        add_epctx_node(
+            &mut g,
+            x,
+            tag,
+            vec![
+                ("source", s_attr("MOCK")),
+                ("ep_cache_context", s_attr(tag)),
+            ],
+        );
+    }
+    let mock = MockCompiledEp::new();
+    load_ep_context_nodes(&g, Path::new("."), &eps(&mock)).unwrap();
+    assert_eq!(mock.loaded(), [b"a".to_vec(), b"b".to_vec()]);
+
+    add_epctx_node(
+        &mut g,
+        x,
+        "ref",
+        vec![("source", s_attr("MOCK")), ("main_context", i_attr(0))],
+    );
+    let err = load_ep_context_nodes(&g, Path::new("."), &eps(&mock)).unwrap_err();
+    assert!(
+        err.to_string().contains("distinct partition names"),
+        "{err}"
+    );
+    assert_eq!(mock.loaded().len(), 2);
 }
 
 /// A dangling `main_context=0` reference (no matching primary) is a clear error.
