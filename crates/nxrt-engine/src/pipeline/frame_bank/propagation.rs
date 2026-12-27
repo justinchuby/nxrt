@@ -204,7 +204,7 @@ impl FramePropagation {
 mod tests {
     use super::*;
     use crate::pipeline::frame_bank::{
-        ExternalMaskFrame, FrameBankEntry, FramePredictionRequest, FrameUpdatePlan,
+        ExternalFrameUpdate, FrameBankEntry, FramePredictionRequest, FrameUpdatePlan,
         FrameUpdateRuntime, PropagatedFrameUpdate,
         tests::{bank_fixture, external_mask_fixture},
     };
@@ -389,15 +389,6 @@ mod tests {
                 },
             }]
         };
-        let mask = Tensor::from_f32(&[1; 4], &[2.]).unwrap();
-        let external = [ExternalMaskFrame {
-            slot: 1,
-            mask: &mask,
-            image_embeddings: &skip,
-            vision_features: &vision,
-            fine_features: &skip,
-            middle_features: &skip,
-        }];
         let apply_policy = |index, metadata: &i32, predictions: &[PropagatedFrame]| {
             assert_eq!(*metadata, 1);
             assert_eq!(predictions[0].high_res_mask_logits.to_vec_f32(), [35.5]);
@@ -408,7 +399,14 @@ mod tests {
                     mask_logits: Tensor::from_f32(&[1; 4], &[-10.])?,
                     object_score_logits: Tensor::from_f32(&[1; 2], &[-2.])?,
                 }],
-                external_masks: &external,
+                external_masks: vec![ExternalFrameUpdate {
+                    slot: 1,
+                    mask: Tensor::from_f32(&[1; 4], &[2.])?,
+                    image_embeddings: &skip,
+                    vision_features: &vision,
+                    fine_features: &skip,
+                    middle_features: &skip,
+                }],
                 metadata: 2,
             })
         };

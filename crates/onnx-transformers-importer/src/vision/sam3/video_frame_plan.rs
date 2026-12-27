@@ -9,8 +9,8 @@ use super::{
     video_memory_masks::prepare_sam3_video_memory_masks,
     video_occlusion::{Sam3VideoOcclusionPolicy, import_sam3_video_occlusion_policy},
     video_update::{
-        Sam3VideoReconditioningMask, Sam3VideoUpdatePlan, Sam3VideoUpdatePlanner,
-        import_sam3_video_update_planner,
+        Sam3VideoNewObject, Sam3VideoReconditioningMask, Sam3VideoUpdatePlan,
+        Sam3VideoUpdatePlanner, import_sam3_video_update_planner,
     },
 };
 use crate::ImportOptions;
@@ -130,7 +130,7 @@ impl Sam3VideoFramePlan {
                         detection
                             .mask_logits
                             .iter()
-                            .map(|&x| if x >= 0.5 { 1. } else { 0. }),
+                            .map(|&x| detection_mask_pixel(x)),
                     );
                     continue;
                 }
@@ -190,6 +190,34 @@ pub fn import_sam3_video_frame_planner(
 }
 
 impl Sam3VideoFramePlanner {
+    /// Prepare the new objects' external mask inputs in admission order.
+    /// Threshold the original detector logits at 0.5 before any output cleanup.
+    pub fn initialization_masks(
+        &self,
+        plan: &Sam3VideoFramePlan,
+        detections: &[Sam3VideoAssociationDetection<'_>],
+    ) -> Result<Vec<(Sam3VideoNewObject, Vec<f32>)>> {
+        let shape = [self.mask_side.get(); 2];
+        plan.update
+            .new_objects
+            .iter()
+            .map(|&object| {
+                let mask =
+                    planned_detection_mask(detections, object.detection_index, object.prompt_id)?;
+                self.validate_low_res_mask(shape, mask).with_context(|| {
+                    format!(
+                        "validate initialization mask for object {}",
+                        object.object_id
+                    )
+                })?;
+                Ok((
+                    object,
+                    mask.iter().copied().map(detection_mask_pixel).collect(),
+                ))
+            })
+            .collect()
+    }
+
     /// Prepare visible low-resolution masks from the inputs to `plan`.
     /// Existing track masks must already have passed propagated-mask cleanup.
     /// Memory suppression does not change visible masks. A reconditioned
@@ -202,17 +230,6 @@ impl Sam3VideoFramePlanner {
     ) -> Result<BTreeMap<usize, Cow<'a, [f32]>>> {
         let mut expected = plan.expected_track_ids();
         let shape = [self.mask_side.get(); 2];
-        let detection = |index: usize, prompt: usize| {
-            let detection = detections.get(index).with_context(|| {
-                format!("missing output detection {index}; supply the detections used to plan this frame")
-            })?;
-            ensure!(
-                detection.prompt_id == prompt,
-                "output detection {index} belongs to prompt {}, expected {prompt}; preserve detector order",
-                detection.prompt_id
-            );
-            Ok(detection.mask_logits)
-        };
         let mut masks = BTreeMap::new();
         for track in tracks {
             let id = track.object_id;
@@ -227,7 +244,7 @@ impl Sam3VideoFramePlanner {
                 Some(
                     Sam3VideoReconditioningMask::Track(index)
                     | Sam3VideoReconditioningMask::Detection(index),
-                ) => detection(index, track.prompt_id)?,
+                ) => planned_detection_mask(detections, index, track.prompt_id)?,
                 None => track.mask_logits,
             };
             self.validate_low_res_mask(shape, mask)
@@ -241,7 +258,9 @@ impl Sam3VideoFramePlanner {
         for object in &plan.update.new_objects {
             if !plan.hidden.contains(&object.object_id) && !plan.removed.contains(&object.object_id)
             {
-                let mut mask = detection(object.detection_index, object.prompt_id)?.to_vec();
+                let mut mask =
+                    planned_detection_mask(detections, object.detection_index, object.prompt_id)?
+                        .to_vec();
                 self.clean_low_res_mask(shape, &mut mask).with_context(|| {
                     format!("clean output mask for new object {}", object.object_id)
                 })?;
@@ -350,6 +369,26 @@ impl Sam3VideoFramePlanner {
     }
 }
 
+fn planned_detection_mask<'a>(
+    detections: &[Sam3VideoAssociationDetection<'a>],
+    index: usize,
+    prompt: usize,
+) -> Result<&'a [f32]> {
+    let detection = detections.get(index).with_context(|| {
+        format!("missing planned detection {index}; supply the detections used to plan this frame")
+    })?;
+    ensure!(
+        detection.prompt_id == prompt,
+        "planned detection {index} belongs to prompt {}, expected {prompt}; preserve detector order",
+        detection.prompt_id
+    );
+    Ok(detection.mask_logits)
+}
+
+fn detection_mask_pixel(logit: f32) -> f32 {
+    if logit >= 0.5 { 1. } else { 0. }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,7 +468,7 @@ mod tests {
         let detections = [Sam3VideoAssociationDetection {
             prompt_id: 7,
             score: 0.95,
-            mask_logits: &[0.75, 2., 2., 0.],
+            mask_logits: &[0.5, 0.49, 2., 0.],
         }];
         let empty = BTreeMap::new();
         let input = Sam3VideoFrame {
@@ -444,8 +483,11 @@ mod tests {
         let first = planner.plan(&zero, input).unwrap();
         assert_eq!(first.update.new_objects[0].object_id, 0);
         let masks = planner.output_masks(&first, &[], &detections).unwrap();
-        assert_eq!(masks[&0].as_ref(), &[0.75, 2., 2., 0.1]);
+        assert_eq!(masks[&0].as_ref(), &[0.5, 0.49, 2., 0.1]);
         assert_eq!(detections[0].mask_logits[3], 0.);
+        let seeds = planner.initialization_masks(&first, &detections).unwrap();
+        assert_eq!(seeds, [(first.update.new_objects[0], vec![1., 0., 1., 0.])]);
+        assert!(planner.initialization_masks(&first, &[]).is_err());
         let scores = BTreeMap::from([(0, 2.)]);
         let tracks = [Sam3VideoAssociationTrack {
             object_id: 0,
