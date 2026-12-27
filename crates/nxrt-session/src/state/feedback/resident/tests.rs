@@ -4,7 +4,7 @@ use crate::{
     plugin_interop::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
     },
-    state::{StateConflict, StateExtent, StateHandle, TensorSlot, WriteOutcome},
+    state::{StateConflict, StateExtent, TensorSlot, WriteOutcome},
 };
 use nxrt_ir::{Attribute, DataType, DeviceType, Graph, Node, NodeId, static_shape};
 use std::path::Path;
@@ -87,7 +87,7 @@ fn seed(spec: &TensorStateSpec) -> TensorState {
         .unwrap()
 }
 
-fn check(pin: &VersionPin<ResidentState>, expected: f32) {
+fn check(pin: &ResidentPin, expected: f32) {
     let host = pin
         .get()
         .download(&HostTensorAllocator::standalone())
@@ -95,7 +95,7 @@ fn check(pin: &VersionPin<ResidentState>, expected: f32) {
     assert_eq!(host.get("history").unwrap().to_vec_f32(), [expected]);
 }
 
-fn reserve(head: &StateHandle<ResidentState>) -> WriteTicket<ResidentState> {
+fn reserve(head: &ResidentHandle) -> ResidentTicket {
     head.reserve(&head.version().unwrap()).unwrap()
 }
 
@@ -105,7 +105,7 @@ fn loans(plan: &ResidentFeedbackSession) -> Vec<PluginDeviceAllocation> {
 
 fn submit(
     plan: &ResidentFeedbackSession,
-    ticket: WriteTicket<ResidentState>,
+    ticket: ResidentTicket,
     control: i64,
 ) -> PendingResidentStep {
     let input = plan.upload_input(0, &control.to_ne_bytes()).unwrap();
@@ -184,13 +184,7 @@ fn resident_ticket_fences_before_commit_and_recycles_only_unpinned_history() {
     check(&committed.state, 8.);
 }
 
-fn fixture(
-    label: &str,
-) -> (
-    impl Drop,
-    ResidentFeedbackSession,
-    StateHandle<ResidentState>,
-) {
+fn fixture(label: &str) -> (impl Drop, ResidentFeedbackSession, ResidentHandle) {
     let (dir, path) = crate::plugin_provider::domain_tests::device_fixture(label);
     let group = SharedWeightGroup::new("filter");
     let (provider, session) = build(&path, &group);
@@ -198,7 +192,7 @@ fn fixture(
     let plan = provider
         .prepare_resident_feedback(&session, &spec, &[PORT])
         .unwrap();
-    let head = StateHandle::new(plan.upload(&seed(&spec)).unwrap());
+    let head = plan.start(&seed(&spec)).unwrap();
     (dir, plan, head)
 }
 
@@ -323,17 +317,28 @@ fn resident_bindings_check_authority_before_consuming_loans() {
     };
     let plan = bind();
     let other = bind();
-    assert!(plan.upload(&seed(&foreign)).is_err());
+    assert!(plan.start(&seed(&foreign)).is_err());
     let wide = spec
         .initial(vec![(
             "history",
             Tensor::from_f32(&[1, 2], &[7., 8.]).unwrap(),
         )])
         .unwrap();
-    assert!(plan.upload(&wide).is_err());
+    assert!(plan.start(&wide).is_err());
     assert!(plan.upload_input(1, &7f32.to_ne_bytes()).is_err());
-    let head = StateHandle::new(plan.upload(&seed(&spec)).unwrap());
+    let head = plan.start(&seed(&spec)).unwrap();
     let pin = head.pin().unwrap();
+    let unrelated = schema(&group);
+    let outside = provider
+        .prepare_resident_feedback(&session, &unrelated, &[PORT])
+        .unwrap();
+    let reset = outside.upload(&seed(&unrelated)).unwrap();
+    let error = reserve(&head).publish(reset).unwrap_err();
+    assert!(
+        error.to_string().contains("foreign resident state"),
+        "{error}"
+    );
+    assert_eq!(head.version().unwrap(), *pin.version());
     let input = plan.upload_input(0, &7_i64.to_ne_bytes()).unwrap();
     let mut outputs = loans(&plan);
     let mut scratch = vec![plan.stream().allocate(8).unwrap()];
@@ -373,7 +378,7 @@ fn resident_bindings_check_authority_before_consuming_loans() {
         .get()
         .download(&HostTensorAllocator::standalone())
         .unwrap();
-    let imported = StateHandle::new(other.upload(&host).unwrap());
+    let imported = other.start(&host).unwrap();
     check(&imported.pin().unwrap(), 7.);
 }
 
@@ -382,7 +387,7 @@ fn resident_bindings_check_authority_before_consuming_loans() {
 fn paired_plan(
     plugin: StrictDevicePluginSpec,
     feed: bool,
-) -> (ResidentFeedbackSession, StateHandle<ResidentState>) {
+) -> (ResidentFeedbackSession, ResidentHandle) {
     let (group, spec) = paired_schema(feed);
     let (provider, session) = paired_session(plugin, &group);
     let plan = bind_pair(&provider, &session, &spec, feed);
@@ -390,7 +395,7 @@ fn paired_plan(
     if !feed {
         seed.insert(0, ("v", Tensor::from_f32(&[1], &[2.]).unwrap()));
     }
-    let head = StateHandle::new(plan.upload(&spec.initial(seed).unwrap()).unwrap());
+    let head = plan.start(&spec.initial(seed).unwrap()).unwrap();
     (plan, head)
 }
 

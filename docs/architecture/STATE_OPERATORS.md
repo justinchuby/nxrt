@@ -1775,7 +1775,7 @@ unavailable. A submitted failure is terminal for that attempt.
 
 ```rust
 let plan = provider.prepare_resident_feedback(&session, &spec, &ports)?;
-let head = StateHandle::new(plan.upload(&host_state)?);
+let head = plan.start(&host_state)?;
 let first = plan.warmup(
     head.reserve(&head.version()?)?, &inputs, &mut first_outputs, scratch_limit,
 )?;
@@ -2115,7 +2115,36 @@ Only the final promotion writes the parent. The upload checks the bound
 spec, concrete dimensions, staging space and destination budget. Reserve
 the parent after uploading to keep its writer available during the copy.
 If another writer advanced it, discard the uploaded candidate. Promotion
-also rejects a snapshot from a different child. For the reverse route,
+also rejects a snapshot from a different child.
+
+An upload can succeed and a later command on the same runtime can lose
+its fence before the parent commits. A valid lineage alone cannot prove
+that the selected storage is still usable.
+
+```text
+restore / promote / publish
+          │
+          ├─ same plan       → check for quarantine ──────────┐
+          └─ changing plans  → check spec and idle target ────┤
+                                                            ▼
+                                                check writer and commit
+```
+
+`plan.start` returns a `ResidentHandle`. Its `ResidentPin` and
+`ResidentTicket` preserve the publication guard across forks and
+checkpoint uploads. Each semantic write checks the destination before
+taking the head lock. A busy target can be retried after completion with
+a new reservation. If it lost a fence, upload the saved Host checkpoint
+to a healthy plan. Either failure aborts the attempt and preserves the
+parent epoch. Ordinary Host tickets use a zero-sized, no-op guard.
+Other stores can implement `PublicationGuard<T>` and start with
+`StateHandle::<_, Guard>::with_guard(admitted_value)`. The store owns
+initial admission and must keep the checked storage valid through commit.
+The [injected failure test](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
+resumes the parent on its original runtime after replica installation,
+promotion and restore all reject a quarantined target.
+
+For the reverse route,
 fork a Device pin and promote the Host pin from `publish_with_checkpoint`
 into the Host parent. The [two-way test](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
 keeps the old readers live throughout.

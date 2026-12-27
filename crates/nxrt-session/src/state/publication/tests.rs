@@ -322,6 +322,32 @@ fn late_fences_cannot_release_recycled_slots_or_newer_tickets() {
 }
 
 #[test]
+fn guarded_forks_reject_equal_replicas_with_unsuitable_storage() {
+    struct FixedBank;
+    impl PublicationGuard<Vec<u8>> for FixedBank {
+        type Error = StateConflict;
+
+        fn check(base: &Vec<u8>, candidate: &Vec<u8>) -> Result<(), Self::Error> {
+            if candidate.capacity() > base.capacity() {
+                return Err(StateConflict::Inexact);
+            }
+            Ok(())
+        }
+    }
+    let head = StateHandle::<_, FixedBank>::with_guard(vec![1]);
+    let branch = head.pin().unwrap().fork();
+    let pin = branch.pin().unwrap();
+    let mut extra = Vec::with_capacity(pin.get().capacity() + 1);
+    extra.push(1);
+    assert_eq!(
+        branch.install_replica(&pin, extra),
+        Err(StateConflict::Inexact)
+    );
+    branch.install_replica(&pin, vec![1]).unwrap();
+    assert_eq!(branch.version().unwrap(), *pin.version());
+}
+
+#[test]
 fn transfer_checks_both_source_version_and_representation() {
     let state = StateHandle::new(vec![0u8]);
     let old = state.pin().unwrap();
@@ -363,25 +389,25 @@ fn typed_transfer_rechecks_the_pin_and_moves_write_admission_once() {
     head.check_transfer(&old).unwrap();
     head.install_replica(&old, 5).unwrap();
     assert!(matches!(
-        head.transfer_to(&old, old.verified_replica::<u64>(5u64)),
+        head.transfer_to(&old, old.verified_replica::<u64, ()>(5u64)),
         Err(StateConflict::Replaced)
     ));
     let current = head.pin().unwrap();
     head.check_transfer(&current).unwrap();
     let writer = head.reserve(current.version()).unwrap();
     assert!(matches!(
-        head.transfer_to(&current, current.verified_replica::<u64>(5u64)),
+        head.transfer_to(&current, current.verified_replica::<u64, ()>(5u64)),
         Err(StateConflict::Busy)
     ));
     writer.publish(7).unwrap();
     assert!(matches!(
-        head.transfer_to(&current, current.verified_replica::<u64>(5u64)),
+        head.transfer_to(&current, current.verified_replica::<u64, ()>(5u64)),
         Err(StateConflict::Stale { .. })
     ));
 
     let source = head.pin().unwrap();
     assert!(matches!(
-        head.transfer_to(&source, current.verified_replica::<u64>(5u64)),
+        head.transfer_to(&source, current.verified_replica::<u64, ()>(5u64)),
         Err(StateConflict::Stale { .. })
     ));
     assert!(matches!(
@@ -394,7 +420,7 @@ fn typed_transfer_rechecks_the_pin_and_moves_write_admission_once() {
         both.wait();
         head.transfer_to(
             &source,
-            source.verified_replica::<u64>(u64::from(*source.get())),
+            source.verified_replica::<u64, ()>(u64::from(*source.get())),
         )
     };
     let attempts = std::thread::scope(|s| {
@@ -486,7 +512,7 @@ fn abandoned_attempts_and_epoch_exhaustion_do_not_strand_a_writer() {
 
 #[test]
 fn payloads_are_released_outside_the_publication_lock() {
-    struct Payload(Weak<Mutex<Head<Payload>>>);
+    struct Payload(Weak<Mutex<Head<Payload, ()>>>);
     impl Drop for Payload {
         fn drop(&mut self) {
             if let Some(head) = self.0.upgrade() {
