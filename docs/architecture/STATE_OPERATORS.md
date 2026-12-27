@@ -205,16 +205,42 @@ rows. A read-only binding, an unknown width or a nonempty prefix calls
 for `initializer: required` and `initial_fields`. The runtime never
 substitutes an empty field for a missing required value.
 
-The tensor graph retains the Concat. A paged reader can borrow its
-result before publication. Once all readers finish, a private result
-with one destination can move into the retained bundle. Shared and public
-results require independent storage. Whole-invocation recovery pins
-the previous tensor. The append proof alone grants no interior cut,
-bounded retention or right to evict. Account for the full tensor and
-any pinned versions when sizing a trajectory.
+### Storage-only appends
 
-See [Mobius construction](MOBIUS_MODELING.md#appending-observations) and
-the [session tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/coordinates.rs).
+When every output is a direct append with fixed non-history dimensions,
+the IR checks that the proven reads, concatenations and replacements
+cover the entire graph. With a configured Host allocator the session
+can then skip tensor lowering. The first block owns a contiguous field.
+Subsequent writes copy only the step into an immutable linked segment.
+The step can be borrowed because the session detaches it before returning.
+
+```text
+                         ┌─ step B ── writer 1
+base ── step A ── pin ───┤
+                         └─ step C ── writer 2 ── tensor reader
+                                                    │
+                                 temporary Concat(base, A, C)
+```
+
+Forks and same-owner handoffs pin the shared prefix. Cancellation drops
+the private tail. The last owner releases unshared segments iteratively.
+Budget for one allocation and descriptor per nonempty step plus the
+retained base. `export_bytes()` counts logical payload only. An explicit
+export or a migration assembles a contiguous field in the destination.
+A tensor consumer assembles it once per distinct snapshot per call.
+Non-leading append axes preserve ONNX Concat order within each outer lane.
+
+An ordinary output, other computation or unresolved non-history dimension
+keeps the tensor graph and its Concat. A paged reader can borrow its
+result before publication. Once all readers finish, a private result with
+one destination can move into the retained bundle. Shared and public
+results require independent storage. In either path, whole-invocation
+recovery pins the previous version. Append alone grants no interior cut,
+bounded retention or right to evict.
+
+See [Mobius construction](MOBIUS_MODELING.md#appending-observations),
+[segment and allocation tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/segments.rs)
+and [position consumers](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/coordinates.rs).
 
 ## Mixed state in one graph
 

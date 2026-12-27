@@ -507,3 +507,6 @@ mod coordinates;
 
 #[path = "slots/latent.rs"]
 mod latent;
+
+#[path = "slots/segments.rs"]
+mod segments;
