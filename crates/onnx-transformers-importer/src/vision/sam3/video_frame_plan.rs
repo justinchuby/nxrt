@@ -17,6 +17,7 @@ use crate::ImportOptions;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
     path::Path,
@@ -72,6 +73,15 @@ pub struct Sam3VideoMemoryBatch {
 }
 
 impl Sam3VideoFramePlan {
+    fn expected_track_ids(&self) -> BTreeSet<usize> {
+        let mut expected: BTreeSet<_> = self.next.lifecycle.active_ids().collect();
+        for object in &self.update.new_objects {
+            expected.remove(&object.object_id);
+        }
+        expected.extend(self.removed.iter().copied());
+        expected
+    }
+
     /// Prepare a memory-encoder batch from the same tracks and detections
     /// passed to the planner. Newly admitted objects use external-mask
     /// initialization separately; hidden existing tracks still encode memory.
@@ -81,11 +91,7 @@ impl Sam3VideoFramePlan {
         detections: &[Sam3VideoAssociationDetection<'_>],
         pixels: NonZeroUsize,
     ) -> Result<Sam3VideoMemoryBatch> {
-        let mut expected: BTreeSet<_> = self.next.lifecycle.active_ids().collect();
-        for object in &self.update.new_objects {
-            expected.remove(&object.object_id);
-        }
-        expected.extend(self.removed.iter().copied());
+        let mut expected = self.expected_track_ids();
         let mut object_ids = Vec::new();
         let mut prompt_ids = Vec::new();
         let mut mask_logits = Vec::new();
@@ -128,7 +134,7 @@ impl Sam3VideoFramePlan {
                     );
                     continue;
                 }
-                Some(Sam3VideoReconditioningMask::Track) => {
+                Some(Sam3VideoReconditioningMask::Track(_)) => {
                     reconditioned.insert(id);
                     // Reconditioning captures the original track mask before occlusion suppression.
                     track.mask_logits
@@ -184,17 +190,83 @@ pub fn import_sam3_video_frame_planner(
 }
 
 impl Sam3VideoFramePlanner {
+    /// Prepare visible low-resolution masks from the inputs to `plan`.
+    /// Existing track masks must already have passed propagated-mask cleanup.
+    /// Memory suppression does not change visible masks. A reconditioned
+    /// object uses its original matched detection even when memory keeps the track.
+    pub fn output_masks<'a>(
+        &self,
+        plan: &Sam3VideoFramePlan,
+        tracks: &[Sam3VideoAssociationTrack<'a>],
+        detections: &[Sam3VideoAssociationDetection<'a>],
+    ) -> Result<BTreeMap<usize, Cow<'a, [f32]>>> {
+        let mut expected = plan.expected_track_ids();
+        let shape = [self.mask_side.get(); 2];
+        let detection = |index: usize, prompt: usize| {
+            let detection = detections.get(index).with_context(|| {
+                format!("missing output detection {index}; supply the detections used to plan this frame")
+            })?;
+            ensure!(
+                detection.prompt_id == prompt,
+                "output detection {index} belongs to prompt {}, expected {prompt}; preserve detector order",
+                detection.prompt_id
+            );
+            Ok(detection.mask_logits)
+        };
+        let mut masks = BTreeMap::new();
+        for track in tracks {
+            let id = track.object_id;
+            ensure!(
+                expected.remove(&id),
+                "unexpected or duplicate output track {id}; use the tracker inputs passed to the frame planner"
+            );
+            if plan.removed.contains(&id) || plan.hidden.contains(&id) {
+                continue;
+            }
+            let mask = match plan.update.recondition.get(&id).copied() {
+                Some(
+                    Sam3VideoReconditioningMask::Track(index)
+                    | Sam3VideoReconditioningMask::Detection(index),
+                ) => detection(index, track.prompt_id)?,
+                None => track.mask_logits,
+            };
+            self.validate_low_res_mask(shape, mask)
+                .with_context(|| format!("validate output mask for track {id}"))?;
+            masks.insert(id, Cow::Borrowed(mask));
+        }
+        ensure!(
+            expected.is_empty(),
+            "output masks are missing planned track IDs {expected:?}"
+        );
+        for object in &plan.update.new_objects {
+            if !plan.hidden.contains(&object.object_id) && !plan.removed.contains(&object.object_id)
+            {
+                let mut mask = detection(object.detection_index, object.prompt_id)?.to_vec();
+                self.clean_low_res_mask(shape, &mut mask).with_context(|| {
+                    format!("clean output mask for new object {}", object.object_id)
+                })?;
+                masks.insert(object.object_id, Cow::Owned(mask));
+            }
+        }
+        Ok(masks)
+    }
+
     /// Remove small holes and sprinkles from a propagated mask before
     /// association, or from a new detector mask when constructing frame output.
     /// Detection filtering and external-mask initialization use unmodified logits.
     pub fn clean_low_res_mask(&self, shape: [usize; 2], mask: &mut [f32]) -> Result<()> {
+        self.validate_low_res_mask(shape, mask)?;
+        video_mask_cleanup::clean(mask, self.mask_side.get(), self.fill_hole_area);
+        Ok(())
+    }
+
+    fn validate_low_res_mask(&self, shape: [usize; 2], mask: &[f32]) -> Result<()> {
         let pixels = self.association_pixels(shape)?.get();
         ensure!(
             mask.len() == pixels && mask.iter().all(|value| !value.is_nan()),
-            "SAM3 Video mask cleanup expects {pixels} non-NaN logits for {shape:?}, received {} values; pass one complete low-resolution mask",
+            "SAM3 Video expects {pixels} non-NaN logits for {shape:?}, received {} values; pass one complete low-resolution mask",
             mask.len()
         );
-        video_mask_cleanup::clean(mask, self.mask_side.get(), self.fill_hole_area);
         Ok(())
     }
 
@@ -340,14 +412,14 @@ mod tests {
         std::fs::write(
             dir.path().join("config.json"),
             r#"{
-                "model_type":"sam3_video","low_res_mask_size":2,"hotstart_delay":0,"init_trk_keep_alive":1,
+                "model_type":"sam3_video","low_res_mask_size":2,"fill_hole_area":1,"hotstart_delay":0,"init_trk_keep_alive":1,
                 "suppress_unmatched_only_within_hotstart":false,"recondition_every_nth_frame":1
             }"#,
         )
         .unwrap();
         let planner =
             import_sam3_video_frame_planner(dir.path(), ImportOptions::default()).unwrap();
-        assert_eq!(planner.association_pixels([2, 2]).unwrap().get(), 4);
+        let pixels = planner.association_pixels([2, 2]).unwrap();
         let error = planner.association_pixels([1, 4]).unwrap_err().to_string();
         assert!(
             error.contains("expects 2x2") && error.contains("got 1x4"),
@@ -357,31 +429,34 @@ mod tests {
         let detections = [Sam3VideoAssociationDetection {
             prompt_id: 7,
             score: 0.95,
-            mask_logits: &[1.],
+            mask_logits: &[0.75, 2., 2., 0.],
         }];
         let empty = BTreeMap::new();
         let input = Sam3VideoFrame {
             index: 0,
             reverse: false,
             streaming: false,
-            pixels: NonZeroUsize::MIN,
+            pixels,
             detections: &detections,
             tracks: &[],
             tracker_scores: &empty,
         };
         let first = planner.plan(&zero, input).unwrap();
         assert_eq!(first.update.new_objects[0].object_id, 0);
+        let masks = planner.output_masks(&first, &[], &detections).unwrap();
+        assert_eq!(masks[&0].as_ref(), &[0.75, 2., 2., 0.1]);
+        assert_eq!(detections[0].mask_logits[3], 0.);
         let scores = BTreeMap::from([(0, 2.)]);
         let tracks = [Sam3VideoAssociationTrack {
             object_id: 0,
             prompt_id: 7,
-            mask_logits: &[1.],
+            mask_logits: &[2., 3., 4., 0.],
         }];
         let second = |detections| Sam3VideoFrame {
             index: 1,
             reverse: false,
             streaming: false,
-            pixels: NonZeroUsize::MIN,
+            pixels,
             detections,
             tracks: &tracks,
             tracker_scores: &scores,
@@ -390,9 +465,31 @@ mod tests {
         assert_eq!(missed.hidden, BTreeSet::from([0]));
         assert!(missed.suppress_memory_masks.is_empty());
         assert!(missed.removed.is_empty());
+        assert!(
+            planner
+                .output_masks(&missed, &tracks, &[])
+                .unwrap()
+                .is_empty()
+        );
         let matched = planner.plan(&first.next, second(&detections)).unwrap();
         assert!(matched.hidden.is_empty());
-        assert!(matched.update.recondition.contains_key(&0));
+        assert_eq!(
+            matched.update.recondition[&0],
+            Sam3VideoReconditioningMask::Track(0)
+        );
+        let output = planner
+            .output_masks(&matched, &tracks, &detections)
+            .unwrap();
+        assert_eq!(output[&0].as_ref(), detections[0].mask_logits);
+        assert!(matches!(output[&0], Cow::Borrowed(_)));
+        assert_eq!(
+            matched
+                .prepare_memory(&tracks, &detections, pixels)
+                .unwrap()
+                .mask_logits,
+            tracks[0].mask_logits
+        );
+        assert!(planner.output_masks(&matched, &[], &detections).is_err());
         assert!(planner.plan(&zero, second(&[])).is_err());
     }
 
