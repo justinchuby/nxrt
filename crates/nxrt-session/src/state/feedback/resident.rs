@@ -11,6 +11,7 @@ use crate::{
         PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
     },
 };
+use nxrt_ep_api::abi::FixedFeedbackRun;
 use std::{rc::Rc, sync::Arc};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -364,6 +365,19 @@ pub struct ResidentFeedbackCycle {
     cycle: nxrt_ep_api::abi::FixedDeviceFeedback,
 }
 
+/// A fenced candidate or the original reservation before any submission.
+#[must_use]
+pub enum ResidentCycleRun {
+    Ready(ReadyResidentStep),
+    /// Release readers and retry, or use independent output loans on the
+    /// originating plan. Dropping the ticket aborts this reservation.
+    Pinned {
+        /// First pinned output in compiled graph order, including feedback.
+        output: usize,
+        ticket: WriteTicket<ResidentState>,
+    },
+}
+
 impl ResidentFeedbackCycle {
     /// Each direction may independently accept or decline graph capture.
     pub fn captured_count(&self) -> usize {
@@ -383,7 +397,20 @@ impl ResidentFeedbackCycle {
     }
 
     /// Run and fence synchronously, leaving publication to the caller.
+    /// Abort the reservation if any destination is still pinned.
     pub fn run(&mut self, ticket: WriteTicket<ResidentState>) -> Result<ReadyResidentStep> {
+        match self.try_run(ticket)? {
+            ResidentCycleRun::Ready(step) => Ok(step),
+            ResidentCycleRun::Pinned { output, .. } => Err(rejected(format!(
+                "fixed Device feedback output {output} is still pinned. Release snapshots, outputs and readers or use try_run with separate dispatch storage"
+            ))),
+        }
+    }
+
+    /// Like [Self::run], but return the original ticket on destination
+    /// contention. The same receipt and cancellation handle remain valid.
+    /// Invalid bindings and execution failures always consume the ticket.
+    pub fn try_run(&mut self, ticket: WriteTicket<ResidentState>) -> Result<ResidentCycleRun> {
         ticket.ensure_active()?;
         let base = ticket.base().get();
         if !Rc::ptr_eq(&self.layout, &base.layout) {
@@ -391,8 +418,16 @@ impl ResidentFeedbackCycle {
                 "foreign resident state. Prepare a cycle on its originating plan".into(),
             ));
         }
-        let completed = self.cycle.run(&base.values)?;
-        ReadyResidentStep::new(ticket, self.layout.clone(), completed)
+        match self.cycle.try_run(&base.values)? {
+            FixedFeedbackRun::Completed(completed) => {
+                ReadyResidentStep::new(ticket, self.layout.clone(), completed)
+                    .map(ResidentCycleRun::Ready)
+            }
+            FixedFeedbackRun::Pinned { output } => {
+                ticket.ensure_active()?;
+                Ok(ResidentCycleRun::Pinned { output, ticket })
+            }
+        }
     }
 }
 

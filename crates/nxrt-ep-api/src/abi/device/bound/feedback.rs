@@ -130,6 +130,17 @@ impl PluginDeviceStream {
     }
 }
 
+/// Only the destination loan check can decline before submission.
+/// No capture, execution or fence error is retryable through this outcome.
+#[must_use]
+pub enum FixedFeedbackRun {
+    Completed(CompletedDeviceDispatch),
+    /// First compiled output with an outstanding reader.
+    Pinned {
+        output: usize,
+    },
+}
+
 impl FixedDeviceFeedback {
     /// Number of directions with a live backend executable.
     pub fn captured_count(&self) -> usize {
@@ -168,7 +179,7 @@ impl FixedDeviceFeedback {
     /// call count. The caller may abort after completion and retry the same
     /// base. Previous outputs and all readers of the destination must have
     /// retired. The returned tensors are ordered by compiled output port.
-    pub fn run(&mut self, base: &[PluginDeviceTensor]) -> Result<CompletedDeviceDispatch> {
+    pub fn try_run(&mut self, base: &[PluginDeviceTensor]) -> Result<FixedFeedbackRun> {
         let mut selected = None;
         for (index, direction) in self.directions.iter().enumerate() {
             let calls = direction.calls.as_ref().ok_or_else(invalidated)?;
@@ -189,9 +200,8 @@ impl FixedDeviceFeedback {
         // call. Never release those two internal owners to the caller.
         for i in 0..partition(call).outputs.len() {
             if Rc::strong_count(output(call, i)) != 2 {
-                return Err(kernel_error(format!(
-                    "fixed Device feedback output {i} is still pinned; release snapshots, outputs and readers or use separate dispatch storage"
-                )));
+                direction.stream.ensure_not_quarantined()?;
+                return Ok(FixedFeedbackRun::Pinned { output: i });
             }
         }
         if self.record[index] {
@@ -210,10 +220,10 @@ impl FixedDeviceFeedback {
                     .map(PluginDeviceTensor)
             })
             .collect::<Result<_>>()?;
-        Ok(CompletedDeviceDispatch {
+        Ok(FixedFeedbackRun::Completed(CompletedDeviceDispatch {
             outputs,
             scratch: vec![],
-        })
+        }))
     }
 }
 
