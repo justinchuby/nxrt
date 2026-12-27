@@ -263,7 +263,8 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                         && reader.graph().nodes().values().all(is_plugin_fused_node)
                 );
             }
-            let (outputs, writes) = reader.read(&batch)?;
+            let (batch_outputs, writes) = reader.read(&batch)?;
+            let outputs = batch_outputs.contexts;
             assert_eq!(writes.kv_bytes, 19 * 16);
             assert_eq!(outputs.len(), 2);
             for (i, contexts) in outputs.iter().enumerate() {
@@ -467,7 +468,8 @@ pub(super) fn long_bank(
             rows: &q,
             masks: if prefix || chunk { &[] } else { &masks },
         };
-        let (result, writes) = reader.read(&[(pin, feeds)])?;
+        let (batch_outputs, writes) = reader.read(&[(pin, feeds)])?;
+        let result = batch_outputs.contexts;
         assert_eq!(writes.pages, if local { 2 } else { pages });
         assert_eq!(result[0][0].len(), 2 * queries * 2);
         for (i, v) in result[0][0].chunks_exact(2).enumerate() {
@@ -587,7 +589,8 @@ fn padded_chunks(
             rows: &[("q", &q)],
             masks: &[("keep", KvRowMask::Boolean([1, 2, 1, n], &keep))],
         };
-        let (result, writes) = reader.read(&[(pin, feeds)])?;
+        let (batch_outputs, writes) = reader.read(&[(pin, feeds)])?;
+        let result = batch_outputs.contexts;
         assert_eq!(writes.pages, if swap == 0 { pages } else { 0 });
         assert_eq!(result[0][0].len(), queries * 4);
         for (i, v) in result[0][0].chunks_exact(2).enumerate() {
@@ -779,7 +782,8 @@ fn exercise_mixed(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resul
             );
         }
         for round in 0..2 {
-            let (out, writes) = reader.read(&batch)?;
+            let (batch_outputs, writes) = reader.read(&batch)?;
+            let out = batch_outputs.contexts;
             assert_eq!(writes.kv_bytes, if round == 0 { 19 * 16 } else { 0 });
             assert_eq!(writes.pages, if round == 0 { 3 } else { 0 });
             assert_eq!(out.len(), 2);

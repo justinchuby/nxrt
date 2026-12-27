@@ -18,7 +18,7 @@ enum Fault {
     QueryWidth,
     MissingAccess,
     Duplicate,
-    SecondTensorRead(Arc<std::sync::atomic::AtomicUsize>),
+    SecondTensorRead(&'static str, Arc<std::sync::atomic::AtomicUsize>),
     NoInventory,
     Rewrite(fn(&mut nxrt_ir::Graph)),
 }
@@ -105,9 +105,9 @@ impl ExecutionProvider for Mock {
     ) -> EpResult<Box<dyn Kernel>> {
         let kernel = self.inner.get_kernel(op, shapes, opset)?;
         // A reader can be another launch of this kernel or another
-        // Attention node in the same graph. Count both in the same domain.
-        if op.op_type == "Attention"
-            && let Fault::SecondTensorRead(calls) = &self.fault
+        // node in the same graph. Count both in the same domain.
+        if let Fault::SecondTensorRead(target, calls) = &self.fault
+            && op.op_type == *target
         {
             return Ok(Box::new(FailSecondRead(kernel, calls.clone())));
         }
@@ -721,10 +721,12 @@ fn order(fault: Fault) -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
     })))
 }
 
-pub(super) fn fail_second_tensor_read() -> anyhow::Result<Arc<dyn ExecutionProvider>> {
+pub(super) fn fail_second_tensor_read(
+    op: &'static str,
+) -> anyhow::Result<Arc<dyn ExecutionProvider>> {
     Ok(Arc::new(Mock {
         inner: CpuExecutionProvider::new()?,
-        fault: Fault::SecondTensorRead(Default::default()),
+        fault: Fault::SecondTensorRead(op, Default::default()),
         fail_upload: None,
         pause: None,
     }))

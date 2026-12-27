@@ -5,7 +5,10 @@ use nxrt_session::state::{StateConflict, StateHandle, StateVersion, WriteOutcome
 #[path = "batch/agents.rs"]
 mod agents;
 
-fn reduction_graph(mode: nxrt_ir::state::KvScoreMode, axis: i64) -> anyhow::Result<nxrt_ir::Graph> {
+pub(super) fn reduction_graph(
+    mode: nxrt_ir::state::KvScoreMode,
+    axis: i64,
+) -> anyhow::Result<nxrt_ir::Graph> {
     use nxrt_ir::state::KvAttentionOptions;
     use nxrt_mobius::builder::Input;
     let mut g = GraphBuilder::new(Limits {

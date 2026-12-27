@@ -1,9 +1,12 @@
 //! A private tensor bridge from a proven row transition to an ordinary
 //! execution provider. Only the store stages writes. Readers with distinct
 //! policies share a table and frozen page views inside one ONNX graph.
+mod output;
 mod schedule;
 mod score;
-use super::super::super::{Candidate, geometry};
+use super::super::super::{
+    Candidate, PagedBatchOutputs, PagedRowOutputs, RowNormalizers, geometry,
+};
 use super::super::{PendingPagedChunk, PendingPagedStep};
 use super::bound::BoundPools;
 use super::{PagedHistory, PagedKvStore, PagedReplica, ReplicaInput, ReplicaLayout, ReplicaWrites};
@@ -11,7 +14,10 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ep_api::attention_window::AttentionWindow;
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef,
-    state::{BoundKvRows, KvHistory, KvRowCounts, KvRowInputs, KvRowMask, KvRowRegion, KvScore},
+    state::{
+        BoundKvRows, KvHistory, KvRowCounts, KvRowInputs, KvRowMask, KvRowRegion, KvScore,
+        KvScoreMode,
+    },
     static_shape,
 };
 use nxrt_kv::{LayerKv, LayerTensorConfig};
@@ -19,6 +25,7 @@ use nxrt_session::{
     InferenceSession, SessionBuilder, Tensor,
     state::{StateConflict, WriteTicket},
 };
+use output::{Kind, Output};
 use schedule::{Schedule, plan_readers};
 use score::{Policy, RowBounds, ScorePort, bounded_layout, fill_mask, fill_repeated};
 use std::{num::NonZeroUsize, ops::Range, sync::Arc};
@@ -27,6 +34,7 @@ use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 /// The reader owns reusable scratch and replica slots, never a committed head.
 pub struct ReplicaRowSession {
     region: KvRowRegion,
+    has_normalizers: bool,
     reader: RowReader,
     ranges: Vec<Range<usize>>,
 }
@@ -40,6 +48,7 @@ struct RowReader {
     page_size: usize,
     read_counts: Option<KvRowCounts>,
     staging: Vec<Staged>,
+    outputs: Vec<Output>,
     initialized: bool,
     schedule: Schedule,
 }
@@ -389,8 +398,10 @@ impl PagedKvStore {
             .build()
             .context("compile the paged KV reader with the requested session placement")?;
         let host = session.host_tensor_allocator()?;
+        let has_normalizers = region.reader_options().any(|rule| rule.log_normalizer);
         Ok(ReplicaRowSession {
             region,
+            has_normalizers,
             ranges: Vec::new(),
             reader: RowReader {
                 storage: storage(&session, layout, &ports)?,
@@ -402,6 +413,7 @@ impl PagedKvStore {
                 read_counts,
                 schedule,
                 initialized: false,
+                outputs: ports.outputs,
                 staging: ports
                     .stages
                     .iter()
@@ -464,11 +476,12 @@ impl ReplicaRowSession {
     /// Each reader aligns its final query to its own valid end. Within each
     /// group Q and contexts use head, query, component order. The result
     /// groups follow batch order, then graph reader order. No writer or successor is created.
+    /// Requested log normalizers follow head and query order within each reader.
     /// ReplicaWrites counts changes to the replica alone.
     pub fn read(
         &mut self,
         batch: &[(&PagedHistory, KvRowInputs<'_>)],
-    ) -> Result<(Vec<Vec<Vec<f32>>>, ReplicaWrites)> {
+    ) -> Result<(PagedBatchOutputs, ReplicaWrites)> {
         let counts = self.reader.read_counts.as_ref().context(
             "this paged region appends KV, use stage or stage_chunks with a write ticket",
         )?;
@@ -508,14 +521,12 @@ impl ReplicaRowSession {
         }
         let mut reads = Borrowed {
             batch,
-            contexts: (0..total)
-                .map(|_| Vec::with_capacity(self.region.readers()))
-                .collect(),
+            outputs: self.allocate_outputs(total),
         };
         let writes = self
             .reader
             .dispatch(&store, &rows, &self.ranges, &mut reads)?;
-        Ok((reads.contexts, writes))
+        Ok((reads.outputs, writes))
     }
 
     /// A failed batch returns no publication rights. After successful
@@ -532,9 +543,9 @@ impl ReplicaRowSession {
             .map(|mut chunk| PendingPagedStep {
                 ticket: chunk.ticket,
                 next: chunk.next,
-                outputs: super::super::PagedRowOutputs {
-                    contexts: chunk.contexts.pop().expect("one row per step"),
-                    ..Default::default()
+                outputs: PagedRowOutputs {
+                    contexts: chunk.outputs.contexts.pop().expect("one row per step"),
+                    normalizers: chunk.outputs.normalizers.pop().unwrap_or_default(),
                 },
                 bytes_read: chunk.bytes_read,
             })
@@ -615,10 +626,7 @@ impl ReplicaRowSession {
             pending.push(PendingPagedChunk {
                 ticket,
                 next,
-                contexts: (0..count)
-                    .map(|_| Vec::with_capacity(self.region.readers()))
-                    .collect(),
-                normalizers: Vec::new(),
+                outputs: self.allocate_outputs(count),
                 bytes_read: 0,
             });
         }
@@ -628,27 +636,41 @@ impl ReplicaRowSession {
             .dispatch(&store, &rows, &self.ranges, pending.as_mut_slice())?;
         Ok((pending, writes))
     }
+
+    fn allocate_outputs(&self, count: usize) -> PagedBatchOutputs {
+        let readers = self.region.readers();
+        let mut normalizers = Vec::new();
+        if self.has_normalizers {
+            normalizers.resize_with(count, || {
+                RowNormalizers(vec![None; readers].into_boxed_slice())
+            });
+        }
+        PagedBatchOutputs {
+            contexts: (0..count).map(|_| Vec::with_capacity(readers)).collect(),
+            normalizers,
+        }
+    }
 }
 
 // Flatten query rows without copying contexts or manufacturing tickets
 // for immutable histories. Both paths validate the same output contract.
 trait QueryBatch {
     fn histories(&self) -> impl Iterator<Item = &PagedHistory>;
-    fn contexts(&mut self) -> impl Iterator<Item = &mut Vec<Vec<f32>>>;
+    fn groups(&mut self) -> impl Iterator<Item = &mut PagedBatchOutputs>;
     fn ensure_active(&self) -> Result<()>;
 }
 
 struct Borrowed<'a> {
     batch: &'a [(&'a PagedHistory, KvRowInputs<'a>)],
-    contexts: Vec<Vec<Vec<f32>>>,
+    outputs: PagedBatchOutputs,
 }
 
 impl QueryBatch for Borrowed<'_> {
     fn histories(&self) -> impl Iterator<Item = &PagedHistory> {
         self.batch.iter().map(|(history, _)| *history)
     }
-    fn contexts(&mut self) -> impl Iterator<Item = &mut Vec<Vec<f32>>> {
-        self.contexts.iter_mut()
+    fn groups(&mut self) -> impl Iterator<Item = &mut PagedBatchOutputs> {
+        std::iter::once(&mut self.outputs)
     }
     fn ensure_active(&self) -> Result<()> {
         Ok(())
@@ -658,10 +680,10 @@ impl QueryBatch for Borrowed<'_> {
 impl QueryBatch for [PendingPagedChunk] {
     fn histories(&self) -> impl Iterator<Item = &PagedHistory> {
         self.iter()
-            .flat_map(|p| std::iter::repeat_n(&p.next, p.contexts.len()))
+            .flat_map(|p| std::iter::repeat_n(&p.next, p.outputs.contexts.len()))
     }
-    fn contexts(&mut self) -> impl Iterator<Item = &mut Vec<Vec<f32>>> {
-        self.iter_mut().flat_map(|chunk| &mut chunk.contexts)
+    fn groups(&mut self) -> impl Iterator<Item = &mut PagedBatchOutputs> {
+        self.iter_mut().map(|chunk| &mut chunk.outputs)
     }
     fn ensure_active(&self) -> Result<()> {
         for chunk in self {
@@ -708,7 +730,6 @@ impl RowReader {
         batch: &mut (impl QueryBatch + ?Sized),
     ) -> Result<ReplicaWrites> {
         let session = &mut self.session;
-        let heads = self.schedule.heads(rows[0].region());
         // Each query projects its own range of the frozen history. Placement
         // deduplicates shared pages across queries and independent lineages.
         // The read graph never consumes write slots or sequence cursors.
@@ -738,12 +759,6 @@ impl RowReader {
         };
         drop(inputs);
         let readers = rows[0].queries().len();
-        let outputs = if matches!(self.schedule, Schedule::Joint) {
-            readers
-        } else {
-            1
-        };
-
         for base in 0..self.schedule.runs(readers) {
             batch.ensure_active()?;
             let refresh = if !self.initialized {
@@ -764,7 +779,7 @@ impl RowReader {
                     "execute paged KV reader group at {base}, discard tentative rows on failure"
                 )
             };
-            let contexts = match &mut program {
+            let tensors = match &mut program {
                 Reader::Bindings(pools) => pools
                     .read(session, &self.staging, refresh)
                     .with_context(failure)?,
@@ -785,41 +800,31 @@ impl RowReader {
             // initialize all constant bindings.
             self.initialized = true;
             ensure!(
-                contexts.len() == outputs,
-                "paged KV reader returned {} contexts, expected {}, check output placement",
-                contexts.len(),
-                outputs
+                tensors.len() == self.outputs.len(),
+                "paged KV reader returned {} outputs, expected {}, check output placement",
+                tensors.len(),
+                self.outputs.len()
             );
-            for (i, context) in contexts.iter().enumerate() {
-                let width = rows[0].queries()[base + i].count;
-                let expected = [rows.len(), heads, width, rows[0].value_width()];
-                ensure!(
-                    context.dtype == DataType::Float32 && context.shape == expected,
-                    "paged KV reader {} produced {:?} {:?}, check provider for FP32 {expected:?}",
-                    base + i,
-                    context.dtype,
-                    context.shape
-                );
-                let bytes = context.try_as_host_bytes()?;
-                let stride = heads * width * rows[0].value_width() * size_of::<f32>();
-                let outputs = batch.contexts();
-                for (contexts, part) in outputs.zip(bytes.chunks_exact(stride)) {
-                    self.schedule.unpack(part, readers, contexts)?;
-                }
+            for (port, tensor) in self.outputs.iter().zip(tensors) {
+                port.unpack(tensor, self.schedule, base, readers, batch)?;
             }
         }
         batch.ensure_active()?;
         ensure!(
-            batch.contexts().all(|c| c.len() == readers),
+            batch
+                .groups()
+                .flat_map(|g| &g.contexts)
+                .all(|c| c.len() == readers),
             "incomplete paged KV outputs, check provider completion before retrying"
         );
         Ok(writes)
     }
 }
 
-// One table and two fixed pools precede all per-batch operands and contexts.
+// One table and two fixed pools precede all per-batch operands and outputs.
 pub(super) const POOL_PORTS: usize = 3;
 pub(super) struct ReaderPorts {
+    outputs: Vec<Output>,
     pub(super) shapes: Vec<(String, DataType, Vec<usize>)>,
     pub(super) stages: Vec<Operand>,
 }
@@ -930,6 +935,7 @@ fn reader_graph(
     let kv = layer.num_kv_heads;
     let heads = schedule.heads(region);
     let mut ports = ReaderPorts {
+        outputs: Vec::new(),
         shapes: Vec::new(),
         stages: Vec::new(),
     };
@@ -1168,18 +1174,51 @@ fn reader_graph(
         if policy.needs_lengths() {
             inputs.extend([None, None, Some(lengths[&source])]);
         }
-        let name = port_name("context", i);
-        let shape = vec![batch, heads, policy.width, layer.value_width];
-        let out = g.create_named_value(
-            name.clone(),
-            DataType::Float32,
-            static_shape(shape.iter().copied()),
+        let out = ports.output(
+            &mut g,
+            i,
+            Kind::Context,
+            [batch, heads, policy.width, layer.value_width],
         );
-        ports.shapes.push((name, DataType::Float32, shape));
         let mut attention = Node::new(NodeId(0), "Attention", inputs, vec![out]);
         attention.attributes = policy.attention.attributes().map_err(anyhow::Error::msg)?;
-        g.insert_node(attention);
-        g.add_output(out);
+        if policy.log_normalizer {
+            // Keep scores internal. Providers can fuse the sole key-axis
+            // reduction, while other placements execute ordinary ONNX.
+            let scores = g.create_value(
+                DataType::Float32,
+                static_shape([batch, heads, policy.width, time]),
+            );
+            attention.set_outputs(vec![Some(out), None, None, Some(scores)]);
+            attention.attributes.insert(
+                "qk_matmul_output_mode".into(),
+                Attribute::Int(KvScoreMode::Masked as i64),
+            );
+            g.insert_node(attention);
+            let axis = g.create_value(DataType::Int64, static_shape([1]));
+            g.set_initializer(
+                axis,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    vec![1],
+                    (-1i64).to_le_bytes().to_vec(),
+                ))),
+            );
+            let z = ports.output(
+                &mut g,
+                i,
+                Kind::LogNormalizer,
+                [batch, heads, policy.width, 1],
+            );
+            g.insert_node(Node::new(
+                NodeId(0),
+                "ReduceLogSumExp",
+                vec![Some(scores), Some(axis)],
+                vec![z],
+            ));
+        } else {
+            g.insert_node(attention);
+        }
     }
     Ok((g, ports))
 }

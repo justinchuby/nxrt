@@ -25,7 +25,7 @@ impl Schedule {
         self,
         part: &[u8],
         readers: usize,
-        contexts: &mut Vec<Vec<f32>>,
+        mut emit: impl FnMut(usize, Vec<f32>),
     ) -> Result<()> {
         match self {
             Schedule::Packed { kv_heads, .. } => {
@@ -43,15 +43,15 @@ impl Schedule {
                                 .map(f32::from_le_bytes),
                         );
                     }
-                    contexts.push(context);
+                    emit(reader, context);
                 }
             }
             Schedule::Repeat => {
-                for _ in 0..readers {
-                    contexts.push(nxrt_ir::read_vec_le::<f32>(part)?);
+                for reader in 0..readers {
+                    emit(reader, nxrt_ir::read_vec_le::<f32>(part)?);
                 }
             }
-            Schedule::Joint | Schedule::Serial => contexts.push(nxrt_ir::read_vec_le::<f32>(part)?),
+            Schedule::Joint | Schedule::Serial => emit(0, nxrt_ir::read_vec_le::<f32>(part)?),
         }
         Ok(())
     }

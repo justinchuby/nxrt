@@ -24,7 +24,7 @@ pub(super) struct BoundPools {
     resident: Option<Vec<Option<Source>>>,
     table: Tensor,
     page: Tensor,
-    contexts: Vec<Tensor>,
+    downloads: Vec<Tensor>,
 }
 
 impl BoundPools {
@@ -89,7 +89,7 @@ impl BoundPools {
             resident: None,
             table: host.zeros(DataType::Int32, shapes[0].2.clone())?,
             page: host.zeros(DataType::Uint8, vec![stride])?,
-            contexts: shapes[inputs.len()..]
+            downloads: shapes[inputs.len()..]
                 .iter()
                 .map(|(_, dtype, shape)| host.zeros(*dtype, shape.clone()))
                 .collect::<Result<_, _>>()?,
@@ -172,13 +172,14 @@ impl BoundPools {
         // or download leaves no proof that these addresses are reusable.
         let previous = std::mem::replace(&mut self.phase, Phase::Failed);
         let result = self.execute(session, previous).and_then(|next| {
-            for (i, (port, context)) in self.ports[outputs..]
-                .iter_mut()
-                .zip(&mut self.contexts)
-                .enumerate()
-            {
-                port.read_bytes_into(context.unique_host_bytes_mut()?)
-                    .with_context(|| format!("complete paged reader and download context {i}"))?;
+            for (port, download) in self.ports[outputs..].iter_mut().zip(&mut self.downloads) {
+                port.read_bytes_into(download.unique_host_bytes_mut()?)
+                    .with_context(|| {
+                        format!(
+                            "complete paged reader and download output {:?}",
+                            port.output_name()
+                        )
+                    })?;
             }
             Ok(next)
         });
@@ -193,7 +194,7 @@ impl BoundPools {
                 return Err(error);
             }
         };
-        Ok(&self.contexts)
+        Ok(&self.downloads)
     }
 
     fn execute(&mut self, session: &mut InferenceSession, previous: Phase) -> Result<Phase> {
@@ -228,8 +229,8 @@ impl BoundPools {
             Phase::Failed => anyhow::bail!("rebuild the bound paged reader after failed execution"),
         };
         ensure!(
-            outputs.len() == self.contexts.len() && outputs.iter().all(Option::is_none),
-            "executor did not bind the paged context, select an executor with persistent outputs"
+            outputs.len() == self.downloads.len() && outputs.iter().all(Option::is_none),
+            "executor did not bind all paged outputs, select an executor with persistent outputs"
         );
         Ok(next)
     }
