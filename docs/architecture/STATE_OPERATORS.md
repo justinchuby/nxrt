@@ -1305,8 +1305,31 @@ empty initial slots and commit-only publication. An unnamed request owns
 its history for one turn. A named request reuses its committed head.
 Cancellation or validation failure before commit leaves that head unchanged.
 A disconnected consumer after commit cannot roll back the turn. For
-explicit initial values or a fork use the managed workflow API above.
-Tensor-only checkpoints cannot capture a managed generation session.
+explicit initial values use the managed workflow API above.
+
+For an independent branch within the same engine, use the standard
+session API. A token workflow needs a slot with a successor or a
+session carry. Read-only slots alone cannot remember a conversation.
+
+```rust,ignore
+let parent = engine.create_session()?;
+engine.generate_in_session(parent, first_turn)?;
+let position = engine.session_position(parent)?;
+let plan = engine.prepare_session_fork(parent, position)?;
+let child = engine.fork_session(plan)?;
+engine.close_session(parent)?;
+let reply = engine.generate_in_session(child, next_turn)?;
+```
+
+Preparation checks branch access across all participating groups and
+pins the committed slot frame alongside the tensor carries. Publication
+checks the parent version again, even when the token position did not
+change. Parent and child can then advance or close independently.
+An uninitialized session stays lazy in both branches. Raw workflow
+names share the same namespace, so generated IDs skip live names.
+Tensor-only checkpoints and portable tensor state files cannot capture
+a managed generation session.
+
 Slot capacity limits storage even if the graph selects its own tokens.
 Only an explicit deployment context ceiling requires the runtime to
 measure a generation clock. The [server](../genai/MODEL_PACKAGE.md#serving-the-root-workflow)

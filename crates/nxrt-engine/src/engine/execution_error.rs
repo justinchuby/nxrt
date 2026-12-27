@@ -50,7 +50,8 @@ pub enum PackageExecutionError {
     #[error(
         "this package publishes a token stream but declares no session-scoped workflow state \
          anything carries, so a session could not continue a conversation: every turn would \
-         restart from its own prompt. Declare the conversation in `pipeline.workflow.state` with \
+         restart from its own prompt. Bind a successor in `pipeline.workflow.slot_groups` or \
+         declare the conversation in `pipeline.workflow.state` with \
          `scope: session` — carried by the loop, held by a state service group, or with a \
          `session.continuation` naming the prompt input it rejoins — and re-validate the package. \
          Until then, use stateless generation and send the conversation in the prompt."

@@ -388,8 +388,18 @@ replace it. The model declares its tool protocol in `package.tool_protocol`.
 The loader passes the selected archive to the worker without reopening it.
 Keep the package immutable. The service currently admits one Native CPU
 owner and one sequence per turn. Concurrent clients queue independently.
+
+Send `X-Session-Id` to reuse a committed history. For plain session chat,
+send the additional content in the last message. The response reports
+`session_token_count`, the logical position used for branching. This
+can differ from the number of rows in the underlying KV store.
+If every participating group allows branching, POST
+`{"position": N}` to `/v1/sessions/{id}/fork` with that current position.
+Use the returned `id` as the child session header. Each branch owns its
+subsequent turns independently.
+
 The [loopback tests](../../crates/nxrt-server/src/tests/managed_package.rs)
-cover restart, request isolation, SSE, disconnect during selection, tool
+cover restart, session forks, request isolation, SSE, disconnect during selection, tool
 calls and failure before publication when a declared member is missing.
 
 ### 3.2 Example directory

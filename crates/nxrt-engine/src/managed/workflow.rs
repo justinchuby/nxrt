@@ -630,7 +630,51 @@ pub(crate) struct ManagedBackend {
     histories: std::collections::HashMap<String, Arc<StateSlots>>,
 }
 
+/// Pin only the committed frame, including the absence of a first turn.
+/// The policy identity prevents installing a frame under different owners.
+pub(crate) struct ManagedFork {
+    policy: Arc<BundlePolicy>,
+    head: Option<Arc<StateSlots>>,
+}
+
 impl ManagedBackend {
+    pub(crate) fn capture_fork(&self, source: &str) -> Result<ManagedFork> {
+        let policy = &self.program.graphs.policy;
+        policy.require_branch()?;
+        Ok(ManagedFork {
+            policy: policy.clone(),
+            head: self.histories.get(source).cloned(),
+        })
+    }
+
+    /// Reserve the child before the interpreter commits its maps. Dropping
+    /// this closure on any staging failure leaves no visible slot entry.
+    pub(crate) fn prepare_fork<'a>(
+        &'a mut self,
+        child: &str,
+        fork: ManagedFork,
+    ) -> Result<impl FnOnce() + 'a> {
+        ensure!(
+            Arc::ptr_eq(&self.program.graphs.policy, &fork.policy),
+            "foreign managed slot frame for {child:?}, fork within the original workflow"
+        );
+        self.histories
+            .try_reserve(1)
+            .context("reserve managed fork history, release unused sessions and retry")?;
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            self.histories.entry(child.to_owned())
+        else {
+            anyhow::bail!(
+                "workflow session {child:?} already owns opaque slots, choose an unused child session"
+            );
+        };
+        Ok(move || {
+            if let Some(head) = fork.head {
+                entry.insert(head);
+            }
+        })
+    }
+
     pub(crate) fn allocator(&self) -> HostTensorAllocator {
         self.program.allocator.clone()
     }

@@ -250,6 +250,173 @@ fn ordinary_generation_with_opaque_history() -> anyhow::Result<()> {
 }
 
 #[test]
+fn managed_package_sessions_fork_the_committed_frame() -> anyhow::Result<()> {
+    use nxrt_engine::{SessionForkError, SessionForkParticipantKind};
+    let source = tempfile::tempdir()?;
+    let dest = tempfile::tempdir()?;
+    fixture(source.path())?;
+    let archive = dest.path().join("generation.nxrtpackage");
+    pack(source.path(), &archive)?;
+    source.close()?;
+    let mut engine = open(&archive)?;
+    let parent = engine.create_session()?;
+    let zero = engine.session_position(parent)?;
+    let initial = engine.prepare_session_fork(parent, zero)?;
+    let empty = engine.fork_session(initial)?;
+    assert!(
+        engine
+            .export_workflow_kv(&empty.to_string(), "left")
+            .is_err()
+    );
+    let first = engine.generate_in_session(parent, input("unused").request)?;
+    assert_eq!(first.token_ids.as_slice(), [4, 5]);
+    let position = engine.session_position(parent)?;
+    assert_eq!(position.get(), first.token_ids.len());
+    let history = |engine: &Engine, id: String| -> anyhow::Result<_> {
+        Ok(engine
+            .export_workflow_kv(&id, "left")?
+            .map(|v| v.to_vec_f32()))
+    };
+    let prefix = history(&engine, parent.to_string())?;
+    assert_eq!(prefix[0].len(), 10);
+    let plan = engine.prepare_session_fork(parent, position)?;
+    assert!(
+        plan.participants()
+            .iter()
+            .any(|p| p.kind == SessionForkParticipantKind::OpaqueSlot
+                && p.name == "left"
+                && p.state_type.contains("pkg.nxrt.state::KVCache"))
+    );
+    let child = engine.fork_session(plan)?;
+    assert_eq!(engine.session_position(child)?, position);
+    assert_eq!(history(&engine, child.to_string())?, prefix);
+    let stale = engine.prepare_session_fork(child, position)?;
+    let mut biased = input("unused").request;
+    biased
+        .options
+        .logit_bias
+        .insert(5, nxrt_engine::logits::LogitBias::Add(20.));
+    let second = engine.generate_in_session(child, biased)?;
+    assert_eq!(second.token_ids.as_slice(), [5]);
+    assert!(matches!(
+        engine.fork_session(stale),
+        Err(SessionForkError::StalePlan { .. })
+    ));
+    assert_eq!(history(&engine, parent.to_string())?, prefix);
+    assert_eq!(engine.session_position(parent)?, position);
+    let continued = history(&engine, child.to_string())?;
+    for (before, after) in prefix.iter().zip(&continued) {
+        assert!(after.starts_with(before));
+        assert_eq!(after.len(), before.len() + 8);
+    }
+    engine.close_session(parent)?;
+    assert!(history(&engine, parent.to_string()).is_err());
+    assert_eq!(history(&engine, child.to_string())?, continued);
+    engine.generate_in_session(child, input("unused").request)?;
+    let pending = engine.prepare_session_fork(empty, zero)?;
+    engine.reset_session(empty)?;
+    assert!(matches!(
+        engine.fork_session(pending),
+        Err(SessionForkError::StalePlan { .. })
+    ));
+    engine.reset_session(child)?;
+    assert_eq!(engine.session_position(child)?, zero);
+    assert!(history(&engine, child.to_string()).is_err());
+    Ok(())
+}
+
+#[test]
+fn managed_package_session_keeps_tensor_carries_and_slots_together() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("mixed");
+    write_package(&root)?;
+    let mut engine = open(&root)?;
+    let turn = |id: &str, delta| -> anyhow::Result<_> {
+        let mut turn = request(delta)?.with_session_id(id);
+        turn.inputs.remove("seed");
+        Ok(turn)
+    };
+    // A caller can bind a numeric name before the engine mints it.
+    engine.run_pipeline(turn("1", 4.)?)?;
+    let parent = engine.create_session()?;
+    assert_ne!(parent.to_string(), "1");
+    let id = parent.to_string();
+    let pos = engine.session_position(parent)?;
+    let stale = engine.prepare_session_fork(parent, pos)?;
+    engine.run_pipeline(turn(&id, 1.)?)?;
+    assert_eq!(engine.session_position(parent)?, pos);
+    assert!(matches!(
+        engine.fork_session(stale),
+        Err(nxrt_engine::SessionForkError::StalePlan { .. })
+    ));
+    let plan = engine.prepare_session_fork(parent, pos)?;
+    assert!(plan.participants().iter().any(|p| p.name == "accumulator"));
+    assert_eq!(
+        plan.participants()
+            .iter()
+            .filter(|p| p.kind == nxrt_engine::SessionForkParticipantKind::OpaqueSlot)
+            .count(),
+        2
+    );
+    engine.run_pipeline(turn("3", 5.)?)?;
+    let child = engine.fork_session(plan)?;
+    assert_ne!(child.to_string(), "3");
+    let key = child.to_string();
+    let before = engine.export_workflow_kv(&id, "left")?[1].to_vec_f32();
+    let mut bad = turn(&key, 2.)?;
+    bad.inputs.remove("increment");
+    assert!(engine.run_pipeline(bad).is_err());
+    for slot in ["left", "right"] {
+        assert_eq!(
+            engine.export_workflow_kv(&key, slot)?[1].to_vec_f32(),
+            before
+        );
+    }
+    engine.run_pipeline(turn(&key, 2.)?)?;
+    for slot in ["left", "right"] {
+        assert_eq!(
+            engine.export_workflow_kv(&id, slot)?[1].to_vec_f32(),
+            before
+        );
+        assert_eq!(
+            engine.export_workflow_kv(&key, slot)?[1].to_vec_f32(),
+            [5., 7., 6.5, 9., 9., 12., 11.5, 15.]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_package_session_honors_denied_slot_forks() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut doc = fixture(temp.path())?;
+    doc["pipeline"]["workflow"]["slot_groups"]["history"]["recovery"]["branch_access"] =
+        json!("denied");
+    save(temp.path(), &doc)?;
+    let mut engine = open(temp.path())?;
+    let session = engine.create_session()?;
+    for _ in 0..2 {
+        let pos = engine.session_position(session)?;
+        let err = engine.prepare_session_fork(session, pos).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                nxrt_engine::SessionForkError::UnsupportedParticipant { .. }
+            ) && err.to_string().contains("history")
+                && err.to_string().contains("branch_access"),
+            "{err:#}"
+        );
+        engine.generate_in_session(session, input("unused").request)?;
+    }
+    assert!(
+        engine
+            .checkpoint_workflow_session(&session.to_string())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn aborted_turn_preserves_history_and_retry() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     fixture(root.path())?;

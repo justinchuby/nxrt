@@ -185,7 +185,12 @@ impl Engine {
                 .map(|g| &g.name)
                 .collect::<BTreeSet<_>>();
             for group in &io.state_groups {
-                require_branch_access(&group.name, group.kind, &group.recovery, "native-host")?;
+                require_branch_access(
+                    &group.name,
+                    Some(group.kind),
+                    &group.recovery,
+                    "native-host",
+                )?;
                 if let Some(missing) = group
                     .recovery
                     .coordinate_with

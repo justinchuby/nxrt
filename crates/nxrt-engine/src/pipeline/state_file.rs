@@ -236,6 +236,7 @@ struct DecodedFile {
 
 impl WorkflowRuntime {
     pub(crate) fn portable_identity(&self) -> anyhow::Result<[u8; 32]> {
+        self.require_tensor_checkpoint()?;
         anyhow::ensure!(
             !self.has_session_encoder_source(),
             "portable workflow state files do not encode hosted encoder source identity; keep this state in its original runtime"
@@ -548,6 +549,7 @@ impl WorkflowRuntime {
         let _metadata = scope.reserve_external(metadata_bound.checked_mul(16).context("workflow manifest admission overflows")?, ProcessorAllocationRole::Scratch)
             .context("admit workflow file metadata before capture; reduce the session inventory, release retained state, or increase actual Host/process headroom")?;
         let snapshot = WorkflowSessionSnapshot {
+            managed: None,
             maps: self.capture_committed_maps(session, scope)?,
             native_components: Some(
                 self.backend

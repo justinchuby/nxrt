@@ -555,7 +555,7 @@ pub(super) fn published_conversation_tokens(
 /// must not recreate a specialized carrier classification, because that could
 /// admit a state set different from the set the turn snapshots and commits.
 pub fn workflow_carries_session_state(workflow: &WorkflowSpec) -> bool {
-    nxrt_metadata::state_plan::resolve_state_plan(workflow)
-        .session_cells()
-        .any(|(_, state)| state.transaction.required)
+    crate::pipeline::plan_carries_session_state(&nxrt_metadata::state_plan::resolve_state_plan(
+        workflow,
+    ))
 }

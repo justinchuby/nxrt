@@ -88,6 +88,23 @@ steps:
     )?)
 }
 
+#[test]
+fn managed_package_session_requires_a_successor_to_continue() -> anyhow::Result<()> {
+    use nxrt_engine::pipeline::workflow_carries_session_state;
+    let mut spec = workflow()?;
+    spec.state.clear();
+    assert!(workflow_carries_session_state(&spec));
+    for group in spec.slot_groups.values_mut() {
+        for slot in group.binding.slots.values_mut() {
+            for binding in slot.bindings.values_mut() {
+                binding.successor = None;
+            }
+        }
+    }
+    assert!(!workflow_carries_session_state(&spec));
+    Ok(())
+}
+
 #[path = "workflow/package.rs"]
 mod package;
 
