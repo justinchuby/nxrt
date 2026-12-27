@@ -52,6 +52,7 @@ nxrt-session
 nxrt-ep-qnn
 nxrt-capi
 nxrt-mobius
+onnx-diffusers-importer
 onnx-gguf-importer
 onnx-torch-importer
 nxrt-decode
