@@ -1972,19 +1972,20 @@ also have matching concrete dimensions, even for bounded specs. The two
 programs may have different local port names or orders.
 
 ```text
-pin version n on A ──► B.plan_handoff(pin)
-                            │
-                 caller supplies checkpoint n?
-                     / no                \ yes
-           same runtime?                 saved Host slots
-           / yes      \ no                     │
-     share buffers    A → Host → B       direct upload to B
-           \              │                   /
-               private complete replica
-                            │
-               recheck B and exact source
-                 /                    \
-           install at n          discard replica
+current pin A at n ──► B.plan_handoff(pin) ──► expected representation A
+                               │                         │
+                   choose one input at n                 │
+                    /                  \                 │
+          Device A or replica C      Host checkpoint     │
+              /           \                  │           │
+     same runtime     independent            │           │
+     share buffers    via Host         direct upload     │
+              \            │                /            │
+                complete private B at n                  │
+                   /              \                      │
+         into_pin()                install(head) ◄───────┘
+       retain read copy          recheck B and exact A
+       head stays on A           replace A or reject
 ```
 
 ```rust
@@ -2001,6 +2002,11 @@ let current = head.pin()?;    // same version, destination bindings
 assert_eq!(old.version(), current.version());
 ```
 
+- The current pin is the default input. `plan.with_replica(&saved)?`
+  selects a Device pin from the same lineage and epoch with the same
+  spec and concrete shapes. Transfer costs and runtime health checks
+  follow the selected input. Installation still requires the exact
+  representation observed by `plan_handoff`.
 - `Shared` requires the exact live plugin runtime. The new plan retains the
   original allocations through read leases. Even a retired source cannot
   recycle them while a destination reader remains. A second binding of the
@@ -2031,6 +2037,29 @@ assert_eq!(old.version(), current.version());
   writer retains its original input and can still commit a successor. Quiesce
   writers to keep subsequent steps on B. Old pins, forks and any fixed cycles
   stay bound to their original buffers. Prepare fresh bindings on B.
+
+**Keep a standby without moving the writer.** A completed transfer can
+become a read pin. The caller owns its lifetime and pays for any retained
+Device buffers. Use an independent runtime for fault isolation.
+
+```rust
+let pin = head.pin()?;
+let saved = standby.plan_handoff(&pin)?.stage(&head, limits)?.into_pin()?;
+// A later attempt on the primary loses its fence before publication.
+let current = head.pin()?;
+let repair = standby.plan_handoff(&current)?.with_replica(&saved)?;
+repair.stage(&head, ResidentTransferLimits::default())?.install(&head)?;
+```
+
+Here the standby already owns the committed buffers. Repair needs zero
+Host staging and zero new Device payload bytes. A successful intervening
+commit makes the saved pin stale. The same rule lets a caller switch
+A → B → A using the original pin on A when the epoch still matches.
+Every installation creates a fresh representation identity, so a request
+planned before the round trip cannot overwrite the result. The
+[three-runtime test](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+also checks that replacing the head between two slots stops the next
+copy from a separate, still-readable Device pin.
 
 For speculative work, replace `stage` and `install` above with a loop.
 The caller controls pacing and cancellation without holding a write ticket.

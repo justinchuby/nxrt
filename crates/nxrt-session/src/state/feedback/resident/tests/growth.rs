@@ -238,6 +238,158 @@ fn change(seed: &Tensor) -> PrefixGrowth<'_> {
 }
 
 #[test]
+fn return_to_pinned_device_reuses_both_slots_without_reviving_a_stale_transfer() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("return-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("return-b", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let old = head.pin().unwrap();
+    let outward = b
+        .plan
+        .plan_handoff(&old)
+        .unwrap()
+        .stage(&head, LIMITS)
+        .unwrap();
+    outward.install(&head).unwrap();
+    let current = head.pin().unwrap();
+    let usage = || {
+        (
+            a.bytes(),
+            b.bytes(),
+            a.live_allocations(),
+            b.live_allocations(),
+        )
+    };
+    let before = usage();
+    let back = a.plan.plan_handoff(&current).unwrap();
+    assert_eq!(
+        back.transfer(),
+        ResidentTransfer::ViaHost {
+            bytes_per_direction: 20,
+            peak_staging_bytes: 16
+        }
+    );
+    let back = back.with_replica(&old).unwrap();
+    assert_eq!(back.transfer(), ResidentTransfer::Shared { bytes: 20 });
+    back.stage(&head, ResidentTransferLimits::default())
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    assert_eq!(usage(), before);
+    assert_eq!(head.version().unwrap(), *old.version());
+    assert!(matches!(
+        b.plan.plan_handoff(&old).unwrap().stage(&head, LIMITS),
+        Err(SessionError::StateConflict(StateConflict::Replaced))
+    ));
+    drop((current, old, b));
+    let next = a
+        .plan
+        .enqueue(reserve(&head), &[], &mut a.outputs(), &mut vec![])
+        .unwrap()
+        .finish()
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    check_values(&next, &[3., 93., 1., 94.], 4.);
+}
+
+#[test]
+fn retained_replica_can_supply_a_third_runtime_until_the_head_changes() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("donor-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("donor-b", "growth-target", &group, &spec, 2);
+    let (_c, c) = fixture("donor-c", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let old = head.pin().unwrap();
+    let saved = b
+        .plan
+        .plan_handoff(&old)
+        .unwrap()
+        .stage(&head, LIMITS)
+        .unwrap()
+        .into_pin()
+        .unwrap();
+    assert_eq!(saved.version(), old.version());
+    let route = || {
+        c.plan
+            .plan_handoff(&old)
+            .unwrap()
+            .with_replica(&saved)
+            .unwrap()
+    };
+    assert_eq!(
+        route().transfer(),
+        ResidentTransfer::ViaHost {
+            bytes_per_direction: 20,
+            peak_staging_bytes: 16
+        }
+    );
+    assert!(
+        route()
+            .prefetch(&head, ResidentTransferLimits::default())
+            .is_err()
+    );
+    assert!(matches!(
+        c.plan
+            .plan_handoff(&old)
+            .unwrap()
+            .with_replica(&saved.fork().pin().unwrap()),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (40, 20, 0));
+
+    let baseline = c.live_allocations();
+    let partial = route()
+        .prefetch(&head, LIMITS)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap();
+    assert_eq!(partial.next_slot(), ("x", 16));
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (40, 24, 4));
+    // Replace A with B at the same epoch. Despite B still being a valid
+    // source of bytes, the old plan may no longer move this head.
+    b.plan
+        .plan_handoff(&old)
+        .unwrap()
+        .with_replica(&saved)
+        .unwrap()
+        .stage(&head, ResidentTransferLimits::default())
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    assert!(matches!(
+        partial.advance(),
+        Err(SessionError::StateConflict(StateConflict::Replaced))
+    ));
+    assert_eq!(c.live_allocations(), baseline);
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (40, 24, 4));
+    drop(old);
+    // The saved pin retains only B. A can release its complete input bank.
+    assert_eq!(a.live_allocations(), 0);
+    let next = b
+        .plan
+        .enqueue(reserve(&head), &[], &mut b.outputs(), &mut vec![])
+        .unwrap()
+        .finish()
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    assert!(matches!(
+        c.plan.plan_handoff(&next).unwrap().with_replica(&saved),
+        Err(SessionError::StateConflict(StateConflict::Stale {
+            expected: 0,
+            actual: 1
+        }))
+    ));
+    check_values(&saved, &[1., 91., -1., 92.], 2.);
+    check_values(&next, &[3., 93., 1., 94.], 4.);
+}
+
+#[test]
 fn prefetch_budgets_the_full_destination_and_reclaims_cancelled_slots() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("prefetch-source", "growth-source", &group, &spec, 2);
