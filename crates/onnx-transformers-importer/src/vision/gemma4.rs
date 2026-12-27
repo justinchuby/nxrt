@@ -13,7 +13,6 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::position_pool::PositionPool;
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
@@ -108,12 +107,12 @@ pub fn import_gemma4_vision_checkpoint(
     let declared = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     let stem = stem_config.bind(&source, "patch_embedder.", declared)?;
     let encoder = encoder_config.bind(&source, "encoder.", declared)?;
-    let pool = PositionPool {
-        hidden: encoder.hidden,
+    let pool = PoolGeometry {
+        width: encoder.hidden,
         kernel: config
             .pooling_kernel_size
             .unwrap_or(NonZeroUsize::new(3).unwrap()),
-        dtype: encoder.dtype,
+        position_count: stem_config.position_embedding_size,
     };
     let standardization = if config.standardize == Some(true) {
         let mut roles = Roles::new(&source, "std_bias", declared)?;
@@ -128,7 +127,7 @@ pub fn import_gemma4_vision_checkpoint(
     let graph = encoder
         .build_tower_with_standardization(
             &stem,
-            &pool,
+            &pool.pool(encoder.dtype),
             standardization.as_ref(),
             options.graph_limits,
         )
@@ -146,10 +145,6 @@ pub fn import_gemma4_vision_checkpoint(
         patch_size: stem_config.patch_size,
         patch_width: stem.projection.input_width(),
         heads: encoder.heads,
-        pool: PoolGeometry {
-            width: pool.hidden,
-            kernel: pool.kernel,
-            position_count: stem_config.position_embedding_size,
-        },
+        pool,
     })
 }

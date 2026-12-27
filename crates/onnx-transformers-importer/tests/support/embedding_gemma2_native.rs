@@ -875,6 +875,34 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
         assert!((got - want).abs() < 4e-6, "{got} vs {want}");
     }
 
+    let mut kernel_one = config.clone();
+    kernel_one["pooling_kernel_size"] = json!(1);
+    fs::write(
+        standalone.path().join("config.json"),
+        serde_json::to_vec(&kernel_one).unwrap(),
+    )
+    .unwrap();
+    let model =
+        import_gemma4_vision_checkpoint(standalone.path(), Arc::new(Admission), options).unwrap();
+    let padded = [[3, 3], [-1, -1], [0, 2], [-1, -1]];
+    let unpadded = [[3, 3], [0, 0], [0, 2], [1, 2]];
+    let mut unit = InferenceSession::builder()
+        .model_graph(model.graph.clone(), model.weights.clone())
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
+        .build()
+        .unwrap();
+    for (positions, count) in [(padded, 2), (unpadded, 0)] {
+        assert!(model.validate_inputs([1, 4, 3], &positions, 15, 0).is_err());
+        model.validate_inputs([1, 4, 3], &positions, 16, 0).unwrap();
+        let ids = Tensor::from_i64(&[1, 4, 2], &positions.concat()).unwrap();
+        let out = unit
+            .run(&[("pixel_values", &pixels), ("pixel_position_ids", &ids)])
+            .unwrap();
+        assert_eq!(out[0].shape, [count, 4]);
+        let wanted = std::array::from_fn::<_, 4, _>(|i| -bias[i] * scale[i]);
+        assert_eq!(out[0].to_vec_f32(), wanted.repeat(count));
+    }
+
     let clipped = tempfile::tempdir().unwrap();
     config["standardize"] = json!(false);
     config["use_clipped_linears"] = json!(true);
