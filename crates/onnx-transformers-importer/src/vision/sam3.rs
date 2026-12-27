@@ -48,10 +48,12 @@ mod video_association;
 mod video_detections;
 mod video_frame_plan;
 mod video_mask_cleanup;
+mod video_preprocessing;
 pub use video_frame_plan::{
     Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
     Sam3VideoMemoryBatch, import_sam3_video_frame_planner,
 };
+pub use video_preprocessing::import_sam3_video_frame_program;
 mod video_lifecycle;
 mod video_memory_masks;
 pub use video_memory_masks::prepare_sam3_video_memory_masks;
@@ -235,14 +237,19 @@ fn read_config(directory: &Path, options: ImportOptions) -> Result<(Config, Vec<
 }
 
 impl Config {
-    fn bind_stem(&self, source: &AdmittedSafeTensors, namespace: &str) -> Result<TiledPatchStem> {
+    fn image_shape(&self) -> [usize; 3] {
         let [h, w] = match self.image_size.as_ref() {
             None => [1008; 2],
             Some(Size::Scalar(n)) => [*n; 2],
             Some(Size::Pair(hw)) => *hw,
         };
-        let patch = self.patch_size.unwrap_or(NonZeroUsize::new(14).unwrap());
         let channels = self.num_channels.map_or(3, NonZeroUsize::get);
+        [channels, h, w]
+    }
+
+    fn bind_stem(&self, source: &AdmittedSafeTensors, namespace: &str) -> Result<TiledPatchStem> {
+        let [channels, h, w] = self.image_shape();
+        let patch = self.patch_size.unwrap_or(NonZeroUsize::new(14).unwrap());
         let hidden = self.hidden_size.map_or(1024, NonZeroUsize::get);
         let p = patch.get();
         let pretrain = self.pretrain_image_size.map_or(336, NonZeroUsize::get);

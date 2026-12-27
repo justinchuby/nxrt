@@ -373,7 +373,7 @@ pub use vision::sam3::{
 };
 pub use vision::sam3::{
     Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
-    Sam3VideoMemoryBatch, import_sam3_video_frame_planner,
+    Sam3VideoMemoryBatch, import_sam3_video_frame_planner, import_sam3_video_frame_program,
 };
 pub use vision::sam3::{
     Sam3VideoLifecycle, Sam3VideoLifecycleState, Sam3VideoLifecycleUpdate,

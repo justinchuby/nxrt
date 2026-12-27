@@ -852,6 +852,10 @@ feature and position maps and successively finer skips with
 `import_sam3_image_head_checkpoint`. Use the separate tracker vision graph
 for raw features passed to tracking and memory; the two necks are not
 interchangeable.
+`import_sam3_video_frame_program` imports the nested streaming image recipe
+from `processor_config.json`. It produces normalized Float32 NCHW pixels for
+the matching detector and Int64 `original_sizes` in height-width order.
+It does not select frames from a clip.
 The engine's `PyramidFrameDetector` binds these split graphs using the head's
 `skip_levels` and reuses one detector pyramid for all prepared prompts in a frame.
 `import_sam3_prompt_checkpoint` also accepts the video parent. Its
