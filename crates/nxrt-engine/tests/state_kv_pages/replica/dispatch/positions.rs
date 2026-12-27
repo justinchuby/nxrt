@@ -142,31 +142,7 @@ fn region(rule: Rule, compact: bool) -> anyhow::Result<KvRowRegion> {
     };
     let plan = NativeStateGraph::new(graph, &[root]).map_err(anyhow::Error::msg)?;
     if matches!(rule, Rule::Independent { .. }) {
-        // Exercise the tensor recognition path with two independent live
-        // lengths over a single graph-derived bias and physical history.
-        let mut graph = plan.lower().map_err(anyhow::Error::msg)?.graph;
-        for (i, name) in ["a", "b"].into_iter().enumerate() {
-            let end = graph.create_named_value(name, DataType::Int64, vec![1.into()]);
-            graph.add_input(end);
-            let id = graph.value(graph.outputs()[i]).producer().unwrap();
-            let mut inputs = graph.node(id).inputs().to_vec();
-            let full = inputs[6].replace(end).unwrap();
-            graph.set_node_inputs(id, inputs);
-            if graph.value(full).consumers().is_empty() {
-                let expand = graph.value(full).producer().unwrap();
-                let extents = graph.predecessors(expand);
-                graph.remove_node(expand);
-                graph.remove_nodes(&extents);
-            }
-        }
-        let binding = fixture_binding(&graph, 64);
-        let recognized = nxrt_ir::state::RecognizedKvGraph::new(graph, &[binding])
-            .expect("linear prefix readers");
-        let mut parts = recognized
-            .partition_kv_rows()
-            .expect("linear prefix partition");
-        assert_eq!(parts.regions.len(), 1);
-        return Ok(parts.regions.pop().unwrap().0);
+        return with_reader_lengths(plan);
     }
     let mut part = plan
         .partition_kv_rows()
