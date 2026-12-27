@@ -1,11 +1,8 @@
 //! Fixed-grid image and video prediction with unpadded conditioning.
 use super::*;
-use nxrt_mobius::{
-    models::diffusion::flow::video::{
-        ExtraContext, JointVideo, PackedHistory, ProjectedPrompt, ReferenceTime, RefinerBlock,
-        TextProjection, TokenRefiner, VideoContext, VideoPrompt, VisionProjection,
-    },
-    nn::LayerNorm,
+use nxrt_mobius::models::diffusion::flow::video::{
+    ExtraContext, JointVideo, PackedHistory, ProjectedPrompt, ReferenceTime, RefinerBlock,
+    TextProjection, TokenRefiner, VideoContext, VideoPrompt, VisionProjection,
 };
 
 #[derive(Clone, Copy)]
@@ -358,14 +355,7 @@ fn bind<const N: usize>(
     let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
     let b = Bindings::new(&c, &inspected)?;
     let linear = |key: &str, i, o| b.linear(key, i, o, true);
-    let norm = |key: &str, width, eps| -> Result<_> {
-        Ok(LayerNorm::new(
-            b.parameter(format!("{key}.weight"), &[width])?,
-            Some(b.parameter(format!("{key}.bias"), &[width])?),
-            eps,
-            b.dtype,
-        )?)
-    };
+    let norm = |key: &str, width, eps| b.affine_norm(key, width, eps);
     let time = |key: &str| b.flow_time(key, d, 10000., true);
     let pooled = |key: &str, i| -> Result<_> {
         Ok([

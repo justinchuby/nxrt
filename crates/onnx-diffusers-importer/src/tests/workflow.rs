@@ -1283,6 +1283,7 @@ mod joy;
 mod kandinsky;
 mod ltx;
 mod lumina;
+mod prior;
 mod refiners;
 mod sana;
 mod view;

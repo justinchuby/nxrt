@@ -815,3 +815,22 @@ the variance prediction. The profile uses the centered 512px rotary
 grid, even block depth, LayerNorm and approximate GELU. Text encoding,
 ControlNet residuals, scheduling and image decoding are outside this
 profile.
+
+### PriorTransformer
+
+Call `import_prior` with the prior directory and `PriorOptions`, then
+`into_transformer()`. This profile uses a linear text projection, four
+additional tokens including a learned prediction token, SiLU time
+conditioning and optional input and projection LayerNorm.
+
+Supply FP32 `encoder_hidden_states` in [batch, tokens, features] order,
+`proj_embedding` and noisy `hidden_states` as matrices, and `timestep`
+as a batch vector. With `masked: true`, supply an int64 `attention_mask`
+in [batch, tokens] order with 1 for valid text. This also activates
+causal attention. With `masked: false`, all tokens attend bidirectionally.
+
+Use `predicted_image_embedding` for the scheduler. The additional
+`post_processed_prediction` applies the checkpoint's CLIP scale and
+mean to that prediction. When sampling, apply the CLIP transform to
+the final latent after the scheduler loop. Scheduling and downstream
+image decoding remain caller responsibilities.
