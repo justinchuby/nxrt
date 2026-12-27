@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 pub enum SlotRecovery {
     /// The exact immutable version is still pinned.
     Retained,
-    /// Fork this logical prefix from a pinned descendant.
+    /// Fork the indicated length along the append axis from a pinned descendant.
     ExactPrefix { rows: usize },
 }
 
@@ -19,6 +19,7 @@ struct Change {
 }
 
 enum Before {
+    Base,
     Pin(StateValue),
     Prefix(usize),
 }
@@ -26,6 +27,7 @@ enum Before {
 /// Resolve only within a continuous chain of proven appends. An imported
 /// tensor or a store decline ends the chain, even if lengths still increase.
 fn resolve<'a>(
+    base: &'a StateValue,
     tip: &'a StateValue,
     changes: &'a [Change],
     step: NonZeroUsize,
@@ -35,11 +37,13 @@ fn resolve<'a>(
         return (SlotRecovery::Retained, tip);
     };
     match &change.before {
+        Before::Base => (SlotRecovery::Retained, base),
         Before::Pin(value) => (SlotRecovery::Retained, value),
         Before::Prefix(rows) => {
             let anchor = changes[i + 1..]
                 .iter()
                 .find_map(|later| match &later.before {
+                    Before::Base => Some(base),
                     Before::Pin(value) => Some(value),
                     Before::Prefix(_) => None,
                 })
@@ -90,7 +94,7 @@ impl SlotTrajectory {
 
     /// Limit additional immutable slot versions retained after a step.
     /// Excludes the base, latest bundle, outputs and private execution workspace.
-    /// Zero requires exact prefix recovery for every subsequent overwrite.
+    /// Zero permits overwriting only the base or a recoverable prefix.
     pub fn limit_snapshots(mut self, limit: usize) -> Result<Self> {
         self.ticket.ensure_active()?;
         if self.pins > limit {
@@ -126,12 +130,10 @@ impl SlotTrajectory {
     pub fn recovery(&self, step: NonZeroUsize, slot: &str) -> Result<SlotRecovery> {
         self.index(step)?;
         let tip = self.tip.get(slot)?;
-        Ok(self
-            .changes
-            .get(slot)
-            .map_or(SlotRecovery::Retained, |changes| {
-                resolve(tip, changes, step).0
-            }))
+        let Some(changes) = self.changes.get(slot) else {
+            return Ok(SlotRecovery::Retained);
+        };
+        Ok(resolve(self.ticket.base().get().get(slot)?, tip, changes, step).0)
     }
 
     /// A failed dispatch or budget check consumes the entire attempt. The
@@ -162,8 +164,16 @@ impl SlotTrajectory {
                 .0
                 .get_key_value(binding.slot.as_str())
                 .expect("validated slot binding");
-            let before = if result.states[name].exact_append().is_some() {
-                Before::Prefix(previous.history()?.length)
+            let successor = &result.states[name];
+            if successor.snapshot_key() == previous.snapshot_key() {
+                continue;
+            }
+            let before = if previous.snapshot_key()
+                == self.ticket.base().get().get(slot)?.snapshot_key()
+            {
+                Before::Base
+            } else if let Some(rows) = successor.recoverable_parent_rows(previous)? {
+                Before::Prefix(rows)
             } else {
                 if self.pins >= self.max_pins {
                     return Err(rejected(format!(
@@ -193,7 +203,8 @@ impl SlotTrajectory {
             for (slot, changes) in &self.changes {
                 self.ticket.ensure_active()?;
                 let tip = self.tip.0.get_mut(slot).expect("recorded slot");
-                let (method, source) = resolve(tip, changes, step);
+                let base = self.ticket.base().get().get(slot)?;
+                let (method, source) = resolve(base, tip, changes, step);
                 *tip = match method {
                     SlotRecovery::Retained => source.clone(),
                     SlotRecovery::ExactPrefix { rows } => {

@@ -953,8 +953,11 @@ One invocation can advance multiple slots, each with its own history length.
 
 | Live evidence | How the runtime recovers the displaced slot |
 |---|---|
+| Identical immutable snapshot before and after the call | Record the invocation and its outputs without a slot change. |
+| Displaced version is the reservation's base for that slot | Reuse the base pin, even if other slots advanced earlier. |
 | Direct row append and a store that guarantees exact prefix forks | Record the previous row count. Fork the selected prefix once from the nearest retained descendant. |
-| Tensor import, dense value or store without that guarantee | Keep the original immutable version. A later import ends any preceding chain of exact appends. |
+| Host field append links to the exact dense base or previous segment | Record the previous extent on the append axis. Follow links back to that boundary and share the retained chunks. |
+| Other replacement, including tensor import or a store without exact forks | Keep the original immutable version. A later import ends any preceding chain of exact appends. |
 | No later writer for the slot | Use the current pinned value. |
 
 For example, suppose a direct append takes A from 3 to 4 rows. A tensor
@@ -978,6 +981,9 @@ The [mixed recovery tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 compare every choice against serial execution on native pages and tensor
 lowering. The [prefix tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery/prefix.rs)
 resume at and between page boundaries and check the next write. The
+[segment tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/segments.rs)
+resume through a sibling session, check empty steps and bound allocations
+when recovering a prefix across a tensor projection. The
 [eviction test](../../crates/nxrt-engine/src/native_decode/paged_state/versions/invoke.rs)
 removes a required page in the second slot after planning and checks that
 both private histories are released.

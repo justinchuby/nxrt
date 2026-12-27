@@ -2,6 +2,7 @@
 use super::*;
 use nxrt_ir::Attribute;
 use nxrt_mobius::state::{BundleField, BundleSpec};
+use nxrt_session::state::SlotRecovery;
 use nxrt_session::{HostTensorAllocator, state::BundleOwner};
 
 fn writer(owner: &BundleOwner, expose: bool) -> anyhow::Result<InvocationSession> {
@@ -158,6 +159,110 @@ fn append_cost_is_independent_of_prefix_and_cancellation_discards_only_the_tail(
     head.reserve(result.state.version())?
         .restore(&start.state)?;
     assert_eq!(head.pin()?.get().get("carry")?.export_bytes()?, 8 * n);
+    Ok(())
+}
+
+#[test]
+fn every_segment_boundary_resumes_without_extra_snapshots() -> anyhow::Result<()> {
+    let owner = BundleOwner::new();
+    let bind = || {
+        writer(&owner, false)?
+            .bind_slots(&[binding("data", "prior", Some("next"))])
+            .map_err(anyhow::Error::from)
+    };
+    let mut storage = bind()?;
+    let mut sibling = bind()?;
+    let empty = Tensor::zeros(DataType::Float32, vec![2, 0])?;
+    let first = Tensor::from_f32(&[2, 1], &[1., 10.])?;
+    let pair = Tensor::from_f32(&[2, 2], &[2., 3., 20., 30.])?;
+    let last = Tensor::from_f32(&[2, 1], &[4., 40.])?;
+    let resume = Tensor::from_f32(&[2, 1], &[9., 90.])?;
+    let lengths = [0, 1, 3, 3, 4, 6];
+    for (index, rows) in lengths.into_iter().enumerate() {
+        let head = StateSlots::start(&[("data", storage.session().empty("prior")?)])?;
+        let mut proposal = storage
+            .stage(head.reserve(&head.version()?)?, &[("x", &empty)])?
+            .retain(lengths.len().try_into()?)
+            .limit_snapshots(0)?;
+        for x in [&first, &pair, &empty, &last, &pair] {
+            proposal = proposal.advance(&mut storage, &[("x", x)])?;
+        }
+        let cut = (index + 1).try_into()?;
+        assert_eq!(proposal.retained_snapshots(), 0);
+        assert_eq!(
+            proposal.recovery(cut, "data")?,
+            match rows {
+                0 | 6 => SlotRecovery::Retained,
+                _ => SlotRecovery::ExactPrefix { rows },
+            }
+        );
+        let saved = proposal.publish(cut)?;
+        let mut lane = [1., 2., 3., 4., 2., 3.][..rows].to_vec();
+        let both = |lane: &[f32]| {
+            lane.iter()
+                .copied()
+                .chain(lane.iter().map(|x| x * 10.))
+                .collect::<Vec<_>>()
+        };
+        let expected = both(&lane);
+        let next = sibling.run(head.reserve(saved.state.version())?, &[("x", &resume)])?;
+        lane.push(9.);
+        assert_eq!(frames(next.state.get().get("data")?)?, both(&lane));
+        assert_eq!(frames(saved.state.get().get("data")?)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn tensor_projection_ends_the_chain_and_charges_one_anchor() -> anyhow::Result<()> {
+    let owner = BundleOwner::new();
+    let mut storage =
+        writer(&owner, false)?.bind_slots(&[binding("data", "prior", Some("next"))])?;
+    let mut visible =
+        writer(&owner, true)?.bind_slots(&[binding("data", "prior", Some("next"))])?;
+    let head = StateSlots::start(&[("data", storage.session().empty("prior")?)])?;
+    let base = head.version()?;
+    let n = 32768;
+    let prefix = Tensor::from_f32(&[2, n], &vec![3.; 2 * n])?;
+    let step = Tensor::from_f32(&[2, 1], &[4., 5.])?;
+    let args = [("x", &step)];
+    for limit in [0, 1] {
+        let proposal = storage
+            .stage(head.reserve(&base)?, &[("x", &prefix)])?
+            .retain(5.try_into()?)
+            .limit_snapshots(limit)?
+            .advance(&mut storage, &args)?
+            .advance(&mut storage, &args)?;
+        let projected = proposal.advance(&mut visible, &args);
+        if limit == 0 {
+            let error = projected.err().expect("projection needs a pin");
+            assert!(error.to_string().contains("snapshot limit 0"));
+            assert_eq!(head.version()?, base);
+            continue;
+        }
+        let proposal = projected?.advance(&mut storage, &args)?;
+        assert_eq!(proposal.retained_snapshots(), 1);
+        assert_eq!(
+            proposal.recovery(3.try_into()?, "data")?,
+            SlotRecovery::Retained
+        );
+        let cut = 2.try_into()?;
+        assert_eq!(
+            proposal.recovery(cut, "data")?,
+            SlotRecovery::ExactPrefix { rows: n + 1 }
+        );
+        let (result, [total, largest]) = allocation_observer::requested_bytes(|| {
+            proposal.publish(cut).map_err(anyhow::Error::from)
+        });
+        let saved = result?;
+        assert!(
+            total < n,
+            "allocated {total} bytes, largest request {largest}"
+        );
+        let actual = frames(saved.state.get().get("data")?)?;
+        assert_eq!(actual.len(), 2 * (n + 1));
+        assert_eq!([actual[n], actual[2 * n + 1]], [4., 5.]);
+    }
     Ok(())
 }
 
