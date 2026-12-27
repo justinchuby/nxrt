@@ -7,7 +7,7 @@
 //! after logical cancellation. This module never waits for a device.
 //!
 //! No payload, user callback or provider destructor runs under the head lock.
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StateConflict {
@@ -154,8 +154,8 @@ pub enum WriteOutcome {
     Published(StateVersion),
 }
 
-// Each reservation gets a distinct identity. Cancellation observers retain
-// only the resolution and a weak reference to the coordinator.
+// Only the owner thread needs access to the payload. Cancellation, drop,
+// revocation and commit all compete for this one terminal decision.
 type Attempt = Arc<OnceLock<WriteOutcome>>;
 
 /// Read-only completion of exactly one reservation. Holds no head, payload,
@@ -182,10 +182,10 @@ impl<T> Head<T> {
         self.current.as_ref().ok_or(StateConflict::Revoked)
     }
 
-    fn owns(&self, attempt: &Attempt) -> bool {
-        self.writer
-            .as_ref()
-            .is_some_and(|a| Arc::ptr_eq(a, attempt))
+    // Cancellation can resolve the attempt without touching a thread-local
+    // head. The next reservation replaces the resolved marker in place.
+    fn active_writer(&self) -> Option<&Attempt> {
+        self.writer.as_ref().filter(|a| a.get().is_none())
     }
 
     fn abort(&mut self) {
@@ -236,7 +236,7 @@ impl<T> StateHandle<T> {
         let mut head = lock(&self.0);
         let current = head.current()?;
         expected.check(current.version())?;
-        if head.writer.is_some() {
+        if head.active_writer().is_some() {
             return Err(StateConflict::Busy);
         }
         let next_epoch = expected
@@ -334,22 +334,14 @@ impl<T> StateHandle<T> {
     }
 }
 
-/// Authority to cancel only this attempt. Cancellation after publication
-/// reports the committed version, even after another writer advances it.
-pub struct WriteCancellation<T> {
-    head: Weak<Mutex<Head<T>>>,
-    attempt: Attempt,
-}
+/// Authority to cancel one attempt from any thread. This holds no state,
+/// writer or device handles. It neither waits for nor releases device loans.
+pub struct WriteCancellation(Attempt);
 
-impl<T> WriteCancellation<T> {
+impl WriteCancellation {
+    /// The winning decision is stable even after a new writer takes over.
     pub fn cancel(&self) -> WriteOutcome {
-        if let Some(head) = self.head.upgrade() {
-            let mut head = lock(&head);
-            if head.owns(&self.attempt) {
-                head.abort();
-            }
-        }
-        self.attempt.get().cloned().unwrap_or(WriteOutcome::Aborted)
+        self.0.get_or_init(|| WriteOutcome::Aborted).clone()
     }
 }
 
@@ -373,11 +365,8 @@ impl<T> WriteTicket<T> {
         WriteReceipt(self.attempt.clone())
     }
 
-    pub fn cancellation(&self) -> WriteCancellation<T> {
-        WriteCancellation {
-            head: Arc::downgrade(&self.handle.0),
-            attempt: self.attempt.clone(),
-        }
+    pub fn cancellation(&self) -> WriteCancellation {
+        WriteCancellation(self.attempt.clone())
     }
 
     /// Skip work for a cancelled or revoked attempt. Success is advisory,
@@ -393,7 +382,10 @@ impl<T> WriteTicket<T> {
 
     fn check_writer(&self, head: &Head<T>) -> Result<(), StateConflict> {
         let current = head.current()?;
-        if !head.owns(&self.attempt) {
+        if !head
+            .active_writer()
+            .is_some_and(|a| Arc::ptr_eq(a, &self.attempt))
+        {
             return Err(StateConflict::Cancelled);
         }
         self.base.version.check(&current.version)
@@ -441,10 +433,18 @@ impl<T> WriteTicket<T> {
         let retired = {
             let mut head = lock(&self.handle.0);
             self.check_writer(&head)?;
-            let previous = head.current.replace(committed.clone());
-            self.attempt
-                .get_or_init(|| WriteOutcome::Published(committed.version.clone()));
-            head.writer = None;
+            // Cancellation can win even after check_writer. Only the winning
+            // initializer may swap the pin. Publish the receipt after the swap
+            // and retire the displaced payload outside both locks.
+            let mut previous = None;
+            let outcome = self.attempt.get_or_init(|| {
+                previous = head.current.replace(committed.clone());
+                head.writer = None;
+                WriteOutcome::Published(committed.version.clone())
+            });
+            if matches!(outcome, WriteOutcome::Aborted) {
+                return Err(StateConflict::Cancelled);
+            }
             previous
         };
         drop(retired);
@@ -454,13 +454,7 @@ impl<T> WriteTicket<T> {
 
 impl<T> Drop for WriteTicket<T> {
     fn drop(&mut self) {
-        if self.attempt.get().is_some() {
-            return;
-        }
-        let mut head = lock(&self.handle.0);
-        if head.owns(&self.attempt) {
-            head.abort();
-        }
+        self.attempt.get_or_init(|| WriteOutcome::Aborted);
     }
 }
 

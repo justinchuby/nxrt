@@ -268,7 +268,10 @@ fn provider_failure_fences_disposable_state_and_unproven_completion_quarantines(
     let ticket = reserve(&head);
     let cancel = ticket.cancellation();
     let pending = submit(&plan, ticket, 14);
-    cancel.cancel();
+    assert_eq!(
+        std::thread::spawn(move || cancel.cancel()).join().unwrap(),
+        WriteOutcome::Aborted
+    );
     let error = pending.finish().err().expect("missing fence").to_string();
     assert!(
         error.contains("failed after writing disposable state")
