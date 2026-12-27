@@ -2,7 +2,7 @@
 //! qualified types and lineage, including any unselected descendants.
 use super::*;
 use nxrt_ir::state::NativeSchema;
-use nxrt_metadata::QualifiedOpaqueType;
+use nxrt_metadata::{QualifiedOpaqueType, SlotInitializer};
 
 pub(super) struct Boundary<'a> {
     graph: &'a Graph,
@@ -78,12 +78,20 @@ pub(super) fn check(
                     ))
                 })?;
                 let input = graph.port(&graph.inputs, &binding.input, &spec.value_type, &path)?;
-                if let Some(actual) = graph.schema.bundle_spec(input) {
-                    if spec.initializer == nxrt_metadata::SlotInitializer::Empty
+                let actual = graph.schema.bundle_spec(input);
+                if spec.initializer == SlotInitializer::Zero
+                    && !actual.is_some_and(|b| b.has_static_shapes())
+                {
+                    return Err(invalid(format_args!(
+                        "{path} needs a fixed-shape TensorBundle for zero initialization, use initializer required for an explicit value"
+                    )));
+                }
+                if let Some(actual) = actual {
+                    if spec.initializer == SlotInitializer::Empty
                         && graph.schema.empty_bundle_shape(input).is_none()
                     {
                         return Err(invalid(format_args!(
-                            "{path} needs a complete TensorBundle, use initializer required"
+                            "{path} needs a complete TensorBundle, use initializer required or zero for fixed shapes"
                         )));
                     }
                     let expected = bundle.get_or_insert(actual);
@@ -145,6 +153,11 @@ mod tests {
         state::{BundleField, BundleSpec},
     };
 
+    fn set_initializer(workflow: &mut WorkflowSpec, init: SlotInitializer) {
+        let group = workflow.slot_groups.get_mut("group").unwrap();
+        group.binding.slots.get_mut("memory").unwrap().initializer = init;
+    }
+
     fn reader(names: [&str; 2]) -> Result<Graph> {
         let mut g = GraphBuilder::new(Limits {
             max_nodes: 3,
@@ -179,7 +192,7 @@ mod tests {
 
     #[test]
     fn empty_append_slot_needs_concrete_non_history_axes() -> Result<()> {
-        let workflow: WorkflowSpec = serde_json::from_value(serde_json::json!({
+        let mut workflow: WorkflowSpec = serde_json::from_value(serde_json::json!({
             "components": {},
             "slot_groups": {"group": {"binding": {"slots": {"memory": {
                 "value_type": {"domain":"pkg.nxrt.state", "name":"TensorBundle"},
@@ -223,6 +236,14 @@ mod tests {
             let mut ports = boundary(&graph)?;
             ports.outputs.insert("next", graph.outputs()[0]);
             let bindings = BTreeMap::from([("step".into(), ports)]);
+            set_initializer(&mut workflow, SlotInitializer::Zero);
+            assert!(
+                check("main", &workflow, &bindings)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixed-shape")
+            );
+            set_initializer(&mut workflow, SlotInitializer::Empty);
             let result = check("main", &workflow, &bindings);
             if dynamic {
                 assert!(
@@ -239,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_slots_need_matching_field_order_and_a_seed() -> Result<()> {
+    fn shared_slots_need_matching_field_order_and_an_explicit_initializer() -> Result<()> {
         let mut workflow: WorkflowSpec = serde_json::from_value(serde_json::json!({
             "components": {},
             "slot_groups": {"group": {"binding": {"slots": {"memory": {
@@ -261,16 +282,10 @@ mod tests {
         );
         bindings.insert("b".into(), boundary(&a)?);
         check("main", &workflow, &bindings)?;
-        workflow
-            .slot_groups
-            .get_mut("group")
-            .unwrap()
-            .binding
-            .slots
-            .get_mut("memory")
-            .unwrap()
-            .initializer = nxrt_metadata::SlotInitializer::Empty;
+        set_initializer(&mut workflow, SlotInitializer::Empty);
         assert!(check("main", &workflow, &bindings).is_err());
+        set_initializer(&mut workflow, SlotInitializer::Zero);
+        check("main", &workflow, &bindings)?;
         Ok(())
     }
 }

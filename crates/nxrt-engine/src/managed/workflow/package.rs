@@ -285,7 +285,10 @@ impl ManagedWorkflow {
             for group in slots.groups().values() {
                 for (id, slot) in &group.binding.slots {
                     ensure!(
-                        slot.initializer == SlotInitializer::Empty,
+                        matches!(
+                            slot.initializer,
+                            SlotInitializer::Empty | SlotInitializer::Zero
+                        ),
                         "slot {id} requires external initialization, use ManagedWorkflow::start"
                     );
                 }

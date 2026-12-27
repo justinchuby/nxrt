@@ -654,6 +654,15 @@ fn required_initial_history_is_checked_before_the_first_turn() -> anyhow::Result
         [3., 4., 5., 7., 6.5, 9.]
     );
     assert_eq!(state.export_kv("right")?[1].to_vec_f32(), [5., 7., 6.5, 9.]);
+    doc["pipeline"]["workflow"]["slot_groups"]["history"]["binding"]["slots"]["left"]["initializer"] =
+        json!("zero");
+    save(&root, &doc)?;
+    refuses(
+        &root,
+        None,
+        options(Default::default())?,
+        "fixed-shape TensorBundle",
+    );
     Ok(())
 }
 

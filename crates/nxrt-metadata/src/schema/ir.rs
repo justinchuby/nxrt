@@ -1808,6 +1808,8 @@ pub struct QualifiedOpaqueType {
 pub enum SlotInitializer {
     /// Only when the graphs and provider can construct an empty value.
     Empty,
+    /// Initialize every field of a fixed-shape TensorBundle with zero bits.
+    Zero,
     /// The caller must supply a compatible immutable value at start.
     Required,
 }

@@ -96,8 +96,8 @@ the entire pattern of equalities. For example, [B,H] and [B,H] cannot be
 shared with [X,H] and [Y,H] even if X and Y happen to be equal today.
 
 [Mobius](MOBIUS_MODELING.md#authoring-a-fixed-bundle) checks declarations
-and cross-component slot compatibility. A shared bundle requires an
-explicit seed. `NativeStateGraph::new` retains the source and validated
+and cross-component slot compatibility. A shared bundle needs an explicit
+initialization policy. `NativeStateGraph::new` retains the source and validated
 plan. Calling `lower()` explicitly expands each opaque port in place into
 ordered tensor ports and returns their IDs keyed by source version.
 For named calls, pass the original graph to `InvocationSession`. It checks
@@ -124,11 +124,22 @@ A clone pins one immutable version. Explicit export returns new writable
 Host tensors, including a copy of the stream. The caller chooses which
 version to consume next.
 
-A managed workflow declares a fixed `TensorBundle` slot with `initializer: required`.
-Use `ManagedWorkflow::initial_fields` followed by `start`. A package creates a
-fresh owner per slot by default. Set `ManagedLoadOptions::owners` to the
-same owner used by a raw session for an explicit handoff. The engine entry
-point that requires empty initialization cannot start such a program.
+Choose the initialization policy per slot. Static shapes establish how
+much storage a field needs. Only the caller or workflow knows its initial value.
+
+| Workflow declaration | Bare graph equivalent | When to use it |
+| --- | --- | --- |
+| `initializer: zero` | `session.shared_state_input("prior")?.zeroed_fields(&allocator)?` | Every field has a static shape and the model specifies all-zero bits, such as an initial Scan carry. |
+| `initializer: required` | `session.initial_fields("prior", fields)?` | A caller supplies a full snapshot, learned initial state, runtime dimensions or an explicit RNG seed. |
+| `initializer: empty` | `session.empty("prior")?` | All consumers prove an empty history with known remaining dimensions. |
+
+Each `start(&[])` creates fresh automatic values using the workflow's
+allocator for zeroed fields. Only `required` slots accept overrides via
+`ManagedWorkflow::initial_fields` and `start`. Automatic engine startup
+rejects those slots. A package creates a fresh owner per slot by default.
+Set `ManagedLoadOptions::owners` to the same owner used by a raw session
+for an explicit handoff to a required slot.
+
 A single slot trajectory can include calls to KV and fixed-state graphs.
 For an earlier cut, retain each overwritten fixed value. A row prefix
 cannot restore it. A snapshot limit failure aborts the entire attempt.

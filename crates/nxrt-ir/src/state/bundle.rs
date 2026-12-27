@@ -32,6 +32,13 @@ pub struct BundleSpec {
 }
 
 impl BundleSpec {
+    /// Whether every field can be sized without any runtime dimension bindings.
+    pub fn has_static_shapes(&self) -> bool {
+        self.fields
+            .iter()
+            .all(|field| crate::is_fully_static(&field.shape))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.schema.is_empty() || self.fields.is_empty() {
             return Err("TensorBundle needs a nonempty schema name and at least one field".into());

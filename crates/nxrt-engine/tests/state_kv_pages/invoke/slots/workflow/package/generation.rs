@@ -4,7 +4,7 @@ use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, GenerateOptions};
 
 use super::workflow_package::fixture;
 
-fn open(root: &Path) -> anyhow::Result<Engine> {
+pub(super) fn open(root: &Path) -> anyhow::Result<Engine> {
     let config = EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
         ..Default::default()

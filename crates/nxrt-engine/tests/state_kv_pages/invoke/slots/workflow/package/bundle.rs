@@ -226,13 +226,8 @@ fn mixed_trajectory_retains_fixed_versions_at_whole_calls() -> anyhow::Result<()
     Ok(())
 }
 
-#[test]
-fn moved_bundle_package_requires_a_seed_and_replays_the_selected_version() -> anyhow::Result<()> {
-    let source_dir = tempfile::tempdir()?;
-    let clean = tempfile::tempdir()?;
-    let bytes = source("example.step.v1")?;
-    fs::write(source_dir.path().join("step.onnx"), &bytes)?;
-    let doc: serde_json::Value = serde_yaml::from_str(
+fn bundle_document() -> anyhow::Result<serde_json::Value> {
+    Ok(serde_yaml::from_str(
         r#"
 schema_version: v2
 pipeline:
@@ -257,7 +252,106 @@ pipeline:
       - {kind: invoke, component: step, inputs: {x: x}, outputs: {score: result}}
       - {kind: emit, value: result, output: total, mode: replace}
 "#,
+    )?)
+}
+
+#[test]
+fn moved_scan_package_starts_from_declared_zeros_and_forks_after_a_chunk() -> anyhow::Result<()> {
+    use nxrt_mobius::builder::ScanAxis::Forward;
+    let limits = Limits {
+        max_nodes: 64,
+        max_inline_bytes: 4096,
+    };
+    let mut body = GraphBuilder::new(limits);
+    let h = body.input("h", DataType::Float32, vec![1.into()])?;
+    let frame = body.input("frame", DataType::Float32, vec![1.into()])?;
+    let sum = body.ops().add(&h, &frame)?;
+    body.output("updated", &sum)?;
+
+    let mut g = GraphBuilder::new(limits);
+    let carry = g.bundle_input(
+        "prior",
+        BundleSpec {
+            schema: "example.scan.v1".into(),
+            fields: vec![BundleField {
+                name: "sum".into(),
+                dtype: DataType::Float32,
+                shape: vec![1.into()],
+            }],
+        },
     )?;
+    let x = g.input("x", DataType::Float32, vec![3.into(), 1.into()])?;
+    let mut op = g.ops();
+    let old = carry.read(&mut op)?;
+    let scan = op.tensor_scan(&[&old[0]], &[(&x, Forward(0))], &[], body)?;
+    let total = &scan.carried[0];
+    let next = carry.replace(&mut op, &[("sum", total)])?;
+    g.output("score", total)?;
+    g.bundle_output("next", &next)?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+
+    let source_dir = tempfile::tempdir()?;
+    let clean = tempfile::tempdir()?;
+    fs::write(source_dir.path().join("step.onnx"), &bytes)?;
+    let mut doc = bundle_document()?;
+    let workflow = &mut doc["pipeline"]["workflow"];
+    workflow["inputs"]["x"]["contract"]["shape"] = json!([3, 1]);
+    workflow["slot_groups"]["history"]["binding"]["slots"]["carry"]["initializer"] = json!("zero");
+    save(source_dir.path(), &doc)?;
+    let zip = clean.path().join("scan.nxrtpackage");
+    pack(source_dir.path(), &zip)?;
+    source_dir.close()?;
+
+    let owner = BundleOwner::new();
+    let mut opts = options(Default::default())?;
+    opts.owners.insert("carry".into(), owner.clone().into());
+    let mut program = ManagedWorkflow::open_package(&zip, None, opts)?;
+    let seed = || -> anyhow::Result<_> { Ok(vec![("sum", Tensor::from_f32(&[1], &[7.])?)]) };
+    assert!(program.initial_fields("carry", seed()?).is_err());
+    let raw = open(&bytes, &owner)?;
+    let supplied = raw.initial_fields("prior", seed()?)?;
+    assert!(program.start(&[("carry", supplied)]).is_err());
+    let mut state = program.start(&[])?;
+    let feeds = |values: [f32; 3]| -> anyhow::Result<nxrt_engine::PipelineTensors> {
+        Ok([("x".into(), Value::from_slice_f32(&values, &[3, 1])?)]
+            .into_iter()
+            .collect())
+    };
+    let out = program.run_tensors(&mut state, feeds([1., 2., 3.])?)?;
+    assert_eq!(out["total"].to_vec_f32()?, [6.]);
+    let mut branch = program.fork(&state)?;
+    program.run_tensors(&mut state, feeds([2., 2., 2.])?)?;
+    program.run_tensors(&mut branch, feeds([-1., 0., -2.])?)?;
+    assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [12.]);
+    assert_eq!(branch.export_fields("carry")?[0].1.to_vec_f32(), [3.]);
+    assert_eq!(
+        program.start(&[])?.export_fields("carry")?[0]
+            .1
+            .to_vec_f32(),
+        [0.]
+    );
+
+    let mut engine = generation::open(&zip)?;
+    for (id, expected) in [("a", 6.), ("a", 12.), ("b", 6.)] {
+        let turn =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_session_id(id)
+                .with_input("x", Value::from_slice_f32(&[1., 2., 3.], &[3, 1])?);
+        assert_eq!(
+            engine.run_pipeline(turn)?["total"].to_vec_f32()?,
+            [expected]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn moved_bundle_package_requires_a_seed_and_replays_the_selected_version() -> anyhow::Result<()> {
+    let source_dir = tempfile::tempdir()?;
+    let clean = tempfile::tempdir()?;
+    let bytes = source("example.step.v1")?;
+    fs::write(source_dir.path().join("step.onnx"), &bytes)?;
+    let doc = bundle_document()?;
     save(source_dir.path(), &doc)?;
     let zip = clean.path().join("step.nxrtpackage");
     pack(source_dir.path(), &zip)?;
@@ -286,6 +380,10 @@ pipeline:
 
     let owner = BundleOwner::new();
     let mut raw = open(&bytes, &owner)?;
+    let zero = raw
+        .shared_state_input("prior")?
+        .zeroed_fields(&HostTensorAllocator::standalone())?;
+    verify(zero.export_fields()?, 0., 0., 0);
     let seed = raw.initial_fields("prior", seed()?)?;
     let x = Tensor::from_f32(&[1], &[3.])?;
     let out = raw.invoke(&[("x", &x)], &[("prior", &seed)])?;
