@@ -17,6 +17,64 @@ impl Bundle {
     }
 }
 
+// A transfer can outlive its submitting handle. Only the queue retains
+// implementation objects. The oracle tracks logical and storage changes
+// independently, without reading either identity from the coordinator.
+struct Transfer {
+    destination: StateHandle<Bundle>,
+    source: VersionPin<Bundle>,
+    owner: usize,
+    epoch: u64,
+    migration: usize,
+    copy: Bundle,
+}
+
+#[derive(Default)]
+struct Fences {
+    pending: Vec<Transfer>,
+    installed: usize,
+    stale: usize,
+    replaced: usize,
+}
+
+impl Fences {
+    fn signal(&mut self, index: usize, expected: &[(u64, Bundle)], migrations: &mut [usize]) {
+        let Transfer {
+            destination,
+            source,
+            owner,
+            epoch,
+            migration,
+            copy,
+        } = self.pending.swap_remove(index);
+        let (current, data) = &expected[owner];
+        assert_eq!(source.get(), &copy);
+        let before = destination.pin().unwrap();
+        let result = destination.install_replica(&source, copy);
+        if epoch != *current {
+            assert_eq!(
+                result,
+                Err(StateConflict::Stale {
+                    expected: epoch,
+                    actual: *current
+                })
+            );
+            self.stale += 1;
+        } else if migration != migrations[owner] {
+            assert_eq!(result, Err(StateConflict::Replaced));
+            self.replaced += 1;
+        } else {
+            assert_eq!(result, Ok(()));
+            migrations[owner] += 1;
+            self.installed += 1;
+        }
+        let after = destination.pin().unwrap();
+        assert_eq!(after.version(), before.version());
+        assert_eq!(after.get(), data);
+        assert_eq!(std::ptr::eq(before.get(), after.get()), result.is_err());
+    }
+}
+
 // The oracle owns full independent copies, never implementation pins or IDs.
 #[test]
 fn mixed_histories_match_deep_copies() {
@@ -28,8 +86,11 @@ fn mixed_histories_match_deep_copies() {
     let mut handles = vec![StateHandle::new(Bundle::default())];
     let mut expected = vec![(0u64, Bundle::default())];
     let mut aliases = vec![0];
+    let mut migrations = vec![0];
+    let mut fences = Fences::default();
     let mut snapshots = Vec::new();
     let mut hits = [0; 9];
+    let mut rollbacks = 0;
     for _ in 0..4096 {
         let slot = next() as usize % handles.len();
         let id = aliases[slot];
@@ -45,6 +106,7 @@ fn mixed_histories_match_deep_copies() {
             1 if handles.len() < 20 => {
                 aliases.push(expected.len());
                 expected.push((0, expected[id].1.clone()));
+                migrations.push(0);
                 handles.push(base.fork());
             }
             2 if handles.len() > 1 => {
@@ -58,10 +120,13 @@ fn mixed_histories_match_deep_copies() {
                 }
             }
             4 if !snapshots.is_empty() => {
-                let (owner, old, (_, copy)) = &snapshots[next() as usize % snapshots.len()];
+                let (owner, old, (epoch, copy)) = &snapshots[next() as usize % snapshots.len()];
                 let result = h.reserve(base.version()).unwrap().restore(old);
                 if id == *owner {
                     result.unwrap();
+                    if *epoch < expected[id].0 {
+                        rollbacks += 1;
+                    }
                     expected[id].0 += 1;
                     expected[id].1 = copy.clone();
                 } else {
@@ -75,8 +140,18 @@ fn mixed_histories_match_deep_copies() {
                 expected[id].1 = Bundle::default();
             }
             6 => {
-                h.install_replica(&base, base.get().clone()).unwrap();
-                assert!(!std::ptr::eq(base.get(), h.pin().unwrap().get()));
+                // Two independent readers start from one backing. A commit
+                // invalidates both. Otherwise only one copy can be installed.
+                for _ in 0..2 {
+                    fences.pending.push(Transfer {
+                        destination: h.clone(),
+                        source: base.clone(),
+                        owner: id,
+                        epoch: expected[id].0,
+                        migration: migrations[id],
+                        copy: expected[id].1.clone(),
+                    });
+                }
             }
             7 => {
                 let write = h.reserve(base.version()).unwrap();
@@ -102,6 +177,10 @@ fn mixed_histories_match_deep_copies() {
                 ));
             }
         }
+        let queued = fences.pending.len();
+        if queued > 12 || (queued > 0 && next() % 4 == 0) {
+            fences.signal(next() as usize % queued, &expected, &mut migrations);
+        }
         for (handle, &owner) in handles.iter().zip(&aliases) {
             let actual = handle.pin().unwrap();
             assert_eq!(actual.version().epoch(), expected[owner].0);
@@ -112,7 +191,19 @@ fn mixed_histories_match_deep_copies() {
             assert_eq!(pin.get(), snapshot);
         }
     }
+    while !fences.pending.is_empty() {
+        fences.signal(0, &expected, &mut migrations);
+    }
     assert!(hits.into_iter().all(|n| n > 300));
+    assert!(
+        rollbacks > 0,
+        "must restore an older snapshot on its own lineage"
+    );
+    assert_eq!(
+        fences.installed + fences.stale + fences.replaced,
+        hits[6] * 2
+    );
+    assert!(fences.installed > 0 && fences.stale > 0 && fences.replaced > 0);
 }
 
 #[test]
