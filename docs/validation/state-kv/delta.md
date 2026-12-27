@@ -120,3 +120,46 @@ Once that retry commits, a repeat at the old version fails before admission.
 The edit still supplies 32,768 IDs. Evaluated rows exclude the graph's
 read of past K and construction of dense present tensors. No claim about
 elapsed time or transfer savings follows from these row counts.
+
+## Extending a saved recurrent prefix
+
+A caller can set `semantic_prefix_len` to request a checkpoint before the
+last prompt row. When the current cursor cannot serve an edit, Native looks
+for the longest compatible complete checkpoint up to that boundary. It
+validates the key length, model and conditioning identities, physical owner
+and snapshot before restoring. A checkpoint past the requested boundary
+cannot be truncated. The normal policy, cold-start and hidden-state guards
+still apply. The Host reservation includes the full key even if its token
+spans are currently shared in the index.
+
+For a seven-row prompt, the [Native CPU regression](../../../crates/nxrt-engine/src/engine/runtime/tests/native_delta.rs)
+first saves three rows. It cancels a capture at five rows before commit and
+then retries. Only the original three rows may be reused.
+
+```text
+row                1 2 3 | 4 5 | 6 7
+saved checkpoint   A B C |
+edited prompt      A B C | X E | F G
+work               reuse | gap | remaining prompt
+progress               3     5     7
+```
+
+The retry reports three cached and four evaluated rows. A later edit can
+extend the five-row checkpoint to six or request an earlier boundary at
+four. The test checks each progress update and compares tokens with fresh
+whole-prompt execution. Packed state must match exactly. The small fixture's
+FP32 state allows an absolute difference of `f32::EPSILON` across different
+forward shapes. With identical forward shapes, all Host state bytes must
+match a fresh segmented run.
+
+The [index test](../../../crates/nxrt-kv/src/prefix_cache.rs) uses 32,768
+IDs and 100 divergent edits on a 512 KiB thread stack. It checks that a
+single unbranched key occupies one edge, evicted branches release their
+labels, and arena slots are reused. The separate dense case drops 2,048
+nested checkpoints. These checks cover structure and ownership. They do
+not measure RSS or latency.
+
+```sh
+bazelisk test //:nxrt-kv-test //:nxrt-engine-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=radix
+```
