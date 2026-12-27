@@ -11,6 +11,8 @@ pub use external_masks::{
     ExternalMaskFrame, ExternalMaskFrameInitializer, ExternalMaskPrediction,
     InitializedExternalMaskBatch,
 };
+mod memory;
+pub use memory::{EncodedFrameMemory, FrameMemoryEncoder};
 mod propagation;
 pub use propagation::{FrameHistory, FramePropagation, FramePropagationInput, PropagatedFrame};
 
@@ -333,9 +335,12 @@ mod tests {
         let features = op.cast(&positions, DataType::BFloat16).unwrap();
         memory.output("memory_features", &features).unwrap();
         memory.output("memory_positions", &positions).unwrap();
+        let memory = memory.finish().unwrap();
+        let mut propagation_encoder =
+            FrameMemoryEncoder::new(tensor_session(memory.clone())).unwrap();
         let mut initializer = ExternalMaskFrameInitializer::new(
             tensor_session(prediction.finish().unwrap()),
-            tensor_session(memory.finish().unwrap()),
+            tensor_session(memory),
         )
         .unwrap();
         let mut bank = bank_fixture();
@@ -397,15 +402,14 @@ mod tests {
 
         let prior = committed.version;
         let raw_rows = Tensor::from_f32(&[1; 3], &[10.]).unwrap();
-        let features = Tensor::zeros(DataType::BFloat16, vec![1; 3]).unwrap();
-        let positions = Tensor::from_f32(&[1; 3], &[29.]).unwrap();
+        let planned_logits = Tensor::from_f32(&[1; 4], &[6.]).unwrap();
+        let planned_score = Tensor::from_f32(&[1, 1], &[-10.]).unwrap();
         let pointer = Tensor::from_f32(&[1; 2], &[13.]).unwrap();
-        let propagated = [FrameBankEntry {
-            slot: 1,
-            features: &features,
-            positions: &positions,
-            pointer: &pointer,
-        }];
+        let memory = propagation_encoder
+            .encode(&raw_rows, &planned_logits, &planned_score)
+            .unwrap();
+        let propagated = [memory.entry(1, &pointer)];
+        assert_eq!(bank.pin().unwrap().version(), prior.version());
         let conflict = initializer
             .commit_batch(
                 &mut bank,
@@ -439,7 +443,7 @@ mod tests {
         let rows = bank
             .read(&mixed.version, &[0, 1], &[0, 0], &[0, 1])
             .unwrap();
-        assert_eq!(rows.positions.to_vec_f32(), [19., 29.]);
+        assert_eq!(rows.positions.to_vec_f32(), [19., 6.]);
         assert_eq!(rows.pointers.to_vec_f32(), [3., 13.]);
     }
 }
