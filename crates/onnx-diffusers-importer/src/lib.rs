@@ -198,3 +198,4 @@ mod audio;
 pub use audio::ace::import_ace_step;
 pub use audio::adaptive::StableAudio3;
 pub use audio::import_stable_audio;
+pub use audio::longcat::import_longcat_audio;

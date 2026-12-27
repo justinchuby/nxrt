@@ -140,7 +140,7 @@ fn stable_audio_reuses_one_package_for_two_lengths() -> Result<()> {
 
 fn weight_values(name: &str, n: usize) -> Vec<f32> {
     let mut v = values(n);
-    if name.starts_with("transformer_blocks.1.") {
+    if name.starts_with("transformer_blocks.1.") || name.starts_with("blocks.1.") {
         for f in &mut v {
             *f *= -0.75;
         }
@@ -371,3 +371,4 @@ fn adaptive_audio_rejects_inconsistent_projections() -> Result<()> {
     Ok(())
 }
 mod ace;
+mod longcat;

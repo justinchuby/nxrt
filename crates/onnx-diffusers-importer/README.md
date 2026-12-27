@@ -302,3 +302,16 @@ Supply `encoder_hidden_states` [batch, tokens, encoder width] and vectors
 `timestep` and `timestep_r`. The latter may equal the current timestep.
 The graph uses the configured per-layer attention schedule. Condition
 encoding, guidance, sampling and waveform decoding remain external.
+
+### LongCat Audio DiT
+
+Call `import_longcat_audio` on a transformer directory and use
+`into_transformer()` for a Native velocity prediction. This profile supports
+biased self and cross attention with global or local adaptive normalization.
+Pass FP32 `sample` [batch, frames, latent_dim], `encoder_hidden_states`
+[batch, tokens, dit_text_dim] and `timestep` [batch]. Supply binary FP32
+`attention_mask` [batch, frames] and `encoder_attention_mask` [batch, tokens]
+with one for valid positions. For `use_latent_condition`, also provide
+`latent_cond` with the sample shape. Output `velocity` has the sample shape
+and zeros at padded frames. Text encoding, integration and audio decoding
+remain external.
