@@ -40,7 +40,10 @@ pub use positions::{
     ImportedOvis25PositionTaps, ImportedOvis25Positions, Ovis25PositionInputs, Ovis25PositionTaps,
     import_ovis25_position_taps_checkpoint, import_ovis25_positions_checkpoint,
 };
-pub use preprocessing::import_ovis25_transformers_image_program;
+pub use preprocessing::{
+    ImportedOvis25VideoPreprocessing, import_ovis25_transformers_image_program,
+    import_ovis25_transformers_video_preprocessing,
+};
 pub use standalone::{
     ImportedOvis25StandaloneVision, Ovis25StandaloneVisionInputs,
     import_ovis25_standalone_vision_checkpoint, import_ovis25_transformers_vision_checkpoint,

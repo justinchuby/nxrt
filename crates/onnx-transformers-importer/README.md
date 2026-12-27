@@ -1308,6 +1308,16 @@ using the `pixels` and `grid_dimensions` outputs. Pass those patch rows
 and grids to the vision import's `prepare_inputs`; the patch count divided
 by `merge_size²` is the number of image placeholders for each image.
 
+`import_ovis25_transformers_video_preprocessing` reads the published
+single-frame temporal-patch video profile. Pass its frame count to
+`FfmpegVideoDecoder::decode_uniform_frame_count` and run its spatial program
+with `ImagePreprocessor::preprocess_sampled_video_frames`. The published 2B
+profile selects eight frames and applies its pixel budget separately to each.
+The resulting `pixel_values_videos` are in frame order; combine equal
+`frame_grid_thw` rows `[1, H, W]` into one clip grid `[frames, H, W]` for
+the vision input planner. This path does not stack multiple frames into one
+temporal patch.
+
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from
 `prepare_inputs` alongside checkpoint-dtype `patch_hidden_states`. It uses
