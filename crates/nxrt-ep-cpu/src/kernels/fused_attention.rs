@@ -42,7 +42,24 @@ use super::decoded_projection::ProjectionScratch;
 use super::matmul::{matmul_dense_into, operation::OperationPlan};
 use super::softmax::{MaskPlan, scale_mask_softmax_rows};
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
+use crate::strided::BroadcastLayout;
 use nxrt_ep_ops::arithmetic::broadcast_effective_strides;
+
+/// The fused Add must broadcast into QK without growing it. Check logical
+/// extents first so a repeated, incompatible axis cannot become a singleton.
+fn compact_bias<'a>(
+    layout: &'a mut BroadcastLayout,
+    bias: TensorView<'a>,
+    scores: &[usize],
+) -> Result<TensorView<'a>> {
+    if !nxrt_ir::gemm::bias_broadcasts(bias.shape, scores, |&n| Some(n)) {
+        return Err(EpError::KernelFailed(format!(
+            "FusedAttention: additive mask {:?} must broadcast into scores {scores:?} without expanding scores",
+            bias.shape
+        )));
+    }
+    layout.compact(bias)
+}
 
 /// f32 SDPA kernel carrying the folded `scale` and the `k_transposed` flag.
 pub struct FusedAttentionKernel {
@@ -415,8 +432,10 @@ impl FusedAttentionKernel {
         // Normalize the admitted score region in place. It remains live and
         // disjoint from both final result and phase until PV has finished.
         if has_mask {
-            let mask = to_dense_f32_widen("FusedAttention", &inputs[3])?;
-            let eff = broadcast_effective_strides(inputs[3].shape, scores_shape)?;
+            let mut layout = BroadcastLayout::default();
+            let bias = compact_bias(&mut layout, inputs[3], scores_shape)?;
+            let mask = to_dense_f32_widen("FusedAttention", &bias)?;
+            let eff = broadcast_effective_strides(bias.shape, scores_shape)?;
             scale_mask_softmax_rows(
                 probs,
                 outer,
@@ -578,6 +597,60 @@ mod tests {
         .execute_prepared(&[qv.view(), kv.view(), vv.view()], &mut [out.view_mut()])
         .unwrap();
         approx(&out.to_f32(), &want, 1e-6);
+    }
+
+    #[test]
+    fn expanded_bias_borrows_one_key_row_and_validates_logical_axes() {
+        let row = Owned::f32(&[32769], &vec![1.; 32769]);
+        let mut view = row.view().with_byte_offset(4);
+        view.shape = &[2, 8, 128, 32768];
+        view.strides = &[0, 0, 0, 1];
+        let mut layout = BroadcastLayout::default();
+        for bad in [&[2, 8, 127, 32768][..], &[8, 128, 32768]] {
+            assert!(matches!(compact_bias(&mut layout, view, bad),
+                Err(EpError::KernelFailed(msg)) if msg.contains("must broadcast into scores")));
+        }
+        let bias = compact_bias(&mut layout, view, view.shape).unwrap();
+        let data = to_dense_f32_widen("FusedAttention", &bias).unwrap();
+        assert_eq!(data.as_ptr(), view.data_ptr::<f32>());
+        assert_eq!(data.len(), 32768);
+        assert_eq!(
+            broadcast_effective_strides(bias.shape, view.shape).unwrap(),
+            [0, 0, 0, 1]
+        );
+    }
+
+    #[test]
+    fn expanded_strided_half_bias_widens_only_stored_keys_and_matches_dense() {
+        let q = Owned::f32(&[2, 1, 2, 2, 1], &[1.; 8]);
+        let k = Owned::f32(&[1, 3], &[0.; 3]);
+        let v = Owned::f32(&[3, 1], &[2., 5., 8.]);
+        let row = Owned::f16(&[6], &[0., 9., -100., 9., -100., 9.]);
+        let mut view = row.view();
+        view.shape = &[2, 1, 2, 2, 3];
+        view.strides = &[0, 0, 0, 0, 2];
+        let mut layout = BroadcastLayout::default();
+        let bias = compact_bias(&mut layout, view, view.shape).unwrap();
+        assert_eq!(
+            &*to_dense_f32_widen("FusedAttention", &bias).unwrap(),
+            &[0., -100., -100.]
+        );
+        let kernel = FusedAttentionKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
+            scale: 1.,
+            k_transposed: true,
+        };
+        let run = |mask| {
+            let mut out = Owned::zeros_f32(&[2, 1, 2, 2, 1]);
+            kernel
+                .execute_prepared(&[q.view(), k.view(), v.view(), mask], &mut [out.view_mut()])
+                .unwrap();
+            out.to_f32()
+        };
+        let dense = Owned::f32(view.shape, &[0., -100., -100.].repeat(8));
+        let got = run(view);
+        assert_eq!(got, run(dense.view()));
+        approx(&got, &[2.; 8], 1e-6);
     }
 
     #[test]

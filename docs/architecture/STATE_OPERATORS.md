@@ -2183,6 +2183,13 @@ storage. With a contiguous source row, the CPU reader borrows those 32 KiB
 directly. This counts mask storage alone. A consumer requiring dense input
 or an independently bound output still needs a copy.
 
+CPU `FusedAttention` also collapses repeated axes before reading an
+additive bias. Its fused `Add` follows ordinary broadcasting, so a singleton
+key covers every key. For the same grid, a contiguous FP32 bias row
+requires 128 KiB of borrowed storage. Widening a strided FP16 row produces
+32,768 FP32 values instead of 67,108,864. This does not reduce the fused
+kernel's separate score workspace.
+
 #### Chunk membership
 
 For chunk size C, a causal query at chronological position p sees keys
