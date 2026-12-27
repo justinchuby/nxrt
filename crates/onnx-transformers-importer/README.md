@@ -1850,7 +1850,9 @@ Callers own preprocessing, tokenization, token selection, and transcript parsing
 
 `import_gemma4_vision_checkpoint` imports a standalone `Gemma4VisionModel`
 with biasless projections and Float32 or BFloat16 weights. When configured,
-original scalar bounds clamp activations before and after each projection. Pass
+original scalar bounds clamp activations before and after each projection.
+Both `axial` and the older Gemma 4 vision `default` label select the same
+axial RoPE. Pass
 processor-patchified Float32 RGB values in `[0, 1]` as `pixel_values`, and
 Int64 XY pairs as `pixel_position_ids` (`[-1, -1]` pads). Validate inputs
 against separate attention and pooling budgets before running. The packed
