@@ -106,16 +106,7 @@ impl SpatialTransformer {
             }
             y = projected;
         }
-        let shape = op.shape(&y)?;
-        let mut rows = op.reshape_to(
-            &y,
-            &[
-                0,
-                i64::try_from(channels).map_err(|_| invalid("raster channels exceed Int64"))?,
-                -1,
-            ],
-        )?;
-        rows = op.transpose(&rows, &[0, 2, 1])?;
+        let (mut rows, shape) = raster_rows(op, &y, channels)?;
         if let RasterProjection::Affine(pair) = &self.projections {
             if pair
                 .iter()
@@ -133,8 +124,7 @@ impl SpatialTransformer {
         if let RasterProjection::Affine(pair) = &self.projections {
             rows = pair[1].forward(op, rows)?;
         }
-        let raster = op.transpose(&rows, &[0, 2, 1])?;
-        let mut update = op.reshape(&raster, &shape)?;
+        let mut update = restore_raster(op, &rows, &shape)?;
         if let RasterProjection::Pointwise(pair) = &self.projections {
             let (projected, width) = ctx.conv(op, &pair[1], &update, channels, 1)?;
             if width != channels {
@@ -146,4 +136,26 @@ impl SpatialTransformer {
         }
         op.add(x, &update)
     }
+}
+
+pub(super) fn raster_rows(
+    op: &mut OpBuilder<'_>,
+    y: &Value,
+    channels: usize,
+) -> Result<(Value, Value)> {
+    let shape = op.shape(y)?;
+    let mut rows = op.reshape_to(
+        y,
+        &[
+            0,
+            i64::try_from(channels).map_err(|_| invalid("raster channels exceed Int64"))?,
+            -1,
+        ],
+    )?;
+    rows = op.transpose(&rows, &[0, 2, 1])?;
+    Ok((rows, shape))
+}
+pub(super) fn restore_raster(op: &mut OpBuilder<'_>, rows: &Value, shape: &Value) -> Result<Value> {
+    let raster = op.transpose(rows, &[0, 2, 1])?;
+    op.reshape(&raster, shape)
 }

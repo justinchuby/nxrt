@@ -324,6 +324,9 @@ impl WorkflowRuntime {
         );
         drop(pinned_inputs);
         body_result?;
+        // Only destinations still needed as sources require delayed publication.
+        // Independent carries keep the direct move path with no heap allocation.
+        let mut pending = Vec::new();
         for ((carry, flags), saved_meta) in
             carried.iter().zip(&loop_analysis.carries).zip(prior_meta)
         {
@@ -410,21 +413,29 @@ impl WorkflowRuntime {
                     )
                 })?
             };
-            if active_rows.iter().all(|active| !*active) {
-                // An inactive lane retains the actual old row even when a
-                // runtime service supplies the backing of the new value.
-                telemetry.execution.alias(&carry.body_input, &carry.next);
+            let observation = if active_rows.iter().all(|active| !*active) {
+                telemetry.execution.observation(&carry.body_input)
             } else if all_active || flags.has_service_group {
-                telemetry.execution.alias(&carry.body_output, &carry.next);
+                telemetry.execution.observation(&carry.body_output)
             } else {
-                // Merging old/new rows cannot be represented by one scalar
-                // history receipt. Do not choose a row or map iteration order.
-                telemetry.execution.invalidate([carry.next.as_str()]);
+                // Merged rows have no single history receipt.
+                Default::default()
+            };
+            if flags.defer_publication {
+                pending.push((&carry.next, next_value, observation));
+            } else {
+                telemetry
+                    .execution
+                    .publish_observation(&carry.next, observation);
+                upsert_tensor_value(values, &carry.next, next_value);
             }
-            upsert_tensor_value(values, &carry.next, next_value);
             if final_state_refs.get(&carry.cell).map(String::as_str) != Some(carry.next.as_str()) {
                 final_state_refs.insert(carry.cell.clone(), carry.next.clone());
             }
+        }
+        for (name, value, observation) in pending {
+            telemetry.execution.publish_observation(name, observation);
+            upsert_tensor_value(values, name, value);
         }
         Ok(true)
     }

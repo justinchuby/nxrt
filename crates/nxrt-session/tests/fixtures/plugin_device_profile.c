@@ -1040,9 +1040,30 @@ int32_t nxrt_get_semantic_state_api(uint32_t version, const struct SemanticApi *
     return 0;
 }
 
+static bool explicit_context;
+static size_t context_creations;
+static OrtStatus *validate_context(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
+                                   size_t count, const char *info, OrtCompiledModelCompatibility *result) {
+    if (context_creations || count != 1 || devices[0] != advertised ||
+        api->HardwareDevice_Type(devices[0]) != OrtHardwareDeviceType_GPU ||
+        api->HardwareDevice_VendorId(devices[0]) != 42 ||
+        api->HardwareDevice_DeviceId(devices[0]) != 7)
+        return api->CreateStatus(ORT_FAIL, "validate before CreateEp with the registered GPU");
+    if (!strcmp(info, "callback-error"))
+        return api->CreateStatus(ORT_FAIL, "injected validation failure");
+    if (!strcmp(info, "future-result"))
+        *result = (OrtCompiledModelCompatibility)99;
+    else if (!strcmp(info, "defer"))
+        *result = OrtCompiledModelCompatibility_EP_NOT_APPLICABLE;
+    else
+        *result = !strcmp(info, " gpu:7 ") ? OrtCompiledModelCompatibility_EP_SUPPORTED_OPTIMAL
+                                           : OrtCompiledModelCompatibility_EP_UNSUPPORTED;
+    return NULL;
+}
+
 static OrtStatus *discover(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                            size_t count, OrtEpDevice **out, size_t capacity, size_t *written) {
-    if (!capacity || (count && (mode != 20 || count != 1)))
+    if (!capacity || (count && ((mode != 20 && !explicit_context) || count != 1)))
         return api->CreateStatus(ORT_FAIL, "fixture expected room to enumerate a device");
     const OrtEpApi *ep_api = api->GetEpApi();
     OrtStatus *status;
@@ -1083,6 +1104,7 @@ static OrtStatus *unexpected_default_memory_device(const OrtEp *ep, const OrtMem
 static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                             const OrtKeyValuePairs *const *metadata, size_t count,
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
+    if (factory->ValidateCompiledModelCompatibilityInfo) ++context_creations;
     int staged = 0;
     CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.staged_device_partitions", &staged));
     if (offer_reordered_owned_remainder || offer_retained_neg_identity)
@@ -1322,6 +1344,13 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strncmp(name, "growth-", 7) ? 21 :
            name && !strcmp(name, "staged-pair") ? 22 :
            (pair_feed || pair_decline || (name && !strcmp(name, "feedback-pair"))) ? 18 : 0;
+    if (name && !strncmp(name, "validate-", 9)) {
+        mode = !strcmp(name, "validate-pair") ? 18 : 1;
+        explicit_context = !strcmp(name, "validate-explicit");
+        factory.ort_version_supported = !strcmp(name, "validate-future-abi")
+                                          ? ORT_API_VERSION + 1 : ORT_API_VERSION;
+        factory.ValidateCompiledModelCompatibilityInfo = validate_context;
+    }
     if (mode == 17) require_scope = !strcmp(name, "host-scoped-add");
     if (mode == 14 || mode == 15) {
         batch_compiles = batch_releases = live_batch_infos = invalid_batch_release = 0;
