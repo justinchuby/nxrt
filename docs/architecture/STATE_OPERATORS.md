@@ -1487,6 +1487,40 @@ outputs. The callback may race cancellation, so defer external effects
 until a successful receipt. Use explicit RNG feedback where rollback is
 required. Binding refuses implicit node state and incomplete inventories.
 
+An application can lend a fixed-width Host frame to the same execution
+and publication path. It may overwrite or return the source buffer as soon
+as staging returns, even if it has yet to decide whether to commit.
+
+```rust,ignore
+let ticket = head.reserve(&head.version()?)?;
+let candidate = {
+    let view = HostTensorRef::new(dtype, &shape, &frame_bytes)?;
+    feedback.stage_scoped_host_inputs(ticket.base().get(), &[("frame", view)])?
+};
+drop(frame_bytes);
+if accept(&candidate.outputs) {
+    let committed = ticket.publish_pinned(candidate.state)?;
+    deliver(committed, candidate.outputs);
+}
+```
+
+Use `run_scoped_host_inputs` for immediate publication or
+`run_scoped_host_inputs_with_decision` to inspect all validated results
+before committing. `FeedbackGrowth::stage_scoped_host_inputs` accepts the
+first frame at a new capacity under the same destination budget.
+`StateSession::run_scoped_host_inputs` also supports bare guarded KV calls.
+Every mode rechecks data-dependent masks and write addresses.
+
+These APIs follow the executor's synchronous Host loan contract. An
+aligned read-only input can bypass staging. A misaligned buffer or an input
+returned directly as a graph output requires independent storage. No
+external pointer enters a retained signature or candidate. This does not
+authorize asynchronous use of foreign surfaces. The [sensor test](../../crates/nxrt-session/src/state/feedback/tests/sensors.rs)
+runs a 1 MiB frame with 64 KiB of governed CPU buffer funding, reuses the
+frame across streams before publishing, and discards late and cancelled
+updates. Each stream owns its own handle. Its caller decides how to order
+frames and enforce deadlines.
+
 This reference path replaces full tensors. It can copy borrowed output
 storage and materialize the entire present cache. It gives no guarantee of
 bounded device scratch or page reuse. See the [Native CPU examples](../../crates/nxrt-session/src/state/feedback/tests.rs)

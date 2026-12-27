@@ -278,7 +278,7 @@ fn guarded_session_rejects_invalid_bindings_and_retries_from_same_parent() -> Re
     let [ka, va] = History::random(1, &mut seed).tensors();
     let [kb, vb] = History::random(1, &mut seed).tensors();
     let q = Tensor::zeros(DataType::Float32, vec![1, Q_HEADS, 1, D]).unwrap();
-    let mut run = |p, visible, count| {
+    let mut run = |p, visible, count, scoped: bool| {
         let [k, v] = History::random(p, &mut 11).tensors();
         let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, p], &vec![visible; p]).unwrap();
         let feeds = [
@@ -292,12 +292,16 @@ fn guarded_session_rejects_invalid_bindings_and_retries_from_same_parent() -> Re
             ("visible", &mask),
             ("q", &q),
         ];
-        session
-            .run(&feeds[..count])
-            .map(|v| v[0].to_vec_f32())
-            .map_err(|e| e.to_string())
+        let output = if scoped {
+            let views = feeds.map(|(name, t)| (name, t.borrow_host().unwrap()));
+            session.run_scoped_host_inputs(&views[..count])
+        } else {
+            session.run(&feeds[..count])
+        };
+        output.map(|v| v[0].to_vec_f32()).map_err(|e| e.to_string())
     };
-    let before = run(2, 1, 8).unwrap();
+    let before = run(2, 1, 8, false).unwrap();
+    assert_eq!(before, run(2, 1, 8, true).unwrap());
     for (p, visible, count, reason) in [
         (2, 2, 8, "0 or 1"),
         (CAP, 1, 8, "capacity"),
@@ -305,10 +309,13 @@ fn guarded_session_rejects_invalid_bindings_and_retries_from_same_parent() -> Re
         (2, 1, 9, "duplicate"),
         (0, 1, 8, "nonempty"),
     ] {
-        let err = run(p, visible, count).unwrap_err();
-        assert!(err.contains(reason), "{err}");
+        for scoped in [false, true] {
+            let err = run(p, visible, count, scoped).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
     }
-    assert_eq!(before, run(2, 1, 8).unwrap());
+    assert_eq!(before, run(2, 1, 8, true).unwrap());
+    assert_eq!(before, run(2, 1, 8, false).unwrap());
     Ok(())
 }
 
