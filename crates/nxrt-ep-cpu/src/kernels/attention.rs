@@ -551,22 +551,16 @@ fn concat_cache<'a>(past: Option<&Bhsd<'_>>, cur: Bhsd<'a>, name: &str) -> Resul
     })
 }
 
-/// Remove only axes that address the same element at every index. A dense
-/// reader can then borrow the original storage or widen just the unique
-/// plane. Keep the declared key extent separately for short-mask padding.
+/// Keep the declared key extent separately for short-mask padding.
 #[derive(Default)]
-struct MaskLayout {
-    shape: [usize; 4],
-    strides: [i64; 4],
-}
+struct MaskLayout(crate::strided::BroadcastLayout);
 
 impl MaskLayout {
     fn compact<'a>(
         &'a mut self,
-        mut view: TensorView<'a>,
+        view: TensorView<'a>,
         outer: [usize; 3],
     ) -> Result<(TensorView<'a>, usize)> {
-        view.validate()?;
         let rank = view.shape.len();
         let keys = view.shape.last().copied().unwrap_or(usize::MAX);
         if rank > 4
@@ -583,23 +577,7 @@ impl MaskLayout {
                 view.shape
             )));
         }
-        let mut stride = 1i64;
-        for i in (0..rank).rev() {
-            let n = view.shape[i];
-            let repeated = view.strides[i] == 0 && n > 1;
-            self.shape[i] = if repeated { 1 } else { n };
-            // Singleton strides do not affect addressing. Canonicalizing
-            // them lets a compact contiguous view stay borrowed.
-            self.strides[i] = if self.shape[i] == 1 {
-                stride
-            } else {
-                view.strides[i]
-            };
-            stride = stride.saturating_mul(i64::try_from(self.shape[i]).unwrap_or(i64::MAX));
-        }
-        view.shape = &self.shape[..rank];
-        view.strides = &self.strides[..rank];
-        Ok((view, keys))
+        Ok((self.0.compact(view)?, keys))
     }
 }
 
