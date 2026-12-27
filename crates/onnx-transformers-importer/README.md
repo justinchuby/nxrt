@@ -1294,8 +1294,16 @@ For the published image processor's resize geometry, use the
 `min_pixels` and `max_pixels` from `processor_config.json` and
 `size_multiple` equal to `patch_size * merge_size`. It expands a short
 axis below one merge block and caps extreme aspect ratios before applying
-the pixel budget. Set `interpolation: bilinear_float_antialias` for the
-published processor's antialiased RGB resize with one final uint8 rounding.
+the pixel budget. Set `interpolation: bilinear_uint8_antialias` for the
+published processor's batched RGB resize, which rounds to uint8 after each axis.
+For the published 2B image profile, follow resize with `rescale` at `1/255`,
+`normalize` with mean and standard deviation `[0.5, 0.5, 0.5]`, then
+`patchify` with `patch_size: 16`, `temporal_patch_size: 1`, `merge_size: 2`,
+`channel_order: channels_first`, `patch_order: merge_groups`, and
+`flatten: true`. Emit Float32 `pixel_values` and Int64 `image_grid_thw`
+using the `pixels` and `grid_dimensions` outputs. Pass those patch rows
+and grids to the vision import's `prepare_inputs`; the patch count divided
+by `merge_size²` is the number of image placeholders for each image.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from

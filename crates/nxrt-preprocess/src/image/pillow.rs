@@ -7,6 +7,7 @@ use image::{Rgb, RgbImage};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PillowFilter {
+    BilinearUint8,
     Bicubic,
     Lanczos,
 }
@@ -14,6 +15,7 @@ pub(super) enum PillowFilter {
 impl PillowFilter {
     fn support(self) -> f64 {
         match self {
+            Self::BilinearUint8 => 1.,
             Self::Bicubic => 2.,
             Self::Lanczos => 3.,
         }
@@ -21,6 +23,7 @@ impl PillowFilter {
 
     fn name(self) -> &'static str {
         match self {
+            Self::BilinearUint8 => "bilinear_uint8_antialias",
             Self::Bicubic => "pillow_bicubic",
             Self::Lanczos => "pillow_lanczos",
         }
@@ -28,6 +31,7 @@ impl PillowFilter {
 
     fn weight(self, x: f64) -> f64 {
         match self {
+            Self::BilinearUint8 => (1. - x.abs()).max(0.),
             Self::Bicubic => {
                 let x = x.abs();
                 if x < 1. {
@@ -62,7 +66,7 @@ fn coefficients(
     input: u32,
     output: u32,
     index: u32,
-) -> anyhow::Result<(u32, Vec<i32>)> {
+) -> anyhow::Result<(u32, Vec<f64>)> {
     let scale = f64::from(input) / f64::from(output);
     let filter_scale = scale.max(1.);
     let center = (f64::from(index) + 0.5) * scale;
@@ -81,13 +85,30 @@ fn coefficients(
         filter.name()
     );
     for n in first..end {
-        let v = filter.weight((f64::from(n) - center + 0.5) / filter_scale) / sum;
-        weights.push((v * 4_194_304. + if v < 0. { -0.5 } else { 0.5 }) as i32);
+        weights.push(filter.weight((f64::from(n) - center + 0.5) / filter_scale) / sum);
     }
     Ok((first, weights))
 }
-fn pixel(sum: i64) -> u8 {
-    (sum >> 22).clamp(0, 255) as u8
+fn axis_precision(filter: PillowFilter, input: u32, output: u32) -> anyhow::Result<u32> {
+    if filter != PillowFilter::BilinearUint8 {
+        return Ok(22);
+    }
+    let mut max = 0.0f64;
+    for i in 0..output {
+        let (_, weights) = coefficients(filter, input, output, i)?;
+        max = weights.into_iter().fold(max, f64::max);
+    }
+    Ok((0..22)
+        .find(|&bits| (max * f64::from(1 << (bits + 1)) + 0.5) as i32 >= 1 << 15)
+        .unwrap_or(22))
+}
+
+fn quantize(weight: f64, precision: u32) -> i64 {
+    (weight * f64::from(1 << precision) + if weight < 0. { -0.5 } else { 0.5 }) as i64
+}
+
+fn pixel(sum: i64, precision: u32) -> u8 {
+    (sum >> precision).clamp(0, 255) as u8
 }
 pub(super) fn resize(
     source: &RgbImage,
@@ -98,32 +119,42 @@ pub(super) fn resize(
     let name = filter.name();
     validate_image_dimensions(width, height, name)?;
     validate_image_dimensions(width, source.height(), name)?;
+    let x_precision = axis_precision(filter, source.width(), width)?;
+    let y_precision = axis_precision(filter, source.height(), height)?;
     let mut horizontal = RgbImage::new(width, source.height());
     for x in 0..width {
         let (first, weights) = coefficients(filter, source.width(), width, x)?;
+        let weights = weights
+            .into_iter()
+            .map(|w| quantize(w, x_precision))
+            .collect::<Vec<_>>();
         for y in 0..source.height() {
-            let mut sums = [1i64 << 21; 3];
+            let mut sums = [1i64 << (x_precision - 1); 3];
             for (offset, &weight) in weights.iter().enumerate() {
                 let input = source.get_pixel(first + offset as u32, y);
                 for c in 0..3 {
-                    sums[c] += i64::from(input[c]) * i64::from(weight);
+                    sums[c] += i64::from(input[c]) * weight;
                 }
             }
-            horizontal.put_pixel(x, y, Rgb(sums.map(pixel)));
+            horizontal.put_pixel(x, y, Rgb(sums.map(|sum| pixel(sum, x_precision))));
         }
     }
     let mut result = RgbImage::new(width, height);
     for y in 0..height {
         let (first, weights) = coefficients(filter, source.height(), height, y)?;
+        let weights = weights
+            .into_iter()
+            .map(|w| quantize(w, y_precision))
+            .collect::<Vec<_>>();
         for x in 0..width {
-            let mut sums = [1i64 << 21; 3];
+            let mut sums = [1i64 << (y_precision - 1); 3];
             for (offset, &weight) in weights.iter().enumerate() {
                 let input = horizontal.get_pixel(x, first + offset as u32);
                 for c in 0..3 {
-                    sums[c] += i64::from(input[c]) * i64::from(weight);
+                    sums[c] += i64::from(input[c]) * weight;
                 }
             }
-            result.put_pixel(x, y, Rgb(sums.map(pixel)));
+            result.put_pixel(x, y, Rgb(sums.map(|sum| pixel(sum, y_precision))));
         }
     }
     Ok(result)

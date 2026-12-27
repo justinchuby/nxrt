@@ -29,6 +29,8 @@ pub enum Interpolation {
     Bilinear,
     /// Antialiased bilinear with Float32 intermediate pixels and one final rounding.
     BilinearFloatAntialias,
+    /// Antialiased bilinear with fixed-point coefficients and uint8 intermediate pixels.
+    BilinearUint8Antialias,
     Lanczos3,
 }
 
