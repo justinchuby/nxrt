@@ -2619,6 +2619,37 @@ paths. Linear attention, causal convolution, forward recurrent cells,
 streaming windows and Philox streams use the [bundle contract](#fixed-tensor-bundles) with standard tensor export.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
 
+### Choosing the persistent representation
+
+Start with the smallest value a future query will need. The graph describes
+the computation on that value. Check the chosen provider separately.
+
+| Persistent state | Reader | Native CPU evidence and boundary |
+| --- | --- | --- |
+| K and V rows | `KVAttention` per layer | [Window, bias and sink combinations](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs) can stay on pages. [Public score stages](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs) can require a dense result. |
+| K and V rows | `KVRead` followed by custom math | [Old and new versions](../../crates/nxrt-engine/tests/state_kv_pages/invoke/read.rs) agree across dense and paged stores. Projection can copy the history. |
+| Shared latent and rotated position rows | Ordinary tensor math | [Multi-head latent attention](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/latent.rs) uses a growing `TensorBundle`. Host concatenation can copy the prefix. |
+| A recurrent matrix and convolution history | A state transition per chunk | [Linear attention and causal convolution](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/sequence.rs) publish both at the selected cut. Recovery needs the corresponding matrix. |
+
+In the latent example each row of H contains two content coordinates and
+two already rotated position coordinates shared by both heads. For each
+head let A expand the row into a key and B project its content into a value.
+The position rows of B are zero. For the last query in a chunk, all rows
+are visible. Associativity gives two equivalent computations.
+
+```text
+Expanded   softmax(q (H A)ᵀ / 2) (H B)
+Absorbed   (softmax((q Aᵀ / 2) Hᵀ) H) B
+```
+
+The graph uses the second form. An independent FP64 reference explicitly
+expands each key and value. The test changes content and position separately,
+drops both writers and queries every branch again from a read-only session.
+At FP32 the logical history is 16 bytes per token, compared with 48 for two
+heads each storing a four-element key and a two-element value. These counts
+exclude workspace, copies and allocator overhead. The fixture exercises
+state composition and provides no evidence of a fused MLA kernel.
+
 ### Producers without a local reader
 
 An encoder can append several chunks and return the final pair for a later
