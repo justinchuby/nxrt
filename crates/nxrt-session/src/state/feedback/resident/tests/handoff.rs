@@ -362,3 +362,97 @@ fn lost_second_readback_quarantines_source_and_allows_independent_target_recover
     advance(&to, &recovered);
     assert_pair(&recovered.pin().unwrap(), 4., 3.);
 }
+
+// With v supplied as an ordinary feed, the two Adds compute
+// y = x + v, x' = x + y. Only x crosses the recovery boundary.
+fn recapture_after_lost_replay(target: StrictDevicePluginSpec) {
+    let (_dir, source) = pair_fixture("lost-replay", "feedback-feed");
+    let (group, spec) = paired_schema(true);
+    let bind = |plugin| {
+        let (provider, session) = paired_session(plugin, &group);
+        bind_pair(&provider, &session, &spec, true)
+    };
+    let plan = bind(source);
+    let seed = spec
+        .initial(vec![("x", Tensor::from_f32(&[1], &[1.]).unwrap())])
+        .unwrap();
+    let head = plan.start(&seed).unwrap();
+    let prepare = |p: &ResidentFeedbackSession, v: f32| {
+        let feed = p.upload_input(1, &v.to_ne_bytes()).unwrap();
+        p.prepare_cycle(head.pin().unwrap().get(), &[&feed], &mut loans(p), true)
+            .unwrap()
+    };
+    let host = HostTensorAllocator::standalone();
+    let mut old = prepare(&plan, 2.);
+    old.run(reserve(&head)).unwrap().publish().unwrap();
+    let (_, saved) = old
+        .run(reserve(&head))
+        .unwrap()
+        .publish_with_checkpoint(&host, 4, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.captured_count(), 2);
+    assert_eq!(saved.get().get("x").unwrap().to_vec_f32(), [10.]);
+
+    // The source fixture treats -2 as a lost fence after submitting
+    // a replay. The destination evaluates the same feed normally.
+    let retry = -2f32;
+    old.refill_input(1, &retry.to_ne_bytes()).unwrap();
+    let ticket = reserve(&head);
+    let receipt = ticket.receipt();
+    let err = old.run(ticket).err().unwrap();
+    assert!(
+        err.to_string().contains("fixture replay fence failed"),
+        "{err}"
+    );
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert!(plan.stream().ensure_idle().is_err());
+    assert_eq!(&head.version().unwrap(), saved.version());
+
+    let next = bind(target);
+    let limits = ResidentTransferLimits {
+        host_staging: 0,
+        device_inputs: 4,
+    };
+    next.stage_repair(&head, &saved, limits)
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    assert_eq!(&head.version().unwrap(), saved.version());
+    let stale = old.run(reserve(&head)).err().unwrap();
+    assert!(
+        stale.to_string().contains("foreign resident state"),
+        "{stale}"
+    );
+    drop((old, plan, saved));
+
+    let mut cycle = prepare(&next, retry);
+    assert_eq!(cycle.captured_count(), 0);
+    // Record A -> B and B -> A, then replay the first direction.
+    for count in [1, 2] {
+        cycle.run(reserve(&head)).unwrap().publish().unwrap();
+        assert_eq!(cycle.captured_count(), count);
+    }
+    let done = cycle.run(reserve(&head)).unwrap().publish().unwrap();
+    assert_eq!(cycle.captured_count(), 2);
+    assert_eq!(done.state.version().epoch(), 5);
+    assert_eq!(
+        next.stream().readback(&done.outputs[0]).unwrap(),
+        32f32.to_ne_bytes()
+    );
+    let final_state = done.state.get().download(&host).unwrap();
+    assert_eq!(final_state.get("x").unwrap().to_vec_f32(), [66.]);
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+}
+
+#[test]
+fn lost_replay_recaptures_only_on_the_repaired_banks() {
+    let (_dir, target) = pair_fixture("recapture", "feedback-pair");
+    recapture_after_lost_replay(target);
+}
+
+#[test]
+#[ignore = "requires NVIDIA hardware and a matching trusted NXRT_CUDA_PLUGIN_PATH with graph capture"]
+fn cuda_recaptures_after_lost_replay() {
+    recapture_after_lost_replay(cuda_plugin());
+}

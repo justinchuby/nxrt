@@ -50,11 +50,11 @@ Delivery order and acceptance gates
    and ZIP loading offline, chat and non-language workflows, isolated requests,
    streaming and cancellation. Leave adaptive compression deferred.
 
-The initial native profile covers bounded FP32 append and attention. Its
-schema, [Mobius authoring](MOBIUS_MODELING.md#authoring-native-kv), shared
-plan, [raw invocation](#named-invocation-without-a-manifest), CPU page dispatch
-and tensor lowering are available. Managed packages and migration of
-existing tensor model families are separate delivery steps.
+Start with [Mobius authoring](MOBIUS_MODELING.md#authoring-native-kv),
+[raw invocation](#named-invocation-without-a-manifest) or
+[managed packages](#opening-a-managed-package). The
+[workload checks](../validation/state-kv/README.md#state-workload-checks)
+map each use case to runnable tests and describe what they establish.
 
 ## Fixed tensor bundles
 
@@ -2056,6 +2056,22 @@ process lifetime. This keeps every byte accessible to the pending reader
 without granting write access. The caller can retry from its existing pin
 on a fresh runtime. Borrowed seeds passed to `start` still need a staging
 copy because their owners may disappear when the call returns.
+
+**Recovering captured execution.** The logical version survives repair.
+The captured calls still name buffers on the failed runtime. Discard the
+old cycle, supply the pending ordinary inputs again and call
+[`prepare_cycle`](#reuse-fixed-device-addresses-across-committed-steps)
+on the repaired head with fresh output allocations. When supported, the
+new cycle captures each direction on first use. The failed ticket stays
+aborted even when a new attempt commits the step.
+
+The [replay test](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
+loses the fence on step three, restores step two, then checks both the
+ordinary output and state after step five. The default test uses two
+C fixtures. To use a real CUDA destination, set `NXRT_CUDA_PLUGIN_PATH`
+to a trusted matching plugin with graph capture and run
+`cargo test --locked -p nxrt-session --lib cuda_recaptures_after_lost_replay -- --ignored`.
+The source failure is always injected.
 
 ### Require a checkpoint before publication
 
