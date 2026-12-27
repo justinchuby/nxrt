@@ -1274,6 +1274,8 @@ the publisher's original `visual_tokenizer.vit.vision_model.*` weights.
 `import_ovis25_transformers_visual_tokenizer_checkpoint` imports the
 matching soft-token head separately. Feed the last encoder block's
 pre-normalization rows, not the tower's post-normalized `last_hidden_state`.
+`import_ovis25_transformers_vision_tokens_checkpoint` connects the head
+internally and returns both `last_hidden_state` and `visual_tokens`.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from
