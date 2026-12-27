@@ -30,3 +30,20 @@ to pin the exact component files and inspect bounded tensor headers. Passing
 layout fails. Variant names select files and never control arithmetic or rewrite
 storage. Call `admit` with the application mapping authority on the returned
 inventory to map its original handles. Tensor bytes borrow those mappings.
+
+## Conditional UNet component
+
+Call `model.import_unet(variant, weight_limits, graph_limits, admission)` for a
+validated SD or SDXL denoiser. Supply a mapping authority and explicit Mobius
+graph budgets. Pass the result's `graph` and `weights.keyed_files()` together
+to the session builder. Storage must have one floating dtype across the UNet
+(F16, BF16 or F32). The importer keeps original layouts and rejects unused
+parameters before requesting bulk mappings.
+
+The component predicts `noise_pred` for a single model evaluation. Supply
+`sample` in NCHW, `encoder_hidden_states` in batch, sequence, channel order,
+and an F32 `timestep` vector with one coordinate per batch row. SDXL also
+takes projected `text_embeds` and six F32 `time_ids` per row (original height
+and width, crop top and left, target height and width). Supply samples and
+text in the checkpoint dtype. Scheduling, classifier-free guidance, text
+encoding, decoding and safety checks belong to the enclosing workflow.
