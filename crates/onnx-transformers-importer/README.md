@@ -1532,13 +1532,20 @@ without retyping them. Actual BF16 tensor storage is not supported.
 On revision `ad09ba1cc62743fbc9814de5d2016fca9096485a`, Native CPU and
 Transformers 5.27.1 forced to Float32 agreed on the argmax of all three
 valid frames of a masked synthetic mel input. Relative L2 error over those
-logits was `2.14e-7`. This is not a waveform transcription comparison.
+logits was `2.14e-7`.
 `import_parakeet_preprocessing` reads the original feature-extractor recipe
 without opening weights. Execute it with `nxrt_preprocess::audio::AudioProgram`
 to obtain Float32 `[batch, mel_bins, frames]` `mel_features` and an Int64
 `frame_validity` mask. Transpose the features to `[batch, frames, mel_bins]`
 and convert the mask to Boolean for the encoder's `attention_mask`. Each clip
 needs at least two complete hops for sample-variance normalization.
+On one 16 kHz synthesized speech clip, the same released checkpoint and
+Float32 Transformers reference matched all 36 valid frame argmax IDs after
+independent waveform preprocessing. Both collapsed to the same 16 CTC token
+IDs and decoded to "the blue lantern is on the kitchen table" with the
+released tokenizer. Relative L2 error was `5.23e-7` for mel features and
+`1.80e-7` for valid-frame logits. This is a single-clip comparison, not
+corpus-level transcription validation.
 `import_parakeet_tdt_step_checkpoint` imports the separate predictor/joint
 graph. Feed one Float32 `encoder_frame` `[batch, 1, encoder_width]` and
 one Int64 `decoder_input_ids` token per lane. Initialize `past_prediction`
