@@ -861,6 +861,9 @@ The engine's `PyramidFrameDetector` binds these split graphs using the head's
 `TrackingFrameVision` runs both prepared vision paths on one normalized frame
 and binds raw tracker features for propagation and external-mask seeding.
 Pass no detector prompts on a tracker-only frame.
+`TrackingFrameRuntime` combines that preparation with the transactional
+frame update. Supply selected histories in track order and use the policy
+callback to filter detections, choose writes, and prepare visible results.
 `import_sam3_prompt_checkpoint` also accepts the video parent. Its
 `pooler_output` contains per-token detector features. Use the engine's
 `FramePromptEncoder` to pair them with the matching Boolean keep mask and

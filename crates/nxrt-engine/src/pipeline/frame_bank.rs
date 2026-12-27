@@ -27,7 +27,9 @@ pub use update::{
     ExternalFrameUpdate, FramePredictionRequest, FrameUpdatePlan, FrameUpdateResult,
     FrameUpdateRuntime, PropagatedFrameUpdate,
 };
-pub use vision::{PreparedTrackingFrame, TrackingFrameVision};
+pub use vision::{
+    PreparedTrackingFrame, TrackingFrameRequest, TrackingFrameRuntime, TrackingFrameVision,
+};
 
 fn output_indices<const N: usize>(
     session: &InferenceSession,
