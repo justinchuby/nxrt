@@ -10,9 +10,11 @@ use nxrt_session::{
 };
 use onnx_transformers_importer::{
     ImportedSam3TrackerVideoComponents, ImportedSam3TrackerVideoExternalMaskComponents,
+    Sam3VideoAssociationDetection, Sam3VideoAssociationTrack, Sam3VideoFrame, Sam3VideoFrameState,
     import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_checkpoint,
-    import_sam3_tracker_video_external_mask_components,
+    import_sam3_tracker_video_external_mask_components, import_sam3_video_frame_planner,
 };
+use std::num::NonZeroUsize;
 
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
     let path = root.join("video_replay");
@@ -188,6 +190,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         "tracker_config": config,
     });
     write_checkpoint(&path, &config, &tensors, true);
+    let policy = import_sam3_video_frame_planner(&path, options).unwrap();
     let ImportedSam3TrackerVideoComponents {
         vision: parent_vision,
         initial_masks: initial,
@@ -270,6 +273,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     struct History {
         conditioning: Vec<Sam3TrackerStoredFrame>,
         tracked: Vec<Sam3TrackerStoredFrame>,
+        policy: Sam3VideoFrameState,
     }
     let mut bank = FrameBankRuntime::new(
         native(reader.graph.clone(), reader.weights.clone()),
@@ -523,9 +527,15 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             slot: frame as i64,
         };
         let result = if frame == 0 {
+            let detection_mask = [1.; 16];
+            let detections = [Sam3VideoAssociationDetection {
+                prompt_id: 7,
+                score: 0.95,
+                mask_logits: &detection_mask,
+            }];
             let external = [ExternalMaskFrame {
                 slot: 0,
-                mask: &Tensor::from_f32(&[1, 1, 4, 4], &[1.; 16]).unwrap(),
+                mask: &Tensor::from_f32(&[1, 1, 4, 4], &detection_mask).unwrap(),
                 image_embeddings: coarse,
                 vision_features: vision,
                 fine_features: fine,
@@ -535,12 +545,27 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 .update(&mut bank, vec![], |prior, predictions| {
                     assert!(predictions.is_empty());
                     assert!(prior.conditioning.is_empty());
+                    let first = policy.plan(
+                        &prior.policy,
+                        Sam3VideoFrame {
+                            index: frame,
+                            reverse: false,
+                            streaming: false,
+                            pixels: NonZeroUsize::new(detection_mask.len()).unwrap(),
+                            detections: &detections,
+                            tracks: &[],
+                            tracker_scores: &Default::default(),
+                        },
+                    )?;
+                    assert_eq!(first.update.new_objects.len(), 1);
+                    assert_eq!(first.update.new_objects[0].object_id, 0);
                     Ok(FrameUpdatePlan {
                         propagated: vec![],
                         external_masks: &external,
                         metadata: History {
                             conditioning: vec![stored],
                             tracked: vec![],
+                            policy: first.next,
                         },
                     })
                 })
@@ -567,14 +592,40 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 }]
             };
             let plan = |slot, metadata: &History, predictions: &[nxrt_engine::pipeline::frame_bank::PropagatedFrame]| {
+                let raw = &predictions[0];
+                let mask_logits = raw.high_res_mask_logits.to_vec_f32();
+                let pixels = NonZeroUsize::new(mask_logits.len()).unwrap();
+                let tracks = [Sam3VideoAssociationTrack {
+                    object_id: 0,
+                    prompt_id: 7,
+                    mask_logits: &mask_logits,
+                }];
+                let policy_frame = policy.plan(
+                    &metadata.policy,
+                    Sam3VideoFrame {
+                        index: frame,
+                        reverse: false,
+                        streaming: false,
+                        pixels,
+                        detections: &[],
+                        tracks: &tracks,
+                        tracker_scores: &[(0, raw.object_score_logits.to_vec_f32()[0])].into(),
+                    },
+                )?;
+                assert!(policy_frame.update.new_objects.is_empty());
+                assert!(policy_frame.removed.is_empty());
+                let memory = policy_frame.prepare_memory(&tracks, &[], pixels)?;
+                assert_eq!(memory.object_ids, [0]);
+                assert!(memory.reconditioned.is_empty());
                 let mut next = metadata.clone();
                 next.tracked.push(stored);
+                next.policy = policy_frame.next;
                 Ok(FrameUpdatePlan {
                     propagated: vec![PropagatedFrameUpdate {
                         prediction_index: 0,
                         slot,
-                        mask_logits: predictions[0].high_res_mask_logits.clone(),
-                        object_score_logits: predictions[0].object_score_logits.clone(),
+                        mask_logits: Tensor::from_f32(&raw.high_res_mask_logits.shape, &memory.mask_logits)?,
+                        object_score_logits: Tensor::from_f32(&[1, 1], &memory.object_score_logits)?,
                     }],
                     external_masks: &[],
                     metadata: next,
