@@ -15,8 +15,11 @@ impl Wider {
     ) -> Self {
         Self::Source(Box::new(graph), weights, resources)
     }
-    pub(super) fn ready(&self) -> bool {
-        matches!(self, Self::Prepared(_))
+    pub(super) fn graph(&self) -> Option<&Graph> {
+        match self {
+            Self::Source(..) => None,
+            Self::Prepared(p) => Some(p.graph()),
+        }
     }
     pub(super) fn prepare(&mut self) -> Result<&mut Projection> {
         if let Self::Source(graph, weights, resources) = self {
@@ -50,6 +53,10 @@ fn projection_names(graph: &Graph, ids: &[ValueId]) -> Vec<String> {
 }
 
 impl Projection {
+    pub(super) fn graph(&self) -> &Graph {
+        self.session.graph()
+    }
+
     pub(super) fn new(
         admitted: InvocationGraph,
         weights: Arc<WeightStore>,

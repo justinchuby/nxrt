@@ -903,6 +903,53 @@ See the [multi-slot tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 for rollback on a second-slot allocation failure, read-only access,
 cross-session forks and explicit branch selection with a one-page budget.
 
+### Publish a chain of calls once
+
+Use [`PendingInvocation::then`](../../crates/nxrt-session/src/state/invoke/slots.rs)
+when only the final result of several calls is a valid recovery point.
+A stochastic solver needs the new random stream and the corresponding
+latent together. Committing after sampling alone would skip a draw on retry.
+
+```text
+committed n   {stream, latent, prior}
+                 │
+CPU sampler   stream′ ── sample ────┐
+                 │                  ▼
+                 │       solver + conditioning
+                 │             latent′, prior′ ──► readout
+                 ▼                  ▼                ▼
+publish n+1   {stream′, latent′, prior′}           result
+```
+
+```rust
+use nxrt_session::state::TensorLink;
+
+let noise = TensorLink { output: "sample", input: "noise" };
+let ticket = head.reserve(&head.version()?)?;
+let step = sampler.stage(ticket, &[])?
+    .then(&mut solver, &[noise], &[("conditioning", &conditioning)])?
+    .then(&mut readout, &[], &[])?;
+let committed = step.publish()?;
+```
+
+Each call sees the latest private slots through its own bindings. The
+first call must write state. Later calls can also read without replacing
+a slot. A link borrows an ordinary tensor from the immediately preceding
+call for one synchronous invocation. Additional inputs can be tensors or
+scoped Host views. All normal name, type and owner checks still apply.
+Only the last ordinary outputs survive, including sequences and maps.
+A missing link, downstream error, cancellation or drop aborts the ticket.
+
+No intermediate cut is recorded. Calling `retain` after a chain counts
+the whole chain as one boundary. To choose among earlier results, start
+a trajectory at the first selectable boundary instead.
+
+The [iteration test](../../crates/nxrt-mobius/src/state/tests/conformance/iteration.rs)
+runs an opaque solver on CPU or through an exclusive Drift Metal tensor
+projection, then resumes on CPU. `tensor_projection_graph()` inspects
+prepared placement without triggering lowering. The [classifier test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/collections.rs)
+feeds scores back into the same slot and recovers the matching collections.
+
 ### Promoting a fork
 
 Use an ordinary `fork()` for independent work. When several branches

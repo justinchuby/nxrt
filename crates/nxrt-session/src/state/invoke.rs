@@ -34,7 +34,7 @@ pub use shared_input::{SharedStateInput, StateMigration, StateOwner};
 mod slots;
 pub use slots::{
     BoundInvocation, PendingAppendChunk, PendingInvocation, SlotBinding, SlotRecovery, SlotResults,
-    SlotTrajectory, StateSlots,
+    SlotTrajectory, StateSlots, TensorLink,
 };
 mod replacement;
 pub use replacement::RowReplacement;
@@ -169,13 +169,17 @@ impl InvocationSession {
     /// Whether full-history tensor execution has been prepared.
     /// Ordinary tensor producers before a row kernel do not export history.
     pub fn has_tensor_projection(&self) -> bool {
+        self.tensor_projection_graph().is_some()
+    }
+
+    /// Inspect placement on a prepared tensor projection without triggering
+    /// lowering. Node IDs belong to this graph and can differ from the source.
+    pub fn tensor_projection_graph(&self) -> Option<&Graph> {
         match &self.execution {
-            Execution::Appends(_) => false,
-            Execution::Rows { wider, .. } => wider.as_ref().is_some_and(Wider::ready),
-            Execution::Replacements { readers, .. } => {
-                readers.as_ref().is_some_and(|r| r.wider.ready())
-            }
-            Execution::Tensor(_) => true,
+            Execution::Appends(_) => None,
+            Execution::Rows { wider, .. } => wider.as_ref()?.graph(),
+            Execution::Replacements { readers, .. } => readers.as_ref()?.wider.graph(),
+            Execution::Tensor(p) => Some(p.graph()),
         }
     }
     fn state_input(&self, name: &str) -> Result<(&InvocationPort, &SharedStateInput)> {
