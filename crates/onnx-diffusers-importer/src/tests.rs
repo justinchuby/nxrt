@@ -305,30 +305,45 @@ fn component_weights(
     data: fn(usize) -> Vec<f32>,
     build: impl FnOnce(&mut dyn FnMut(&str, &[usize], bool)),
 ) {
+    named_weights(
+        file,
+        dtype,
+        |_, n| data(n),
+        |tensor| {
+            build(&mut |name, dims, bias| {
+                tensor(&format!("{name}.weight"), dims);
+                if bias {
+                    tensor(&format!("{name}.bias"), &dims[..1]);
+                }
+            })
+        },
+    );
+}
+
+fn named_weights(
+    file: &Path,
+    dtype: &str,
+    data: impl Fn(&str, usize) -> Vec<f32>,
+    build: impl FnOnce(&mut dyn FnMut(&str, &[usize])),
+) {
     let mut header = serde_json::Map::new();
     let mut bytes = Vec::new();
-    let mut pair = |name: &str, dims: &[usize], bias: bool| {
-        for (suffix, shape) in [("weight", dims), ("bias", &dims[..1])]
-            .into_iter()
-            .take(if bias { 2 } else { 1 })
-        {
-            let start = bytes.len();
-            if dtype == "F32" {
-                bytes.extend(
-                    data(shape.iter().product())
-                        .into_iter()
-                        .flat_map(f32::to_le_bytes),
-                );
-            } else {
-                bytes.resize(start + 2 * shape.iter().product::<usize>(), 0);
-            }
-            header.insert(
-                format!("{name}.{suffix}"),
-                json!({"dtype":dtype,"shape":shape,"data_offsets":[start,bytes.len()]}),
+    build(&mut |name, shape| {
+        let start = bytes.len();
+        if dtype == "F32" {
+            bytes.extend(
+                data(name, shape.iter().product())
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes),
             );
+        } else {
+            bytes.resize(start + 2 * shape.iter().product::<usize>(), 0);
         }
-    };
-    build(&mut pair);
+        header.insert(
+            name.into(),
+            json!({"dtype":dtype,"shape":shape,"data_offsets":[start,bytes.len()]}),
+        );
+    });
     let header = serde_json::to_vec(&header).unwrap();
     fs::write(
         file,

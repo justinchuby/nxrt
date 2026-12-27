@@ -219,10 +219,13 @@ impl JointAttention {
     }
 }
 
-use super::{TimeEmbedding, unsqueeze};
+use super::{
+    TimeEmbedding,
+    patch::{affine, modulate, residual},
+};
 use crate::{
     builder::{GraphBuilder, Limits},
-    nn::{Activation, LayerNorm, split_last},
+    nn::{Activation, split_last},
 };
 use nxrt_ir::Graph;
 
@@ -292,31 +295,6 @@ pub struct FlowTransformer {
 
 const F: DataType = DataType::Float32;
 
-fn modulate<const N: usize>(
-    op: &mut OpBuilder<'_>,
-    linear: &Linear,
-    conditioning: &Value,
-    width: usize,
-) -> Result<[Value; N]> {
-    let y = linear.forward(op, conditioning.clone())?;
-    let y = unsqueeze(op, &y, &[1])?;
-    split_last(op, &y, &[width; N])?
-        .try_into()
-        .map_err(|_| invalid("unexpected modulation width"))
-}
-
-fn affine(op: &mut OpBuilder<'_>, x: &Value, shift: &Value, scale: &Value) -> Result<Value> {
-    let x = LayerNorm::without_affine(1e-6, F)?.forward(op, x.clone())?;
-    let factor = op.onnx("Add", &[scale.into(), Input::F32(1.)], &[])?;
-    let y = op.mul(&x, &factor)?;
-    op.add(&y, shift)
-}
-
-fn residual(op: &mut OpBuilder<'_>, x: &Value, gate: &Value, y: Value) -> Result<Value> {
-    let delta = op.mul(gate, &y)?;
-    op.add(x, &delta)
-}
-
 fn slice(op: &mut OpBuilder<'_>, x: &Value, start: i64, end: i64) -> Result<Value> {
     op.onnx(
         "Slice",
@@ -342,7 +320,7 @@ impl DualStream {
         let [_, _, gate, shift, scale, ff_gate] = params;
         let y = self.output.forward(op, attention)?;
         let x = residual(op, &x, &gate, y)?;
-        let norm = affine(op, &x, &shift, &scale)?;
+        let norm = affine(op, &x, &shift, &scale, 1e-6)?;
         let y = self.up.forward(op, norm)?;
         let y = activation.apply(op, y, self.down.input_width())?;
         let y = self.down.forward(op, y)?;
@@ -482,8 +460,8 @@ impl FlowTransformer {
             text = inject(op, text, index)?;
             let t = modulate::<6>(op, &block.text.modulation, &cond, width)?;
             let i = modulate::<6>(op, &block.image.modulation, &cond, width)?;
-            let a = affine(op, &text, &t[0], &t[1])?;
-            let z = affine(op, &image, &i[0], &i[1])?;
+            let a = affine(op, &text, &t[0], &t[1], 1e-6)?;
+            let z = affine(op, &image, &i[0], &i[1], 1e-6)?;
             let joined = attention.forward(
                 op,
                 &block.image.attention,
@@ -512,7 +490,7 @@ impl FlowTransformer {
                 x = join(op, &prefix, &tail)?;
             }
             let [shift, scale, gate] = modulate(op, &block.modulation, &cond, width)?;
-            let norm = affine(op, &x, &shift, &scale)?;
+            let norm = affine(op, &x, &shift, &scale, 1e-6)?;
             let attended = attention.forward(op, &block.attention, &norm, None)?;
             let up = block.up.forward(op, norm)?;
             let up = self.activation.apply(op, up, width * 4)?;
@@ -527,7 +505,7 @@ impl FlowTransformer {
         let image = slice(op, &x, split, i64::MAX)?;
         // The output modulation stores scale first, unlike the block projections.
         let [scale, shift] = modulate(op, &self.final_modulation, &cond, width)?;
-        let image = affine(op, &image, &shift, &scale)?;
+        let image = affine(op, &image, &shift, &scale, 1e-6)?;
         let prediction = self.output.forward(op, image)?;
         g.output("noise_pred", &prediction)?;
         g.finish()

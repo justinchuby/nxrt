@@ -229,3 +229,15 @@ positions. For LongCat the padded text length must equal the tokenizer maximum
 used to offset both image axes. Only the single-image raster layout is supported.
 LongCat records a pooled dimension in its config but consumes no pooled input.
 Ovis normalizes text before projection and uses value-first SwiGLU weights.
+
+### DiT and PixArt predictions
+
+Call `PatchImageModel::DiT.import(...)` or
+`PatchImageModel::PixArt { text_tokens }.import(...)` with the transformer
+directory and batch size. Use `into_transformer()` to package one prediction.
+Supply FP32 NCHW `sample` at the configured square size and a vector of raw
+FP32 `timestep` values. DiT takes Int64 `class_labels` per sample. PixArt
+takes unmasked FP32 `encoder_hidden_states` shaped [batch, tokens, caption
+channels]. The PixArt profile excludes additional size and aspect embeddings.
+The output `noise_pred` retains every channel, including predicted variance
+where present. The caller owns the scheduler, text encoder and codec.
