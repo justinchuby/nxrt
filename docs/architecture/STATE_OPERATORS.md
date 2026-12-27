@@ -5141,9 +5141,10 @@ counters. See the [binding checks](../validation/state-kv/README.md#persistent-r
 An append to a partial page creates a private copy. The reader can keep
 the parent's rows in place even though the child has a new page ID.
 The pending chunk lends its pinned parent to placement for this call.
-The old replica slot must match the parent's page ID and known allocation
-generation. Reuse at most the minimum of the resident extent, the committed
-parent extent and the requested child extent on that page.
+For direct inheritance the old replica slot must match the parent's page
+ID and known allocation generation. Reuse at most the minimum of the
+resident extent, the committed parent extent and the requested child
+extent on that page.
 
 ```text
 last proposal in replica     [ a b X ]     X was rejected
@@ -5152,8 +5153,18 @@ next private append          [ a b c d ]
 binding writes                   [ c d ]
 ```
 
-One child can inherit the slot. Other siblings receive separate storage.
+One child can inherit the parent's slot. Other siblings receive separate storage.
+If two successive proposals occupy the same slot, they can also share a
+prefix through a common parent. The replica remembers the parent page ID,
+generation and committed row count for each copied tail in the last
+successful binding. Compare parent identities across bindings even if the
+child page numbers match. Bound reuse by both committed cuts and by both
+visible extents. For example, replacing `[a b X]` with `[a b Y]` from the
+same two-row base always writes Y. A recycled parent ID with a different
+generation requires rewriting all three rows.
+
 Ordinary reads and arbitrary replacements supply no append proof.
+After a partial transfer the next bind refreshes all slots and padding.
 The replica retains no parent pin after dispatch. The source store still
 performs its own copy on write. See the [ragged test](../validation/state-kv/README.md#ragged-prefix-decisions).
 

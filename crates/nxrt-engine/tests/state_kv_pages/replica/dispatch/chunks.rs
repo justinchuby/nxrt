@@ -57,14 +57,25 @@ fn shared_tail(ep: Option<Arc<PluginExecutionProvider>>, bound: bool) -> anyhow:
         let mean = next / (n + 1) as f32;
         if split {
             let sibling = head.pin()?.fork();
-            let (mut steps, writes) = reader.stage(vec![
+            let (steps, writes) = reader.stage(vec![
                 (reserve(&sibling), feeds[1]),
                 (reserve(&head), feeds[0]),
             ])?;
             assert_eq!(writes.kv_bytes, (1 + 16) * 40);
             check_mean(steps[0].contexts(), (sum - 100.) / 16.);
             check_mean(steps[1].contexts(), mean);
-            steps.pop().unwrap().publish()?;
+            // Discard both candidates and reverse the proposed values.
+            // Each replica slot still holds the same 15 committed rows.
+            drop(steps);
+            let (steps, writes) = reader.stage(vec![
+                (reserve(&head), feeds[0]),
+                (reserve(&sibling), feeds[1]),
+            ])?;
+            assert_eq!(writes.kv_bytes, 2 * 40);
+            check_mean(steps[0].contexts(), mean);
+            check_mean(steps[1].contexts(), (sum - 100.) / 16.);
+            let mut steps = steps.into_iter();
+            steps.next().unwrap().publish()?;
             drop(steps);
             assert_eq!(sibling.pin()?.get().rows(), 15);
         } else {

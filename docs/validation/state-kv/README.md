@@ -634,6 +634,9 @@ Each round writes 80 live bytes. Two siblings then append independently
 to the same 15-row prefix. One inherits its slot and writes one row,
 the other writes all 16, for 680 bytes total. Both readers check their
 contexts against the expected means before either branch can publish.
+Drop both proposals and reverse the branches on retry. Each slot now
+retains the same 15 committed rows. The two changed final rows cost
+80 live bytes in total, down from 1,280 without the common-parent check.
 
 The assertions cover both Host tensors and persistent bindings on Native
 CPU. Counts describe one projection shared by both readers. They exclude
