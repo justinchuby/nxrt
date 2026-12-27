@@ -230,6 +230,137 @@ fn host_can_resume_on_a_standby_without_upload_after_primary_quarantine() {
 }
 
 #[test]
+fn host_prefetch_yields_to_a_writer_and_only_transfers_complete_versions() {
+    let (group, spec) = profiles();
+    let mut cpu = host_profile(&group, &spec, 2);
+    let (_d, dst) = fixture("yield-upload", "growth-target", &group, &spec, 2);
+    let host = StateHandle::new(initial_bundle(&spec));
+    let alias = host.clone();
+    let pin = host.pin().unwrap();
+    let plan = || dst.plan.plan_upload(&pin).unwrap();
+    let limits = ResidentTransferLimits {
+        host_staging: 0,
+        device_inputs: 20,
+    };
+    let baseline = dst.live_allocations();
+    assert_eq!(
+        plan().transfer(),
+        ResidentTransfer::Checkpoint { upload_bytes: 20 }
+    );
+    assert!(
+        plan()
+            .prefetch(
+                &host,
+                ResidentTransferLimits {
+                    device_inputs: 19,
+                    ..limits
+                }
+            )
+            .is_err()
+    );
+    assert!(matches!(
+        plan().prefetch(&pin.fork(), limits),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    assert_eq!((dst.bytes(), dst.live_allocations()), (0, baseline));
+
+    let partial = || {
+        let pending = plan().prefetch(&host, limits).unwrap();
+        assert_eq!(pending.next_slot(), ("v", 4));
+        let pending = pending.advance().unwrap().continue_value().unwrap();
+        assert_eq!(pending.next_slot(), ("x", 16));
+        assert_eq!(
+            dst.last_source(),
+            pin.get().get("v").unwrap().as_bytes().as_ptr() as usize
+        );
+        assert_eq!(dst.live_allocations(), baseline + 1);
+        pending
+    };
+    drop(partial());
+    assert_eq!((dst.bytes(), dst.live_allocations()), (4, baseline));
+    let pending = partial();
+    let next = cpu
+        .run(host.reserve(pin.version()).unwrap(), &[])
+        .unwrap()
+        .state;
+    assert!(matches!(
+        pending.advance(),
+        Err(SessionError::StateConflict(StateConflict::Stale {
+            expected: 0,
+            actual: 1
+        }))
+    ));
+    assert_eq!((dst.bytes(), dst.live_allocations()), (8, baseline));
+
+    let stage = || {
+        dst.plan
+            .plan_upload(&next)
+            .unwrap()
+            .stage(&host, limits)
+            .unwrap()
+    };
+    let candidate = stage();
+    let writer = host.reserve(next.version()).unwrap();
+    assert!(matches!(
+        candidate.take_over(&host),
+        Err(SessionError::StateConflict(StateConflict::Busy))
+    ));
+    drop(writer);
+    assert_eq!(alias.version().unwrap(), *next.version());
+    assert_eq!(dst.live_allocations(), baseline);
+    let complete = stage();
+    let before = (dst.bytes(), dst.live_allocations());
+    let active = complete.take_over(&host).unwrap();
+    assert_eq!((dst.bytes(), dst.live_allocations()), before);
+    assert_eq!(alias.version(), Err(StateConflict::Revoked));
+    assert_eq!(active.version().unwrap(), *next.version());
+    check_values(&active.pin().unwrap(), &[3., 93., 1., 94.], 4.);
+    let committed = ready(&dst, reserve(&active)).publish().unwrap();
+    assert_eq!(committed.state.version().epoch(), 2);
+    check_values(&committed.state, &[7., 97., 5., 98.], 8.);
+}
+
+#[test]
+fn host_upload_revalidates_the_writer_and_device_after_staging() {
+    let (group, spec) = profiles();
+    let mut cpu = host_profile(&group, &spec, 2);
+    let (_d, dst) = fixture("upload-fence", "growth-fence-failure", &group, &spec, 2);
+    let host = StateHandle::new(initial_bundle(&spec));
+    let pin = host.pin().unwrap();
+    let stale = dst
+        .plan
+        .plan_upload(&pin)
+        .unwrap()
+        .stage(&host, COPY)
+        .unwrap();
+    let next = cpu
+        .run(host.reserve(pin.version()).unwrap(), &[])
+        .unwrap()
+        .state;
+    assert!(matches!(
+        stale.take_over(&host),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    let staged = dst
+        .plan
+        .plan_upload(&next)
+        .unwrap()
+        .stage(&host, COPY)
+        .unwrap();
+    let other = start(&dst.plan, &spec);
+    assert!(
+        dst.plan
+            .warmup(reserve(&other), &[], &mut dst.outputs(), 65536)
+            .is_err()
+    );
+    let error = staged.take_over(&host).err().expect("lost target");
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    let resumed = cpu.run(host.reserve(next.version()).unwrap(), &[]).unwrap();
+    assert_eq!(resumed.state.version().epoch(), 2);
+    assert_eq!(resumed.state.get().get("v").unwrap().to_vec_f32(), [8.]);
+}
+
+#[test]
 fn returning_to_the_same_device_buffers_cannot_revive_an_old_installation() {
     let (group, spec) = profiles();
     let mut cpu = host_profile(&group, &spec, 2);

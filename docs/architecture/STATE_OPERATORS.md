@@ -2346,6 +2346,33 @@ among feedback inputs. Ordinary feeds and invocation-specific guards
 remain checks on the next run. A fresh upload with `take_over_host`
 requires a compatible concrete profile and a budget for all Device inputs.
 
+For an interruptible upload, keep executing on Host until the destination
+is ready. The same [handoff planner](../../crates/nxrt-session/src/state/feedback/resident/handoff.rs)
+accepts a Host or Device head. Its source type controls the final action.
+Installing a Device representation keeps the original writer. Moving a Host
+writer to Device retires the old aliases and returns the new handle.
+
+```rust
+let pin = cpu_head.pin()?;
+let route = replacement.plan_upload(&pin)?;
+let cost = route.transfer(); // Checkpoint, zero extra Host staging
+let mut pending = route.prefetch(&cpu_head, limits)?;
+let active = loop {
+    // The caller can yield here or drop pending to cancel.
+    match pending.advance()? {
+        std::ops::ControlFlow::Continue(next) => pending = next,
+        std::ops::ControlFlow::Break(ready) => break ready.take_over(&cpu_head)?,
+    }
+};
+```
+
+Admission covers all slots. Before each upload, check that the pinned
+source still backs the head. Each call retains the source pin through
+completion. A Host commit after the first 4 bytes of a 20-byte pair
+prevents the remaining 16-byte upload. A later commit, an active writer
+or a lost destination fence prevents takeover. To keep a read replica
+without moving the writer, call `ready.into_pin()` instead.
+
 If the Host writer has yet to advance, a retained standby can resume the
 same version directly. This also lets a caller pre-upload a Host checkpoint
 while deciding where to execute. The upload spends the budget once.
