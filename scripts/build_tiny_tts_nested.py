@@ -38,12 +38,16 @@ code_predictor.inputs_embeds` (inner step 0 seed).
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 import numpy as np
 import onnx
 from onnxscript import ir
+
+if __package__:
+    from .tiny_tts_tokenizer import write_tokenizer
+else:
+    from tiny_tts_tokenizer import write_tokenizer
 
 VOCAB = 16
 HEAD_DIM = 4
@@ -447,43 +451,6 @@ def build_vocoder(path: Path) -> None:
     )
 
 
-def write_tokenizer(path: Path) -> None:
-    vocab = {"[UNK]": 0, "[EOS]": 1}
-    for i in range(2, VOCAB):
-        vocab[f"c{i}"] = i
-    tokenizer = {
-        "version": "1.0",
-        "truncation": None,
-        "padding": None,
-        "added_tokens": [
-            {
-                "id": 0,
-                "content": "[UNK]",
-                "single_word": False,
-                "lstrip": False,
-                "rstrip": False,
-                "normalized": False,
-                "special": True,
-            },
-            {
-                "id": 1,
-                "content": "[EOS]",
-                "single_word": False,
-                "lstrip": False,
-                "rstrip": False,
-                "normalized": False,
-                "special": True,
-            },
-        ],
-        "normalizer": None,
-        "pre_tokenizer": {"type": "Whitespace"},
-        "post_processor": None,
-        "decoder": None,
-        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]"},
-    }
-    path.write_text(json.dumps(tokenizer, indent=2) + "\n")
-
-
 def write_metadata(path: Path) -> None:
     path.write_text(
         f"""# Tiny nested-autoregressive (multi-decoder TTS) pipeline fixture.
@@ -625,7 +592,7 @@ def main() -> None:
     build_talker(args.output / "talker.onnx.textproto")
     build_code_predictor(args.output / "code_predictor.onnx.textproto")
     build_vocoder(args.output / "vocoder.onnx.textproto")
-    write_tokenizer(args.output / "tokenizer.json")
+    write_tokenizer(args.output / "tokenizer.json", VOCAB)
     write_metadata(args.output / "inference_metadata.yaml")
     if not args.no_validate:
         validate_with_ort(args.output)
