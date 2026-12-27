@@ -1779,6 +1779,15 @@ feed the generated token with the next projected audio row at its absolute
 text position and carry the decoder's returned KV history. Live chunk
 scheduling and transcription execution are separate.
 
+Released offline check: Native CPU and Transformers 5.27.1 (PyTorch 2.9.1
+CPU, eager attention, `mistral-common` 1.11.7) used the same original BF16
+`mistralai/Voxtral-Mini-4B-Realtime-2602` weights at revision
+`8160ae27f7475eb76809dc4ac296817a05fc60e8`. For a single 16 kHz Windows
+Speech Synthesis clip of "The blue lantern is on the kitchen table", both
+runs used 39 prefix IDs, 680 mel frames, and 85 projected audio rows.
+All 46 generated greedy token IDs matched, including the streaming control
+tokens. This covers one offline clip, not live chunk scheduling.
+
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,
 hidden]` in checkpoint dtype. It preserves streams and accepts a dynamic
