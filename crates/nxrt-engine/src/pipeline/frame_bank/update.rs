@@ -4,6 +4,7 @@ use super::{
     PlannedFrameMemory, PropagatedFrame,
 };
 use anyhow::{Context, Result};
+use nxrt_session::Tensor;
 
 /// Inputs for one track's prediction. Every track reads the same pinned version.
 pub struct FramePredictionRequest<'a> {
@@ -15,14 +16,25 @@ pub struct FramePredictionRequest<'a> {
 pub struct PropagatedFrameUpdate {
     pub prediction_index: usize,
     pub slot: usize,
-    pub mask_logits: nxrt_session::Tensor,
-    pub object_score_logits: nxrt_session::Tensor,
+    pub mask_logits: Tensor,
+    pub object_score_logits: Tensor,
+}
+
+/// A new track's selected mask and the borrowed features of its frame.
+pub struct ExternalFrameUpdate<'a> {
+    pub slot: usize,
+    /// Owned so the policy can construct it after examining predictions.
+    pub mask: Tensor,
+    pub image_embeddings: &'a Tensor,
+    pub vision_features: &'a Tensor,
+    pub fine_features: &'a Tensor,
+    pub middle_features: &'a Tensor,
 }
 
 /// Decisions for one frame. Omitted predictions do not write memory.
 pub struct FrameUpdatePlan<'a, M> {
     pub propagated: Vec<PropagatedFrameUpdate>,
-    pub external_masks: &'a [ExternalMaskFrame<'a>],
+    pub external_masks: Vec<ExternalFrameUpdate<'a>>,
     pub metadata: M,
 }
 
@@ -110,12 +122,24 @@ impl FrameUpdateRuntime {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let external = plan
+            .external_masks
+            .iter()
+            .map(|update| ExternalMaskFrame {
+                slot: update.slot,
+                mask: &update.mask,
+                image_embeddings: update.image_embeddings,
+                vision_features: update.vision_features,
+                fine_features: update.fine_features,
+                middle_features: update.middle_features,
+            })
+            .collect::<Vec<_>>();
         let initialized = self.initialization.commit_planned_batch(
             bank,
             &prior,
             &mut self.memory,
             &entries,
-            plan.external_masks,
+            &external,
             plan.metadata,
         )?;
         Ok((

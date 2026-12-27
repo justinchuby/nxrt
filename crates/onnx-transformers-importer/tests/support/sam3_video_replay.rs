@@ -1,6 +1,6 @@
 use super::*;
 use nxrt_engine::pipeline::frame_bank::{
-    ExternalMaskFrame, ExternalMaskFrameInitializer, FrameBankRuntime, FrameHistory,
+    ExternalFrameUpdate, ExternalMaskFrameInitializer, FrameBankRuntime, FrameHistory,
     FrameMemoryEncoder, FramePredictionRequest, FramePropagation, FramePropagationInput,
     FrameUpdatePlan, FrameUpdateRuntime, PropagatedFrameUpdate,
 };
@@ -533,20 +533,12 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             slot: frame as i64,
         };
         let (result, visible) = if frame == 0 {
-            let detection_mask = [1.; 64];
+            let detection_mask = [0.5; 64];
             let pixels = policy.association_pixels([8, 8]).unwrap();
             let detections = [Sam3VideoAssociationDetection {
                 prompt_id: 7,
                 score: 0.95,
                 mask_logits: &detection_mask,
-            }];
-            let external = [ExternalMaskFrame {
-                slot: 0,
-                mask: &Tensor::from_f32(&[1, 1, 8, 8], &detection_mask).unwrap(),
-                image_embeddings: coarse,
-                vision_features: vision,
-                fine_features: fine,
-                middle_features: middle,
             }];
             driver
                 .update_with_output(&mut bank, vec![], |prior, predictions| {
@@ -566,6 +558,21 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     )?;
                     assert_eq!(first.update.new_objects.len(), 1);
                     assert_eq!(first.update.new_objects[0].object_id, 0);
+                    let external_masks = policy
+                        .initialization_masks(&first, &detections)?
+                        .into_iter()
+                        .map(|(object, mask)| {
+                            assert_eq!(object.object_id, 0);
+                            Ok(ExternalFrameUpdate {
+                                slot: 0,
+                                mask: Tensor::from_f32(&[1, 1, 8, 8], &mask)?,
+                                image_embeddings: coarse,
+                                vision_features: vision,
+                                fine_features: fine,
+                                middle_features: middle,
+                            })
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
                     let visible = policy
                         .output_masks(&first, &[], &detections)?
                         .into_iter()
@@ -574,7 +581,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     Ok((
                         FrameUpdatePlan {
                             propagated: vec![],
-                            external_masks: &external,
+                            external_masks,
                             metadata: History {
                                 conditioning: vec![stored],
                                 tracked: vec![],
@@ -650,7 +657,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         mask_logits: Tensor::from_f32(&raw_mask.shape, &memory.mask_logits)?,
                         object_score_logits: Tensor::from_f32(&[1, 1], &memory.object_score_logits)?,
                     }],
-                    external_masks: &[],
+                    external_masks: vec![],
                     metadata: next,
                 }, visible))
             };
@@ -681,7 +688,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         assert_eq!(version.get().metadata().tracked.len(), frame as usize);
         assert_eq!(visible.len(), 1);
         let expected_visible = if frame == 0 {
-            vec![1.; 64]
+            vec![0.5; 64]
         } else {
             selected[0].to_vec_f32()
         };

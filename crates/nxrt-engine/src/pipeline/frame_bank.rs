@@ -17,8 +17,8 @@ mod propagation;
 pub use propagation::{FrameHistory, FramePropagation, FramePropagationInput, PropagatedFrame};
 mod update;
 pub use update::{
-    FramePredictionRequest, FrameUpdatePlan, FrameUpdateResult, FrameUpdateRuntime,
-    PropagatedFrameUpdate,
+    ExternalFrameUpdate, FramePredictionRequest, FrameUpdatePlan, FrameUpdateResult,
+    FrameUpdateRuntime, PropagatedFrameUpdate,
 };
 
 fn output_indices<const N: usize>(
