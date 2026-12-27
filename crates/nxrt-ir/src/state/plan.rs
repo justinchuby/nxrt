@@ -214,7 +214,7 @@ impl KvPlan {
                     projection::ScoreTerm::Positions(keys, _) => Some(keys),
                     _ => None,
                 },
-                rule.visible,
+                rule.operand(),
             ],
             None => [Some(id), None],
         };
@@ -272,7 +272,10 @@ impl KvPlan {
                 .ok_or_else(|| error(format!("{id:?} needs a declared KV operand rank")))?;
             let shape = match (&role, declared.as_slice()) {
                 (Role::Coordinates(_), &[b, l]) => [b, Dim::Static(1), Dim::Static(1), l],
-                (Role::Mask, dims) if v.is_graph_input() => {
+                (Role::Mask, dims)
+                | (Role::ScoreRule(projection::ScoreRule {
+                    term: projection::ScoreTerm::Broadcast(_), ..
+                }), dims) => {
                     kv_mask_axes(dims, Dim::Static(1)).ok_or_else(|| error(format!(
                         "KVAttention mask {id:?} has shape {dims:?}, supply one to four axes ending in the exact key length"
                     )))?
@@ -296,7 +299,7 @@ impl KvPlan {
                 (Role::ScoreRule(rule), false) => Source::ScoreRule(rule),
                 (Role::Mask, false) => Source::Projected {
                     proof: projection::padding(g, id, shape).ok_or_else(|| error(format!(
-                        "KVAttention mask {id:?} needs public Boolean visibility, expanded [B,L] padding, aligned position coordinates or a proven same-chunk mask from this query and KV version"
+                        "KVAttention mask {id:?} needs public Boolean visibility, [B,L] padding, a constant Expand preserving key length, aligned position coordinates or a proven same-chunk mask from this query and KV version"
                     )))?,
                     output: v.name.clone(),
                 },
@@ -386,18 +389,28 @@ impl KvPlan {
                                 term: projection::ScoreTerm::Positions(keys, term),
                                 visible,
                             })
+                        } else if let Some(rule) = projection::broadcast(g, mask) {
+                            Some(rule)
                         } else if dtype == DataType::Bool {
                             projection::same_chunk(g, mask, state, query)
                         } else if g.value(mask).is_graph_input() {
                             None
                         } else {
                             Some(projection::per_key(g, mask, state).ok_or_else(|| error(format!(
-                                "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias, aligned position coordinates or derive the range from this version with optional Where(visibility, bias, -inf)"
+                                "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias, a key-preserving Expand, Where(visibility, 0, -inf), aligned position coordinates or derive the range from this version with optional Where(visibility, bias, -inf)"
                             )))?)
                         };
                         if let Some(rule) = rule {
-                            if let Some(keep) = rule.visible {
-                                add(keep, DataType::Bool, Role::Mask)?;
+                            if let Some(input) = rule.operand() {
+                                let dtype = match rule.term {
+                                    projection::ScoreTerm::Broadcast(_) => {
+                                        g.value(input).tensor_dtype().ok_or_else(|| {
+                                            error(format!("declare the mask dtype for {input:?}"))
+                                        })?
+                                    }
+                                    _ => DataType::Bool,
+                                };
+                                add(input, dtype, Role::Mask)?;
                             }
                             add(mask, dtype, Role::ScoreRule(rule))?;
                         } else {
@@ -900,10 +913,9 @@ impl KvPlan {
                             )));
                         }
                     }
-                    // A score rule with visibility has two shape obligations.
-                    // Bind the public visibility first. Its singleton axes
-                    // can broadcast even when declared with dynamic symbols.
-                    let keep = mask.and_then(|id| self.score_rule(id)?.visible);
+                    // Check the compact operand and the authored result
+                    // separately. Only leading singleton axes can broadcast.
+                    let keep = mask.and_then(|id| self.score_rule(id)?.operand());
                     for id in keep.into_iter().chain(mask) {
                         // A singleton batch, head or query axis broadcasts. Keep
                         // the key axis exact because short masks pad missing keys.
