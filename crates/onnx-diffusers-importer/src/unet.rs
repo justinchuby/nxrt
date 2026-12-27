@@ -46,7 +46,19 @@ impl Inventory {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<UnetGraph> {
-        let config = Config::parse(self).context("unet/config.json")?;
+        self.unet_with_layout(variant, limits, budget, admission, None)
+    }
+
+    pub(super) fn unet_with_layout(
+        &self,
+        variant: Option<&str>,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        layout: Option<[std::num::NonZeroUsize; 2]>,
+    ) -> Result<UnetGraph> {
+        let mut config = Config::parse(self).context("unet/config.json")?;
+        config.frame_layout = layout;
         let inspected = self.inspect_weights(Role::Denoiser, variant, limits)?;
         let bindings = Bindings::new(&config, &inspected)?;
         let graph = bindings.graph(budget)?;
@@ -60,7 +72,15 @@ impl Bindings<'_, Config> {
         let c = self.config;
         let dtype = self.dtype;
         let mut g = GraphBuilder::new(budget);
-        let b = g.symbol("batch")?;
+        let b = if let Some([groups, frames]) = c.frame_layout {
+            groups
+                .get()
+                .checked_mul(frames.get())
+                .context("video batch overflow")?
+                .into()
+        } else {
+            g.symbol("batch")?
+        };
         let h = g.symbol("height")?;
         let w = g.symbol("width")?;
         let seq = g.symbol("sequence")?;

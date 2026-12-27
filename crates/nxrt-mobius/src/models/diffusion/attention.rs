@@ -11,6 +11,8 @@ use std::num::NonZeroUsize;
 /// A context-conditioned block over raster rows. The first half of the
 /// feed-forward projection contains values, the second half contains gates.
 pub struct ContextBlock {
+    /// Independent sequences and frames per sequence. Each query uses its sequence's first frame.
+    pub frame_layout: Option<[NonZeroUsize; 2]>,
     pub heads: NonZeroUsize,
     pub norms: [LayerNorm; 3],
     pub spatial: PromptAttention,
@@ -50,9 +52,29 @@ impl Module for ContextBlock {
             ));
         }
         let norm = self.norms[0].forward(op, rows.clone())?;
-        let attended = self
-            .spatial
-            .forward(op, [&norm, &norm, &norm], heads, None)?;
+        let attended = if let Some([groups, frames]) = self.frame_layout {
+            let groups =
+                i64::try_from(groups.get()).map_err(|_| invalid("too many frame groups"))?;
+            let frames = i64::try_from(frames.get()).map_err(|_| invalid("too many frames"))?;
+            let width = i64::try_from(width).map_err(|_| invalid("frame width exceeds i64"))?;
+            // Fold queries into the sequence axis. Project each anchor's keys and
+            // values just once, without duplicating them for every frame.
+            let shape = op.shape(&norm)?;
+            let queries = op.reshape_to(&norm, &[groups, -1, width])?;
+            let grouped = op.reshape_to(&norm, &[groups, frames, -1, width])?;
+            let anchors = op.onnx(
+                "Gather",
+                &[(&grouped).into(), crate::builder::Input::I64(0)],
+                &[("axis", nxrt_ir::Attribute::Int(1))],
+            )?;
+            let result = self
+                .spatial
+                .forward(op, [&queries, &anchors, &anchors], heads, None)?;
+            op.reshape(&result, &shape)?
+        } else {
+            self.spatial
+                .forward(op, [&norm, &norm, &norm], heads, None)?
+        };
         let rows = op.add(&rows, &attended)?;
         let norm = self.norms[1].forward(op, rows.clone())?;
         let attended = self

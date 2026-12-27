@@ -236,6 +236,7 @@ fn context_block() -> (ContextBlock, BTreeMap<String, TensorBinding>) {
         output: linear(format!("{name}.o"), 4, 4, true),
     };
     let block = ContextBlock {
+        frame_layout: None,
         heads: 2.try_into().unwrap(),
         norms,
         spatial: attention("self", 4),
