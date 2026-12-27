@@ -766,3 +766,120 @@ fn failed_checkpoint_capture_identifies_the_unreadable_slot() {
     assert_eq!(head.version().unwrap(), *base.version());
     assert!(a.plan.stream().ensure_idle().is_err());
 }
+
+#[test]
+fn checkpoint_decision_veto_budget_and_cancellation_precede_any_state_copy() {
+    let (group, spec) = profiles();
+    let (_dir, f) = fixture("commit-check", "growth-source", &group, &spec, 2);
+    let head = start(&f.plan, &spec);
+    let base = head.version().unwrap();
+    let host = HostTensorAllocator::standalone();
+    let ready = |ticket| f.plan.warmup(ticket, &[], &mut f.outputs(), 65536).unwrap();
+    let before = f.bytes();
+    assert!(
+        ready(reserve(&head))
+            .publish_with_checkpoint(&host, 0, |_| Ok(StateDecision::Abort))
+            .unwrap()
+            .is_none()
+    );
+    let error = ready(reserve(&head))
+        .publish_with_checkpoint(&host, 35, |_| Ok(StateDecision::Publish))
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("20 retained and 16 staging"),
+        "{error}"
+    );
+    let ticket = reserve(&head);
+    let cancel = ticket.cancellation();
+    let result = ready(ticket).publish_with_checkpoint(&host, 36, |_| {
+        cancel.cancel();
+        Ok(StateDecision::Publish)
+    });
+    assert!(matches!(
+        result,
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    assert_eq!(f.bytes(), before);
+    assert_eq!(head.version().unwrap(), base);
+    check_values(&head.pin().unwrap(), &[1., 91., -1., 92.], 2.);
+}
+
+#[test]
+fn growth_publishes_only_with_a_complete_recoverable_successor() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("commit-before", "growth-source", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let base = head.pin().unwrap();
+    let host = HostTensorAllocator::standalone();
+    let seed = initializer();
+    let changes = [change(&seed)];
+    let grow = |f: &Fixture, ticket| {
+        f.plan
+            .plan_growth(ticket, &changes)
+            .unwrap()
+            .stage(LIMITS)
+            .unwrap()
+            .warmup(&[], &mut f.outputs(), 65536)
+            .unwrap()
+    };
+
+    // The two uploads succeed. The second candidate slot loses its readback.
+    let (_b, b) = fixture("commit-broken", "growth-read-failure", &group, &spec, 4);
+    let ticket = reserve(&head);
+    let receipt = ticket.receipt();
+    let err = grow(&b, ticket)
+        .publish_with_checkpoint(&host, 68, |_| Ok(StateDecision::Publish))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
+        "{err}"
+    );
+    assert!(b.plan.stream().ensure_idle().is_err());
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert_eq!(head.version().unwrap(), *base.version());
+    check_values(&head.pin().unwrap(), &[1., 91., -1., 92.], 2.);
+
+    let (_c, c) = fixture("commit-retry", "growth-target", &group, &spec, 4);
+    let ticket = reserve(&head);
+    let receipt = ticket.receipt();
+    let (published, saved) = grow(&c, ticket)
+        .publish_with_checkpoint(&host, 68, |_| {
+            assert!(receipt.outcome().is_none());
+            assert_eq!(head.version().unwrap(), *base.version());
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.bytes(), 36 + 36);
+    assert_eq!(published.state.version(), saved.version());
+    assert_eq!(saved.version().epoch(), 1);
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(saved.version().clone()))
+    );
+    drop(published);
+    drop(c);
+    let (_d, d) = fixture("commit-reload", "growth-target", &group, &spec, 4);
+    saved
+        .stage(&head, &d.plan, LIMITS)
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    assert_eq!(head.version().unwrap(), *saved.version());
+    check_values(
+        &head.pin().unwrap(),
+        &[3., 13., 14., 15., 1., 23., 24., 25.],
+        4.,
+    );
+    let next = d
+        .plan
+        .warmup(reserve(&head), &[], &mut d.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    assert_eq!(next.version().epoch(), 2);
+    check_values(&next, &[7., 17., 18., 19., 5., 27., 28., 29.], 8.);
+}

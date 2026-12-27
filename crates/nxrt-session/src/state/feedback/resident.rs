@@ -70,9 +70,18 @@ impl ResidentState {
 
     /// Explicit full snapshot, preserving the Host spec and its isolation scope.
     pub fn download(&self, host: &HostTensorAllocator) -> Result<TensorState> {
+        self.download_checked(host, || Ok(()))
+    }
+
+    fn download_checked(
+        &self,
+        host: &HostTensorAllocator,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<TensorState> {
         let spec = &self.layout.spec;
         let mut values = Vec::with_capacity(self.values.len());
         for (i, value) in self.values.iter().enumerate() {
+            check()?;
             let slot = &spec.0.slots[i];
             let dims = self.layout.slots[i].1.clone();
             values.push(
@@ -542,10 +551,17 @@ impl ReadyResidentStep {
         self,
         decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
     ) -> Result<Option<PublishedResidentStep>> {
+        self.accepted(decide)?.map(Self::publish).transpose()
+    }
+
+    fn accepted(
+        self,
+        decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
+    ) -> Result<Option<Self>> {
         self.check_destination()?;
         match decide(ResidentCandidate(&self))? {
             StateDecision::Abort => Ok(None),
-            StateDecision::Publish => self.publish().map(Some),
+            StateDecision::Publish => Ok(Some(self)),
         }
     }
 
