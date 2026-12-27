@@ -9,6 +9,7 @@ enum Score {
     Bias,
     Chunk,
     Prefix,
+    PaddedPrefix,
     RepeatKeep,
     RepeatBias,
 }
@@ -31,13 +32,18 @@ fn bank(score: Score, fixed: Option<usize>, rules: &[KvVisibility]) -> anyhow::R
     let n = g.symbol("keys")?;
     let mask = match score {
         Score::Plain => None,
-        Score::Prefix => Some(nxrt_mobius::nn::prefix_lm_mask(
-            &mut g.ops(),
-            &q,
-            &source,
-            15,
-            None,
-        )?),
+        Score::Prefix | Score::PaddedPrefix => {
+            let keep = matches!(score, Score::PaddedPrefix)
+                .then(|| g.input("keep", DataType::Bool, vec![n]))
+                .transpose()?;
+            Some(nxrt_mobius::nn::prefix_lm_mask(
+                &mut g.ops(),
+                &q,
+                &source,
+                15,
+                keep.as_ref(),
+            )?)
+        }
         Score::Chunk => Some(
             nxrt_mobius::nn::ChunkedAttentionMask::new(16)?.same_chunk_for_history(
                 &mut g.ops(),
@@ -85,6 +91,28 @@ fn bank(score: Score, fixed: Option<usize>, rules: &[KvVisibility]) -> anyhow::R
     let mut regions = graph.partition_kv_rows().expect("fixed bank").regions;
     assert_eq!(regions.len(), 1);
     Ok(regions.pop().unwrap().0)
+}
+
+#[test]
+fn only_drop_prefix_when_all_consumers_exclude_future_keys() -> anyhow::Result<()> {
+    let right = |n| KvVisibility {
+        right: Some(n),
+        ..Default::default()
+    };
+    for score in [Score::Prefix, Score::PaddedPrefix] {
+        let compact = bank(score, Some(4), &[right(0)])?;
+        let reader = compact.reader_options().next().unwrap();
+        assert!(reader.shared_score_rows);
+        assert_eq!(reader.score.is_some(), matches!(score, Score::PaddedPrefix));
+        for pair in [[right(0), right(1)], [right(1), right(0)]] {
+            let mixed = bank(score, Some(4), &pair)?;
+            let sources = mixed.reader_score_sources().collect::<Vec<_>>();
+            assert!(sources[0].is_some());
+            assert_eq!(sources[0], sources[1]);
+            assert!(mixed.reader_options().all(|r| !r.shared_score_rows));
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -139,6 +167,7 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
         Score::Bias,
         Score::Chunk,
         Score::Prefix,
+        Score::PaddedPrefix,
         Score::RepeatKeep,
         Score::RepeatBias,
     ] {
@@ -148,7 +177,9 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                 Score::Plain | Score::Chunk | Score::Prefix => vec![],
                 Score::RepeatKeep => vec![("scalar", KvRowMask::Boolean([1, 2, 4, 1], &scalar))],
                 Score::RepeatBias => vec![("scalar", KvRowMask::Additive([1, 2, 4, 1], &repeated))],
-                Score::Padding => vec![("keep", KvRowMask::padding(&keep[..n]))],
+                Score::Padding | Score::PaddedPrefix => {
+                    vec![("keep", KvRowMask::padding(&keep[..n]))]
+                }
                 Score::Bias => vec![("bias", KvRowMask::Additive([1, 2, 4, n], &biases[i]))],
             }
         });
@@ -195,7 +226,10 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                             if local == 1 && !(pos - 1..=pos).contains(&(k as i32)) {
                                 continue;
                             }
-                            if matches!(score, Score::Prefix) && k >= 15 && k as i32 > pos {
+                            if matches!(score, Score::Prefix | Score::PaddedPrefix)
+                                && k >= 15
+                                && k as i32 > pos
+                            {
                                 continue;
                             }
                             if matches!(score, Score::Chunk) && (k as i32 / 16 != pos / 16) {
@@ -206,7 +240,8 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                             {
                                 continue;
                             }
-                            if matches!(score, Score::Padding) && visible == 0 {
+                            if matches!(score, Score::Padding | Score::PaddedPrefix) && visible == 0
+                            {
                                 continue;
                             }
                             let bias = if matches!(score, Score::Bias) {
@@ -249,7 +284,7 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                         assert_eq!(ports["ends"].host_upload_bytes, 2 * 4 * 4);
                         assert!(!ports.contains_key("mask"));
                     }
-                    Score::Chunk => {
+                    Score::Chunk | Score::PaddedPrefix => {
                         assert_eq!(ports["mask"].host_upload_bytes, 2 * 4 * 32)
                     }
                     Score::Padding => assert_eq!(ports["mask"].host_upload_bytes, 2 * 32),
@@ -280,6 +315,8 @@ pub(super) fn long_bank(
         (1, false, Score::Prefix),
         (18, false, Score::Prefix),
         (18, true, Score::Prefix),
+        (18, true, Score::PaddedPrefix),
+        (18, false, Score::PaddedPrefix),
         (18, false, Score::Padding),
         (18, true, Score::Padding),
         (1, false, Score::RepeatKeep),
@@ -296,7 +333,7 @@ pub(super) fn long_bank(
         let rule = KvVisibility {
             causal: local,
             left: local.then_some(0),
-            right: None,
+            right: matches!(score, Score::PaddedPrefix).then_some(0),
         };
         // Even a zero-left window needs up to three pages when the
         // earliest of 18 queries falls on the last key of its page.
@@ -312,7 +349,7 @@ pub(super) fn long_bank(
         };
         let mask_bytes = match score {
             Score::Prefix => {
-                if queries > 1 {
+                if queries > 1 && !local {
                     queries * 4
                 } else {
                     0
@@ -377,6 +414,9 @@ pub(super) fn long_bank(
                 }
             } else if repeated {
                 f32::from(visible[i]) * (1. + 16. / n as f32)
+            } else if matches!(score, Score::PaddedPrefix) && !local && i % queries != queries - 1 {
+                // Only the final key survives padding. It is still in the future.
+                0.
             } else if local && i % queries != queries - 1 {
                 1.
             } else {
@@ -399,7 +439,7 @@ pub(super) fn long_bank(
             .collect::<std::collections::HashMap<_, _>>();
         if prefix {
             assert!(!stats.contains_key("mask"));
-            if queries > 1 {
+            if queries > 1 && !local {
                 assert_eq!(stats["ends"].host_upload_bytes, mask_bytes as u64);
             } else {
                 assert!(!stats.contains_key("ends"));

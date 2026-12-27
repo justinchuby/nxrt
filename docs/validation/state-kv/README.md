@@ -421,6 +421,11 @@ The [replica fixture](../../../crates/nxrt-engine/tests/state_kv_pages/replica/d
 checks 18 queries against 32,768 keys. A single head-shared Boolean grid
 would require 589,824 bytes. The bound reader uploads 72 bytes of ends
 plus the usual 8-byte live length. One trailing query skips the ends.
+When every consumer excludes future keys, the 18-query group also
+skips the ends. With zero right extent and only the last key marked
+valid, a single 32,768-byte padding row suffices. The first 17 outputs
+are zero and the last sees that key. The mixed-window case keeps a
+single shared grid when one reader still needs lookahead.
 These counts describe input payloads. They exclude Q, page tables, KV
 updates, device padding and temporary buffers on unfused paths.
 
