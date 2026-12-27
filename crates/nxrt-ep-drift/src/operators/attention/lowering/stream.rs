@@ -1,6 +1,6 @@
 //! One workgroup owns a query row. Revisit K to normalize before touching
 //! V. Neither scores nor probabilities leave the workgroup.
-use super::super::indexed::{MaskStorage, Pages};
+use super::super::indexed::Pages;
 use super::{Bias, Builder, Result, Value, indexed_read, literal};
 
 pub(crate) fn eligible(d: [i32; 16]) -> bool {
@@ -77,6 +77,7 @@ pub(super) fn emit(
     [query, key, value, blocks]: [Value; 4],
     lengths: Option<Value>,
     mask: Option<Bias>,
+    limits: Option<(Value, [i32; 4])>,
 ) -> Result<Value> {
     let [
         batch,
@@ -123,6 +124,18 @@ pub(super) fn emit(
         "valid"
     }
     .to_owned();
+    if let Some((port, shape)) = limits {
+        ports.push((c"limits", port));
+        let read = super::read_bounds(shape, heads);
+        if shape[3] == 2 {
+            // Clamp before stripe arithmetic, including for an empty
+            // interval whose start is INT32_MAX.
+            start = format!("max({start}, min(valid, {read}.x))");
+            end = format!("min({end}, {read}.y)");
+        } else {
+            end = format!("min({end}, {read}.x)");
+        }
+    }
     let mut visibility = String::new();
     let mut bias = String::new();
     if let Some(mask) = mask {
@@ -140,15 +153,7 @@ pub(super) fn emit(
         };
         let mk = if mask.scalar { "0" } else { "kpos" };
         let row = format!("{mb} * {} + {mh}", mask.heads);
-        if pages.mask_storage == MaskStorage::Intervals {
-            // Clamp before stripe arithmetic, including for an empty
-            // interval whose start is INT32_MAX.
-            let bounds = format!("args.mask.Read({mq}, {row}, 0, 0)");
-            start = format!("max({start}, min(valid, {bounds}.x))");
-            end = format!("min({end}, {bounds}.y)");
-        } else if pages.mask_storage == MaskStorage::RowEnds {
-            end = format!("min({end}, args.mask.Read({mq}, {row}, 0, 0).x)");
-        } else if mask.boolean {
+        if mask.boolean {
             visibility = format!(
                 r#"
       int word = {mk} / 32;

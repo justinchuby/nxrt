@@ -559,7 +559,7 @@ pub(crate) fn scores<B: AttentionBuilder>(
     key: B::Port,
     o: ScoreOptions<B::Port>,
 ) -> Result<B::Port> {
-    scores_with_cache(builder, query, key, o, CacheLayout::Dense, None)
+    scores_with_cache(builder, query, key, o, CacheLayout::Dense, None, None)
 }
 
 fn flat_cache_read(
@@ -725,6 +725,19 @@ fn flat_prefix_requires_exact_vector_storage_and_extends_only_time() {
     assert!(CacheLayout::append((), [1, 1, 1, 4], 2, i32::MAX, 4).is_none());
 }
 
+// Padding and bounds broadcast independently. The limits are addressed
+// by logical query position even when the padding row has width one.
+fn read_bounds([b, h, q, _]: [i32; 4], heads: i32) -> String {
+    let batch = if b == 1 { "0" } else { "batch" };
+    let head = if h == 1 {
+        "0".to_owned()
+    } else {
+        format!("head % {heads}")
+    };
+    let row = if q == 1 { "0" } else { "qpos" };
+    format!("args.limits.Read({row}, {batch} * {h} + {head}, 0, 0)")
+}
+
 pub(super) fn scores_with_cache<B: AttentionBuilder>(
     builder: &mut B,
     query: B::Port,
@@ -732,6 +745,7 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
     o: ScoreOptions<B::Port>,
     layout: CacheLayout<B::Port>,
     mask_limit: Option<B::Port>,
+    limits: Option<(B::Port, [i32; 4])>,
 ) -> Result<B::Port> {
     let [b, h, q, _] = B::shape(&query);
     let physical = B::shape(&key);
@@ -741,14 +755,14 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         _ => MaskStorage::Bias,
     };
     let packed = storage == MaskStorage::Packed;
-    let row_bounds = matches!(storage, MaskStorage::RowEnds | MaskStorage::Intervals);
+    let interval = limits.as_ref().is_some_and(|(_, shape)| shape[3] == 2);
     let mut inputs = vec![(c"query", query), (c"key", key)];
     let ([_, kh, k, key_width], read_key) =
         layout.bind(physical, &mut inputs, ["key", "kpos", "key_head", "d"]);
     // A score slice covers four keys. Reuse the query read across valid
     // lanes while retaining the order of the depth reduction for each key.
     let reuse_query = q == 1
-        && !row_bounds
+        && limits.is_none()
         && key_width % 4 == 0
         && k % 4 == 0
         && o.lengths.is_none()
@@ -831,24 +845,19 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         inputs.push((c"lengths", lengths));
         code.push_str(SCORE_LENGTHS);
     }
-    if row_bounds {
+    if let Some((port, shape)) = limits {
+        inputs.push((c"limits", port));
         // Keep the original length for aligning the causal/window frontier.
-        code.push_str(
-            r#"
-  int mb = args.mask_batches == 1 ? 0 : batch;
-  int mh = args.mask_heads == 1 ? 0 : head % args.query_heads;
-  int mq = args.mask.Width() == 1 ? 0 : qpos;
-  int4 bounds = args.mask.Read(mq, mb * args.mask_heads + mh, 0, 0);
-"#,
-        );
-        code.push_str(if storage == MaskStorage::Intervals {
+        let read = read_bounds(shape, o.query_heads);
+        code.push_str(&format!("int4 bounds = {read};\n"));
+        code.push_str(if interval {
             "valid = min(valid, bounds.y);\n"
         } else {
             "valid = min(valid, bounds.x);\n"
         });
     }
     code.push_str(SCORE_BOUNDS);
-    if storage == MaskStorage::Intervals {
+    if interval {
         code.push_str("blocked = blocked || kpos < bounds.x;\n");
     }
     if o.window > 0 {
@@ -867,7 +876,7 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         && o.padding.is_none();
     if packed {
         code.push_str("if (visible[lane] == 0) { result[lane] = negative_infinity; continue; }\n");
-    } else if early_boolean && !row_bounds {
+    } else if early_boolean {
         code.push_str(MASK_COORDINATES);
         code.push_str(MASK_BOOLEAN_EARLY);
     }
@@ -3209,10 +3218,6 @@ pub(super) fn compile_with_pages(
                     true,
                 )
             }
-            // Signed bounds already use the shader word representation.
-            Some(MaskStorage::RowEnds | MaskStorage::Intervals) => {
-                (builder.word_input(shape)?, true)
-            }
             Some(MaskStorage::Bias) | None => (builder.float_input(shape)?, false),
         };
         Some(Bias {
@@ -3225,6 +3230,15 @@ pub(super) fn compile_with_pages(
     } else {
         None
     };
+    let limits = pages
+        .and_then(|p| p.bounds)
+        .map(|shape| {
+            let [b, h, q, words] = shape;
+            builder
+                .word_input([1, b * h, q, words])
+                .map(|port| (port, shape))
+        })
+        .transpose()?;
     let prior = if past > 0 {
         Some((
             builder.float_input([1, batch * kh, past, depth])?,
@@ -3257,7 +3271,15 @@ pub(super) fn compile_with_pages(
         && builder.supports_subgroup()
         && stream::eligible(d)
     {
-        let output = stream::emit(&mut builder, d, pages, [q, k, v, blocks], lengths, mask)?;
+        let output = stream::emit(
+            &mut builder,
+            d,
+            pages,
+            [q, k, v, blocks],
+            lengths,
+            mask,
+            limits,
+        )?;
         return builder.finish(&[output]);
     }
     // Recheck at preparation in case a private rewrite is presented to a
@@ -3299,6 +3321,7 @@ pub(super) fn compile_with_pages(
         },
         layout(),
         None,
+        limits,
     )?;
     let probability = softmax(&mut builder, logits, None, false)?;
     let mut output = values_with_bound(&mut builder, probability, v, false, None, false, layout())?;

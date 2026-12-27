@@ -157,7 +157,7 @@ fn select(
         if matches!(
             first.score,
             ScorePort::Lengths
-                | ScorePort::Bounds(_)
+                | ScorePort::Bounds(_, None | Some(1))
                 | ScorePort::Rows(_, 1)
                 | ScorePort::Repeated(_, 1)
                 | ScorePort::Linear { heads: 1, .. }

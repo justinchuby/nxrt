@@ -15,6 +15,17 @@ enum Score {
 }
 
 fn bank(score: Score, fixed: Option<usize>, rules: &[KvVisibility]) -> anyhow::Result<KvRowRegion> {
+    build_bank(score, fixed, rules, None)
+}
+
+// The optional chunk validity operand has two heads and either one
+// static query row or the same query extent as Q.
+fn build_bank(
+    score: Score,
+    fixed: Option<usize>,
+    rules: &[KvVisibility],
+    shared: Option<bool>,
+) -> anyhow::Result<KvRowRegion> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 40,
         max_inline_bytes: 512,
@@ -44,14 +55,30 @@ fn bank(score: Score, fixed: Option<usize>, rules: &[KvVisibility]) -> anyhow::R
                 keep.as_ref(),
             )?)
         }
-        Score::Chunk(size) => Some(
-            nxrt_mobius::nn::ChunkedAttentionMask::new(size)?.same_chunk_for_history(
-                &mut g.ops(),
-                &q,
-                &source,
-                None,
-            )?,
-        ),
+        Score::Chunk(size) => {
+            let keep = shared
+                .map(|broadcast| {
+                    g.input(
+                        "keep",
+                        DataType::Bool,
+                        vec![
+                            1.into(),
+                            2.into(),
+                            if broadcast { 1.into() } else { width },
+                            n,
+                        ],
+                    )
+                })
+                .transpose()?;
+            Some(
+                nxrt_mobius::nn::ChunkedAttentionMask::new(size)?.same_chunk_for_history(
+                    &mut g.ops(),
+                    &q,
+                    &source,
+                    keep.as_ref(),
+                )?,
+            )
+        }
         Score::RepeatKeep | Score::RepeatBias => {
             let dtype = if matches!(score, Score::RepeatKeep) {
                 DataType::Bool
@@ -94,6 +121,30 @@ fn bank(score: Score, fixed: Option<usize>, rules: &[KvVisibility]) -> anyhow::R
 }
 
 #[test]
+fn padding_sharing_requires_a_static_singleton_query_axis() -> anyhow::Result<()> {
+    use nxrt_ir::state::KvScoreRows;
+    for fixed in [None, Some(4)] {
+        for shared in [false, true] {
+            let region = build_bank(
+                Score::Chunk(7),
+                fixed,
+                &[KvVisibility::default()],
+                Some(shared),
+            )?;
+            assert_eq!(
+                region.reader_options().next().unwrap().score_rows,
+                if shared {
+                    KvScoreRows::SharedVisibility
+                } else {
+                    KvScoreRows::PerQuery
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn only_drop_prefix_when_all_consumers_exclude_future_keys() -> anyhow::Result<()> {
     let right = |n| KvVisibility {
         right: Some(n),
@@ -102,14 +153,18 @@ fn only_drop_prefix_when_all_consumers_exclude_future_keys() -> anyhow::Result<(
     for score in [Score::Prefix, Score::PaddedPrefix] {
         let compact = bank(score, Some(4), &[right(0)])?;
         let reader = compact.reader_options().next().unwrap();
-        assert!(reader.shared_score_rows);
+        assert_eq!(reader.score_rows, nxrt_ir::state::KvScoreRows::Shared);
         assert_eq!(reader.score.is_some(), matches!(score, Score::PaddedPrefix));
         for pair in [[right(0), right(1)], [right(1), right(0)]] {
             let mixed = bank(score, Some(4), &pair)?;
             let sources = mixed.reader_score_sources().collect::<Vec<_>>();
             assert!(sources[0].is_some());
             assert_eq!(sources[0], sources[1]);
-            assert!(mixed.reader_options().all(|r| !r.shared_score_rows));
+            assert!(
+                mixed
+                    .reader_options()
+                    .all(|r| r.score_rows != nxrt_ir::state::KvScoreRows::Shared)
+            );
         }
     }
     Ok(())
@@ -291,7 +346,9 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                         assert_eq!(ports["bounds"].host_upload_bytes, 2 * 4 * 8);
                     }
                     Score::PaddedPrefix => {
-                        assert_eq!(ports["mask"].host_upload_bytes, 2 * 4 * 32)
+                        assert!(!ports.contains_key("mask"));
+                        assert_eq!(ports["padding"].host_upload_bytes, 2 * 32);
+                        assert_eq!(ports["ends"].host_upload_bytes, 2 * 4 * 4);
                     }
                     Score::Padding => assert_eq!(ports["mask"].host_upload_bytes, 2 * 32),
                     Score::RepeatKeep => {
@@ -473,6 +530,80 @@ pub(super) fn long_bank(
         }
         assert_eq!(stats["blocks"].host_upload_bytes, (pages * 4) as u64);
     }
+    padded_chunks(store, pin, plugin)
+}
+
+// Each head has a different set of holes. Swap them on the second
+// bind with unchanged KV, including a completely hidden early chunk.
+fn padded_chunks(
+    store: &PagedKvStore,
+    pin: &PagedHistory,
+    plugin: Option<Arc<PluginExecutionProvider>>,
+) -> anyhow::Result<()> {
+    let n = pin.rows();
+    let queries = 18;
+    let pages = n / 16;
+    let layout = ReplicaLayout {
+        blocks: pages,
+        blocks_per_sequence: pages,
+        queries,
+        batch: 1,
+    };
+    let rule = KvVisibility::default();
+    let placement = || match &plugin {
+        Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+        None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+    };
+    let padding = 2 * n;
+    let bounds = queries * 8;
+    let budget = pages * (16 * 16 + 4) + 8 + queries * 2 * 2 * 4 * 2 + padding + bounds;
+    let compile = |limit| {
+        store.compile_bound_rows(
+            layout,
+            build_bank(Score::Chunk(n - 8), Some(queries), &[rule], Some(true))?,
+            placement(),
+            limit,
+            false,
+        )
+    };
+    let err = compile(budget - 1).err().expect("one byte short");
+    assert!(err.to_string().contains("binding bytes"), "{err:#}");
+    let mut reader = compile(budget)?;
+    if plugin.is_some() {
+        assert!(
+            reader.graph().num_nodes() > 0
+                && reader.graph().nodes().values().all(is_plugin_fused_node)
+        );
+    }
+    let mut keep = vec![0u8; padding];
+    // Head 0 sees an isolated early key, then two keys averaging 9.
+    // Head 1 sees only the very last key, with value 17.
+    for k in [n - 9, n - 6, n - 1, 2 * n - 1] {
+        keep[k] = 1;
+    }
+    let q = vec![0.; queries * 4];
+    for swap in 0..2 {
+        let feeds = KvRowInputs {
+            rows: &[("q", &q)],
+            masks: &[("keep", KvRowMask::Boolean([1, 2, 1, n], &keep))],
+        };
+        let (result, writes) = reader.read(&[(pin, feeds)])?;
+        assert_eq!(writes.pages, if swap == 0 { pages } else { 0 });
+        assert_eq!(result[0][0].len(), queries * 4);
+        for (i, v) in result[0][0].chunks_exact(2).enumerate() {
+            let head = (i / queries) ^ swap;
+            let last = i % queries >= queries - 8;
+            let want = [[1., 9.], [0., 17.]][head][usize::from(last)];
+            assert_eq!(v, [want, -want], "head {head}, query {i}, bind {swap}");
+        }
+        keep.rotate_left(n);
+    }
+    let stats = reader
+        .binding_transfers()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(stats["bounds"].host_upload_bytes, (2 * bounds) as u64);
+    assert_eq!(stats["padding"].host_upload_bytes, (2 * padding) as u64);
+    assert!(!stats.contains_key("mask"));
     Ok(())
 }
 
