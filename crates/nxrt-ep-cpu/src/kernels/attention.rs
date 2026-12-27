@@ -782,35 +782,96 @@ fn nonzero_end(mut row: &[u8]) -> Option<usize> {
     row.iter().rposition(|&x| x != 0).map(|last| last + 1)
 }
 
-/// Combines `ai.onnx::Attention`'s stage-3 masking — per-batch padding
-/// frontier, offset-aware causal frontier, and the additive/boolean
-/// `attn_mask` — into the shared core's [`AttnBias`] hook. Its `at` mirrors the
-/// original kernel's per-`(b, qh, i, j)` branch exactly: a padded or
-/// causally-masked position returns `-inf` (added to the finite scaled score,
-/// which is equivalent to overwriting it), otherwise it returns the resolved
-/// `attn_mask` bias. This lets the core apply masking additively with
-/// `cfg.causal = false`, reproducing the standalone loop bit-for-bit.
+/// All lanes either share a complete cache or use external valid lengths.
+/// Only the latter aligns queries against the end of each valid prefix.
+enum KeyExtent<'a> {
+    Full {
+        past: usize,
+    },
+    External {
+        lengths: Cow<'a, [i64]>,
+        queries: i64,
+        longest_lane: usize,
+    },
+}
+
+impl<'a> KeyExtent<'a> {
+    fn external(
+        view: &'a TensorView<'_>,
+        batch: usize,
+        queries: usize,
+        keys: usize,
+        storage: Option<StorageMetadata>,
+    ) -> Result<Self> {
+        // Only the private storage operator admits narrow controls.
+        let narrow = storage.is_some() && view.dtype == DataType::Int32;
+        if (!narrow && view.dtype != DataType::Int64) || view.shape != [batch] {
+            let dtype = if storage.is_some() {
+                "INT32 or INT64"
+            } else {
+                "INT64"
+            };
+            return Err(EpError::KernelFailed(format!(
+                "Attention: nonpad_kv_seqlen must be {dtype} [{batch}], one length per batch lane, got {:?} {:?}",
+                view.dtype, view.shape
+            )));
+        }
+        let lengths = if narrow {
+            Cow::Owned(super::to_dense_i64(view)?)
+        } else {
+            crate::dtype::to_dense_borrowed::<i64>("Attention: nonpad_kv_seqlen", view)?
+        };
+        let mut longest_lane = 0;
+        for (lane, &length) in lengths.iter().enumerate() {
+            if length < 0 || length as u64 > keys as u64 {
+                return Err(EpError::KernelFailed(format!(
+                    "Attention: nonpad_kv_seqlen[{lane}]={length} must be in 0..={keys}, supply a valid prefix of the current K/V tensors"
+                )));
+            }
+            if length > lengths[longest_lane] {
+                longest_lane = lane;
+            }
+        }
+        let queries = i64::try_from(queries).map_err(|_| EpError::KernelFailed(format!(
+            "Attention: query length {queries} exceeds INT64 positions, use a smaller query block"
+        )))?;
+        Ok(Self::External {
+            lengths,
+            queries,
+            longest_lane,
+        })
+    }
+
+    /// Valid key count and first query position. An external position can
+    /// be negative even though the valid key count cannot.
+    #[inline]
+    fn lane(&self, b: usize, total: usize) -> (usize, i64) {
+        match self {
+            Self::Full { past } => (total, *past as i64),
+            Self::External {
+                lengths, queries, ..
+            } => {
+                let length = lengths[b];
+                (length as usize, length - queries)
+            }
+        }
+    }
+}
+
 struct AttnMaskBias<'a> {
     mask: &'a Mask<'a>,
     is_causal: bool,
     total_seq: usize,
-    /// Per-batch causal offset: query `i` attends key `j` iff `j <= i + offset`.
-    offsets: &'a [i64],
-    /// Per-batch padding frontier: keys at `j >= limit` are masked regardless
-    /// of causality. `None` when there is no external-cache padding.
-    pad_limits: &'a [Option<i64>],
+    extent: KeyExtent<'a>,
 }
 
 impl AttnMaskBias<'_> {
-    /// Exclusive end before any mask holes. The causal frontier is monotone
-    /// in query order and padding is fixed for each batch lane.
+    /// Exclusive end before any mask holes.
     fn row_end(&self, b: usize, i: usize, capacity: usize) -> usize {
-        let mut end = capacity;
-        if let Some(limit) = self.pad_limits[b] {
-            end = end.min(usize::try_from(limit.max(0)).unwrap_or(usize::MAX));
-        }
+        let (valid, offset) = self.extent.lane(b, self.total_seq);
+        let mut end = capacity.min(valid);
         if self.is_causal {
-            let frontier = self.offsets[b].saturating_add(i as i64).saturating_add(1);
+            let frontier = offset.saturating_add(i as i64).saturating_add(1);
             end = end.min(usize::try_from(frontier.max(0)).unwrap_or(usize::MAX));
         }
         match self.mask {
@@ -823,12 +884,8 @@ impl AttnMaskBias<'_> {
 impl AttnBias for AttnMaskBias<'_> {
     #[inline]
     fn at(&self, b: usize, head: usize, i: usize, j: usize) -> f32 {
-        if let Some(limit) = self.pad_limits[b]
-            && (j as i64) >= limit
-        {
-            return f32::NEG_INFINITY;
-        }
-        if self.is_causal && (j as i64) > i as i64 + self.offsets[b] {
+        let (valid, offset) = self.extent.lane(b, self.total_seq);
+        if j >= valid || (self.is_causal && j as i64 > offset.saturating_add(i as i64)) {
             return f32::NEG_INFINITY;
         }
         self.mask.bias(b, head, i, j)
@@ -839,12 +896,22 @@ impl AttnBias for AttnMaskBias<'_> {
         if queries.is_empty() {
             return 0;
         }
-        // Both products share a width across heads and batch lanes. The
-        // last query bounds every earlier row, even for negative offsets.
-        let capacity = (0..self.pad_limits.len())
-            .map(|b| self.row_end(b, queries.end - 1, capacity))
-            .max()
-            .unwrap_or(0);
+        // Both padding and the causal frontier grow monotonically with
+        // valid length. The last query of the longest lane bounds the block.
+        let lane = match &self.extent {
+            KeyExtent::Full { .. } => 0,
+            KeyExtent::External {
+                lengths,
+                longest_lane,
+                ..
+            } => {
+                if lengths.is_empty() {
+                    return 0;
+                }
+                *longest_lane
+            }
+        };
+        let capacity = self.row_end(lane, queries.end - 1, capacity);
         let Mask::Bool { data, shape, keys } = self.mask else {
             return capacity;
         };
@@ -1052,20 +1119,6 @@ impl AttentionKernel {
                     .into(),
             ));
         }
-        let nonpad_kv_seqlen: Option<Vec<i64>> = if has_nonpad {
-            let seqlen = super::to_dense_i64(&inputs[6])?;
-            if seqlen.len() != q_batch {
-                return Err(EpError::KernelFailed(format!(
-                    "Attention: nonpad_kv_seqlen length {} must equal batch_size {}",
-                    seqlen.len(),
-                    q_batch
-                )));
-            }
-            Some(seqlen)
-        } else {
-            None
-        };
-
         // Standard `ai.onnx::Attention` on host Float32 with a persistent
         // fixed-stride / in-place BHSD KV cache binding can run directly on the
         // zero-copy storage path instead of allocating and copying the entire
@@ -1177,6 +1230,11 @@ impl AttentionKernel {
                  {kv_heads} (MHA/GQA/MQA)"
             )));
         }
+        let extent = if has_nonpad {
+            KeyExtent::external(&inputs[6], batch, q_seq, total_seq, self.storage)?
+        } else {
+            KeyExtent::Full { past: past_seq }
+        };
         crate::trace::record_kernel_metrics(inputs, outputs, || {
             // Dominant SDPA work: QKᵀ and probability·V MACs (two FLOPs each),
             // plus the standalone softmax estimate over every score.
@@ -1216,72 +1274,27 @@ impl AttentionKernel {
             Mask::None
         };
 
-        // Normalize the op-specific inputs onto the shared SDPA core. Q/K/V are
-        // already dense `BNSH` (`[batch, heads, seq, dim]`) after `to_bhsd` and
-        // the cache concat, which is exactly the [`SdpaTensors`] contract, so no
-        // repacking is needed. All op-specific masking (per-batch padding and
-        // causal frontiers + `attn_mask`) folds into a single [`AttnBias`], and
-        // `ai.onnx::Attention`'s overflow-safe √scale maps to
-        // [`ScaleMode::SplitSqrt`]. The core reproduces the exact
-        // `scale → [softcap] → +mask → softmax → ·V` sequence this kernel used
-        // to inline, so outputs are bit-for-bit identical.
-        //
-        // Per-batch causal offset: query in-block index `i` attends key `j` iff
-        // `j <= i + offset`. With an external cache the offset is
-        // `nonpad_kv_seqlen[b] - q_seq`; with an in-op past cache it is
-        // `past_seq`; otherwise 0. The per-batch padding frontier masks keys at
-        // `j >= nonpad_kv_seqlen[b]` regardless of causal mode.
-        let mut offsets = vec![0i64; batch];
-        let mut pad_limits: Vec<Option<i64>> = vec![None; batch];
-        for b in 0..batch {
-            offsets[b] = match &nonpad_kv_seqlen {
-                Some(seqlen) => seqlen[b] - q_seq as i64,
-                None => past_seq as i64,
-            };
-            pad_limits[b] = nonpad_kv_seqlen.as_ref().map(|seqlen| seqlen[b]);
-        }
         let bias = AttnMaskBias {
             mask: &mask,
             is_causal: self.is_causal,
             total_seq,
-            offsets: &offsets,
-            pad_limits: &pad_limits,
+            extent,
         };
         let mut bounds = Vec::new();
         let mut storage_bounds_exact = false;
-        if self.window.is_active() {
+        if self.window.is_active()
+            || (matches!(operands, AttentionKv::Storage { .. })
+                && (self.is_causal || has_nonpad || matches!(mask, Mask::Bool { .. })))
+        {
             bounds.reserve(batch * q_seq);
             for b in 0..batch {
-                let valid = pad_limits[b].map_or(total_seq, |limit| {
-                    (limit.max(0) as u64).min(total_seq as u64) as usize
-                });
+                let (valid, offset) = bias.extent.lane(b, total_seq);
                 for i in 0..q_seq {
                     bounds.push(self.window.key_range(
-                        offsets[b].saturating_add(i as i64),
+                        offset.saturating_add(i as i64),
                         valid,
                         self.is_causal,
                     ));
-                }
-            }
-        } else if matches!(operands, AttentionKv::Storage { .. })
-            && (self.is_causal
-                || pad_limits.iter().any(Option::is_some)
-                || matches!(mask, Mask::Bool { .. }))
-        {
-            // Bound `sdpa_storage` to the active `[lo, hi)` key range per `(b, i)`.
-            bounds.reserve(batch * q_seq);
-            for b in 0..batch {
-                let valid = pad_limits[b].map_or(total_seq, |limit| {
-                    (limit.max(0) as u64).min(total_seq as u64) as usize
-                });
-                for i in 0..q_seq {
-                    let end = if self.is_causal {
-                        (offsets[b].saturating_add(i as i64).saturating_add(1).max(0) as usize)
-                            .min(valid)
-                    } else {
-                        valid
-                    };
-                    bounds.push((0, end));
                 }
             }
         }
@@ -1876,8 +1889,7 @@ mod tests {
         let bias = AttnMaskBias {
             mask: &mask,
             is_causal: false,
-            offsets: &[0],
-            pad_limits: &[None],
+            extent: KeyExtent::Full { past: 0 },
             total_seq: 10,
         };
         assert_eq!(bias.key_prefix(10, 0..1), 0);
@@ -1990,8 +2002,7 @@ mod tests {
                     data: Cow::Borrowed(data),
                 },
                 is_causal: false,
-                offsets: &[0, 0],
-                pad_limits: &[None, None],
+                extent: KeyExtent::Full { past: 0 },
                 total_seq: capacity,
             }
             .key_prefix(capacity, 0..shape.iter().rev().nth(1).copied().unwrap_or(1))
@@ -2026,8 +2037,7 @@ mod tests {
                     data: Cow::Borrowed(&data),
                 },
                 is_causal: false,
-                offsets: &[0, 0],
-                pad_limits: &[None, None],
+                extent: KeyExtent::Full { past: 0 },
                 total_seq: 8,
             }
             .key_prefix(8, queries)
@@ -2041,16 +2051,17 @@ mod tests {
     }
 
     #[test]
-    fn implicit_prefix_intersects_lane_frontiers_before_combining_them() {
+    fn longest_valid_prefix_bounds_every_lane_even_for_negative_positions() {
+        let lengths = Owned::i64(&[2], &[53, 300]);
+        let view = lengths.view();
         let mut bias = AttnMaskBias {
             mask: &Mask::None,
             is_causal: true,
-            offsets: &[-80, 4],
-            pad_limits: &[Some(300), Some(53)],
+            extent: KeyExtent::external(&view, 2, 380, 512, None).unwrap(),
             total_seq: 512,
         };
-        assert_eq!(bias.key_prefix(512, 0..64), 53);
-        assert_eq!(bias.key_prefix(512, 64..128), 53);
+        assert_eq!(bias.key_prefix(512, 0..64), 0);
+        assert_eq!(bias.key_prefix(512, 64..128), 48);
         assert_eq!(bias.key_prefix(512, 128..192), 112);
         assert_eq!(bias.key_prefix(64, 128..192), 64);
         assert_eq!(bias.key_prefix(512, 0..0), 0);
@@ -2067,6 +2078,8 @@ mod tests {
 
     #[test]
     fn row_bias_matches_pointwise_broadcast_causal_and_padding() {
+        let lengths = Owned::i64(&[2], &[1, 5]);
+        let view = lengths.view();
         for shape in [&[][..], &[0], &[1], &[3, 4], &[2, 1, 7], &[2, 1, 3, 6]] {
             let len = shape.iter().product::<usize>();
             let floats: Vec<_> = (0..len).map(|v| v as f32 / 7.0 - 1.0).collect();
@@ -2089,8 +2102,7 @@ mod tests {
                         mask: &mask,
                         is_causal,
                         total_seq: 6,
-                        offsets: &[-2, 2],
-                        pad_limits: &[None, Some(4)],
+                        extent: KeyExtent::external(&view, 2, 3, 6, None).unwrap(),
                     };
                     for start in 0..3 {
                         for end in start + 1..=3 {
@@ -3428,6 +3440,95 @@ mod tests {
             &mut [out.view_mut()],
         );
         assert!(err.is_err(), "nonpad_kv_seqlen must error for opset 23");
+    }
+
+    #[test]
+    fn external_prefixes_borrow_dense_lengths_and_rebind_strided_lanes() {
+        let aligned = [0i64, 1, 3];
+        let dense = TensorView::new(
+            nxrt_ep_api::DevicePtr(aligned.as_ptr().cast()),
+            DataType::Int64,
+            &[3],
+            &[1],
+            nxrt_ep_api::DeviceId::cpu(),
+        );
+        assert!(
+            matches!(KeyExtent::external(&dense, 3, 2, 3, None).unwrap(),
+            KeyExtent::External { lengths: Cow::Borrowed(data), .. } if std::ptr::eq(data.as_ptr(), aligned.as_ptr()))
+        );
+        let strided = Owned::i64(&[5], &[3, -1, 0, -1, 1]).with_view(&[3], &[2]);
+        let q = Owned::zeros_f32(&[3, 1, 2, 1]);
+        let k = Owned::zeros_f32(&[3, 1, 3, 1]);
+        let v = Owned::f32(&[3, 1, 3, 1], &[1., 3., 5., 7., 9., 11., 13., 15., 17.]);
+        let mut kernel = kernel_v(25, None, true, None, None, 0, 0.);
+        for left in [None, Some(1)] {
+            kernel.window.left = left;
+            let last = if left.is_some() { 4. } else { 3. };
+            for (lengths, expected) in [
+                (dense, [0., 0., 0., 7., 14., last + 12.]),
+                (strided.view(), [2., last, 0., 0., 0., 13.]),
+            ] {
+                let mut out = Owned::zeros_f32(&[3, 1, 2, 1]);
+                kernel
+                    .execute(
+                        &[
+                            q.view(),
+                            k.view(),
+                            v.view(),
+                            absent(),
+                            absent(),
+                            absent(),
+                            lengths,
+                        ],
+                        &mut [out.view_mut()],
+                    )
+                    .unwrap();
+                // Averaging three keys can round. Empty rows must stay exactly zero.
+                for (got, want) in out.to_f32().into_iter().zip(expected) {
+                    assert!(
+                        (got - want).abs() <= 2. * f32::EPSILON * want.abs(),
+                        "left={left:?}, expected {want}, got {got}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn external_lengths_validate_each_lane_before_writing_context() {
+        let q = Owned::zeros_f32(&[2, 1, 2, 1]);
+        let k = Owned::zeros_f32(&[2, 1, 3, 1]);
+        let v = Owned::f32(&[2, 1, 3, 1], &[1., 3., 5., 7., 9., 11.]);
+        for (lengths, reason) in [
+            (Owned::i64(&[2], &[3, -1]), "[1]=-1"),
+            (Owned::i64(&[2], &[1, 4]), "[1]=4"),
+            (Owned::i64(&[2], &[i64::MIN, 3]), "[0]=-9223372036854775808"),
+            (Owned::i64(&[2], &[0, i64::MAX]), "[1]=9223372036854775807"),
+            (Owned::i64(&[2, 1], &[1, 3]), "INT64 [2]"),
+            (Owned::i32(&[2], &[1, 3]), "INT64 [2]"),
+        ] {
+            let mut out = Owned::f32(&[2, 1, 2, 1], &[42.; 4]);
+            let err = kernel_v(25, None, true, None, None, 0, 0.)
+                .execute(
+                    &[
+                        q.view(),
+                        k.view(),
+                        v.view(),
+                        absent(),
+                        absent(),
+                        absent(),
+                        lengths.view(),
+                    ],
+                    &mut [out.view_mut()],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("nonpad_kv_seqlen") && err.contains(reason),
+                "{err}"
+            );
+            assert_eq!(out.to_f32(), [42.; 4]);
+        }
     }
 
     #[test]

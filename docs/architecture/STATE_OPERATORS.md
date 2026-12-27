@@ -660,6 +660,14 @@ the original key axis for addressing that mask. A zero prefix yields empty
 rows. The length controls visibility only. It never changes the history
 length, commit cursor, or another reader's alignment.
 
+The CPU tensor kernel validates the same interval `0..=L` for every lane
+before computing the context. It borrows an aligned, contiguous INT64
+vector directly. Only private `StorageAttention` also accepts INT32 lengths.
+For a block of queries, the longest valid prefix gives an upper bound
+on the keys needed by every lane. Shorter lanes still apply their own
+padding, causal alignment and mask. No separate per-lane offset or padding
+array is needed.
+
 Probe `KvReaderOptions::alignment` for every reader. Direct FP32 rows
 consume `KvRowMask::ValidLength` as one borrowed INT64 per lane and
 expose signed `KvQueryRow::query_start` and checked `valid_keys` to
