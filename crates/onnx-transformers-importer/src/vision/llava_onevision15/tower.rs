@@ -82,7 +82,7 @@ impl ImportedLlavaOnevision15Vision {
     }
 }
 
-/// Import the complete Rice-ViT vision tower from its Transformers parent.
+/// Import the complete Rice-ViT vision tower from a standalone or parent checkpoint.
 /// Feed flattened Float32 processor patches with metadata from `prepare_inputs`.
 pub fn import_llava_onevision15_vision_checkpoint(
     directory: &Path,
@@ -121,18 +121,18 @@ pub fn import_llava_onevision15_vision_checkpoint(
             && theta > 0.,
         "Rice-ViT needs axial rotary with a head width divisible by four and a consistent positive rope_theta; restore the original vision_config"
     );
-    let block_keys = (0..depth).flat_map(block::block_keys).collect::<Vec<_>>();
-    let keys = [WEIGHT]
+    let keys = [cfg.key(WEIGHT)]
         .into_iter()
-        .chain(prelude::KEYS)
-        .chain(merger::KEYS)
-        .chain(block_keys.iter().map(String::as_str))
+        .chain(prelude::keys(&cfg))
+        .chain(merger::KEYS.map(|key| cfg.key(key)))
+        .chain((0..depth).flat_map(|layer| block::block_keys(&cfg, layer)))
         .collect::<Vec<_>>();
-    let source = open_component(directory, "visual.", &keys, admission.clone())?;
-    let allowed = keys.into_iter().collect::<BTreeSet<_>>();
+    let allowed = keys.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
+    let source = open_component(directory, cfg.prefix, &keys, admission.clone())?;
     if let Some((unexpected, _)) = source
         .tensors()
-        .find(|(key, _)| key.starts_with("visual.") && !allowed.contains(key))
+        .find(|(key, _)| key.starts_with(cfg.prefix) && !allowed.contains(key))
     {
         anyhow::bail!(
             "unexpected Rice-ViT checkpoint tensor {unexpected:?}; restore the original vision tower tensors"

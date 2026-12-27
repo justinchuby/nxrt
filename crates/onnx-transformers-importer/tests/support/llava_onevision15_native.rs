@@ -122,15 +122,63 @@ fn llava_onevision15_vision_matches_stages_for_unequal_frames() {
     let frames = ints(vec![14], &plan.frame_ids);
     let patch_rows = ints(vec![12], &plan.patch_rows);
     let pixels = Tensor::from_f32(&[12, 4], &vals(48, 3)).unwrap();
+    let feeds = [
+        ("pixel_values", &pixels),
+        ("position_yx", &pos),
+        ("frame_pack", &pack),
+        ("frame_ids", &frames),
+        ("patch_rows", &patch_rows),
+    ];
     let output = session(tower.graph, tower.weights, "none")
-        .run(&[
-            ("pixel_values", &pixels),
-            ("position_yx", &pos),
-            ("frame_pack", &pack),
-            ("frame_ids", &frames),
-            ("patch_rows", &patch_rows),
-        ])
+        .run(&feeds)
         .unwrap();
+    let standalone = tempfile::tempdir().unwrap();
+    let mut vision_config = config["vision_config"].clone();
+    vision_config["model_type"] = json!("llava_onevision1_5_vision");
+    vision_config["architectures"] = json!(["LlavaOnevision15VisionModel"]);
+    vision_config["dtype"] = json!("bfloat16");
+    let standalone_tensors = tensors
+        .iter()
+        .filter_map(|tensor| {
+            let role = tensor.name.strip_prefix("visual.")?;
+            let name = match role {
+                "class_embedding" | "class_pos_emb" => format!("cls_embeddings.{role}"),
+                _ => role.to_owned(),
+            };
+            Some(SourceTensor {
+                name,
+                shape: tensor.shape.clone(),
+                dtype: tensor.dtype,
+                bytes: tensor.bytes.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    write_checkpoint(
+        standalone.path(),
+        &vision_config,
+        &standalone_tensors,
+        false,
+    );
+    let bare =
+        import_llava_onevision15_vision_checkpoint(standalone.path(), admission.clone(), options)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    let cls = bare
+        .weights
+        .named_initializer("cls_embeddings.class_embedding")
+        .unwrap();
+    assert!(
+        bare.weights
+            .external_mmap_provenance(cls.weight())
+            .is_some()
+    );
+    let bare = session(bare.graph, bare.weights, "none")
+        .run(&feeds)
+        .unwrap();
+    assert_eq!(bare.len(), output.len());
+    for (bare, parent) in bare.iter().zip(&output) {
+        assert_eq!(bare.shape, parent.shape);
+        assert_eq!(bare.as_bytes(), parent.as_bytes());
+    }
     let stem =
         import_llava_onevision15_patch_stem_checkpoint(root.path(), admission.clone(), options)
             .unwrap();
