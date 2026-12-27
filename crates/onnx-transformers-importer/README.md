@@ -1761,16 +1761,16 @@ are separate.
 audio-placeholder graph. Feed `audio_embeds` as `projected_features` in
 placeholder order; pass zero rows for text-only steps. The resulting
 `inputs_embeds` feed the decoder with ordinary positions and explicit KV.
-For centered Voxtral Realtime feature extraction on already padded mono
-16 kHz PCM, use `LogMelExtractor::new(128, 16000)` and
-`extract_with_log_reference` with the processor's `global_log_mel_max`
-(1.5 for the pinned profile). This clamps the quiet bins against a fixed
-reference rather than the clip peak. `import_voxtral_realtime_padding`
-reads original `tekken.json` timing and control IDs. Its `offline_plan`
-returns the silence to prepend and append at the tokenizer sample rate,
-including alignment to a whole audio token. The prefix is BOS followed
-by the planned number of streaming-pad IDs. Live chunk scheduling and
-transcription execution are separate.
+`import_voxtral_realtime_input_profile` cross-checks the original processor,
+Tekken tokenizer, and model metadata before opening weights. Apply its
+`padding.offline_plan` to mono PCM at the declared sample rate. Extract
+centered, periodic-Hann Slaney log-mel features with the declared FFT and hop,
+dropping the final centered frame. Use `LogMelExtractor::extract_with_log_reference`
+for a fixed reference (1.5 in the released processor) or `extract` for clip-peak
+normalization when the reference is null. Pack the mel-major output as
+`[1, mel_bins, audio_tokens, mel_frames_per_token]` in the graph's input dtype.
+The text prefix is BOS followed by the planned number of streaming-pad IDs.
+Live chunk scheduling and transcription execution are separate.
 
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,
