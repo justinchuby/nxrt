@@ -148,3 +148,6 @@ pub use workflow::{NoiseInput, TokenPipelineOptions, import_diffusers, import_to
 mod flow;
 pub use flow::FlowGeometry;
 mod checker;
+
+mod dance;
+pub use dance::{DanceDiffusion, inspect_dance_diffusion};

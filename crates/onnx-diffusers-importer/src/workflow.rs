@@ -541,21 +541,7 @@ fn assemble(
         )?);
         workflow = workflow.step(invoke("initialize", [("x", "noise")], [("y", "initial")]));
     }
-    workflow = workflow.onnx_component("clip", "clip.onnx", clip.ports()?);
-    let mut model = ModelAssembly::new(
-        "clip",
-        ComponentArtifact::from_graph(clip.graph),
-        clip.weights,
-    );
-    for stage in stages {
-        workflow =
-            workflow.onnx_component(stage.name, format!("{}.onnx", stage.name), stage.ports()?);
-        model = model.component(
-            stage.name,
-            ComponentArtifact::from_graph(stage.graph),
-            stage.weights,
-        )?;
-    }
+    let (mut workflow, mut model) = register_stages(workflow, clip, stages)?;
     workflow = workflow.step(WorkflowStep::Loop {
         setup: vec![],
         steps: body,
@@ -851,4 +837,32 @@ fn mix_latents(limits: GraphLimits, latent: [usize; 4], gains: &[[f32; 2]]) -> R
     let mixed = op.add(&x, &z)?;
     g.output("mixed", &mixed)?;
     Ok(g.finish()?)
+}
+mod audio;
+
+fn register_stages(
+    mut workflow: WorkflowBuilder,
+    primary: Stage,
+    stages: impl IntoIterator<Item = Stage>,
+) -> Result<(WorkflowBuilder, ModelAssembly<WeightStore>)> {
+    workflow = workflow.onnx_component(
+        primary.name,
+        format!("{}.onnx", primary.name),
+        primary.ports()?,
+    );
+    let mut model = ModelAssembly::new(
+        primary.name,
+        ComponentArtifact::from_graph(primary.graph),
+        primary.weights,
+    );
+    for stage in stages {
+        workflow =
+            workflow.onnx_component(stage.name, format!("{}.onnx", stage.name), stage.ports()?);
+        model = model.component(
+            stage.name,
+            ComponentArtifact::from_graph(stage.graph),
+            stage.weights,
+        )?;
+    }
+    Ok((workflow, model))
 }
