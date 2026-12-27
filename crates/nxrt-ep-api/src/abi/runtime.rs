@@ -1012,6 +1012,21 @@ impl PreparedDeviceInvocation {
         )
     }
 
+    /// Upload immutable, owned native-endian Host bytes directly. The payload
+    /// must have the compiled input's exact size and element alignment. For
+    /// borrowed or unaligned data use [Self::upload_input] to stage a copy.
+    /// A failed transfer with uncertain completion retains both endpoints
+    /// in the issuing runtime's quarantine.
+    pub fn upload_retained_input(
+        &self,
+        slot: usize,
+        bytes: crate::HostOutputBytes,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        let contract = self.geometry().invocation_partition(extents)?;
+        super::device::upload_retained_input(&self.kernel.shared, &contract, slot, bytes)
+    }
+
     /// Fill one input-sized Host range and upload it synchronously. An
     /// optional completed tensor and its issuing stream seed the start of
     /// the range by synchronous readback. It must be nonempty, fit and

@@ -244,6 +244,30 @@ fn tensor_size_rejects_null_arguments_and_strings_with_actionable_status() {
 }
 
 #[test]
+fn retained_upload_is_read_only_and_releases_the_owner_on_drop() {
+    let owner = Arc::new([1u8, 2, 3, 4]);
+    struct Payload(Arc<[u8; 4]>);
+    impl AsRef<[u8]> for Payload {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_ref()
+        }
+    }
+    let bytes = crate::HostOutputBytes::retain(Payload(owner.clone()));
+    let value = tensor_size_value(HostOrtValueStorage::Upload(bytes));
+    assert_eq!(tensor_size(&value), 4);
+    assert_eq!(value.data_ptr(), owner.as_ptr().cast());
+    assert_eq!(Arc::strong_count(&owner), 2);
+    let raw = ptr::from_ref(&value).cast_mut().cast();
+    let mut out = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+    let status = unsafe { host_get_tensor_mutable_data(raw, &mut out) };
+    assert!(!status.is_null());
+    assert!(out.is_null());
+    release_status(status);
+    drop(value);
+    assert_eq!(Arc::strong_count(&owner), 1);
+}
+
+#[test]
 fn tensor_size_fences_storage_owner_panics() {
     #[derive(Debug)]
     struct PanickingStorage;
