@@ -39,6 +39,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         "backbone_feature_sizes":[[8,8],[4,4],[2,2]]
     });
     config["num_maskmem"] = json!(3);
+    config["max_object_pointers_in_encoder"] = json!(3);
     config["memory_encoder_hidden_size"] = json!(8);
     config["memory_encoder_output_channels"] = json!(4);
     config["mask_downsampler_embed_dim"] = json!(8);
@@ -490,11 +491,11 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         tracked: Vec::new(),
     });
     let mut first_memory: Option<Tensor> = None;
-    for frame in 0..3 {
+    for (ordinal, frame) in [0, 1, 4].into_iter().enumerate() {
         let prior = state.pin().unwrap();
         let committed = prior.get();
         let rgb = (0..35)
-            .flat_map(|pixel| [(64 + frame * 32 + pixel * 3) as u8, 17, 237])
+            .flat_map(|pixel| [(64 + ordinal * 32 + pixel * 3) as u8, 17, 237])
             .collect::<Vec<_>>();
         let prepared = preprocessor
             .preprocess_sampled_video_frames(SampledVideo {
@@ -502,7 +503,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     width: 7,
                     height: 5,
                     fps: 24.,
-                    frame_count: 3,
+                    frame_count: 5,
                 },
                 indices: vec![frame as u32],
                 frames: vec![rgb],
@@ -566,7 +567,8 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     &[("prior_frames", &committed.bank)],
                 )
                 .unwrap();
-            assert_eq!(plan.read_slots, (0..frame as i64).collect::<Vec<_>>());
+            assert_eq!(plan.read_slots, [0]);
+            assert_eq!(plan.read_pointer_slots, [0]);
             let memory = history.tensor("memory_features").unwrap();
             assert_eq!(
                 &memory.as_bytes()[..32],
@@ -710,8 +712,13 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         let driver_prior = bank.pin().unwrap();
         let stored = Sam3TrackerStoredFrame {
             frame,
-            slot: frame as i64,
+            slot: ordinal as i64,
         };
+        let expected_slot = usize::from(frame != 0);
+        let before_reuse = (frame == 4).then(|| {
+            assert_eq!(driver_prior.get().metadata().slots.slot(0, 1), Some(1));
+            bank.read(&driver_prior, &[1], &[0], &[1]).unwrap()
+        });
         let (result, (visible, regions, binary)) = if frame == 0 {
             let repeated = [prompt.as_prompt(), prompt.as_prompt()];
             let error = driver
@@ -768,7 +775,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                             Sam3VideoFrame {
                                 index: frame,
                                 reverse: false,
-                                streaming: false,
+                                streaming: true,
                                 mask_shape: [8, 8],
                                 detections,
                                 tracks: &[],
@@ -842,7 +849,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     Sam3VideoFrame {
                         index: frame,
                         reverse: false,
-                        streaming: false,
+                        streaming: true,
                         mask_shape: [*height, *width],
                         detections: &[],
                         tracks: &tracks,
@@ -860,9 +867,18 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 assert_eq!(memory.object_ids, [0]);
                 assert!(memory.reconditioned.is_empty());
                 let mut next = metadata.clone();
+                let cutoff = selector.forward_stream_eviction_cutoff(frame);
+                next.tracked.retain(|entry| {
+                    if entry.frame < cutoff {
+                        next.slots.remove_frame(memory.object_ids[0], entry.frame);
+                        false
+                    } else {
+                        true
+                    }
+                });
                 let slot = next.slots.place(memory.object_ids[0], frame)?;
-                assert_eq!(slot as i64, stored.slot);
-                next.tracked.push(stored);
+                assert_eq!(slot, expected_slot);
+                next.tracked.push(Sam3TrackerStoredFrame { frame, slot: slot as i64 });
                 next.policy = policy_frame.next;
                 Ok((FrameUpdatePlan {
                     propagated: vec![PropagatedFrameUpdate {
@@ -875,7 +891,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     metadata: next,
                 }, visible))
             };
-            if frame == 1 {
+            if frame == 1 || frame == 4 {
                 let error = driver
                     .run(&mut bank, request(), |metadata, prepared, predictions| {
                         assert!(prepared.detections.is_empty());
@@ -886,8 +902,14 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 assert!(format!("{error:#}").contains("slot 3"));
                 let unchanged = bank.pin().unwrap();
                 assert_eq!(unchanged.version(), driver_prior.version());
-                assert!(unchanged.get().metadata().tracked.is_empty());
+                assert_eq!(
+                    unchanged.get().metadata().tracked.len(),
+                    driver_prior.get().metadata().tracked.len()
+                );
                 assert_eq!(unchanged.get().metadata().slots.slot(0, frame), None);
+                if frame == 4 {
+                    assert_eq!(unchanged.get().metadata().slots.slot(0, 1), Some(1));
+                }
             }
             driver
                 .run(&mut bank, request(), |metadata, prepared, predictions| {
@@ -903,8 +925,19 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             driver_prior.version().epoch() + 1
         );
         assert_eq!(version.get().metadata().conditioning.len(), 1);
-        assert_eq!(version.get().metadata().slots.slot(0, frame), Some(frame));
-        assert_eq!(version.get().metadata().tracked.len(), frame as usize);
+        assert_eq!(
+            version.get().metadata().slots.slot(0, frame),
+            Some(expected_slot)
+        );
+        assert_eq!(version.get().metadata().tracked.len(), expected_slot);
+        assert_eq!(version.get().metadata().slots.slot(0, 0), Some(0));
+        if let Some(before) = before_reuse {
+            assert_eq!(version.get().metadata().slots.slot(0, 1), None);
+            let after = bank.read(&driver_prior, &[1], &[0], &[1]).unwrap();
+            assert_eq!(before.features.as_bytes(), after.features.as_bytes());
+            assert_eq!(before.positions.as_bytes(), after.positions.as_bytes());
+            assert_eq!(before.pointers.as_bytes(), after.pointers.as_bytes());
+        }
         assert_eq!(visible.len(), 1);
         let expected_visible = if frame == 0 {
             vec![4.; 64]
@@ -938,7 +971,12 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         assert_eq!(mask.as_bytes(), selected[1].as_bytes());
         assert_eq!(object_pointer.as_bytes(), selected[2].as_bytes());
         let actual_memory = bank
-            .read(&version, &[frame as i64], &[0], &[frame as i64])
+            .read(
+                &version,
+                &[expected_slot as i64],
+                &[0],
+                &[expected_slot as i64],
+            )
             .unwrap();
         assert_eq!(actual_memory.features.as_bytes(), encoded[0].as_bytes());
         // The reader applies the learned temporal position when gathering.
@@ -965,7 +1003,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 .map_err(Box::new)
         };
         let ticket = state.reserve(prior.version()).unwrap();
-        let update = write(&mut writer, frame as i64, &committed.bank).unwrap();
+        let update = write(&mut writer, stored.slot, &committed.bank).unwrap();
         let mut next = Committed {
             bank: update.state("next_frames").unwrap().clone(),
             conditioning: committed.conditioning.clone(),
