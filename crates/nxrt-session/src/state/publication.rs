@@ -32,6 +32,8 @@ pub enum StateConflict {
     Cancelled,
     #[error("the lineage was revoked, bind a new handle")]
     Revoked,
+    #[error("batch member {index} was revoked, rebind it before taking a new snapshot")]
+    RevokedMember { index: usize },
     #[error("state epoch exhausted, create a fresh lineage")]
     Exhausted,
     #[error("the source representation changed, restart the transfer from a fresh pin")]
@@ -269,6 +271,40 @@ impl<T, G> StateHandle<T, G> {
 
     pub fn pin(&self) -> Result<VersionPin<T, G>, StateConflict> {
         Ok(lock(&self.0).current()?.clone())
+    }
+
+    /// Capture committed versions that coexisted at one instant, in input
+    /// order. Aliases repeat the same pin. Pending writes stay private.
+    /// Revocation fails the whole read, identifying a rejected input.
+    ///
+    /// Locks only the selected heads, never across caller or device work.
+    /// This does not group independent publications into one transaction.
+    pub fn pin_many(members: &[&Self]) -> Result<Vec<VersionPin<T, G>>, StateConflict> {
+        let identity = |index: usize| Arc::as_ptr(&members[index].0);
+        let mut order: Vec<_> = (0..members.len()).collect();
+        order.sort_by_key(|&i| identity(i));
+
+        // Strong references keep the lock order stable. Group by head, not
+        // payload: aliases must lock once, forks must lock independently.
+        let mut positions = vec![0; members.len()];
+        let mut pins = Vec::with_capacity(members.len());
+        let mut locks = Vec::with_capacity(members.len());
+        for group in order.chunk_by(|&a, &b| identity(a) == identity(b)) {
+            for &i in group {
+                positions[i] = locks.len();
+            }
+            locks.push(lock(&members[group[0]].0));
+        }
+        // All selected heads are now stable. Read in caller order so even
+        // the first rejected input is independent of allocation order.
+        for (index, position) in positions.into_iter().enumerate() {
+            let pin = locks[position]
+                .current
+                .as_ref()
+                .ok_or(StateConflict::RevokedMember { index })?;
+            pins.push(pin.clone());
+        }
+        Ok(pins)
     }
 
     /// Reserve before doing work. Dropping the returned ticket aborts it.
