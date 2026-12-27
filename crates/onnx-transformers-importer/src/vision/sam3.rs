@@ -89,7 +89,8 @@ pub use video_update::{
 mod tracker_prompts;
 
 pub use pyramid::{
-    ImportedSam3Vision, import_sam3_tracker_video_vision_checkpoint, import_sam3_vision_checkpoint,
+    ImportedSam3Vision, import_sam3_tracker_video_vision_checkpoint,
+    import_sam3_video_detector_vision_checkpoint, import_sam3_vision_checkpoint,
 };
 pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};
 pub use tracker_decoder::{

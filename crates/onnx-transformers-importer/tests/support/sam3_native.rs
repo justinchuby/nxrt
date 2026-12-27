@@ -926,9 +926,7 @@ fn sam3_mask_decoder_uses_floor_resize_skip_and_separate_readouts() {
     );
 }
 
-#[test]
-fn sam3_image_head_returns_final_normalized_corners_and_logits() {
-    let root = tempfile::tempdir().unwrap();
+fn detector_head_fixture() -> (serde_json::Value, Vec<SourceTensor>) {
     let cfg = json!({"model_type":"sam3","vision_config":{"scale_factors":[2.,1.]},
         "detr_encoder_config":{"hidden_size":8,"intermediate_size":8,"num_attention_heads":2,"num_layers":1},
         "detr_decoder_config":{"hidden_size":8,"intermediate_size":8,"num_attention_heads":2,"num_layers":2,"num_queries":2},
@@ -1048,6 +1046,13 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
     ] {
         put(format!("detr_decoder.{name}"), shape, 0.);
     }
+    (cfg, tensors)
+}
+
+#[test]
+fn sam3_image_head_returns_final_normalized_corners_and_logits() {
+    let root = tempfile::tempdir().unwrap();
+    let (cfg, tensors) = detector_head_fixture();
     write_checkpoint(root.path(), &cfg, &tensors, true);
     let m = import_sam3_image_head_checkpoint(
         root.path(),

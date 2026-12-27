@@ -321,8 +321,8 @@ pub use vision::sam3::prepare_sam3_video_memory_masks;
 pub use vision::sam3::{
     ImportedSam3BoxEmbedding, ImportedSam3Vision, ImportedSam3Vit, ImportedSam3VitPatchStem,
     import_sam3_box_embedding_checkpoint, import_sam3_tracker_video_vision_checkpoint,
-    import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
-    import_sam3_vit_patch_stem_checkpoint,
+    import_sam3_video_detector_vision_checkpoint, import_sam3_vision_checkpoint,
+    import_sam3_vit_checkpoint, import_sam3_vit_patch_stem_checkpoint,
 };
 pub use vision::sam3::{ImportedSam3DetrDecoder, import_sam3_detr_decoder_checkpoint};
 pub use vision::sam3::{ImportedSam3DetrEncoder, import_sam3_detr_encoder_checkpoint};

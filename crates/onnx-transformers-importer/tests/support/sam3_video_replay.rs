@@ -1,8 +1,8 @@
 use super::*;
 use nxrt_engine::pipeline::frame_bank::{
-    ExternalFrameUpdate, ExternalMaskFrameInitializer, FrameBankRuntime, FrameHistory,
-    FrameMemoryEncoder, FramePredictionRequest, FramePropagation, FramePropagationInput,
-    FrameUpdatePlan, FrameUpdateRuntime, PropagatedFrameUpdate,
+    ExternalFrameUpdate, ExternalMaskFrameInitializer, FrameBankRuntime, FrameDetector,
+    FrameHistory, FrameMemoryEncoder, FramePredictionRequest, FramePropagation,
+    FramePropagationInput, FrameUpdatePlan, FrameUpdateRuntime, PropagatedFrameUpdate,
 };
 use nxrt_session::{
     ExecutionProviderOrder,
@@ -10,9 +10,11 @@ use nxrt_session::{
 };
 use onnx_transformers_importer::{
     ImportedSam3TrackerVideoComponents, ImportedSam3TrackerVideoExternalMaskComponents,
-    Sam3VideoAssociationDetection, Sam3VideoAssociationTrack, Sam3VideoFrame, Sam3VideoFrameState,
-    import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_checkpoint,
-    import_sam3_tracker_video_external_mask_components, import_sam3_video_frame_planner,
+    Sam3VideoAssociationTrack, Sam3VideoFrame, Sam3VideoFrameState,
+    import_sam3_image_head_checkpoint, import_sam3_tracker_video_components,
+    import_sam3_tracker_video_external_mask_checkpoint,
+    import_sam3_tracker_video_external_mask_components, import_sam3_video_detection_filter,
+    import_sam3_video_detector_vision_checkpoint, import_sam3_video_frame_planner,
 };
 use std::collections::BTreeMap;
 
@@ -183,15 +185,75 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             })
             .collect::<Vec<_>>(),
     );
+    let (mut detector_config, mut detector_tensors) = detector_head_fixture();
+    detector_config["vision_config"] = config["vision_config"].clone();
+    detector_config["mask_decoder_config"]["num_upsampling_stages"] = json!(2);
+    for stage in 0..2 {
+        for (role, shape) in [
+            (format!("conv_layers.{stage}.weight"), vec![8, 8, 3, 3]),
+            (format!("conv_layers.{stage}.bias"), vec![8]),
+            (format!("norms.{stage}.weight"), vec![8]),
+            (format!("norms.{stage}.bias"), vec![8]),
+        ] {
+            detector_tensors.push(SourceTensor {
+                name: format!("mask_decoder.pixel_decoder.{role}"),
+                dtype: "F32",
+                bytes: vec![0; 4 * shape.iter().product::<usize>()],
+                shape,
+            });
+        }
+    }
+    tensors.extend(detector_tensors.into_iter().map(|mut tensor| {
+        tensor.name = format!("detector_model.{}", tensor.name);
+        tensor
+    }));
     let config = json!({
         "model_type": "sam3_video",
         "architectures": ["Sam3VideoModel"],
         "low_res_mask_size": 8,
-        "detector_config": {"model_type": "sam3", "vision_config": config["vision_config"]},
+        "detector_config": detector_config,
         "tracker_config": config,
     });
     write_checkpoint(&path, &config, &tensors, true);
     let policy = import_sam3_video_frame_planner(&path, options).unwrap();
+    let filter = import_sam3_video_detection_filter(&path, options).unwrap();
+    let detector = import_sam3_image_head_checkpoint(&path, admission.clone(), options).unwrap();
+    let mut detector =
+        FrameDetector::new(session(detector.graph, detector.weights, "none")).unwrap();
+    let detector_vision =
+        import_sam3_video_detector_vision_checkpoint(&path, admission.clone(), options).unwrap();
+    assert!(
+        detector_vision
+            .weights
+            .named_initializer("detector_model.vision_encoder.neck.fpn_layers.0.proj2.bias")
+            .is_some()
+    );
+    assert!(
+        detector_vision
+            .weights
+            .named_initializer("tracker_neck.fpn_layers.0.proj2.bias")
+            .is_none()
+    );
+    let mut detector_vision = session(detector_vision.graph, detector_vision.weights, "none");
+    let detector_port = |name| {
+        detector_vision
+            .outputs()
+            .iter()
+            .position(|port| port.name == name)
+            .unwrap()
+    };
+    let [
+        detector_coarse,
+        detector_pos,
+        detector_middle,
+        detector_fine,
+    ] = [
+        "fpn_hidden_states.2",
+        "fpn_position_encoding.2",
+        "fpn_hidden_states.1",
+        "fpn_hidden_states.0",
+    ]
+    .map(detector_port);
     let ImportedSam3TrackerVideoComponents {
         vision: parent_vision,
         initial_masks: initial,
@@ -533,13 +595,35 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             slot: frame as i64,
         };
         let (result, visible) = if frame == 0 {
-            let detection_mask = [0.5; 64];
+            let maps = detector_vision.run(&[("pixel_values", &pixels)]).unwrap();
+            assert_ne!(maps[detector_fine].as_bytes(), fine.as_bytes());
+            let prompt = Tensor::zeros(DataType::Float32, vec![1, 2, 8]).unwrap();
+            let prompt_mask = Tensor::from_raw(DataType::Bool, vec![1, 2], &[1, 0]).unwrap();
+            let detected = detector
+                .detect(&[
+                    ("vision_features", &maps[detector_coarse]),
+                    ("vision_positions", &maps[detector_pos]),
+                    ("skip_features.0", &maps[detector_middle]),
+                    ("skip_features.1", &maps[detector_fine]),
+                    ("prompt_features", &prompt),
+                    ("prompt_mask", &prompt_mask),
+                ])
+                .unwrap();
+            assert_eq!(detected.mask_logits.shape, [1, 2, 8, 8]);
             let pixels = policy.association_pixels([8, 8]).unwrap();
-            let detections = [Sam3VideoAssociationDetection {
-                prompt_id: 7,
-                score: 0.95,
-                mask_logits: &detection_mask,
-            }];
+            let detector_masks = detected.mask_logits.to_vec_f32();
+            let detections = filter
+                .select_for_prompt(
+                    7,
+                    &detected.class_logits.to_vec_f32(),
+                    detected.presence_logits.to_vec_f32()[0],
+                    &detector_masks,
+                    pixels,
+                )
+                .unwrap();
+            assert_eq!(detections.len(), 1);
+            assert_eq!(detections[0].query, 0);
+            let detections = std::slice::from_ref(&detections[0].detection);
             driver
                 .update_with_output(&mut bank, vec![], |prior, predictions| {
                     assert!(predictions.is_empty());
@@ -551,7 +635,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                             reverse: false,
                             streaming: false,
                             pixels,
-                            detections: &detections,
+                            detections,
                             tracks: &[],
                             tracker_scores: &Default::default(),
                         },
@@ -559,7 +643,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     assert_eq!(first.update.new_objects.len(), 1);
                     assert_eq!(first.update.new_objects[0].object_id, 0);
                     let external_masks = policy
-                        .initialization_masks(&first, &detections)?
+                        .initialization_masks(&first, detections)?
                         .into_iter()
                         .map(|(object, mask)| {
                             assert_eq!(object.object_id, 0);
@@ -574,7 +658,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
                     let visible = policy
-                        .output_masks(&first, &[], &detections)?
+                        .output_masks(&first, &[], detections)?
                         .into_iter()
                         .map(|(id, mask)| (id, mask.into_owned()))
                         .collect::<BTreeMap<_, _>>();
@@ -688,7 +772,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         assert_eq!(version.get().metadata().tracked.len(), frame as usize);
         assert_eq!(visible.len(), 1);
         let expected_visible = if frame == 0 {
-            vec![0.5; 64]
+            vec![4.; 64]
         } else {
             selected[0].to_vec_f32()
         };
