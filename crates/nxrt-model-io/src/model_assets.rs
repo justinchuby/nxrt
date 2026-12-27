@@ -986,7 +986,11 @@ impl PipelineModelDirectory {
         preflight(&metadata)?;
         let selected = index
             .as_ref()
-            .map(ModelDirectory::from_selected_index)
+            .map(|index| {
+                index
+                    .resolve()
+                    .map_err(|error| ModelIoError::InvalidArgument(error.to_string()))
+            })
             .transpose()?;
         let preprocessing = metadata.preprocessing.clone();
         let adapters = metadata.adapters.clone();
@@ -1024,9 +1028,10 @@ impl PipelineModelDirectory {
             }
         }
 
+        let classification = nxrt_metadata::classify_workflow(&spec.workflow);
+        let decoder = classification.contracted_single_decoder();
         if let Some(selected) = &selected
-            && let Some(decoder) =
-                nxrt_metadata::classify_workflow(&spec.workflow).contracted_single_decoder()
+            && let Some(decoder) = decoder
             && model_paths
                 .get(decoder)
                 .is_some_and(|path| path != &selected.model_path)
@@ -1038,32 +1043,41 @@ impl PipelineModelDirectory {
             )));
         }
 
-        let shared_tokenizer = resolve_declared_tokenizer(&metadata, |location| match &index {
+        // A selected tensor workflow can omit tokenization entirely. Only a genuinely
+        // absent implicit file can be skipped. Resolve even dangling links through the
+        // package owner, and keep decoder and explicit tokenizer requirements strict.
+        let declared = resolve_declared_tokenizer(&metadata, |location| match &index {
             Some(index) => index.resolve_artifact(location).map_err(|error| {
                 ModelIoError::InvalidArgument(format!("package tokenizer: {error}"))
             }),
             None => nxrt_metadata::resolve_package_artifact(root, location, "package tokenizer")
                 .map_err(|error| ModelIoError::InvalidArgument(error.to_string())),
-        })?
-        .or_else(|| {
-            selected
-                .as_ref()
-                .map(|selected| selected.tokenizer_asset.clone())
-        })
-        .or_else(|| {
-            let path = root.join("tokenizer.json");
-            path.is_file().then(|| TokenizerAsset::json_file(path))
-        });
-        if let (Some(selected), Some(shared)) = (&selected, &shared_tokenizer)
-            && (shared.path.canonicalize()? != selected.tokenizer_asset.path.canonicalize()?
-                || shared.format != selected.tokenizer_asset.format)
-        {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "selected model-package tokenizer '{}' conflicts with workflow tokenizer '{}'; declare one canonical source and format in both contracts",
-                selected.tokenizer_asset.path.display(),
-                shared.path.display()
-            )));
-        }
+        })?;
+        let implicit = root.join("tokenizer.json");
+        let shared_tokenizer = match (&index, &selected, declared) {
+            (_, _, Some(asset)) => Some(asset),
+            (Some(index), Some(selected), None) => {
+                let optional = decoder.is_none()
+                    && selected.tokenizer_directory.is_none()
+                    && metadata
+                        .package
+                        .as_ref()
+                        .and_then(|p| p.tokenizer.as_ref())
+                        .is_none();
+                if optional
+                    && std::fs::symlink_metadata(&implicit)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    None
+                } else {
+                    Some(TokenizerAsset::json_file(index.tokenizer_artifact("tokenizer.json")
+                        .map_err(|error| ModelIoError::InvalidArgument(format!("resolve selected package tokenizer.json: {error}; restore its declared tokenizer assets")))?))
+                }
+            }
+            _ => implicit
+                .is_file()
+                .then(|| TokenizerAsset::json_file(implicit)),
+        };
         let tokenizer_assets = PipelineTokenizerAssets {
             shared: shared_tokenizer,
             per_component: BTreeMap::new(),
@@ -1583,6 +1597,48 @@ mod model_package_tests {
                 .contains("conflicts with workflow decoder"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn selected_video_workflow_only_omits_undeclared_tokenizer() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/video");
+        let target = root.path().join("selected");
+        for folder in ["", "transformer", "vae_decoder", "policies"] {
+            std::fs::create_dir_all(target.join(folder)).unwrap();
+            for entry in std::fs::read_dir(fixture.join(folder)).unwrap() {
+                let entry = entry.unwrap();
+                if entry.path().is_file() {
+                    std::fs::copy(entry.path(), target.join(folder).join(entry.file_name()))
+                        .unwrap();
+                }
+            }
+        }
+        let mut manifest = serde_json::json!({"schema_version":"1.0","components":{"model":{
+            "component_name":"model","variants":{"selected":{"variant_directory":"selected","executor_info":{"nxrt":{
+                "model_file":"transformer/model.onnx.textproto","inference_metadata":"inference_metadata.yaml"
+            }}}}
+        }}});
+        let load = |manifest: &serde_json::Value| {
+            std::fs::write(
+                root.path().join("manifest.json"),
+                serde_json::to_vec(manifest).unwrap(),
+            )
+            .unwrap();
+            PipelineModelDirectory::load_with_metadata_preflight_and_selection(
+                root.path(),
+                &SelectionRequest::named("selected"),
+                |_| Ok(()),
+                &nxrt_loader::OnnxLoadLimits::default(),
+            )
+        };
+        assert!(load(&manifest).unwrap().tokenizer_assets.shared.is_none());
+        manifest["components"]["model"]["variants"]["selected"]["executor_info"]["nxrt"]["tokenizer"] =
+            serde_json::json!("tokens");
+        std::fs::create_dir(target.join("tokens")).unwrap();
+        let err = load(&manifest).unwrap_err();
+        assert!(err.to_string().contains("tokenizer.json"), "{err}");
     }
 
     #[cfg(unix)]
