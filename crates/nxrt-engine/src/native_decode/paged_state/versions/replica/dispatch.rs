@@ -83,6 +83,7 @@ pub(super) enum Operand {
     Linear(usize),
     Bounds {
         kind: RowBounds,
+        window: bool,
         index: usize,
         shared: bool,
     },
@@ -180,17 +181,26 @@ impl Staged {
                     }
                 }
             }
-            Operand::Bounds { kind, index, .. } => {
+            Operand::Bounds {
+                kind,
+                index,
+                window,
+                ..
+            } => {
                 for ((dst, row), range) in bytes
                     .chunks_exact_mut(bytes.len() / rows.len())
                     .zip(rows)
                     .zip(ranges)
                 {
-                    // Only the intrinsic predicate is shared across readers.
-                    // Apply independent lengths and windows inside Attention.
                     let mut query = row.queries()[base + index];
-                    query.options.visibility = Default::default();
-                    query.valid_keys = range.end;
+                    if window {
+                        // Compute the chronological window alone. The score
+                        // operand may have a separate index predicate.
+                        query.score = KvScore::Plain;
+                    } else {
+                        query.options.visibility = Default::default();
+                        query.valid_keys = range.end;
+                    }
                     for (i, bounds) in dst.chunks_exact_mut(kind.words() * 4).enumerate() {
                         let (start, end) =
                             AttentionWindow::reader_range(&query, row.read_len(), query.count - i);
@@ -731,12 +741,13 @@ impl RowReader {
         let mut end = 0;
         for query in row.queries().iter().filter(|q| q.valid_keys > 0) {
             let (start, _) = AttentionWindow::reader_range(query, row.read_len(), query.count);
-            // Chunk membership follows the physical end. Its earliest
-            // query can already be beyond the entire valid prefix. Such a
-            // reader must never pull earlier pages into the shared table.
-            if start < query.valid_keys {
+            // Both window endpoints and intrinsic index bounds are monotone.
+            // A leading window can stop far before the physical tail. A
+            // trailing chunk may sit entirely beyond the valid prefix.
+            let (_, limit) = AttentionWindow::reader_range(query, row.read_len(), 1);
+            if start < limit {
                 first = first.min(start);
-                end = end.max(query.valid_keys);
+                end = end.max(limit);
             }
         }
         // Empty readers need neither a dummy page nor a write slot.
@@ -1080,6 +1091,7 @@ fn reader_graph(
                 }
                 ports.stages.push(Operand::Bounds {
                     kind,
+                    window: false,
                     index: i,
                     shared: shared_mask,
                 });
@@ -1105,11 +1117,25 @@ fn reader_graph(
                 ))
             }
         };
-        readers.push((q, mask, policy, padding));
+        let window = policy.window.map(|kind| {
+            ports.stages.push(Operand::Bounds {
+                kind,
+                window: true,
+                index: i,
+                shared: false,
+            });
+            let id = input(
+                port_name("window", i),
+                DataType::Int32,
+                vec![batch, 1, policy.width, kind.words()],
+            );
+            (kind, id)
+        });
+        readers.push((q, mask, policy, padding, window));
     }
     // Preserve ordinary ONNX Attention semantics on every provider.
     // A short vector without Expand would hide all subsequent keys.
-    for (_, mask, policy, padding) in &mut readers {
+    for (_, mask, policy, padding, window) in &mut readers {
         if let ScorePort::Bounds(kind, heads) = policy.score {
             let bounds = mask.context("missing paged score bounds, rebuild the replica reader")?;
             let visible = kind.visibility(&mut g, bounds, batch, policy.width, time);
@@ -1145,6 +1171,39 @@ fn reader_graph(
                 vec![expanded],
             ));
             *mask = Some(expanded);
+        }
+        if let Some((kind, bounds)) = *window {
+            let visible = kind.visibility(&mut g, bounds, batch, policy.width, time);
+            *mask = Some(match *mask {
+                None => visible,
+                Some(operand) => {
+                    let value = g.value(operand);
+                    let dtype = value.tensor_dtype().context("missing replica score type")?;
+                    let h = value.shape()[1]
+                        .as_static()
+                        .context("missing replica score heads")?;
+                    let result =
+                        g.create_value(dtype, static_shape([batch, h, policy.width, time]));
+                    let mut inputs = vec![Some(visible), Some(operand)];
+                    let op = if dtype == DataType::Bool {
+                        "And"
+                    } else {
+                        let hidden = g.create_value(DataType::Float32, static_shape([]));
+                        g.set_initializer(
+                            hidden,
+                            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                                DataType::Float32,
+                                vec![],
+                                f32::NEG_INFINITY.to_le_bytes().to_vec(),
+                            ))),
+                        );
+                        inputs.push(Some(hidden));
+                        "Where"
+                    };
+                    g.insert_node(Node::new(NodeId(0), op, inputs, vec![result]));
+                    result
+                }
+            });
         }
     }
     let [key, value] =
@@ -1187,7 +1246,7 @@ fn reader_graph(
             g.insert_node(transpose);
             out
         });
-    for (i, (&(q, mask, policy, _), source)) in readers
+    for (i, (&(q, mask, policy, _, _), source)) in readers
         .iter()
         .zip(region.reader_length_sources())
         .enumerate()

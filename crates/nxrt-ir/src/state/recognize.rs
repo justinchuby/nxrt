@@ -79,7 +79,7 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             let next = [nk?, nv?];
             // Past-based ONNX aligns queries with the first step key.
             // Native attention aligns their *ends*. These agree for U=T.
-            let aligned = alignment(g, query, k)?;
+            let aligned = alignment(g, query, k, KvAlignment::AfterPast)?;
             let reader = attention(n, next, query, mask, output?, score, aligned)?;
             versions.update(past, [k, v], next, KvWrite::Append)?;
             versions.ops.push(reader);
@@ -98,11 +98,11 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
         // version also feeds full readers. Only a proven full vector can
         // be erased. Other computed lengths stay on the tensor path.
         let aligned = match lengths {
-            None => alignment(g, query, k)?,
-            Some(id) if g.value(id).is_graph_input() => Alignment::External(id),
+            None => alignment(g, query, k, KvAlignment::Start)?,
+            Some(id) if g.value(id).is_graph_input() => KvAlignment::External(id),
             Some(_) => {
                 full_lengths(g, n)?;
-                Alignment::Full
+                KvAlignment::End
             }
         };
         let reader = attention(n, state, query, mask, output?, score, aligned)?;
@@ -293,18 +293,14 @@ fn attention_ports<const N: usize>(slots: &[Option<ValueId>]) -> Option<[Option<
     Some(ports)
 }
 
-enum Alignment {
-    Unproven,
-    Full,
-    External(ValueId),
-}
-
-fn alignment(g: &Graph, query: ValueId, key: ValueId) -> Option<Alignment> {
+// A shared dimension is checked again at binding. Only then can we use
+// the same end-aligned implementation as native KVAttention.
+fn alignment(g: &Graph, query: ValueId, key: ValueId, origin: KvAlignment) -> Option<KvAlignment> {
     let length = |id| g.value(id).tensor_shape()?.get(2).copied();
     Some(if length(query)? == length(key)? {
-        Alignment::Full
+        KvAlignment::End
     } else {
-        Alignment::Unproven
+        origin
     })
 }
 
@@ -315,16 +311,18 @@ fn attention(
     mask: Option<ValueId>,
     output: ValueId,
     score: Option<ValueId>,
-    aligned: Alignment,
+    aligned: KvAlignment,
 ) -> Option<KvOp<KvSource>> {
     if !n.is_default_domain() || !n.overload.is_empty() || n.has_runtime_artifact() {
         return None;
     }
     let (options, mode) = KvAttentionOptions::parse(n).ok()?;
-    let valid_lengths = match aligned {
-        Alignment::Unproven if options.visibility != KvVisibility::default() => return None,
-        Alignment::External(id) => Some(id),
-        _ => None,
+    // With no window, a start offset is unobservable. An external
+    // frontier still determines padding even for unrestricted reads.
+    let alignment = if !aligned.end_aligned() && options.visibility == KvVisibility::default() {
+        KvAlignment::End
+    } else {
+        aligned
     };
     // On standard Attention the validated mode only selects the optional
     // fourth output. Exporters can spell out defaults even without scores.
@@ -333,7 +331,7 @@ fn attention(
         state: KvSource::Tensors(state),
         query,
         mask,
-        valid_lengths,
+        alignment,
         options,
         output,
         scores,

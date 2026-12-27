@@ -431,13 +431,13 @@ impl KvPlan {
                     state,
                     query,
                     mask,
-                    valid_lengths,
+                    alignment,
                     scores,
                     output,
                     ..
                 } => {
                     add(query, DataType::Float32, Role::Row)?;
-                    if let Some(id) = valid_lengths {
+                    if let Some(id) = alignment.lengths() {
                         add(id, DataType::Int64, Role::Lengths)?;
                     }
                     if let Some(mask) = mask {
@@ -954,7 +954,7 @@ impl KvPlan {
                     state,
                     query,
                     mask,
-                    valid_lengths,
+                    alignment,
                     scores,
                     output,
                     ..
@@ -962,7 +962,7 @@ impl KvPlan {
                     let (_, k, v) = versions[state.index()];
                     let q = facts[&query];
                     observe(q);
-                    if let Some(id) = valid_lengths {
+                    if let Some(id) = alignment.lengths() {
                         let batch = facts[&id][0];
                         if !agree(batch, k[0]) {
                             return Err(error(format!(

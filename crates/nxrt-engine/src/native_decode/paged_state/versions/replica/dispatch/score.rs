@@ -19,6 +19,9 @@ pub(super) struct Policy {
     pub(super) score: ScorePort,
     pub(super) mask_rows: usize,
     pub(super) align_in_graph: bool,
+    // A non-tail window has independent endpoints. Keep the original
+    // operand compact and intersect it with these bounds in the graph.
+    pub(super) window: Option<RowBounds>,
     pub(super) attention: KvAttentionOptions,
 }
 
@@ -56,7 +59,7 @@ impl Policy {
     // The private graph aligns its causal reads to the live end of
     // each row. Only fully staged masks can omit this input.
     pub(super) fn needs_lengths(&self) -> bool {
-        self.align_in_graph || self.attention.visibility.causal
+        self.window.is_none() && (self.align_in_graph || self.attention.visibility.causal)
     }
 }
 
@@ -93,13 +96,27 @@ pub(super) fn bounded_layout(
     // Independent prefixes can put two sliding windows many pages apart.
     // Chunk membership always uses the physical history, so the union
     // still fits the widest chunk span even with different valid ends.
-    let common_end = identical(region.reader_length_sources());
+    let common_end = identical(region.reader_length_sources())
+        && region.reader_options().all(|r| r.alignment.end_aligned());
+    let common_start = region
+        .reader_options()
+        .all(|r| r.alignment == nxrt_ir::state::KvAlignment::Start);
     let width = region
         .reader_options()
         .zip(region.reader_widths(widest))
         .map(|(rule, rows)| {
             let preceding = rows.get() - 1;
             let mut width = layout.blocks_per_sequence;
+            // Start-aligned readers only need the first U + right keys.
+            // A sibling with a different origin can span the entire bank.
+            if common_start {
+                let v = rule.attention.visibility;
+                if let Some(right) = if v.causal { Some(0) } else { v.right }
+                    && let Ok(right) = usize::try_from(right)
+                {
+                    width = width.min(rows.get().saturating_add(right).div_ceil(page));
+                }
+            }
             if common_end
                 && let Some(left) = rule
                     .attention
@@ -239,17 +256,27 @@ impl Policy {
                 }
             };
             let mut attention = rule.attention;
+            let window = (!rule.alignment.end_aligned()).then(|| {
+                let kind = if attention.visibility.left.is_some() {
+                    RowBounds::Interval
+                } else {
+                    RowBounds::End
+                };
+                attention.visibility = KvVisibility::default();
+                kind
+            });
             // Keep a shared mask independent of the visibility frontier.
             // ONNX applies each reader's lengths and window in the graph.
             // A singleton sharing its score input with a larger reader
             // must also leave window alignment to the graph.
-            if widest.get() > 1 || !common_end {
+            if window.is_some() || widest.get() > 1 || !common_end {
                 policies.push(Policy {
                     log_normalizer: rule.log_normalizer,
                     width,
                     score,
                     attention,
                     align_in_graph: true,
+                    window,
                     mask_rows: if rule.score_rows == KvScoreRows::Shared {
                         1
                     } else {
@@ -276,6 +303,7 @@ impl Policy {
                 score,
                 attention,
                 align_in_graph: false,
+                window: None,
                 mask_rows: 1,
             });
         }
@@ -296,6 +324,11 @@ impl Policy {
                 .zip(region.reader_options())
                 .enumerate()
                 .filter_map(|(index, (edge, rule))| {
+                    // The windowed result also depends on this reader's
+                    // query origin. Only the raw operand could be shared.
+                    if !rule.alignment.end_aligned() {
+                        return None;
+                    }
                     // Direct masks must broadcast to every consumer. With
                     // different query extents only one shared row can bind.
                     // Generated grids may depend on the position of each

@@ -62,25 +62,6 @@ impl AttentionWindow {
         !self.is_active() || (is_causal && self.right.is_none())
     }
 
-    /// A state reader aligns the last query to the last key of the
-    /// observed version. Count the current row in `remaining`.
-    pub fn kv_range(
-        rule: nxrt_ir::state::KvVisibility,
-        valid_keys: usize,
-        remaining: usize,
-    ) -> (usize, usize) {
-        let window = Self {
-            left: rule.left,
-            right: rule.right,
-        };
-        // The signed frontier can precede the first key for external KV.
-        window.key_range(
-            (valid_keys as i64).saturating_sub(remaining as i64),
-            valid_keys,
-            rule.causal,
-        )
-    }
-
     /// Chronological bounds before explicit holes and coordinate predicates.
     /// Evaluate these on the logical sequence, before rebasing a physical view.
     pub fn reader_range(
@@ -88,11 +69,19 @@ impl AttentionWindow {
         end: usize,
         remaining: usize,
     ) -> (usize, usize) {
-        let (lo, hi) = Self::kv_range(
-            reader.options.visibility,
-            reader.valid_keys.min(end),
-            remaining,
-        );
+        let valid = reader.valid_keys.min(end);
+        let rule = reader.options.visibility;
+        // Position and valid extent are independent. Only the latter is
+        // clipped by the physical view. Index predicates below still use
+        // the original logical history, independently of the ONNX window.
+        let position = reader
+            .query_start
+            .saturating_add(reader.count.saturating_sub(remaining) as i64);
+        let (lo, hi) = Self {
+            left: rule.left,
+            right: rule.right,
+        }
+        .key_range(position, valid, rule.causal);
         use nxrt_ir::state::{KvIndexRule, KvScore};
         let KvScore::Indices { rule, .. } = reader.score else {
             return (lo, hi);
