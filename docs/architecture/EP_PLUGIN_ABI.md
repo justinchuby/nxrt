@@ -277,7 +277,19 @@ The caller can also recover an output's original allocation after completion.
 Recovery fails without consuming the resident if a prepared or submitted
 reader still owns it. A completed input can likewise be reclaimed and
 refilled on the exact runtime without changing its Device address. Refill
-is a synchronous Host upload outside capture, not part of graph replay.
+is a synchronous Host upload outside capture.
+
+For repeated uploads, resolve the invocation once and use its
+`upload_input` or `upload_retained_input` with the issuing runtime's
+stream. Both use the stream's allocator and synchronous upload transfer.
+Each new resident still owns its own backing. A borrowed input uses the
+stream's reusable Host staging allocation. A retained, element-aligned
+input supplies its own bytes and leaves that staging allocation untouched.
+On success the upload releases the retained owner. If completion is
+uncertain, quarantine keeps both endpoints and the transfer object alive.
+The stream identifies resources here. Copies remain synchronous and
+outside replay.
+
 Enqueue does not allocate Device backing, stage tensors, or flush the stream
 in the Native bridge; the caller explicitly finishes the submission before
 using any output. An undersized workspace fails rather than falling back to

@@ -515,13 +515,19 @@ impl PluginDeviceStream {
         }))
     }
 
-    pub(super) fn transfers_for(&self, shared: &PluginKernelShared) -> Result<&SyncTransfers> {
+    pub(super) fn upload_resources(
+        &self,
+        shared: &PluginKernelShared,
+    ) -> Result<UploadResources<'_>> {
         if !Arc::ptr_eq(&self.stream.runtime, &shared.runtime) {
             return Err(kernel_error(
                 "cannot upload through a stream from a different Device runtime; open the stream on this invocation",
             ));
         }
-        Ok(&self.transfers)
+        Ok(UploadResources {
+            transfers: &self.transfers,
+            allocator: Some(&self.allocator),
+        })
     }
 
     pub(in crate::abi) fn certifies_ordered_call(&self, shared: &PluginKernelShared) -> bool {
@@ -1360,8 +1366,11 @@ pub(super) fn run_inline(
             spec,
             index,
             ResidentUploadStorage::Caller(&mut Some(port)),
-            &resources.transfers,
-            |idle| staged_value(spec, bytes, idle),
+            UploadResources {
+                transfers: &resources.transfers,
+                allocator: Some(&resources.allocator),
+            },
+            |transfers| staged_value(spec, bytes, transfers.staging.take()),
         )?);
     }
     let mut call = prepare_call(

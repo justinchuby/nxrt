@@ -294,8 +294,11 @@ impl ResidentFeedbackSession {
         index: usize,
     ) -> nxrt_ep_api::Result<PluginDeviceTensor> {
         let input = self.layout.slots[index].0.input;
-        self.plan
-            .upload_retained_input(input, pin.retained_slot(index), None)
+        self.plan.resolve_resident(None)?.upload_retained_input(
+            self.stream(),
+            input,
+            pin.retained_slot(index),
+        )
     }
 
     fn upload(&self, seed: HostSeed<'_>) -> Result<ResidentState> {
