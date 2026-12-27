@@ -16,8 +16,10 @@ CASES = {
         "selected::tests::stateless::container_predictions_need_no_state_scope_and_do_not_hide_mutable_nodes",
     ],
     "nxrt-session-test": [
+        "epcontext_cache::tests::device_cache_validates_registered_hardware_before_creating_an_ep",
         "epcontext_cache::tests::reload_restores_varying_axes_and_requires_the_ordered_feedback_interface",
         "plugin_interop::cuda::tests::runtime_api_table_validation_rejects_incomplete_or_mismatched_tables",
+        "state::feedback::resident::tests::cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch",
         "state::feedback::resident::tests::captured_banks_follow_actual_base_and_wait_for_readers",
         "state::feedback::resident::tests::declined_and_disabled_capture_keep_fixed_feedback",
         "state::feedback::resident::tests::growth::prefetch_budgets_the_full_destination_and_reclaims_cancelled_slots",
@@ -69,6 +71,7 @@ CASES = {
         "replica::dispatch::chunks::nineteen_rows_publish_only_the_chosen_prefix",
         "replica::dispatch::import::incomplete_import_retires_its_pages_and_preserves_the_live_history",
         "replica::dispatch::import::resume_and_reorder_imported_branches",
+        "replica::dispatch::import::sessions::sibling_sessions_reuse_the_pool_across_batch_changes",
     ],
     "nxrt-engine-test-ace_music_v1_flash_e2e": [
         "authored_audio_workflow_preserves_overlap_and_emits_each_sample_once",
@@ -80,6 +83,7 @@ CASES = {
         "engine::runtime::tests::native_delta::dormant_export_preserves_the_live_peer_and_resumes_only_the_pending_delta",
         "engine::runtime::tests::native_delta::middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version",
         "native_decode::cuda::tests::verify_capture_helper_tests::only_unsubmitted_replay_can_retry",
+        "native_decode::paged_state::versions::replica::dispatch::shared_projection_declines_overlap_without_holding_the_page_store",
     ],
     "nxrt-session-test-softmax_workspace": [
         "siblings::active_sibling_blocks_growth_but_release_allows_exact_retry",
