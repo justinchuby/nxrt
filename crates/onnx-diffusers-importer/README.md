@@ -22,7 +22,8 @@ println!("{:?} {}", model.pipeline, model.components[&Role::Denoiser].class);
 Supply materialized component directories and regular JSON files. The caller
 must keep the snapshot immutable. Symlinked members, custom code and unknown
 pipeline declarations are rejected. The inspector records declared safety
-and watermark requirements. It does not execute them.
+and watermark requirements. The assembled workflow handles supported safety
+processing and rejects a required watermark.
 
 Use `model.inspect_weights(Role::Denoiser, Some("fp16"), WeightLimits::default())`
 to pin the exact component files and inspect bounded tensor headers. Passing
@@ -67,9 +68,8 @@ projection. Every other weight must be used. The decoder accepts either the comp
 
 `import_token_pipeline(root, admission, options)` assembles a portable model
 with a CLIP text encoder, conditional UNet, deterministic scheduler, decode-only
-VAE and RGB normalization. This initial reference profile accepts an SD
-pipeline with an unclipped epsilon DDIM or skipped-PRK PNDM scheduler, FP32 model inputs and no
-required output processing. A declared safety checker prevents import.
+VAE and RGB normalization. The SD reference profile accepts an unclipped
+epsilon DDIM or skipped-PRK PNDM scheduler and FP32 model inputs.
 All components use the unsuffixed checkpoint. The caller supplies pretokenized prompts.
 
 - Provide `input_ids` as fully padded int64 CLIP rows at the encoder context
@@ -88,8 +88,13 @@ and checks every pixel against a two-step synthetic reference.
 With skipped-PRK PNDM, N requested steps require N+1 denoiser evaluations.
 The correction uses the initial sample, preserves the first prediction and
 repeats the second model timestep. Three invocation-local history cells feed
-the subsequent multistep estimates. The pipeline still rejects a declared
-safety checker until its processing is supported.
+the subsequent multistep estimates. When a checker is declared, the pipeline
+requires its paired RGB feature extractor. It computes a quantized bicubic
+center crop for the original projected CLIP vision tower, checks special
+and ordinary concept thresholds and emits a Boolean `flagged` vector.
+Only the checked full-resolution image is published. Flagged rows become
+black, and other rows preserve their floating pixel values. The supported
+profile requires an FP32 checker and equal scalar resize and crop sizes.
 
 For SDXL, supply a second padded batch in `input_ids_2` with the same row
 ordering and sequence length. Both towers contribute their penultimate
