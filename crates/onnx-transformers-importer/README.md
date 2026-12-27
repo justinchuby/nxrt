@@ -819,6 +819,8 @@ mode before committing the new memory entry.
 The engine's `ExternalMaskFrameInitializer` runs the prepared prediction
 and sigmoid memory-entry graphs, commits their slot replacements and
 caller metadata together, and returns predictions only after publication.
+Pass any already encoded propagation entries to the same batch to publish
+new and continuing tracks in one version. Each entry must target a distinct slot.
 The tracker prompt, decoder, memory, pointer, and frame-bank imports also
 accept the nested `tracker_config` and original `tracker_model.*` weights
 from a built-in `Sam3VideoModel` checkpoint.
