@@ -1,9 +1,24 @@
 //! Volumetric patch projection with full or frame-group causal attention.
 use super::super::{StreamAttention, TimeEmbedding, attend};
 use super::*;
-use crate::models::dense::RotaryLayout;
+use crate::nn::RmsNorm;
+
+pub struct ImageCondition {
+    pub width: usize,
+    pub text_tokens: usize,
+    pub paired_positions: Option<(usize, Parameter)>,
+    pub input_norm: LayerNorm,
+    pub projection: Mlp,
+    pub output_norm: LayerNorm,
+}
+pub struct ImageMemory {
+    pub key: Linear,
+    pub value: Linear,
+    pub norm: RmsNorm,
+}
 
 pub struct VideoBlock {
+    pub image: Option<ImageMemory>,
     pub table: Parameter,
     pub attention: StreamAttention,
     pub cross_norm: Option<LayerNorm>,
@@ -26,6 +41,8 @@ pub struct VideoControl {
 }
 
 pub struct VideoTransformer {
+    pub temporal_stride: usize,
+    pub image: Option<ImageCondition>,
     pub control: Option<VideoControl>,
     pub batch: usize,
     pub extent: [usize; 3],
@@ -136,7 +153,29 @@ impl VideoTransformer {
             ));
         }
         let mut g = GraphBuilder::new(limits);
-        let s = g.symbol("tokens")?;
+        let s = if let Some(image) = &self.image {
+            image.text_tokens.into()
+        } else {
+            g.symbol("tokens")?
+        };
+        let image = if let Some(image) = &self.image {
+            let (batch, tokens) = if let Some((len, _)) = &image.paired_positions {
+                if *len == 0 || !len.is_multiple_of(2) {
+                    return Err(invalid("paired images need an even position count"));
+                }
+                (b.checked_mul(2).ok_or_else(bad)?, (*len / 2).into())
+            } else {
+                (b, g.symbol("image_tokens")?)
+            };
+            let states = g.input(
+                "encoder_hidden_states_image",
+                F,
+                vec![batch.into(), tokens, image.width.into()],
+            )?;
+            Some((image, states))
+        } else {
+            None
+        };
         let [frames, height, width] = self.extent;
         let x = g.input(
             "sample",
@@ -181,10 +220,9 @@ impl VideoTransformer {
             op,
             b,
             grid,
-            [1.; 3],
+            rotary::Coordinates::StridedTime(self.temporal_stride),
             self.heads,
             d / self.heads,
-            RotaryLayout::AdjacentPairs,
         )?;
         let [pt, ph, pw] = self.patch.map(|n| n as i64);
         let project =
@@ -226,6 +264,18 @@ impl VideoTransformer {
             None
         };
         let text = self.text.forward(op, text)?;
+        let image = if let Some((image, mut states)) = image {
+            if let Some((len, param)) = &image.paired_positions {
+                let pos = read_parameter(op, param, F)?;
+                states = op.reshape_to(&states, &[b as i64, *len as i64, image.width as i64])?;
+                states = op.add(&states, &pos)?;
+            }
+            let y = image.input_norm.forward(op, states)?;
+            let y = image.projection.forward(op, y)?;
+            Some(image.output_norm.forward(op, y)?)
+        } else {
+            None
+        };
         let time = self.time.forward(op, t)?;
         let active = Activation::Silu.forward(op, time.clone())?;
         let params = self.modulation.forward(op, active)?;
@@ -252,6 +302,23 @@ impl VideoTransformer {
             };
             let [q, k, v] = block.cross.project(op, query, text.clone())?;
             let y = attend(op, &q, &k, &v, self.heads, self.heads, None)?;
+            // Image and caption have separate softmax denominators, but
+            // share the normalized query and final output projection.
+            let y = match (&block.image, &image) {
+                (Some(mem), Some(states)) => {
+                    let k = mem.key.forward(op, states.clone())?;
+                    let k = mem.norm.forward(op, k)?;
+                    let v = mem.value.forward(op, states.clone())?;
+                    let extra = attend(op, &q, &k, &v, self.heads, self.heads, None)?;
+                    op.add(&y, &extra)?
+                }
+                (None, None) => y,
+                _ => {
+                    return Err(invalid(
+                        "image memory and projected states must be supplied together",
+                    ));
+                }
+            };
             let y = block.cross.projection.output.forward(op, y)?;
             x = op.add(&x, &y)?;
             let y = affine(op, &x, &ff_shift, &ff_scale, self.epsilon)?;

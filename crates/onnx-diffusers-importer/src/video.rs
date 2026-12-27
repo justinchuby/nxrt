@@ -1,4 +1,4 @@
-//! Original Wan and SkyReels V2 weights for volumetric text-conditioned video.
+//! Volumetric video and image editing with caption and optional visual context.
 use super::*;
 use crate::spatial::{Bindings, SourceProfile};
 use nxrt_ir::DataType;
@@ -6,13 +6,16 @@ use nxrt_loader::ExternalMappingAdmission;
 use nxrt_mobius::{
     builder::Limits as GraphLimits,
     models::diffusion::{TimeEmbedding, TimeFeatures, patch::video::*},
-    nn::{Activation, LayerNorm, Mlp},
+    nn::{Activation, LayerNorm, Mlp, RmsNorm},
 };
 use std::sync::Arc;
 
 /// Fixed latent extent in frames, height, width order before patching.
 #[derive(Clone, Copy)]
 pub enum VideoDenoiser {
+    ChronoEdit {
+        extent: [usize; 3],
+    },
     Wan {
         extent: [usize; 3],
     },
@@ -46,6 +49,7 @@ struct Config {
     image_dim: Option<usize>,
     added_kv_proj_dim: Option<usize>,
     rope_max_seq_len: usize,
+    rope_temporal_skip_len: Option<usize>,
     pos_embed_seq_len: Option<usize>,
     inject_sample_info: Option<bool>,
     num_frame_per_block: Option<usize>,
@@ -69,6 +73,7 @@ impl VideoDenoiser {
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ComponentGraph> {
         let (name, extent) = match self {
+            Self::ChronoEdit { extent } => ("ChronoEditTransformer3DModel", extent),
             Self::Wan { extent } => ("WanTransformer3DModel", extent),
             Self::WanVace { extent, .. } => ("WanVACETransformer3DModel", extent),
             Self::SkyReelsV2 { extent } => ("SkyReelsV2Transformer3DModel", extent),
@@ -77,11 +82,8 @@ impl VideoDenoiser {
         let c: Config =
             serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
         ensure!(
-            c.image_dim.is_none()
-                && c.added_kv_proj_dim.is_none()
-                && c.pos_embed_seq_len.is_none()
-                && !c.inject_sample_info.unwrap_or(false),
-            "expected text-only video conditioning without FPS injection"
+            !c.inject_sample_info.unwrap_or(false),
+            "FPS injection is unsupported"
         );
         let d = c
             .num_attention_heads
@@ -120,8 +122,48 @@ impl VideoDenoiser {
             .try_fold(out, usize::checked_mul)
             .context("video patch width overflow")?;
         let frames = extent[0] / t;
+        let temporal_stride = if matches!(self, Self::ChronoEdit { .. }) {
+            // ChronoEdit selects the endpoints of a prefix of the temporal RoPE
+            // table only for two-frame edits. Longer clips use consecutive rows.
+            let skip = c
+                .rope_temporal_skip_len
+                .unwrap_or(8)
+                .min(c.rope_max_seq_len);
+            ensure!(
+                skip > 0 && (c.attention_head_dim / 3).is_multiple_of(2),
+                "invalid ChronoEdit temporal span or rotary axis width"
+            );
+            if extent[0] == 2 {
+                ensure!(
+                    t == 1,
+                    "two-frame edits require one frame per temporal patch"
+                );
+                skip - 1
+            } else {
+                1
+            }
+        } else {
+            ensure!(
+                c.rope_temporal_skip_len.is_none(),
+                "unexpected temporal skip for {name}"
+            );
+            1
+        };
+        match c.image_dim {
+            Some(n) => ensure!(
+                (1..=65536).contains(&n)
+                    && c.added_kv_proj_dim == Some(d)
+                    && c.pos_embed_seq_len
+                        .is_none_or(|len| (2..=65536).contains(&len) && len.is_multiple_of(2)),
+                "expected image K/V width matching the backbone and even paired positions"
+            ),
+            None => ensure!(
+                c.added_kv_proj_dim.is_none() && c.pos_embed_seq_len.is_none(),
+                "image projections require image_dim"
+            ),
+        }
         let frame_group = match self {
-            Self::Wan { .. } | Self::WanVace { .. } => {
+            Self::Wan { .. } | Self::WanVace { .. } | Self::ChronoEdit { .. } => {
                 ensure!(
                     c.num_frame_per_block.is_none() && c.inject_sample_info.is_none(),
                     "unexpected SkyReels configuration for Wan"
@@ -164,6 +206,39 @@ impl VideoDenoiser {
         let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
         let b = Bindings::new(&c, &inspected)?;
         let linear = |n: &str, i, o| b.linear(n, i, o, true);
+        let norm = |key: &str, width, eps| -> Result<_> {
+            Ok(LayerNorm::new(
+                b.parameter(format!("{key}.weight"), &[width])?,
+                Some(b.parameter(format!("{key}.bias"), &[width])?),
+                eps,
+                b.dtype,
+            )?)
+        };
+        let image = if let Some(width) = c.image_dim {
+            let n = "condition_embedder.image_embedder";
+            Some(ImageCondition {
+                width,
+                // Upstream splits the concatenated memory at the final 512 caption rows.
+                text_tokens: 512,
+                paired_positions: if let Some(len) = c.pos_embed_seq_len {
+                    Some((
+                        len,
+                        b.parameter(format!("{n}.pos_embed"), &[1, len, width])?,
+                    ))
+                } else {
+                    None
+                },
+                input_norm: norm(&format!("{n}.norm1"), width, 1e-5)?,
+                projection: Mlp::new(
+                    linear(&format!("{n}.ff.net.0.proj"), width, width)?,
+                    linear(&format!("{n}.ff.net.2"), width, d)?,
+                    Activation::GeluErf,
+                )?,
+                output_norm: norm(&format!("{n}.norm2"), d, 1e-5)?,
+            })
+        } else {
+            None
+        };
         let block = |n: String| -> Result<VideoBlock> {
             let attention = |idx| {
                 b.stream_attention(
@@ -174,16 +249,24 @@ impl VideoDenoiser {
                 )
             };
             Ok(VideoBlock {
+                image: if image.is_some() {
+                    Some(ImageMemory {
+                        key: linear(&format!("{n}.attn2.add_k_proj"), d, d)?,
+                        value: linear(&format!("{n}.attn2.add_v_proj"), d, d)?,
+                        norm: RmsNorm::new(
+                            b.parameter(format!("{n}.attn2.norm_added_k.weight"), &[d])?,
+                            c.eps,
+                            b.dtype,
+                        )?,
+                    })
+                } else {
+                    None
+                },
                 table: b.parameter(format!("{n}.scale_shift_table"), &[1, 6, d])?,
                 attention: attention(1)?,
                 cross: attention(2)?,
                 cross_norm: if c.cross_attn_norm {
-                    Some(LayerNorm::new(
-                        b.parameter(format!("{n}.norm2.weight"), &[d])?,
-                        Some(b.parameter(format!("{n}.norm2.bias"), &[d])?),
-                        c.eps,
-                        b.dtype,
-                    )?)
+                    Some(norm(&format!("{n}.norm2"), d, c.eps)?)
                 } else {
                     None
                 },
@@ -227,6 +310,8 @@ impl VideoDenoiser {
             None
         };
         let graph = VideoTransformer {
+            image,
+            temporal_stride,
             control,
             batch,
             extent,

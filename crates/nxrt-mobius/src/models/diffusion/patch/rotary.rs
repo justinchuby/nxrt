@@ -2,6 +2,11 @@
 use super::*;
 use crate::models::dense::{Rotary, RotaryLayout};
 
+pub(super) enum Coordinates {
+    Interpolated([f32; 3]),
+    StridedTime(usize),
+}
+
 pub(super) struct VolumeRotation {
     cos: Value,
     sin: Value,
@@ -15,11 +20,14 @@ impl VolumeRotation {
         op: &mut OpBuilder<'_>,
         batch: usize,
         extent: [usize; 3],
-        scales: [f32; 3],
+        coordinates: Coordinates,
         heads: usize,
         width: usize,
-        layout: RotaryLayout,
     ) -> Result<Self> {
+        let (layout, scales) = match coordinates {
+            Coordinates::Interpolated(s) => (RotaryLayout::SplitHalves, s),
+            Coordinates::StridedTime(_) => (RotaryLayout::AdjacentPairs, [1.; 3]),
+        };
         if width < 6
             || !width.is_multiple_of(2)
             || (layout == RotaryLayout::SplitHalves && !width.is_multiple_of(6))
@@ -46,8 +54,12 @@ impl VolumeRotation {
         let halves = [width / 2 - 2 * spatial, spatial, spatial];
         let mut cos = Vec::with_capacity(tokens * width * 2);
         let mut sin = Vec::with_capacity(tokens * width * 2);
-        let banks =
-            std::array::from_fn::<_, 3, _>(|i| position_bank(extent[i], halves[i] * 2, scales[i]));
+        let banks = std::array::from_fn::<_, 3, _>(|i| match (&coordinates, i) {
+            (Coordinates::StridedTime(step), 0) => {
+                position_bank_at(extent[i], halves[i] * 2, |x| x as f32 * *step as f32)
+            }
+            _ => position_bank(extent[i], halves[i] * 2, scales[i]),
+        });
         for token in 0..tokens {
             for ((coord, bank), half) in [
                 token / (height * columns),
