@@ -1,6 +1,6 @@
 //! Transfer immutable fixed Device feedback independently of a graph step.
 use super::{
-    PluginDeviceTensor, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
+    PluginDeviceTensor, PublishedResidentStep, Readback, ReadyResidentStep, ResidentCandidate,
     ResidentFeedbackSession, ResidentHandle, ResidentPin, ResidentPublication, ResidentState,
     ResidentTransferLimits, Result, StateDecision, VersionPin, rejected,
 };
@@ -47,21 +47,29 @@ pub(super) struct Payload {
     peak: usize,
 }
 
-impl Payload {
-    fn admit_checkpoint(state: &ResidentState, host_limit: usize) -> Result<()> {
+impl ResidentState {
+    /// Retained Host payload for a complete checkpoint, excluding allocator overhead.
+    /// This query uses only the binding metadata and makes no Device calls.
+    pub fn checkpoint_bytes(&self) -> Result<usize> {
         let mut payload = Payload::default();
-        for value in &state.values {
+        for value in &self.values {
             payload.add(value.byte_len())?;
         }
-        if payload.bytes > host_limit {
+        Ok(payload.bytes)
+    }
+
+    fn admit_checkpoint(&self, host_limit: usize) -> Result<()> {
+        let bytes = self.checkpoint_bytes()?;
+        if bytes > host_limit {
             return Err(rejected(format!(
-                "resident checkpoint needs {} retained Host bytes, limit {host_limit}. Increase the budget or select a smaller profile",
-                payload.bytes
+                "resident checkpoint needs {bytes} retained Host bytes, limit {host_limit}. Increase the budget or select a smaller profile"
             )));
         }
         Ok(())
     }
+}
 
+impl Payload {
     fn add(&mut self, len: usize) -> Result<()> {
         self.bytes = self.bytes.checked_add(len).ok_or_else(|| {
             rejected("resident transfer exceeds addressable bytes. Select a smaller profile".into())
@@ -80,8 +88,69 @@ impl ResidentPin {
         host: &HostTensorAllocator,
         host_limit: usize,
     ) -> Result<VersionPin<TensorState>> {
-        Payload::admit_checkpoint(self.get(), host_limit)?;
+        self.get().admit_checkpoint(host_limit)?;
         Ok(self.verified_replica(self.get().download(host)?))
+    }
+
+    /// Start capturing the current head one slot at a time. A new commit,
+    /// revocation or same-epoch replacement stops further reads. To archive
+    /// a historical pin independently, use [Self::host_checkpoint].
+    pub fn prefetch_checkpoint<'a>(
+        &'a self,
+        head: &'a ResidentHandle,
+        host: &'a HostTensorAllocator,
+        host_limit: usize,
+    ) -> Result<PendingHostCheckpoint<'a>> {
+        head.check_replica_source(self)?;
+        self.get().admit_checkpoint(host_limit)?;
+        Ok(PendingHostCheckpoint {
+            head,
+            expected: self,
+            readback: self.get().readback(host),
+        })
+    }
+}
+
+/// Private progress toward a Host checkpoint. No writer is reserved.
+/// Drop between slots to cancel and release completed Host allocations.
+#[must_use = "advance the checkpoint or drop it to discard completed slots"]
+pub struct PendingHostCheckpoint<'a> {
+    head: &'a ResidentHandle,
+    expected: &'a ResidentPin,
+    readback: Readback<'a>,
+}
+
+impl PendingHostCheckpoint<'_> {
+    /// Next slot in schema order and its Host payload size in bytes.
+    pub fn next_slot(&self) -> (&str, usize) {
+        let i = self.readback.pending.len();
+        let state = self.expected.get();
+        (
+            &state.layout.spec.0.slots[i].name,
+            state.values[i].byte_len(),
+        )
+    }
+
+    /// Complete one synchronous read directly into its final Host tensor.
+    /// Only the final successful read can yield a recovery pin.
+    pub fn advance(self) -> Result<ControlFlow<VersionPin<TensorState>, Self>> {
+        let Self {
+            head,
+            expected,
+            readback,
+        } = self;
+        let next = readback.advance(|| {
+            head.check_replica_source(expected)?;
+            Ok(())
+        })?;
+        Ok(match next {
+            ControlFlow::Continue(readback) => ControlFlow::Continue(Self {
+                head,
+                expected,
+                readback,
+            }),
+            ControlFlow::Break(state) => ControlFlow::Break(expected.verified_replica(state)),
+        })
     }
 }
 
@@ -124,6 +193,12 @@ impl FeedbackSession {
 }
 
 impl ReadyResidentStep {
+    /// Host payload required to back this candidate before publication.
+    /// A profile change may make it larger than the committed state.
+    pub fn checkpoint_bytes(&self) -> Result<usize> {
+        self.state.checkpoint_bytes()
+    }
+
     /// Inspect the cost of backing this candidate on a separate runtime.
     /// Sharing one runtime would lose both copies on a single lost fence.
     /// Independent runtimes can still share a physical device.
@@ -176,7 +251,7 @@ impl ReadyResidentStep {
         let Some(ready) = self.accepted(decide)? else {
             return Ok(None);
         };
-        Payload::admit_checkpoint(&ready.state, host_limit)?;
+        ready.state.admit_checkpoint(host_limit)?;
         let host = ready.state.download_checked(host, || {
             ready.ticket.ensure_active()?;
             Ok(())

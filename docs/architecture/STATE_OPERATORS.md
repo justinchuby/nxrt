@@ -2178,6 +2178,39 @@ repair.install(&head)?;
 assert_eq!(&head.version()?, saved.version());
 ```
 
+For a scheduled backup, first inspect the complete retained cost with
+`source.get().checkpoint_bytes()?`. To keep interactive work moving, yield
+between slots without reserving a writer. Each advance synchronously
+reads one slot into its final Host allocation.
+
+```rust
+let source = head.pin()?;
+let mut pending = source.prefetch_checkpoint(&head, &host, host_limit)?;
+let saved = loop {
+    let (slot, bytes) = pending.next_slot();
+    // The caller chooses when to proceed, or drops pending to cancel.
+    match pending.advance()? {
+        std::ops::ControlFlow::Continue(next) => pending = next,
+        std::ops::ControlFlow::Break(saved) => break saved,
+    }
+};
+assert_eq!(saved.version(), source.version());
+```
+
+Check the exact head before each read and again before exposing the
+checkpoint. A new commit, revocation or same-version replacement stops
+the capture and releases provisional Host storage. A complete checkpoint
+is an immutable pin. Taking over write authority still requires a separate
+[version check](#continue-on-host-when-no-replacement-device-is-available).
+For an intentional archive of an older pin, use `source.host_checkpoint`.
+A scheduled backup can lose its race with the next commit. If every commit
+needs a backup, [require one before publication](#require-a-checkpoint-before-publication).
+
+The [two-slot tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+share both upload and capture steps with the optional
+`cuda_growth_across_static_profiles` test. The fixture checks Host charges
+after cancellation and resumes on CPU after the Device session is gone.
+
 For an interruptible repair, use the same prefetch loop as an ordinary
 handoff. The current Device pin identifies the representation to replace.
 The saved pin supplies the data. Only the destination receives Device
@@ -2236,7 +2269,8 @@ The source failure is always injected.
 
 If a commit must be recoverable even when the next readback fails, keep
 the previous checkpoint and request a copy of the fenced candidate before
-advancing the head.
+advancing the head. Query `ready.checkpoint_bytes()?` for this candidate.
+After growth the committed layout can underestimate the new charge.
 
 ```rust
 use nxrt_session::state::StateDecision;
