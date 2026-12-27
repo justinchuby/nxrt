@@ -30,19 +30,7 @@ impl PrefixKvBlock {
         let [tk, tv]: [Value; 2] = split_last(op, &kv, &[self.image_qkv.input_width(); 2])?
             .try_into()
             .map_err(|_| invalid("expected packed text KV"))?;
-        let tk = op.reshape_to(&tk, &[0, 0, -1, attention.width])?;
-        let tk = self.text_norm.forward(op, tk)?;
-        let tk = op.transpose(&tk, &[0, 2, 1, 3])?;
-        let tv = attention.prepare(op, tv, None, None)?;
-        let mut join = |prefix: &Value, tail: &Value| {
-            op.onnx(
-                "Concat",
-                &[prefix.into(), tail.into()],
-                &[("axis", Attribute::Int(2))],
-            )
-        };
-        let k = join(&tk, &k)?;
-        let v = join(&tv, &v)?;
+        let [k, v] = attention.prepend_kv(op, &self.text_norm, [tk, tv], [k, v])?;
         let y = attention.attend(op, &q, &k, &v, None)?;
         self.output.forward(op, y)
     }
@@ -172,5 +160,30 @@ impl PrefixKvFlow {
         )?;
         g.output("noise_pred", &out)?;
         g.finish()
+    }
+}
+
+impl JointAttention {
+    pub(super) fn prepend_kv(
+        &self,
+        op: &mut OpBuilder<'_>,
+        norm: &RmsNorm,
+        [tk, tv]: [Value; 2],
+        [k, v]: [Value; 2],
+    ) -> Result<[Value; 2]> {
+        let tk = op.reshape_to(&tk, &[0, 0, -1, self.width])?;
+        let tk = norm.forward(op, tk)?;
+        let tk = op.transpose(&tk, &[0, 2, 1, 3])?;
+        let tv = self.prepare(op, tv, None, None)?;
+        let mut join = |prefix: &Value, tail: &Value| {
+            op.onnx(
+                "Concat",
+                &[prefix.into(), tail.into()],
+                &[("axis", Attribute::Int(2))],
+            )
+        };
+        let k = join(&tk, &k)?;
+        let v = join(&tv, &v)?;
+        Ok([k, v])
     }
 }

@@ -1013,5 +1013,6 @@ fn caption_visibility(op: &mut OpBuilder<'_>, mask: &Value, images: usize) -> Re
     let mask = op.cast(&mask, DataType::Bool)?;
     super::unsqueeze(op, &mask, &[1, 2])
 }
+pub mod choice;
 pub mod interleaved;
 pub mod layered;

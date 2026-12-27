@@ -920,3 +920,18 @@ positions and attention boundaries. Read NCHW `noise_pred`.
 The profile supports equal query and KV head counts, SiLU timestep
 embeddings and short and long Su rotary factors. Tokenization, image
 encoding, scheduling and decoding are external.
+
+### NucleusMoE Image
+
+Use `import_nucleus_image` with a single packed image grid per row and
+`into_transformer()`. Supply FP32 `hidden_states` [batch, rows × columns,
+in_channels], `encoder_hidden_states` [batch, text_tokens, joint_attention_dim],
+`encoder_hidden_states_mask` [batch, text_tokens] with ones for visible
+keys and zeros for padding, and normalized `timestep` [batch]. The graph
+returns packed `noise_pred` with patch_size² × out_channels features.
+
+Dense and expert-choice blocks can coexist. Each expert selects tokens
+within each image according to the configured capacity. Expert matrices
+stay in their source layout. The graph supports grouped KV heads and
+both sigmoid and softmax routing. Caption encoding, scheduling and
+latent packing and decoding are external.

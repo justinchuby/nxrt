@@ -1286,6 +1286,7 @@ mod kandinsky;
 mod krea;
 mod ltx;
 mod lumina;
+mod nucleus;
 mod omnigen;
 mod prior;
 mod prx;
