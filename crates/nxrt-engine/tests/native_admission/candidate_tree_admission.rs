@@ -1,3 +1,7 @@
+#[path = "../support/package.rs"]
+mod test_package;
+use test_package::TestPackage;
+
 use nxrt_engine::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, Engine, EngineConfig,
     MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
@@ -47,12 +51,8 @@ fn authority_provider() -> Arc<dyn MemoryAuthorityProvider> {
     Arc::new(NeverCalledAuthorityProvider)
 }
 
-fn staged_invalid_fixture(name: &str, from: &str, to: &str) -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/candidate-tree-admission")
-        .join(name);
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).expect("create invalid candidate-tree fixture");
+fn staged_invalid_fixture(name: &str, from: &str, to: &str) -> TestPackage {
+    let root = TestPackage::new(name).expect("create candidate-tree fixture");
     let source = fs::read_to_string(fixture().join("inference_metadata.yaml"))
         .expect("read candidate-tree fixture");
     assert!(source.contains(from), "fixture no longer contains {from:?}");
@@ -64,7 +64,7 @@ fn staged_invalid_fixture(name: &str, from: &str, to: &str) -> PathBuf {
     root
 }
 
-fn staged_missing_component_fixture(name: &str) -> PathBuf {
+fn staged_missing_component_fixture(name: &str) -> TestPackage {
     staged_invalid_fixture(
         name,
         "implementation: {kind: binding}",
@@ -72,12 +72,9 @@ fn staged_missing_component_fixture(name: &str) -> PathBuf {
     )
 }
 
-fn staged_unsupported_version_boundary_fixture() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/candidate-tree-admission")
-        .join("unsupported-version-boundary");
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).expect("create unsupported version boundary fixture");
+fn staged_unsupported_version_boundary_fixture() -> TestPackage {
+    let root =
+        TestPackage::new("unsupported-version-boundary").expect("create candidate-tree fixture");
     let source = fs::read_to_string(fixture().join("inference_metadata.yaml"))
         .expect("read candidate-tree fixture")
         .replacen("schema_version: v2", "schema_version: v3", 1);

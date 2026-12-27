@@ -1,8 +1,11 @@
+#[path = "support/package.rs"]
+mod test_package;
+use test_package::TestPackage;
+
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
 use nxrt_engine::{
@@ -148,31 +151,15 @@ fn qwen_ple_reference() -> QwenPleReference {
         .expect("checked-in Qwen4-Exp PLE reference fixture parses")
 }
 
-fn package(geometry: Geometry) -> anyhow::Result<PathBuf> {
-    static NEXT_PACKAGE: AtomicU64 = AtomicU64::new(0);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/test-fixtures/token-context")
-        .join(format!(
-            "{}-{}",
-            geometry.name,
-            NEXT_PACKAGE.fetch_add(1, Ordering::Relaxed)
-        ));
-    fs::create_dir_all(&root)?;
+fn package(geometry: Geometry) -> anyhow::Result<TestPackage> {
+    let root = TestPackage::new(geometry.name)?;
     fs::write(root.join("inference_metadata.yaml"), metadata(geometry))?;
     fs::write(root.join("token-context.onnx.textproto"), model(geometry))?;
     Ok(root)
 }
 
-fn reference_package(geometry: Geometry, weights: &ModelWeights) -> anyhow::Result<PathBuf> {
-    static NEXT_REFERENCE_PACKAGE: AtomicU64 = AtomicU64::new(0);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/test-fixtures/token-context")
-        .join(format!(
-            "{}-authoritative-reference-{}",
-            geometry.name,
-            NEXT_REFERENCE_PACKAGE.fetch_add(1, Ordering::Relaxed)
-        ));
-    fs::create_dir_all(&root)?;
+fn reference_package(geometry: Geometry, weights: &ModelWeights) -> anyhow::Result<TestPackage> {
+    let root = TestPackage::new(geometry.name)?;
     let document = metadata(geometry)
         .replacen("      token_context:\n", "      lexical_injector:\n", 1)
         .replace(
@@ -195,11 +182,8 @@ fn reference_package(geometry: Geometry, weights: &ModelWeights) -> anyhow::Resu
     Ok(root)
 }
 
-fn package_with_generic_feature_state(geometry: Geometry) -> anyhow::Result<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/test-fixtures/token-context")
-        .join(format!("{}-generic-feature-fork", geometry.name));
-    fs::create_dir_all(&root)?;
+fn package_with_generic_feature_state(geometry: Geometry) -> anyhow::Result<TestPackage> {
+    let root = TestPackage::new(geometry.name)?;
     let mut document = metadata(geometry);
     document = document.replacen(
         "    inputs:\n      token_ids:",
@@ -308,16 +292,8 @@ opset_import { version: 13 }
     Ok(root)
 }
 
-fn failing_after_publication_package(geometry: Geometry) -> anyhow::Result<PathBuf> {
-    static NEXT_FAILURE_PACKAGE: AtomicU64 = AtomicU64::new(0);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/test-fixtures/token-context")
-        .join(format!(
-            "{}-transaction-failure-{}",
-            geometry.name,
-            NEXT_FAILURE_PACKAGE.fetch_add(1, Ordering::Relaxed)
-        ));
-    fs::create_dir_all(&root)?;
+fn failing_after_publication_package(geometry: Geometry) -> anyhow::Result<TestPackage> {
+    let root = TestPackage::new(geometry.name)?;
     let mut document = metadata(geometry);
     document = document.replacen(
         "    inputs:\n      token_ids:",
@@ -419,11 +395,8 @@ opset_import {{ version: 18 }}
     )
 }
 
-fn forged_position_package() -> anyhow::Result<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/test-fixtures/token-context")
-        .join("forged-position-source");
-    fs::create_dir_all(&root)?;
+fn forged_position_package() -> anyhow::Result<TestPackage> {
+    let root = TestPackage::new("forged-position-source")?;
     let mut metadata = metadata(QWEN_REDUCED);
     metadata = metadata.replace(
         "    components:\n      token_context:",
