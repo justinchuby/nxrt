@@ -559,7 +559,10 @@ fn packed_gather_cuda_constant_table_in_host_memory_matches_and_captures() {
         ));
         let second = Tensor::from_i64(&[5], &[1, 1, 0, -2, 2]).unwrap();
         bindings[0].write_bytes(0, second.as_bytes()).unwrap();
-        fused.replay_device_graph(&mut bindings).unwrap();
+        assert_eq!(
+            fused.replay_device_graph(&mut bindings).unwrap(),
+            nxrt_session::DeviceGraphReplayResult::Replayed
+        );
         let mut replayed = vec![0u8; 5 * row_elements * 4];
         bindings[1].read_bytes_into(&mut replayed).unwrap();
         let expected = reference.run(&[("indices", &second)]).unwrap();

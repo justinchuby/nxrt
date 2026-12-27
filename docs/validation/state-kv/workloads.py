@@ -1,0 +1,126 @@
+"""Run the CPU and mock state workload matrix from the repository root."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+# Exact libtest names keep a physical-device variant from entering the default
+# run. Each target must report its own successes, even on a Bazel cache hit.
+CASES = {
+    "nxrt-executor-test": [
+        "selected::native_graph_tests::expert_dispatch_fixture::cache_selection::cold_execution_failure_does_not_publish_a_cached_expert",
+        "selected::native_graph_tests::expert_dispatch_fixture::cache_selection::selected_cached_programs_survive_token_rebinding_and_large_batch_bypass",
+        "selected::tests::segmented_replay_restores_captured_segment_views_for_eager_seam",
+        "selected::tests::stateless::classifier_state_admission_and_inventory_allocate_nothing",
+        "selected::tests::stateless::container_predictions_need_no_state_scope_and_do_not_hide_mutable_nodes",
+    ],
+    "nxrt-session-test": [
+        "epcontext_cache::tests::reload_restores_varying_axes_and_requires_the_ordered_feedback_interface",
+        "plugin_interop::cuda::tests::runtime_api_table_validation_rejects_incomplete_or_mismatched_tables",
+        "state::feedback::resident::tests::captured_banks_follow_actual_base_and_wait_for_readers",
+        "state::feedback::resident::tests::declined_and_disabled_capture_keep_fixed_feedback",
+        "state::feedback::resident::tests::growth::prefetch_budgets_the_full_destination_and_reclaims_cancelled_slots",
+        "state::feedback::resident::tests::growth::upload_releases_the_pin_only_after_proven_completion",
+        "state::feedback::resident::tests::growth::standby::failed_second_copy_never_publishes_or_exposes_a_partial_backup",
+        "state::feedback::resident::tests::growth::standby::grow_and_commit_with_standby_then_recover_from_a_later_lost_fence",
+        "state::feedback::resident::tests::handoff::independent_sessions_transfer_both_slots_with_one_slot_of_host_staging",
+        "state::feedback::resident::tests::handoff::lost_replay_recaptures_only_on_the_repaired_banks",
+        "state::feedback::resident::tests::handoff::migration_racing_writer_and_revocation_cannot_replace_newer_data",
+        "state::feedback::resident::tests::handoff::variable_spec_does_not_authorize_a_different_concrete_slot_extent",
+        "state::feedback::resident::tests::input::fixed::local_decline_leaves_the_old_feed_and_allows_explicit_host_staging",
+        "state::feedback::resident::tests::input::fixed::lost_local_copy_quarantines_both_endpoints_and_never_retries",
+        "state::feedback::resident::tests::input::fixed::one_local_copy_per_frame_reuses_both_fixed_endpoints",
+        "state::feedback::resident::tests::pinned_cycle_can_diverge_with_independent_loans_on_the_same_attempt",
+        "state::feedback::resident::tests::publication::fixed_output_veto_preserves_the_old_result_and_reuses_the_candidate_bank",
+        "state::feedback::resident::tests::publication::sibling_failure_or_veto_leaves_the_published_output_and_state_together",
+        "state::feedback::tests::sensors::reuse_a_frame_before_publication_and_discard_late_or_cancelled_updates",
+        "state::feedback::tests::streaming_ring_wraps_and_flushes_samples_and_cursor_together",
+        "state::publication::tests::indexed::pin_many_keeps_sparse_updates_separate_from_shared_embeddings",
+    ],
+    "nxrt-mobius-test": [
+        "state::tests::conformance::iteration::chain_commits_solver_and_draws_together",
+        "state::tests::conformance::native_if::only_selected_arm_runs_and_its_draw_commits_with_the_latent",
+        "state::tests::conformance::native_loop::loop_cancellation_rolls_back_both_fields_and_the_next_draw",
+        "state::tests::conformance::native_loop::loop_scope_does_not_admit_captures_or_implicit_draws",
+        "state::tests::conformance::native_scan::chunked_scan_retries_the_whole_sequence_and_hands_off_the_final_carry",
+    ],
+    "nxrt-engine-test-state_kv_pages": [
+        "batch::agents::eight_agents_share_full_pages_and_split_only_partial_tails",
+        "invoke::paired::replacements::unsupported_read_width_falls_back_before_writes_then_resumes_rows",
+        "invoke::projected::traffic::projected_decode_borrows_rows_without_flat_history_allocations",
+        "invoke::slots::collections::collections_follow_the_selected_step_without_becoming_feedback",
+        "invoke::slots::portable::causal_conv_and_gated_delta",
+        "invoke::slots::portable::forward_rnn_gru_and_lstm",
+        "invoke::slots::portable::overlapping_windows",
+        "invoke::slots::portable::paged_attention",
+        "invoke::slots::portable::stochastic_denoising_steps",
+        "invoke::slots::recovery::every_retained_boundary_matches_serial_on_rows_and_tensor_lowering",
+        "invoke::slots::workflow::attempt::mixed_handoff_moves_only_committed_state_under_the_target_budget",
+        "invoke::slots::workflow::package::failed_second_page_import_releases_the_first_and_preserves_the_source",
+        "invoke::slots::workflow::package::mixed::moved_archive_replays_a_mixed_graph_from_a_shared_cut",
+        "layers::cancellation_after_twenty_layers_keeps_all_thirty_two_at_one_cut",
+        "layers::receipts::delayed_tool_result_needs_its_original_cut_even_after_slot_reuse",
+        "layers::receipts::lost_reply_survives_another_commit_and_teardown_without_reexecuting",
+        "layers::receipts::memory_waiter_revalidates_its_original_version_after_another_call_commits",
+        "layers::sampling::cancelled_sample_after_two_of_four_matches_uninterrupted_generation",
+        "layers::sparse::misaligned_checkpoints_restore_32_and_replay_only_the_verified_suffix",
+        "negotiation::only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent",
+        "replica::dispatch::chunks::nineteen_rows_publish_only_the_chosen_prefix",
+        "replica::dispatch::import::incomplete_import_retires_its_pages_and_preserves_the_live_history",
+        "replica::dispatch::import::resume_and_reorder_imported_branches",
+    ],
+    "nxrt-engine-test-ace_music_v1_flash_e2e": [
+        "authored_audio_workflow_preserves_overlap_and_emits_each_sample_once",
+        "music_code_checkpoint_resumes_and_forks_at_the_committed_token",
+        "resident_window_pipeline_matches_serial_render_and_resets",
+    ],
+    "nxrt-engine-test": [
+        "engine::runtime::tests::native_delta::a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt",
+        "engine::runtime::tests::native_delta::dormant_export_preserves_the_live_peer_and_resumes_only_the_pending_delta",
+        "engine::runtime::tests::native_delta::middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version",
+        "native_decode::cuda::tests::verify_capture_helper_tests::only_unsubmitted_replay_can_retry",
+    ],
+    "nxrt-session-test-softmax_workspace": [
+        "siblings::active_sibling_blocks_growth_but_release_allows_exact_retry",
+        "siblings::completed_scratch_is_reusable_before_a_feedback_decision_and_rollback_isolated",
+        "siblings::probe::serial_and_overlapping_siblings_reuse_only_completed_scratch",
+    ],
+}
+
+
+def main():
+    names = [name for cases in CASES.values() for name in cases]
+    subprocess.run(
+        [
+            os.environ.get("BAZEL", "bazelisk"),
+            "test",
+            "--test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort",
+            "--test_arg=--exact",
+            "--test_arg=--format=pretty",
+            "--test_arg=--color=never",
+            *(f"--test_arg={name}" for name in names),
+            *sys.argv[1:],
+            *(f"//:{target}" for target in CASES),
+        ],
+        check=True,
+    )
+    # libtest exits successfully when every filter misses. Renamed, ignored
+    # or feature-gated cases must never silently shrink the acceptance suite.
+    missing = []
+    for target, cases in CASES.items():
+        log = Path("bazel-testlogs", target, "test.log")
+        lines = set(log.read_text(errors="replace").splitlines())
+        missing.extend(
+            f"{target}  {name}" for name in cases if f"test {name} ... ok" not in lines
+        )
+    if missing:
+        raise SystemExit(
+            "Expected passing tests missing from bazel-testlogs. Check filters, "
+            "features and test names:\n" + "\n".join(missing)
+        )
+    print(f"Verified {len(names)} state checks across {len(CASES)} Bazel targets.")
+
+
+if __name__ == "__main__":
+    main()

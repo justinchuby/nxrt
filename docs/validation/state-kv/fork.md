@@ -226,3 +226,39 @@ do
     --test-threads=1 --nocapture --exact "replica::dispatch::import::metal_$arm"
 done
 ```
+
+### Direct indexed pool inputs
+
+Drift now presents an aligned FP32 pool as a flat port. The shader uses
+the page table, token offset and KV head to address a vector in place.
+This keeps Metal from allocating a second pool to rearrange channel
+slices. A regular Host binding can still require a full upload. Use
+`shared_replica` with the plugin allocator for directly accessible storage.
+Widths with a partial final vector keep per-row padding independently for
+K and V. The public pool shapes and logical attention lengths are unchanged.
+
+Repeat the procedure above for each arm below in old/new/new/old order,
+changing only `NXRT_TEST_PLUGIN_PATH` between processes. Use the same
+updated test executable throughout. The third arm uses eight distinct
+roots with plugin-shared buffers. All values are bytes. Each Metal entry
+gives the sample after binding followed by the sample after the first
+append. Both repetitions matched and reordering kept the latter value.
+
+|Exact suffix after `metal_`|Old Metal|Flat Metal|Old process peak range|Flat process peak range|
+|---|---:|---:|---:|---:|
+|`shared_prefix`|8,912,896 → 17,711,104|458,752 → 8,994,816|1,022,412,480–1,023,428,192|1,007,535,640–1,007,617,632|
+|`independent_prefixes`|67,616,768 → 135,102,464|458,752 → 67,682,304|1,210,320,600–1,214,007,024|1,137,772,200–1,139,000,976|
+|`independent_shared_storage`|134,840,320 → 135,102,464|67,682,304 → 67,682,304|1,213,728,448–1,214,842,656|1,134,036,576–1,142,114,008|
+
+In the shared-storage arm the 67,207,300-byte grant covers KV, block
+table, slot map, past lengths and cumulative lengths. The allocator
+zeroes these buffers. The first step writes 65,532 table bytes and
+clears no additional KV. Reordering still writes 2,048 KV bytes and
+65,568 table bytes. All twelve runs ended at 458,752 Metal bytes after
+release. Compare process footprints only within this sweep. Neither
+counter measures transfer traffic inside the driver.
+
+Same machine, backend and old plugin as above. SHA-256 for the new plugin
+was `5d1fa5ca981bcdcc36103ed16dc9c2c8481085f2085cf1ac1b6f6427afbd9557`
+and for the Bazel test executable
+`7e75dbd802b27363cd6389bf67ef543f63b23f10ad87bfaa43ee98bdc84242cc`.

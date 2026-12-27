@@ -146,7 +146,7 @@ pub use encodec::{
 };
 pub use encoder::clip_text::{
     ImportedClipText, ImportedSam3Prompt, import_clip_text_checkpoint,
-    import_sam3_prompt_checkpoint,
+    import_clip_text_conditioning, import_sam3_prompt_checkpoint,
 };
 pub use encoder::embedding_gemma2::audio_conv::{
     EmbeddingGemma2AudioFeedForward, ImportedEmbeddingGemma2AudioAttention,

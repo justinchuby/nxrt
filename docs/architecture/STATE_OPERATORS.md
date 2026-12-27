@@ -1608,6 +1608,15 @@ Reusing the same application slot for another handle creates a fresh
 identity. A write ticket reserves one attempt. Its cancellation observer
 can only abort that attempt, and returns its original result if publication
 won the race. An aborted write releases its reservation immediately.
+
+**Cancellation revokes the right to publish. Execution may finish.**
+An admitted forward can finish in private, including a fused or captured
+graph. The runtime checks cancellation at invocation boundaries and
+arbitrates cancellation against publication atomically. For example,
+a paged chunk checks between tokens, even during sparse replay. It needs
+no layer boundaries or provider interrupts. A provider can stop early
+when safe. Releasing a reservation never makes in-flight storage reusable.
+
 An exact replica install checks the logical version and the precise
 source backing again after comparison. Existing pins keep their original
 allocation. Restore and reset advance the epoch even for identical data.
@@ -5688,8 +5697,12 @@ invalidates the whole projection. Retrying then refreshes all slots even
 if an address or page number was recycled.
 
 Optional recording follows one successful eager read. A pre-submit decline
-allows eager execution. A replay that retires its graph already produced
-the current context. A failed execution or download discards every private
+allows eager execution. On replay, only `DeviceGraphReplayResult::NotExecuted`
+permits an eager invocation. The old output bindings are stale in that case.
+`Replayed` and `ExecutedAndRetired` both produced the current context.
+The latter requires a fresh warmup on the next call. Never retry a replay
+error automatically, since a device may already have executed part of
+the graph. A failed execution or download discards every private
 fork and requires rebuilding the reader. The caller retains the original
 committed versions. Inspect `binding_transfers()`, `capture_decline()` and
 `captured_segments()` separately. A provider may still gather dense KV
