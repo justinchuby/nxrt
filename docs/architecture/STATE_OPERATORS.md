@@ -2491,7 +2491,8 @@ operators, local functions, custom domains and state overloads. Native
 graphs may also import standard `ai.onnx.ml` opsets 1 through 5.
 Those operators cannot consume opaque values. Structural recognition
 of tensor state retains its original domain restrictions. The only
-supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop).
+supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop)
+and [tensor branches](#select-a-state-transition-with-if).
 Concrete shapes must agree with all declared symbols.
 
 |Operation|Contract|Standard expansion|
@@ -3658,6 +3659,53 @@ Normal samples use FP32 transcendental operations with provider-dependent
 rounding. The [draw boundary example](../validation/state-kv/onnx-rng.md)
 shows why an optimizer must preserve both the samples and stream position.
 
+### Select a state transition with If
+
+An optional stochastic step should consume a draw only when it runs.
+Read the checkpoint once and give each arm only the tensors it needs.
+Return the next latent and stream together. A skipped step can publish a
+new version with unchanged fields. A cancelled or failed step publishes
+nothing, so a retry sees the original stream.
+
+```text
+                  StateRead(checkpoint)
+                      latent, stream
+                         │      │
+enabled ──► If ── true ──┤      └─ false
+               gather + draw       pass through
+                      └──────┬──────┘
+                      latent′, stream′
+                             │
+                StateReplace(checkpoint, …)
+                             │
+                     outer commit only
+```
+
+```rust,ignore
+let fields = checkpoint.read(&mut op)?;
+let step = op.tensor_if(
+    &enabled,
+    (advance, &[&fields[0], &fields[1], &order]),
+    (skip, &[&fields[0], &fields[1]]),
+)?;
+let next = checkpoint.replace(&mut op, &[("latent", &step[0]), ("stream", &step[1])])?;
+```
+
+Pass a scalar BOOL and two Mobius builders. Bind each builder's tensor inputs
+in declaration order. A repeated symbol in one arm must bind to the same
+outer dimension throughout. Mobius converts inputs to ONNX lexical
+captures and counts both arms against construction limits. Both arms
+must return the same nonempty list of fixed tensor shapes and dtypes.
+Only the selected arm runs. Admission checks both arms for hidden state,
+even when the caller always selects the other one. Keep opaque operations
+outside the branches. Nested control flow and `Scan` remain unsupported
+in native state graphs.
+
+The [Native CPU test](../../crates/nxrt-mobius/src/state/tests/conformance/native_if.rs)
+round-trips the graph through ONNX. An invalid index is harmless when
+skipping and fails when advancing. After cancellation, a fresh session
+reproduces the first draw from the same checkpoint as a sibling fork.
+
 ### Cancel and replay a graph loop
 
 Keep the publication boundary in the outer graph. A body receives all its
@@ -3694,8 +3742,8 @@ dtypes, then optional fixed-shape rows. All stacked scans share one symbolic
 leading dimension for the number of iterations actually executed.
 Mobius accepts inline constants and accounts for body nodes and bytes in
 the parent limits. Keep parameters and model metadata outside the body.
-Native admission excludes captures, nested graphs, opaque body operations,
-`If` and `Scan`. These restrictions apply to native state graphs.
+Native admission excludes captures, nested graphs and opaque operations
+inside the loop body.
 
 An ONNX `Loop` can carry the latent and the six stream words together.
 The [denoising fixture](../../crates/nxrt-mobius/src/state/tests/conformance/denoising.rs)

@@ -143,7 +143,13 @@ fn a_tensor_arm_cannot_join_an_opaque_successor() -> anyhow::Result<()> {
     let paged = KvOwner::with_store(16.try_into()?, Arc::new(store.clone()));
     for owner in [paged, KvOwner::dense(16.try_into()?)] {
         let error = session(graph.clone(), cpu()?, &owner).err().unwrap();
-        assert!(format!("{error:#}").contains("flat graph"), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("then_branch capture")
+                && message.contains("kv_tensor_0")
+                && message.contains("KVRead"),
+            "{message}"
+        );
     }
     assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
