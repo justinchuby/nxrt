@@ -1465,6 +1465,22 @@ pub fn quantize_pcm16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
 }
 
+/// Apply a normalized, floor-quantized PCM16 encode/decode round trip in place.
+/// Reproduces libsndfile's default WAV conversion without creating a container.
+/// Nonfinite samples are rejected before modifying the waveform.
+pub fn roundtrip_pcm16_floor(samples: &mut [f32]) -> Result<(), AudioPreprocessError> {
+    if let Some(index) = samples.iter().position(|sample| !sample.is_finite()) {
+        return Err(AudioPreprocessError::InvalidConfig(format!(
+            "PCM16 round trip cannot encode nonfinite sample {index}; supply finite waveform samples"
+        )));
+    }
+    for sample in samples {
+        let code = (sample.clamp(-1., 1.) * 32768.).floor() as i16;
+        *sample = f32::from(code) / 32768.;
+    }
+    Ok(())
+}
+
 /// Encode integer PCM16 WAV output; finite amplitudes outside [-1,1] are clipped.
 pub fn encode_wav_pcm16(
     samples: &[f32],
@@ -1707,6 +1723,43 @@ fn mel_to_hz(mel: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pcm16_floor_roundtrip_matches_default_wav_conversion() {
+        use super::roundtrip_pcm16_floor;
+
+        let mut waveform = [
+            -2.,
+            -1.,
+            -0.99999,
+            -0.5,
+            -2.9 / 32768.,
+            -1.5 / 32768.,
+            -0.6 / 32768.,
+            -0.1 / 32768.,
+            0.,
+            0.1 / 32768.,
+            0.6 / 32768.,
+            1.5 / 32768.,
+            2.9 / 32768.,
+            0.5,
+            0.99999,
+            1.,
+            2.,
+        ];
+        // Float32 WAV written and read by libsndfile 1.2.2's default PCM_16 path.
+        let codes: [i16; 17] = [
+            -32768, -32768, -32768, -16384, -3, -2, -1, -1, 0, 0, 0, 1, 2, 16384, 32767, 32767,
+            32767,
+        ];
+        roundtrip_pcm16_floor(&mut waveform).unwrap();
+        assert_eq!(waveform, codes.map(|code| f32::from(code) / 32768.));
+
+        let mut invalid = [0.1, f32::INFINITY];
+        let error = roundtrip_pcm16_floor(&mut invalid).unwrap_err();
+        assert!(error.to_string().contains("nonfinite sample 1"));
+        assert_eq!(invalid, [0.1, f32::INFINITY]);
+    }
+
     #[test]
     fn fixed_log_mel_reference_matches_voxtral_realtime_centered_waveform() {
         use super::LogMelExtractor;
