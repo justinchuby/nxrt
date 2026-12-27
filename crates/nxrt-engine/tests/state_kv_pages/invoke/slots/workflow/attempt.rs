@@ -357,6 +357,15 @@ fn mixed_handoff_moves_only_committed_state_under_the_target_budget() -> anyhow:
             .run_tensors(&mut state, step_inputs(Some(3.), 1)?)
             .is_err()
     );
+    // Even a round trip at turn zero breaks both sides of the old lineage.
+    let mut returning = shared.fork_for_promotion(&state)?;
+    let descendant = shared.fork_for_promotion(&returning)?;
+    target.plan_handoff(&mut returning)?.install()?;
+    shared.plan_handoff(&mut returning)?.install()?;
+    assert_eq!(returning.turn(), 0);
+    assert!(shared.promote(&mut state, &returning).is_err());
+    assert!(shared.promote(&mut returning, &descendant).is_err());
+    drop((returning, descendant));
     let plan = target.plan_handoff(&mut state)?;
     assert_eq!(plan.host_copy_bytes(), payload);
     plan.install()?;
@@ -377,6 +386,90 @@ fn mixed_handoff_moves_only_committed_state_under_the_target_budget() -> anyhow:
     history(&state, &[1., 3., 6.])?;
     drop(state);
     assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn promote_complete_mixed_turns_one_edge_at_a_time() -> anyhow::Result<()> {
+    let store = pool(64)?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(12.try_into()?, counts.observe(store.clone()));
+    let budget = 8_u64 * 1024 * 1024;
+    let scope = ProcessorAllocationScope::standalone(budget);
+    let mut p = bind_program(&owner, &spec()?, scope.clone())?;
+    let mut root = p.start(&[])?;
+    p.run_tensors(&mut root, step_inputs(Some(1.), 0)?)?;
+    let mut child = p.fork_for_promotion(&root)?;
+    let mut sibling = p.fork_for_promotion(&root)?;
+    let mut leaf = p.fork_for_promotion(&child)?;
+    p.attempt(&mut leaf, 2.try_into()?, GenerationControl::new())?
+        .advance(&mut p, step_inputs(Some(2.), 1)?)?
+        .advance(&mut p, step_inputs(Some(8.), 1)?)?
+        .publish(NonZeroUsize::MIN)?;
+    let live = store.live_page_counts()?;
+    let io = (counts.calls(), counts.reads());
+    for wrong in [&mut root, &mut sibling] {
+        let error = p.promote(wrong, &leaf).unwrap_err();
+        assert!(error.to_string().contains("unrelated"), "{error:#}");
+    }
+    assert!(p.run_tensors(&mut root, PipelineTensors::new()).is_err());
+    p.promote(&mut child, &leaf)?;
+    // Exhaust remaining headroom without depending on descriptor sizes.
+    let pressure: Vec<_> = (0..=budget.ilog2())
+        .rev()
+        .filter_map(|bit| {
+            scope
+                .reserve_external(1 << bit, nxrt_engine::ProcessorAllocationRole::Scratch)
+                .ok()
+        })
+        .collect();
+    let error = p.promote(&mut root, &child).unwrap_err();
+    assert!(format!("{error:#}").contains("Host headroom"), "{error:#}");
+    assert_eq!((root.turn(), child.turn()), (1, 2));
+    drop(pressure);
+    p.promote(&mut root, &child)?;
+    assert_eq!(root.turn(), 2);
+    for rejected in [&child, &sibling] {
+        let error = p.promote(&mut root, rejected).unwrap_err();
+        assert!(error.to_string().contains("stale"), "{error:#}");
+    }
+    assert_eq!(store.live_page_counts()?, live);
+    assert_eq!((counts.calls(), counts.reads()), io);
+    history(&sibling, &[1.])?;
+    history(&leaf, &[1., 3.])?;
+    for (state, delta) in [(&mut child, 4.), (&mut root, 3.)] {
+        let output = p.run_tensors(state, step_inputs(Some(delta), 1)?)?;
+        check_output(&output, &[1., 2., delta], 2)?;
+        history(state, &[1., 3., 3. + delta])?;
+    }
+    drop((root, child, sibling, leaf));
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn promotion_tracks_incarnation_even_at_turn_zero() -> anyhow::Result<()> {
+    let owner = KvOwner::dense(12.try_into()?);
+    let mut p = program(&owner)?;
+    let mut parent = p.start(&[])?;
+    let first = p.fork_for_promotion(&parent)?;
+    let other = p.fork_for_promotion(&parent)?;
+    let plain = p.fork(&first)?;
+    let error = p.promote(&mut parent, &plain).unwrap_err();
+    assert!(
+        error.to_string().contains("fork_for_promotion"),
+        "{error:#}"
+    );
+    let foreign = program(&owner)?;
+    assert!(foreign.promote(&mut parent, &first).is_err());
+    p.promote(&mut parent, &first)?;
+    assert_eq!(parent.turn(), 0);
+    assert!(p.promote(&mut parent, &other).is_err());
+    let candidate = p.fork_for_promotion(&parent)?;
+    p.run_tensors(&mut parent, step_inputs(Some(2.), 1)?)?;
+    assert!(p.promote(&mut parent, &candidate).is_err());
+    history(&parent, &[2.])?;
+    assert_eq!(candidate.turn(), 0);
     Ok(())
 }
 
