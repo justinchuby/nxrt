@@ -1,11 +1,8 @@
 use super::{
-    Config, PARENT_VISION, Vision, affine, bind_merger, bind_stem, merger_keys,
-    open_vision_weights, patch_key, patch_shape,
+    affine, bind_merger, bind_stem, merger_keys, open_vision_weights, patch_key, patch_shape,
+    read_vision,
 };
-use crate::{
-    CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
-    read_checkpoint_metadata, resolver::checkpoint_identity,
-};
+use crate::{ComponentArtifact, ImportOptions, Roles, bind_component};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
@@ -56,13 +53,6 @@ pub(super) struct TowerConfig {
 struct Rope {
     rope_theta: Option<f64>,
     rope_type: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct StandaloneConfig {
-    architectures: Option<Vec<String>>,
-    #[serde(flatten)]
-    vision: Vision,
 }
 
 pub struct ImportedExaone45Vision {
@@ -176,29 +166,7 @@ pub fn import_exaone45_vision_checkpoint(
         options.context_limit.is_none(),
         "EXAONE 4.5 vision does not take a text context_limit; omit it"
     );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let (v, dtype, prefix) = match checkpoint_identity(&bytes)?.model_type.as_str() {
-        "exaone4_5_vision" => {
-            let config: StandaloneConfig = serde_json::from_slice(&bytes)
-                .context("read standalone EXAONE 4.5 vision configuration")?;
-            ensure!(
-                config
-                    .architectures
-                    .as_deref()
-                    .is_none_or(|a| a == ["Exaone4_5_VisionModel"]),
-                "standalone EXAONE 4.5 vision requires Exaone4_5_VisionModel, got {:?}",
-                config.architectures
-            );
-            let v = config.vision;
-            let dtype = declared_dtype(v.dtype.as_deref(), v.torch_dtype.as_deref())?;
-            (v, dtype, "")
-        }
-        _ => {
-            let config = Config::read(directory)?;
-            let dtype = config.dtype()?;
-            (config.vision_config, dtype, PARENT_VISION)
-        }
-    };
+    let (v, dtype, prefix) = read_vision(directory)?;
     let v = &v;
     let t = &v.tower;
     let shape = patch_shape(v)?;

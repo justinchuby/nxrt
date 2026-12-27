@@ -1636,8 +1636,9 @@ as `[blocks, spatial_merge_size², vision_width]`, with row-major patches within
 each block. `pooler_output` keeps the supplied block order and has
 `vision_config.out_hidden_size` columns.
 `import_exaone45_vision_checkpoint` accepts either a standalone
-`Exaone4_5_VisionModel` or the original multimodal parent and composes both components with the
-original grouped-QKV transformer. Use `prepare_inputs` with processor
+`Exaone4_5_VisionModel` or the original multimodal parent. The patch stem
+and merger also accept either layout. The tower composes those stages with
+the original grouped-QKV transformer. Use `prepare_inputs` with processor
 `grid_thw`, the patch tensor shape and a dense attention element budget.
 Pass finite, original-order Float32 `pixel_values` and the five returned
 Int64 metadata tensors. The graph returns `last_hidden_state` in window order

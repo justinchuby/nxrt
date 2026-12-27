@@ -192,6 +192,25 @@ fn exaone45_vision_switches_segments_and_restores_processor_order() {
         |key| Some(key.to_owned()),
         &[],
     );
+    let stand_stem = import_exaone45_patch_stem_checkpoint(
+        standalone.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let stand_merge = import_exaone45_merger_checkpoint(
+        standalone.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    for (store, key) in [
+        (&stand_stem.weights, "patch_embed.proj.weight"),
+        (&stand_merge.weights, "merger.ln_q.weight"),
+    ] {
+        let weight = store.named_initializer(key).unwrap();
+        assert!(store.external_mmap_provenance(weight.weight()).is_some());
+    }
     let bare = import_exaone45_vision_checkpoint(
         standalone.path(),
         Arc::new(Admission),

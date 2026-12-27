@@ -8,7 +8,7 @@ use super::Size;
 use crate::{
     CONFIG, ComponentArtifact, INDEX, ImportOptions, Roles, ShardIndex, bind_component,
     config::declared_dtype, family_registry::FamilyRegistration, open_checkpoint_weights,
-    read_checkpoint_metadata,
+    read_checkpoint_metadata, resolver::checkpoint_identity,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
@@ -67,11 +67,44 @@ struct Vision {
     tower: tower::TowerConfig,
 }
 
+#[derive(Deserialize)]
+struct StandaloneVision {
+    architectures: Option<Vec<String>>,
+    #[serde(flatten)]
+    vision: Vision,
+}
+
+fn read_vision(directory: &Path) -> Result<(Vision, Option<DataType>, &'static str)> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    if checkpoint_identity(&bytes)?.model_type == "exaone4_5_vision" {
+        let config: StandaloneVision = serde_json::from_slice(&bytes)
+            .context("read standalone EXAONE 4.5 vision configuration")?;
+        ensure!(
+            config
+                .architectures
+                .as_deref()
+                .is_none_or(|a| a == ["Exaone4_5_VisionModel"]),
+            "standalone EXAONE 4.5 vision requires Exaone4_5_VisionModel, got {:?}",
+            config.architectures
+        );
+        let vision = config.vision;
+        let dtype = declared_dtype(vision.dtype.as_deref(), vision.torch_dtype.as_deref())?;
+        Ok((vision, dtype, ""))
+    } else {
+        let config = Config::parse(&bytes)?;
+        let dtype = config.dtype()?;
+        Ok((config.vision_config, dtype, PARENT_VISION))
+    }
+}
+
 impl Config {
     fn read(directory: &Path) -> Result<Self> {
-        let config: Self =
-            serde_json::from_slice(&read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?)
-                .context("read the original EXAONE 4.5 parent and vision configuration")?;
+        Self::parse(&read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let config: Self = serde_json::from_slice(bytes)
+            .context("read the original EXAONE 4.5 parent and vision configuration")?;
         ensure!(
             config.model_type == "exaone4_5"
                 && config.vision_config.model_type == "exaone4_5_vision"
@@ -127,7 +160,7 @@ pub struct ImportedExaone45Merger {
     pub spatial_merge_size: NonZeroUsize,
 }
 
-/// Import only the original EXAONE 4.5 parent checkpoint's vision merger.
+/// Import only the original EXAONE 4.5 standalone or parent vision merger.
 /// Feed checkpoint-precision `patch_hidden_states` of shape
 /// `[merged_patches, spatial_merge_size², hidden_size]`, with patches in
 /// row-major order within each block. The output preserves block order.
@@ -140,11 +173,9 @@ pub fn import_exaone45_merger_checkpoint(
         options.context_limit.is_none(),
         "EXAONE 4.5 vision merger does not take a text context_limit; omit it"
     );
-    let config = Config::read(directory)?;
-    let dtype = config.dtype()?;
-    let v = config.vision_config;
-    let source = open_vision_weights(directory, &merger_keys(PARENT_VISION), admission.clone())?;
-    let merger = bind_merger(&v, &source, dtype, PARENT_VISION)?;
+    let (v, dtype, prefix) = read_vision(directory)?;
+    let source = open_vision_weights(directory, &merger_keys(prefix), admission.clone())?;
+    let merger = bind_merger(&v, &source, dtype, prefix)?;
     let graph = merger
         .build(options.graph_limits)
         .context("build the EXAONE 4.5 vision merger with standard ONNX opset 29")?;
@@ -240,12 +271,10 @@ pub fn import_exaone45_patch_stem_checkpoint(
         options.context_limit.is_none(),
         "EXAONE 4.5 patch stem does not take a text context_limit; omit it"
     );
-    let config = Config::read(directory)?;
-    let dtype = config.dtype()?;
-    let v = config.vision_config;
+    let (v, dtype, prefix) = read_vision(directory)?;
     let patch_shape = patch_shape(&v)?;
-    let source = open_vision_weights(directory, &[patch_key(PARENT_VISION)], admission.clone())?;
-    let stem = bind_stem(&v, patch_shape, &source, dtype, PARENT_VISION)?;
+    let source = open_vision_weights(directory, &[patch_key(prefix)], admission.clone())?;
+    let stem = bind_stem(&v, patch_shape, &source, dtype, prefix)?;
     let graph = stem
         .build(options.graph_limits)
         .context("build the EXAONE 4.5 patch stem with standard ONNX opset 29")?;
