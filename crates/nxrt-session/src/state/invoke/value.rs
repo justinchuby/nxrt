@@ -8,6 +8,8 @@ use std::num::NonZeroUsize;
 pub trait KvRowStore: Send + Sync {
     /// Every imported and derived version supports private fixed-bank
     /// replacements for all validated slot maps within its geometry.
+    /// Readers of the candidate must see the exact FP32 replacement,
+    /// including when consumed by Attention in the very same call.
     fn supports_replacements(&self) -> bool {
         false
     }

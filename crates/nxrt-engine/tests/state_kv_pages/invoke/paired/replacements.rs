@@ -4,6 +4,15 @@ use nxrt_ir::state::IndexedMode;
 use nxrt_metadata::StateAliasing;
 
 fn bank(mode: Option<IndexedMode>, owner: KvOwner, tap: bool) -> anyhow::Result<InvocationSession> {
+    let (graph, binding) = writer(mode, owner, tap)?;
+    open(graph, binding)
+}
+
+fn writer(
+    mode: Option<IndexedMode>,
+    owner: KvOwner,
+    tap: bool,
+) -> anyhow::Result<(Graph, TensorKvBinding<'static>)> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 16,
         max_inline_bytes: 256,
@@ -64,7 +73,7 @@ fn bank(mode: Option<IndexedMode>, owner: KvOwner, tap: bool) -> anyhow::Result<
         ));
         graph.add_output(id);
     }
-    open(graph, binding)
+    Ok((graph, binding))
 }
 
 fn pages(n: usize) -> anyhow::Result<(PagedKvStore, KvOwner)> {
@@ -296,5 +305,227 @@ fn failure_in_a_second_bank_releases_both_private_versions() -> anyhow::Result<(
     };
     assert_eq!(&key("a")?[..4], &[100., 101., 2., 3.]);
     assert_eq!(&key("b")?[..4], &[50., 51., 100., 101.]);
+    Ok(())
+}
+
+fn readers(
+    mode: Option<IndexedMode>,
+    owner: KvOwner,
+    tap: bool,
+) -> anyhow::Result<InvocationSession> {
+    let (g, b) = reader_graph(mode, owner, tap)?;
+    open(g, b)
+}
+
+fn reader_graph(
+    mode: Option<IndexedMode>,
+    owner: KvOwner,
+    tap: bool,
+) -> anyhow::Result<(Graph, TensorKvBinding<'static>)> {
+    let (mut g, b) = writer(mode, owner, tap)?;
+    let n = Dim::Symbolic(g.intern_symbol("queries"));
+    let q = g.create_named_value(
+        "q",
+        DataType::Float32,
+        vec![1.into(), 4.into(), n, 1.into()],
+    );
+    let keep = g.create_named_value("keep", DataType::Bool, static_shape([8]));
+    g.add_input(q);
+    g.add_input(keep);
+    let [nk, nv] = b.present.unwrap().1;
+    let [pk, pv] = b.past;
+    let mut read = |name: &str, k, v| {
+        let out = g.create_named_value(
+            name,
+            DataType::Float32,
+            vec![1.into(), 4.into(), n, 2.into()],
+        );
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v), Some(keep)],
+            vec![out],
+        ));
+        out
+    };
+    let old = read("old", pk, pv);
+    let new = read("new", nk, nv);
+    g.insert_output(0, new);
+    g.add_output(old);
+    Ok((g, b))
+}
+
+#[test]
+fn read_both_versions_without_exporting_the_bank() -> anyhow::Result<()> {
+    for (mode, slots) in [
+        (None, Tensor::from_i64(&[1, 2], &[-1, 6])?),
+        (Some(IndexedMode::Circular), Tensor::from_i64(&[1], &[15])?),
+        (Some(IndexedMode::Linear), Tensor::from_i64(&[1], &[6])?),
+    ] {
+        let (pool, _) = pages(6)?;
+        let counts = StoreCounts::chunks();
+        let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool.clone()));
+        let mut paged = readers(mode, owner, false)?;
+        let mut dense = readers(mode, KvOwner::dense(8.try_into()?), false)?;
+        assert!(paged.row_provider().is_some());
+        assert!(!paged.has_tensor_projection());
+        let old = paged.initial("bank", data(8, 0)?)?;
+        let reference = dense.initial("bank", data(8, 0)?)?;
+        let [k, v] = data(2, 100)?;
+        let keep = Tensor::from_raw(DataType::Bool, vec![8], &[0, 0, 0, 0, 0, 0, 0, 1])?;
+        for queries in [1, 3] {
+            let q = Tensor::zeros(DataType::Float32, vec![1, 4, queries, 1])?;
+            let inputs = [
+                ("k", &k),
+                ("v", &v),
+                ("q", &q),
+                ("slots", &slots),
+                ("keep", &keep),
+            ];
+            let actual = paged.invoke(&inputs, &[("bank", &old)])?;
+            let expected = dense.invoke(&inputs, &[("bank", &reference)])?;
+            for name in ["old", "new"] {
+                assert_eq!(
+                    actual.tensor(name)?.to_vec_f32(),
+                    expected.tensor(name)?.to_vec_f32()
+                );
+            }
+            assert_ne!(
+                actual.tensor("old")?.to_vec_f32(),
+                actual.tensor("new")?.to_vec_f32()
+            );
+            assert_eq!(actual.state("next")?.history()?, old.history()?);
+            assert!(!paged.has_tensor_projection());
+        }
+        assert_eq!(counts.reads(), 4);
+        assert_eq!(counts.calls(), (1, 0, 0));
+        assert_eq!(pool.live_page_counts()?, (4, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn attention_does_not_hide_a_second_bank_consumer() -> anyhow::Result<()> {
+    let (_, owner) = pages(8)?;
+    let s = readers(None, owner, true)?;
+    assert!(s.row_provider().is_none());
+    assert!(s.has_tensor_projection());
+    Ok(())
+}
+
+#[test]
+fn failure_after_dispatch_discards_the_private_bank_without_replay() -> anyhow::Result<()> {
+    let (pool, _) = pages(5)?;
+    let counts = StoreCounts::chunks();
+    counts.fail_on_read(2);
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool.clone()));
+    let session = readers(None, owner, false)?;
+    let parent = session.initial("bank", data(8, 0)?)?;
+    let slots = StateSlots::start(&[("history", parent)])?;
+    let pin = slots.pin()?;
+    let mut bound = session.bind_slots(&[SlotBinding {
+        slot: "history",
+        input: "bank",
+        successor: Some("next"),
+    }])?;
+    let [k, v] = data(2, 100)?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 4, 1, 1])?;
+    let keep = Tensor::from_raw(DataType::Bool, vec![8], &[0, 0, 0, 0, 0, 0, 0, 1])?;
+    let map = Tensor::from_i64(&[1, 2], &[6, 7])?;
+    let inputs = [
+        ("k", &k),
+        ("v", &v),
+        ("q", &q),
+        ("slots", &map),
+        ("keep", &keep),
+    ];
+    let err = bound
+        .stage(slots.reserve(pin.version())?, &inputs)
+        .err()
+        .expect("reader fault");
+    assert!(
+        format!("{err:#}").contains("injected failure after read 2"),
+        "{err:#}"
+    );
+    assert_eq!(slots.version()?, *pin.version());
+    assert_eq!(pool.live_page_counts()?, (4, 0));
+    assert_eq!(counts.replacements(), 1);
+    assert_eq!(counts.calls(), (1, 0, 0));
+    let result = bound
+        .stage(slots.reserve(pin.version())?, &inputs)?
+        .publish()?;
+    assert_eq!(result.outputs["old"].to_vec_f32()[0], 14.);
+    assert_eq!(result.outputs["new"].to_vec_f32()[0], 102.);
+    assert_eq!(pool.live_page_counts()?, (5, 3));
+    assert_eq!(counts.replacements(), 2);
+    assert_eq!(counts.reads(), 4);
+    assert_eq!(counts.exported_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn unsupported_read_width_falls_back_before_writes_then_resumes_rows() -> anyhow::Result<()> {
+    let (pool, _) = pages(8)?;
+    let counts = Arc::new(StoreCounts::default());
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool.clone()));
+    let mut s = readers(None, owner, false)?;
+    let parent = s.initial("bank", data(8, 0)?)?;
+    assert!(!s.has_tensor_projection());
+    let [k, v] = data(2, 100)?;
+    let keep = Tensor::from_raw(DataType::Bool, vec![8], &[0, 0, 0, 0, 0, 0, 0, 1])?;
+    let map = Tensor::from_i64(&[1, 2], &[6, 7])?;
+    for queries in [3, 1] {
+        let q = Tensor::zeros(DataType::Float32, vec![1, 4, queries, 1])?;
+        let inputs = [
+            ("k", &k),
+            ("v", &v),
+            ("q", &q),
+            ("slots", &map),
+            ("keep", &keep),
+        ];
+        let result = s.invoke(&inputs, &[("bank", &parent)])?;
+        assert_eq!(result.tensor("new")?.to_vec_f32()[0], 102.);
+        assert_eq!(result.tensor("old")?.to_vec_f32()[0], 14.);
+        assert!(s.has_tensor_projection());
+        assert_eq!(counts.replacements(), usize::from(queries == 1));
+        assert_eq!(counts.calls(), (2, 1, 0));
+        assert_eq!(counts.reads(), if queries == 1 { 2 } else { 0 });
+    }
+    Ok(())
+}
+
+#[test]
+fn caller_supplied_prefix_is_not_a_full_physical_read() -> anyhow::Result<()> {
+    let (_, owner) = pages(8)?;
+    let (mut g, b) = reader_graph(Some(IndexedMode::Linear), owner, false)?;
+    let end = g.create_named_value("valid", DataType::Int64, static_shape([1]));
+    g.add_input(end);
+    let new = g.value(g.outputs()[0]).producer().unwrap();
+    let mut reader = g.node(new).clone();
+    reader.extend_inputs([None, None, Some(end)]);
+    g.replace_node(new, reader);
+    let mut session = open(g, b)?;
+    assert!(session.row_provider().is_none());
+    assert!(session.has_tensor_projection());
+    let old = session.initial("bank", data(8, 0)?)?;
+    let [k, v] = data(2, 100)?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 4, 1, 1])?;
+    let keep = Tensor::from_raw(DataType::Bool, vec![8], &[1, 0, 0, 0, 0, 0, 0, 1])?;
+    let start = Tensor::from_i64(&[1], &[6])?;
+    let valid = Tensor::from_i64(&[1], &[7])?;
+    let outputs = session.invoke(
+        &[
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("slots", &start),
+            ("keep", &keep),
+            ("valid", &valid),
+        ],
+        &[("bank", &old)],
+    )?;
+    // Only the new reader excludes slot 7, even though it was just written.
+    assert_eq!(outputs.tensor("new")?.to_vec_f32()[0], 0.);
+    assert_eq!(outputs.tensor("old")?.to_vec_f32()[0], 7.);
     Ok(())
 }

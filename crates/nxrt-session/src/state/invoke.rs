@@ -97,6 +97,7 @@ enum Execution {
     Replacements {
         plan: Arc<KvPlan>,
         writes: Vec<state::KvReplacement>,
+        readers: Option<Box<replacement::Readers>>,
     },
     Rows {
         rows: Box<Rows>,
@@ -144,7 +145,8 @@ impl InvocationSession {
     pub fn row_provider(&self) -> Option<&str> {
         match &self.execution {
             Execution::Rows { rows, .. } => Some(rows.provider()),
-            Execution::Tensor(_) | Execution::Replacements { .. } => None,
+            Execution::Replacements { readers, .. } => readers.as_ref().map(|r| r.rows.provider()),
+            Execution::Tensor(_) => None,
         }
     }
     /// Whether full-history tensor execution has been prepared.
@@ -152,7 +154,9 @@ impl InvocationSession {
     pub fn has_tensor_projection(&self) -> bool {
         match &self.execution {
             Execution::Rows { wider, .. } => wider.as_ref().is_some_and(Wider::ready),
-            Execution::Replacements { .. } => false,
+            Execution::Replacements { readers, .. } => {
+                readers.as_ref().is_some_and(|r| r.wider.ready())
+            }
             Execution::Tensor(_) => true,
         }
     }
@@ -297,19 +301,28 @@ impl InvocationSession {
                 missing.name, missing.kind
             )));
         }
+        let tensor = |name: &str| {
+            let t = feeds.get(name).copied().flatten()?;
+            Some(Binding {
+                dtype: t.dtype,
+                shape: &t.shape,
+                data: t.try_as_host_bytes().ok(),
+            })
+        };
+        let reader_symbols = matches!(
+            self.execution,
+            Execution::Replacements {
+                readers: Some(_),
+                ..
+            }
+        )
+        .then(|| symbols.clone());
         let state::BoundKvTransitions {
             successors: expected,
             uniform_rows,
         } = if let Some(plan) = self.kv_plan() {
             plan.bind_successors(
-                |name| {
-                    let t = feeds.get(name).copied().flatten()?;
-                    Some(Binding {
-                        dtype: t.dtype,
-                        shape: &t.shape,
-                        data: t.try_as_host_bytes().ok(),
-                    })
-                },
+                tensor,
                 |id| values.get(&id).and_then(|v| v.history().ok()),
                 |root, index| {
                     let t = values.get(&root)?.dense()?.get(index)?;
@@ -326,8 +339,51 @@ impl InvocationSession {
             state::BoundKvTransitions::default()
         };
         match &mut self.execution {
-            Execution::Replacements { writes, .. } => {
-                replacement::invoke(writes, &self.outputs, &feeds, &values, &expected, selected)
+            Execution::Replacements {
+                writes, readers, ..
+            } => {
+                let read = if let Some(r) = readers {
+                    // Query count is independent of the number of slots written.
+                    // A row proof may require more than ordinary tensor execution.
+                    // Decline before any page is detached, never retry after staging.
+                    let count = r
+                        .rows
+                        .plan
+                        .bind_successors(
+                            tensor,
+                            |id| {
+                                expected
+                                    .get(&id)
+                                    .copied()
+                                    .or_else(|| values.get(&id)?.history().ok())
+                            },
+                            |_, _| None,
+                            reader_symbols.expect("reader symbols"),
+                        )
+                        .ok()
+                        .and_then(|b| r.rows.direct_count(b.uniform_rows));
+                    let Some(count) = count else {
+                        return r.wider.prepare()?.invoke(
+                            &self.outputs,
+                            tensors,
+                            &values,
+                            &expected,
+                            selected,
+                        );
+                    };
+                    Some((&mut r.rows, count))
+                } else {
+                    None
+                };
+                replacement::invoke(
+                    writes,
+                    &self.outputs,
+                    &feeds,
+                    values,
+                    &expected,
+                    selected,
+                    read,
+                )
             }
             Execution::Rows { rows, wider } => {
                 if let Some(count) = rows.direct_count(uniform_rows) {
