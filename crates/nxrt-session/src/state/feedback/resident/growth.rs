@@ -1,6 +1,6 @@
 //! Change a static profile and run its first step in one transaction.
 //! The intermediate inputs never become a published representation.
-use super::super::growth::{PrefixFill, PrefixGrowth};
+use super::super::growth::{PrefixFill, PrefixGrowth, PrefixSource};
 use super::{
     PendingResidentStep, PluginDeviceAllocation, PluginDeviceTensor, ReadyResidentStep,
     ResidentFeedbackSession, ResidentState, ResidentTicket, ResidentTransferLimits, Result,
@@ -16,7 +16,7 @@ pub struct ResidentGrowthCost {
     pub readback_bytes: usize,
     /// Also the new Device input payload allocated by this plan.
     pub upload_bytes: usize,
-    /// Largest simultaneous Host readback and upload staging requirement.
+    /// Largest Host payload, reused between readback and upload.
     pub peak_staging_bytes: usize,
 }
 
@@ -122,34 +122,29 @@ impl ResidentFeedbackSession {
                 )));
             }
             let old = base.values[i].byte_len();
-            let (download, upload, peak) = match &changes[i] {
+            let (download, upload) = match &changes[i] {
                 Some(p) => {
                     let download = if checkpoint.is_some() || p.copied_bytes() == 0 {
                         0
                     } else {
                         old
                     };
-                    let upload = p.destination_bytes();
-                    (
-                        download,
-                        upload,
-                        download.checked_add(upload).ok_or_else(overflow)?,
-                    )
+                    (download, p.destination_bytes())
                 }
-                None if checkpoint.is_some() => (0, old, old),
+                None if checkpoint.is_some() => (0, old),
                 None if shared => {
                     cost.shared_bytes = cost.shared_bytes.checked_add(old).ok_or_else(overflow)?;
                     continue;
                 }
-                // Unchanged slots reuse a single staging range in both directions.
-                None => (old, old, old),
+                None => (old, old),
             };
             cost.readback_bytes = cost
                 .readback_bytes
                 .checked_add(download)
                 .ok_or_else(overflow)?;
             cost.upload_bytes = cost.upload_bytes.checked_add(upload).ok_or_else(overflow)?;
-            cost.peak_staging_bytes = cost.peak_staging_bytes.max(peak);
+            // Every bridge reads into the destination-sized upload range.
+            cost.peak_staging_bytes = cost.peak_staging_bytes.max(upload);
         }
         Ok(ResidentGrowth {
             target: self,
@@ -200,21 +195,18 @@ impl<'a> ResidentGrowth<'a> {
                     .import_resident(source, value, host_staging_limit),
                 (Some(fill), saved) => {
                     let seed = fill.seed().try_as_host_bytes()?;
-                    let upload = |bytes: &[u8]| {
-                        target.plan.upload_input_with(input, None, |out| {
-                            fill.write(bytes, seed, out)
-                                .map_err(|e| nxrt_ep_api::EpError::KernelFailed(e.to_string()))
-                        })
+                    let (initial, data) = match saved {
+                        Some(bytes) => (None, PrefixSource::Borrowed(bytes)),
+                        None if fill.copied_bytes() == 0 => (None, PrefixSource::Borrowed(&[])),
+                        None => (
+                            Some((source, value)),
+                            PrefixSource::Staged(value.byte_len()),
+                        ),
                     };
-                    if let Some(bytes) = saved {
-                        upload(bytes)
-                    } else if fill.copied_bytes() == 0 {
-                        upload(&[])
-                    } else {
-                        source
-                            .with_readback(value, upload)
-                            .and_then(|result| result)
-                    }
+                    target.plan.upload_input_with(input, None, initial, |out| {
+                        fill.write(data, seed, out)
+                            .map_err(|e| nxrt_ep_api::EpError::KernelFailed(e.to_string()))
+                    })
                 }
             };
             values.push(

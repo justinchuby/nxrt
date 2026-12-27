@@ -13,6 +13,10 @@ static int8_t packed_codes[32];
 static float compiled_weight;
 static size_t copies;
 static size_t growth_bytes;
+// Observe address reuse without retaining or reading transfer payloads.
+static uintptr_t growth_from, growth_to;
+uintptr_t fixture_growth_from(void) { return growth_from; }
+uintptr_t fixture_growth_to(void) { return growth_to; }
 static size_t growth_live_allocations;
 size_t fixture_growth_live_allocations(void) { return growth_live_allocations; }
 static size_t growth_fail_fence_at;
@@ -1201,7 +1205,15 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
             last_downloads[0] = (uintptr_t)to;
         }
     }
-    if (mode == 21) growth_bytes += bytes;
+    if (mode == 21) {
+        size_t destination;
+        CHECK(api->GetTensorSizeInBytes(dst[0], &destination));
+        if (destination != bytes)
+            return api->CreateStatus(ORT_FAIL, "growth copy must expose matching payload lengths");
+        growth_bytes += bytes;
+        growth_from = (uintptr_t)from;
+        growth_to = (uintptr_t)to;
+    }
     memcpy(to, from, bytes);
     ++copies;
     if (copies == fail_copy_at)

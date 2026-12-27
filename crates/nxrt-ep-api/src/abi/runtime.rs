@@ -1012,19 +1012,24 @@ impl PreparedDeviceInvocation {
         )
     }
 
-    /// Fill one exact, zero-initialized Host staging range and upload it
-    /// synchronously. The callback runs before taking the Device transaction
-    /// lock. A callback error submits nothing. An ambiguous transfer retains
-    /// both endpoints under the same quarantine as [Self::upload_input].
+    /// Fill one input-sized Host range and upload it synchronously. An
+    /// optional completed tensor and its issuing stream seed the start of
+    /// the range by synchronous readback. It must be nonempty, fit and
+    /// have the same dtype. All other bytes start at zero.
+    ///
+    /// The callback runs outside both transactions and may reshape the
+    /// contents in place. Failure skips upload. An ambiguous copy retains
+    /// both endpoints in the responsible runtime's quarantine.
     pub fn upload_input_with(
         &self,
         slot: usize,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        initial: Option<(&super::PluginDeviceStream, &super::PluginDeviceTensor)>,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<super::PluginDeviceTensor> {
         let shared = &self.kernel.shared;
         let contract = self.geometry().invocation_partition(extents)?;
-        super::device::upload_filled_input(shared, &contract, slot, fill)
+        super::device::upload_filled_input(shared, &contract, slot, initial, fill)
     }
 
     /// Synchronously upload an input into exact caller-owned Device

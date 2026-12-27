@@ -277,6 +277,7 @@ fn reject_missing_duplicate_foreign_and_incompatible_declarations() {
 
 #[test]
 fn physical_copy_matches_each_slice_including_empty_prefixes() {
+    use crate::state::feedback::growth::{PrefixFill, PrefixSource};
     let host = HostTensorAllocator::standalone();
     for axis in 0..3 {
         for capacity in 0..=4 {
@@ -305,7 +306,24 @@ fn physical_copy_matches_each_slice_including_empty_prefixes() {
                         }
                     }
                 }
-                assert_eq!(copy.materialize(&host).unwrap().to_vec_f32(), expected);
+                let result = copy.materialize(&host).unwrap();
+                assert_eq!(result.to_vec_f32(), expected);
+
+                // A Device readback starts densely packed in the destination.
+                // Exercise overlap within a span and across later source rows.
+                let bytes = source.try_as_host_bytes().unwrap();
+                let fill =
+                    PrefixFill::plan("slice", source.dtype, &old, bytes.len(), &seed, axis, live)
+                        .unwrap();
+                let mut staged = vec![0x55; fill.destination_bytes()];
+                staged[..bytes.len()].copy_from_slice(bytes);
+                fill.write(
+                    PrefixSource::Staged(bytes.len()),
+                    seed.try_as_host_bytes().unwrap(),
+                    &mut staged,
+                )
+                .unwrap();
+                assert_eq!(staged, result.try_as_host_bytes().unwrap());
             }
         }
     }

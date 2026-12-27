@@ -2221,20 +2221,36 @@ supply destination output loans in the new graph's order. A fixed capture
 on the old addresses stays with that profile. Prepare any new cycle using
 the committed destination state.
 
-- Stage one slot at a time. A changed slot uses a full synchronous readback
-  and one destination upload. Skip the readback for an empty live prefix.
-  Copy each live span and the destination seed's suffix directly into the
-  upload allocation. A compatible unchanged slot follows the same rules
-  as an equal-shape handoff.
+- Stage one slot at a time. Read a changed slot into the start of its
+  destination-sized Host buffer. Only the old extent is visible during
+  synchronous readback. After completion, move live spans from last to
+  first and fill each suffix from the destination seed. Upload the same
+  allocation with the new shape. Skip readback for an empty live prefix.
+  An unchanged slot follows the same rules as an equal-shape handoff.
 - Check both budgets before transfers. The Host limit covers the largest
-  simultaneous pair of staging payloads. An unchanged bridged slot uses
-  one staging buffer. The Device limit covers the sum of new input payloads.
+  single upload payload. The Device limit covers the sum of new input payloads.
   Existing seeds, outputs, scratch and provider-private memory are separate.
 - Cancellation after submission still requires draining the destination
   stream. The original writer can be replaced without publishing its late
   result. A busy or quarantined destination at publication aborts migration.
   If a readback loses completion the old version stays selected, but its
   runtime can no longer be trusted. Restore an independent checkpoint.
+
+For example, grow two rows from width two to four with one live element
+each. Writing the first row's suffix too early would overwrite B.
+
+```text
+read back    A  ·  B  ·  0  0  0  0
+move row 1   A  ·  B  ·  B  b  c  d
+move row 0   A  x  y  z  B  b  c  d   → upload
+```
+
+Uppercase values are live. Lowercase values come from the new seed.
+The plugin API's `upload_input_with` accepts an optional issuing stream
+and resident tensor for the initial readback. Pass `None` for an entirely
+zeroed buffer. The fill runs outside both transactions. A fill error
+skips upload. An ambiguous copy quarantines the allocation with the
+runtime responsible for that copy.
 
 #### Recover directly on a larger profile
 
@@ -2273,7 +2289,10 @@ to retry after a failed upload, lost fence or cancellation.
 [The C fixture](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
 moves a two-row FP32 buffer from width two to four plus a scalar carry
 across independent runtimes. It counts 20 bytes read back and 36 uploaded.
-The plan requires 48 bytes of Host staging. With an empty prefix only the
+The fixture compares the two Host addresses and checks that readback
+exposes 16 bytes and upload uses 32 bytes for the growing slot. Reusing
+that allocation reduces peak staging from 48 to 32 bytes without changing
+transfer volume. With an empty prefix only the
 4-byte carry is read back. From an existing 20-byte Host checkpoint
 the same step needs zero readback, 36 uploaded bytes and 32 bytes of
 temporary Host staging. The checkpoint itself is accounted separately.
