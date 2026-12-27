@@ -2,7 +2,7 @@
 //! identities. Addresses and owners live in one synchronous invocation.
 use super::*;
 use crate::{DeviceBindingOutputs, DeviceBindingTransferStats, ExternalTensorBinding};
-use nxrt_executor::selected::{HostWriter, KvTail};
+use nxrt_executor::selected::{HostWriter, KvTail, KvTails};
 
 struct BoundaryPort {
     value: ValueId,
@@ -504,17 +504,11 @@ impl RegionRouting {
         inputs: RegionInputs<'_>,
         bindings: &mut [DeviceIoBinding],
         lane: Option<&mut DeviceLane>,
-        tails: Option<&HashMap<ValueId, KvTail>>,
+        tails: Option<&KvTails>,
     ) -> Result<DeviceBindingOutputs> {
         self.with_host_bindings(|routes, plan| {
-            for binding in bindings {
-                let tail = tails.and_then(|tails| {
-                    let port = routes
-                        .boundary_ports()
-                        .outputs
-                        .get(binding.output_name()?)?;
-                    tails.get(&port.value)
-                });
+            for (index, binding) in bindings.iter_mut().enumerate() {
+                let tail = tails.and_then(|tails| tails.get(index));
                 let (route, child) =
                     routes.claim_persistent(native, binding, tail, &mut plan.bound)?;
                 let mut port = nxrt_executor::selected::RegionBinding::new(
