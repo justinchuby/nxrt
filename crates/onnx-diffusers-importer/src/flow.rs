@@ -37,7 +37,7 @@ struct Config {
     time_theta: Option<f32>,
     rope_theta: Option<f64>,
     text_encoder_dim: Option<usize>,
-    guidance_embeds: bool,
+    guidance_embeds: Option<bool>,
     axes_dims_rope: [usize; 3],
 }
 impl SourceProfile for Config {
@@ -64,22 +64,39 @@ impl Inventory {
             .components
             .get(&Role::Denoiser)
             .context("missing transformer")?;
-        ensure!(
-            source.class == "FluxTransformer2DModel",
-            "expected a FLUX transformer"
-        );
-        source.packed_flow(geometry, variant, limits, budget, admission)
+        source.packed_flow(
+            PackedImageModel::Flux,
+            geometry,
+            variant,
+            limits,
+            budget,
+            admission,
+        )
     }
 }
 
-/// Packed image denoisers with external prompt embeddings and raw scheduler time.
-#[derive(Clone, Copy)]
-pub enum BriaModel {
+/// Packed image denoisers with external prompt embeddings and model-specific time units.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PackedImageModel {
+    Flux,
     Bria,
     Fibo,
+    /// Normalized sigma. Supply exactly the padded text length used for image offsets.
+    LongCat,
+    /// Normalized sigma and unnormalized text features.
+    Ovis,
 }
 
-impl BriaModel {
+impl PackedImageModel {
+    fn class(self) -> &'static str {
+        match self {
+            Self::Flux => "FluxTransformer2DModel",
+            Self::Bria => "BriaTransformer2DModel",
+            Self::Fibo => "BriaFiboTransformer2DModel",
+            Self::LongCat => "LongCatImageTransformer2DModel",
+            Self::Ovis => "OvisImageTransformer2DModel",
+        }
+    }
     /// Read a standalone transformer directory. FIBO also requires
     /// text_encoder_layers [dual + single, batch, tokens, text_encoder_dim].
     pub fn import(
@@ -91,17 +108,14 @@ impl BriaModel {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ComponentGraph> {
-        let class = match self {
-            Self::Bria => "BriaTransformer2DModel",
-            Self::Fibo => "BriaFiboTransformer2DModel",
-        };
-        Component::read(dir.into(), Role::Denoiser, class.into(), config)?
-            .packed_flow(geometry, None, limits, budget, admission)
+        Component::read(dir.into(), Role::Denoiser, self.class().into(), config)?
+            .packed_flow(self, geometry, None, limits, budget, admission)
     }
 }
 impl Component {
     fn packed_flow(
         &self,
+        kind: PackedImageModel,
         geometry: FlowGeometry,
         variant: Option<&str>,
         limits: WeightLimits,
@@ -112,6 +126,7 @@ impl Component {
             serde_json::from_value(self.config.clone()).context("transformer/config.json")?;
         ensure!(
             c._class_name == self.class
+                && self.class == kind.class()
                 && c.patch_size == 1
                 && c.out_channels.unwrap_or(c.in_channels) == c.in_channels
                 && c.in_channels > 0,
@@ -136,44 +151,50 @@ impl Component {
             .checked_mul(c.num_attention_heads)
             .filter(|&w| (1..=65536).contains(&w))
             .context("invalid flow hidden width")?;
-        let valid = match c._class_name.as_str() {
-            "FluxTransformer2DModel" => {
-                c.pooled_projection_dim.is_some_and(|n| n > 0)
-                    && c.time_theta.is_none()
-                    && c.rope_theta.is_none()
-                    && c.text_encoder_dim.is_none()
+        use PackedImageModel::*;
+        let standard =
+            c.time_theta.is_none() && c.rope_theta.is_none() && c.text_encoder_dim.is_none();
+        let valid = match kind {
+            Flux => {
+                standard
+                    && c.pooled_projection_dim.is_some_and(|n| n > 0)
+                    && c.guidance_embeds.is_some()
             }
-            "BriaTransformer2DModel" => {
-                !c.guidance_embeds
-                    && c.text_encoder_dim.is_none()
+            Bria | Fibo => {
+                c.guidance_embeds == Some(false)
                     && c.pooled_projection_dim.is_none()
+                    && (if kind == Fibo {
+                        c.text_encoder_dim.is_some_and(|n| n > 0)
+                    } else {
+                        c.text_encoder_dim.is_none()
+                    })
             }
-            "BriaFiboTransformer2DModel" => {
-                !c.guidance_embeds
-                    && c.text_encoder_dim.is_some_and(|n| n > 0)
-                    && c.pooled_projection_dim.is_none()
+            LongCat | Ovis => {
+                standard
+                    && !c.guidance_embeds.unwrap_or(false)
+                    && (kind == LongCat || c.pooled_projection_dim.is_none())
             }
-            _ => false,
         };
         ensure!(valid, "unsupported flow conditioning");
         let inspected = self.inspect_weights(Role::Denoiser, variant, limits)?;
         let bindings = Bindings::new(&c, &inspected)?;
-        let graph = bindings.model(geometry, width)?.build(budget)?;
+        let graph = bindings.model(geometry, width, kind)?.build(budget)?;
         bindings.finish(graph, inspected, admission)
     }
 }
 
 impl Bindings<'_, Config> {
-    fn model(&self, g: FlowGeometry, d: usize) -> Result<FlowTransformer> {
+    fn model(&self, g: FlowGeometry, d: usize, kind: PackedImageModel) -> Result<FlowTransformer> {
         let c = self.config;
         let linear = |name: &str, i, o| self.linear(name, i, o, true);
+        use PackedImageModel::*;
         let embed = |name: &str| -> Result<_> {
-            let prefix = if c.pooled_projection_dim.is_some() {
-                "time_text_embed"
-            } else {
-                "time_embed"
+            let prefix = match kind {
+                Flux => "time_text_embed.",
+                Ovis => "",
+                _ => "time_embed.",
             };
-            let stem = format!("{prefix}.{name}_embedder");
+            let stem = format!("{prefix}{name}_embedder");
             Ok(TimeEmbedding {
                 features: TimeFeatures {
                     width: 256,
@@ -211,6 +232,11 @@ impl Bindings<'_, Config> {
                 key_norm: norm("k")?,
             })
         };
+        let (activation, expanded) = if kind == Ovis {
+            (FlowActivation::SwiGlu, 8 * d)
+        } else {
+            (FlowActivation::GeluTanh, 4 * d)
+        };
         let dual = (0..c.num_layers)
             .map(|index| {
                 let stem = format!("transformer_blocks.{index}");
@@ -224,7 +250,7 @@ impl Bindings<'_, Config> {
                         modulation: linear(&format!("{stem}.norm1{suffix}.linear"), d, 6 * d)?,
                         attention: stream(&stem, text)?,
                         output: linear(&format!("{stem}.attn.{out}"), d, d)?,
-                        up: linear(&format!("{stem}.ff{suffix}.net.0.proj"), d, 4 * d)?,
+                        up: linear(&format!("{stem}.ff{suffix}.net.0.proj"), d, expanded)?,
                         down: linear(&format!("{stem}.ff{suffix}.net.2"), 4 * d, d)?,
                     })
                 };
@@ -240,12 +266,13 @@ impl Bindings<'_, Config> {
                 Ok(SingleBlock {
                     modulation: linear(&format!("{stem}.norm.linear"), d, 3 * d)?,
                     attention: stream(&stem, false)?,
-                    up: linear(&format!("{stem}.proj_mlp"), d, 4 * d)?,
+                    up: linear(&format!("{stem}.proj_mlp"), d, expanded)?,
                     output: linear(&format!("{stem}.proj_out"), 5 * d, d)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(FlowTransformer {
+            activation,
             grid: JointGrid {
                 batch: g.batch,
                 text: g.text_tokens,
@@ -257,9 +284,34 @@ impl Bindings<'_, Config> {
             image: linear("x_embedder", c.in_channels, d)?,
             text: linear("context_embedder", c.joint_attention_dim, d)?,
             time: embed("timestep")?,
-            guidance: c.guidance_embeds.then(|| embed("guidance")).transpose()?,
+            guidance: c
+                .guidance_embeds
+                .unwrap_or(false)
+                .then(|| embed("guidance"))
+                .transpose()?,
             rotary_base: c.rope_theta.unwrap_or(10000.),
-            conditioning: if let Some(pooled) = c.pooled_projection_dim {
+            positions: if kind == LongCat {
+                JointPositions::SequentialModalities
+            } else if kind == Ovis {
+                JointPositions::DiagonalText
+            } else {
+                JointPositions::StationaryText
+            },
+            conditioning: if matches!(kind, LongCat | Ovis) {
+                let text_norm = if kind == Ovis {
+                    Some(RmsNorm::new(
+                        self.parameter(
+                            "context_embedder_norm.weight".to_string(),
+                            &[c.joint_attention_dim],
+                        )?,
+                        1e-6,
+                        self.dtype,
+                    )?)
+                } else {
+                    None
+                };
+                FlowConditioning::Sigma { text_norm }
+            } else if let Some(pooled) = c.pooled_projection_dim {
                 FlowConditioning::Pooled([
                     linear("time_text_embed.text_embedder.linear_1", pooled, d)?,
                     linear("time_text_embed.text_embedder.linear_2", d, d)?,

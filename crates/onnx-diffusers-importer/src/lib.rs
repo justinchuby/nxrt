@@ -146,7 +146,7 @@ mod workflow;
 pub use nxrt_mobius::state::PhiloxSeed;
 pub use workflow::{NoiseInput, TokenPipelineOptions, import_diffusers, import_token_pipeline};
 mod flow;
-pub use flow::{BriaModel, FlowGeometry};
+pub use flow::{FlowGeometry, PackedImageModel};
 mod checker;
 
 mod dance;
@@ -189,3 +189,6 @@ fn read_unet_pair(
 }
 
 pub use workflow::pixel::{PixelOptions, import_ddim};
+
+/// Original name of the packed transformer selector.
+pub type BriaModel = PackedImageModel;

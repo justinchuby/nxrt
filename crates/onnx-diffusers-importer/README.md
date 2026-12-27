@@ -222,3 +222,10 @@ first. Both profiles use stationary text coordinates, patch size one and
 no guidance embedding. Prompt encoding, sampling and decoding are external.
 The offline Native tests compare tiny FP32 predictions with Diffusers
 0fe91f0 using distinct time and rotary bases.
+
+`PackedImageModel` extends this interface to FLUX, LongCat Image and Ovis
+Image. These three use normalized sigma. LongCat and Ovis use diagonal text
+positions. For LongCat the padded text length must equal the tokenizer maximum
+used to offset both image axes. Only the single-image raster layout is supported.
+LongCat records a pooled dimension in its config but consumes no pooled input.
+Ovis normalizes text before projection and uses value-first SwiGLU weights.
