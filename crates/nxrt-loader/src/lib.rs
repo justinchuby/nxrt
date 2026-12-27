@@ -91,7 +91,7 @@ pub use keyed_weights::{
     read_gguf_signature, safetensors_header_end, safetensors_index, safetensors_views,
     scan_gguf_header,
 };
-use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+pub use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 pub use weights::{NamedInitializer, RetainedExternalMapping, WeightStore};
 pub use writer::{EpContextDumpConfig, EpContextPartition, dump_ep_context};
 
