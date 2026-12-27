@@ -1133,11 +1133,11 @@ fn native_pixel_ddim_matches_three_steps() -> Result<()> {
     Ok(())
 }
 
-// Diffusers 0fe91f0, raw time, zero text positions, raster image IDs.
+// Diffusers 0fe91f0, time and position IDs follow each pipeline convention.
 // Every parameter and each input tensor starts its own flow::weights sequence.
 #[test]
-fn native_packed_predictions_match_bria_and_fibo() -> Result<()> {
-    let expected: [[f32; 64]; 2] = [
+fn native_packed_predictions_match_diffusers() -> Result<()> {
+    let expected: [[f32; 64]; 4] = [
         [
             0.5895895, -0.121873, -0.8312371, -0.4355498, -0.5506154, 0.5714911, 0.6968478,
             0.2771024, -0.9436694, -0.4947966, -0.5422636, 0.3546053, 0.8041061, 0.6691214,
@@ -1162,10 +1162,38 @@ fn native_packed_predictions_match_bria_and_fibo() -> Result<()> {
             -0.4530321, -0.8476526, -0.0018778, 0.0152534, 0.8273611, 0.3275196, -0.0939215,
             -0.5361073,
         ],
+        [
+            0.5710784, -0.0841448, -0.9000173, -0.4841609, -0.5042262, 0.5633417, 0.6755567,
+            0.3448044, -1.0158801, -0.5018294, -0.4910781, 0.3395275, 0.7800349, 0.6641268,
+            -0.28749, -0.4641806, 0.5786477, 0.1440773, -0.8494179, -0.3551615, -0.5661197,
+            0.4157437, 0.6780202, 0.4470856, -0.7381024, -0.5712098, -0.3056199, -0.0478727,
+            0.7773927, 0.4489585, 0.0452156, -0.7049032, 0.6046547, 0.1136434, -0.6403921,
+            -0.4017071, -0.4077939, 0.1027054, 0.7041777, 0.1482732, -0.5082079, -0.7845234,
+            -0.1488735, -0.2005547, 0.8037007, 0.3870935, 0.1739458, -0.6457505, 0.6103315,
+            -0.3347356, -0.5759706, -0.6480402, -0.0911595, 0.1416513, 0.7108425, -0.0574311,
+            -0.4749193, -0.8667444, 0.027572, -0.0022282, 0.8113536, 0.323293, 0.0280661,
+            -0.5703754,
+        ],
+        [
+            0.6654764, -0.0812675, -0.9021298, -0.7458315, -0.6193128, 0.6459376, 0.7717831,
+            0.4934939, -0.8226115, -0.6822429, -0.6661995, 0.5065792, 0.8780897, 0.8007029,
+            -0.2211646, -0.5043315, 0.7218052, 0.1664467, -0.8733041, -0.5433002, -0.716342,
+            0.5095084, 0.8234838, 0.5733076, -0.5436574, -0.7495211, -0.524958, 0.0337556,
+            0.9251624, 0.5778341, 0.0712809, -0.7807292, 0.7331528, 0.1526936, -0.6909776,
+            -0.6335744, -0.5066186, 0.2095448, 0.8342823, 0.2328387, -0.3046474, -0.9541256,
+            -0.3140897, -0.1478112, 0.9354119, 0.4731272, 0.2443746, -0.7464795, 0.6992963,
+            -0.2671828, -0.5661914, -0.8940037, -0.2144074, 0.2419003, 0.8010602, 0.0622801,
+            -0.2574252, -0.9954584, -0.1478715, 0.0614329, 0.9028242, 0.4283323, 0.1151659,
+            -0.6223959,
+        ],
     ];
-    for (model, reference) in [BriaModel::Bria, BriaModel::Fibo].into_iter().zip(expected) {
-        let root = flow::packed_checkpoint(false, Some(model));
-        let build = |kind: BriaModel| {
+    use PackedImageModel::*;
+    for ((model, time), reference) in [(Bria, 731.), (Fibo, 731.), (LongCat, 0.731), (Ovis, 0.731)]
+        .into_iter()
+        .zip(expected)
+    {
+        let root = flow::packed_checkpoint(false, model);
+        let build = |kind: PackedImageModel| {
             kind.import(
                 &root.path().join("transformer"),
                 FlowGeometry {
@@ -1181,8 +1209,8 @@ fn native_packed_predictions_match_bria_and_fibo() -> Result<()> {
             )
         };
         let wrong = match model {
-            BriaModel::Bria => BriaModel::Fibo,
-            BriaModel::Fibo => BriaModel::Bria,
+            PackedImageModel::Bria => PackedImageModel::Fibo,
+            _ => PackedImageModel::Bria,
         };
         assert!(build(wrong).is_err());
         let mut engine = package(root.path(), build(model)?.into_transformer()?)?;
@@ -1198,8 +1226,8 @@ fn native_packed_predictions_match_bria_and_fibo() -> Result<()> {
             "encoder_hidden_states",
             Tensor::from_slice_f32(&flow::weights(96), &[1, 3, 32])?,
         )
-        .with_input("timestep", Tensor::from_slice_f32(&[731.], &[1])?);
-        if matches!(model, BriaModel::Fibo) {
+        .with_input("timestep", Tensor::from_slice_f32(&[time], &[1])?);
+        if matches!(model, PackedImageModel::Fibo) {
             req = req.with_input(
                 "text_encoder_layers",
                 Tensor::from_slice_f32(&flow::weights(72), &[2, 1, 3, 12])?,

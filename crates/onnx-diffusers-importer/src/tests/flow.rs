@@ -8,25 +8,37 @@ pub(super) fn weights(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i % 19) as f32 - 9.) / 64.).collect()
 }
 pub(super) fn checkpoint(guided: bool) -> TempDir {
-    packed_checkpoint(guided, None)
+    packed_checkpoint(guided, PackedImageModel::Flux)
 }
 
-pub(super) fn packed_checkpoint(guided: bool, bria: Option<BriaModel>) -> TempDir {
+pub(super) fn packed_checkpoint(guided: bool, kind: PackedImageModel) -> TempDir {
     let (root, _) = fixture(Pipeline::FluxPipeline);
     let mut cfg = json!({"num_layers":1,"num_single_layers":1,"attention_head_dim":8,"num_attention_heads":2,"patch_size":1,"in_channels":16,"joint_attention_dim":32,"axes_dims_rope":[2,2,4],"guidance_embeds":guided});
-    if let Some(model) = bria {
-        cfg["_class_name"] = json!(match model {
-            BriaModel::Bria => "BriaTransformer2DModel",
-            BriaModel::Fibo => "BriaFiboTransformer2DModel",
-        });
-        cfg["rope_theta"] = json!(400);
-        cfg["time_theta"] = json!(800);
-        if matches!(model, BriaModel::Fibo) {
-            cfg["text_encoder_dim"] = json!(12);
+    use PackedImageModel::*;
+    cfg["_class_name"] = json!(match kind {
+        Flux => "FluxTransformer2DModel",
+        Bria => "BriaTransformer2DModel",
+        Fibo => "BriaFiboTransformer2DModel",
+        LongCat => "LongCatImageTransformer2DModel",
+        Ovis => "OvisImageTransformer2DModel",
+    });
+    match kind {
+        Flux => cfg["pooled_projection_dim"] = json!(8),
+        LongCat | Ovis => {
+            cfg.as_object_mut().unwrap().remove("guidance_embeds");
+            if kind == LongCat {
+                cfg["pooled_projection_dim"] = json!(3584);
+            } else {
+                cfg["out_channels"] = json!(16);
+            }
         }
-    } else {
-        cfg["_class_name"] = json!("FluxTransformer2DModel");
-        cfg["pooled_projection_dim"] = json!(8);
+        Bria | Fibo => {
+            cfg["rope_theta"] = json!(400);
+            cfg["time_theta"] = json!(800);
+            if kind == Fibo {
+                cfg["text_encoder_dim"] = json!(12);
+            }
+        }
     }
     write(root.path(), "transformer/config.json", cfg);
     component_weights(
@@ -36,18 +48,26 @@ pub(super) fn packed_checkpoint(guided: bool, bria: Option<BriaModel>) -> TempDi
         "F32",
         weights,
         |pair| {
-            let prefix = if bria.is_some() {
-                "time_embed"
+            let expanded = if matches!(kind, PackedImageModel::Ovis) {
+                128
             } else {
-                "time_text_embed"
+                64
+            };
+            let prefix = match kind {
+                PackedImageModel::Ovis => {
+                    pair("context_embedder_norm", &[32], false);
+                    ""
+                }
+                PackedImageModel::Flux => "time_text_embed.",
+                _ => "time_embed.",
             };
             pair(
-                &format!("{prefix}.timestep_embedder.linear_1"),
+                &format!("{prefix}timestep_embedder.linear_1"),
                 &[16, 256],
                 true,
             );
             pair(
-                &format!("{prefix}.timestep_embedder.linear_2"),
+                &format!("{prefix}timestep_embedder.linear_2"),
                 &[16, 16],
                 true,
             );
@@ -63,11 +83,11 @@ pub(super) fn packed_checkpoint(guided: bool, bria: Option<BriaModel>) -> TempDi
                     true,
                 );
             }
-            if bria.is_none() {
+            if matches!(kind, PackedImageModel::Flux) {
                 pair("time_text_embed.text_embedder.linear_1", &[16, 8], true);
                 pair("time_text_embed.text_embedder.linear_2", &[16, 16], true);
             }
-            if matches!(bria, Some(BriaModel::Fibo)) {
+            if matches!(kind, PackedImageModel::Fibo) {
                 pair("caption_projection.0.linear", &[8, 12], false);
                 pair("caption_projection.1.linear", &[8, 12], false);
             }
@@ -87,16 +107,20 @@ pub(super) fn packed_checkpoint(guided: bool, bria: Option<BriaModel>) -> TempDi
             pair("transformer_blocks.0.attn.add_k_proj", &[16, 16], true);
             pair("transformer_blocks.0.attn.add_v_proj", &[16, 16], true);
             pair("transformer_blocks.0.attn.to_add_out", &[16, 16], true);
-            pair("transformer_blocks.0.ff.net.0.proj", &[64, 16], true);
+            pair("transformer_blocks.0.ff.net.0.proj", &[expanded, 16], true);
             pair("transformer_blocks.0.ff.net.2", &[16, 64], true);
             pair(
                 "transformer_blocks.0.ff_context.net.0.proj",
-                &[64, 16],
+                &[expanded, 16],
                 true,
             );
             pair("transformer_blocks.0.ff_context.net.2", &[16, 64], true);
             pair("single_transformer_blocks.0.norm.linear", &[48, 16], true);
-            pair("single_transformer_blocks.0.proj_mlp", &[64, 16], true);
+            pair(
+                "single_transformer_blocks.0.proj_mlp",
+                &[expanded, 16],
+                true,
+            );
             pair("single_transformer_blocks.0.proj_out", &[16, 80], true);
             pair("single_transformer_blocks.0.attn.norm_q", &[8], false);
             pair("single_transformer_blocks.0.attn.norm_k", &[8], false);

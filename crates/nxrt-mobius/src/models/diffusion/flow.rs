@@ -9,7 +9,7 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 
-/// Text tokens have zero coordinates. Image tokens follow in raster order.
+/// Image tokens follow the text in raster order.
 #[derive(Clone, Copy)]
 pub struct JointGrid {
     pub batch: usize,
@@ -19,6 +19,15 @@ pub struct JointGrid {
     pub heads: usize,
     /// Channel counts for frame, row, and column rotations respectively.
     pub axes: [usize; 3],
+}
+
+/// Three-axis rotary coordinate conventions for a joint text and image sequence.
+#[derive(Clone, Copy)]
+pub enum JointPositions {
+    StationaryText,
+    DiagonalText,
+    /// Image tokens start at (1, text length, text length).
+    SequentialModalities,
 }
 
 pub struct JointAttention {
@@ -31,13 +40,14 @@ pub struct JointAttention {
 impl JointGrid {
     /// Build one shared phase table for all dual and single stream blocks.
     pub fn attention(self, op: &mut OpBuilder<'_>, dtype: DataType) -> Result<JointAttention> {
-        self.attention_with_base(op, dtype, 10000.)
+        self.positioned_attention(op, dtype, 10000., JointPositions::StationaryText)
     }
-    fn attention_with_base(
+    fn positioned_attention(
         self,
         op: &mut OpBuilder<'_>,
         dtype: DataType,
         base: f64,
+        positions: JointPositions,
     ) -> Result<JointAttention> {
         if !base.is_finite() || base <= 1. {
             return Err(invalid("invalid rotary base"));
@@ -78,7 +88,15 @@ impl JointGrid {
         let mut sin = Vec::with_capacity(sequence * width * 2);
         for token in 0..sequence {
             let patch = token.saturating_sub(text);
-            for (axis, dim) in [0, patch / columns, patch % columns].into_iter().zip(axes) {
+            let coords = match positions {
+                JointPositions::StationaryText if token < text => [0, 0, 0],
+                _ if token < text => [0, token, token],
+                JointPositions::SequentialModalities => {
+                    [1, text + patch / columns, text + patch % columns]
+                }
+                _ => [0, patch / columns, patch % columns],
+            };
+            for (axis, dim) in coords.into_iter().zip(axes) {
                 for index in (0..dim).step_by(2) {
                     let angle = (axis as f64) * base.powf(-(index as f64) / dim as f64);
                     let (s, c) = angle.sin_cos();
@@ -208,6 +226,24 @@ use crate::{
 };
 use nxrt_ir::Graph;
 
+pub enum FlowActivation {
+    GeluTanh,
+    SwiGlu,
+}
+impl FlowActivation {
+    fn apply(&self, op: &mut OpBuilder<'_>, x: Value, width: usize) -> Result<Value> {
+        match self {
+            Self::GeluTanh => Activation::GeluTanh.forward(op, x),
+            Self::SwiGlu => {
+                let [up, gate]: [Value; 2] = split_last(op, &x, &[width, width])?
+                    .try_into()
+                    .map_err(|_| invalid("expected value and gate"))?;
+                Activation::Silu.gated(op, gate, up)
+            }
+        }
+    }
+}
+
 pub struct DualStream {
     pub modulation: Linear,
     pub attention: AttentionStream,
@@ -230,6 +266,8 @@ pub struct SingleBlock {
 pub enum FlowConditioning {
     /// Normalized sigma and optional guidance are scaled by 1000.
     Pooled([Linear; 2]),
+    /// Normalized sigma without a pooled embedding.
+    Sigma { text_norm: Option<RmsNorm> },
     /// Raw scheduler time. Optional per-block features replace the second
     /// half of the text channels before each attention operation.
     RawTime { captions: Vec<Linear> },
@@ -243,7 +281,9 @@ pub struct FlowTransformer {
     pub time: TimeEmbedding,
     pub guidance: Option<TimeEmbedding>,
     pub conditioning: FlowConditioning,
+    pub activation: FlowActivation,
     pub rotary_base: f64,
+    pub positions: JointPositions,
     pub dual: Vec<DualBlock>,
     pub single: Vec<SingleBlock>,
     pub final_modulation: Linear,
@@ -297,13 +337,14 @@ impl DualStream {
         x: Value,
         attention: Value,
         params: [Value; 6],
+        activation: &FlowActivation,
     ) -> Result<Value> {
         let [_, _, gate, shift, scale, ff_gate] = params;
         let y = self.output.forward(op, attention)?;
         let x = residual(op, &x, &gate, y)?;
         let norm = affine(op, &x, &shift, &scale)?;
         let y = self.up.forward(op, norm)?;
-        let y = Activation::GeluTanh.forward(op, y)?;
+        let y = activation.apply(op, y, self.down.input_width())?;
         let y = self.down.forward(op, y)?;
         residual(op, &x, &ff_gate, y)
     }
@@ -313,7 +354,8 @@ impl FlowTransformer {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let grid = self.grid;
-        let attention = grid.attention_with_base(&mut g.ops(), F, self.rotary_base)?;
+        let attention =
+            grid.positioned_attention(&mut g.ops(), F, self.rotary_base, self.positions)?;
         let width = attention.heads * attention.width as usize;
         if self.dual.is_empty()
             || self.single.is_empty()
@@ -336,6 +378,7 @@ impl FlowTransformer {
         let image = input("sample", grid.rows * grid.columns, &self.image)?;
         let text = input("encoder_hidden_states", grid.text, &self.text)?;
         let (pooled, captions) = match &self.conditioning {
+            FlowConditioning::Sigma { .. } => (None, None),
             FlowConditioning::Pooled(layers) => (
                 Some((
                     layers,
@@ -385,9 +428,15 @@ impl FlowTransformer {
             .transpose()?;
         let op = &mut g.ops();
         let mut image = self.image.forward(op, image)?;
+        let text = match &self.conditioning {
+            FlowConditioning::Sigma {
+                text_norm: Some(norm),
+            } => norm.forward(op, text)?,
+            _ => text,
+        };
         let mut text = self.text.forward(op, text)?;
         let mut embed = |layer: &TimeEmbedding, x: Value| {
-            let scaled = if pooled.is_some() {
+            let scaled = if !matches!(self.conditioning, FlowConditioning::RawTime { .. }) {
                 op.onnx("Mul", &[(&x).into(), Input::F32(1000.)], &[])?
             } else {
                 x
@@ -443,8 +492,8 @@ impl FlowTransformer {
             )?;
             let left = slice(op, &joined, 0, split)?;
             let right = slice(op, &joined, split, i64::MAX)?;
-            text = block.text.finish(op, text, left, t)?;
-            image = block.image.finish(op, image, right, i)?;
+            text = block.text.finish(op, text, left, t, &self.activation)?;
+            image = block.image.finish(op, image, right, i, &self.activation)?;
         }
         let join = |op: &mut OpBuilder<'_>, text: &Value, image: &Value| {
             op.onnx(
@@ -466,7 +515,7 @@ impl FlowTransformer {
             let norm = affine(op, &x, &shift, &scale)?;
             let attended = attention.forward(op, &block.attention, &norm, None)?;
             let up = block.up.forward(op, norm)?;
-            let up = Activation::GeluTanh.forward(op, up)?;
+            let up = self.activation.apply(op, up, width * 4)?;
             let joined = op.onnx(
                 "Concat",
                 &[(&attended).into(), (&up).into()],
