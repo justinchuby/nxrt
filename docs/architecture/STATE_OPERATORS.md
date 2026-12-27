@@ -4056,12 +4056,18 @@ changes the two contexts. Independent ends use the original mask strides
 and one common score binding when the operand is shared. The graph applies
 each window and valid length separately.
 
-A different left window changes
-an Attention attribute without creating a mask. When all readers use
-the same page-aligned chunk size, the table itself enforces the chunk
-boundary. Otherwise the chunk reader stages Boolean visibility over the
-projection. It intersects any explicit visibility using absolute logical
-positions, including when the chunk size does not divide the page size.
+A different left window changes an Attention attribute without creating
+a mask. The same-chunk predicate uses the **physical** KV extent. A valid
+length clips this predicate without moving the chunk boundary. At 35
+stored rows with chunks of 16, a single trailing query can read keys
+32 through 34. A valid length of 17 sees nothing. It contributes no
+pages even when another reader sees all three keys. If all readers miss
+the chunk, the projection and its local lengths are empty. The write
+still commits all 35 rows if accepted.
+
+When each reader has one query and all use the same page-aligned chunk
+size, the table itself enforces membership. Other chunks need Boolean
+visibility over the projection. Explicit holes still apply in either case.
 
 Readers in the same graph can share a Boolean mask or FP32 additive bias
 when they consume the same score edge of the same KV version. A matching
@@ -4088,9 +4094,14 @@ The graph determines the budget. A singleton head axis uses one row per
 query. An explicit per-head or symbolic axis reserves all query heads.
 For a symbolic axis each token can supply either one row or one per head.
 For new persistent bindings, `blocks_per_sequence` and `blocks` are upper
-bounds. A common end lets the widest reader bound the page count.
-With independent ends, retain the caller's table width because two narrow
-windows can be far apart. In both cases cap pool size at the total table entries. This bounds the pools, table,
+bounds. A common end lets the widest sliding window bound the page count.
+With independent ends, two narrow windows can be far apart. A chunk
+bound still applies because all readers use the same physical extent.
+For page size P and chunk size S, a chunk can start at most
+`P - gcd(P, S)` rows into a page. Allow S rows from that start plus one
+row per additional query. For example, a single query over 8-row chunks
+fits in one 16-row page, while 15-row chunks can straddle two pages.
+Cap the pool at the total table entries. This bounds the pools, table,
 explicit mask bindings and any dense fallback. A preallocated tensor
 replica keeps its original shapes. If a query exceeds the available
 width, staging fails before any fork. Use `InvocationSession` for

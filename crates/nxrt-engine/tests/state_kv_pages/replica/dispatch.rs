@@ -15,6 +15,35 @@ fn reserve(head: &StateHandle<PagedHistory>) -> WriteTicket<PagedHistory> {
     head.reserve(&head.version().unwrap()).unwrap()
 }
 
+fn with_reader_lengths(plan: nxrt_ir::state::NativeStateGraph) -> anyhow::Result<KvRowRegion> {
+    // Exercise the tensor recognition path with two independent live
+    // lengths over one physical history. Remove the unused full-length
+    // calculation so every node still belongs to the recognized region.
+    let mut graph = plan.lower().map_err(anyhow::Error::msg)?.graph;
+    for (i, name) in ["a", "b"].into_iter().enumerate() {
+        let end = graph.create_named_value(name, DataType::Int64, vec![1.into()]);
+        graph.add_input(end);
+        let id = graph.value(graph.outputs()[i]).producer().unwrap();
+        let mut inputs = graph.node(id).inputs().to_vec();
+        let full = inputs[6].replace(end).unwrap();
+        graph.set_node_inputs(id, inputs);
+        if graph.value(full).consumers().is_empty() {
+            let expand = graph.value(full).producer().unwrap();
+            let extents = graph.predecessors(expand);
+            graph.remove_node(expand);
+            graph.remove_nodes(&extents);
+        }
+    }
+    let binding = fixture_binding(&graph, 64);
+    let recognized = nxrt_ir::state::RecognizedKvGraph::new(graph, &[binding])
+        .expect("independent prefix readers");
+    let mut parts = recognized
+        .partition_kv_rows()
+        .expect("independent prefix partition");
+    assert_eq!(parts.regions.len(), 1);
+    Ok(parts.regions.pop().unwrap().0)
+}
+
 fn region() -> anyhow::Result<KvRowRegion> {
     let g = fixture_with_heads(64, 3, [Some("visible"), None], 2, 4)?;
     Ok(KvRowRegion::probe(&g, fixture_binding(&g, 64)).unwrap())

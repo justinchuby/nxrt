@@ -104,9 +104,10 @@ impl Staged {
         match self.source {
             Operand::Lengths { index, .. } => {
                 for ((dst, row), range) in bytes.chunks_exact_mut(8).zip(rows).zip(ranges) {
-                    // An empty reader may precede the first page of its siblings.
+                    // Intersect the prefix with the projection. Even a nonzero
+                    // length maps to zero when the whole lane misses its chunk.
                     let end = row.queries()[base + index].valid_keys;
-                    let relative = end.saturating_sub(range.start);
+                    let relative = end.min(range.end).saturating_sub(range.start);
                     dst.copy_from_slice(&(relative as i64).to_le_bytes());
                 }
             }
@@ -620,8 +621,13 @@ impl RowReader {
         let mut end = 0;
         for query in row.queries().iter().filter(|q| q.valid_keys > 0) {
             let (start, _) = AttentionWindow::reader_range(query, row.read_len(), query.count);
-            first = first.min(start.min(query.valid_keys));
-            end = end.max(query.valid_keys);
+            // Chunk membership follows the physical end. Its earliest
+            // query can already be beyond the entire valid prefix. Such a
+            // reader must never pull earlier pages into the shared table.
+            if start < query.valid_keys {
+                first = first.min(start);
+                end = end.max(query.valid_keys);
+            }
         }
         // Empty readers need neither a dummy page nor a write slot.
         let first = first.min(end);

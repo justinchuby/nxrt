@@ -49,6 +49,17 @@ fn chunk_size(score: Option<KvScoreKind>) -> Option<NonZeroUsize> {
     }
 }
 
+// The earliest query can see its whole chunk. Later queries add at most
+// one row each. Page size is a power of two, so the greatest possible
+// offset of the chunk start within a page is page - gcd(span, page).
+fn chunk_pages(page: usize, size: NonZeroUsize, rows: NonZeroUsize) -> usize {
+    let span = size.get();
+    let alignment = page.min(1usize << span.trailing_zeros());
+    1 + (span - alignment)
+        .saturating_add(rows.get() - 1)
+        .div_ceil(page)
+}
+
 /// Bound new allocations by the widest possible reader. A window can
 /// straddle two pages even when its token count fits in a single page.
 /// An aligned chunk starts on a page, so no extra leading page is needed.
@@ -58,34 +69,27 @@ pub(super) fn bounded_layout(
     page: usize,
     widest: NonZeroUsize,
 ) -> ReplicaLayout {
-    // The widest window bounds the union only with a common end.
-    // Independent prefixes can put two narrow windows many pages apart.
-    if !identical(region.reader_length_sources()) {
-        layout.blocks = layout.blocks.min(layout.batch * layout.blocks_per_sequence);
-        return layout;
-    }
+    // Independent prefixes can put two sliding windows many pages apart.
+    // Chunk membership always uses the physical history, so the union
+    // still fits the widest chunk span even with different valid ends.
+    let common_end = identical(region.reader_length_sources());
     let width = region
         .reader_options()
         .zip(region.reader_widths(widest))
         .map(|(rule, rows)| {
             let preceding = rows.get() - 1;
             let mut width = layout.blocks_per_sequence;
-            if let Some(left) = rule
-                .attention
-                .visibility
-                .left
-                .and_then(|n| usize::try_from(n).ok())
+            if common_end
+                && let Some(left) = rule
+                    .attention
+                    .visibility
+                    .left
+                    .and_then(|n| usize::try_from(n).ok())
             {
                 width = width.min(1 + left.saturating_add(preceding).div_ceil(page));
             }
             if let Some(size) = chunk_size(rule.score) {
-                let span = size.get();
-                let pages = if span.is_multiple_of(page) {
-                    span / page + preceding.div_ceil(page)
-                } else {
-                    1 + (span - 1).saturating_add(preceding).div_ceil(page)
-                };
-                width = width.min(pages);
+                width = width.min(chunk_pages(page, size, rows));
             }
             width
         })
@@ -432,5 +436,34 @@ fn bias_row(
     words[span.end..].fill(hidden);
     for (word, k) in words[span].iter_mut().zip(start..) {
         *word = value(k).unwrap_or(f32::NEG_INFINITY).to_le_bytes();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_page_bound_matches_every_start_alignment() {
+        for page in [16usize, 32, 64] {
+            for span in 1..=2 * page {
+                for rows in [1, 2, page - 1, page, page + 1, 3 * page] {
+                    // After one page of chunks, the alignment repeats.
+                    let required = (0..page)
+                        .map(|i| {
+                            let start = i * span;
+                            let end = start + span + rows - 1;
+                            end.div_ceil(page) - start / page
+                        })
+                        .max()
+                        .unwrap();
+                    assert_eq!(
+                        chunk_pages(page, span.try_into().unwrap(), rows.try_into().unwrap()),
+                        required,
+                        "page {page}, chunk {span}, query rows {rows}"
+                    );
+                }
+            }
+        }
     }
 }
