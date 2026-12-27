@@ -314,6 +314,61 @@ struct Conv3dProgram {
     workgroup: Option<([i32; 3], [u32; 3])>,
 }
 
+/// Emit the depth/height bounds and offsets used by one output row.
+/// Preserve indentation in the source used as a shader cache key.
+macro_rules! conv3d_window {
+    ($indent:literal) => {
+        concat!(
+            $indent,
+            "  for (int fz = 0; fz < {kd}; ++fz) {{\n",
+            $indent,
+            "    int iz = od_idx * {sd} + fz * {dd} - {pd};\n",
+            $indent,
+            "    if (iz < 0 || iz >= {id}) continue;\n",
+            $indent,
+            "    int z_src_base = iz * {ih};\n",
+            $indent,
+            "    int z_w_base = fz * {kh};\n",
+            $indent,
+            "    for (int fy = 0; fy < {kh}; ++fy) {{\n",
+            $indent,
+            "      int iy = oy * {sh} + fy * {dh} - {pt};\n",
+            $indent,
+            "      if (iy < 0 || iy >= {ih}) continue;\n",
+            $indent,
+            "      int src_row = z_src_base + iy;\n",
+            $indent,
+            r#"      int w_row = z_w_base + fy;"#
+        )
+    };
+}
+
+#[test]
+fn conv3d_window_distinguishes_depth_and_height() {
+    let source = build_conv3d_half_program(
+        false,
+        false,
+        1,
+        1,
+        None,
+        nxrt_ir::DataType::Float16,
+        [17, 23, 29],
+        [2, 3, 5],
+        [7, 7, 7],
+        [4, 6, 1],
+        [7, 8, 1],
+        [9, 10, 0],
+        1,
+    )
+    .code;
+    assert!(source.contains("od_idx * 4 + fz * 7 - 9"));
+    assert!(source.contains("oy * 6 + fy * 8 - 10"));
+    assert!(source.contains("iz >= 17"));
+    assert!(source.contains("iy >= 23"));
+    assert!(source.contains("iz * 23"));
+    assert!(source.contains("fz * 3"));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_conv3d_half_program(
     supports_subgroup: bool,
@@ -383,7 +438,9 @@ fn build_conv3d_half_program(
             ),
             _ => "0.0f".to_string(),
         };
-        let code = format!(
+        let code = shader_template!(
+            START, oh, bias_scalar, ow, kd, sd, dd, pd, id, ih, kh, sh, dh, pt, ic, kd_kh, kw,
+            sw, dw, pl, iw, w_load_fx;
             r#"{START}
   int od_idx = y / {oh};
   int oy = y % {oh};
@@ -393,16 +450,9 @@ fn build_conv3d_half_program(
     int ox = slice * 4 + lane;
     if (ox >= {ow}) continue;
     float sum = b_val;
-    for (int fz = 0; fz < {kd}; ++fz) {{
-      int iz = od_idx * {sd} + fz * {dd} - {pd};
-      if (iz < 0 || iz >= {id}) continue;
-      int z_src_base = iz * {ih};
-      int z_w_base = fz * {kh};
-      for (int fy = 0; fy < {kh}; ++fy) {{
-        int iy = oy * {sh} + fy * {dh} - {pt};
-        if (iy < 0 || iy >= {ih}) continue;
-        int src_row = z_src_base + iy;
-        int w_row = z_w_base + fy;
+"#,
+            conv3d_window!("  "),
+            r#"
         for (int ic_w = 0; ic_w < {ic}; ++ic_w) {{
           int w_base = ((c * {ic} + ic_w) * {kd_kh} + w_row) * {kw};
           for (int fx = 0; fx < {kw}; ++fx) {{
@@ -519,7 +569,10 @@ fn build_conv3d_half_program(
     let repair_v1 = border_repair("v1", "ox0 + p0 + 4");
 
     let code = if use_native_half_mma && !pair_rows {
-        format!(
+        shader_template!(
+            y_per_batch, x_tiles, pl, oh, sram_ty, kw, oc, kd, sd, dd, pd, id, ih, kh, sh, dh,
+            pt, ic, src_slices, tile_in_row_w, iw, cast_in, zero_sram, kd_kh, w_load_sram,
+            mma_ty, bias_epilogue, repair_v0, repair_v1;
             r#"
 MAIN_FUNCTION($0) {{
   int tid = ucl::GetLocalId<0>();
@@ -551,16 +604,9 @@ MAIN_FUNCTION($0) {{
   int oc_idx = oc0 + ch_local;
   bool oc_valid = oc_idx < {oc};
 
-  for (int fz = 0; fz < {kd}; ++fz) {{
-    int iz = od_idx * {sd} + fz * {dd} - {pd};
-    if (iz < 0 || iz >= {id}) continue;
-    int z_src_base = iz * {ih};
-    int z_w_base = fz * {kh};
-    for (int fy = 0; fy < {kh}; ++fy) {{
-      int iy = oy * {sh} + fy * {dh} - {pt};
-      if (iy < 0 || iy >= {ih}) continue;
-      int src_row = z_src_base + iy;
-      int w_row = z_w_base + fy;
+"#,
+            conv3d_window!(""),
+            r#"
       for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
         int ic_load = ic0 + ch_local;
         bool ch_valid = ic_load < {ic};
@@ -786,7 +832,10 @@ MAIN_FUNCTION($0) {{
 "#
         )
     } else {
-        format!(
+        shader_template!(
+            y_per_batch, x_tiles, pl, oh, oc, kd, sd, dd, pd, id, ih, kh, sh, dh, pt, ic,
+            src_slices, tile_in_row_w, iw, kw, kd_kh, w_load_fx, bias_epilogue, repair_v0,
+            repair_v1;
             r#"
 MAIN_FUNCTION($0) {{
   int tid = ucl::GetLocalId<0>();
@@ -817,16 +866,9 @@ MAIN_FUNCTION($0) {{
   int oc_idx = oc0 + ch_local;
   bool oc_valid = oc_idx < {oc};
 
-  for (int fz = 0; fz < {kd}; ++fz) {{
-    int iz = od_idx * {sd} + fz * {dd} - {pd};
-    if (iz < 0 || iz >= {id}) continue;
-    int z_src_base = iz * {ih};
-    int z_w_base = fz * {kh};
-    for (int fy = 0; fy < {kh}; ++fy) {{
-      int iy = oy * {sh} + fy * {dh} - {pt};
-      if (iy < 0 || iy >= {ih}) continue;
-      int src_row = z_src_base + iy;
-      int w_row = z_w_base + fy;
+"#,
+            conv3d_window!(""),
+            r#"
       for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
         int ic_load = ic0 + ch_local;
         bool ch_valid = ic_load < {ic};
@@ -1208,7 +1250,10 @@ fn build_conv3d_fp32_program(
 "#
             )
         };
-        let code = format!(
+        let code = shader_template!(
+            x_tiles, channel_tiles, oh, sw, pl, row_stride, filter_rows, oc, kd, sd, dd, pd,
+            id, ih, kh, sh, dh, pt, ic, load_steps, src_slices, in_row_w, lane0, iw, lane1,
+            lane2, lane3, kw, planes, load_weights, tap, bias_epilogue, repair;
             r#"
 MAIN_FUNCTION($0) {{
   int tid = ucl::GetLocalId<0>();
@@ -1238,16 +1283,9 @@ MAIN_FUNCTION($0) {{
   bool oc_valid = oc_idx < {oc};
   int k_base = sub * 8;
 
-  for (int fz = 0; fz < {kd}; ++fz) {{
-    int iz = od_idx * {sd} + fz * {dd} - {pd};
-    if (iz < 0 || iz >= {id}) continue;
-    int z_src_base = iz * {ih};
-    int z_w_base = fz * {kh};
-    for (int fy = 0; fy < {kh}; ++fy) {{
-      int iy = oy * {sh} + fy * {dh} - {pt};
-      if (iy < 0 || iy >= {ih}) continue;
-      int src_row = z_src_base + iy;
-      int w_row = z_w_base + fy;
+"#,
+            conv3d_window!(""),
+            r#"
       for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
         int ic_load = ic0 + ch_local;
         bool ch_valid = ic_load < {ic};
@@ -1329,7 +1367,9 @@ MAIN_FUNCTION($0) {{
     let code = if !channels_last && sw == 1 && dw == 1 && kw <= 9 && pl >= 0 {
         let (left_pad_slices, mask_decls, tap_body) =
             emit_contiguous_width_taps(iw, kw, pl, "src_row", "w_row", "c");
-        format!(
+        shader_template!(
+            START, oh, oc_g, bias_init, left_pad_slices, mask_decls, ic_g, kd, sd, dd, pd, id,
+            ih, kh, sh, dh, pt, tap_body;
             r#"{START}
   int od_idx = y / {oh};
   int oy = y % {oh};
@@ -1338,16 +1378,9 @@ MAIN_FUNCTION($0) {{
   int base_slice = slice - {left_pad_slices};
 {mask_decls}  for (int local = 0; local < {ic_g}; ++local) {{
     int channel = group * {ic_g} + local;
-    for (int fz = 0; fz < {kd}; ++fz) {{
-      int iz = od_idx * {sd} + fz * {dd} - {pd};
-      if (iz < 0 || iz >= {id}) continue;
-      int z_src_base = iz * {ih};
-      int z_w_base = fz * {kh};
-      for (int fy = 0; fy < {kh}; ++fy) {{
-        int iy = oy * {sh} + fy * {dh} - {pt};
-        if (iy < 0 || iy >= {ih}) continue;
-        int src_row = z_src_base + iy;
-        int w_row = z_w_base + fy;
+"#,
+            conv3d_window!("  "),
+            r#"
 {tap_body}
       }}
     }}
@@ -1358,7 +1391,9 @@ MAIN_FUNCTION($0) {{
         )
     } else {
         // Weight-hoisted general 3D Conv: read each weight once across all 4 output lanes.
-        format!(
+        shader_template!(
+            START, oh, oc_g, bias_init, ic_g, kd, sd, dd, pd, id, ih, kh, sh, dh, pt, kw,
+            scalar_weight, ow, sw, dw, pl, iw;
             r#"{START}
   int od_idx = y / {oh};
   int oy = y % {oh};
@@ -1366,16 +1401,9 @@ MAIN_FUNCTION($0) {{
   result = ucl::Init<float4>({bias_init});
   for (int local = 0; local < {ic_g}; ++local) {{
     int channel = group * {ic_g} + local;
-    for (int fz = 0; fz < {kd}; ++fz) {{
-      int iz = od_idx * {sd} + fz * {dd} - {pd};
-      if (iz < 0 || iz >= {id}) continue;
-      int z_src_base = iz * {ih};
-      int z_w_base = fz * {kh};
-      for (int fy = 0; fy < {kh}; ++fy) {{
-        int iy = oy * {sh} + fy * {dh} - {pt};
-        if (iy < 0 || iy >= {ih}) continue;
-        int src_row = z_src_base + iy;
-        int w_row = z_w_base + fy;
+"#,
+            conv3d_window!("  "),
+            r#"
         for (int fx = 0; fx < {kw}; ++fx) {{
           float weight = {scalar_weight};
           for (int lane = 0; lane < 4; ++lane) {{
