@@ -2032,6 +2032,10 @@ update. A device tensor handle would let another dispatch retain that result
 even if the solver subsequently vetoed the update. Instead, the decision
 can inspect a temporary Host copy of an ordinary output. Select by index in
 graph order after removing feedback ports. The limit bounds one readback.
+The stream lends its synchronous transfer workspace to the inspection.
+Repeated checks of the same shape reuse the Host allocation after warmup.
+Each check still copies the selected output. Nested checks need separate
+storage while the outer bytes are borrowed.
 
 ```rust
 let accepted = ready.publish_with_decision(|candidate| {
@@ -2956,8 +2960,9 @@ compares eight successive frames and both final states to scalar reference
 calculations. The C plugin reports allocation and copy counts and endpoint
 addresses. The test checks one Device copy per local frame or one readback
 and one upload per bridged frame, in addition to the diagnostic output read.
-A separate CUDA check requires
-both directions of both cycles to capture. Run
+The same fixture checks that the refill source and scoped inspection
+use one Host address across veto, retry and both captured directions.
+A separate CUDA check requires both directions of both cycles to capture. Run
 `cargo test --locked -p nxrt-session --lib cuda_two_captured_cycles_exchange_frames -- --ignored`
 with a trusted `NXRT_CUDA_PLUGIN_PATH`.
 
