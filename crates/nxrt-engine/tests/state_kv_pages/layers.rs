@@ -406,7 +406,9 @@ fn cancellation_after_twenty_layers_keeps_all_thirty_two_at_one_cut() -> anyhow:
     let cancel = ticket.cancellation();
     let mut replacement = None;
     let mut observer = None;
-    let result = stack.stage(ticket, &[()], |step, _, _| -> anyhow::Result<(u32, ())> {
+    let mut completed = 0;
+    let result = stack.stage(ticket, &[(), ()], |step, _, _| {
+        assert_eq!(completed, 0, "a cancelled chunk started another forward");
         for layer in 0..20 {
             read(step, layer, &[-99., -99.])?;
         }
@@ -420,9 +422,16 @@ fn cancellation_after_twenty_layers_keeps_all_thirty_two_at_one_cut() -> anyhow:
         let outcome = std::thread::scope(|scope| scope.spawn(|| cancel.cancel()).join().unwrap());
         assert_eq!(outcome, WriteOutcome::Aborted);
         replacement = Some(head.reserve(seed.version())?);
-        read(step, 20, &[-99., -99.])?;
-        anyhow::bail!("cancelled writer reached layer 21")
+        // One invocation may finish all of its private work. The next
+        // invocation and publication both require an active ticket.
+        for layer in 20..LAYERS {
+            read(step, layer, &[-99., -99.])?;
+        }
+        completed += 1;
+        Ok((99, ()))
     });
+    assert_eq!(completed, 1);
+    assert_eq!(head.version()?, *seed.version());
     let error = result
         .err()
         .expect("the cancelled candidate cannot publish");

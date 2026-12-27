@@ -278,7 +278,7 @@ completed invocation from the caller's decision to publish it.
 |Interruption|Observable check|
 |---|---|
 |Memory wait|A peer commits first. The original version cannot acquire a new writer.|
-|Cancel at layer 20 of 32|Pin and fork during the partial append. Cancel from another thread, admit a new writer before cleanup, then compare all K/V layers with an uninterrupted branch. Late cancellation observes the published version.|
+|Cancel at layer 20 of 32|Pin and fork during the partial append. Cancel from another thread and admit a new writer. The first forward finishes its remaining 12 layers privately. Its second token never starts. Compare all retried K/V layers with the uninterrupted branch. Late cancellation observes the published version.|
 |Pinned destination|Hold a reader through fixed-bank reuse. Diverge using private storage and leave the pinned version intact.|
 |Lost response|Recover the committed result from an in-memory receipt after another commit and teardown. This provides no process-crash durability.|
 |Delayed tool result|Reject the old version even after slot reuse.|
