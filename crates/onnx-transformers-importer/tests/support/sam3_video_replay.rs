@@ -14,6 +14,7 @@ use onnx_transformers_importer::{
     import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_checkpoint,
     import_sam3_tracker_video_external_mask_components, import_sam3_video_frame_planner,
 };
+use std::collections::BTreeMap;
 
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
     let path = root.join("video_replay");
@@ -531,7 +532,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             frame,
             slot: frame as i64,
         };
-        let result = if frame == 0 {
+        let (result, visible) = if frame == 0 {
             let detection_mask = [1.; 64];
             let pixels = policy.association_pixels([8, 8]).unwrap();
             let detections = [Sam3VideoAssociationDetection {
@@ -548,7 +549,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 middle_features: middle,
             }];
             driver
-                .update(&mut bank, vec![], |prior, predictions| {
+                .update_with_output(&mut bank, vec![], |prior, predictions| {
                     assert!(predictions.is_empty());
                     assert!(prior.conditioning.is_empty());
                     let first = policy.plan(
@@ -565,15 +566,23 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     )?;
                     assert_eq!(first.update.new_objects.len(), 1);
                     assert_eq!(first.update.new_objects[0].object_id, 0);
-                    Ok(FrameUpdatePlan {
-                        propagated: vec![],
-                        external_masks: &external,
-                        metadata: History {
-                            conditioning: vec![stored],
-                            tracked: vec![],
-                            policy: first.next,
+                    let visible = policy
+                        .output_masks(&first, &[], &detections)?
+                        .into_iter()
+                        .map(|(id, mask)| (id, mask.into_owned()))
+                        .collect::<BTreeMap<_, _>>();
+                    Ok((
+                        FrameUpdatePlan {
+                            propagated: vec![],
+                            external_masks: &external,
+                            metadata: History {
+                                conditioning: vec![stored],
+                                tracked: vec![],
+                                policy: first.next,
+                            },
                         },
-                    })
+                        visible,
+                    ))
                 })
                 .unwrap()
         } else {
@@ -603,8 +612,9 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 let [1, 1, height, width] = raw_mask.shape.as_slice() else {
                     panic!("expected a single selected tracker mask");
                 };
-                let mask_logits = raw_mask.to_vec_f32();
+                let mut mask_logits = raw_mask.to_vec_f32();
                 let pixels = policy.association_pixels([*height, *width])?;
+                policy.clean_low_res_mask([*height, *width], &mut mask_logits)?;
                 let tracks = [Sam3VideoAssociationTrack {
                     object_id: 0,
                     prompt_id: 7,
@@ -625,12 +635,15 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 assert!(policy_frame.update.new_objects.is_empty());
                 assert!(policy_frame.removed.is_empty());
                 let memory = policy_frame.prepare_memory(&tracks, &[], pixels)?;
+                let visible = policy.output_masks(&policy_frame, &tracks, &[])?
+                    .into_iter().map(|(id, mask)| (id, mask.into_owned()))
+                    .collect::<BTreeMap<_, _>>();
                 assert_eq!(memory.object_ids, [0]);
                 assert!(memory.reconditioned.is_empty());
                 let mut next = metadata.clone();
                 next.tracked.push(stored);
                 next.policy = policy_frame.next;
-                Ok(FrameUpdatePlan {
+                Ok((FrameUpdatePlan {
                     propagated: vec![PropagatedFrameUpdate {
                         prediction_index: 0,
                         slot,
@@ -639,11 +652,11 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     }],
                     external_masks: &[],
                     metadata: next,
-                })
+                }, visible))
             };
             if frame == 1 {
                 let error = driver
-                    .update(&mut bank, request(), |metadata, predictions| {
+                    .update_with_output(&mut bank, request(), |metadata, predictions| {
                         plan(3, metadata, predictions)
                     })
                     .err()
@@ -654,7 +667,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 assert!(unchanged.get().metadata().tracked.is_empty());
             }
             driver
-                .update(&mut bank, request(), |metadata, predictions| {
+                .update_with_output(&mut bank, request(), |metadata, predictions| {
                     plan(frame as usize, metadata, predictions)
                 })
                 .unwrap()
@@ -666,6 +679,13 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         );
         assert_eq!(version.get().metadata().conditioning.len(), 1);
         assert_eq!(version.get().metadata().tracked.len(), frame as usize);
+        assert_eq!(visible.len(), 1);
+        let expected_visible = if frame == 0 {
+            vec![1.; 64]
+        } else {
+            selected[0].to_vec_f32()
+        };
+        assert_eq!(visible[&0], expected_visible);
         let (mask, object_pointer) = if frame == 0 {
             let prediction = &result.initialized.predictions[0];
             (&prediction.high_res_mask_logits, &prediction.object_pointer)

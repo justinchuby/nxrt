@@ -60,6 +60,20 @@ impl FrameUpdateRuntime {
         requests: Vec<FramePredictionRequest<'_>>,
         plan: impl FnOnce(&M, &[PropagatedFrame]) -> Result<FrameUpdatePlan<'a, M>>,
     ) -> Result<FrameUpdateResult<M>> {
+        self.update_with_output(bank, requests, |metadata, predictions| {
+            Ok((plan(metadata, predictions)?, ()))
+        })
+        .map(|(result, ())| result)
+    }
+
+    /// Like [`Self::update`], but return caller-prepared output only after the
+    /// matching frame commits. Output does not become part of pinned history.
+    pub fn update_with_output<'a, M, O>(
+        &mut self,
+        bank: &mut FrameBankRuntime<M>,
+        requests: Vec<FramePredictionRequest<'_>>,
+        plan: impl FnOnce(&M, &[PropagatedFrame]) -> Result<(FrameUpdatePlan<'a, M>, O)>,
+    ) -> Result<(FrameUpdateResult<M>, O)> {
         let prior = bank.pin()?;
         let mut propagated = Vec::with_capacity(requests.len());
         let mut raw_features = Vec::with_capacity(requests.len());
@@ -73,7 +87,7 @@ impl FrameUpdateRuntime {
                     })?,
             );
         }
-        let plan = plan(prior.get().metadata(), &propagated)
+        let (plan, output) = plan(prior.get().metadata(), &propagated)
             .context("plan the frame update from its committed history and predictions")?;
         let entries = plan
             .propagated
@@ -104,9 +118,12 @@ impl FrameUpdateRuntime {
             plan.external_masks,
             plan.metadata,
         )?;
-        Ok(FrameUpdateResult {
-            propagated,
-            initialized,
-        })
+        Ok((
+            FrameUpdateResult {
+                propagated,
+                initialized,
+            },
+            output,
+        ))
     }
 }
