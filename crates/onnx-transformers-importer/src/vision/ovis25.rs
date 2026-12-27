@@ -118,6 +118,7 @@ struct StandaloneVision {
     layer_norm_eps: Option<f32>,
     hidden_act: Option<String>,
     layer_types: Option<Vec<String>>,
+    window_size: Option<NonZeroUsize>,
     rope_parameters: Option<StandaloneRope>,
     output_attentions: Option<bool>,
     output_hidden_states: Option<bool>,

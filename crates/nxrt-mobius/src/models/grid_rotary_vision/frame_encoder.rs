@@ -20,6 +20,8 @@ pub struct AffineFrameEncoder {
     pub theta: f64,
     /// Match sources that store generated rotary factors in activation dtype.
     pub round_rotary_factors: bool,
+    /// One flag per block, or empty when every block uses full frame attention.
+    pub windowed: Vec<bool>,
 }
 
 impl AffineFrameEncoder {
@@ -30,10 +32,24 @@ impl AffineFrameEncoder {
         let hidden = graph.input("hidden_states", dtype, vec![rows, width.into()])?;
         let positions = graph.input("position_yx", DataType::Int64, vec![rows, 2.into()])?;
         let frames = graph.input("frame_ids", DataType::Int64, vec![rows])?;
-        let (normalized, hidden) = self.forward(&mut graph.ops(), &hidden, &positions, &frames)?;
+        let windows = self
+            .has_windows()
+            .then(|| graph.input("window_ids", DataType::Int64, vec![rows]))
+            .transpose()?;
+        let (normalized, hidden) = self.forward(
+            &mut graph.ops(),
+            &hidden,
+            &positions,
+            &frames,
+            windows.as_ref(),
+        )?;
         graph.output("last_hidden_state", &normalized)?;
         graph.output("pre_norm_hidden_states", &hidden)?;
         graph.finish()
+    }
+
+    pub(in crate::models) fn has_windows(&self) -> bool {
+        self.windowed.contains(&true)
     }
 
     pub(in crate::models) fn geometry(&self) -> Result<(usize, DataType, usize)> {
@@ -68,6 +84,7 @@ impl AffineFrameEncoder {
         hidden: &Value,
         positions: &Value,
         frames: &Value,
+        windows: Option<&Value>,
     ) -> Result<(Value, Value)> {
         let (_, dtype, head) = self.geometry()?;
         let (mut cos, mut sin) = axial_factors(op, positions, head, self.theta)?;
@@ -78,10 +95,30 @@ impl AffineFrameEncoder {
         let cos = unsqueeze(op, &cos, &[0])?;
         let sin = unsqueeze(op, &sin, &[0])?;
         let keep = same_segment(op, frames)?;
+        if (!self.windowed.is_empty() && self.windowed.len() != self.blocks.len())
+            || windows.is_some() != self.has_windows()
+        {
+            return Err(invalid(
+                "frame encoder window schedule and window_ids must match the declared blocks",
+            ));
+        }
+        let window_keep = windows
+            .map(|ids| -> Result<_> {
+                let same = same_segment(op, ids)?;
+                op.onnx("And", &[(&keep).into(), (&same).into()], &[])
+            })
+            .transpose()?;
         let mut hidden = op.cast(hidden, F32)?;
         for (i, block) in self.blocks.iter().enumerate() {
+            let keep = if self.windowed.get(i) == Some(&true) {
+                window_keep
+                    .as_ref()
+                    .ok_or_else(|| invalid("windowed frame block requires window_ids"))?
+            } else {
+                &keep
+            };
             hidden = op.with_scope(format!("blocks/{i}"), |op| {
-                block.forward(op, hidden, &cos, &sin, &keep)
+                block.forward(op, hidden, &cos, &sin, keep)
             })?;
         }
         let normalized = self.post_norm.forward(op, hidden.clone())?;

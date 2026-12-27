@@ -17,11 +17,14 @@ pub struct ImportedOvis25VisionEncoder {
     pub weights: Arc<WeightStore>,
     pub dtype: DataType,
     layout: GridRotaryLayout,
+    window_blocks: Option<NonZeroUsize>,
 }
 
 pub struct Ovis25VisionEncoderInputs {
     pub position_yx: Vec<[i64; 2]>,
     pub frame_ids: Vec<i64>,
+    /// Frame-local window labels, present only for windowed profiles.
+    pub window_ids: Option<Vec<i64>>,
 }
 
 impl ImportedOvis25VisionEncoder {
@@ -33,7 +36,13 @@ impl ImportedOvis25VisionEncoder {
         grid_thw: &[[i64; 3]],
         max_attention_elements: usize,
     ) -> Result<Ovis25VisionEncoderInputs> {
-        prepare_inputs(self.layout, hidden_shape, grid_thw, max_attention_elements)
+        prepare_inputs(
+            self.layout,
+            hidden_shape,
+            grid_thw,
+            max_attention_elements,
+            self.window_blocks,
+        )
     }
 }
 
@@ -42,6 +51,7 @@ pub(super) fn prepare_inputs(
     hidden_shape: [usize; 2],
     grid_thw: &[[i64; 3]],
     max_attention_elements: usize,
+    window_blocks: Option<NonZeroUsize>,
 ) -> Result<Ovis25VisionEncoderInputs> {
     layout.validate_inputs(hidden_shape, grid_thw, usize::MAX)?;
     let rows = hidden_shape[0];
@@ -54,13 +64,20 @@ pub(super) fn prepare_inputs(
     );
     let mut position_yx = Vec::with_capacity(rows);
     let mut frame_ids = Vec::with_capacity(rows);
+    let mut window_ids = window_blocks.map(|_| Vec::with_capacity(rows));
     let mut frame = 0;
     for &[t, h, w] in grid_thw {
         let (h, w) = (h as usize, w as usize);
         for _ in 0..t {
-            position_yx.extend(
-                merge_coordinates(h, w, layout.spatial_merge).map(|[y, x]| [y as i64, x as i64]),
-            );
+            for [y, x] in merge_coordinates(h, w, layout.spatial_merge) {
+                position_yx.push([y as i64, x as i64]);
+                if let (Some(edge), Some(ids)) = (window_blocks, &mut window_ids) {
+                    let edge = edge.get();
+                    let merge = layout.spatial_merge;
+                    let columns = (w / merge).div_ceil(edge);
+                    ids.push(((y / merge / edge) * columns + x / merge / edge) as i64);
+                }
+            }
             frame_ids.extend(std::iter::repeat_n(frame, h * w));
             frame += 1;
         }
@@ -68,6 +85,7 @@ pub(super) fn prepare_inputs(
     Ok(Ovis25VisionEncoderInputs {
         position_yx,
         frame_ids,
+        window_ids,
     })
 }
 
@@ -114,6 +132,7 @@ pub fn import_ovis25_vision_encoder_checkpoint(
         weights,
         dtype,
         layout,
+        window_blocks: None,
     })
 }
 
@@ -142,6 +161,7 @@ fn import_standalone_encoder(
         weights,
         dtype,
         layout,
+        window_blocks: standalone_window_blocks(cfg)?,
     })
 }
 
@@ -158,16 +178,35 @@ pub(super) fn standalone_namespaces(
         cfg.layer_types
             .as_ref()
             .is_none_or(|layers| layers.len() == depth
-                && layers.iter().all(|layer| layer == "full_attention"))
+                && layers
+                    .iter()
+                    .all(|layer| matches!(layer.as_str(), "full_attention" | "window_attention")))
             && cfg
                 .hidden_act
                 .as_deref()
                 .is_none_or(|activation| activation == "gelu_pytorch_tanh")
             && cfg.output_attentions != Some(true)
             && cfg.output_hidden_states != Some(true),
-        "standalone Ovis2.5 vision encoder requires full attention, gelu_pytorch_tanh, and no optional output traces"
+        "standalone Ovis2.5 vision encoder requires one full_attention or window_attention entry per layer, gelu_pytorch_tanh, and no optional output traces"
     );
+    standalone_window_blocks(cfg)?;
     Ok((0..depth).map(|i| format!("layers.{i}.")).collect())
+}
+
+pub(super) fn standalone_window_blocks(cfg: &StandaloneVision) -> Result<Option<NonZeroUsize>> {
+    if !cfg
+        .layer_types
+        .iter()
+        .flatten()
+        .any(|layer| layer == "window_attention")
+    {
+        return Ok(None);
+    }
+    let window = cfg.window_size.map_or(112, NonZeroUsize::get);
+    let patch = cfg.patch_size.map_or(16, NonZeroUsize::get);
+    NonZeroUsize::new(window / cfg.merge() / patch)
+        .map(Some)
+        .context("standalone Ovis2.5 window_size must cover at least one spatial merge block")
 }
 
 pub(super) fn standalone_keys(namespaces: &[String]) -> Vec<String> {
@@ -232,6 +271,12 @@ pub(super) fn bind_standalone_encoder(
         post_norm,
         theta,
         round_rotary_factors: true,
+        windowed: cfg.layer_types.as_ref().map_or_else(Vec::new, |layers| {
+            layers
+                .iter()
+                .map(|layer| layer == "window_attention")
+                .collect()
+        }),
     };
     Ok((
         model,
@@ -315,6 +360,7 @@ pub(super) fn bind_encoder(
         post_norm,
         theta: 10_000.,
         round_rotary_factors: false,
+        windowed: Vec::new(),
     };
     let layout = GridRotaryLayout {
         patch_width: hidden,

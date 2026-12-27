@@ -686,6 +686,56 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
     assert_eq!(actual.len(), 1);
     assert_eq!(actual[0].shape, [4, 4]);
     assert_eq!(actual[0].as_bytes(), reference[0].as_bytes());
+    let windowed = tempfile::tempdir().unwrap();
+    let mut window_config = bare_config.clone();
+    window_config["window_size"] = json!(1);
+    window_config["layer_types"] = json!(["window_attention", "full_attention"]);
+    write_checkpoint(windowed.path(), &window_config, &bare_tensors, false);
+    let tower = onnx_transformers_importer::import_ovis25_standalone_vision_checkpoint(
+        windowed.path(),
+        admission.clone(),
+        options,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let meta = tower.prepare_inputs([4, 4], [2, 1, 2], 256, 16).unwrap();
+    assert_eq!(meta.encoder.window_ids.as_deref(), Some(&[0, 1, 0, 1][..]));
+    let window_ids = Tensor::from_i64(&[4], meta.encoder.window_ids.as_deref().unwrap()).unwrap();
+    let enc = import_ovis25_vision_encoder_checkpoint(windowed.path(), admission.clone(), options)
+        .unwrap();
+    let staged = session(enc.graph, enc.weights, "none")
+        .run(&[
+            ("hidden_states", &positioned[0]),
+            ("position_yx", &coordinates),
+            ("frame_ids", &frames),
+            ("window_ids", &window_ids),
+        ])
+        .unwrap();
+    let result = session(tower.graph, tower.weights, "none")
+        .run(&[
+            ("pixel_values", &pixels),
+            ("interp_indices", &indices),
+            ("interp_weights", &weights),
+            ("position_yx", &coordinates),
+            ("frame_ids", &frames),
+            ("window_ids", &window_ids),
+        ])
+        .unwrap();
+    assert_eq!(result[0].as_bytes(), staged[0].as_bytes());
+    assert_ne!(result[0].as_bytes(), actual[0].as_bytes());
+    // Collapsing local windows must recover full attention without joining frames.
+    let single_window = Tensor::from_i64(&[4], &[0; 4]).unwrap();
+    let collapsed =
+        import_ovis25_vision_encoder_checkpoint(windowed.path(), admission.clone(), options)
+            .unwrap();
+    let collapsed = session(collapsed.graph, collapsed.weights, "none")
+        .run(&[
+            ("hidden_states", &positioned[0]),
+            ("position_yx", &coordinates),
+            ("frame_ids", &frames),
+            ("window_ids", &single_window),
+        ])
+        .unwrap();
+    assert_eq!(collapsed[0].as_bytes(), reference[0].as_bytes());
     let factors = |f: fn(f32) -> f32| {
         Tensor::from_f32(
             &[3, 2],
