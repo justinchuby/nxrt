@@ -2015,9 +2015,17 @@ pub trait Kernel: Send + KernelType {
     /// Whether [`Self::view_outputs`] can ever return a zero-copy alias.
     ///
     /// Heterogeneous execution uses independently owned boundary buffers. Its
-    /// first slice rejects view-producing kernels before execution rather than
-    /// discovering an alias after an upstream partition has already run.
+    /// admission check rejects view producers at a boundary unless they
+    /// can also [materialize bound outputs](Self::can_materialize_bound_views).
     fn may_produce_views(&self, _input_dtypes: &[DataType]) -> bool {
+        false
+    }
+
+    /// A view-producing kernel may opt into preallocated region boundaries
+    /// when its compute path can always write independent, contiguous outputs.
+    /// The executor skips view installation for externally bound outputs.
+    /// Keep the default for kernels that require aliasing or lack this proof.
+    fn can_materialize_bound_views(&self) -> bool {
         false
     }
 

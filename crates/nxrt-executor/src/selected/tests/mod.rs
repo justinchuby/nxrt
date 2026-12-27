@@ -2701,6 +2701,51 @@ fn reshaped_activation() -> (Graph, ValueId, ValueId, ValueId) {
 }
 
 #[test]
+fn attention_reuses_expanded_padding_without_a_dense_mask_buffer() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 24);
+    let q = graph.create_named_value("q", DataType::Float32, static_shape([1, 2, 3, 1]));
+    let k = graph.create_named_value("k", DataType::Float32, static_shape([1, 1, 4, 1]));
+    let v = graph.create_named_value("v", DataType::Float32, static_shape([1, 1, 4, 1]));
+    let keep = graph.create_named_value("keep", DataType::Bool, static_shape([4]));
+    for input in [q, k, v, keep] {
+        graph.add_input(input);
+    }
+    let shape = int64_initializer(&mut graph, "shape", vec![4], &[1, 2, 3, 4]);
+    let mask = graph.create_named_value("mask", DataType::Bool, static_shape([1, 2, 3, 4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2, 3, 1]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Expand",
+        vec![Some(keep), Some(shape)],
+        vec![mask],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), Some(mask)],
+        vec![y],
+    ));
+    graph.add_output(y);
+    let mut exec = build_main_exec(graph);
+    exec.set_release_dead_values(false);
+    let q = Tensor::from_f32(&[1, 2, 3, 1], &[0.; 6]).unwrap();
+    let k = Tensor::from_f32(&[1, 1, 4, 1], &[1.; 4]).unwrap();
+    let v = Tensor::from_f32(&[1, 1, 4, 1], &[1., 3., 7., 9.]).unwrap();
+    for (bytes, expected) in [([1, 0, 1, 0], 4.), ([0, 0, 0, 0], 0.), ([0, 0, 0, 1], 9.)] {
+        let padding = Tensor::from_raw(DataType::Bool, vec![4], &bytes).unwrap();
+        let out = exec
+            .run(&[("q", &q), ("k", &k), ("v", &v), ("keep", &padding)])
+            .unwrap();
+        assert_eq!(out[0].to_vec_f32(), [expected; 6]);
+        let view = &exec.views[&mask];
+        assert_eq!(view.source, keep);
+        assert_eq!(view.strides, [0, 0, 0, 1]);
+        assert!(!exec.buffers.contains_key(&mask));
+    }
+}
+
+#[test]
 fn compute_in_place_requires_the_last_full_streaming_view() {
     for (streaming, expose_root, sibling, expected) in [
         (true, false, false, 1),

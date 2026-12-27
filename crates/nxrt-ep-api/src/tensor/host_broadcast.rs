@@ -9,6 +9,45 @@ use super::host::{
     validate_host_output, write_dense_bytes,
 };
 
+/// Compose a read-only broadcast with existing element strides. A
+/// materialized copy uses the same geometry over its dense snapshot.
+pub fn expanded_strides(
+    source: &[usize],
+    input_steps: &[i64],
+    out_shape: &[usize],
+) -> Result<Vec<i64>> {
+    if source.len() != input_steps.len() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "Expand: shape {source:?} and strides {input_steps:?} have different ranks, supply one stride per axis"
+            ),
+        });
+    }
+    let incompatible = || {
+        EpError::KernelFailed(format!(
+            "Expand: input shape {source:?} not broadcastable to {out_shape:?}"
+        ))
+    };
+    let lead = out_shape
+        .len()
+        .checked_sub(source.len())
+        .ok_or_else(incompatible)?;
+
+    let mut steps = vec![0; out_shape.len()];
+    for ((&src, &dst), (&step, out_step)) in source
+        .iter()
+        .zip(&out_shape[lead..])
+        .zip(input_steps.iter().zip(&mut steps[lead..]))
+    {
+        if src == dst {
+            *out_step = step;
+        } else if src != 1 {
+            return Err(incompatible());
+        }
+    }
+    Ok(steps)
+}
+
 /// Broadcast one fixed-width Host view into a caller-provided output.
 ///
 /// The output carries the resolved broadcast shape. Overlapping or strided
@@ -41,30 +80,8 @@ pub unsafe fn copy_expanded(input: &TensorView<'_>, output: &mut TensorMut<'_>) 
     }
     let width = elem_size(input.dtype)?;
     let out_shape = output.shape;
-    let incompatible = || {
-        EpError::KernelFailed(format!(
-            "Expand: input shape {:?} not broadcastable to {out_shape:?}",
-            input.shape
-        ))
-    };
-    let lead = out_shape
-        .len()
-        .checked_sub(input.shape.len())
-        .ok_or_else(incompatible)?;
     let input_steps = compute_contiguous_strides(input.shape)?;
-    let mut steps = vec![0; out_shape.len()];
-    for ((&src, &dst), (&step, out_step)) in input
-        .shape
-        .iter()
-        .zip(&out_shape[lead..])
-        .zip(input_steps.iter().zip(&mut steps[lead..]))
-    {
-        if src == dst {
-            *out_step = step;
-        } else if src != 1 {
-            return Err(incompatible());
-        }
-    }
+    let steps = expanded_strides(input.shape, &input_steps, out_shape)?;
     if out_shape.contains(&0) {
         return Ok(());
     }
@@ -199,6 +216,18 @@ mod tests {
     use super::*;
     use crate::{DeviceId, DevicePtr, DevicePtrMut};
     use nxrt_ir::DataType;
+
+    #[test]
+    fn expanded_strides_validate_input_and_preserve_non_dense_axes() {
+        assert_eq!(
+            expanded_strides(&[3, 1, 2], &[-8, 19, 3], &[5, 3, 4, 2]).unwrap(),
+            [0, -8, 0, 3]
+        );
+        assert_eq!(expanded_strides(&[], &[], &[4, 0]).unwrap(), [0, 0]);
+        assert!(expanded_strides(&[3], &[], &[3]).is_err());
+        assert!(expanded_strides(&[3], &[1], &[1]).is_err());
+        assert!(expanded_strides(&[1, 1], &[0, 0], &[1]).is_err());
+    }
 
     #[test]
     fn trailing_broadcast_repeats_match_reference_for_every_width() {
