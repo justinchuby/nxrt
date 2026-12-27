@@ -209,6 +209,9 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
     passes.push(Box::new(
         crate::packed_fp32_fusion::CpuBlockQuantizedEpilogueFusion,
     ));
+    // Let compute fusions inspect original edges before moving conversions
+    // across broadcasts. CPU Expand can lend the converted row as a view.
+    passes.push(Box::new(nxrt_optimizer::CompactExpand));
     passes
 }
 

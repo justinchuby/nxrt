@@ -2190,6 +2190,13 @@ requires 128 KiB of borrowed storage. Widening a strided FP16 row produces
 32,768 FP32 values instead of 67,108,864. This does not reduce the fused
 kernel's separate score workspace.
 
+CPU also moves an eligible floating-point `Cast` or a `Where` with two
+scalar alternatives before a private `Expand`. For example, an exported
+graph can convert its Boolean padding row to zero or negative infinity
+once, then broadcast that bias across heads and queries. The original
+shape input still drives `Expand`. Exposed or shared intermediate masks
+and non-scalar alternatives keep their original order.
+
 #### Chunk membership
 
 For chunk size C, a causal query at chronological position p sees keys
