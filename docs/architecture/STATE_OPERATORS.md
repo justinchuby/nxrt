@@ -4596,10 +4596,14 @@ another member sees a longer span of the same block. The table contains
 replica-local indices. Never write to the slots or interpret table padding
 as a live block. The source page size must be a power of two of at least 16.
 
-The store checks identity, allocation generation and visible row count
-before skipping a copy. Host and shared tensors start fully zeroed. When
-a slot changes, write its live rows and clear only previously live rows
-past the new end. A lost residency map requires a full refresh. Updating
+Host and shared tensors start fully zeroed. Each replica slot tracks a
+page ID, allocation generation and visible row count. Writers detach
+before changing a frozen page. With the same ID and a matching known
+generation, keep the overlap and write only newly visible rows or clear
+the newly hidden suffix. Use the longest visible prefix across readers
+of that page. A different allocation or unknown generation requires
+rewriting all live rows and clearing any stale tail. A lost residency
+map requires a full refresh including padding. Updating
 the replica never publishes model state. The view borrows the replica
 exclusively until its last use. The source may retire after binding because
 the projection owns its backing. No raw buffer may escape for asynchronous
@@ -5099,9 +5103,10 @@ private forks → one placement for the batch
                          return pending steps
 ```
 
-A matching allocation generation and live row count allow reuse. On first
-use, initialize every slot and the full block table. Later, clear only the
-stale suffix when replacing a longer page. Losing a page or table write
+A first bind initializes every slot and the full block table. Later binds
+upload the changed range of each page at the corresponding K or V byte
+offset. See the [window example](../validation/state-kv/README.md#persistent-reader-bindings).
+Losing a page or table write
 invalidates the whole projection. Retrying then refreshes all slots even
 if an address or page number was recycled.
 
