@@ -1276,6 +1276,7 @@ mod chroma;
 mod fibo2;
 mod flux2;
 
+mod hunyuan_dit;
 mod joint;
 mod joint_video;
 mod joy;

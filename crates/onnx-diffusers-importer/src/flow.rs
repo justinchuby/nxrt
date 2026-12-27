@@ -481,3 +481,4 @@ impl<C: SourceProfile> Bindings<'_, C> {
         })
     }
 }
+pub mod hunyuan_dit;
