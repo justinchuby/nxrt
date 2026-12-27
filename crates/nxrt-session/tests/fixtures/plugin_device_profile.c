@@ -12,6 +12,8 @@ static bool packed_projection;
 static int8_t packed_codes[32];
 static float compiled_weight;
 static size_t copies;
+static size_t feedback_allocations;
+static uintptr_t feedback_from, feedback_to;
 static size_t growth_bytes;
 // Observe address reuse without retaining or reading transfer payloads.
 static uintptr_t growth_from, growth_to;
@@ -1141,6 +1143,7 @@ static void *alloc(OrtAllocator *allocator, size_t size) {
         return block + 1;
     }
     void *data = malloc(size);
+    if (data && mode == 18) ++feedback_allocations;
     if (data && mode == 21) ++growth_live_allocations;
     if (data && mode == 11) ++retained_allocations;
     return data;
@@ -1213,6 +1216,10 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
         growth_bytes += bytes;
         growth_from = (uintptr_t)from;
         growth_to = (uintptr_t)to;
+    }
+    if (mode == 18) {
+        feedback_from = (uintptr_t)from;
+        feedback_to = (uintptr_t)to;
     }
     memcpy(to, from, bytes);
     ++copies;

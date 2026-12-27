@@ -520,6 +520,21 @@ impl ResidentFeedbackCycle {
         Ok(self.cycle.refill_input(input, bytes)?)
     }
 
+    /// Copy a completed Device value to an ordinary, fixed-address input
+    /// through a bounded Host workspace. Drop before finish to cancel.
+    /// This borrows the cycle exclusively without reserving a state writer.
+    pub fn stage_refill_via_host(
+        &mut self,
+        input: usize,
+        source: &PluginDeviceStream,
+        value: &PluginDeviceTensor,
+        host_limit: usize,
+    ) -> Result<nxrt_ep_api::abi::StagedDeviceRefill<'_>> {
+        Ok(self
+            .cycle
+            .stage_refill_via_host(input, source, value, host_limit)?)
+    }
+
     /// Run and fence synchronously, leaving publication to the caller.
     /// Abort the reservation if any destination is still pinned.
     pub fn run(&mut self, ticket: ResidentTicket) -> Result<ReadyResidentStep> {

@@ -506,7 +506,7 @@ mod replay;
 pub use bound::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
     FixedFeedbackRun, PendingDeviceDispatch, PluginDeviceAllocation, PluginDevicePorts,
-    PluginDeviceStream, PreparedBudgetedDispatch, PreparedDeviceDispatch,
+    PluginDeviceStream, PreparedBudgetedDispatch, PreparedDeviceDispatch, StagedDeviceRefill,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
@@ -1441,18 +1441,17 @@ impl HostStaging {
         owner
     }
 
-    /// Keep the largest required extent and alignment across refills.
-    fn refill(previous: Option<Self>, bytes: &[u8], alignment: usize) -> Result<Self> {
+    /// Keep the largest required extent and alignment across refills. The
+    /// caller must overwrite the entire active range before consuming it.
+    fn workspace(previous: Option<Self>, size: usize, alignment: usize) -> Result<Self> {
         let mut staging = match previous {
-            Some(owner)
-                if owner.layout.size() >= bytes.len() && owner.layout.align() >= alignment =>
-            {
+            Some(owner) if owner.layout.size() >= size && owner.layout.align() >= alignment => {
                 owner
             }
             other => {
-                let (len, align) = other.as_ref().map_or((bytes.len(), alignment), |owner| {
+                let (len, align) = other.as_ref().map_or((size, alignment), |owner| {
                     (
-                        owner.layout.size().max(bytes.len()),
+                        owner.layout.size().max(size),
                         owner.layout.align().max(alignment),
                     )
                 });
@@ -1463,9 +1462,14 @@ impl HostStaging {
                 Self::allocate(layout)?
             }
         };
+        staging.len = size;
+        Ok(staging)
+    }
+
+    fn refill(previous: Option<Self>, bytes: &[u8], alignment: usize) -> Result<Self> {
+        let staging = Self::workspace(previous, bytes.len(), alignment)?;
         // SAFETY: this exclusive allocation has sufficient extent and alignment.
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
-        staging.len = bytes.len();
         Ok(staging)
     }
 
@@ -1603,7 +1607,7 @@ enum SubmissionInput<'a> {
     External(Box<dyn FnMut(usize) -> Result<usize>>),
 }
 
-/// Own the destination before submitting any transfer. Both implementations
+/// Own the destination before submitting any transfer. All implementations
 /// travel through the same completion and quarantine paths. Only a successful
 /// readback can turn this storage into a result.
 pub(super) trait ReadbackTarget: Copy {
@@ -1628,6 +1632,25 @@ impl ReadbackTarget for StagedReadback {
         };
         // SAFETY: the completed transfer initialized the owned staging range.
         unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec()
+    }
+}
+
+/// A complete read into the receiving stream's reusable upload workspace.
+/// Never use this for a prefix, whose suffix must be initialized separately.
+#[derive(Clone, Copy)]
+struct RefillReadback<'a>(&'a SyncTransfers);
+
+impl ReadbackTarget for RefillReadback<'_> {
+    type Output = HostStaging;
+
+    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue> {
+        let workspace =
+            HostStaging::workspace(self.0.staging.take(), spec.len, spec.dtype.byte_size())?;
+        spec.value(HostOrtValueStorage::Staging(workspace))
+    }
+
+    fn finish(self, host: HostOrtValue) -> HostStaging {
+        HostStaging::reclaim(host)
     }
 }
 
@@ -6675,6 +6698,39 @@ mod tests {
         assert_eq!(bytes[..8], [0x5a; 8]);
         assert_eq!(bytes[8..], [0; 8]);
         assert_eq!(STAGING_ALLOCS.with(Cell::get), before + 1);
+    }
+
+    #[test]
+    fn fixed_readback_borrows_the_full_workspace_but_exposes_only_the_frame() {
+        use std::cell::Cell;
+
+        let transfers = SyncTransfers::default();
+        let owner = HostStaging::refill(None, &[42; 64], 8).unwrap();
+        let address = owner.ptr();
+        transfers.staging.set(Some(owner));
+        let target = RefillReadback(&transfers);
+        let before = STAGING_ALLOCS.with(Cell::get);
+        for len in [64, 4, 32, 8, 64] {
+            let frame = TensorSpec {
+                dtype: DataType::Float32,
+                shape: vec![len / 4],
+                len,
+            };
+            let host = target.prepare_readback(&frame).unwrap();
+            assert!(transfers.staging.take().is_none());
+            assert_eq!(host.byte_len(), len);
+            let HostOrtValueStorage::Staging(range) = &host.storage else {
+                panic!("readback must own its workspace")
+            };
+            assert_eq!(range.ptr(), address);
+            // SAFETY: emulate a completed full copy into this exclusive range.
+            unsafe { range.ptr().write_bytes(7, len) };
+            let staged = target.finish(host);
+            assert_eq!(staged.len(), len);
+            assert_eq!(staged.layout.size(), 64);
+            transfers.staging.set(Some(staged));
+        }
+        assert_eq!(STAGING_ALLOCS.with(Cell::get), before);
     }
 
     #[test]

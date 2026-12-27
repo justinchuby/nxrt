@@ -86,7 +86,7 @@ pub use device::{
     FixedFeedbackRun, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceInput,
     PluginDeviceOutput, PluginDevicePorts, PluginDeviceStream, PluginDeviceTensor,
     PluginHardwareDevice, PluginOutputDisposition, PreparedBudgetedDispatch,
-    PreparedDeviceDispatch, StagedDeviceInput,
+    PreparedDeviceDispatch, StagedDeviceInput, StagedDeviceRefill,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 
