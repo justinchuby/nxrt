@@ -2221,6 +2221,54 @@ a fresh epoch. A caller that needs every committed version recoverable must
 capture at each such boundary or retain a separate replay path. Recovering
 state does not replay a response or decide whether to retry an operation.
 
+### Require a Device standby before publication
+
+Making a replica after publication leaves a gap. If the primary fails in
+that gap, the newest committed version may be unreadable. When a second
+runtime needs to take over immediately, prepare its copy before advancing
+the head. The caller selects the standby and retains the last good pin.
+
+```text
+head n + saved n
+       │
+       ├─ primary computes and fences a private successor
+       ├─ inspect ordinary outputs ── veto → keep n
+       ├─ copy all state slots to the standby under budget
+       │      └─ cancelled writer or failed copy → keep n
+       └─ publish once → primary head n+1, outputs and standby pin n+1
+```
+
+```rust
+let cost = ready.standby_transfer(&standby)?;
+let outcome = ready.publish_with_standby(&standby, limits, |candidate| {
+    inspect(candidate)?;
+    Ok(StateDecision::Publish)
+})?;
+if let Some((step, saved)) = outcome {
+    assert_eq!(step.state.version(), saved.version());
+    // Keep saved for a later with_replica or plan_growth_from_replica.
+}
+```
+
+The standby must match the candidate's shared spec and concrete shapes,
+including the new capacity after growth. Two plans on one runtime share
+quarantine and cannot protect each other. Separate runtimes may still
+share hardware or a process. Choose the fault boundary accordingly.
+
+The current bridge reads each slot synchronously through Host memory.
+Budget the largest slot for staging and the full new state for Device
+inputs, in addition to any previous standby still held. Ordinary outputs
+and scratch stay on the primary. A veto skips the copy. Cancellation is
+checked between slots and at publication. A failed readback can quarantine
+the primary, so keep the previous backup until the commit succeeds.
+
+The [failure tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
+lose completion on the second slot in either direction and verify recovery
+after growth. The [capture test](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
+retains four versions through reuse of both primary banks. The default
+tests use C plugins. With a trusted CUDA plugin in `NXRT_CUDA_PLUGIN_PATH`,
+run `cargo test --locked -p nxrt-session --lib cuda_captured_standby_preserves_old_versions -- --ignored`.
+
 ### Continue on Host when no replacement device is available
 
 An application can explicitly move the right to advance a fixed tensor
