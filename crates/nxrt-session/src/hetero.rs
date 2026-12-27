@@ -1398,9 +1398,12 @@ impl<'a> SessionExecutionLane<'a> {
                     if let FixedSequence::Prepared { recording, .. } = entry {
                         match (policy, *recording) {
                             (FixedSequencePolicy::Capture, FixedRecording::Unrequested) => {
-                                *recording = FixedRecording::Initial;
+                                *recording = FixedRecording::Pending(RecordingAttempt::Initial);
                             }
-                            (FixedSequencePolicy::Reuse, FixedRecording::Initial) => {
+                            (
+                                FixedSequencePolicy::Reuse,
+                                FixedRecording::Pending(RecordingAttempt::Initial),
+                            ) => {
                                 *recording = FixedRecording::Unrequested;
                             }
                             _ => {}
@@ -1466,14 +1469,11 @@ impl<'a> SessionExecutionLane<'a> {
         };
         if !capture_enabled
             || sequence.is_captured()
-            || matches!(
-                recording,
-                FixedRecording::Initial | FixedRecording::Recapture
-            )
+            || matches!(recording, FixedRecording::Pending(_))
         {
             return Ok(false);
         }
-        *recording = FixedRecording::Recapture;
+        *recording = FixedRecording::Pending(RecordingAttempt::Recapture);
         Ok(true)
     }
 
@@ -6987,22 +6987,25 @@ enum FixedSequence {
 }
 
 #[derive(Clone, Copy)]
-enum FixedRecording {
-    Unrequested,
+enum RecordingAttempt {
     Initial,
     Recapture,
+}
+
+#[derive(Clone, Copy)]
+enum FixedRecording {
+    Unrequested,
+    Pending(RecordingAttempt),
     Attempted,
 }
 
 impl FixedRecording {
-    fn take_attempt(&mut self) -> Option<bool> {
-        let recapture = match self {
-            Self::Initial => false,
-            Self::Recapture => true,
-            Self::Unrequested | Self::Attempted => return None,
+    fn take_attempt(&mut self) -> Option<RecordingAttempt> {
+        let Self::Pending(attempt) = *self else {
+            return None;
         };
         *self = Self::Attempted;
-        Some(recapture)
+        Some(attempt)
     }
 }
 
@@ -8910,20 +8913,21 @@ impl RegionRouting {
                 for input in &self.program.steps[first].input_feeds {
                     run.residents.remove(&(input.value, input.owner));
                 }
-                if sequences.policy == FixedSequencePolicy::Capture && !already_attempted {
-                    Self::run_fixed_capture_attempt(&mut sequence, count, false)?;
-                } else {
-                    Self::dispatch_fixed_sequence(&mut sequence, count, || {
-                        run.advance(self, first + count);
-                    })?;
-                }
+                let attempt = (sequences.policy == FixedSequencePolicy::Capture
+                    && !already_attempted)
+                    .then_some(RecordingAttempt::Initial);
+                Self::dispatch_fixed_sequence(&mut sequence, count, attempt, || {
+                    run.advance(self, first + count);
+                })?;
                 sequences.starts.insert(
                     first,
                     FixedSequence::Prepared {
                         sequence,
                         calls: count,
                         recording: match (sequences.policy, already_attempted) {
-                            (FixedSequencePolicy::Automatic, false) => FixedRecording::Initial,
+                            (FixedSequencePolicy::Automatic, false) => {
+                                FixedRecording::Pending(RecordingAttempt::Initial)
+                            }
                             (FixedSequencePolicy::Reuse, false) => FixedRecording::Unrequested,
                             (FixedSequencePolicy::Capture, _) | (_, true) => {
                                 FixedRecording::Attempted
@@ -8945,13 +8949,9 @@ impl RegionRouting {
                     sequence.refill_input(0, slot, bytes)?;
                 }
                 self.last_transfer_count += transfers;
-                if let Some(recapture) = recording.take_attempt() {
-                    Self::run_fixed_capture_attempt(sequence, *calls, recapture)?;
-                } else {
-                    Self::dispatch_fixed_sequence(sequence, *calls, || {
-                        run.advance(self, first + *calls);
-                    })?;
-                }
+                Self::dispatch_fixed_sequence(sequence, *calls, recording.take_attempt(), || {
+                    run.advance(self, first + *calls);
+                })?;
                 *calls
             }
         };
@@ -8994,43 +8994,36 @@ impl RegionRouting {
     fn dispatch_fixed_sequence(
         sequence: &mut nxrt_ep_api::abi::FixedDeviceSequence,
         calls: usize,
+        attempt: Option<RecordingAttempt>,
         independent: impl FnOnce(),
-    ) -> Result<()> {
-        let _span = nxrt_tracer::current_context()
-            .or_else(nxrt_tracer::global_context)
-            .map(|trace| {
-                let mut span = trace.span(
-                    if sequence.is_captured() {
-                        "session.device_sequence_replay"
-                    } else {
-                        "session.fixed_device_sequence_run"
-                    },
-                    "session",
-                );
-                span.set_args(nxrt_tracer::Args::new().with("calls", calls as u64));
-                span
-            });
-        Ok(sequence.run_during(independent)?)
-    }
-
-    fn run_fixed_capture_attempt(
-        sequence: &mut nxrt_ep_api::abi::FixedDeviceSequence,
-        calls: usize,
-        recapture: bool,
     ) -> Result<()> {
         let mut span = nxrt_tracer::current_context()
             .or_else(nxrt_tracer::global_context)
-            .map(|trace| trace.span("session.fixed_device_sequence_prepare", "session"));
-        sequence.run_with_capture_attempt()?;
+            .map(|trace| {
+                let name = if attempt.is_some() {
+                    "session.fixed_device_sequence_prepare"
+                } else if sequence.is_captured() {
+                    "session.device_sequence_replay"
+                } else {
+                    "session.fixed_device_sequence_run"
+                };
+                trace.span(name, "session")
+            });
+        let result = if attempt.is_some() {
+            sequence.try_capture_and_run_during(independent)
+        } else {
+            sequence.run_during(independent)
+        };
         if let Some(span) = &mut span {
-            span.set_args(
-                nxrt_tracer::Args::new()
-                    .with("calls", calls as u64)
-                    .with("recapture", recapture)
-                    .with("captured", sequence.is_captured()),
-            );
+            let mut args = nxrt_tracer::Args::new().with("calls", calls as u64);
+            if let Some(attempt) = attempt {
+                args = args
+                    .with("recapture", matches!(attempt, RecordingAttempt::Recapture))
+                    .with("captured", sequence.is_captured());
+            }
+            span.set_args(args);
         }
-        Ok(())
+        Ok(result?)
     }
 
     fn publish_device_outputs(

@@ -1430,7 +1430,7 @@ the copy path. Caller inputs and initializers retain their original owners.
   retain per-call scratch budgets and fences. The `session.device_sequence`
   trace records the number of certified calls in `calls`. Ordinary `run` stays eager.
 - After a successful stream submission (including a single call with
-  dynamic scratch) or steady fixed-sequence replay, the calling thread
+  dynamic scratch) or any fixed-sequence replay, the calling thread
   runs consecutive compiled CPU regions with a complete, empty semantic
   state inventory and external or already local inputs. Unknown or mutable
   state waits for completion, as do imports, transfers, caller-bound writers
@@ -1453,8 +1453,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   lengthen the eager submission or allocate a second set of ports.
   The first successful run warms those bindings. The next valid run attempts
   graph capture once; a clean backend decline keeps prepared eager dispatch.
-  The recording call runs a fenced warmup before recording and defers
-  independent Host work. Later replays can overlap that work again.
+  Warmup and recording each finish before the first replay. Independent
+  CPU regions can run after that launch and before the replay fence, just
+  as on subsequent replays. A recording decline keeps the warmup result
+  and leaves CPU work in its ordinary schedule.
   Other plans keep liveness-scheduled eager dispatch. A one-shot session run
   doesn't retain these bindings. Use `disable_fixed_sequences` on a lane to
   force ordinary eager dispatch. Switching between ordinary and bound Host
