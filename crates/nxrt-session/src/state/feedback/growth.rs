@@ -24,6 +24,12 @@ pub(super) struct PrefixFill<'a> {
     target_stride: usize,
 }
 
+pub(super) enum PrefixSource<'a> {
+    Borrowed(&'a [u8]),
+    /// The original contiguous input occupies the first N bytes of the target.
+    Staged(usize),
+}
+
 impl<'a> HostPrefixCopy<'a> {
     /// Preserve [0, live) on the growing axis, independently for every outer
     /// coordinate. All remaining elements come from the destination seed.
@@ -64,7 +70,11 @@ impl<'a> HostPrefixCopy<'a> {
         let source = self.source.try_as_host_bytes()?;
         let seed = self.fill.seed;
         Ok(allocator.fill(seed.dtype, seed.shape.clone(), |target| {
-            self.fill.write(source, seed.try_as_host_bytes()?, target)?;
+            self.fill.write(
+                PrefixSource::Borrowed(source),
+                seed.try_as_host_bytes()?,
+                target,
+            )?;
             Ok(())
         })?)
     }
@@ -153,11 +163,15 @@ impl<'a> PrefixFill<'a> {
 
     pub(super) fn write(
         &self,
-        source: &[u8],
+        source: PrefixSource<'_>,
         seed: &[u8],
         target: &mut [u8],
     ) -> std::io::Result<()> {
-        if (self.live_stride != 0 && source.len() != self.outer * self.source_stride)
+        let source_bytes = match source {
+            PrefixSource::Borrowed(bytes) => bytes.len(),
+            PrefixSource::Staged(len) => len,
+        };
+        if (self.live_stride != 0 && source_bytes != self.outer * self.source_stride)
             || seed.len() != self.destination_bytes()
             || target.len() != self.destination_bytes()
         {
@@ -169,13 +183,20 @@ impl<'a> PrefixFill<'a> {
             target.copy_from_slice(seed);
             return Ok(());
         }
-        for ((src, dst), initial) in source
-            .chunks_exact(self.source_stride)
-            .zip(target.chunks_exact_mut(self.target_stride))
-            .zip(seed.chunks_exact(self.target_stride))
-        {
-            dst[..self.live_stride].copy_from_slice(&src[..self.live_stride]);
-            dst[self.live_stride..].copy_from_slice(&initial[self.live_stride..]);
+        // Growth moves every span right or leaves it in place. Work from
+        // the end so neither a move nor its padding destroys a later source.
+        for i in (0..self.outer).rev() {
+            let src = i * self.source_stride;
+            let dst = i * self.target_stride;
+            let live = src..src + self.live_stride;
+            match source {
+                PrefixSource::Borrowed(bytes) => {
+                    target[dst..dst + self.live_stride].copy_from_slice(&bytes[live]);
+                }
+                PrefixSource::Staged(_) => target.copy_within(live, dst),
+            }
+            let padding = dst + self.live_stride..dst + self.target_stride;
+            target[padding.clone()].copy_from_slice(&seed[padding]);
         }
         Ok(())
     }

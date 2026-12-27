@@ -882,7 +882,7 @@ impl PluginDeviceStream {
 
     // Keep ownership through any subsequent Device upload, including
     // quarantine. No staging pointer escapes into Session code.
-    fn readback_staging(
+    pub(super) fn readback_staging(
         &self,
         value: &HostOrtValue,
         target: impl ReadbackTarget,

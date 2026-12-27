@@ -1631,6 +1631,36 @@ impl ReadbackTarget for StagedReadback {
     }
 }
 
+/// Stage the source at the beginning of one zeroed upload allocation.
+/// Only the source extent is accessible through the readback ABI.
+#[derive(Clone, Copy)]
+struct UploadReadback<'a>(&'a TensorSpec);
+
+impl ReadbackTarget for UploadReadback<'_> {
+    type Output = HostStaging;
+
+    fn prepare_readback(self, source: &TensorSpec) -> Result<HostOrtValue> {
+        let target = self.0;
+        if source.dtype != target.dtype || source.len == 0 || source.len > target.len {
+            return Err(kernel_error(format!(
+                "cannot stage {:?} ({} bytes) in a {:?} input ({} bytes). Use a nonempty source of the same type that fits the destination",
+                source.dtype, source.len, target.dtype, target.len
+            )));
+        }
+        let mut staging = HostStaging::new(target)?;
+        staging.len = source.len;
+        source.value(HostOrtValueStorage::Staging(staging))
+    }
+
+    fn finish(self, host: HostOrtValue) -> HostStaging {
+        let mut staging = HostStaging::reclaim(host);
+        // Restore the actual allocation extent only after synchronous
+        // completion. The untouched suffix is still zero initialized.
+        staging.len = staging.layout.size();
+        staging
+    }
+}
+
 impl ReadbackTarget for &Arc<dyn crate::ExecutionProvider> {
     type Output = crate::HostOutputBytes;
 
@@ -2069,6 +2099,7 @@ pub(super) fn upload_filled_input(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     slot: usize,
+    initial: Option<(&PluginDeviceStream, &PluginDeviceTensor)>,
     fill: impl FnOnce(&mut [u8]) -> Result<()>,
 ) -> Result<PluginDeviceTensor> {
     let spec = upload_spec(contract, slot)?;
@@ -2077,9 +2108,14 @@ pub(super) fn upload_filled_input(
             "cannot fill empty input {slot}, use upload_input with an empty slice"
         )));
     }
-    let staging = HostStaging::new(spec)?;
-    // SAFETY: this zeroed allocation owns precisely spec.len bytes. No
-    // transfer or other view exists until the callback's borrow expires.
+    let staging = if let Some((stream, tensor)) = initial {
+        let target = UploadReadback(spec);
+        target.finish(stream.readback_staging(&tensor.0, target)?)
+    } else {
+        HostStaging::new(spec)?
+    };
+    // SAFETY: the zeroed allocation owns precisely spec.len bytes. Any
+    // readback completed and no other view exists during the callback.
     fill(unsafe { std::slice::from_raw_parts_mut(staging.ptr(), staging.len()) })?;
     upload_prepared(
         shared,
@@ -3896,12 +3932,12 @@ mod tests {
         assert!(invocation.upload_input(0, &seed[..3], None).is_err());
         assert!(
             invocation
-                .upload_input_with(1, None, |_| unreachable!())
+                .upload_input_with(1, None, None, |_| unreachable!())
                 .is_err()
         );
         assert!(
             invocation
-                .upload_input_with(0, None, |bytes| {
+                .upload_input_with(0, None, None, |bytes| {
                     assert_eq!(bytes, &[0; 4]);
                     bytes[0] = 42;
                     Err(kernel_error("injected Host fill failure"))
@@ -3913,7 +3949,7 @@ mod tests {
             copies
         );
         let prepared = invocation
-            .upload_input_with(0, None, |bytes| {
+            .upload_input_with(0, None, None, |bytes| {
                 assert_eq!(bytes, &[0; 4]);
                 bytes.copy_from_slice(&seed);
                 Ok(())
@@ -3946,6 +3982,30 @@ mod tests {
             };
             let input_token = token_of(&prepared);
             let stream = invocation.open_device_stream().unwrap();
+            let staging = STAGING_ALLOCS.with(Cell::get);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let seeded = invocation
+                .upload_input_with(0, None, Some((&stream, &prepared)), |out| {
+                    stream.ensure_idle()?;
+                    assert_eq!(out, seed);
+                    out.copy_from_slice(&42_u32.to_ne_bytes());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 2);
+            assert_eq!(stream.readback(&seeded).unwrap(), 42_u32.to_ne_bytes());
+            drop(seeded);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            assert!(
+                invocation
+                    .upload_input_with(0, None, Some((&stream, &prepared)), |_| {
+                        Err(kernel_error("injected fill failure after readback"))
+                    })
+                    .is_err()
+            );
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
+            stream.ensure_idle().unwrap();
             let output = stream.allocate(4).unwrap();
             let output_token = output.0.token;
             let mut reader = invocation
@@ -6376,6 +6436,48 @@ mod tests {
         assert!(discovery.adopt(released).is_none());
         assert!(discovery.adopt(live).is_some());
         assert!(discovery.adopt(live).is_none());
+    }
+
+    #[test]
+    fn upload_readback_exposes_only_the_source_then_the_initialized_destination() {
+        use std::cell::Cell;
+
+        let spec = |dtype: DataType, count: usize| TensorSpec {
+            dtype,
+            shape: vec![count],
+            len: count * dtype.byte_size(),
+        };
+        let destination = spec(DataType::Float32, 4);
+        let target = UploadReadback(&destination);
+        let before = STAGING_ALLOCS.with(Cell::get);
+        for invalid in [
+            spec(DataType::Float32, 0),
+            spec(DataType::Float32, 5),
+            spec(DataType::Int32, 2),
+        ] {
+            let error = target.prepare_readback(&invalid).err().unwrap();
+            assert!(error.to_string().contains("nonempty source"), "{error}");
+        }
+        assert_eq!(STAGING_ALLOCS.with(Cell::get), before);
+        let host = target
+            .prepare_readback(&spec(DataType::Float32, 2))
+            .unwrap();
+        assert_eq!(host.byte_len(), 8);
+        let HostOrtValueStorage::Staging(staging) = &host.storage else {
+            unreachable!();
+        };
+        let ptr = staging.ptr();
+        // SAFETY: the simulated synchronous readback initializes the exposed
+        // source bytes. No reference to the allocation survives this write.
+        unsafe { ptr.write_bytes(0x5a, 8) };
+        let complete = target.finish(host);
+        assert_eq!(complete.ptr(), ptr);
+        assert_eq!(complete.len(), 16);
+        // SAFETY: the owned range was zeroed before the mock copy above.
+        let bytes = unsafe { std::slice::from_raw_parts(complete.ptr(), complete.len()) };
+        assert_eq!(bytes[..8], [0x5a; 8]);
+        assert_eq!(bytes[8..], [0; 8]);
+        assert_eq!(STAGING_ALLOCS.with(Cell::get), before + 1);
     }
 
     #[test]
