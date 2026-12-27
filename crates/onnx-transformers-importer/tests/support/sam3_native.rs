@@ -1199,19 +1199,10 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
     check_sam3_text_image(root.path(), cfg, tensors);
 }
 
-fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: Vec<SourceTensor>) {
-    let path = root.join("text-image");
-    fs::create_dir(&path).unwrap();
-    let (backbone, tower) = windowed_tower();
-    cfg["vision_config"] =
-        json!({"backbone_config":backbone,"fpn_hidden_size":8,"scale_factors":[1.,0.5]});
+fn add_sam3_detector_text(cfg: &mut serde_json::Value, tensors: &mut Vec<SourceTensor>) {
     cfg["text_config"] = json!({"dtype":"float32","hidden_size":8,"projection_dim":4,"vocab_size":3,
         "eos_token_id":2,"intermediate_size":8,"num_hidden_layers":1,"num_attention_heads":2,
         "max_position_embeddings":3});
-    tensors.extend(tower.into_iter().map(|mut role| {
-        role.name = format!("vision_encoder.backbone.{}", role.name);
-        role
-    }));
     let mut put = |name: String, shape: &[usize], fill: f32| {
         tensors.push(SourceTensor {
             name,
@@ -1224,11 +1215,6 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
         put(format!("{name}.weight"), shape, 0.);
         put(format!("{name}.bias"), &[shape[0]], 0.);
     };
-    for i in 0..2 {
-        let stem = format!("vision_encoder.neck.fpn_layers.{i}");
-        affine(&format!("{stem}.proj1"), &[8, 4, 1, 1]);
-        affine(&format!("{stem}.proj2"), &[8, 8, 3, 3]);
-    }
     affine("text_projection", &[8, 8]);
     let layer = "text_encoder.text_model.encoder.layers.0";
     for role in [
@@ -1260,6 +1246,35 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
         0.,
     );
     put("text_encoder.text_projection.weight".into(), &[4, 8], 0.);
+}
+
+fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: Vec<SourceTensor>) {
+    let path = root.join("text-image");
+    fs::create_dir(&path).unwrap();
+    let (backbone, tower) = windowed_tower();
+    cfg["vision_config"] =
+        json!({"backbone_config":backbone,"fpn_hidden_size":8,"scale_factors":[1.,0.5]});
+    tensors.extend(tower.into_iter().map(|mut role| {
+        role.name = format!("vision_encoder.backbone.{}", role.name);
+        role
+    }));
+    for i in 0..2 {
+        let stem = format!("vision_encoder.neck.fpn_layers.{i}");
+        for (role, shape) in [
+            ("proj1.weight", vec![8, 4, 1, 1]),
+            ("proj1.bias", vec![8]),
+            ("proj2.weight", vec![8, 8, 3, 3]),
+            ("proj2.bias", vec![8]),
+        ] {
+            tensors.push(SourceTensor {
+                name: format!("{stem}.{role}"),
+                dtype: "F32",
+                bytes: vec![0; 4 * shape.iter().product::<usize>()],
+                shape,
+            });
+        }
+    }
+    add_sam3_detector_text(&mut cfg, &mut tensors);
     let geometry_path = root.join("box-image");
     write_checkpoint(&path, &cfg, &tensors, true);
     let model = import_sam3_text_prompted_image_checkpoint(
