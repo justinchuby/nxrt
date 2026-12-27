@@ -395,16 +395,8 @@ impl Feed {
 
     fn write(&self, v: &TensorView, buf: &ane::TensorData) -> Result<()> {
         let i = self.index;
-        let dense;
-        let bytes = if v.device.is_host_accessible() && v.is_contiguous() {
-            v.validate()?;
-            // SAFETY: the caller owns this readable host view through execute.
-            // Validation and the admitted shape bound its dense byte span.
-            unsafe { std::slice::from_raw_parts(v.data_ptr::<u8>(), v.byte_size()) }
-        } else {
-            dense = host::to_dense_bytes(v)?;
-            &dense
-        };
+        let dense = host::dense_bytes(v)?;
+        let bytes = dense.as_ref();
         let converted;
         let bytes = if self.dtype == DataType::Int64 {
             let value = i64::from_ne_bytes(
@@ -594,6 +586,31 @@ fn validate_output(out: &TensorMut, dtype: DataType, shape: &[usize]) -> Result<
 }
 
 fn read_surface(out: &mut TensorMut, buffer: &ane::TensorData, restore: bool) -> Result<()> {
+    let restore = restore && out.dtype == DataType::Float16;
+    // All dispatch paths preflight every destination with validate_output.
+    // A dense Host destination can receive even a padded surface directly.
+    if out.is_contiguous() {
+        host::validate_host_output("ANE", out)?;
+        let len = out
+            .checked_byte_size()
+            .filter(|&size| size <= isize::MAX as usize)
+            .ok_or_else(|| {
+                error(format!(
+                    "output {:?} {:?} exceeds Host address limits, reduce the shape",
+                    out.dtype, out.shape
+                ))
+            })?;
+        // SAFETY: the validated, nonempty Host view exclusively owns this
+        // dense range from its logical origin. Output memory can be uninitialized.
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut(), len) };
+        let bytes = buffer
+            .read_bytes_into(dst)
+            .map_err(|e| error(format!("reading output IOSurface: {e}")))?;
+        if restore {
+            restore_probabilities(bytes);
+        }
+        return Ok(());
+    }
     if out.dtype == DataType::Float32 && buffer.spec().is_contiguous() {
         let data = buffer.as_f32_slice().map_err(error)?;
         host::write_dense_bytes(out, bytemuck::cast_slice(&data[..]))?;
@@ -603,16 +620,22 @@ fn read_surface(out: &mut TensorMut, buffer: &ane::TensorData, restore: bool) ->
         .read_bytes()
         .map_err(|e| error(format!("reading output IOSurface: {e}")))?;
     if restore {
-        // Undo the reserved negative probability before publishing
-        // the already dense FP16 readback. No additional tensor copy.
-        for lane in bytes.as_chunks_mut::<2>().0 {
-            if *lane == half::f16::NEG_ONE.to_ne_bytes() {
-                *lane = half::f16::NAN.to_ne_bytes();
-            }
-        }
+        restore_probabilities(&mut bytes);
     }
     host::write_dense_bytes(out, &bytes)?;
     Ok(())
 }
 
+fn restore_probabilities(bytes: &mut [u8]) {
+    // Only the FP16 tree lowering reserves a negative probability.
+    for lane in bytes.as_chunks_mut::<2>().0 {
+        if *lane == half::f16::NEG_ONE.to_ne_bytes() {
+            *lane = half::f16::NAN.to_ne_bytes();
+        }
+    }
+}
+
 pub mod prefill;
+
+#[cfg(test)]
+mod readback_tests;
