@@ -262,7 +262,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         .unwrap();
     let mut projector = FrameMaskProjector::new(
         session(projection, Arc::new(WeightStore::new()), "none"),
-        NonZeroUsize::new(35).unwrap(),
+        NonZeroUsize::new(70).unwrap(),
     )
     .unwrap();
     let size = [NonZeroUsize::new(5).unwrap(), NonZeroUsize::new(7).unwrap()];
@@ -270,12 +270,12 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let empty = projector.project(&empty, size).unwrap();
     assert_eq!(empty.shape, [0, 1, 5, 7]);
     assert_eq!(empty.dtype, DataType::Bool);
-    let oversized = Tensor::zeros(DataType::Float32, vec![2, 1, 8, 8]).unwrap();
+    let oversized = Tensor::zeros(DataType::Float32, vec![3, 1, 8, 8]).unwrap();
     let error = projector
         .project(&oversized, size)
         .err()
-        .expect("combined output budget must reject two masks");
-    assert!(error.to_string().contains("35-pixel output budget"));
+        .expect("combined output budget must reject three masks");
+    assert!(error.to_string().contains("70-pixel output budget"));
     let mut complete_output =
         |plan: &Sam3VideoFramePlan, visible: BTreeMap<usize, Cow<'_, [f32]>>, size| {
             let scores = plan.output_scores().collect::<Vec<_>>();
@@ -852,9 +852,10 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             let selection = selector
                 .select(frame, false, None, &history.conditioning, &history.tracked)
                 .unwrap();
+            let new_prompts = [second.as_prompt()];
             let request = || TrackingFrameRequest {
                 pixels: &pixels,
-                prompts: &[],
+                prompts: if frame == 4 { &new_prompts } else { &[] },
                 histories: vec![FrameHistory {
                     slots: &selection.read_slots,
                     relative_offsets: &selection.relative_offsets,
@@ -862,72 +863,133 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     normalized_pointer_offsets: None,
                 }],
             };
-            let mut plan = |force_bad_slot, metadata: &History, predictions: &[nxrt_engine::pipeline::frame_bank::PropagatedFrame]| {
-                let raw = &predictions[0];
-                let raw_mask = &raw.selected_mask_logits;
-                let [1, 1, height, width] = raw_mask.shape.as_slice() else {
-                    panic!("expected a single selected tracker mask");
-                };
-                let mut mask_logits = raw_mask.to_vec_f32();
-                policy.clean_low_res_mask([*height, *width], &mut mask_logits)?;
-                let tracks = [Sam3VideoAssociationTrack {
-                    object_id: 0,
-                    prompt_id: 7,
-                    mask_logits: &mask_logits,
-                }];
-                let policy_frame = policy.plan(
-                    &metadata.policy,
-                    Sam3VideoFrame {
-                        index: frame,
-                        reverse: false,
-                        streaming: true,
-                        mask_shape: [*height, *width],
-                        detections: &[],
-                        tracks: &tracks,
-                        tracker_scores: &[(0, raw.object_score_logits.to_vec_f32()[0])].into(),
-                    },
-                )?;
-                assert!(policy_frame.update.new_objects.is_empty());
-                assert!(policy_frame.removed.is_empty());
-                let memory = policy_frame.prepare_memory(&tracks, &[])?;
-                let visible = complete_output(
-                    &policy_frame,
-                    policy.output_masks(&policy_frame, &tracks, &[])?,
-                    original_size,
-                )?;
-                assert_eq!(memory.object_ids, [0]);
-                assert!(memory.reconditioned.is_empty());
-                let mut next = metadata.clone();
-                let cutoff = selector.forward_stream_eviction_cutoff(frame);
-                next.tracked.retain(|entry| {
-                    if entry.frame < cutoff {
-                        next.slots.remove_frame(memory.object_ids[0], entry.frame);
-                        false
+            let mut attempt = |force_bad_slot, bank: &mut FrameBankRuntime<History>| {
+                driver.run(bank, request(), |metadata, prepared, predictions| {
+                    assert_prepared(prepared);
+                    let raw = &predictions[0];
+                    let raw_mask = &raw.selected_mask_logits;
+                    let [1, 1, height, width] = raw_mask.shape.as_slice() else {
+                        panic!("expected a single selected tracker mask");
+                    };
+                    let mut mask_logits = raw_mask.to_vec_f32();
+                    policy.clean_low_res_mask([*height, *width], &mut mask_logits)?;
+                    let tracks = [Sam3VideoAssociationTrack {
+                        object_id: 0,
+                        prompt_id: 7,
+                        mask_logits: &mask_logits,
+                    }];
+                    let detector_masks;
+                    let selected_detections;
+                    let detections = if frame == 4 {
+                        let [(prompt_id, output)] = prepared.detections.as_slice() else {
+                            panic!("expected a detector result for the second prompt");
+                        };
+                        assert_eq!(*prompt_id, 2);
+                        assert_eq!(output.mask_logits.shape, [1, 2, 8, 8]);
+                        detector_masks = output.mask_logits.to_vec_f32();
+                        selected_detections = filter.select_for_prompt(
+                            *prompt_id,
+                            &output.class_logits.to_vec_f32(),
+                            output.presence_logits.to_vec_f32()[0],
+                            &detector_masks,
+                            policy.association_pixels([*height, *width])?,
+                        )?;
+                        assert_eq!(selected_detections.len(), 1);
+                        std::slice::from_ref(&selected_detections[0].detection)
                     } else {
-                        true
-                    }
-                });
-                let slot = next.slots.place(memory.object_ids[0], frame)?;
-                assert_eq!(slot, expected_slot);
-                next.tracked.push(Sam3TrackerStoredFrame { frame, slot: slot as i64 });
-                next.policy = policy_frame.next;
-                Ok((FrameUpdatePlan {
-                    propagated: vec![PropagatedFrameUpdate {
-                        prediction_index: 0,
-                        slot: if force_bad_slot { 3 } else { slot },
-                        mask_logits: Tensor::from_f32(&raw_mask.shape, &memory.mask_logits)?,
-                        object_score_logits: Tensor::from_f32(&[1, 1], &memory.object_score_logits)?,
-                    }],
-                    external_masks: vec![],
-                    metadata: next,
-                }, visible))
+                        assert!(prepared.detections.is_empty());
+                        &[]
+                    };
+                    let policy_frame = policy.plan(
+                        &metadata.policy,
+                        Sam3VideoFrame {
+                            index: frame,
+                            reverse: false,
+                            streaming: true,
+                            mask_shape: [*height, *width],
+                            detections,
+                            tracks: &tracks,
+                            tracker_scores: &[(0, raw.object_score_logits.to_vec_f32()[0])].into(),
+                        },
+                    )?;
+                    assert_eq!(
+                        policy_frame.update.new_objects.len(),
+                        usize::from(frame == 4)
+                    );
+                    assert!(policy_frame.removed.is_empty());
+                    let memory = policy_frame.prepare_memory(&tracks, detections)?;
+                    let visible = complete_output(
+                        &policy_frame,
+                        policy.output_masks(&policy_frame, &tracks, detections)?,
+                        original_size,
+                    )?;
+                    assert_eq!(memory.object_ids, [0]);
+                    assert!(memory.reconditioned.is_empty());
+                    let mut next = metadata.clone();
+                    let cutoff = selector.forward_stream_eviction_cutoff(frame);
+                    next.tracked.retain(|entry| {
+                        if entry.frame < cutoff {
+                            next.slots.remove_frame(memory.object_ids[0], entry.frame);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    let slot = next.slots.place(memory.object_ids[0], frame)?;
+                    assert_eq!(slot, expected_slot);
+                    next.tracked.push(Sam3TrackerStoredFrame {
+                        frame,
+                        slot: slot as i64,
+                    });
+                    let external_masks = policy
+                        .initialization_masks(&policy_frame, detections)?
+                        .into_iter()
+                        .map(|(object, mask)| {
+                            assert_eq!((object.object_id, object.prompt_id), (1, 2));
+                            let slot = next.slots.place(object.object_id, frame)?;
+                            assert_eq!(slot, 2);
+                            Ok(prepared.external_update(
+                                slot,
+                                Tensor::from_f32(&[1, 1, *height, *width], &mask)?,
+                            ))
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    next.policy = policy_frame.next;
+                    Ok((
+                        FrameUpdatePlan {
+                            propagated: vec![PropagatedFrameUpdate {
+                                prediction_index: 0,
+                                slot: if force_bad_slot && frame == 1 {
+                                    3
+                                } else {
+                                    slot
+                                },
+                                mask_logits: Tensor::from_f32(
+                                    &raw_mask.shape,
+                                    &memory.mask_logits,
+                                )?,
+                                object_score_logits: Tensor::from_f32(
+                                    &[1, 1],
+                                    &memory.object_score_logits,
+                                )?,
+                            }],
+                            external_masks: external_masks
+                                .into_iter()
+                                .map(|mut update| {
+                                    if force_bad_slot {
+                                        update.slot = 3;
+                                    }
+                                    update
+                                })
+                                .collect(),
+                            metadata: next,
+                        },
+                        visible,
+                    ))
+                })
             };
             if frame == 1 || frame == 4 {
-                let error = driver
-                    .run(&mut bank, request(), |metadata, prepared, predictions| {
-                        assert!(prepared.detections.is_empty());
-                        plan(true, metadata, predictions)
-                    })
+                let error = attempt(true, &mut bank)
                     .err()
                     .expect("an out-of-range write must fail");
                 assert!(format!("{error:#}").contains("slot 3"));
@@ -940,15 +1002,10 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 assert_eq!(unchanged.get().metadata().slots.slot(0, frame), None);
                 if frame == 4 {
                     assert_eq!(unchanged.get().metadata().slots.slot(0, 1), Some(1));
+                    assert_eq!(unchanged.get().metadata().slots.slot(1, frame), None);
                 }
             }
-            driver
-                .run(&mut bank, request(), |metadata, prepared, predictions| {
-                    assert_prepared(prepared);
-                    assert!(prepared.detections.is_empty());
-                    plan(false, metadata, predictions)
-                })
-                .unwrap()
+            attempt(false, &mut bank).unwrap()
         };
         let version = result.initialized.version;
         assert_eq!(
@@ -969,15 +1026,16 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             assert_eq!(before.positions.as_bytes(), after.positions.as_bytes());
             assert_eq!(before.pointers.as_bytes(), after.pointers.as_bytes());
         }
-        assert_eq!(visible.len(), 1);
+        let expected_objects = if frame == 4 { 2 } else { 1 };
+        assert_eq!(visible.len(), expected_objects);
         let expected_visible = if frame == 0 {
             vec![4.; 64]
         } else {
             selected[0].to_vec_f32()
         };
         assert_eq!(visible[&0], expected_visible);
-        assert_eq!(binary.len(), 35);
-        assert_eq!(regions.len(), 1);
+        assert_eq!(binary.len(), 35 * expected_objects);
+        assert_eq!(regions.len(), expected_objects);
         assert_eq!(
             (
                 regions[0].object_id,
@@ -991,6 +1049,17 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         if frame == 0 {
             assert_eq!(binary, [1; 35]);
             assert_eq!(regions[0].box_xyxy, [0, 0, 6, 4]);
+        }
+        if frame == 4 {
+            assert_eq!(version.get().metadata().slots.slot(1, frame), Some(2));
+            assert_eq!((regions[1].object_id, regions[1].prompt_id), (1, 2));
+            assert_eq!(regions[1].box_xyxy, [0, 0, 6, 4]);
+            assert!((regions[1].score - admitted).abs() < 1e-6);
+            let seeded = &result.initialized.predictions[0];
+            assert_eq!(seeded.slot, 2);
+            assert_eq!(seeded.high_res_mask_logits.to_vec_f32(), [10.; 16]);
+            let slot = bank.read(&version, &[2], &[0], &[2]).unwrap();
+            assert_eq!(slot.pointers.as_bytes(), seeded.object_pointer.as_bytes());
         }
         let (mask, object_pointer) = if frame == 0 {
             let prediction = &result.initialized.predictions[0];
