@@ -2089,6 +2089,13 @@ pub(super) enum ResidentUploadStorage<'a> {
     Caller(&'a mut Option<PluginDeviceAllocation>),
 }
 
+// Borrow the owners together only after checking the stream's exact
+// runtime. A standalone upload creates its allocator on demand.
+struct UploadResources<'a> {
+    transfers: &'a SyncTransfers,
+    allocator: Option<&'a Rc<DeviceAllocator>>,
+}
+
 fn upload_spec(contract: &Partition, slot: usize) -> Result<&TensorSpec> {
     let spec = contract.inputs.get(slot).ok_or_else(|| {
         kernel_error(format!(
@@ -2126,7 +2133,7 @@ pub(super) fn upload_filled_input(
         spec,
         slot,
         ResidentUploadStorage::Allocate,
-        &SyncTransfers::default(),
+        None,
         |_| spec.value(HostOrtValueStorage::Staging(staging)),
     )
 }
@@ -2147,6 +2154,7 @@ pub(super) fn upload_retained_input(
     contract: &Partition,
     slot: usize,
     bytes: crate::HostOutputBytes,
+    stream: Option<&PluginDeviceStream>,
 ) -> Result<PluginDeviceTensor> {
     let spec = checked_upload_spec(contract, slot, bytes.len())?;
     let alignment = spec.dtype.byte_size();
@@ -2161,7 +2169,7 @@ pub(super) fn upload_retained_input(
         spec,
         slot,
         ResidentUploadStorage::Allocate,
-        &SyncTransfers::default(),
+        stream,
         |_| spec.value(HostOrtValueStorage::Upload(bytes)),
     )
 }
@@ -2175,13 +2183,8 @@ pub(super) fn upload_resident_input(
     stream: Option<&PluginDeviceStream>,
 ) -> Result<PluginDeviceTensor> {
     let spec = checked_upload_spec(contract, slot, bytes.len())?;
-    let transient = SyncTransfers::default();
-    let transfers = match stream {
-        Some(stream) => stream.transfers_for(shared)?,
-        None => &transient,
-    };
-    upload_prepared(shared, spec, slot, storage, transfers, |idle| {
-        staged_value(spec, bytes, idle)
+    upload_prepared(shared, spec, slot, storage, stream, |transfers| {
+        staged_value(spec, bytes, transfers.staging.take())
     })
 }
 
@@ -2192,9 +2195,17 @@ fn upload_prepared(
     spec: &TensorSpec,
     slot: usize,
     storage: ResidentUploadStorage<'_>,
-    transfers: &SyncTransfers,
-    stage: impl FnOnce(Option<HostStaging>) -> Result<HostOrtValue>,
+    stream: Option<&PluginDeviceStream>,
+    stage: impl FnOnce(&SyncTransfers) -> Result<HostOrtValue>,
 ) -> Result<PluginDeviceTensor> {
+    let transient = SyncTransfers::default();
+    let resources = match stream {
+        Some(stream) => stream.upload_resources(shared)?,
+        None => UploadResources {
+            transfers: &transient,
+            allocator: None,
+        },
+    };
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("prepared Device runtime");
     let mut reservation =
@@ -2205,7 +2216,7 @@ fn upload_prepared(
         spec,
         slot,
         storage,
-        transfers,
+        resources,
         stage,
     )
 }
@@ -2216,9 +2227,13 @@ fn upload_reserved(
     spec: &TensorSpec,
     slot: usize,
     storage: ResidentUploadStorage<'_>,
-    transfers: &SyncTransfers,
-    stage: impl FnOnce(Option<HostStaging>) -> Result<HostOrtValue>,
+    resources: UploadResources<'_>,
+    stage: impl FnOnce(&SyncTransfers) -> Result<HostOrtValue>,
 ) -> Result<PluginDeviceTensor> {
+    let UploadResources {
+        transfers,
+        allocator,
+    } = resources;
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("prepared Device runtime");
     if let ResidentUploadStorage::Caller(loan) = &storage {
@@ -2232,8 +2247,17 @@ fn upload_reserved(
             .validate_binding(runtime, spec)?;
     }
     let take_backing = || match storage {
-        ResidentUploadStorage::Allocate => DeviceAllocator::create(runtime, boundary.info)?
-            .allocate(spec, boundary.info, &mut HashSet::new()),
+        ResidentUploadStorage::Allocate => {
+            let local;
+            let allocator = match allocator {
+                Some(cached) => cached,
+                None => {
+                    local = DeviceAllocator::create(runtime, boundary.info)?;
+                    &local
+                }
+            };
+            allocator.allocate(spec, boundary.info, &mut HashSet::new())
+        }
         ResidentUploadStorage::Caller(loan) => Ok(loan.take().expect("validated upload loan").0),
     };
     // Empty symbolic seeds require a unique registered token and no
@@ -2243,7 +2267,7 @@ fn upload_reserved(
     }
     let action = "resident Host upload";
     let transfer = transfers.take_upload(runtime, action)?;
-    let source = stage(transfers.staging.take())?;
+    let source = stage(transfers)?;
     let tensor =
         HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
     let backing = take_backing()?;
@@ -2531,6 +2555,7 @@ mod tests {
             static WAITS: Cell<usize> = const { Cell::new(0) };
             static REFILL_SOURCE: Cell<usize> = const { Cell::new(0) };
             static TRANSFERS_CREATED: Cell<usize> = const { Cell::new(0) };
+            static ALLOCATORS_CREATED: Cell<usize> = const { Cell::new(0) };
             static EXTRA_SCRATCH: Cell<Option<usize>> = const {Cell::new(None)};
             static FIRST_SCRATCH: Cell<usize> = const {Cell::new(0)};
             static LAST_SYNC_DESTINATION: Cell<usize> = const { Cell::new(0) };
@@ -2621,6 +2646,7 @@ mod tests {
             _: *const ort::OrtKeyValuePairs,
             out: *mut *mut ort::OrtAllocator,
         ) -> ort::OrtStatusPtr {
+            ALLOCATORS_CREATED.with(|count| count.set(count.get() + 1));
             unsafe {
                 *out = Box::into_raw(Box::new(Allocator {
                     api: ort::OrtAllocator {
@@ -4310,17 +4336,38 @@ mod tests {
             assert!(!invocation.supports_ordered_dispatch_on(&stream));
             let resolved = invocation.resolve_resident(None).unwrap();
             let transfers = TRANSFERS_CREATED.with(Cell::get);
+            let allocators = ALLOCATORS_CREATED.with(Cell::get);
             let staging = STAGING_ALLOCS.with(Cell::get);
             let first = resolved
                 .upload_input(&stream, 0, &5_u32.to_ne_bytes(), &mut None)
                 .unwrap();
             let seed_source = REFILL_SOURCE.with(Cell::get);
+            // Retained uploads use the original bytes and leave the
+            // borrowed-input staging buffer available for the next seed.
+            #[repr(C, align(4))]
+            struct Seed([u8; 4], Arc<()>);
+            impl AsRef<[u8]> for Seed {
+                fn as_ref(&self) -> &[u8] {
+                    &self.0
+                }
+            }
+            let owner = Arc::new(());
+            for value in [11_u32, 13] {
+                let bytes =
+                    crate::HostOutputBytes::retain(Seed(value.to_ne_bytes(), owner.clone()));
+                let ptr = bytes.as_ptr().addr();
+                let uploaded = resolved.upload_retained_input(&stream, 0, bytes).unwrap();
+                assert_eq!(REFILL_SOURCE.with(Cell::get), ptr);
+                assert_eq!(Arc::strong_count(&owner), 1);
+                assert_eq!(uploaded.byte_len(), 4);
+            }
             let mut loan = Some(first.try_into_allocation().ok().unwrap());
             let seed = resolved
                 .upload_input(&stream, 0, &7_u32.to_ne_bytes(), &mut loan)
                 .unwrap();
             assert!(loan.is_none());
             assert_eq!(REFILL_SOURCE.with(Cell::get), seed_source);
+            assert_eq!(ALLOCATORS_CREATED.with(Cell::get) - allocators, 0);
             assert_eq!(TRANSFERS_CREATED.with(Cell::get), transfers + 1);
             assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
             let prepare = |seed: &PluginDeviceTensor, mut scratch| {
@@ -4548,6 +4595,16 @@ mod tests {
                 error.to_string().contains("different Device runtime"),
                 "{error}"
             );
+            let bytes = crate::HostOutputBytes::retain(Seed(changed, owner.clone()));
+            let error = resolved
+                .upload_retained_input(&next_stream, 0, bytes)
+                .err()
+                .unwrap();
+            assert!(
+                error.to_string().contains("different Device runtime"),
+                "{error}"
+            );
+            assert_eq!(Arc::strong_count(&owner), 1);
             let next_seed = next_invocation.upload_input(0, &changed, None).unwrap();
             let next_call = next_invocation
                 .prepare_bound_dispatch(

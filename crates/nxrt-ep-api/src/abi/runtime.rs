@@ -666,6 +666,24 @@ impl ResolvedDeviceInvocation<'_> {
         )
     }
 
+    /// Upload a retained, aligned Host input using this runtime's reusable
+    /// allocator and synchronous transfer. A successful copy releases the
+    /// Host owner immediately. An uncertain copy quarantines both endpoints.
+    pub fn upload_retained_input(
+        &self,
+        stream: &super::PluginDeviceStream,
+        slot: usize,
+        bytes: crate::HostOutputBytes,
+    ) -> Result<super::PluginDeviceTensor> {
+        super::device::upload_retained_input(
+            self.shared,
+            &self.partition,
+            slot,
+            bytes,
+            Some(stream),
+        )
+    }
+
     /// Prepare one fenced invocation with dynamic scratch outside capture.
     /// Supply exclusive loans from an earlier completed run, or an empty Vec.
     /// Every request is rechecked against the current byte limit. Only the
@@ -1024,7 +1042,7 @@ impl PreparedDeviceInvocation {
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PluginDeviceTensor> {
         let contract = self.geometry().invocation_partition(extents)?;
-        super::device::upload_retained_input(&self.kernel.shared, &contract, slot, bytes)
+        super::device::upload_retained_input(&self.kernel.shared, &contract, slot, bytes, None)
     }
 
     /// Fill one input-sized Host range and upload it synchronously. An
