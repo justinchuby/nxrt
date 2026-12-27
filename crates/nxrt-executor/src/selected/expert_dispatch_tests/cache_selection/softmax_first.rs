@@ -153,15 +153,7 @@ fn authored(graph: Graph) -> Graph {
 fn warm_and_split(hardware: bool) {
     warm_and_split_source(hardware, false);
 }
-fn warm_and_split_source(hardware: bool, private: bool) {
-    let (graph, oracle) = fixture(1);
-    let graph = if private { authored(graph) } else { graph };
-    let mut reference = crate::InferenceSession::from_graph(oracle).unwrap();
-    // First bank fits two experts; the smaller down bank fits all three.
-    let first_expert_bytes = 2 * INTERMEDIATE * (HIDDEN / 2 + 4 + 1);
-    let (mut session, observation) =
-        configured_impl(graph, (2 * first_expert_bytes) as u64, 1., 2, hardware);
-    let graph = session.graph();
+fn assert_placed_graph(graph: &Graph) {
     for (op, count) in [
         ("Softmax", 1),
         ("TopK", 1),
@@ -180,6 +172,17 @@ fn warm_and_split_source(hardware: bool, private: bool) {
             "{op}"
         );
     }
+}
+
+fn warm_and_split_source(hardware: bool, private: bool) {
+    let (graph, oracle) = fixture(1);
+    let graph = if private { authored(graph) } else { graph };
+    let mut reference = crate::InferenceSession::from_graph(oracle).unwrap();
+    // First bank fits two experts; the smaller down bank fits all three.
+    let first_expert_bytes = 2 * INTERMEDIATE * (HIDDEN / 2 + 4 + 1);
+    let (mut session, observation) =
+        configured_impl(graph, (2 * first_expert_bytes) as u64, 1., 2, hardware);
+    assert_placed_graph(session.graph());
     for (logits, calls) in [([3., 2., 1.], 4), ([1., 3., 2.], 3), ([3., 2., 1.], 4)] {
         let before = observation.calls.load(Ordering::Relaxed);
         let output = compare(&mut session, &mut reference, 1, &logits);
@@ -290,6 +293,25 @@ fn dynamic_source(hardware: bool, private: bool) {
 #[test]
 fn softmax_first_cached_projections_reuse_dynamic_empty_and_large_row_specializations() {
     dynamic_rows(false);
+}
+
+#[test]
+fn authored_placement_survives_external_shape_constants() {
+    let (graph, oracle) = fixture(1);
+    let files = mapped_model(&authored(graph));
+    let (graph, weights) = nxrt_loader::load_model_with_weights(
+        files.0.join("model.onnx"),
+        &nxrt_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let mut reference = crate::InferenceSession::from_graph(oracle).unwrap();
+    // The portable adapter proves the rewrite and execution. Only the
+    // funded hardware fixture certifies mapped weights for target caching.
+    let (mut session, _) = reference_session(graph, weights, 832, 1., 2);
+    assert_placed_graph(session.graph());
+    for logits in [[3., 2., 1.], [1., 3., 2.]] {
+        compare(&mut session, &mut reference, 1, &logits);
+    }
 }
 
 #[test]

@@ -2174,7 +2174,7 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
     let offline = check_audio(&waveform_features.data, 16, 8);
     assert_eq!(
         offline[0].shape[1],
-        plan.padded_samples / profile.padding.samples_per_token.get()
+        plan.padded_samples / profile.padding.samples_per_token
     );
     voxtral_realtime_text::assert_waveform_generation(
         root.path(),

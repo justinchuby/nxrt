@@ -284,28 +284,21 @@ impl NativeDecodeSession {
         Ok(logits)
     }
 
-    /// Drive the Verify-slot capture state machine for one fixed-M verify forward
-    /// (assumes the padded bindings are already swapped into `state.bindings`),
-    /// then read the `[1, M, vocab]` logits into `m` host rows. Mirrors
-    /// [`DecodeCudaState::run_one_token`] but on the Verify slot with its own
-    /// `verify_graph_phase` and counters.
-    /// Decide the verify-graph phase after a captured verify graph is retired by
-    /// a host-signature clobber. The first couple of clobbers re-warm (in case
-    /// the churn was a one-off KV-bucket growth that self-stabilizes), but a
-    /// persistent clobber latches to `Unsupported` so the verify runs plain eager
-    /// with no recapture overhead (never worse than the pre-option-c path). With
-    /// the verify-dedicated sibling executor (private interior arena, own `Verify`
-    /// slot), the M=1 decode no longer clobbers this graph, so at steady state
-    /// invalidations should stop and the graph replays every step.
-    pub(super) fn verify_phase_after_invalidation(invalidations: u64) -> DecodeCudaGraphPhase {
+    /// Allow one recapture after a retirement. Repeated churn disables
+    /// capture for this generation, keeping the sibling on eager execution.
+    pub(super) fn verify_phase_after_invalidation(
+        invalidations: u64,
+        next: DecodeCudaGraphPhase,
+    ) -> DecodeCudaGraphPhase {
         const MAX_VERIFY_RECAPTURES: u64 = 2;
         if invalidations >= MAX_VERIFY_RECAPTURES {
             DecodeCudaGraphPhase::Unsupported
         } else {
-            DecodeCudaGraphPhase::NeedsWarmup
+            next
         }
     }
 
+    /// Execute one padded verify forward and read the resulting logits.
     pub(super) fn run_verify_graph_phase(&mut self, m: usize) -> anyhow::Result<Vec<Vec<f32>>> {
         let state = self
             .cuda
@@ -362,44 +355,23 @@ impl NativeDecodeSession {
                     }
                 }
                 DecodeCudaGraphPhase::Ready => {
-                    // The verify runs on a DEDICATED sibling executor with its own
-                    // interior device-buffer arena and its own `Verify` graph slot,
-                    // so the interleaved M=1 base decode / commit re-advance on the
-                    // main executor (Primary slot) can no longer resize the interior
-                    // scratch this M=K graph baked. A replay can still legitimately
-                    // retire the graph (a control-flow branch flip, or a first-time
-                    // KV-bucket growth), so keep the graceful path: count the
-                    // invalidation, run eagerly to still produce this step's logits,
-                    // re-warm once (self-stabilizing), and only latch to
-                    // permanent-eager if churn persists.
-                    match self
-                        .session
-                        .replay_verify_sibling_device_graph(&mut state.bindings[..])
-                    {
-                        Ok(true) => {
-                            state.verify_graph_replays += 1;
-                        }
-                        Ok(false) => {
-                            state.verify_graph_replays += 1;
-                            state.verify_graph_invalidations += 1;
-                            state.verify_graph_phase = Self::verify_phase_after_invalidation(
-                                state.verify_graph_invalidations,
-                            );
-                            self.session.run_verify_sibling_with_device_bindings(
-                                &[],
-                                &mut state.bindings[..],
-                            )?;
-                        }
-                        Err(_) => {
-                            state.verify_graph_invalidations += 1;
-                            state.verify_graph_phase = Self::verify_phase_after_invalidation(
-                                state.verify_graph_invalidations,
-                            );
-                            self.session.run_verify_sibling_with_device_bindings(
-                                &[],
-                                &mut state.bindings[..],
-                            )?;
-                        }
+                    let phase = finish_replay(
+                        self.session
+                            .replay_verify_sibling_device_graph(&mut state.bindings),
+                        || {
+                            self.session
+                                .run_verify_sibling_with_device_bindings(&[], &mut state.bindings)
+                                .map_err(Into::into)
+                        },
+                        &mut state.verify_graph_replays,
+                        &mut state.verify_graph_fallbacks,
+                    )?;
+                    if phase != DecodeCudaGraphPhase::Ready {
+                        state.verify_graph_invalidations += 1;
+                        state.verify_graph_phase = Self::verify_phase_after_invalidation(
+                            state.verify_graph_invalidations,
+                            phase,
+                        );
                     }
                 }
                 DecodeCudaGraphPhase::Unsupported => {
@@ -534,9 +506,13 @@ impl NativeDecodeSession {
                 }
                 for _ in 0..replays {
                     let start = std::time::Instant::now();
-                    let still_valid = self
+                    let outcome = self
                         .session
                         .replay_device_graph(&mut state.bindings[..base])?;
+                    if outcome != DeviceGraphReplayResult::Replayed {
+                        attempt.decline = Some(format!("graph retired during probe: {outcome:?}"));
+                        break;
+                    }
                     // Force stream completion with a D2H read of the logits
                     // binding (the real hot path syncs on the per-step logits
                     // read); this makes the wall the GPU-inclusive replay time.
@@ -544,9 +520,6 @@ impl NativeDecodeSession {
                     attempt
                         .replay_walls_ns
                         .push(start.elapsed().as_nanos() as u64);
-                    if !still_valid {
-                        break;
-                    }
                 }
             }
             DeviceGraphCaptureResult::NotCapturable(report) => {
@@ -824,7 +797,11 @@ impl NativeDecodeSession {
                 }
                 for _ in 0..replays {
                     let start = std::time::Instant::now();
-                    let still_valid = self.session.replay_device_graph(&mut state.bindings[..])?;
+                    let outcome = self.session.replay_device_graph(&mut state.bindings[..])?;
+                    if outcome != DeviceGraphReplayResult::Replayed {
+                        attempt.decline = Some(format!("graph retired during probe: {outcome:?}"));
+                        break;
+                    }
                     // Sync on the padded logits D2H read (the real hot path syncs
                     // on the per-step logits read), making the wall GPU-inclusive.
                     let replay_bytes = state.bindings[logits_index].read_bytes()?;
@@ -834,9 +811,6 @@ impl NativeDecodeSession {
                     attempt
                         .replay_walls_ns
                         .push(start.elapsed().as_nanos() as u64);
-                    if !still_valid {
-                        break;
-                    }
                 }
             }
             Ok(DeviceGraphCaptureResult::NotCapturable(report)) => {
