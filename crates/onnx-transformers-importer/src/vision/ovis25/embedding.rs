@@ -30,6 +30,16 @@ struct PublishedPromptText {
     torch_dtype: Option<String>,
 }
 
+pub(super) struct PublishedPromptGeometry {
+    pub(super) visual_dtype: Option<DataType>,
+    pub(super) text_dtype: Option<DataType>,
+    vocab: usize,
+    width: usize,
+    text_vocab: usize,
+    atoms: [i64; 2],
+    indicators: [(i64, i64); 4],
+}
+
 /// Import prompt assembly for the published Transformers parent. Supply
 /// projected image/video rows in independent batch-major placeholder order,
 /// and an empty tensor for an unused modality.
@@ -43,55 +53,89 @@ pub fn import_ovis25_transformers_visual_prompt_checkpoint(
         "Ovis2.5 visual prompt assembly does not use a text context_limit"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let (vision, declared) = standalone::read_published_vision(&bytes)?;
-    let config: PublishedPrompt = serde_json::from_slice(&bytes)
-        .context("read published Ovis2.5 prompt IDs and text geometry")?;
-    let text = config.text_config;
-    ensure!(
-        text.model_type == "qwen3",
-        "published Ovis2.5 visual prompts require Qwen3 text_config"
-    );
-    let vocab = vision.vocab_size.map_or(65536, NonZeroUsize::get);
-    let reserved = vision
-        .num_visual_indicator_tokens
-        .unwrap_or(tokenizer::RESERVED_INDICATORS)
-        .get();
-    let start = vocab.checked_sub(reserved).filter(|&start| start > 0 && reserved >= 4 && i64::try_from(vocab).is_ok())
-        .context("published Ovis2.5 visual vocabulary must fit Int64 and contain at least four boundary indicators and one soft-token row")?;
-    let atoms = [
-        config.image_token_id.unwrap_or(151655),
-        config.video_token_id.unwrap_or(151656),
-    ];
-    let indicators = [
-        config.image_start_token_id.unwrap_or(151670),
-        config.image_end_token_id.unwrap_or(151671),
-        config.video_start_token_id.unwrap_or(151672),
-        config.video_end_token_id.unwrap_or(151673),
-    ];
-    let indicators = std::array::from_fn::<_, 4, _>(|i| (indicators[i], (start + i) as i64));
+    let geometry = PublishedPromptGeometry::read(&bytes)?;
     let source = open_component_weights(
         directory,
         "vte.",
         &[VISUAL_TABLE, TEXT_TABLE],
         admission.clone(),
     )?;
-    let visual = bind_visual_rows(&source, declared, vocab, text.hidden_size.get())?;
-    let text_dtype =
-        declared_dtype(text.dtype.as_deref(), text.torch_dtype.as_deref())?.or(declared);
-    let mut roles = Roles::in_namespace(&source, "llm.model.", "embed_tokens.weight", text_dtype)?;
+    let mut roles = Roles::in_namespace(
+        &source,
+        "llm.model.",
+        "embed_tokens.weight",
+        geometry.text_dtype,
+    )?;
     let table = roles.take_parameter(
         "embed_tokens.weight",
-        &[text.vocab_size.get(), text.hidden_size.get()],
+        &[geometry.text_vocab, geometry.width],
     )?;
-    let graph =
-        build_projected_visual_prompt(table, &visual, atoms, &indicators, options.graph_limits)
-            .context("build published Ovis2.5 image and video prompt assembly")?;
+    let graph = geometry.build(table, &source, options)?;
     bind_graph(
         "ovis25_transformers_visual_prompt",
         graph,
         &source,
         admission,
     )
+}
+
+impl PublishedPromptGeometry {
+    pub(super) fn read(bytes: &[u8]) -> Result<Self> {
+        let (vision, declared) = standalone::read_published_vision(bytes)?;
+        let config: PublishedPrompt = serde_json::from_slice(bytes)
+            .context("read published Ovis2.5 prompt IDs and text geometry")?;
+        let text = config.text_config;
+        ensure!(
+            text.model_type == "qwen3",
+            "published Ovis2.5 visual prompts require Qwen3 text_config"
+        );
+        let vocab = vision.vocab_size.map_or(65536, NonZeroUsize::get);
+        let reserved = vision
+            .num_visual_indicator_tokens
+            .unwrap_or(tokenizer::RESERVED_INDICATORS)
+            .get();
+        let start = vocab.checked_sub(reserved).filter(|&start| start > 0 && reserved >= 4 && i64::try_from(vocab).is_ok())
+        .context("published Ovis2.5 visual vocabulary must fit Int64 and contain at least four boundary indicators and one soft-token row")?;
+        let atoms = [
+            config.image_token_id.unwrap_or(151655),
+            config.video_token_id.unwrap_or(151656),
+        ];
+        let indicators = [
+            config.image_start_token_id.unwrap_or(151670),
+            config.image_end_token_id.unwrap_or(151671),
+            config.video_start_token_id.unwrap_or(151672),
+            config.video_end_token_id.unwrap_or(151673),
+        ];
+        let indicators = std::array::from_fn::<_, 4, _>(|i| (indicators[i], (start + i) as i64));
+        let text_dtype =
+            declared_dtype(text.dtype.as_deref(), text.torch_dtype.as_deref())?.or(declared);
+        Ok(Self {
+            visual_dtype: declared,
+            text_dtype,
+            vocab,
+            width: text.hidden_size.get(),
+            text_vocab: text.vocab_size.get(),
+            atoms,
+            indicators,
+        })
+    }
+
+    pub(super) fn build(
+        &self,
+        table: Parameter,
+        source: &AdmittedSafeTensors,
+        options: ImportOptions,
+    ) -> Result<Graph> {
+        let visual = bind_visual_rows(source, self.visual_dtype, self.vocab, self.width)?;
+        build_projected_visual_prompt(
+            table,
+            &visual,
+            self.atoms,
+            &self.indicators,
+            options.graph_limits,
+        )
+        .context("build published Ovis2.5 image and video prompt assembly")
+    }
 }
 
 /// Select the input port for the released visual embedding table.
