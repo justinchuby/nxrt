@@ -867,6 +867,9 @@ callback to filter detections, choose writes, and prepare visible results.
 Keep a `FrameBankSlots` map in committed metadata to assign distinct slots
 to retained object/frame pairs. Retire or evict entries only in the candidate
 metadata, and publish the map with the corresponding bank writes.
+For forward-only streaming, `forward_stream_eviction_cutoff(next_frame)`
+identifies ordinary tracked frames that cannot be read again. Keep
+conditioning frames and do not use this cutoff for reverse or seekable video.
 `import_sam3_prompt_checkpoint` also accepts the video parent. Its
 `pooler_output` contains per-token detector features. Use the engine's
 `FramePromptEncoder` to pair them with the matching Boolean keep mask and
