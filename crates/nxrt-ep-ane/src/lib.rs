@@ -63,6 +63,7 @@ pub unsafe extern "C" fn nxrt_get_semantic_state_api(
 pub struct AneExecutionProvider {
     allow_fp16_compute: bool,
     require_cached_model: bool,
+    feedback_funding: Option<nxrt_ep_api::resources::ResourceFunding>,
 }
 
 fn error(message: impl std::fmt::Display) -> EpError {
@@ -116,6 +117,7 @@ impl ExecutionProvider for AneExecutionProvider {
         let settings = Self {
             allow_fp16_compute: flag("allow_fp16_compute")?,
             require_cached_model: flag("require_cached_model")?,
+            feedback_funding: self.feedback_funding.clone(),
         };
         probe()?;
         *self = settings;

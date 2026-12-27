@@ -1,12 +1,16 @@
 //! Explicit feedback on fixed, plan-local IOSurfaces.
 use super::*;
 use ane::{TensorData, TensorSpec};
+use nxrt_ep_api::resources::{ResourceClass, ResourceFunding, ResourceGrant};
+use nxrt_memory_api::DeviceKey;
 use std::sync::Arc;
 
 mod pending;
 pub use pending::PendingAneFeedback;
 
 mod bundle;
+#[cfg(test)]
+pub(crate) mod funding_tests;
 use nxrt_ep_api::state_region::{FeedbackCapacity, FeedbackStorage};
 
 struct Layout {
@@ -14,28 +18,35 @@ struct Layout {
     shapes: Vec<Vec<usize>>,
 }
 
+// A bank can outlive the program. Keep its capacity with the surfaces,
+// and release it last, including when completion or validation fails.
+struct Bank {
+    fields: Vec<TensorData>,
+    _grant: Option<ResourceGrant>,
+}
+
 /// A complete immutable version. Cloning shares a pin. Retaining the last
 /// pin prevents reuse and permits explicit export after plan destruction.
 #[derive(Clone)]
 pub struct AneFeedbackState {
     layout: Arc<Layout>,
-    bank: Arc<[TensorData]>,
+    bank: Arc<Bank>,
 }
 
 impl AneFeedbackState {
     /// Read state into host outputs in the declared link order.
     pub fn read(&self, outputs: &mut [TensorMut]) -> Result<()> {
-        if outputs.len() != self.bank.len() {
+        if outputs.len() != self.bank.fields.len() {
             return Err(error(format!(
                 "provide {} state destinations in link order, got {}",
-                self.bank.len(),
+                self.bank.fields.len(),
                 outputs.len()
             )));
         }
         for (out, shape) in outputs.iter().zip(&self.layout.shapes) {
             validate_output(out, self.layout.dtype, shape)?;
         }
-        for (out, buffer) in outputs.iter_mut().zip(self.bank.iter()) {
+        for (out, buffer) in outputs.iter_mut().zip(&self.bank.fields) {
             read_surface(out, buffer, false)?;
         }
         Ok(())
@@ -131,7 +142,7 @@ impl Budget {
     }
     fn charge(&mut self, spec: &TensorSpec, count: usize) -> Result<()> {
         let bytes = spec
-            .requested_surface_bytes()
+            .surface_page_bytes()
             .checked_mul(count)
             .ok_or_else(|| error("feedback surface size overflow, reduce bank or lane count"))?;
         self.used = self.check(bytes)?;
@@ -153,15 +164,23 @@ impl Budget {
         )
     }
 
-    fn allocate(&mut self, spec: &TensorSpec) -> Result<TensorData> {
-        self.check(spec.requested_surface_bytes())?;
+    fn allocate(&mut self, spec: &TensorSpec, funded: bool) -> Result<TensorData> {
+        let expected = spec.surface_page_bytes();
+        self.check(expected)?;
         let data = spec.allocate().map_err(|e| {
             error(format!(
                 "allocating feedback surface {:?}: {e}",
                 spec.shape()
             ))
         })?;
-        self.used = self.check(data.allocation_size())?;
+        let actual = data.allocation_size();
+        if funded && actual != expected {
+            return Err(error(format!(
+                "feedback IOSurface {:?} returned {actual} bytes for {expected} reserved. Check the OS page layout or use Host feedback",
+                spec.shape()
+            )));
+        }
+        self.used = self.check(actual)?;
         Ok(data)
     }
 }
@@ -177,6 +196,7 @@ struct Lane {
     // no staging allocation. Their bindings come from the pinned base.
     inputs: Vec<Option<TensorData>>,
     outputs: Vec<HostOutput>,
+    _grant: Option<ResourceGrant>,
 }
 
 impl Lane {
@@ -207,7 +227,7 @@ impl Lane {
 pub struct AneFeedback {
     program: ane::Executable,
     layout: Arc<Layout>,
-    banks: Vec<Arc<[TensorData]>>,
+    banks: Vec<Arc<Bank>>,
     feeds: Vec<Feed>,
     inputs: Vec<Port>,
     input_count: usize,
@@ -217,6 +237,35 @@ pub struct AneFeedback {
 }
 
 impl AneExecutionProvider {
+    /// Charge all fixed feedback IOSurfaces to the caller's shared physical
+    /// Host books, in addition to the per-program buffer limit. Applies to
+    /// direct compilation and to in-process fixed bundle selection.
+    pub fn with_feedback_funding(mut self, funding: ResourceFunding) -> Result<Self> {
+        if funding.device() != DeviceKey::HOST {
+            return Err(error(format!(
+                "feedback IOSurfaces require Host funding, got {:?}. Register the shared Host authority",
+                funding.device()
+            )));
+        }
+        self.feedback_funding = Some(funding);
+        Ok(self)
+    }
+
+    fn reserve_feedback(&self, bytes: usize) -> Result<Option<ResourceGrant>> {
+        let Some(funding) = &self.feedback_funding else {
+            return Ok(None);
+        };
+        if bytes == 0 {
+            return Ok(None);
+        }
+        // A failed admission must not wait on pins held by this same caller.
+        let grant = funding.try_reserve(ResourceClass::SessionWorkspace, bytes as u64)?
+            .ok_or_else(|| error(format!(
+                "cannot reserve {bytes} Host bytes for ANE feedback IOSurfaces. Release unused plans or pins, reduce banks or lanes, or retry on Host"
+            )))?;
+        Ok(Some(grant))
+    }
+
     /// Compile a closed static graph with inline constants. Each link is
     /// (graph input index, graph output index). Link order defines the state
     /// tuple. Remaining host ports retain their relative graph order.
@@ -281,8 +330,18 @@ impl AneExecutionProvider {
             }
         }
         for (&port, spec) in outputs.iter().zip(&specs) {
-            requested.charge_output(spec, port, capacity)?;
+            if matches!(port, Port::Host(_)) {
+                requested.charge(spec, lanes)?;
+            }
         }
+        let lane_bytes = requested.used / lanes;
+        let staging_capacity = requested.used;
+        for (&port, spec) in outputs.iter().zip(&specs) {
+            if matches!(port, Port::State(_)) {
+                requested.charge(spec, banks)?;
+            }
+        }
+        let bank_bytes = (requested.used - staging_capacity) / banks;
         let mut state_inputs = vec![None; links.len()];
         for feed in &feeds {
             if let Port::State(slot) = inputs[feed.index]
@@ -299,11 +358,12 @@ impl AneExecutionProvider {
         }
         let mut staging = Vec::new();
         for _ in 0..lanes {
+            let grant = self.reserve_feedback(lane_bytes)?;
             let mut stage_inputs = Vec::new();
             for feed in &feeds {
                 stage_inputs.push(match inputs[feed.index] {
                     Port::State(_) => None,
-                    Port::Host(_) => Some(budget.allocate(&feed.spec)?),
+                    Port::Host(_) => Some(budget.allocate(&feed.spec, grant.is_some())?),
                 });
             }
             let mut host_outputs = Vec::new();
@@ -317,7 +377,7 @@ impl AneExecutionProvider {
                     }
                     Port::State(_) => (),
                     Port::Host(_) => host_outputs.push(HostOutput {
-                        data: budget.allocate(spec)?,
+                        data: budget.allocate(spec, grant.is_some())?,
                         shape: plan.output_shapes[o].clone(),
                         restore_nan,
                     }),
@@ -326,17 +386,19 @@ impl AneExecutionProvider {
             staging.push(Arc::new(Lane {
                 inputs: stage_inputs,
                 outputs: host_outputs,
+                _grant: grant,
             }));
         }
         let staging_bytes = budget.used;
         let mut pool = Vec::new();
         for _ in 0..banks {
+            let grant = self.reserve_feedback(bank_bytes)?;
             let mut bank = Vec::new();
             for (slot, &(i, o)) in links.iter().enumerate() {
                 let spec = state_inputs[slot].ok_or_else(|| {
                     error(format!("feedback input {i} was pruned, bind a live input"))
                 })?;
-                let data = budget.allocate(specs[o])?;
+                let data = budget.allocate(specs[o], grant.is_some())?;
                 spec.validate(&data).map_err(|e| {
                     error(format!(
                         "output {o} cannot feed input {i} directly: {e}. Use host feedback"
@@ -344,7 +406,10 @@ impl AneExecutionProvider {
                 })?;
                 bank.push(data);
             }
-            pool.push(Arc::from(bank));
+            pool.push(Arc::new(Bank {
+                fields: bank,
+                _grant: grant,
+            }));
         }
         Ok(AneFeedback {
             program,
@@ -373,7 +438,7 @@ fn free<T: ?Sized>(pool: &mut [Arc<T>]) -> Option<&Arc<T>> {
         .find_map(|item| Arc::get_mut(item).is_some().then_some(&*item))
 }
 
-fn available(banks: &mut [Arc<[TensorData]>]) -> Result<&Arc<[TensorData]>> {
+fn available(banks: &mut [Arc<Bank>]) -> Result<&Arc<Bank>> {
     free(banks).ok_or_else(|| {
         error("all ANE feedback banks are pinned. Drop an unused version or prepare more banks")
     })
@@ -384,7 +449,7 @@ struct Dispatch<'a> {
     inputs: Vec<&'a TensorData>,
     outputs: Vec<&'a TensorData>,
     lane: &'a Arc<Lane>,
-    bank: &'a Arc<[TensorData]>,
+    bank: &'a Arc<Bank>,
 }
 
 impl AneFeedback {
@@ -406,7 +471,7 @@ impl AneFeedback {
             if let Port::State(i) = self.inputs[feed.index] {
                 let value = &values[i];
                 feed.validate(!value.is_absent(), value.dtype, value.shape)?;
-                feed.write(value, &bank[i])?;
+                feed.write(value, &bank.fields[i])?;
             }
         }
         Ok(AneFeedbackState {
@@ -461,7 +526,7 @@ impl AneFeedback {
         let mut feeds = Vec::with_capacity(self.feeds.len());
         for (feed, staging) in self.feeds.iter().zip(&lane.inputs) {
             feeds.push(match self.inputs[feed.index] {
-                Port::State(slot) => &base.bank[slot],
+                Port::State(slot) => &base.bank.fields[slot],
                 Port::Host(i) => {
                     let v = &inputs[i];
                     feed.validate(!v.is_absent(), v.dtype, v.shape)?;
@@ -476,7 +541,7 @@ impl AneFeedback {
             .iter()
             .map(|port| match *port {
                 Port::Host(i) => &lane.outputs[i].data,
-                Port::State(i) => &bank[i],
+                Port::State(i) => &bank.fields[i],
             })
             .collect::<Vec<_>>();
         Ok(Dispatch {

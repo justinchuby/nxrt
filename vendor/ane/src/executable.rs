@@ -139,8 +139,13 @@ impl Executable {
         results: Option<&[&TensorData]>,
         descriptor: Option<&ExecutionDescriptor<'_>>,
     ) -> Result<Submission, Error> {
+        let mapped = results.is_some();
         let (request, results) = self.request(inputs, results)?;
-        Ok(Submission::new(request.submit(descriptor)?, results))
+        let mut submission = Submission::new(request.submit(descriptor)?, results);
+        if mapped {
+            submission.mapping = Some(request);
+        }
+        Ok(submission)
     }
 
     /// Binds reusable inputs and outputs; submissions lease their surfaces until completion.

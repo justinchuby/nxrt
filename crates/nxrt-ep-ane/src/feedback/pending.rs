@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn failed_fence_refuses_candidate_and_returns_leases() {
-        use super::super::{Layout, free};
+        use super::super::{Bank, Layout, free};
         // Exercise the real completion channel without an ANE or hardware fault.
         let result = Arc::new(Default::default());
         let request = ane::Submission::new(Arc::clone(&result), Box::default());
@@ -122,10 +122,16 @@ mod tests {
             dtype: Float16,
             shapes: vec![],
         });
-        let mut banks: [Arc<[ane::TensorData]>; 2] = std::array::from_fn(|_| Arc::from([]));
+        let mut banks: [Arc<Bank>; 2] = std::array::from_fn(|_| {
+            Arc::new(Bank {
+                fields: vec![],
+                _grant: None,
+            })
+        });
         let mut lanes = [Arc::new(Lane {
             inputs: vec![],
             outputs: vec![],
+            _grant: None,
         })];
         let pending = PendingAneFeedback {
             request: Fence(Some(request)),
@@ -169,16 +175,21 @@ mod tests {
         g.add_input(x);
         g.add_output(y);
         g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
-        let mut plan = AneExecutionProvider::default().compile_feedback(
-            &g,
-            &[(0, 0)],
-            FeedbackCapacity {
-                banks: 2,
-                lanes: 1,
-                max_buffer_bytes: 1 << 20,
-            },
-        )?;
+        let books = super::super::funding_tests::Books::new(nxrt_memory_api::DeviceKey::HOST);
+        let mut plan = AneExecutionProvider::default()
+            .with_feedback_funding(books.funding.clone())?
+            .compile_feedback(
+                &g,
+                &[(0, 0)],
+                FeedbackCapacity {
+                    banks: 2,
+                    lanes: 1,
+                    max_buffer_bytes: 1 << 20,
+                },
+            )?;
         assert_eq!(plan.storage().staging_bytes, 0);
+        let bytes = plan.storage().bank_bytes;
+        books.check(bytes);
         let mut data = [half::f16::ONE; 16];
         data[0] = half::f16::NEG_ONE;
         let seed = [TensorView::new(
@@ -211,12 +222,15 @@ mod tests {
         drop(base);
         let early = pending.wait_timeout(Duration::from_millis(1));
         let held = plan.seed(&seed).err();
+        drop(plan);
+        books.check(bytes);
         release.send(())?;
         assert!(worker.join().unwrap());
         assert!(!early, "shared event did not delay completion");
         assert!(held.unwrap().to_string().contains("pinned"));
         assert!(pending.wait_timeout(Duration::from_secs(5)));
         let state = pending.finish(&mut [])?;
+        books.check(bytes / 2);
         let mut out = [half::f16::NEG_ONE; 16];
         state.read(&mut [TensorMut::new(
             DevicePtrMut(out.as_mut_ptr().cast()),
@@ -227,7 +241,8 @@ mod tests {
         )])?;
         assert_eq!(out[0], half::f16::ZERO);
         assert_eq!(&out[1..], &data[1..]);
-        plan.seed(&seed)?;
+        drop(state);
+        books.check(0);
         Ok(())
     }
 }

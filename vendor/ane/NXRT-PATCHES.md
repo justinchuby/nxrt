@@ -14,7 +14,13 @@ Only the normal compile path may stage and clean up source files or purge
 a stale entry. Preserve the explicit cache miss and load errors on refresh.
 
 Keep the minimum surface request in `TensorSpec::requested_surface_bytes`.
+Use `surface_page_bytes` for page-rounded admission and verify the returned allocation.
 The allocator and NXRT's feedback admission use the same size rule.
+
+Keep the mapped request for caller-supplied results in an executable's
+asynchronous submission through completion. A caller draining it after
+cache eviction or executable destruction can then release surface grants
+without racing deferred request cleanup.
 
 To refresh, copy the upstream crates/ane/src directory, README.md and LICENSE
 from a reviewed revision, reapply the library root changes, reconcile
