@@ -1445,6 +1445,13 @@ The reference processor took the original RGB frames; Native decoded
 the encoded clip with FFmpeg 9.1. This compares video preprocessing,
 not the vision tower or video-conditioned generation.
 
+On the same clip and with both original Ovis2.5-2B shards, Native CPU
+processed each of the eight frames independently, then fed the visual rows
+to the Qwen3 decoder and carried its KV state. With thinking disabled,
+Native matched the 1,696-token prompt and first four greedy continuation
+IDs from Transformers 5.27.1 eager BF16: "The visible pattern is".
+This is one short generation check, not general video or vision-feature parity.
+
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from
 `prepare_inputs` alongside checkpoint-dtype `patch_hidden_states`. It uses
