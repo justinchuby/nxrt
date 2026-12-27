@@ -2759,3 +2759,52 @@ fn complex_extreme_scaling_nan_and_cholesky_regressions() {
     let sub_lu = to_c64_vec(&sub_outs[0]);
     assert!(sub_lu[3].0.is_finite() && (sub_lu[3].0 - f64::MAX * 0.5).abs() <= f64::MAX * 1e-12);
 }
+
+#[test]
+fn lu_noncommuting_pivots_and_invalid_inputs() {
+    use super::decompositions::solve_pivoted;
+    for left in [true, false] {
+        for adjoint in [true, false] {
+            let mut data = [1, 2, 3, 4, 5, 6];
+            let mut steps = Vec::new();
+            solve_pivoted(
+                &[2, 3, 3],
+                &mut data,
+                3,
+                2,
+                left,
+                adjoint,
+                |x, upper, stride| {
+                    assert_eq!(stride, if left { 2 } else { 3 });
+                    steps.push((upper, x.to_vec()));
+                },
+            )
+            .unwrap();
+            let expected = match (left, adjoint) {
+                (true, false) => [3, 4, 5, 6, 1, 2],
+                (true, true) => [5, 6, 1, 2, 3, 4],
+                (false, false) => [3, 1, 2, 6, 4, 5],
+                (false, true) => [2, 3, 1, 5, 6, 4],
+            };
+            assert_eq!(data, expected);
+            let first_upper = left == adjoint;
+            let at_solve = if first_upper {
+                [1, 2, 3, 4, 5, 6]
+            } else {
+                expected
+            };
+            assert_eq!(
+                steps,
+                [
+                    (first_upper, at_solve.to_vec()),
+                    (!first_upper, at_solve.to_vec())
+                ]
+            );
+            let result = solve_pivoted(&[2, 4, 3], &mut data, 3, 2, left, adjoint, |_, _, _| {
+                panic!("invalid pivot reached triangular solve")
+            });
+            assert_eq!(result, Err((1, 4)));
+            assert_eq!(data, expected);
+        }
+    }
+}

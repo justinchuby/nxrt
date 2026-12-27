@@ -10,7 +10,9 @@
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use super::blas::LinalgFloat;
-use super::decompositions::{DecompError, bidiag_svd_qr_solve, tridiag_ql_solve};
+use super::decompositions::{
+    DecompError, bidiag_svd_qr_solve, finish_panel_pivots, solve_pivoted, tridiag_ql_solve,
+};
 
 /// Complex scalar `re + i * im` over `f32` or `f64`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1025,20 +1027,7 @@ pub(crate) fn clu_factor_blocked<T: LinalgFloat>(
         }
 
         if do_pivot {
-            let right_start = j + jb;
-            for col in j..j + jb {
-                let piv = (pivots[col] - 1) as usize;
-                if piv != col {
-                    let (top, bot) = a.split_at_mut(piv * n);
-                    if j > 0 {
-                        top[col * n..col * n + j].swap_with_slice(&mut bot[..j]);
-                    }
-                    if right_start < n {
-                        top[col * n + right_start..(col + 1) * n]
-                            .swap_with_slice(&mut bot[right_start..n]);
-                    }
-                }
-            }
+            finish_panel_pivots(a, pivots, n, j, jb);
         }
 
         let right_cols = n - (j + jb);
@@ -1198,169 +1187,27 @@ pub(crate) fn clu_solve_single<T: LinalgFloat>(
     allow_parallel: bool,
     scratch: &mut ComplexGemmScratch<T>,
 ) -> Result<(), (usize, i32)> {
-    for (idx, &p) in pivots.iter().enumerate() {
-        if p < 1 || (p as usize) > n {
-            return Err((idx, p));
-        }
-    }
-    if n == 0 || rhs == 0 {
-        return Ok(());
-    }
-
-    if left {
-        if !adjoint {
-            for (k, &p) in pivots.iter().enumerate() {
-                let piv = (p - 1) as usize;
-                if piv != k {
-                    let (a_idx, b_idx) = if k < piv { (k, piv) } else { (piv, k) };
-                    let (top, bot) = x.split_at_mut(b_idx * rhs);
-                    top[a_idx * rhs..(a_idx + 1) * rhs].swap_with_slice(&mut bot[..rhs]);
-                }
-            }
-            ctrsm_blocked(
-                true,
-                false,
-                MatOp::NoTrans,
-                true,
-                n,
-                rhs,
-                lu,
-                n,
-                x,
-                rhs,
-                allow_parallel,
-                scratch,
-            );
-            ctrsm_blocked(
-                true,
-                true,
-                MatOp::NoTrans,
-                false,
-                n,
-                rhs,
-                lu,
-                n,
-                x,
-                rhs,
-                allow_parallel,
-                scratch,
-            );
-        } else {
-            // A^H X = B  =>  U^H L^H P X = B
-            ctrsm_blocked(
-                true,
-                true,
-                MatOp::ConjTrans,
-                false,
-                n,
-                rhs,
-                lu,
-                n,
-                x,
-                rhs,
-                allow_parallel,
-                scratch,
-            );
-            ctrsm_blocked(
-                true,
-                false,
-                MatOp::ConjTrans,
-                true,
-                n,
-                rhs,
-                lu,
-                n,
-                x,
-                rhs,
-                allow_parallel,
-                scratch,
-            );
-            for (k, &p) in pivots.iter().enumerate().rev() {
-                let piv = (p - 1) as usize;
-                if piv != k {
-                    let (a_idx, b_idx) = if k < piv { (k, piv) } else { (piv, k) };
-                    let (top, bot) = x.split_at_mut(b_idx * rhs);
-                    top[a_idx * rhs..(a_idx + 1) * rhs].swap_with_slice(&mut bot[..rhs]);
-                }
-            }
-        }
-    } else if !adjoint {
-        ctrsm_blocked(
-            false,
-            true,
-            MatOp::NoTrans,
-            false,
-            n,
-            rhs,
-            lu,
-            n,
-            x,
-            n,
-            allow_parallel,
-            scratch,
-        );
-        ctrsm_blocked(
-            false,
-            false,
-            MatOp::NoTrans,
-            true,
-            n,
-            rhs,
-            lu,
-            n,
-            x,
-            n,
-            allow_parallel,
-            scratch,
-        );
-        for row in x.chunks_exact_mut(n) {
-            for (k, &p) in pivots.iter().enumerate().rev() {
-                let piv = (p - 1) as usize;
-                if piv != k {
-                    row.swap(k, piv);
-                }
-            }
-        }
+    let op = if adjoint {
+        MatOp::ConjTrans
     } else {
-        // X A^H = B  =>  X U^H L^H P = B
-        for row in x.chunks_exact_mut(n) {
-            for (k, &p) in pivots.iter().enumerate() {
-                let piv = (p - 1) as usize;
-                if piv != k {
-                    row.swap(k, piv);
-                }
-            }
-        }
+        MatOp::NoTrans
+    };
+    solve_pivoted(pivots, x, n, rhs, left, adjoint, |x, upper, stride| {
         ctrsm_blocked(
-            false,
-            false,
-            MatOp::ConjTrans,
-            true,
+            left,
+            upper,
+            op,
+            !upper,
             n,
             rhs,
             lu,
             n,
             x,
-            n,
+            stride,
             allow_parallel,
             scratch,
         );
-        ctrsm_blocked(
-            false,
-            true,
-            MatOp::ConjTrans,
-            false,
-            n,
-            rhs,
-            lu,
-            n,
-            x,
-            n,
-            allow_parallel,
-            scratch,
-        );
-    }
-    Ok(())
+    })
 }
 
 /// Blocked right-looking complex Hermitian Cholesky (`CPOTRF` / `ZPOTRF`).

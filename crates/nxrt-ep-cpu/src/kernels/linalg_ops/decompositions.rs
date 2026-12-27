@@ -21,6 +21,89 @@ pub(crate) enum DecompError {
     },
 }
 
+/// Complete the panel's 1-based row permutations outside the columns that
+/// have already been swapped during factorization.
+#[inline]
+pub(super) fn finish_panel_pivots<T>(a: &mut [T], pivots: &[i32], n: usize, j: usize, jb: usize) {
+    let right_start = j + jb;
+    for col in j..j + jb {
+        let piv = (pivots[col] - 1) as usize;
+        if piv != col {
+            let (top, bot) = a.split_at_mut(piv * n);
+            if j > 0 {
+                top[col * n..col * n + j].swap_with_slice(&mut bot[..j]);
+            }
+            if right_start < n {
+                top[col * n + right_start..(col + 1) * n].swap_with_slice(&mut bot[right_start..n]);
+            }
+        }
+    }
+}
+
+/// Given P A = L U, a left solve applies P before L and U. Switching
+/// sides or taking the adjoint reverses that order, switching both restores it.
+/// Only the triangular solve differs between real and complex coefficients.
+#[inline]
+pub(super) fn solve_pivoted<T>(
+    pivots: &[i32],
+    x: &mut [T],
+    n: usize,
+    rhs: usize,
+    left: bool,
+    adjoint: bool,
+    mut solve: impl FnMut(&mut [T], bool, usize),
+) -> Result<(), (usize, i32)> {
+    for (idx, &p) in pivots.iter().enumerate() {
+        if p < 1 || (p as usize) > n {
+            return Err((idx, p));
+        }
+    }
+    if n == 0 || rhs == 0 {
+        return Ok(());
+    }
+    let forward = left != adjoint;
+    let stride = if left { rhs } else { n };
+    if !forward {
+        solve(x, true, stride);
+        solve(x, false, stride);
+    }
+    let swaps = pivots.iter().enumerate();
+    if left {
+        let mut swap = |(k, &p): (usize, &i32)| {
+            let piv = (p - 1) as usize;
+            if piv != k {
+                let (a_idx, b_idx) = (k.min(piv), k.max(piv));
+                let (top, bot) = x.split_at_mut(b_idx * rhs);
+                top[a_idx * rhs..(a_idx + 1) * rhs].swap_with_slice(&mut bot[..rhs]);
+            }
+        };
+        if forward {
+            swaps.for_each(&mut swap);
+        } else {
+            swaps.rev().for_each(swap);
+        }
+    } else {
+        for row in x.chunks_exact_mut(n) {
+            let swap = |(k, &p): (usize, &i32)| {
+                let piv = (p - 1) as usize;
+                if k != piv {
+                    row.swap(k, piv);
+                }
+            };
+            if forward {
+                swaps.clone().for_each(swap);
+            } else {
+                swaps.clone().rev().for_each(swap);
+            }
+        }
+    }
+    if forward {
+        solve(x, false, stride);
+        solve(x, true, stride);
+    }
+    Ok(())
+}
+
 /// Blocked right-looking LU factorization with optional partial pivoting (`GETRF`).
 ///
 /// Overwrites `a` (`m × n`, row-major) in place with `L` (unit lower trapezoidal)
@@ -111,20 +194,7 @@ pub(crate) fn lu_factor_blocked<T: LinalgFloat>(
 
         // 2. Apply panel row swaps to left columns [0..j] and right columns [j+jb..n].
         if do_pivot {
-            let right_start = j + jb;
-            for col in j..j + jb {
-                let piv = (pivots[col] - 1) as usize;
-                if piv != col {
-                    let (top, bot) = a.split_at_mut(piv * n);
-                    if j > 0 {
-                        top[col * n..col * n + j].swap_with_slice(&mut bot[..j]);
-                    }
-                    if right_start < n {
-                        top[col * n + right_start..(col + 1) * n]
-                            .swap_with_slice(&mut bot[right_start..n]);
-                    }
-                }
-            }
+            finish_panel_pivots(a, pivots, n, j, jb);
         }
 
         // 3. Solve upper panel U12: L11 @ U12 = A12, then update A22 -= L21 @ U12.
@@ -269,171 +339,22 @@ pub(crate) fn lu_solve_single<T: LinalgFloat>(
     allow_parallel: bool,
     scratch: &mut GemmScratch<T>,
 ) -> Result<(), (usize, i32)> {
-    for (idx, &p) in pivots.iter().enumerate() {
-        if p < 1 || (p as usize) > n {
-            return Err((idx, p));
-        }
-    }
-    if n == 0 || rhs == 0 {
-        return Ok(());
-    }
-
-    if left {
-        if !adjoint {
-            // A X = B  =>  L U X = P B
-            for (k, &p) in pivots.iter().enumerate() {
-                let piv = (p - 1) as usize;
-                if piv != k {
-                    let (a_idx, b_idx) = if k < piv { (k, piv) } else { (piv, k) };
-                    let (top, bot) = x.split_at_mut(b_idx * rhs);
-                    top[a_idx * rhs..(a_idx + 1) * rhs].swap_with_slice(&mut bot[..rhs]);
-                }
-            }
-            trsm_blocked(
-                true,
-                false,
-                false,
-                true,
-                n,
-                rhs,
-                lu,
-                n,
-                x,
-                rhs,
-                allow_parallel,
-                scratch,
-            );
-            trsm_blocked(
-                true,
-                true,
-                false,
-                false,
-                n,
-                rhs,
-                lu,
-                n,
-                x,
-                rhs,
-                allow_parallel,
-                scratch,
-            );
-        } else {
-            // A^T X = B  =>  U^T L^T P X = B
-            trsm_blocked(
-                true,
-                true,
-                true,
-                false,
-                n,
-                rhs,
-                lu,
-                n,
-                x,
-                rhs,
-                allow_parallel,
-                scratch,
-            );
-            trsm_blocked(
-                true,
-                false,
-                true,
-                true,
-                n,
-                rhs,
-                lu,
-                n,
-                x,
-                rhs,
-                allow_parallel,
-                scratch,
-            );
-            for (k, &p) in pivots.iter().enumerate().rev() {
-                let piv = (p - 1) as usize;
-                if piv != k {
-                    let (a_idx, b_idx) = if k < piv { (k, piv) } else { (piv, k) };
-                    let (top, bot) = x.split_at_mut(b_idx * rhs);
-                    top[a_idx * rhs..(a_idx + 1) * rhs].swap_with_slice(&mut bot[..rhs]);
-                }
-            }
-        }
-    } else if !adjoint {
-        // X A = B  =>  X P^T L U = B
+    solve_pivoted(pivots, x, n, rhs, left, adjoint, |x, upper, stride| {
         trsm_blocked(
-            false,
-            true,
-            false,
-            false,
+            left,
+            upper,
+            adjoint,
+            !upper,
             n,
             rhs,
             lu,
             n,
             x,
-            n,
+            stride,
             allow_parallel,
             scratch,
         );
-        trsm_blocked(
-            false,
-            false,
-            false,
-            true,
-            n,
-            rhs,
-            lu,
-            n,
-            x,
-            n,
-            allow_parallel,
-            scratch,
-        );
-        for row in x.chunks_exact_mut(n) {
-            for (k, &p) in pivots.iter().enumerate().rev() {
-                let piv = (p - 1) as usize;
-                if piv != k {
-                    row.swap(k, piv);
-                }
-            }
-        }
-    } else {
-        // X A^T = B  =>  X U^T L^T P = B
-        for row in x.chunks_exact_mut(n) {
-            for (k, &p) in pivots.iter().enumerate() {
-                let piv = (p - 1) as usize;
-                if piv != k {
-                    row.swap(k, piv);
-                }
-            }
-        }
-        trsm_blocked(
-            false,
-            false,
-            true,
-            true,
-            n,
-            rhs,
-            lu,
-            n,
-            x,
-            n,
-            allow_parallel,
-            scratch,
-        );
-        trsm_blocked(
-            false,
-            true,
-            true,
-            false,
-            n,
-            rhs,
-            lu,
-            n,
-            x,
-            n,
-            allow_parallel,
-            scratch,
-        );
-    }
-    Ok(())
+    })
 }
 
 /// Blocked right-looking Cholesky factorization (`POTRF`).
