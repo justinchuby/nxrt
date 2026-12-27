@@ -492,6 +492,53 @@ impl DeviceValidationRegistration {
         self.owner
     }
 
+    /// Terminal retirement by the provider that registered this slot.
+    /// A failed unregister can leave a live recipient on a device stream.
+    /// Keep the exact slot and the provider that owns its code together.
+    pub fn retire(self, provider: &Arc<dyn ExecutionProvider>) -> Result<()> {
+        self.retire_with(
+            provider,
+            ExecutionProvider::unregister_device_validation_owner,
+        )
+    }
+
+    /// For provider-internal registrations owned by a runtime directly.
+    /// A successful callback certifies that no outstanding generation still
+    /// needs this slot. Call only at final teardown, after any retry policy.
+    pub fn retire_with<C: ?Sized + 'static>(
+        mut self,
+        context: &Arc<C>,
+        unregister: impl FnOnce(&C, &mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let owner = self.owner.get();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            unregister(context, &mut self)
+        }));
+        let source = match outcome {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => error,
+            Err(payload) => {
+                let reason = if let Some(text) = payload.downcast_ref::<String>() {
+                    text.as_str()
+                } else if let Some(text) = payload.downcast_ref::<&str>() {
+                    *text
+                } else {
+                    // An unknown payload can itself panic on drop.
+                    let _poisoned_payload = std::mem::ManuallyDrop::new(payload);
+                    "non-string panic payload"
+                };
+                EpError::KernelFailed(format!("provider panicked during unregister: {reason}"))
+            }
+        };
+        // There is no longer a caller that can retry retirement. Neither
+        // the registration destructor nor provider teardown is safe here.
+        let _quarantined = std::mem::ManuallyDrop::new((self, Arc::clone(context)));
+        Err(EpError::Backend {
+            operation: "unregister device validation owner",
+            source: Box::new(ValidationRetirementError { owner, source }),
+        })
+    }
+
     /// Borrow provider-specific registration state.
     #[doc(hidden)]
     pub fn state<T: Any>(&self) -> Option<&T> {
@@ -503,6 +550,16 @@ impl DeviceValidationRegistration {
     pub fn state_mut<T: Any>(&mut self) -> Option<&mut T> {
         self.state.downcast_mut()
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "validation owner {owner} and its provider context are quarantined until process exit, restart the provider process before retrying: {source}"
+)]
+struct ValidationRetirementError {
+    owner: u64,
+    #[source]
+    source: EpError,
 }
 
 impl std::fmt::Debug for DeviceValidationRegistration {
@@ -3873,6 +3930,44 @@ fn is_control_flow_or_sequence(node: &Node) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_retirement_keeps_only_the_unresolved_slot_and_context() {
+        let context = Arc::new(());
+        let retired = Arc::new(());
+        let pending = Arc::new(());
+        let registration = |slot: &Arc<()>| {
+            DeviceValidationRegistration::new(DeviceValidationOwner::new(), Arc::clone(slot))
+        };
+        registration(&retired)
+            .retire_with(&context, |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(Arc::strong_count(&context), 1);
+        assert_eq!(Arc::strong_count(&retired), 1);
+
+        let slot = registration(&pending);
+        let id = slot.owner().get();
+        let error = slot
+            .retire_with(&context, |_, _| Err(EpError::NotInitialized))
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("validation owner {id} ")),
+            "{message}"
+        );
+        assert!(
+            message.contains("quarantined until process exit"),
+            "{message}"
+        );
+        let cause = std::error::Error::source(&error).unwrap().source().unwrap();
+        assert!(matches!(
+            cause.downcast_ref::<EpError>(),
+            Some(EpError::NotInitialized)
+        ));
+        assert_eq!(Arc::strong_count(&pending), 2);
+        assert_eq!(Arc::strong_count(&context), 2);
+        assert_eq!(Arc::strong_count(&retired), 1);
+    }
 
     #[test]
     fn source_region_checks_members_and_ports_without_reordering_them() {
