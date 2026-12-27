@@ -568,9 +568,10 @@ length, commit cursor, or another reader's alignment.
 
 Probe `KvReaderOptions::external_lengths` for every reader. Direct FP32
 rows consume `KvRowMask::ValidLength` as one borrowed INT64 per lane and
-expose the checked `KvQueryRow::valid_keys` to the kernel. The compiled
-replica currently rebases all readers from the same physical end and
-declines this additional requirement before allocating bindings.
+expose the checked `KvQueryRow::valid_keys` to the kernel. Compiled replicas
+share projected pages across readers and rebase each distinct length
+control to the first projected page. See the
+[replica tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs).
 
 An EP may consume a row or a chunk from a closed append and its readers
 without exporting the history. An extra tensor user of K or V requires
@@ -3858,17 +3859,28 @@ separate from the synchronous Rust EP row callback.
 The contract covers one FP32 layer, a fixed total query count and
 independent output readers. Use `stage` for one position per lineage or
 `stage_chunks` for different counts. Each reader owns its window, scale
-and softcap. Each flattened query sees the prefix ending at that token,
-so a right bound cannot exclude any additional keys.
+and softcap. Each flattened query sees the prefix ending at that token
+unless its reader has an explicit shorter valid length. Publication always
+uses the write cut, independently of the chosen read lengths.
 
 For each lane, intersect each reader's earliest query window with its logical
-chunk, if any. Round the earliest start across readers down to a page
-boundary. The replica projects pages from there through the last key. A
-single global reader keeps the entire prefix in scope. Explicit holes
-cannot shorten the projection. The source sequence remains intact.
+chunk, if any. Round the earliest nonempty start down to a page boundary.
+Project a contiguous span to the greatest valid end. Gaps between distant
+windows and explicit mask holes remain in this span. An all-empty lane
+needs no pages. Table-only reads have no write slots. Public update views
+still validate and return their slot mappings.
 
-Single-query readers share ONNX `nonpad_kv_seqlen`, one INT64 per lane
-relative to the first projected page. A different left window changes
+Each distinct ONNX `nonpad_kv_seqlen` input uses one INT64 per lane,
+relative to the first projected page. A reader of the physical end uses
+the full observed extent. Equal values at run time do not prove identical
+sources. For example, with 16-row pages and visible ends 0 and 35, a
+two-query group with left distance 1 needs only slots 32 through 34.
+The local lengths are 0 and 3. Exchanging the ends reuses the page but
+changes the two contexts. Independent ends use the original mask strides
+and one common score binding when the operand is shared. The graph applies
+each window and valid length separately.
+
+A different left window changes
 an Attention attribute without creating a mask. When all readers use
 the same page-aligned chunk size, the table itself enforces the chunk
 boundary. Otherwise the chunk reader stages Boolean visibility over the
@@ -3900,8 +3912,9 @@ The graph determines the budget. A singleton head axis uses one row per
 query. An explicit per-head or symbolic axis reserves all query heads.
 For a symbolic axis each token can supply either one row or one per head.
 For new persistent bindings, `blocks_per_sequence` and `blocks` are upper
-bounds. Cap the former at the widest reader's worst-case page count and
-the latter at the total table entries. This bounds the pools, table,
+bounds. A common end lets the widest reader bound the page count.
+With independent ends, retain the caller's table width because two narrow
+windows can be far apart. In both cases cap pool size at the total table entries. This bounds the pools, table,
 explicit mask bindings and any dense fallback. A preallocated tensor
 replica keeps its original shapes. If a query exceeds the available
 width, staging fails before any fork. Use `InvocationSession` for
@@ -3914,7 +3927,7 @@ batches, and one batch may run several readers serially.
 |Input|When it changes|Shape on the private graph|
 |---|---|---|
 |Unmasked linear bias without a left bound|Once per reader|FP32 `[1,H,1,C]`|
-|Valid lengths|Once per batch|INT64 `[B]`|
+|Valid lengths|Once per distinct source per batch, refreshed on serial reuse across different sources|INT64 `[B]`|
 |Proven single key repeated by Expand|Once per distinct mask binding|Boolean or FP32 `[B,H,R,1]`|
 |Other explicit mask, local or masked linear bias, coordinate rule|Once per distinct staged row in a joint graph, or per serial execution unless shared across the batch|Boolean or FP32 `[B,H,R,C]`|
 
@@ -3923,11 +3936,12 @@ batches, and one batch may run several readers serially.
 mask axis reserves U rows even if a particular invocation supplies one.
 Coordinate and chunk membership predicates depend on the query.
 `H` is one only when both slopes and visibility allow sharing. An
-unbounded linear reader forces the projection to start at key zero.
+unbounded linear reader with a common end forces the projection to start at key zero.
 Its bias therefore depends only on the immutable slopes and column
 index. Persistent bindings upload it once after admission, retrying
 initialization if the first upload fails. A local reader of that same
-edge can use the ramp with its own window. Distinct linear terms retain
+edge can use the ramp with its own window. With independent ends, stage
+the ramp at the absolute keys of the current projection. Distinct linear terms retain
 separate biases even if their shapes match.
 
 For a local linear rule, apply the slope to the original key index.
@@ -3947,7 +3961,7 @@ is fixed before compiling a session or allocating persistent bindings.
 Inspect `runs_per_batch()` for synchronous session runs. An EP can still
 split a session run into several device submissions.
 
-* Identical Q, score edge and read options need one context computation.
+* Identical Q, score edge, length source and read options need one context computation.
   Return an independent result for each original output.
 * With different Q inputs and otherwise identical reads, pack queries
   within each KV group. Any score input must broadcast over the head axis.

@@ -5,15 +5,253 @@ use nxrt_ir::state::{KvAttentionOptions, KvVisibility, NativeKvInput};
 const EDGE: usize = 32 * 1024;
 
 #[test]
-fn replica_declines_independent_reader_lengths_before_allocating_bindings() -> anyhow::Result<()> {
-    let (store, _) = setup()?;
+fn staged_append_keeps_the_write_cut_independent_of_reader_lengths() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    let pin = append(&cpu, &head, 1.)?;
     let g = fixture_with_length()?;
     let region = KvRowRegion::probe(&g, fixture_binding(&g, 16)).unwrap();
-    let err = store
-        .compile_bound_rows(LAYOUT, region, InferenceSession::builder(), 1, false)
-        .err()
-        .expect("independent valid lengths");
-    assert!(format!("{err:#}").contains("nonpad_kv_seqlen"), "{err:#}");
+    let mut reader =
+        store.compile_bound_rows(LAYOUT, region, InferenceSession::builder(), 4096, false)?;
+    let raw = [0i64, 1].map(i64::to_le_bytes);
+    let masks = raw
+        .each_ref()
+        .map(|n| [("valid", KvRowMask::ValidLength(n))]);
+    let rows = [
+        ("q", &[0.; 4][..]),
+        ("q2", &[0.; 4]),
+        ("k", &[1., 1.]),
+        ("v", &[4., -4.]),
+    ];
+    let feeds = masks.each_ref().map(|m| KvRowInputs {
+        rows: &rows,
+        masks: m,
+    });
+    let (mut pending, _) = reader.stage_chunks([(reserve(&head), feeds)])?;
+    assert_eq!(&head.version()?, pin.version());
+    let chunk = pending.pop().unwrap();
+    let both = |x: f32| vec![x, -x, x, -x];
+    assert_eq!(
+        chunk.contexts(),
+        &[vec![both(0.), both(2.5)], vec![both(1.), both(3.)]]
+    );
+    let next = chunk.publish_prefix(2.try_into()?)?;
+    assert_eq!(next.get().rows(), 3);
+    assert_eq!(pin.get().rows(), 1);
+    Ok(())
+}
+
+// Both readers use identical Q, scores and windows. Only the provenance of
+// nonpad_kv_seqlen distinguishes a repeat from two independent computations.
+fn prefixes(shared: bool) -> KvRowRegion {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let mut input = |name, dtype, shape| {
+        let id = g.create_named_value(name, dtype, shape);
+        g.add_input(id);
+        id
+    };
+    let [k, v] = ["k", "v"].map(|name| input(name, DataType::Float32, static_shape([1, 1, 48, 2])));
+    let q = input("q", DataType::Float32, static_shape([1, 2, 2, 2]));
+    let keep = input("keep", DataType::Bool, static_shape([48]));
+    let a = input("a", DataType::Int64, static_shape([1]));
+    let b = if shared {
+        a
+    } else {
+        input("b", DataType::Int64, static_shape([1]))
+    };
+    for (name, n) in [("first", a), ("second", b)] {
+        let out = g.create_named_value(name, DataType::Float32, static_shape([1, 2, 2, 2]));
+        let mut read = Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v), Some(keep), None, None, Some(n)],
+            vec![out],
+        );
+        read.attributes
+            .insert("is_causal".into(), Attribute::Int(1));
+        read.attributes
+            .insert("left_window_size".into(), Attribute::Int(1));
+        g.insert_node(read);
+        g.add_output(out);
+    }
+    let graph = nxrt_ir::state::RecognizedKvGraph::new(
+        g,
+        &[nxrt_ir::state::KvBinding {
+            past: [k, v],
+            present: None,
+            capacity: 48.try_into().unwrap(),
+        }],
+    )
+    .unwrap();
+    let mut partition = graph.partition_kv_rows().expect("bounded paired readers");
+    assert_eq!(partition.regions.len(), 1);
+    partition.regions.pop().unwrap().0
+}
+
+#[test]
+fn independent_prefixes_rebase_shared_pages_masks_and_serial_inputs() -> anyhow::Result<()> {
+    check_prefixes(None)
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement"]
+fn metal_independent_prefixes_rebase_shared_pages_masks_and_serial_inputs() -> anyhow::Result<()> {
+    check_prefixes(Some(metal()?))
+}
+
+fn check_prefixes(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=48 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = head.pin()?;
+    let layout = ReplicaLayout {
+        batch: 1,
+        queries: 2,
+        blocks: 3,
+        blocks_per_sequence: 3,
+    };
+    let rows = [("q", &[0.; 8][..])];
+    let mut keep = [1; 48];
+    keep[33] = 0;
+    // One program fits 768 bytes of pages, 12 of table, Q and context,
+    // one broadcast key mask and one INT64. A joint run adds 40 bytes.
+    for (budget, shared) in [
+        (None, false),
+        (Some(900), false),
+        (Some(940), false),
+        (Some(900), true),
+    ] {
+        let region = prefixes(shared);
+        let builder = match &plugin {
+            Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+            None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+        };
+        let mut reader = if let Some(limit) = budget {
+            store.compile_bound_rows(layout, region, builder, limit, false)?
+        } else {
+            store
+                .host_replica(layout, &HostTensorAllocator::standalone())?
+                .compile_rows(region, builder)?
+        };
+        let serial = budget == Some(900) && !shared;
+        assert_eq!(reader.runs_per_batch(), if serial { 2 } else { 1 });
+        for [a, b] in [
+            [0i64, 0],
+            [0, 35],
+            [2, 47],
+            [47, 2],
+            [35, 35],
+            [17, 18],
+            [1, 0],
+        ] {
+            let b = if shared { a } else { b };
+            let raw = [a, b].map(i64::to_le_bytes);
+            let masks = [
+                ("keep", KvRowMask::padding(&keep)),
+                ("a", KvRowMask::ValidLength(&raw[0])),
+                ("b", KvRowMask::ValidLength(&raw[1])),
+            ];
+            let feeds = KvRowInputs {
+                rows: &rows,
+                masks: &masks[..if shared { 2 } else { 3 }],
+            };
+            let (out, writes) = reader.read(&[(pin.get(), feeds)])?;
+            if a == 0 && b == 0 {
+                assert_eq!((writes.pages, writes.kv_bytes), (0, 0));
+            }
+            if a == 0 && b == 35 {
+                assert_eq!((writes.pages, writes.kv_bytes), (1, 3 * 4 * 4));
+            }
+            assert_eq!(out[0].len(), 2);
+            for (values, n) in out[0].iter().zip([a, b]) {
+                let mut expected = Vec::new();
+                for end in [n - 1, n] {
+                    let live = ((end - 2).max(0)..end)
+                        .filter(|&i| keep[i as usize] == 1)
+                        .map(|i| (i + 1) as f32)
+                        .collect::<Vec<_>>();
+                    let x = live.iter().sum::<f32>() / live.len().max(1) as f32;
+                    expected.extend([x, -x]);
+                }
+                assert_eq!(
+                    values,
+                    &expected.repeat(2),
+                    "lengths {a}/{b}, budget {budget:?}"
+                );
+            }
+        }
+        if budget.is_some() {
+            let stats = reader
+                .binding_transfers()
+                .collect::<std::collections::HashMap<_, _>>();
+            // All seven rebindings, including equal values, keep both
+            // controls live unless they have the same graph source.
+            let uploads = stats
+                .iter()
+                .filter(|(name, _)| name.starts_with("lengths"))
+                .map(|(_, stats)| stats.host_upload_bytes)
+                .sum::<u64>();
+            assert_eq!(uploads, 7 * 8 * if shared { 1 } else { 2 });
+            assert_eq!(
+                stats["mask"].host_upload_bytes,
+                7 * if shared { 32 } else { 48 }
+            );
+            assert_eq!(stats.contains_key("lengths1"), !serial && !shared);
+            assert!(!stats.contains_key("mask1"));
+            assert!(!stats.contains_key("q1"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn distant_prefixes_exceeding_table_width_preserve_the_previous_binding() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=48 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = head.pin()?;
+    let mut reader = store.compile_bound_rows(
+        ReplicaLayout {
+            blocks: 1,
+            blocks_per_sequence: 1,
+            batch: 1,
+            queries: 2,
+        },
+        prefixes(false),
+        InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+        4096,
+        false,
+    )?;
+    let mut read = |n: i64| {
+        let masks = [
+            ("keep", KvRowMask::padding(&[1; 48])),
+            ("a", KvRowMask::ValidLength(&n.to_le_bytes())),
+            ("b", KvRowMask::ValidLength(&35i64.to_le_bytes())),
+        ];
+        reader.read(&[(
+            pin.get(),
+            KvRowInputs {
+                rows: &[("q", &[0.; 8])],
+                masks: &masks,
+            },
+        )])
+    };
+    let (first, writes) = read(36)?;
+    assert_eq!(writes.pages, 1);
+    let error = read(2).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("blocks_per_sequence"),
+        "{error:#}"
+    );
+    let (again, writes) = read(36)?;
+    assert_eq!(again, first);
+    assert_eq!(writes.kv_bytes, 0);
+    assert_eq!(&head.version()?, pin.version());
     Ok(())
 }
 

@@ -121,7 +121,8 @@ pub(super) fn plan_readers(
     // A batch of independent queries with the same score rule can use
     // Attention's existing grouped head axis. Every operand other than
     // Q must be independent of the reader, including the logical window.
-    if common_score && identical(region.reader_options()) {
+    let common_end = identical(region.reader_length_sources());
+    if common_score && common_end && identical(region.reader_options()) {
         if identical(region.reader_queries()) {
             return build(&[first], Schedule::Repeat);
         }
@@ -160,10 +161,10 @@ pub(super) fn plan_readers(
         }
     }
     if policies.len() > 1 && policies.iter().all(|p| *p == first) {
-        // Equal compiled policies can hide distinct left windows folded
-        // into the same score edge. Stage the widest mask once and use
-        // the projected length to align each narrower ONNX window.
-        if common_score && matches!(first.score, ScorePort::Rows(..)) {
+        // Identical kernels can still require separate length bindings
+        // or different windows over one mask. Prefer a joint call when
+        // the common operand can stay live and the outputs fit.
+        if common_score && (!common_end || matches!(first.score, ScorePort::Rows(..))) {
             Policy::share_scores(region, &mut policies);
             if policies.iter().any(Policy::needs_lengths) {
                 return combine(&policies, Schedule::Joint);

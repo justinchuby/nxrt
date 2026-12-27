@@ -108,7 +108,7 @@ impl BoundPools {
         );
         let loan = store.read()?;
         let cache = loan.cache();
-        let plan = index_plan(store, cache, layout, inputs)?;
+        let plan = index_plan(store, cache, layout, inputs, super::Indices::Table)?;
         let placement = Placement::build(cache, &plan, layout, self.resident.as_deref())?;
         // A ranged write may fail after changing memory. Trust no cached bytes
         // again until a complete refresh (including all padding) succeeds.

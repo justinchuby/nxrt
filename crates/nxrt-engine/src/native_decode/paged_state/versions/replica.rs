@@ -247,7 +247,7 @@ impl PagedReplica {
         let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
         let loan = store.read()?;
         let cache = loan.cache();
-        let plan = index_plan(&store, cache, layout, inputs)?;
+        let plan = index_plan(&store, cache, layout, inputs, indices)?;
         let placement = Placement::build(cache, &plan, layout, self.resident.as_deref())?;
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
@@ -293,6 +293,7 @@ fn index_plan(
     cache: &PagedKvCache,
     layout: ReplicaLayout,
     inputs: &[ReplicaInput<'_>],
+    indices: Indices,
 ) -> Result<PagedIndexPlan> {
     ensure!(
         inputs.len() == layout.batch,
@@ -322,7 +323,12 @@ fn index_plan(
         requests.push((
             PagedRequest {
                 seq: history.sequence,
-                query_len,
+                // A read-only table has no write slots. In particular a
+                // query can observe an empty prefix of a nonempty bank.
+                query_len: match indices {
+                    Indices::Table => 0,
+                    Indices::Full => query_len,
+                },
             },
             input.start..input.end,
         ));
@@ -412,6 +418,7 @@ fn pack(
     Ok(offset)
 }
 
+#[derive(Clone, Copy)]
 enum Indices {
     Full,
     Table,
