@@ -423,10 +423,27 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             Ok((conditioning, tracked))
         }
     }
-    let mut bank = FrameBankRuntime::new(
+    const SEED_BYTES: usize = BANK_CAPACITY * (4 * 4 * (2 + 4) + 8 * 4);
+    let error = FrameBankRuntime::new_zeroed(
         native(reader.graph.clone(), reader.weights.clone()),
         native(writer.graph.clone(), writer.weights.clone()),
-        seed_fields(),
+        NonZeroUsize::MIN,
+        NonZeroUsize::new(SEED_BYTES - 1).unwrap(),
+        (),
+    )
+    .err()
+    .expect("one byte below the combined seed must fail");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("seed needs {SEED_BYTES} bytes")),
+        "{error:#}"
+    );
+    let mut bank = FrameBankRuntime::new_zeroed(
+        native(reader.graph.clone(), reader.weights.clone()),
+        native(writer.graph.clone(), writer.weights.clone()),
+        NonZeroUsize::MIN,
+        NonZeroUsize::new(SEED_BYTES).unwrap(),
         History {
             policy: Sam3VideoFrameState::default(),
             slots: FrameBankSlots::new(NonZeroUsize::new(BANK_CAPACITY).unwrap()),
