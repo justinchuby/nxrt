@@ -169,3 +169,16 @@ sine gains over a quarter turn, preserving unit variance for independent
 inputs. Read `image` as [frames,3,height,width] at an application-selected
 frame rate. This is an image model animation technique. It adds no temporal
 attention, optical flow or container encoding.
+
+## Dance Diffusion music and sound
+
+Call `inspect_dance_diffusion(root, limits)` on a local
+`DanceDiffusionPipeline` with a Fourier-conditioned `UNet1DModel` and
+analytic `IPNDMScheduler`. Use the resulting inventory's `sample_rate()`,
+`sample_size()` and `channels()` for the audio contract. Call
+`import_pipeline(steps, weight_limits, graph_limits, admission)` to assemble
+the Native workflow. It takes standard normal FP32 `noise` and returns
+clipped FP32 `audio` in [-1, 1], both [1,channels,samples]. Each invocation
+starts fresh. The model generates an unconditional clip at the checkpoint
+length. There is no text encoder. Use original FP32 SafeTensors weights.
+PyTorch pickle files, custom betas and variable-length cropping are unsupported.

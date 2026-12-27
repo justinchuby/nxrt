@@ -211,7 +211,7 @@ impl Index {
 }
 
 impl Component {
-    fn read(dir: PathBuf, role: Role, class: String, limits: Limits) -> Result<Self> {
+    pub(super) fn read(dir: PathBuf, role: Role, class: String, limits: Limits) -> Result<Self> {
         use Role::*;
         ensure!(
             fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()),

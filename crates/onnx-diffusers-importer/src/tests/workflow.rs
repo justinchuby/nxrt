@@ -351,6 +351,7 @@ fn package_with_trace(
     model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
     estimate: Option<&str>,
 ) -> Result<Engine> {
+    let audio = !model.components().any(|(n, _)| n == "clip");
     let flow = model.components().any(|(name, _)| name == "transformer");
     let xl = model.components().any(|(name, _)| name == "clip2");
     let variant = path.join("portable");
@@ -379,6 +380,9 @@ fn package_with_trace(
         if flow { "t5" } else { "clip2" },
         "text_encoder_2/model.safetensors",
     ))) {
+        if audio && name != "unet" {
+            continue;
+        }
         let source = path.join(file).canonicalize()?;
         let target = format!("{name}.safetensors");
         fs::hard_link(&source, variant.join(&target))?;
@@ -422,21 +426,13 @@ fn package_with_trace(
         variant.join("assembly.json"),
         serde_json::to_vec(&metadata)?,
     )?;
-    if model.assets().is_empty() {
-        write(
-            &variant,
-            "tokenizer.json",
-            json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}}),
-        );
-    } else {
-        for (name, bytes) in model.assets() {
-            fs::write(variant.join(name), &bytes[..])?;
-        }
+    for (name, bytes) in model.assets() {
+        fs::write(variant.join(name), &bytes[..])?;
     }
     write(
         path,
         "manifest.json",
-        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":"clip.onnx","inference_metadata":"assembly.json"}}}}}}}),
+        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":if audio {"unet.onnx"} else {"clip.onnx"},"inference_metadata":"assembly.json"}}}}}}}),
     );
     open_engine(path)
 }
@@ -870,6 +866,53 @@ fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Res
                 .zip(expected)
                 .all(|(a, b)| (a - b).abs() < 2e-5)
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn native_audio_replays_five_ipndm_steps() -> Result<()> {
+    let root = dance::snapshot();
+    let d = inspect_dance_diffusion(root.path(), Limits::default())?;
+    let build = |n| {
+        d.import_pipeline(
+            n,
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    assert!(build(0).is_err());
+    let mut engine = package(root.path(), build(5)?)?;
+    let expected: [f32; 64] = [
+        -0.2900089, -0.2532775, -0.2653009, -0.2541113, -0.2444577, -0.2315181, -0.2198541,
+        -0.2088699, -0.197704, -0.1862045, -0.1737744, -0.1601023, -0.1449939, -0.1303826,
+        -0.1162659, -0.1026631, -0.0894044, -0.0759349, -0.0606845, -0.3289861, -0.3129963,
+        -0.2973874, -0.2834379, -0.2735646, -0.265846, -0.2558921, -0.2444687, -0.2323073,
+        -0.2103796, -0.200536, -0.1641448, -0.1630615, 0.4764406, 0.4754743, 0.4669063, 0.4800615,
+        0.4974857, 0.5173064, 0.2842455, 0.3031565, 0.3206611, 0.3366355, 0.3512523, 0.3653551,
+        0.3787746, 0.3919736, 0.4049319, 0.4161087, 0.42667, 0.4368865, 0.4464781, 0.4754699,
+        0.4845614, 0.4941395, 0.5058293, 0.5187612, 0.5323201, 0.2938209, 0.3076264, 0.3213396,
+        0.3309398, 0.3220196, 0.2637693, 0.2054281,
+    ];
+    for _ in 0..2 {
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "noise",
+            Tensor::from_slice_f32(&dance::signal(64), &[1, 2, 32])?,
+        );
+        let actual = engine
+            .run_pipeline_outputs(request)?
+            .aggregate("audio")
+            .unwrap()
+            .to_vec_f32()?;
+        assert_eq!(actual.len(), expected.len());
+        for (i, (x, y)) in actual.iter().zip(expected).enumerate() {
+            assert!((x - y).abs() < 2e-5, "audio sample {i}: {x} vs {y}");
+        }
     }
     Ok(())
 }

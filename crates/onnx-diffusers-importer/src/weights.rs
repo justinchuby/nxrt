@@ -45,6 +45,16 @@ impl Inventory {
                 self.pipeline
             )
         })?;
+        component.inspect_weights(role, variant, limits)
+    }
+}
+impl Component {
+    pub(super) fn inspect_weights(
+        &self,
+        role: Role,
+        variant: Option<&str>,
+        limits: WeightLimits,
+    ) -> Result<InspectedSafeTensors> {
         let stem = match role {
             Role::Autoencoder | Role::Denoiser => "diffusion_pytorch_model",
             Role::TextEncoder | Role::SecondTextEncoder | Role::SafetyChecker => "model",
@@ -52,7 +62,7 @@ impl Inventory {
                 bail!("{role:?} has no learned SafeTensors weights; read its configuration instead")
             }
         };
-        let root = component
+        let root = self
             .config_path
             .parent()
             .context("missing component directory; inspect a local snapshot")?;

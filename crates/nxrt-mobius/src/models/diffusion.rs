@@ -268,3 +268,4 @@ pub use unet::{ConditionalUnet, ConditionedLayer, ResolutionStage};
 
 mod decoder;
 pub use decoder::{DecoderStage, LatentDecoder};
+pub mod waveform;
