@@ -1491,6 +1491,32 @@ fn foreign_binding_executor_drop_and_reset_cannot_consume_owned_validation() {
 }
 
 #[test]
+fn refused_executor_unregister_keeps_only_the_pending_owner_alive() {
+    let ep = Arc::new(DeferredValidationEp::new());
+    let provider = Arc::downgrade(&ep);
+    let (mut executor, bindings) = deferred_validation_bound_fixture_for_provider(Arc::clone(&ep));
+    // Hold an unresolved generation in the EP even though the executor
+    // has no submission receipt to consume during cleanup.
+    let token = ep
+        .begin_device_validation(executor.validation_registration.as_ref().unwrap())
+        .unwrap();
+    let err = executor.release_owned_resources().unwrap_err();
+    assert!(err.to_string().contains("still pending"), "{err}");
+    drop(executor);
+    drop(bindings);
+    {
+        let state = ep.validation_state.lock().unwrap();
+        assert_eq!(state.owners.len(), 1);
+        assert_eq!(state.active, Some(token));
+    }
+    drop(ep);
+    assert!(
+        provider.upgrade().is_some(),
+        "an unresolved registration still requires the provider"
+    );
+}
+
+#[test]
 fn completed_binding_receipt_survives_more_than_64_later_owner_submissions() {
     const LATER_SUBMISSIONS: usize = 96;
 
