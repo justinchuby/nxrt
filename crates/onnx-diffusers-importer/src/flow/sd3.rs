@@ -1,10 +1,7 @@
 //! SD3 and SD3.5 joint transformer bindings.
 use super::*;
 use multimodal::{CaptionStream, MultimodalBlock, MultimodalFlow};
-use nxrt_mobius::{
-    models::diffusion::patch::{PatchGrid, PatchPositions},
-    nn::{Activation, Mlp},
-};
+use nxrt_mobius::nn::{Activation, Mlp};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,12 +54,7 @@ pub fn import_sd3(
     let p = c.patch_size;
     let side = c.pos_embed_max_size;
     let out = c.out_channels.unwrap_or(c.in_channels);
-    let FlowGeometry {
-        batch,
-        text_tokens,
-        rows,
-        columns,
-    } = geometry;
+    let text_tokens = geometry.text_tokens;
     ensure!(
         c.caption_projection_dim == d
             && [
@@ -75,18 +67,7 @@ pub fn import_sd3(
             .all(|x| (1..=262144).contains(&x)),
         "invalid SD3 caption, pool or channel width"
     );
-    ensure!(
-        (1..=64).contains(&p)
-            && c.sample_size >= p
-            && (1..=65536).contains(&side)
-            && rows > 0
-            && columns > 0
-            && rows <= side
-            && columns <= side
-            && batch > 0
-            && text_tokens > 0,
-        "expected complete SD3 patches within the stored position grid"
-    );
+    ensure!(c.sample_size >= p, "invalid SD3 sample size");
     ensure!(
         (1..=256).contains(&c.num_layers) && c.dual_attention_layers.len() <= c.num_layers,
         "invalid SD3 depth or secondary attention count"
@@ -125,7 +106,7 @@ pub fn import_sd3(
             let caption = if i + 1 == c.num_layers {
                 CaptionStream::Final {
                     modulation: linear(&format!("{n}.norm1_context.linear"), d, 2 * d)?,
-                    attention: stream("attn", true)?,
+                    attention: Box::new(stream("attn", true)?),
                 }
             } else {
                 CaptionStream::Update(Box::new(b.dual_stream(
@@ -159,19 +140,14 @@ pub fn import_sd3(
         })
         .collect::<Result<Vec<_>>>()?;
     let graph = MultimodalFlow {
-        grid: PatchGrid {
-            batch,
-            channels: c.in_channels,
-            extent: [rows * p, columns * p],
-            patch: p,
-            width: d,
-            positions: PatchPositions::Cropped {
-                side,
-                bank: b.parameter("pos_embed.pos_embed".into(), &[1, side * side, d])?,
-            },
-            kernel: b.parameter("pos_embed.proj.weight".into(), &[d, c.in_channels, p, p])?,
-            bias: b.parameter("pos_embed.proj.bias".into(), &[d])?,
-        },
+        grid: b.cropped_grid(
+            geometry,
+            c.in_channels,
+            p,
+            d,
+            side,
+            PatchStorage::Convolution,
+        )?,
         heads: c.num_attention_heads,
         text_tokens,
         context: linear("context_embedder", c.joint_attention_dim, d)?,

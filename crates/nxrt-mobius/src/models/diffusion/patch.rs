@@ -57,6 +57,7 @@ pub enum PatchPositions {
     Cropped {
         side: usize,
         bank: Parameter,
+        origin: [usize; 2],
     },
     Spatial {
         interpolation: f32,
@@ -106,6 +107,15 @@ impl PatchGrid {
         let count = rows * columns;
         let d = self.width;
         let kernel = read_parameter(op, &self.kernel, F)?;
+        // A flattened [out, channel * patch_h * patch_w] projection
+        // already has OIHW order. Reshape the weight instead of transposing
+        // and materializing every input patch.
+        let kernel = if self.kernel.binding().logical_shape.len() == 2 {
+            let p = self.patch as i64;
+            op.reshape_to(&kernel, &[d as i64, self.channels as i64, p, p])?
+        } else {
+            kernel
+        };
         let bias = read_parameter(op, &self.bias, F)?;
         let y = op.onnx(
             "Conv",
@@ -114,13 +124,18 @@ impl PatchGrid {
         )?;
         let y = op.reshape_to(&y, &[0, d as i64, count as i64])?;
         let y = op.transpose(&y, &[0, 2, 1])?;
-        if let PatchPositions::Cropped { side, bank } = &self.positions {
+        if let PatchPositions::Cropped { side, bank, origin } = &self.positions {
             let side = *side;
-            if rows > side || columns > side || side > i64::MAX as usize {
+            let [top, left] = *origin;
+            if rows > side
+                || columns > side
+                || top > side - rows
+                || left > side - columns
+                || side > i64::MAX as usize
+            {
                 return Err(invalid("patch grid exceeds the position table"));
             }
-            let top = (side - rows) / 2;
-            let left = (side - columns) / 2;
+
             // Crop the original storage before widening to the compute type.
             let pos = read_parameter(op, bank, bank.binding().storage_dtype)?;
             let pos = op.reshape_to(&pos, &[1, side as i64, side as i64, d as i64])?;

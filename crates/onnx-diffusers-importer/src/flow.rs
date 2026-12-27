@@ -382,7 +382,7 @@ impl<C: SourceProfile> Bindings<'_, C> {
             key: projection("k")?,
             value: projection("v")?,
             norms: match eps {
-                Some(e) => Some([norm("q", e)?, norm("k", e)?]),
+                Some(e) => Some(HeadNorm::Rms([norm("q", e)?, norm("k", e)?])),
                 None => None,
             },
         })
@@ -390,3 +390,64 @@ impl<C: SourceProfile> Bindings<'_, C> {
 }
 
 pub mod sd3;
+
+pub mod aura;
+
+use nxrt_mobius::models::diffusion::patch::{PatchGrid, PatchPositions};
+enum PatchStorage {
+    Convolution,
+    Flattened,
+}
+impl<C: SourceProfile> Bindings<'_, C> {
+    fn cropped_grid(
+        &self,
+        g: FlowGeometry,
+        channels: usize,
+        p: usize,
+        d: usize,
+        side: usize,
+        storage: PatchStorage,
+    ) -> Result<PatchGrid> {
+        let FlowGeometry {
+            batch,
+            text_tokens,
+            rows,
+            columns,
+        } = g;
+        ensure!(
+            (1..=64).contains(&p)
+                && (1..=65536).contains(&side)
+                && rows > 0
+                && columns > 0
+                && rows <= side
+                && columns <= side
+                && batch > 0
+                && text_tokens > 0,
+            "expected complete patches within the stored position grid"
+        );
+        let (shape, origin) = match storage {
+            PatchStorage::Convolution => (
+                vec![d, channels, p, p],
+                [(side - rows) / 2, (side - columns) / 2],
+            ),
+            PatchStorage::Flattened => (
+                vec![d, channels * p * p],
+                [side / 2 - rows / 2, side / 2 - columns / 2],
+            ),
+        };
+        Ok(PatchGrid {
+            batch,
+            channels,
+            extent: [rows * p, columns * p],
+            patch: p,
+            width: d,
+            positions: PatchPositions::Cropped {
+                side,
+                origin,
+                bank: self.parameter("pos_embed.pos_embed".into(), &[1, side * side, d])?,
+            },
+            kernel: self.parameter("pos_embed.proj.weight".into(), &shape)?,
+            bias: self.parameter("pos_embed.proj.bias".into(), &[d])?,
+        })
+    }
+}
