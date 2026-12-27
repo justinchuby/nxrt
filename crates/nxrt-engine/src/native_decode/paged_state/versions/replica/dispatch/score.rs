@@ -100,6 +100,17 @@ fn leading_keys(v: KvVisibility, rows: usize) -> Option<usize> {
     rows.checked_add(right)
 }
 
+// With a common trailing frontier every nonempty window reaches
+// that frontier. Its union with other trailing windows has no gap.
+pub(super) fn shared_frontier(region: &KvRowRegion) -> bool {
+    // ReplicaLayout::query_width admits only one new key and one query
+    // per append lane. AfterPast therefore ends at the live tail here.
+    identical(region.reader_length_sources())
+        && region
+            .reader_options()
+            .all(|r| r.alignment != KvAlignment::Start)
+}
+
 /// Bound new allocations by the widest possible reader. A window can
 /// straddle two pages even when its token count fits in a single page.
 /// An aligned chunk starts on a page, so no extra leading page is needed.
@@ -112,44 +123,39 @@ pub(super) fn bounded_layout(
     // Independent prefixes can put two sliding windows many pages apart.
     // Chunk membership always uses the physical history, so the union
     // still fits the widest chunk span even with different valid ends.
-    // ReplicaLayout::query_width admits only one new key and one query
-    // per append lane. AfterPast therefore ends at the live tail here.
-    let common_end = identical(region.reader_length_sources())
-        && region
-            .reader_options()
-            .all(|r| r.alignment != KvAlignment::Start);
+    let common_end = shared_frontier(region);
     let common_start = region
         .reader_options()
         .all(|r| r.alignment == KvAlignment::Start);
-    let width = region
-        .reader_options()
-        .zip(region.reader_widths(widest))
-        .map(|(rule, rows)| {
-            let preceding = rows.get() - 1;
-            let mut width = layout.blocks_per_sequence;
-            // Start-aligned readers only need the first U + right keys.
-            // A sibling with a different origin can span the entire bank.
-            if common_start && let Some(end) = leading_keys(rule.attention.visibility, rows.get()) {
-                width = width.min(end.div_ceil(page));
-            }
-            if common_end
-                && let Some(left) = rule
-                    .attention
-                    .visibility
-                    .left
-                    .and_then(|n| usize::try_from(n).ok())
-            {
-                width = width.min(1 + left.saturating_add(preceding).div_ceil(page));
-            }
-            if let Some(size) = chunk_size(rule.score) {
-                width = width.min(chunk_pages(page, size, rows));
-            }
-            width
-        })
-        .max()
-        .unwrap_or(layout.blocks_per_sequence);
-    layout.blocks_per_sequence = width;
-    layout.blocks = layout.blocks.min(layout.batch * width);
+    // Table columns retain logical distances for standard Attention.
+    // Physical storage only needs the union, bounded by the sum of the
+    // individual page counts even when the two ends are far apart.
+    let mut columns = 0;
+    let mut resident = 0usize;
+    for (rule, rows) in region.reader_options().zip(region.reader_widths(widest)) {
+        let mut span = layout.blocks_per_sequence;
+        if let Some(size) = chunk_size(rule.score) {
+            span = span.min(chunk_pages(page, size, rows));
+        }
+        let visibility = rule.attention.visibility;
+        let window = if rule.alignment == KvAlignment::Start {
+            leading_keys(visibility, rows.get()).map(|end| end.div_ceil(page))
+        } else {
+            visibility
+                .left
+                .and_then(|left| usize::try_from(left).ok())
+                .map(|left| 1 + left.saturating_add(rows.get() - 1).div_ceil(page))
+        };
+        let pages = span.min(window.unwrap_or(span));
+        resident = resident.saturating_add(pages);
+        columns = columns.max(if common_start || common_end {
+            pages
+        } else {
+            span
+        });
+    }
+    layout.blocks_per_sequence = columns;
+    layout.blocks = layout.blocks.min(layout.batch * columns.min(resident));
     layout
 }
 
