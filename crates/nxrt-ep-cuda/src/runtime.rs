@@ -1410,7 +1410,7 @@ pub struct CudaRuntime {
     /// When set, the public [`CudaRuntime::synchronize`] becomes a no-op so the
     /// redundant trailing per-op eager device syncs (issued by kernels on the
     /// `!capturing` branch) are elided and launches pipeline on the in-order EP
-    /// stream. Host-visible reads (`dtoh`/`dtod`) call the private
+    /// stream. Synchronous copies (`dtoh`/`dtod`) call the private
     /// [`CudaRuntime::force_synchronize`] and are therefore unaffected. On by
     /// default (eager decode is made consistent with the captured path, which
     /// already elides these); disable via `NXRT_DEFER_EAGER_SYNC=0`.
@@ -3588,8 +3588,8 @@ impl CudaRuntime {
     /// path); this becomes a no-op unless `NXRT_DEFER_EAGER_SYNC=0`
     /// restores the old always-sync behavior. The trailing per-op eager syncs
     /// are redundant because (a) kernel→kernel ordering is guaranteed by the
-    /// single in-order EP stream and (b) every host-visible read (`dtoh`/`dtod`)
-    /// issues its own [`force_synchronize`] before the synchronous copy. Eliding
+    /// single in-order EP stream and (b) synchronous copies (`dtoh`/`dtod`)
+    /// issue their own [`force_synchronize`] before returning. Eliding
     /// these lets eager decode pipeline launches the way a captured graph does.
     pub fn synchronize(&self) -> Result<()> {
         if self.defer_eager_sync.load(Ordering::Relaxed) {
@@ -3598,9 +3598,8 @@ impl CudaRuntime {
         self.force_synchronize()
     }
 
-    /// Unconditional stream drain. Used by host-visible reads (`dtoh`/`dtod`)
-    /// that must observe fully-produced bytes regardless of the eager-sync
-    /// deferral flag.
+    /// Unconditional stream drain for completion boundaries regardless of
+    /// the eager-sync deferral flag.
     fn force_synchronize(&self) -> Result<()> {
         self.forced_synchronizations.fetch_add(1, Ordering::Relaxed);
         self.stream
@@ -4046,24 +4045,29 @@ impl CudaRuntime {
         Ok(())
     }
 
-    /// Copy `bytes` device → device (D2D).
+    /// Copy `bytes` device → device (D2D), completing before return.
+    ///
+    /// CUDA's default-stream cuMemcpyDtoD can return before the device
+    /// finishes the copy. Queue on the producer's compute stream and wait
+    /// for that stream *after* submission. This orders prior writes and
+    /// permits immediate reuse of either endpoint on success.
+    /// See <https://docs.nvidia.com/cuda/cuda-driver-api/api-sync-behavior.html>.
     ///
     /// # Safety
     /// Both pointers are live allocations of at least `bytes` bytes.
     pub unsafe fn dtod(&self, src: CUdeviceptr, dst: CUdeviceptr, bytes: usize) -> Result<()> {
         self.bind()?;
-        // Kernels enqueue their writes on the EP's dedicated non-default stream,
-        // but `cuMemcpyDtoD` issues on the legacy default stream. On a
-        // non-blocking compute stream the two are not implicitly ordered, so the
-        // copy can race a producer kernel that is still writing `src` (or a
-        // consumer that already queued a read of `dst`). Drain the EP stream
-        // first so the synchronous copy always sees fully-produced bytes. This
-        // mirrors `dtoh`, which synchronizes for the same reason.
         let _section = capture_gate::synchronizing_section();
+        if self.is_capturing()? {
+            return Err(EpError::KernelFailed(
+                "cuda_ep: synchronous D2D copy is illegal during CUDA graph capture. Copy before capture or use dtod_async with an explicit fence".into(),
+            ));
+        }
+        // SAFETY: the caller guarantees live endpoints. Drain even after a
+        // submission error, which may report an earlier asynchronous failure.
+        let submitted = unsafe { self.enqueue_dtod(src, dst, bytes) };
         self.force_synchronize()?;
-        // SAFETY: bound context; both endpoints cover `bytes` per the contract.
-        unsafe { cudarc::driver::result::memcpy_dtod_sync(dst, src, bytes) }
-            .map_err(|e| driver_err("cuMemcpyDtoD", e))
+        submitted
     }
 
     /// Enqueue a device → device copy on the EP stream.
@@ -4078,6 +4082,12 @@ impl CudaRuntime {
         bytes: usize,
     ) -> Result<()> {
         self.bind()?;
+        // SAFETY: the caller owns both endpoints through stream completion.
+        unsafe { self.enqueue_dtod(src, dst, bytes) }
+    }
+
+    // SAFETY: the context is bound and both endpoints stay live through completion.
+    unsafe fn enqueue_dtod(&self, src: CUdeviceptr, dst: CUdeviceptr, bytes: usize) -> Result<()> {
         // SAFETY: bound context; both endpoints cover `bytes` and the runtime
         // owns the stream on which the copy is ordered.
         unsafe {
@@ -5339,13 +5349,8 @@ extern "C" __global__ void add_seven(float* out, unsigned long long n) {
         assert_eq!(fresh, cached, "cached PTX must not change the result");
     }
 
-    // Regression guard for the DeepSeek-V2-Lite garbage-decode race: kernels run
-    // on the EP's non-default stream, but `cuMemcpyDtoD` issues on the legacy
-    // default stream, which is NOT implicitly ordered against a non-blocking
-    // compute stream. `dtod` must therefore drain the EP stream before copying,
-    // so it never reads bytes a producer kernel is still writing. Without the
-    // synchronize this test observes the pre-launch poison values; with it the
-    // copy always sees the fully-produced sentinel.
+    // The producer, copy and completion check must be ordered even with
+    // eager synchronization disabled. A later dtoh would hide a missing wait.
     #[test]
     fn dtod_waits_for_pending_stream_writes() {
         const MODULE: &str = "runtime_dtod_race_test";
@@ -5392,7 +5397,15 @@ extern "C" __global__ void slow_fill(float* out, unsigned long long n, long long
                     .launch(LaunchConfig::for_num_elems(n as u32))
                     .unwrap();
             }
+            runtime.set_defer_eager_sync(true);
+            let before = runtime.forced_synchronization_count();
             unsafe { runtime.dtod(src, dst, bytes) }.unwrap();
+            assert_eq!(runtime.forced_synchronization_count(), before + 1);
+            // SAFETY: this test owns the bound runtime and its live stream.
+            assert_eq!(
+                unsafe { cudarc::driver::sys::cuStreamQuery(runtime.stream_ptr()) },
+                cudarc::driver::sys::CUresult::CUDA_SUCCESS
+            );
 
             let mut out = vec![0.0f32; n];
             let out_bytes =
@@ -6091,6 +6104,8 @@ mod stream_capture_observation_tests {
         for registered in [false, true] {
             let runtime = CudaRuntime::new(0).expect("CUDA device required with gpu-tests");
             let allocation = runtime.alloc_raw(4).unwrap();
+            let source = runtime.alloc_raw(4).unwrap();
+            unsafe { runtime.htod(&[8; 4], source) }.unwrap();
             unsafe { runtime.htod(&[1, 2, 3, 4], allocation) }.unwrap();
             if registered {
                 runtime.begin_graph_capture(&[]).unwrap();
@@ -6106,6 +6121,11 @@ mod stream_capture_observation_tests {
                 CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE
             );
             assert!(runtime.is_capturing().unwrap());
+            let error = unsafe { runtime.dtod(source, allocation, 4) }.unwrap_err();
+            assert!(
+                error.to_string().contains("synchronous D2D copy"),
+                "{error}"
+            );
             let message = unsafe { runtime.htod(&[9; 4], allocation) }
                 .unwrap_err()
                 .to_string();
@@ -6141,6 +6161,10 @@ mod stream_capture_observation_tests {
             unsafe { runtime.htod(&[9; 4], allocation) }.unwrap();
             unsafe { runtime.dtoh(&mut observed, allocation) }.unwrap();
             assert_eq!(observed, [9; 4], "H2D must recover after capture ends");
+            unsafe { runtime.dtod(source, allocation, 4) }.unwrap();
+            unsafe { runtime.dtoh(&mut observed, allocation) }.unwrap();
+            assert_eq!(observed, [8; 4]);
+            unsafe { runtime.free_raw(source) }.unwrap();
             unsafe { runtime.free_raw(allocation) }.unwrap();
         }
     }
