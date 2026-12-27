@@ -551,3 +551,19 @@ timesteps, projected captions, interleaved rotary embeddings, ungated
 attention and no prompt modulation. It excludes keyframe markers, modality
 isolation, perturbation and self-attention masks. The caller handles latent
 packing, scheduling and codecs.
+
+### Sana WM video prediction
+
+Use `SanaWorld { batch, extent, text_tokens }.import(...)` for
+`SanaWMTransformer3DModel`. Set `extent` to latent frames, height and
+width. Supply `sample` and `chunk_plucker` in NCTHW on the same grid,
+`timestep` [batch, frames], `encoder_hidden_states` [batch, text tokens,
+caption channels] and a binary `encoder_attention_mask`. The graph truncates
+timesteps to integers before embedding them. Package with `into_transformer()`
+to read one NCTHW `noise_pred`.
+
+This profile combines bidirectional gated delta layers and periodic softmax
+layers with Wan rotary phases, key-only temporal filters and post-attention
+Plücker projections. All frames must be valid. It uses precomputed Plücker
+features without the separate raw-camera ray transform branch. The two
+scans are unrolled at import time, so graph size grows with clip length.

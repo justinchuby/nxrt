@@ -51,6 +51,7 @@ pub mod linear;
 pub mod packed;
 mod rotary;
 pub mod video;
+pub mod world;
 use rotary::VolumeRotation;
 
 #[derive(Clone)]
