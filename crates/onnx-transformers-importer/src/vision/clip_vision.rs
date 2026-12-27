@@ -101,6 +101,34 @@ struct PairedConfig {
     _name_or_path: Option<IgnoredAny>,
 }
 
+/// Bind a projected CLIPVisionModel nested under `vision_model` in a
+/// composite checkpoint. The caller validates the outer model identity,
+/// projection width and every explicitly listed sibling tensor. No new
+/// files are opened and all parameter names retain their original prefix.
+pub fn bind_nested_clip_vision(
+    config: &serde_json::Value,
+    dtype: DataType,
+    projected_width: usize,
+    source: &AdmittedSafeTensors,
+    siblings: &[&str],
+) -> Result<PooledVisionTower> {
+    ensure!(
+        projected_width > 0
+            && siblings.iter().all(|key| !key.starts_with("vision_model.")
+                && *key != "visual_projection.weight"
+                && source.tensor_bytes(key).is_some()),
+        "expected a positive projection width and existing non-vision sibling parameters"
+    );
+    let config: VisionConfig =
+        serde_json::from_value(config.clone()).context("read nested CLIP vision configuration")?;
+    let profile = TowerProfile {
+        geometry: geometry(config, Some(dtype), "nested CLIP vision")?,
+        projected_width: Some(projected_width),
+        paired: false,
+    };
+    profile.bind_at(source, "vision_model.vision_model.", siblings)
+}
+
 pub(crate) struct TowerProfile {
     geometry: Geometry,
     projected_width: Option<usize>,
@@ -194,6 +222,15 @@ impl TowerProfile {
                 "CLIP vision must contain one original vision namespace; projected checkpoints require vision_model. keys"
             ),
         };
+        self.bind_at(source, prefix, &[])
+    }
+
+    fn bind_at(
+        &self,
+        source: &AdmittedSafeTensors,
+        prefix: &str,
+        siblings: &[&str],
+    ) -> Result<PooledVisionTower> {
         let g = &self.geometry;
         let (mut definition, mut roles) = backbone(g, source, prefix)?;
         let scale = roles.take_parameter(&format!("{prefix}{CLS_NORM}.weight"), &[g.hidden])?;
@@ -208,10 +245,11 @@ impl TowerProfile {
             })
             .transpose()?;
         if let Some(extra) = roles.source.keys().find(|key| {
-            !self.paired
-                || !(key.starts_with("text_model.")
-                    || **key == "text_projection.weight"
-                    || **key == "logit_scale")
+            !siblings.contains(key)
+                && (!self.paired
+                    || !(key.starts_with("text_model.")
+                        || **key == "text_projection.weight"
+                        || **key == "logit_scale"))
         }) {
             anyhow::bail!(
                 "unexpected CLIP vision tensor {extra:?}; restore the original vision tower layout"
@@ -303,6 +341,13 @@ struct VisionConfig {
     _name_or_path: Option<IgnoredAny>,
     #[serde(rename = "transformers_version")]
     _transformers_version: Option<IgnoredAny>,
+    // Legacy serialization includes generation and training metadata even on vision towers.
+    #[serde(rename = "tf_legacy_loss")]
+    _tf_legacy_loss: Option<bool>,
+    #[serde(rename = "typical_p")]
+    _typical_p: Option<f32>,
+    #[serde(rename = "exponential_decay_length_penalty")]
+    _exponential_decay_length_penalty: Option<IgnoredAny>,
     #[serde(flatten)]
     metadata: BTreeMap<String, IgnoredAny>,
 }
