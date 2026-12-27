@@ -1245,6 +1245,8 @@ impl FixedDeviceSequence {
 }
 
 impl RefillTarget<'_> {
+    const ACTION: &'static str = "fixed Device input refill";
+
     fn write(self, bytes: &[u8]) -> Result<()> {
         self.upload(|transfers, alignment| {
             HostStaging::refill(transfers.staging.take(), bytes, alignment)
@@ -1255,25 +1257,67 @@ impl RefillTarget<'_> {
         self,
         prepare: impl FnOnce(&SyncTransfers, usize) -> Result<HostStaging>,
     ) -> Result<()> {
+        let runtime = Arc::clone(&self.sequence.stream.stream.runtime);
+        let boundary = runtime.device.as_ref().expect("Device stream");
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+        let transfers = &self.sequence.stream.transfers;
+        let transfer = transfers.take_upload(&runtime, Self::ACTION)?;
+        let source = HostOrtValue {
+            tensor: self.destination.tensor.clone(),
+            storage: HostOrtValueStorage::Staging(prepare(transfers, self.alignment)?),
+        };
+        self.submit(reservation, transfer, source)
+    }
+
+    fn try_copy_local(
+        self,
+        source: &PluginDeviceStream,
+        tensor: &PluginDeviceTensor,
+    ) -> Result<bool> {
+        let stream = &self.sequence.stream;
+        if !stream.shares_runtime_with(source) {
+            source.ensure_not_quarantined()?;
+            stream.ensure_not_quarantined()?;
+            return Ok(false);
+        }
+        let runtime = Arc::clone(&stream.stream.runtime);
+        let boundary = runtime.device.as_ref().expect("Device stream");
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+        let Some(transfer) = stream.transfers.take_local(&runtime, Self::ACTION)? else {
+            return Ok(false);
+        };
+        // Retain an independent reader through completion or quarantine.
+        let value = HostOrtValue {
+            tensor: tensor.0.tensor.clone(),
+            storage: HostOrtValueStorage::Resident(source.source_buffer(tensor)?.clone()),
+        };
+        self.submit(reservation, transfer, value)?;
+        Ok(true)
+    }
+
+    fn submit(
+        self,
+        reservation: DispatchReservation<'_>,
+        transfer: Transfer,
+        source: HostOrtValue,
+    ) -> Result<()> {
         let Self {
             sequence,
             index,
             mut destination,
-            alignment,
+            ..
         } = self;
-        let runtime = &sequence.stream.stream.runtime;
-        let boundary = runtime.device.as_ref().expect("Device stream");
-        let reservation =
-            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
-        let action = "fixed Device input refill";
         let transfers = &sequence.stream.transfers;
-        let transfer = transfers.take_upload(runtime, action)?;
-        let source = HostOrtValue {
-            tensor: destination.tensor.clone(),
-            storage: HostOrtValueStorage::Staging(prepare(transfers, alignment)?),
-        };
         sequence.completed = false;
-        if let Err(error) = transfer.copy(index, action, &source, &mut destination) {
+        let local = matches!(source.storage, HostOrtValueStorage::Resident(_));
+        let result = if local {
+            transfer.copy_local(index, Self::ACTION, &source, &mut destination)
+        } else {
+            transfer.copy(index, Self::ACTION, &source, &mut destination)
+        };
+        if let Err(error) = result {
             return Err(reservation.quarantine(
                 (
                     sequence.executable.take(),
@@ -1285,7 +1329,11 @@ impl RefillTarget<'_> {
                 error,
             ));
         }
-        transfers.recycle_upload(source, transfer);
+        if local {
+            transfers.local.set(Some(transfer));
+        } else {
+            transfers.recycle_upload(source, transfer);
+        }
         Ok(())
     }
 }

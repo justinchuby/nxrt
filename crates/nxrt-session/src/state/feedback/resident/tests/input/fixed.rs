@@ -5,25 +5,27 @@ use super::*;
 pub(super) struct Stats {
     pub(super) copies: usize,
     allocations: usize,
+    local_copies: usize,
     from: usize,
     to: usize,
 }
 
 pub(super) fn probe(plugin: &StrictDevicePluginSpec) -> impl Fn() -> Stats + use<> {
-    // SAFETY: pair_fixture builds this local image. Its accessor writes four
+    // SAFETY: pair_fixture builds this local image. Its accessor writes five
     // uintptr_t values and retains no pointer. No addresses are dereferenced.
     let image = unsafe { libloading::Library::new(plugin.spec().library()).unwrap() };
     move || {
-        let mut data = [0usize; 4];
+        let mut data = [0usize; 5];
         unsafe {
             image
                 .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_feedback_stats\0")
                 .unwrap()(data.as_mut_ptr());
         }
-        let [copies, allocations, from, to] = data;
+        let [copies, allocations, from, to, local_copies] = data;
         Stats {
             copies,
             allocations,
+            local_copies,
             from,
             to,
         }
@@ -40,21 +42,38 @@ fn cycle(
         .unwrap()
 }
 
-fn pipeline(source: StrictDevicePluginSpec, target: StrictDevicePluginSpec, observe: impl Fn()) {
-    let (a, first) = paired_plan(source, true);
-    let (b, second) = paired_plan(target, true);
+fn pipeline(
+    source: StrictDevicePluginSpec,
+    target: Option<StrictDevicePluginSpec>,
+    observe: impl Fn(),
+) {
+    let direct = target.is_none();
+    let [(a, first), (b, second)] = match target {
+        Some(target) => [paired_plan(source, true), paired_plan(target, true)],
+        None => shared_plans(source),
+    };
     let mut upstream = cycle(&a, &first, 2.);
     let mut downstream = cycle(&b, &second, 0.);
     let (mut x, mut y) = (1f32, 1f32);
     for _ in 0..8 {
         let frame = upstream.run(reserve(&first)).unwrap().publish().unwrap();
-        let staged = downstream
-            .stage_refill_via_host(1, a.stream(), &frame.outputs[0], 4)
+        let copied = downstream
+            .try_refill_from_device(1, a.stream(), &frame.outputs[0])
             .unwrap();
-        drop(frame);
+        assert_eq!(copied, direct);
+        if copied {
+            drop(frame);
+        } else {
+            let staged = downstream
+                .stage_refill_via_host(1, a.stream(), &frame.outputs[0], 4)
+                .unwrap();
+            drop(frame);
+            a.stream().ensure_idle().unwrap();
+            b.stream().ensure_idle().unwrap();
+            staged.finish().unwrap();
+        }
         a.stream().ensure_idle().unwrap();
         b.stream().ensure_idle().unwrap();
-        staged.finish().unwrap();
         observe();
         let result = downstream.run(reserve(&second)).unwrap().publish().unwrap();
         let feature = x + 2.;
@@ -88,8 +107,9 @@ fn repeated_refills_reuse_the_host_workspace_and_both_captured_banks() {
     let reads = probe(&source);
     let writes = probe(&target);
     let previous = Cell::new(None);
-    pipeline(source, target, || {
+    pipeline(source, Some(target), || {
         let (a, b) = (reads(), writes());
+        assert_eq!((a.local_copies, b.local_copies), (0, 0));
         assert_ne!(a.to, 0);
         assert_eq!(a.to, b.from, "upload directly from the readback range");
         if let Some((old_a, old_b)) = previous.replace(Some((a, b))) {
@@ -113,9 +133,86 @@ fn repeated_refills_reuse_the_host_workspace_and_both_captured_banks() {
 }
 
 #[test]
+fn one_local_copy_per_frame_reuses_both_fixed_endpoints() {
+    let (_dir, plugin) = pair_fixture("fixed-local", "feedback-feed");
+    let stats = probe(&plugin);
+    let previous = std::cell::Cell::new(None);
+    pipeline(plugin, None, || {
+        let now = stats();
+        assert_ne!(now.from, now.to);
+        if let Some(old) = previous.replace(Some(now)) {
+            // One diagnostic read and one Device copy. No new allocations.
+            assert_eq!(
+                now,
+                Stats {
+                    copies: old.copies + 2,
+                    local_copies: old.local_copies + 1,
+                    ..old
+                }
+            );
+        } else {
+            // Two seeds, two ordinary inputs and the first Device copy.
+            assert_eq!(now.copies, 5);
+            assert_eq!(now.local_copies, 1);
+        }
+    });
+}
+
+#[test]
 #[ignore = "requires NVIDIA hardware and a matching trusted NXRT_CUDA_PLUGIN_PATH"]
 fn cuda_two_captured_cycles_exchange_frames() {
-    pipeline(cuda_plugin(), cuda_plugin(), || {});
+    pipeline(cuda_plugin(), Some(cuda_plugin()), || {});
+    pipeline(cuda_plugin(), None, || {});
+}
+
+#[test]
+fn local_decline_leaves_the_old_feed_and_allows_explicit_host_staging() {
+    let (_dir, plugin) = pair_fixture("local-decline", "feedback-no-local");
+    let stats = probe(&plugin);
+    let [(a, first), (b, second)] = shared_plans(plugin);
+    let mut cycle = cycle(&b, &second, 7.);
+    let frame = produce(&a, &first);
+    let value = &frame.outputs[0];
+    let before = stats();
+    assert!(!cycle.try_refill_from_device(1, a.stream(), value).unwrap());
+    assert_eq!(stats(), before);
+    let old = cycle.run(reserve(&second)).unwrap().publish().unwrap();
+    assert_eq!(
+        b.stream().readback(&old.outputs[0]).unwrap(),
+        8f32.to_ne_bytes()
+    );
+    drop(old);
+    cycle
+        .stage_refill_via_host(1, a.stream(), value, 4)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let next = cycle.run(reserve(&second)).unwrap().publish().unwrap();
+    assert_eq!(
+        b.stream().readback(&next.outputs[0]).unwrap(),
+        12f32.to_ne_bytes()
+    );
+}
+
+#[test]
+fn lost_local_copy_quarantines_both_endpoints_and_never_retries() {
+    let (_dir, plugin) = pair_fixture("local-fail", "feedback-read-failure");
+    let stats = probe(&plugin);
+    let (plan, head) = paired_plan(plugin, true);
+    let mut cycle = cycle(&plan, &head, 7.);
+    let source = plan.upload_input(1, &3f32.to_ne_bytes()).unwrap();
+    let err = cycle
+        .try_refill_from_device(1, plan.stream(), &source)
+        .unwrap_err();
+    assert!(err.to_string().contains("fixture lost completion"), "{err}");
+    assert_eq!(stats().copies, 4);
+    assert!(
+        source.try_into_allocation().is_err(),
+        "quarantine retains the source"
+    );
+    assert!(plan.stream().ensure_not_quarantined().is_err());
+    assert!(cycle.run(reserve(&head)).is_err());
+    assert_eq!(head.version().unwrap().epoch(), 0);
 }
 
 #[test]
@@ -134,11 +231,29 @@ fn rejection_and_cancellation_preserve_the_old_feed_and_both_heads() {
         .unwrap();
     let before = (reads(), writes());
     let err = cycle
+        .try_refill_from_device(1, a.stream(), feature)
+        .unwrap_err();
+    assert!(err.to_string().contains("still owned"), "{err}");
+    let err = cycle
         .stage_refill_via_host(1, a.stream(), feature, 4)
         .err()
         .unwrap();
     assert!(err.to_string().contains("still owned"), "{err}");
     drop(feed);
+    for (index, stream, message) in [
+        (0, a.stream(), "feedback"),
+        (1, b.stream(), "exact source runtime"),
+    ] {
+        let err = cycle
+            .try_refill_from_device(index, stream, feature)
+            .unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+    }
+    assert!(
+        !cycle
+            .try_refill_from_device(1, a.stream(), feature)
+            .unwrap()
+    );
     for (index, stream, limit, message) in [
         (0, a.stream(), 4, "feedback"),
         (1, b.stream(), 4, "exact source runtime"),

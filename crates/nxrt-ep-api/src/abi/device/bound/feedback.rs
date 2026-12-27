@@ -179,9 +179,35 @@ impl FixedDeviceFeedback {
         )
     }
 
+    fn device_refill_target(
+        &mut self,
+        index: usize,
+        source: &PluginDeviceStream,
+        tensor: &PluginDeviceTensor,
+    ) -> Result<RefillTarget<'_>> {
+        let target = self.refill_target(index, tensor.byte_len())?;
+        let calls = target.sequence.calls.as_ref().ok_or_else(invalidated)?;
+        source.check_input_source(tensor, partition(&calls[0]), index)?;
+        Ok(target)
+    }
+
+    /// Synchronously copy to a fixed ordinary feed without Host staging.
+    /// False means different runtimes or CanCopy declined before submission.
+    /// Only then may the caller choose an explicit Host bridge.
+    #[must_use = "check for a declined copy before replaying the cycle"]
+    pub fn try_refill_from_device(
+        &mut self,
+        index: usize,
+        source: &PluginDeviceStream,
+        tensor: &PluginDeviceTensor,
+    ) -> Result<bool> {
+        self.device_refill_target(index, source, tensor)?
+            .try_copy_local(source, tensor)
+    }
+
     /// Read a completed tensor into one Host workspace for an ordinary feed.
-    /// Even a local source takes this explicit copy route because the input
-    /// address is fixed. No source handle is needed after synchronous readback.
+    /// This permits cancellation even on a shared runtime. No source handle
+    /// is needed after synchronous readback.
     pub fn stage_refill_via_host(
         &mut self,
         index: usize,
@@ -190,10 +216,8 @@ impl FixedDeviceFeedback {
         host_limit: usize,
     ) -> Result<StagedDeviceRefill<'_>> {
         let len = tensor.byte_len();
-        let target = self.refill_target(index, len)?;
+        let target = self.device_refill_target(index, source, tensor)?;
         let sequence = &target.sequence;
-        let calls = sequence.calls.as_ref().ok_or_else(invalidated)?;
-        source.check_input_source(tensor, partition(&calls[0]), index)?;
         if len > host_limit {
             return Err(kernel_error(format!(
                 "fixed Device input {index} requires {len} Host staging bytes, limit {host_limit}. Increase the budget or use a compatible shared binding"

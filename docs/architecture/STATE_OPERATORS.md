@@ -2912,40 +2912,51 @@ The fixture is a correctness check. It provides no evidence of GPU speedup.
 ### Feed a running cycle from another Device plan
 
 Two captured programs may need to recycle their output and input addresses
-independently. An encoder can release a completed frame after readback,
-before a decoder uploads it. The decoder keeps its original input address
-in both replay directions.
+independently. The decoder keeps its original input address in both replay
+directions. If the two plans share a runtime, a single synchronous Device
+copy can free the encoder to reuse its output without a Host round trip.
+Use `plan_input` instead when the decoder can follow the producer's address
+and keep it pinned.
 
 ```text
-encoder output → synchronous read → owned Host frame → synchronous upload → decoder feed
-                                  ↑                  ↑
-                         release encoder        cancel or finish
+encoder output ── same runtime + CanCopy ──→ fixed decoder feed
+       │                                            ↑
+       └─ explicit read → Host frame ─── upload ────┘
+                             └─ discard to keep the previous feed
 ```
 
 ```rust
 let frame = encoder_cycle.run(encoder_ticket)?.publish()?;
-let staged = decoder_cycle.stage_refill_via_host(
-    1, encoder.stream(), &frame.outputs[0], host_limit,
-)?;
-drop(frame);
-// The caller can discard a late frame here. The previous feed is still intact.
-staged.finish()?;
+if decoder_cycle.try_refill_from_device(1, encoder.stream(), &frame.outputs[0])? {
+    drop(frame);
+} else {
+    let staged = decoder_cycle.stage_refill_via_host(
+        1, encoder.stream(), &frame.outputs[0], host_limit,
+    )?;
+    drop(frame);
+    // The caller can discard a late frame here. The previous feed is still intact.
+    staged.finish()?;
+}
 let decoded = decoder_cycle.run(decoder_ticket)?.publish()?;
 ```
+
+Only a different runtime or a declined Device pair returns `false`.
+Matching plugin names or device ordinals alone cannot authorize a copy.
+Propagate errors without retrying. To keep a cancellation point even on
+one runtime, call `stage_refill_via_host` directly.
 
 The receiving cycle is exclusively borrowed until finish or drop. Staging
 itself reserves no state writer. Each successful refill returns the Host
 workspace to the receiving stream. The limit covers one active payload.
-This path always copies through Host, including on one runtime. Use
-`plan_input` for a shareable binding when the consumer can follow the
-producer's address. Refilling an ordinary input does not publish state or
+Refilling an ordinary input does not publish state or
 roll back with a later veto. The caller controls retries.
 
 The [two-cycle test](../../crates/nxrt-session/src/state/feedback/resident/tests/input/fixed.rs)
 compares eight successive frames and both final states to scalar reference
 calculations. The C plugin reports allocation and copy counts and endpoint
-addresses. The test checks one readback and one upload per frame in
-addition to the diagnostic output read. A separate CUDA check requires
+addresses. The test checks one Device copy per local frame or one readback
+and one upload per bridged frame, in addition to the diagnostic output read.
+A separate CUDA check requires
 both directions of both cycles to capture. Run
 `cargo test --locked -p nxrt-session --lib cuda_two_captured_cycles_exchange_frames -- --ignored`
 with a trusted `NXRT_CUDA_PLUGIN_PATH`.
