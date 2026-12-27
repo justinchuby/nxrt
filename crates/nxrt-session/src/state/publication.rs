@@ -60,7 +60,7 @@ impl StateVersion {
         self.epoch
     }
 
-    fn check(&self, actual: &Self) -> Result<(), StateConflict> {
+    pub(super) fn check(&self, actual: &Self) -> Result<(), StateConflict> {
         if !Arc::ptr_eq(&self.lineage, &actual.lineage) {
             return Err(StateConflict::Foreign);
         }

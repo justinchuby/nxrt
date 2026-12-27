@@ -19,7 +19,9 @@ mod tests;
 mod growth;
 pub use growth::{ResidentGrowth, ResidentGrowthCost, StagedResidentGrowth};
 mod handoff;
-pub use handoff::{ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentTransfer};
+pub use handoff::{
+    ResidentCheckpoint, ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentTransfer,
+};
 
 /// Per-transfer payload ceilings in bytes. The default permits sharing
 /// existing buffers only. Provider-private storage is outside these counts.
@@ -76,7 +78,11 @@ impl ResidentState {
             values.push(
                 self.layout
                     .stream
-                    .with_readback(value, |bytes| host.from_raw(slot.dtype, dims, bytes))??,
+                    .with_readback(value, |bytes| host.from_raw(slot.dtype, dims, bytes))
+                    .map_err(|source| crate::SessionError::ResidentHandoff {
+                        slot: slot.name.clone(),
+                        source,
+                    })??,
             );
         }
         Ok(TensorState {
@@ -186,10 +192,14 @@ impl ResidentFeedbackSession {
             }
         }
         let mut values = Vec::with_capacity(source.values.len());
-        for ((pair, _), tensor) in self.layout.slots.iter().zip(&source.values) {
+        for (i, ((pair, _), tensor)) in self.layout.slots.iter().zip(&source.values).enumerate() {
             values.push(
                 self.plan
-                    .upload_input(pair.input, tensor.try_as_host_bytes()?, None)?,
+                    .upload_input(pair.input, tensor.try_as_host_bytes()?, None)
+                    .map_err(|source| crate::SessionError::ResidentHandoff {
+                        slot: self.layout.spec.0.slots[i].name.clone(),
+                        source,
+                    })?,
             );
         }
         Ok(ResidentState {
