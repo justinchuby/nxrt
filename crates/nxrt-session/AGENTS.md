@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Select fixed-bundle programs in provider order. Scope snapshots to one compiled program and validate the reported capacity before dispatch. Keep fallback and publication explicit.
 - Import nonempty KV against the intersection of all graph consumers. Return independent Host copies only on explicit export.
 - Keep borrowed Host inputs to guarded, feedback and opaque state calls scoped to synchronous execution. Return owned candidates before publication.
 - Support caller-owned private slot frames. Check all graph successors before replacing any slot and leave workflow publication to the caller.

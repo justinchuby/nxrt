@@ -1,6 +1,7 @@
 //! Direct ANE bank execution under the shared session publication protocol.
 use super::*;
-use nxrt_ep_ane::{AneExecutionProvider, AneFeedbackState, FeedbackCapacity};
+use nxrt_ep_ane::{AneExecutionProvider, AneFeedbackState};
+use nxrt_ep_api::state_region::FeedbackCapacity;
 use nxrt_ep_api::{DevicePtr, DevicePtrMut, EpConfig, ExecutionProvider, TensorMut, TensorView};
 use nxrt_ir::DeviceId;
 use nxrt_session::state::{StateConflict, StateHandle, WriteOutcome};
@@ -40,7 +41,7 @@ fn feedback_rejects_invalid_ports_and_size_before_device_access() {
                 FeedbackCapacity {
                     banks: count,
                     lanes: 1,
-                    max_surface_bytes: limit,
+                    max_buffer_bytes: limit,
                 },
             )
             .err()
@@ -55,7 +56,7 @@ fn feedback_rejects_invalid_ports_and_size_before_device_access() {
                 FeedbackCapacity {
                     banks: 2,
                     lanes,
-                    max_surface_bytes: 4096,
+                    max_buffer_bytes: 4096,
                 },
             )
             .err()
@@ -113,7 +114,7 @@ fn exercise<T: Copy + std::fmt::Debug + PartialEq>(
             FeedbackCapacity {
                 banks,
                 lanes: 1,
-                max_surface_bytes: limit,
+                max_buffer_bytes: limit,
             },
         )
     };
@@ -257,14 +258,14 @@ fn async_feedback_isolates_cancelled_and_replacement_writers() -> Result<()> {
     })?;
     let dtype = DataType::Float32;
     let g = graph(dtype);
-    let build = |lanes, max_surface_bytes| {
+    let build = |lanes, max_buffer_bytes| {
         ep.compile_feedback(
             &g,
             &LINKS,
             FeedbackCapacity {
                 banks: 3,
                 lanes,
-                max_surface_bytes,
+                max_buffer_bytes,
             },
         )
     };

@@ -7,9 +7,7 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DataType, DeviceId, DeviceType, Graph, Node, Shape, TensorLayout};
 mod feedback;
-pub use feedback::{
-    AneFeedback, AneFeedbackState, FeedbackCapacity, FeedbackStorage, PendingAneFeedback,
-};
+pub use feedback::{AneFeedback, AneFeedbackState, PendingAneFeedback};
 mod lower;
 mod replicas;
 pub use replicas::{AneProgramCache, AneReplicas, Invocation};
@@ -92,6 +90,10 @@ pub fn engine_count() -> Result<std::num::NonZeroUsize> {
 const HOST_ONLY: &str = "ANE graph kernels require caller-provided host tensors; use the host allocator for partition I/O";
 
 impl ExecutionProvider for AneExecutionProvider {
+    fn fixed_bundle_compiler(&self) -> Option<&dyn nxrt_ep_api::state_region::FixedBundleCompiler> {
+        Some(self)
+    }
+
     fn name(&self) -> &str {
         "ane"
     }
@@ -249,17 +251,21 @@ fn compile(
     bind_partition(g, plan, dtype, program, InputStorage::Dedicated)
 }
 
+fn surface_dtype(dtype: DataType) -> ane::DataType {
+    if dtype == DataType::Float32 {
+        ane::DataType::Float32
+    } else {
+        ane::DataType::Float16
+    }
+}
+
 fn compile_program(
     g: &Graph,
     plan: &lower::Plan,
     dtype: DataType,
     require_cached_model: bool,
 ) -> Result<ane::Executable> {
-    let surface_dtype = if dtype == DataType::Float32 {
-        ane::DataType::Float32
-    } else {
-        ane::DataType::Float16
-    };
+    let surface_dtype = surface_dtype(dtype);
     let descriptor = ane::CompilationDescriptor {
         output_types: Some(vec![surface_dtype; plan.outputs.len()]),
         require_cached_model,

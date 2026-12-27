@@ -1,6 +1,11 @@
-//! Opt-in synchronous Rust EP extension. A profile fixes the entire access,
+//! Opt-in Rust EP extension. A profile fixes the entire access,
 //! guard, export and recovery contract. No partial region offers in v1.
 //! Ordinary tensor dispatch and the plugin ABI do not use this extension.
+mod feedback;
+pub use feedback::{
+    FeedbackCapacity, FeedbackSnapshot, FeedbackStorage, FeedbackSubmission, FixedBundleCompiler,
+    FixedBundleKernel,
+};
 mod chain;
 mod conv;
 pub use chain::{ConvChainDispatch, ConvChainOutput, ConvOperands};

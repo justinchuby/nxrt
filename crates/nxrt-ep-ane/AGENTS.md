@@ -10,6 +10,7 @@ The in-process provider owns shape-specific ANE placement for packed projections
 using the supplied host provider for its allocation domain and remaining work.
 Shared packed codecs belong to nxrt-quantization and memory contracts to nxrt-memory-api.
 Keep fixed IOSurface feedback banks, in-flight leases and layout checks inside the provider.
+Probe live bindings and the minimum IOSurface budget before claiming fixed-bundle feedback.
 The caller owns version selection, publication and cross-plan transfers.
 
 - Within its admission scope, the EP may select, rewrite, fuse, lower, or compile graph regions in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep ANE-specific optimizations out of the generic runtime.

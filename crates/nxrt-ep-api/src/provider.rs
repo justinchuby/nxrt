@@ -2068,6 +2068,12 @@ pub type WeightFolder<'a> = dyn FnMut(WeightFoldScope<'_>) + 'a;
 
 /// The core EP interface. Every backend crate implements this.
 pub trait ExecutionProvider: Send + Sync {
+    /// Optional in-process resident feedback. Ordinary tensor support or
+    /// a synchronous region compiler does not imply private bank support.
+    fn fixed_bundle_compiler(&self) -> Option<&dyn crate::state_region::FixedBundleCompiler> {
+        None
+    }
+
     /// Optional synchronous FP32 KV row compiler. Probe the declared access
     /// and every reader option before compilation. A region with no readers
     /// must acquire the append once and return no outputs. Decline it if

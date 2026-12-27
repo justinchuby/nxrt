@@ -6,30 +6,8 @@ use std::sync::Arc;
 mod pending;
 pub use pending::PendingAneFeedback;
 
-/// Fixed capacity for one in-process feedback plan.
-#[derive(Clone, Copy, Debug)]
-pub struct FeedbackCapacity {
-    /// Include the committed base, retained snapshots and every in-flight write.
-    pub banks: usize,
-    /// One staging set per outstanding invocation, including unread outputs.
-    pub lanes: usize,
-    /// Includes all banks and lanes. Excludes the program and driver resources.
-    pub max_surface_bytes: usize,
-}
-
-/// Limits and telemetry refer to the actual IOSurface allocations, excluding
-/// the compiled model, driver resources, and host-owned input/output tensors.
-#[derive(Clone, Copy, Debug)]
-pub struct FeedbackStorage {
-    pub lanes: usize,
-    pub banks: usize,
-    /// Logical bytes of one complete state.
-    pub state_bytes: usize,
-    /// Physical bytes across all state banks, including padding.
-    pub bank_bytes: usize,
-    /// Physical bytes used by ordinary input and output surfaces.
-    pub staging_bytes: usize,
-}
+mod bundle;
+use nxrt_ep_api::state_region::{FeedbackCapacity, FeedbackStorage};
 
 struct Layout {
     dtype: DataType,
@@ -151,45 +129,28 @@ impl Budget {
                 ))
             })
     }
-    fn preflight(
-        &self,
-        feeds: &[Feed],
-        inputs: &[Port],
-        outputs: &[Port],
-        specs: &[&TensorSpec],
+    fn charge(&mut self, spec: &TensorSpec, count: usize) -> Result<()> {
+        let bytes = spec
+            .requested_surface_bytes()
+            .checked_mul(count)
+            .ok_or_else(|| error("feedback surface size overflow, reduce bank or lane count"))?;
+        self.used = self.check(bytes)?;
+        Ok(())
+    }
+
+    fn charge_output(
+        &mut self,
+        spec: &TensorSpec,
+        port: Port,
         capacity: FeedbackCapacity,
     ) -> Result<()> {
-        // Check the whole request before allocating any surfaces, then charge
-        // the actual sizes returned by the OS as each binding is created.
-        let mut requested = Budget {
-            limit: self.limit,
-            used: 0,
-        };
-        let mut charge = |spec: &TensorSpec, count: usize| -> Result<()> {
-            let bytes = spec
-                .requested_surface_bytes()
-                .checked_mul(count)
-                .ok_or_else(|| {
-                    error("feedback surface size overflow, reduce bank or lane count")
-                })?;
-            requested.used = requested.check(bytes)?;
-            Ok(())
-        };
-        for feed in feeds {
-            if matches!(inputs[feed.index], Port::Host(_)) {
-                charge(&feed.spec, capacity.lanes)?;
-            }
-        }
-        for (port, spec) in outputs.iter().zip(specs) {
-            charge(
-                spec,
-                match port {
-                    Port::State(_) => capacity.banks,
-                    Port::Host(_) => capacity.lanes,
-                },
-            )?;
-        }
-        Ok(())
+        self.charge(
+            spec,
+            match port {
+                Port::State(_) => capacity.banks,
+                Port::Host(_) => capacity.lanes,
+            },
+        )
     }
 
     fn allocate(&mut self, spec: &TensorSpec) -> Result<TensorData> {
@@ -256,18 +217,6 @@ pub struct AneFeedback {
 }
 
 impl AneExecutionProvider {
-    /// Opt into whole-graph feedback for fixed pkg.nxrt.state TensorBundles.
-    /// Seed and read in source input order, then field order within a bundle.
-    /// Ordinary ports retain their graph order. The caller controls publication.
-    pub fn compile_bundle_feedback(
-        &self,
-        source: nxrt_ir::state::NativeStateGraph,
-        capacity: FeedbackCapacity,
-    ) -> Result<AneFeedback> {
-        let fixed = source.lower_fixed_feedback().map_err(error)?;
-        self.compile_feedback(&fixed.projection.graph, &fixed.links, capacity)
-    }
-
     /// Compile a closed static graph with inline constants. Each link is
     /// (graph input index, graph output index). Link order defines the state
     /// tuple. Remaining host ports retain their relative graph order.
@@ -281,17 +230,11 @@ impl AneExecutionProvider {
         let FeedbackCapacity {
             banks,
             lanes,
-            max_surface_bytes,
+            max_buffer_bytes,
         } = capacity;
-        if banks < 2 || links.is_empty() {
-            return Err(error(
-                "feedback needs at least one input/output link and two banks for private writes",
-            ));
-        }
-        if lanes == 0 || lanes >= banks {
-            return Err(error(format!(
-                "requested {lanes} lanes with {banks} feedback banks. Reserve one base bank plus one bank per lane, with at least one lane"
-            )));
+        capacity.validate()?;
+        if links.is_empty() {
+            return Err(error("feedback needs at least one input/output link"));
         }
         graph.validate().map_err(|e| {
             error(format!(
@@ -303,7 +246,7 @@ impl AneExecutionProvider {
         let (outputs, _) = ports(graph.outputs().len(), links.iter().map(|p| p.1), "output")?;
         let (shapes, state_bytes) = state_layout(graph, links)?;
         let mut budget = Budget {
-            limit: max_surface_bytes,
+            limit: max_buffer_bytes,
             used: 0,
         };
         budget.check(
@@ -326,7 +269,20 @@ impl AneExecutionProvider {
             .iter()
             .map(|&t| program.output(t).map_err(error))
             .collect::<Result<Vec<_>>>()?;
-        budget.preflight(&feeds, &inputs, &outputs, &specs, capacity)?;
+        // The compiler may require additional padding. Check every binding
+        // before allocating, then charge the actual OS sizes independently.
+        let mut requested = Budget {
+            limit: max_buffer_bytes,
+            used: 0,
+        };
+        for feed in &feeds {
+            if matches!(inputs[feed.index], Port::Host(_)) {
+                requested.charge(&feed.spec, lanes)?;
+            }
+        }
+        for (&port, spec) in outputs.iter().zip(&specs) {
+            requested.charge_output(spec, port, capacity)?;
+        }
         let mut state_inputs = vec![None; links.len()];
         for feed in &feeds {
             if let Port::State(slot) = inputs[feed.index]
