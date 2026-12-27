@@ -3445,9 +3445,21 @@ if pending.inspect()?["accepted"].as_tensor().ok_or("expected a tensor flag")?.t
 }
 ```
 
-The [Native CPU test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/framing.rs)
+Treat a discontinuity as an application decision. To keep the old
+recording, fork the committed pin before resetting the live stream.
+Cancel any staged write and check that cancellation won. Reserve the
+expected version and publish a fresh checkpoint for the live stream.
+If publication already won, reconcile the new committed position before
+retrying. A reset advances the slot version even though the sample cursor
+returns to zero. Both streams can reuse one bound session.
+
+The [Native CPU suite](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/framing.rs)
 resumes a partially framed stream in a new session, rejects a different
 hop, cancels and retries a flush, and checks sample-by-sample output.
+It also interleaves the fork and reset stream across uneven chunks,
+checking each frame against the corresponding full recording. With
+width 7 and hop 3, the four fields occupy 41 payload bytes per
+checkpoint regardless of stream length.
 The [portable stream example](../../crates/nxrt-mobius/examples/state_stream.rs)
 exports both tail policies and forward RNN, GRU and LSTM graphs. The
 [cross-runtime checks](../validation/state-kv/onnx-feedback.md#stream-checkpoints-across-calls)
