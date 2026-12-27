@@ -3,6 +3,7 @@
 mod bundle;
 pub use bundle::{BundleField, BundleSpec, StateBundle};
 mod kv_state;
+mod tensor_if;
 mod tensor_loop;
 pub use kv_state::KvState;
 pub use tensor_loop::LoopOutputs;
@@ -148,6 +149,8 @@ pub struct GraphBuilder {
     scope_counts: HashMap<String, usize>,
     node_names: HashSet<String>,
     dead_reshape_candidates: Vec<NodeId>,
+    // Lexical uses are invisible to ordinary consumer lists.
+    captured: HashSet<ValueId>,
     serial: usize,
     inline_bytes: usize,
     next_symbol: u32,
@@ -174,6 +177,7 @@ impl GraphBuilder {
             scope_counts: HashMap::new(),
             node_names: HashSet::new(),
             dead_reshape_candidates: Vec::new(),
+            captured: HashSet::new(),
             serial: 0,
             inline_bytes: 0,
             next_symbol: INFERENCE_FLOOR,
@@ -285,13 +289,12 @@ impl GraphBuilder {
     pub fn output(&mut self, name: &str, value: &Value) -> Result<()> {
         let id = self.check(value)?;
         self.vacant(name)?;
-        // A produced SSA edge can become the task port directly: names do not
-        // participate in wiring. Preserve source keys/input ports and allocate
-        // an alias edge only when a value already has another public ABI name.
+        // Preserve source keys, lexical bindings and existing public names.
         let rename = self.graph.value(id).producer().is_some()
             && !self.graph.inputs().contains(&id)
             && !self.graph.initializers().contains_key(&id)
-            && !self.graph.outputs().contains(&id);
+            && !self.graph.outputs().contains(&id)
+            && !self.captured.contains(&id);
         let out = if rename {
             id
         } else {
@@ -367,7 +370,9 @@ impl GraphBuilder {
                     .map(|vid| (vid, self.graph.value(vid).name.clone()))
                     .collect();
                 let is_dead = outputs.iter().all(|(vid, _)| {
-                    self.graph.consumers(*vid).is_empty() && !self.graph.outputs().contains(vid)
+                    self.graph.consumers(*vid).is_empty()
+                        && !self.graph.outputs().contains(vid)
+                        && !self.captured.contains(vid)
                 });
                 if !is_dead {
                     return true;

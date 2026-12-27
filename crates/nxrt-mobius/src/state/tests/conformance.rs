@@ -9,6 +9,7 @@ use nxrt_ir::{TensorData, WeightRef};
 mod circular;
 mod denoising;
 mod frontier;
+mod native_if;
 mod native_loop;
 mod positions;
 mod readers;
@@ -57,6 +58,24 @@ fn constant(op: &mut OpBuilder<'_>, dims: &[usize], values: &[f32]) -> Value {
             .collect::<Vec<_>>(),
     ))
     .unwrap()
+}
+
+fn open_checkpoint(
+    graph: &Graph,
+    owner: &nxrt_session::state::BundleOwner,
+) -> std::result::Result<nxrt_session::state::InvocationSession, Box<dyn std::error::Error>> {
+    use nxrt_session::{ExecutionProviderOrder, state::InvocationSession};
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(graph))?;
+    let (graph, weights) =
+        nxrt_loader::load_model_ir_bytes_with_weights(&bytes, ".", &Default::default())?;
+    assert!(graph.model_metadata_props.is_empty());
+    let cpu = nxrt_ep_cpu::CpuExecutionProvider::new()?;
+    Ok(InvocationSession::new(
+        graph,
+        weights,
+        ExecutionProviderOrder::new(Arc::new(cpu)),
+        &[("checkpoint", owner.clone())],
+    )?)
 }
 
 fn placed_session(builder: nxrt_session::SessionBuilder, metal: bool) -> InferenceSession {
