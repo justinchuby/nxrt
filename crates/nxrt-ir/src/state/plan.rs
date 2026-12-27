@@ -8,17 +8,36 @@ use std::{num::NonZeroUsize, sync::Arc};
 #[derive(Debug, Default)]
 pub struct BoundKvTransitions {
     pub successors: HashMap<ValueId, KvHistory>,
-    /// Absent when one version needs incompatible row counts or batch lanes.
+    /// Absent when row dispatch cannot bind one positive batch-one block per operand.
     pub row_counts: Option<KvRowCounts>,
 }
 
-/// A direct row program appends and reads a single number of rows per
-/// observed version. The common case needs no per-version allocation.
+/// Geometry of batch-one Q/K/V operands. The uniform path is allocation-free.
+/// Keep the checked query axes when lengths differ, so row binding can borrow
+/// their shapes without allocating a second table for every region.
 #[derive(Debug)]
-pub enum KvRowCounts {
+pub struct KvRowCounts(pub(super) RowGeometry);
+
+#[derive(Debug)]
+pub(super) enum RowGeometry {
     Uniform(NonZeroUsize),
-    /// Keys are source anchors, including the K port for tensor pairs.
-    ByVersion(HashMap<ValueId, NonZeroUsize>),
+    ByOperand(HashMap<ValueId, [usize; 4]>),
+}
+
+impl KvRowCounts {
+    pub fn uniform(&self) -> Option<NonZeroUsize> {
+        match self.0 {
+            RowGeometry::Uniform(n) => Some(n),
+            RowGeometry::ByOperand(_) => None,
+        }
+    }
+
+    pub(super) fn rows(&self, id: ValueId) -> Option<usize> {
+        match &self.0 {
+            RowGeometry::Uniform(n) => Some(n.get()),
+            RowGeometry::ByOperand(axes) => Some(axes.get(&id)?[2]),
+        }
+    }
 }
 
 /// Validated logical operations and their binding requirements.
@@ -119,6 +138,18 @@ impl KvPlan {
 
     pub fn operations(&self) -> &[KvOp<StateValueId>] {
         self.effects.operations()
+    }
+
+    /// Each append or query constrains only its own row axis.
+    pub(super) fn row_operands(&self) -> impl Iterator<Item = ValueId> + '_ {
+        self.operations()
+            .iter()
+            .flat_map(|op| match op {
+                KvOp::Update { step, .. } => step.as_slice(),
+                KvOp::Attention { query, .. } => std::slice::from_ref(query),
+                KvOp::Import { .. } | KvOp::Read { .. } => &[],
+            })
+            .copied()
     }
 
     /// Original SSA operands in this graph, including exact public successors.
@@ -1064,7 +1095,9 @@ impl KvPlan {
             }
         }
         if uniform {
-            return Ok(common.and_then(NonZeroUsize::new).map(KvRowCounts::Uniform));
+            return Ok(common
+                .and_then(NonZeroUsize::new)
+                .map(|n| KvRowCounts(RowGeometry::Uniform(n))));
         }
         // Only invocation dispatch consumes this proof. Resolve heterogeneous
         // widths from already checked operands before any store is touched.
@@ -1072,23 +1105,16 @@ impl KvPlan {
             return Ok(None);
         }
         let mut counts = HashMap::new();
-        for &op in self.operations() {
-            let (observed, operand) = match op {
-                KvOp::Update { next, step, .. } => (next, step[0]),
-                KvOp::Attention { state, query, .. } => (state, query),
-                KvOp::Import { .. } | KvOp::Read { .. } => continue,
-            };
-            let [Some(1), _, Some(n), _] = facts[&operand] else {
+        for operand in self.row_operands() {
+            let [Some(1), Some(h), Some(n), Some(d)] = facts[&operand] else {
                 return Ok(None);
             };
-            let Some(n) = NonZeroUsize::new(n) else {
-                return Ok(None);
-            };
-            if *counts.entry(self.source(observed).anchor()).or_insert(n) != n {
+            if n == 0 {
                 return Ok(None);
             }
+            counts.insert(operand, [1, h, n, d]);
         }
-        Ok(Some(KvRowCounts::ByVersion(counts)))
+        Ok(Some(KvRowCounts(RowGeometry::ByOperand(counts))))
     }
 }
 

@@ -111,7 +111,7 @@ pub struct RowAppend<'a>(RowRead<'a>);
 impl RowAppend<'_> {
     /// Number of staged tokens per head. This is independent of prefix length.
     pub fn row_count(&self) -> usize {
-        self.0.rows.row_count()
+        self.0.rows.appended()
     }
     pub fn history(&self) -> KvHistory {
         self.0.history()

@@ -8,7 +8,6 @@ use nxrt_ir::state::{
     BoundKvRows, KvRowCounts, KvRowMask, KvRowOperand, KvRowWiring, kv_mask_axes,
 };
 use smallvec::SmallVec;
-use std::num::NonZeroUsize;
 
 pub(super) struct Rows {
     // A public Host loan used as a replacement field must be copied
@@ -41,7 +40,6 @@ struct Group {
 }
 
 struct Operands<'a> {
-    count: NonZeroUsize,
     past: &'a StateValue,
     history: KvHistory,
     rows: SmallVec<(&'a str, &'a [f32]), 4>,
@@ -49,10 +47,6 @@ struct Operands<'a> {
 }
 
 impl Group {
-    fn observed(&self) -> ValueId {
-        self.wiring.successor.unwrap_or(self.wiring.history)
-    }
-
     fn fields<'a>(
         &'a self,
         states: &'a HashMap<ValueId, &StateValue>,
@@ -72,10 +66,6 @@ impl Group {
         projected: &'a HashMap<ValueId, Tensor>,
         counts: &KvRowCounts,
     ) -> Result<Operands<'a>> {
-        let count = match counts {
-            KvRowCounts::Uniform(n) => *n,
-            KvRowCounts::ByVersion(values) => values[&self.observed()],
-        };
         let past = states[&self.wiring.history];
         let history = past.history()?;
         let region = self.program.region();
@@ -136,7 +126,7 @@ impl Group {
             } else {
                 if computed {
                     let shape = region
-                        .operand_shape(name, history, count)
+                        .operand_shape(name, history, counts)
                         .expect("validated projection");
                     if t.dtype() != DataType::Float32 || t.shape() != shape {
                         return Err(rejected(format!(
@@ -150,7 +140,6 @@ impl Group {
             }
         }
         Ok(Operands {
-            count,
             past,
             history,
             rows,
@@ -158,13 +147,13 @@ impl Group {
         })
     }
 
-    fn bind<'a>(&'a self, args: &'a Operands<'_>) -> Result<BoundKvRows<'a>> {
+    fn bind<'a>(&'a self, args: &'a Operands<'_>, counts: &KvRowCounts) -> Result<BoundKvRows<'a>> {
         let h = args.history;
         self.program
             .region()
-            .bind_chunk(
+            .bind_rows(
                 h,
-                args.count,
+                counts,
                 KvRowInputs {
                     rows: &args.rows,
                     masks: &args.masks,
@@ -214,8 +203,7 @@ impl Rows {
                 .zip(&stores)
                 .map(|(region, &store)| {
                     let supported = store && ep.supports_kv_chunks(region);
-                    (supported || region.required_rows().is_none_or(|n| n.get() == 1))
-                        .then_some(supported)
+                    (supported || region.fixed_rows().all(|n| n.get() == 1)).then_some(supported)
                 })
                 .collect::<Option<Vec<_>>>()?;
             let offer = Offer::probe_one(&regions, ep, ep.kv_row_compiler()).ok()?;
@@ -307,13 +295,12 @@ impl Rows {
     }
 
     pub(super) fn direct_counts(&self, rows: Option<KvRowCounts>) -> Option<KvRowCounts> {
-        rows.filter(|counts| match counts {
-            KvRowCounts::Uniform(n) => n.get() == 1 || self.all_chunks,
-            KvRowCounts::ByVersion(values) => self.groups.iter().all(|g| {
-                values
-                    .get(&g.observed())
-                    .is_some_and(|n| n.get() == 1 || g.chunks)
-            }),
+        rows.filter(|counts| match counts.uniform() {
+            Some(n) => n.get() == 1 || self.all_chunks,
+            None => self
+                .groups
+                .iter()
+                .all(|g| g.program.region().accepts_counts(counts, g.chunks)),
         })
     }
 
@@ -342,7 +329,7 @@ impl Rows {
             let ready = groups
                 .iter()
                 .zip(&args)
-                .map(|(g, args)| Ok((g, args.past, g.bind(args)?)))
+                .map(|(g, args)| Ok((g, args.past, g.bind(args, &counts)?)))
                 .collect::<Result<SmallVec<_, 1>>>()?;
             let mut pending = SmallVec::<(_, _), 2>::new();
             for (group, past, bound) in ready {

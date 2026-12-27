@@ -407,7 +407,8 @@ fn query_sized_context_is_rejected_after_private_append() -> anyhow::Result<()> 
         .err()
         .expect("published a truncated context");
     assert!(
-        error.to_string().contains("complete context rows of 6"),
+        error.to_string().contains("complete context tensors")
+            && error.to_string().contains("[1, 2, 1, 3]"),
         "{error}"
     );
     assert_eq!(cache.page_table.live_page_counts(), live);

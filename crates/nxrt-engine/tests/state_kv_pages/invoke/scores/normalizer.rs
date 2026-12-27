@@ -258,3 +258,89 @@ fn long_read_returns_one_normalizer_per_row_and_validates_ep_completion() -> any
     assert!(KvRowRegion::validate_completion(&call, &result).is_err());
     Ok(())
 }
+
+#[test]
+fn causal_readers_share_one_padding_row_but_align_their_own_queries() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 128,
+    });
+    let history = g.kv_state_input("kv_tensor_0")?;
+    let short = g.input(
+        "short",
+        DataType::Float32,
+        vec![1.into(), 2.into(), 1.into(), 2.into()],
+    )?;
+    let long = g.input(
+        "long",
+        DataType::Float32,
+        vec![1.into(), 2.into(), 3.into(), 2.into()],
+    )?;
+    let mask = g.input(
+        "keep",
+        DataType::Bool,
+        vec![1.into(), 1.into(), 1.into(), 4.into()],
+    )?;
+    let mut options = KvAttentionOptions::default();
+    options.visibility.causal = true;
+    let mut ops = g.ops();
+    let one = history.attention_with_options(&mut ops, &short, options, Some(&mask))?;
+    let [many, scores] = history.attention_with_scores(
+        &mut ops,
+        &long,
+        options,
+        Some(&mask),
+        KvScoreMode::Masked,
+    )?;
+    let z = ops.onnx(
+        "ReduceLogSumExp",
+        &[(&scores).into(), Input::Ints(&[-1])],
+        &[("keepdims", Attribute::Int(1))],
+    )?;
+    g.output("z", &z)?;
+    g.output("many", &many)?;
+    g.output("one", &one)?;
+    let graph = g.finish()?;
+    let calls = StoreCounts::chunks();
+    let cap = 4.try_into()?;
+    let owner = KvOwner::with_store(cap, calls.observe(pool(4)?));
+    let short = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+    let long = Tensor::zeros(DataType::Float32, vec![1, 2, 3, 2])?;
+    let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 4], &[1, 0, 1, 1])?;
+    for (index, mut s) in [
+        session(graph.clone(), cpu()?, &KvOwner::dense(cap))?,
+        session(graph.clone(), cpu()?, &owner)?,
+        projected(graph, owner)?,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let state = s.initial(
+            "kv_tensor_0",
+            [
+                Tensor::zeros(DataType::Float32, vec![1, 1, 4, 2])?,
+                Tensor::from_f32(&[1, 1, 4, 2], &[2., 2., 4., 4., 6., 6., 12., 12.])?,
+            ],
+        )?;
+        let result = s.invoke(
+            &[("long", &long), ("keep", &mask), ("short", &short)],
+            &[("kv_tensor_0", &state)],
+        )?;
+        assert_eq!(s.has_tensor_projection(), index == 0, "session {index}");
+        let last = 20f32 / 3.;
+        for (name, n, width, expected) in [
+            ("one", 1, 2, vec![last; 4]),
+            ("many", 3, 2, [2., 2., 4., 4., last, last].repeat(2)),
+            ("z", 3, 1, [0., 2f32.ln(), 3f32.ln()].repeat(2)),
+        ] {
+            let y = result.tensor(name)?;
+            assert_eq!(y.shape, [1, 2, n, width]);
+            for (a, b) in y.to_vec_f32().into_iter().zip(expected) {
+                assert!((a - b).abs() < 2e-5, "session {index} {name}: {a} vs {b}");
+            }
+        }
+    }
+    assert_eq!(calls.calls(), (2, 0, 0));
+    assert_eq!(calls.reads(), 2);
+    Ok(())
+}
