@@ -357,7 +357,7 @@ fn paged(
     if let Some(reader) = reader {
         samples.captured = reader.captured_segments();
         assert_eq!(samples.first.kv_bytes, (n + 1) * 40);
-        assert_eq!(samples.repeat.kv_bytes, (n + 1 - 16) * 40);
+        assert_eq!(samples.repeat.kv_bytes, 40);
     }
     let after = meter.page_traffic();
     assert_eq!(after.cow_bytes, plan.cow_bytes() * count as u64);
@@ -380,6 +380,15 @@ fn cpu_forks_match_at_both_cuts() -> anyhow::Result<()> {
         let work = Work::new(n);
         dense(&work, false, 4)?;
         paged(&work, false, 4)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement and shared FP32 and INT32 storage"]
+fn metal_forks_match_at_both_cuts() -> anyhow::Result<()> {
+    for n in [16, 19] {
+        paged(&Work::new(n), true, 4)?;
     }
     Ok(())
 }

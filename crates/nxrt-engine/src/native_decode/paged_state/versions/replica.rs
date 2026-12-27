@@ -381,16 +381,13 @@ impl PageUpdate {
         previous: Option<Option<Source>>,
         source: Option<Source>,
         page_size: usize,
-        tails: &HashMap<PageId, TailCopy>,
+        tails: &Tails,
     ) -> Option<Self> {
         // Store writers detach before mutating a frozen page. Different
         // readers of the same allocation can expose different prefix lengths.
         let keep = match (previous, source) {
             (Some(Some(old)), Some(new)) if old.same_allocation(new) => old.rows.min(new.rows),
-            (Some(Some(old)), Some(new)) => tails
-                .get(&old.page)
-                .filter(|copy| copy.parent.same_allocation(old) && copy.child == new.page)
-                .map_or(0, |copy| old.rows.min(copy.parent.rows).min(new.rows)),
+            (Some(Some(old)), Some(new)) => tails.shared_rows(old, new),
             _ => 0,
         };
         // Padding is zero after a successful bind. With no residency map
@@ -459,7 +456,7 @@ enum Indices {
 
 // One append can detach only its parent's partial last page. A private
 // proposal may previously have exposed more rows than were committed.
-// Keep the proof local to this bind and cap it at the ticket's live cut.
+// Cap the copied prefix at the ticket's live cut.
 struct TailCopy {
     parent: Source,
     child: PageId,
@@ -490,6 +487,34 @@ impl TailCopy {
     }
 }
 
+// Only the previous successful binding and current proposal matter.
+// Child IDs are local to their respective binding. Only the parent
+// allocation identity can prove common rows across different bindings.
+#[derive(Default)]
+struct Tails {
+    previous: HashMap<PageId, Source>,
+    next: HashMap<PageId, Source>,
+    first_child: HashMap<PageId, PageId>,
+}
+
+impl Tails {
+    fn shared_rows(&self, old: Source, new: Source) -> usize {
+        let Some(&parent) = self.next.get(&new.page) else {
+            return 0;
+        };
+        let common = if parent.same_allocation(old) {
+            parent.rows
+        } else if let Some(prior) = self.previous.get(&old.page)
+            && prior.same_allocation(parent)
+        {
+            prior.rows.min(parent.rows)
+        } else {
+            return 0;
+        };
+        common.min(old.rows).min(new.rows)
+    }
+}
+
 struct RequiredPage {
     source: Source,
     slot: Option<usize>,
@@ -502,7 +527,7 @@ struct Placement {
     required: HashMap<PageId, RequiredPage>,
     order: Vec<PageId>,
     slots: Vec<Option<Source>>,
-    tails: HashMap<PageId, TailCopy>,
+    tails: Tails,
 }
 
 impl Placement {
@@ -515,7 +540,7 @@ impl Placement {
     // Install the new residency only after all writes have succeeded.
     // The old slot map becomes scratch for the following bind.
     fn finish(&mut self, old: Option<Vec<Option<Source>>>) -> Vec<Option<Source>> {
-        self.tails.clear();
+        std::mem::swap(&mut self.tails.previous, &mut self.tails.next);
         std::mem::replace(&mut self.slots, old.unwrap_or_default())
     }
 
@@ -567,17 +592,20 @@ impl Placement {
             order,
         } = self;
         slots.clear();
-        tails.clear();
+        tails.next.clear();
+        tails.first_child.clear();
         required.clear();
         order.clear();
         for (row, input) in rows.iter().zip(inputs) {
             let length = row.context_len() as usize;
             let blocks = row.pages();
-            if old.is_some()
-                && let Some(copy) = TailCopy::visible(cache, input, blocks)
-            {
+            if let Some(copy) = TailCopy::visible(cache, input, blocks) {
                 // Only one sibling can inherit the resident slot.
-                tails.entry(copy.parent.page).or_insert(copy);
+                tails
+                    .first_child
+                    .entry(copy.parent.page)
+                    .or_insert(copy.child);
+                tails.next.insert(copy.child, copy.parent);
             }
             for (block, &page) in blocks.iter().enumerate() {
                 let rows = size.min(length - block * size);
@@ -632,9 +660,10 @@ impl Placement {
             // ID in another slot cannot claim it ahead of its parent.
             let inherited = || {
                 tails
+                    .first_child
                     .get(&old.page)
-                    .filter(|copy| copy.parent.same_allocation(*old))
-                    .and_then(|copy| required.get(&copy.child))
+                    .filter(|child| tails.next[*child].same_allocation(*old))
+                    .and_then(|child| required.get(child))
             };
             if let Some(next) = hit.or_else(inherited) {
                 let source = next.source;
@@ -654,5 +683,59 @@ impl Placement {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sibling_proofs_require_the_same_live_parent_and_both_cuts() {
+        let parent = Source {
+            page: 3,
+            generation: Some(9),
+            rows: 6,
+        };
+        // A dropped proposal frees the child ID. The next proposal may
+        // reuse that number with a different generation and a new suffix.
+        let old = Source {
+            page: 4,
+            generation: Some(1),
+            rows: 8,
+        };
+        let new = Source {
+            generation: Some(2),
+            ..old
+        };
+        let mut tails = Tails::default();
+        tails.previous.insert(old.page, parent);
+        for (base, expected) in [
+            (Source { rows: 7, ..parent }, 6),
+            (Source { rows: 4, ..parent }, 4),
+            (
+                Source {
+                    generation: Some(10),
+                    ..parent
+                },
+                0,
+            ),
+            (
+                Source {
+                    generation: None,
+                    ..parent
+                },
+                0,
+            ),
+            (Source { page: 5, ..parent }, 0),
+        ] {
+            tails.next.insert(new.page, base);
+            assert_eq!(tails.shared_rows(old, new), expected);
+        }
+        tails.next.insert(new.page, parent);
+        assert_eq!(tails.shared_rows(Source { rows: 2, ..old }, new), 2);
+        assert_eq!(tails.shared_rows(old, Source { rows: 3, ..new }), 3);
+        let retry = PageUpdate::plan(None, Some(new), 16, &tails).unwrap();
+        assert_eq!((retry.keep, retry.end), (0, 16));
     }
 }
