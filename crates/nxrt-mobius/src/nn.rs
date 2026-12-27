@@ -429,7 +429,8 @@ impl RmsNorm {
         })
     }
 
-    pub(crate) fn with_scale_offset(mut self, offset: f32) -> Result<Self> {
+    /// Add a constant to the checkpoint scale in the graph, preserving source storage.
+    pub fn with_scale_offset(mut self, offset: f32) -> Result<Self> {
         if !offset.is_finite() {
             return Err(invalid(
                 "RMS scale offset must be finite; restore the source normalization rule",

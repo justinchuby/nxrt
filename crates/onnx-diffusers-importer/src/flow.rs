@@ -492,5 +492,6 @@ impl<C: SourceProfile> Bindings<'_, C> {
 pub mod ernie;
 pub mod hunyuan_dit;
 pub mod ideogram;
+pub mod krea;
 pub mod prior;
 pub mod prx;
