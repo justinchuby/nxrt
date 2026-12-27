@@ -35,7 +35,7 @@ use score::{
 use std::{
     num::NonZeroUsize,
     ops::Range,
-    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak},
 };
 
 /// Explicit synchronous placement for one KV pair and fixed per-reader extents.
@@ -334,7 +334,7 @@ impl Staged {
 
 enum Storage {
     Tensors(Box<PagedReplica>),
-    Shared(ReplicaRowGroup, Option<Box<Tensor>>),
+    Shared(ReplicaRowGroup, Option<Arc<SiblingTable>>),
     Bindings(Box<BoundPools>),
 }
 
@@ -382,10 +382,44 @@ impl ReplicaLayout {
 /// Only the replica payload and page placement are shared. The source
 /// store, committed histories and publication rights remain caller-owned.
 #[derive(Clone)]
-pub struct ReplicaRowGroup(Arc<Mutex<PagedReplica>>);
+pub struct ReplicaRowGroup(Arc<Mutex<ProjectionGroup>>);
+
+// An empty cell claims one shape during compilation. Only compiled readers
+// own the allocation. A failed compile or the last drop releases the grant.
+type SiblingTable = OnceLock<Mutex<Tensor>>;
+
+struct ProjectionGroup {
+    replica: PagedReplica,
+    tables: Vec<(usize, Weak<SiblingTable>)>,
+}
+
+impl ProjectionGroup {
+    fn table(&mut self, batch: usize) -> Result<Option<Arc<SiblingTable>>> {
+        if batch == self.replica.layout.batch {
+            return Ok(None);
+        }
+        // The group fixes the allocator, column count and element type.
+        // No session holds a mutable table outside the projection loan.
+        self.tables.retain(|(_, table)| table.strong_count() != 0);
+        if let Some(table) = self
+            .tables
+            .iter()
+            .find(|(rows, _)| *rows == batch)
+            .and_then(|(_, weak)| weak.upgrade())
+        {
+            if table.get().is_none() {
+                return Err(super::super::PagedStoreBusy.into());
+            }
+            return Ok(Some(table));
+        }
+        let table = Arc::new(OnceLock::new());
+        self.tables.push((batch, Arc::downgrade(&table)));
+        Ok(Some(table))
+    }
+}
 
 impl ReplicaRowGroup {
-    fn acquire(&self) -> Result<MutexGuard<'_, PagedReplica>> {
+    fn acquire(&self) -> Result<MutexGuard<'_, ProjectionGroup>> {
         match self.0.try_lock() {
             Ok(guard) => Ok(guard),
             Err(TryLockError::WouldBlock) => Err(super::super::PagedStoreBusy.into()),
@@ -397,8 +431,8 @@ impl ReplicaRowGroup {
 
     /// Each session fixes its own batch and total query count. The original
     /// table bounds the batch. Appends require one table row per query.
-    /// Smaller batches allocate an exact INT32 table per session from
-    /// the replica allocator. Equal batches reuse the original table.
+    /// Smaller batches share one exact INT32 table per live batch size.
+    /// The widest batch reuses the original table.
     /// Concurrent use returns PagedStoreBusy. Allocate a separate replica
     /// for overlapping execution. A session keeps the group alive.
     pub fn compile_rows(
@@ -408,13 +442,15 @@ impl ReplicaRowGroup {
         region: KvRowRegion,
         builder: SessionBuilder,
     ) -> Result<ReplicaRowSession> {
-        let (store, layout, table_allocator) = {
-            let replica = self.acquire()?;
+        let (store, layout, table, allocator) = {
+            let mut group = self.acquire()?;
             ensure!(
-                batch <= replica.layout.batch,
+                batch <= group.replica.layout.batch,
                 "paged reader batch {batch} exceeds the shared table capacity {}, allocate a larger replica",
-                replica.layout.batch
+                group.replica.layout.batch
             );
+            let table = group.table(batch)?;
+            let replica = &group.replica;
             (
                 PagedKvStore(replica.store.upgrade().ok_or(StateConflict::Foreign)?),
                 ReplicaLayout {
@@ -422,24 +458,31 @@ impl ReplicaRowGroup {
                     queries,
                     ..replica.layout
                 },
-                (batch != replica.layout.batch).then(|| replica.allocator.clone()),
+                table,
+                replica.allocator.clone(),
             )
         };
         // Reserve before compiling. A declined plan drops its grant without
         // allocating a table, and an unfunded reader never reaches the EP.
-        let allocate_table = table_allocator
+        let allocate_table = table
             .as_ref()
-            .map(|a| a.admit_table(batch, layout.blocks_per_sequence))
+            .filter(|slot| slot.get().is_none())
+            .map(|_| allocator.admit_table(batch, layout.blocks_per_sequence))
             .transpose()
             .context("reserve the sibling page table, check the replica budget")?;
         store.compile_reader(layout, region, builder, None, |_, _, _| {
             // A shared buffer can require the exact compiled port size.
             // Never pass a shorter logical view of the original table.
-            let table = allocate_table
-                .map(|allocate| allocate())
-                .transpose()
-                .context("allocate the sibling page table, check the allocator capacity")?;
-            Ok(Storage::Shared(self.clone(), table.map(Box::new)))
+            if let (Some(slot), Some(allocate)) = (&table, allocate_table) {
+                let tensor = allocate()
+                    .context("allocate the sibling page table, check the allocator capacity")?;
+                slot.set(Mutex::new(tensor)).map_err(|_| {
+                    anyhow::anyhow!(
+                        "duplicate page table for batch {batch}, rebuild the reader group"
+                    )
+                })?;
+            }
+            Ok(Storage::Shared(self.clone(), table))
         })
     }
 }
@@ -448,7 +491,10 @@ impl PagedReplica {
     /// Share this allocation and its resident page identities across
     /// sequential sessions. No copies or additional KV capacity are needed.
     pub fn into_reader_group(self) -> ReplicaRowGroup {
-        ReplicaRowGroup(Arc::new(Mutex::new(self)))
+        ReplicaRowGroup(Arc::new(Mutex::new(ProjectionGroup {
+            replica: self,
+            tables: Vec::new(),
+        })))
     }
 
     /// Compile the bounded read geometry once. Placement and tensor fallback
@@ -948,11 +994,25 @@ impl RowReader {
         // Retain exclusive access through all synchronous consumers, even
         // when the session needs multiple dispatches for one query batch.
         let mut shared;
+        let mut sibling;
         let mut program = match &mut self.storage {
             Storage::Tensors(replica) => Reader::Tensors(replica, None),
             Storage::Shared(group, table) => {
                 shared = group.acquire()?;
-                Reader::Tensors(&mut shared, table.as_deref_mut())
+                sibling = table
+                    .as_ref()
+                    .map(|slot| {
+                        slot.get()
+                            .context("missing compiled page table, rebuild the reader group")?
+                            .try_lock()
+                            .map_err(|_| {
+                                anyhow::anyhow!(
+                                    "sibling page table unavailable, rebuild the reader group"
+                                )
+                            })
+                    })
+                    .transpose()?;
+                Reader::Tensors(&mut shared.replica, sibling.as_deref_mut())
             }
             Storage::Bindings(pools) => Reader::Bindings(pools),
         };
@@ -1522,9 +1582,9 @@ fn shared_projection_declines_overlap_without_holding_the_page_store() -> Result
         .host_replica(
             ReplicaLayout {
                 blocks: 2,
-                batch: 1,
+                batch: 2,
                 blocks_per_sequence: 2,
-                queries: 1,
+                queries: 2,
             },
             &nxrt_session::HostTensorAllocator::standalone(),
         )?
@@ -1539,9 +1599,23 @@ fn shared_projection_declines_overlap_without_holding_the_page_store() -> Result
     let head = store.start()?;
     assert_eq!(head.pin()?.get().rows(), 0);
     drop(loan);
+    // A pending compiler holds no projection lock. It prevents a second
+    // reservation of its shape without blocking unrelated readers.
+    let pending = group.acquire()?.table(1)?.unwrap();
+    let conflict = other.acquire()?.table(1).unwrap_err();
+    assert!(conflict.is::<super::super::PagedStoreBusy>());
+    assert!(other.acquire()?.table(2)?.is_none());
+    drop(pending);
+    let ready = other.acquire()?.table(1)?.unwrap();
+    let tensor = Tensor::zeros(DataType::Int32, vec![1, 2])?;
+    assert!(ready.set(Mutex::new(tensor)).is_ok());
+    let second = group.acquire()?.table(1)?.unwrap();
+    assert!(Arc::ptr_eq(&ready, &second));
+    drop((ready, second));
+    assert!(group.acquire()?.table(1)?.unwrap().get().is_none());
     drop(group);
     drop(store);
     drop(head);
-    assert!(other.acquire()?.store.upgrade().is_none());
+    assert!(other.acquire()?.replica.store.upgrade().is_none());
     Ok(())
 }
