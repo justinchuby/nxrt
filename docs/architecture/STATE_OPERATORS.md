@@ -4596,6 +4596,20 @@ another member sees a longer span of the same block. The table contains
 replica-local indices. Never write to the slots or interpret table padding
 as a live block. The source page size must be a power of two of at least 16.
 
+The [index row](../../crates/nxrt-kv/src/paged_index.rs) borrows a
+page-aligned range under the store's read loan. The same checks guard
+ordinary index tensor emission and direct replica binding. For a replica,
+validate the largest requested extent of each distinct page, then write
+local indices and padding directly into the stable table. A compiled
+reader requests no write slots. The raw view also emits query slots,
+past lengths and cumulative counts in batch order. No borrowed page
+list escapes into graph execution.
+
+The replica keeps planning storage for the largest admitted set of pages.
+The next placement uses the old slot vector as scratch after a successful
+refresh. A preflight rejection preserves the published map. A failed
+transfer invalidates it. See the [shared history allocation test](../validation/state-kv/README.md#persistent-reader-bindings).
+
 Host and shared tensors start fully zeroed. Each replica slot tracks a
 page ID, allocation generation and visible row count. Writers detach
 before changing a frozen page. With the same ID and a matching known

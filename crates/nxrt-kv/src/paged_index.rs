@@ -201,6 +201,122 @@ pub struct PagedRequest {
     pub query_len: usize,
 }
 
+/// One checked index row borrowed from the page authority. A reader can
+/// remap its blocks directly into existing bindings without allocating an
+/// intermediate rectangular block table. The borrow keeps the row stable.
+#[derive(Clone, Copy, Debug)]
+pub struct PagedIndexRow<'a> {
+    pages: &'a [PageId],
+    block_size: usize,
+    past: i32,
+    length: i32,
+}
+
+impl<'a> PagedIndexRow<'a> {
+    /// Select the complete sequence or a page-aligned absolute range.
+    /// Validate physical IDs and query slots before handing out the view.
+    pub fn bind(
+        table: &'a PageTable,
+        req: PagedRequest,
+        range: Option<Range<usize>>,
+    ) -> Result<Self, KvError> {
+        let block_size = table.page_size;
+        if !is_valid_paged_block_size(block_size) {
+            return Err(KvError::PagedInvalidBlockSize { block_size });
+        }
+        let pages = table
+            .get_sequence(req.seq)
+            .ok_or(KvError::SequenceNotFound(req.seq))?;
+        let context_len = table
+            .sequence_len(req.seq)
+            .ok_or(KvError::SequenceNotFound(req.seq))?;
+        let start = table.sequence_start(req.seq).unwrap_or(0);
+        let sink = table.sequence_sink_len(req.seq).unwrap_or(0);
+        if start != 0 || sink != 0 {
+            return Err(KvError::PagedNonContiguousSequence {
+                seq: req.seq,
+                start,
+                sink_len: sink,
+            });
+        }
+        let range = range.unwrap_or(0..context_len);
+        if !range.start.is_multiple_of(block_size)
+            || range.start > range.end
+            || range.end > context_len
+        {
+            return Err(KvError::PagedInvalidRange {
+                seq: req.seq,
+                start: range.start,
+                end: range.end,
+                length: context_len,
+                block_size,
+            });
+        }
+        let context_len = range.len();
+        if req.query_len > context_len {
+            return Err(KvError::PagedQueryExceedsContext {
+                seq: req.seq,
+                query_len: req.query_len,
+                context_len,
+            });
+        }
+        let stop = range.end.div_ceil(block_size);
+        let Some(pages) = pages.get(range.start / block_size..stop) else {
+            return Err(KvError::PagedMissingPages {
+                seq: req.seq,
+                need_pages: stop,
+                have_pages: pages.len(),
+            });
+        };
+
+        let past = context_len - req.query_len;
+        let length = i32_from_usize(context_len, || KvError::PagedSlotOverflow {
+            slot: context_len as i64,
+        })?;
+        for (block, &page_id) in pages.iter().enumerate() {
+            i32::try_from(page_id).map_err(|_| KvError::PagedBlockIdOverflow { page_id })?;
+            // Query slots form a suffix. The final addressed slot in each
+            // contributing page bounds every earlier slot in that page.
+            if req.query_len != 0 && block >= past / block_size {
+                let last = (context_len - 1 - block * block_size).min(block_size - 1);
+                let slot = u128::from(page_id) * block_size as u128 + last as u128;
+                if slot > i32::MAX as u128 {
+                    return Err(KvError::PagedSlotOverflow {
+                        slot: i64::try_from(slot).unwrap_or(i64::MAX),
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            pages,
+            block_size,
+            past: past as i32,
+            length,
+        })
+    }
+
+    /// Physical blocks in logical order, without padding.
+    pub fn pages(self) -> &'a [PageId] {
+        self.pages
+    }
+
+    pub fn context_len(self) -> i32 {
+        self.length
+    }
+
+    pub fn past_len(self) -> i32 {
+        self.past
+    }
+
+    /// Physical slot of every query in order. Read-only rows have none.
+    pub fn slots(self) -> impl ExactSizeIterator<Item = i32> + 'a {
+        (self.past as usize..self.length as usize).map(move |pos| {
+            let page = self.pages[pos / self.block_size];
+            (page as usize * self.block_size + pos % self.block_size) as i32
+        })
+    }
+}
+
 /// The emitted paged index tensors for one batched attention step.
 ///
 /// All buffers are host-side `i32`, matching the op's int32 index inputs. The
@@ -283,91 +399,29 @@ impl PagedIndexPlan {
         // First pass: validate, gather per-seq context/pages, size the tensors.
         let mut max_num_blocks_per_seq = 0usize;
         let mut token_count: usize = 0;
-        let mut per_seq: Vec<(&[PageId], usize, usize)> = Vec::with_capacity(num_seqs);
+        let mut per_seq = Vec::with_capacity(num_seqs);
         for (req, range) in requests {
-            let pages = table
-                .get_sequence(req.seq)
-                .ok_or(KvError::SequenceNotFound(req.seq))?;
-            let context_len = table
-                .sequence_len(req.seq)
-                .ok_or(KvError::SequenceNotFound(req.seq))?;
-            let start = table.sequence_start(req.seq).unwrap_or(0);
-            let sink = table.sequence_sink_len(req.seq).unwrap_or(0);
-            if start != 0 || sink != 0 {
-                return Err(KvError::PagedNonContiguousSequence {
-                    seq: req.seq,
-                    start,
-                    sink_len: sink,
-                });
-            }
-            let range = range.unwrap_or(0..context_len);
-            if !range.start.is_multiple_of(block_size)
-                || range.start > range.end
-                || range.end > context_len
-            {
-                return Err(KvError::PagedInvalidRange {
-                    seq: req.seq,
-                    start: range.start,
-                    end: range.end,
-                    length: context_len,
-                    block_size,
-                });
-            }
-            let context_len = range.len();
-            if req.query_len > context_len {
-                return Err(KvError::PagedQueryExceedsContext {
-                    seq: req.seq,
-                    query_len: req.query_len,
-                    context_len,
-                });
-            }
-            let stop = range.end.div_ceil(block_size);
-            let Some(pages) = pages.get(range.start / block_size..stop) else {
-                return Err(KvError::PagedMissingPages {
-                    seq: req.seq,
-                    need_pages: stop,
-                    have_pages: pages.len(),
-                });
-            };
-
-            let past = context_len - req.query_len;
-            past_seqlens.push(i32_from_usize(past, || KvError::PagedSlotOverflow {
-                slot: past as i64,
-            })?);
-            context_lens.push(i32_from_usize(context_len, || {
-                KvError::PagedSlotOverflow {
-                    slot: context_len as i64,
-                }
-            })?);
+            let row = PagedIndexRow::bind(table, req, range)?;
+            past_seqlens.push(row.past);
+            context_lens.push(row.length);
             token_count += req.query_len;
             cumulative_sequence_length.push(i32_from_usize(token_count, || {
                 KvError::PagedSlotOverflow {
                     slot: token_count as i64,
                 }
             })?);
-            max_num_blocks_per_seq = max_num_blocks_per_seq.max(pages.len());
-            per_seq.push((pages, context_len, past));
+            max_num_blocks_per_seq = max_num_blocks_per_seq.max(row.pages.len());
+            per_seq.push(row);
         }
 
-        // Second pass: fill block_table and slot_mapping now that widths are known.
         let mut block_table = vec![PAGED_BLOCK_TABLE_PAD; num_seqs * max_num_blocks_per_seq];
         let mut slot_mapping = Vec::with_capacity(token_count);
-        for (seq_idx, (pages, context_len, past)) in per_seq.iter().enumerate() {
-            let blocks_needed = context_len.div_ceil(block_size);
-            let row = seq_idx * max_num_blocks_per_seq;
-            for logical_block in 0..blocks_needed {
-                let page_id = pages[logical_block];
-                block_table[row + logical_block] = i32::try_from(page_id)
-                    .map_err(|_| KvError::PagedBlockIdOverflow { page_id })?;
+        for (seq_idx, row) in per_seq.into_iter().enumerate() {
+            let start = seq_idx * max_num_blocks_per_seq;
+            for (dst, &id) in block_table[start..].iter_mut().zip(row.pages) {
+                *dst = id as i32;
             }
-            for pos in *past..*context_len {
-                let logical_block = pos / block_size;
-                let offset_in_block = pos % block_size;
-                let page_id = pages[logical_block];
-                let slot = page_id as i64 * block_size as i64 + offset_in_block as i64;
-                let slot = i32::try_from(slot).map_err(|_| KvError::PagedSlotOverflow { slot })?;
-                slot_mapping.push(slot);
-            }
+            slot_mapping.extend(row.slots());
         }
 
         Ok(Self {
@@ -461,6 +515,24 @@ mod tests {
             seq: 1,
             query_len: 2,
         };
+        let row = PagedIndexRow::bind(&table, req, Some(16..33)).unwrap();
+        assert!(std::ptr::eq(
+            row.pages(),
+            &table.get_sequence(1).unwrap()[1..]
+        ));
+        assert_eq!((row.past_len(), row.context_len()), (15, 17));
+        assert_eq!(row.slots().collect::<Vec<_>>(), [63, 128]);
+        let empty = PagedIndexRow::bind(
+            &table,
+            PagedRequest {
+                seq: 1,
+                query_len: 0,
+            },
+            Some(16..16),
+        )
+        .unwrap();
+        assert!(empty.pages().is_empty());
+        assert_eq!(empty.slots().len(), 0);
         let plan = PagedIndexPlan::build_ranges(&table, &[(req, 16..33), (req, 32..36)]).unwrap();
         assert_eq!(plan.block_table(), &[3, 8, 8, PAGED_BLOCK_TABLE_PAD]);
         assert_eq!(plan.slot_mapping(), &[63, 128, 130, 131]);
@@ -477,6 +549,30 @@ mod tests {
                 KvError::PagedInvalidRange { .. } | KvError::PagedQueryExceedsContext { .. }
             ));
         }
+    }
+
+    #[test]
+    fn check_physical_slot_limits_only_on_the_query_suffix() {
+        let mut table = PageTable::new(16, 2);
+        table.create_sequence(1);
+        let last = i32::MAX as PageId / 16;
+        table.push_page(1, last + 1);
+        table.push_page(1, last);
+        table.set_sequence_len(1, 32);
+        let request = |query_len| PagedRequest { seq: 1, query_len };
+        let row = PagedIndexRow::bind(&table, request(16), None).unwrap();
+        assert_eq!(row.slots().last(), Some(i32::MAX));
+        assert!(matches!(
+            PagedIndexRow::bind(&table, request(17), None),
+            Err(KvError::PagedSlotOverflow { .. })
+        ));
+        table.replace_page(1, 0, PageId::MAX);
+        assert!(matches!(
+            PagedIndexRow::bind(&table, request(0), None),
+            Err(KvError::PagedBlockIdOverflow {
+                page_id: PageId::MAX
+            })
+        ));
     }
 
     #[test]
