@@ -1371,3 +1371,79 @@ fn ovis25_standalone_patch_stem_keeps_temporal_planes_in_source_order() {
     assert_eq!(out[0].shape, [2, 2]);
     assert_eq!(out[0].to_vec_f32(), [49.5, 1.5, 26.5, -2.5]);
 }
+
+#[test]
+fn ovis25_transformers_prompt_replaces_atoms_and_positive_boundaries() {
+    use onnx_transformers_importer::import_ovis25_transformers_visual_prompt_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type": "ovis2_5", "architectures": ["Ovis2_5ForConditionalGeneration"],
+        "dtype": "float32",
+        "text_config": {"model_type": "qwen3", "hidden_size": 2, "vocab_size": 10},
+        "vision_config": {"model_type": "ovis2_5_vision", "vocab_size": 8, "num_visual_indicator_tokens": 4},
+        "image_token_id": 1, "video_token_id": 2,
+        "image_start_token_id": 4, "image_end_token_id": 5,
+        "video_start_token_id": 6, "video_end_token_id": 7
+    });
+    let tensors = [
+        SourceTensor {
+            name: "llm.model.embed_tokens.weight".into(),
+            shape: vec![10, 2],
+            dtype: "F32",
+            bytes: (0..20).flat_map(|i| (i as f32).to_le_bytes()).collect(),
+        },
+        SourceTensor {
+            name: "vte.weight".into(),
+            shape: vec![8, 2],
+            dtype: "F32",
+            bytes: (0..16)
+                .flat_map(|i| (100. + i as f32).to_le_bytes())
+                .collect(),
+        },
+    ];
+    write_checkpoint(root.path(), &config, &tensors, false);
+    let (graph, weights) = import_ovis25_transformers_visual_prompt_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut native = session(graph, weights, "none");
+    let ids = Tensor::from_i64(&[2, 4], &[4, 1, 2, 5, 6, 2, 1, 7]).unwrap();
+    let images = Tensor::from_f32(&[2, 2], &[30., 31., 32., 33.]).unwrap();
+    let videos = Tensor::from_f32(&[2, 2], &[40., 41., 42., 43.]).unwrap();
+    let out = native
+        .run(&[
+            ("input_ids", &ids),
+            ("image_features", &images),
+            ("video_features", &videos),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 4, 2]);
+    assert_eq!(
+        out[0].to_vec_f32(),
+        [
+            108., 109., 30., 31., 40., 41., 110., 111., 112., 113., 42., 43., 32., 33., 114., 115.
+        ]
+    );
+    let ids = Tensor::from_i64(&[1, 3], &[4, 1, 3]).unwrap();
+    let image = Tensor::from_f32(&[1, 2], &[30., 31.]).unwrap();
+    let empty = Tensor::zeros(DataType::Float32, vec![0, 2]).unwrap();
+    let out = native
+        .run(&[
+            ("input_ids", &ids),
+            ("image_features", &image),
+            ("video_features", &empty),
+        ])
+        .unwrap();
+    assert_eq!(out[0].to_vec_f32(), [108., 109., 30., 31., 6., 7.]);
+    assert!(
+        native
+            .run(&[
+                ("input_ids", &ids),
+                ("image_features", &empty),
+                ("video_features", &empty)
+            ])
+            .is_err()
+    );
+}

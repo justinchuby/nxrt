@@ -1279,6 +1279,11 @@ internally and returns both `last_hidden_state` and `visual_tokens`.
 `import_ovis25_transformers_vision_embeddings_checkpoint` also projects
 the soft tokens with the original `vte.weight` table, returning
 `visual_embeddings` in `text_config.hidden_size` without loading text weights.
+`import_ovis25_transformers_visual_prompt_checkpoint` assembles decoder
+embeddings from text IDs and separate `image_features` and `video_features`
+streams. Supply projected rows in batch-major placeholder order and an
+empty tensor for an unused modality. Boundary IDs use learned `vte.weight`
+indicator rows; this graph does not run the decoder.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from

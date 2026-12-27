@@ -1,11 +1,98 @@
 use super::*;
 use nxrt_mobius::{
     builder::Parameter,
-    models::embedding::{VocabularyInput, build_visual_token_prompt, build_vocabulary_projection},
+    models::embedding::{
+        VocabularyInput, build_projected_visual_prompt, build_visual_token_prompt,
+        build_vocabulary_projection,
+    },
 };
 
 pub(super) const VISUAL_TABLE: &str = "vte.weight";
 const TEXT_TABLE: &str = "llm.model.embed_tokens.weight";
+
+#[derive(Deserialize)]
+struct PublishedPrompt {
+    text_config: PublishedPromptText,
+    image_token_id: Option<i64>,
+    video_token_id: Option<i64>,
+    image_start_token_id: Option<i64>,
+    image_end_token_id: Option<i64>,
+    video_start_token_id: Option<i64>,
+    video_end_token_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct PublishedPromptText {
+    model_type: String,
+    hidden_size: NonZeroUsize,
+    vocab_size: NonZeroUsize,
+    dtype: Option<String>,
+    torch_dtype: Option<String>,
+}
+
+/// Import prompt assembly for the published Transformers parent. Supply
+/// projected image/video rows in independent batch-major placeholder order,
+/// and an empty tensor for an unused modality.
+pub fn import_ovis25_transformers_visual_prompt_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Ovis2.5 visual prompt assembly does not use a text context_limit"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let (vision, declared) = standalone::read_published_vision(&bytes)?;
+    let config: PublishedPrompt = serde_json::from_slice(&bytes)
+        .context("read published Ovis2.5 prompt IDs and text geometry")?;
+    let text = config.text_config;
+    ensure!(
+        text.model_type == "qwen3",
+        "published Ovis2.5 visual prompts require Qwen3 text_config"
+    );
+    let vocab = vision.vocab_size.map_or(65536, NonZeroUsize::get);
+    let reserved = vision
+        .num_visual_indicator_tokens
+        .unwrap_or(tokenizer::RESERVED_INDICATORS)
+        .get();
+    let start = vocab.checked_sub(reserved).filter(|&start| start > 0 && reserved >= 4 && i64::try_from(vocab).is_ok())
+        .context("published Ovis2.5 visual vocabulary must fit Int64 and contain at least four boundary indicators and one soft-token row")?;
+    let atoms = [
+        config.image_token_id.unwrap_or(151655),
+        config.video_token_id.unwrap_or(151656),
+    ];
+    let indicators = [
+        config.image_start_token_id.unwrap_or(151670),
+        config.image_end_token_id.unwrap_or(151671),
+        config.video_start_token_id.unwrap_or(151672),
+        config.video_end_token_id.unwrap_or(151673),
+    ];
+    let indicators = std::array::from_fn::<_, 4, _>(|i| (indicators[i], (start + i) as i64));
+    let source = open_component_weights(
+        directory,
+        "vte.",
+        &[VISUAL_TABLE, TEXT_TABLE],
+        admission.clone(),
+    )?;
+    let visual = bind_visual_rows(&source, declared, vocab, text.hidden_size.get())?;
+    let text_dtype =
+        declared_dtype(text.dtype.as_deref(), text.torch_dtype.as_deref())?.or(declared);
+    let mut roles = Roles::in_namespace(&source, "llm.model.", "embed_tokens.weight", text_dtype)?;
+    let table = roles.take_parameter(
+        "embed_tokens.weight",
+        &[text.vocab_size.get(), text.hidden_size.get()],
+    )?;
+    let graph =
+        build_projected_visual_prompt(table, &visual, atoms, &indicators, options.graph_limits)
+            .context("build published Ovis2.5 image and video prompt assembly")?;
+    bind_graph(
+        "ovis25_transformers_visual_prompt",
+        graph,
+        &source,
+        admission,
+    )
+}
 
 /// Select the input port for the released visual embedding table.
 #[derive(Clone, Copy)]
