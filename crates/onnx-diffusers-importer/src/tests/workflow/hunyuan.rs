@@ -1,0 +1,293 @@
+use super::*;
+
+// Shapes and CPU predictions from Diffusers 0fe91f03. Distinguish every
+// projection and scale the fixed-width ByT5 network to bound activations.
+fn weights(dir: &Path, v15: bool) {
+    named_weights(
+        &dir.join("diffusion_pytorch_model.safetensors"),
+        "F32",
+        |key, n| {
+            let mut x = distinct_weights(key, n);
+            if key.starts_with("context_embedder_2.") {
+                for v in &mut x {
+                    *v *= 0.0625;
+                }
+            }
+            x
+        },
+        |tensor| {
+            let mut layer = |name: &str, shape: &[usize], bias: bool| {
+                tensor(&format!("{name}.weight"), shape);
+                if bias {
+                    tensor(&format!("{name}.bias"), &shape[..1]);
+                }
+            };
+            layer("x_embedder.proj", &[16, 2, 1, 2, 2], true);
+            layer(
+                "context_embedder.time_text_embed.timestep_embedder.linear_1",
+                &[16, 256],
+                true,
+            );
+            layer(
+                "context_embedder.time_text_embed.timestep_embedder.linear_2",
+                &[16, 16],
+                true,
+            );
+            layer(
+                "context_embedder.time_text_embed.text_embedder.linear_1",
+                &[16, 10],
+                true,
+            );
+            layer(
+                "context_embedder.time_text_embed.text_embedder.linear_2",
+                &[16, 16],
+                true,
+            );
+            layer("context_embedder.proj_in", &[16, 10], true);
+            layer(
+                "context_embedder.token_refiner.refiner_blocks.0.norm1",
+                &[16],
+                true,
+            );
+            layer(
+                "context_embedder.token_refiner.refiner_blocks.0.attn.to_q",
+                &[16, 16],
+                true,
+            );
+            layer(
+                "context_embedder.token_refiner.refiner_blocks.0.attn.to_k",
+                &[16, 16],
+                true,
+            );
+            layer(
+                "context_embedder.token_refiner.refiner_blocks.0.attn.to_v",
+                &[16, 16],
+                true,
+            );
+            layer(
+                "context_embedder.token_refiner.refiner_blocks.0.attn.to_out.0",
+                &[16, 16],
+                true,
+            );
+            layer(
+                "context_embedder.token_refiner.refiner_blocks.0.norm2",
+                &[16],
+                true,
+            );
+            layer(
+                "context_embedder.token_refiner.refiner_blocks.0.ff.net.0.proj",
+                &[64, 16],
+                true,
+            );
+            layer(
+                "context_embedder.token_refiner.refiner_blocks.0.ff.net.2",
+                &[16, 64],
+                true,
+            );
+            layer(
+                "context_embedder.token_refiner.refiner_blocks.0.norm_out.linear",
+                &[32, 16],
+                true,
+            );
+            layer("transformer_blocks.0.norm1.linear", &[96, 16], true);
+            layer("transformer_blocks.0.norm1_context.linear", &[96, 16], true);
+            layer("transformer_blocks.0.attn.norm_q", &[8], false);
+            layer("transformer_blocks.0.attn.norm_k", &[8], false);
+            layer("transformer_blocks.0.attn.to_q", &[16, 16], true);
+            layer("transformer_blocks.0.attn.to_k", &[16, 16], true);
+            layer("transformer_blocks.0.attn.to_v", &[16, 16], true);
+            layer("transformer_blocks.0.attn.add_k_proj", &[16, 16], true);
+            layer("transformer_blocks.0.attn.add_v_proj", &[16, 16], true);
+            layer("transformer_blocks.0.attn.add_q_proj", &[16, 16], true);
+            layer("transformer_blocks.0.attn.to_out.0", &[16, 16], true);
+            layer("transformer_blocks.0.attn.to_add_out", &[16, 16], true);
+            layer("transformer_blocks.0.attn.norm_added_q", &[8], false);
+            layer("transformer_blocks.0.attn.norm_added_k", &[8], false);
+            layer("transformer_blocks.0.ff.net.0.proj", &[64, 16], true);
+            layer("transformer_blocks.0.ff.net.2", &[16, 64], true);
+            layer(
+                "transformer_blocks.0.ff_context.net.0.proj",
+                &[64, 16],
+                true,
+            );
+            layer("transformer_blocks.0.ff_context.net.2", &[16, 64], true);
+            layer("norm_out.linear", &[32, 16], true);
+            layer("proj_out", &[8, 16], true);
+            if v15 {
+                layer("image_embedder.norm_in", &[6], true);
+                layer("image_embedder.linear_1", &[6, 6], true);
+                layer("image_embedder.linear_2", &[16, 6], true);
+                layer("image_embedder.norm_out", &[16], true);
+                layer("context_embedder_2.norm", &[8], true);
+                layer("context_embedder_2.linear_1", &[2048, 8], true);
+                layer("context_embedder_2.linear_2", &[2048, 2048], true);
+                layer("context_embedder_2.linear_3", &[16, 2048], true);
+                layer("time_embed.timestep_embedder.linear_1", &[16, 256], true);
+                layer("time_embed.timestep_embedder.linear_2", &[16, 16], true);
+                layer("time_embed.timestep_embedder_r.linear_1", &[16, 256], true);
+                layer("time_embed.timestep_embedder_r.linear_2", &[16, 16], true);
+                layer("cond_type_embed", &[3, 16], false);
+            } else {
+                layer(
+                    "time_text_embed.timestep_embedder.linear_1",
+                    &[16, 256],
+                    true,
+                );
+                layer(
+                    "time_text_embed.timestep_embedder.linear_2",
+                    &[16, 16],
+                    true,
+                );
+                layer("time_text_embed.text_embedder.linear_1", &[16, 8], true);
+                layer("time_text_embed.text_embedder.linear_2", &[16, 16], true);
+                layer(
+                    "time_text_embed.guidance_embedder.linear_1",
+                    &[16, 256],
+                    true,
+                );
+                layer(
+                    "time_text_embed.guidance_embedder.linear_2",
+                    &[16, 16],
+                    true,
+                );
+                layer("single_transformer_blocks.0.attn.norm_q", &[8], false);
+                layer("single_transformer_blocks.0.attn.norm_k", &[8], false);
+                layer("single_transformer_blocks.0.attn.to_q", &[16, 16], true);
+                layer("single_transformer_blocks.0.attn.to_k", &[16, 16], true);
+                layer("single_transformer_blocks.0.attn.to_v", &[16, 16], true);
+                layer("single_transformer_blocks.0.norm.linear", &[48, 16], true);
+                layer("single_transformer_blocks.0.proj_mlp", &[64, 16], true);
+                layer("single_transformer_blocks.0.proj_out", &[16, 80], true);
+            }
+        },
+    );
+}
+#[test]
+fn hunyuan_joint_video_and_zero_image_mask() -> Result<()> {
+    let references = [
+        [
+            -0.207058, -0.583094, -0.14605, -1.039039, -0.643467, -0.414307, -0.552617, -0.531213,
+            -0.221368, -1.153695, -0.231316, -1.126114, -0.501289, -0.518144, -0.456273, -0.56253,
+            -0.332474, -1.027344, -0.286872, -0.834392, -0.388127, -0.474556, -0.48581, -0.461124,
+            -0.204875, -1.15698, -0.209495, -1.168392, -0.432873, -0.487601, -0.521597, -0.504726,
+            0.581641, 0.444552, 0.480299, 0.806994, -0.937677, -0.516241, -0.806053, -0.731548,
+            0.584348, 0.723467, 0.575172, 0.755376, -0.80374, -0.778287, -0.831817, -0.830164,
+            0.537443, 0.611138, 0.562384, 0.564379, -0.984145, -0.866252, -1.005005, -0.726643,
+            0.557822, 0.772117, 0.582792, 0.704069, -0.829882, -0.812787, -0.773514, -0.751762,
+        ],
+        [
+            -0.509448, -0.306968, -0.378326, -0.712353, -0.811509, 0.414269, -0.768504, 0.255055,
+            -0.447278, -0.839175, -0.459429, -0.820199, -0.681124, 0.301486, -0.661369, 0.2779,
+            -0.575469, -0.77703, -0.559192, -0.555658, -0.596531, 0.343511, -0.683855, 0.379578,
+            -0.430827, -0.824841, -0.433226, -0.850922, -0.644003, 0.319187, -0.695198, 0.308352,
+            0.682802, 0.354288, 0.628996, 0.684099, -1.024249, -0.37299, -0.910961, -0.64822,
+            0.688026, 0.670831, 0.686077, 0.685317, -0.991047, -0.716809, -0.998498, -0.76492,
+            0.681415, 0.567806, 0.691474, 0.480521, -1.13097, -0.803089, -1.10732, -0.620774,
+            0.672611, 0.672565, 0.687385, 0.668064, -0.962138, -0.727264, -0.978328, -0.698091,
+        ],
+        [
+            -0.524588, -0.177268, -0.385534, -0.643016, -0.773965, 0.427129, -0.744326, 0.264616,
+            -0.451747, -0.770709, -0.46528, -0.753247, -0.653873, 0.3116, -0.634035, 0.285776,
+            -0.583039, -0.693977, -0.569674, -0.447374, -0.56846, 0.349278, -0.655684, 0.386892,
+            -0.434764, -0.756521, -0.437735, -0.782789, -0.616567, 0.328539, -0.667463, 0.319599,
+            0.644884, 0.308169, 0.602023, 0.673845, -1.053043, -0.375226, -0.934995, -0.68549,
+            0.660098, 0.663623, 0.660141, 0.678363, -1.022304, -0.774174, -1.027415, -0.819097,
+            0.658113, 0.554834, 0.666112, 0.455174, -1.163169, -0.842035, -1.138139, -0.637933,
+            0.646995, 0.665403, 0.658703, 0.660138, -0.987821, -0.774976, -1.010126, -0.755907,
+        ],
+    ];
+    for v15 in [false, true] {
+        let root = tempdir()?;
+        let dir = root.path().join("transformer");
+        let mut cfg = json!({
+            "in_channels":2,"out_channels":2,"num_attention_heads":2,"attention_head_dim":8,"num_layers":1,
+            "num_refiner_layers":1,"mlp_ratio":4.0,"patch_size":2,"patch_size_t":1,"qk_norm":"rms_norm",
+            "text_embed_dim":10,"rope_theta":256.0,"rope_axes_dim":[4,2,2]
+        });
+        let model = if v15 {
+            cfg["_class_name"] = json!("HunyuanVideo15Transformer3DModel");
+            cfg["text_embed_2_dim"] = json!(8);
+            cfg["image_embed_dim"] = json!(6);
+            cfg["use_meanflow"] = json!(true);
+            HunyuanVideo::V15 {
+                byt5_tokens: 2,
+                image_tokens: 2,
+            }
+        } else {
+            cfg["_class_name"] = json!("HunyuanVideoTransformer3DModel");
+            cfg["num_single_layers"] = json!(1);
+            cfg["pooled_projection_dim"] = json!(8);
+            cfg["guidance_embeds"] = json!(true);
+            HunyuanVideo::Base
+        };
+        write(root.path(), "transformer/config.json", cfg.clone());
+        weights(&dir, v15);
+        let build = |extent| {
+            import_hunyuan_video(
+                &dir,
+                model,
+                VideoGeometry {
+                    batch: 1,
+                    text_tokens: 3,
+                    extent,
+                },
+                Limits::default(),
+                WeightLimits::default(),
+                dance::limits(),
+                Arc::new(Admission),
+            )
+        };
+        assert!(build([2, 3, 4]).is_err());
+        let graph = build([2, 4, 4])?;
+        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        for case in if v15 { 1..3 } else { 0..1 } {
+            let mut req = PipelineGenerateRequest::new(GenerateRequest {
+                prompt: GeneratePrompt::TokenIds(vec![]),
+                options: Default::default(),
+            })
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(64), &[1, 2, 2, 4, 4])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+            );
+            if v15 {
+                let image = if case == 2 { vec![0.; 12] } else { values(12) };
+                req = req
+                    .with_input(
+                        "encoder_hidden_states_2",
+                        Tensor::from_slice_f32(&values(16), &[1, 2, 8])?,
+                    )
+                    .with_input("image_embeds", Tensor::from_slice_f32(&image, &[1, 2, 6])?)
+                    .with_input("timestep_r", Tensor::from_slice_f32(&[1.3], &[1])?);
+            } else {
+                req = req
+                    .with_input(
+                        "pooled_projections",
+                        Tensor::from_slice_f32(&values(8), &[1, 8])?,
+                    )
+                    .with_input("guidance", Tensor::from_slice_f32(&[2.5], &[1])?);
+            }
+            let result = engine.run_pipeline_outputs(req)?;
+            let y = result.aggregate("noise_pred").unwrap();
+            assert_eq!(y.shape(), [1, 2, 2, 4, 4]);
+            for (i, (a, b)) in y.to_vec_f32()?.iter().zip(references[case]).enumerate() {
+                assert!((a - b).abs() < 5e-5, "case {case} at {i}: {a} vs {b}");
+            }
+        }
+        cfg["text_embed_dim"] = json!(11);
+        write(root.path(), "transformer/config.json", cfg.clone());
+        assert!(
+            format!("{:#}", build([2, 4, 4]).err().unwrap())
+                .contains("context_embedder.proj_in.weight")
+        );
+        cfg["text_embed_dim"] = json!(10);
+        cfg["rope_axes_dim"] = json!([2, 2, 2]);
+        write(root.path(), "transformer/config.json", cfg);
+        assert!(build([2, 4, 4]).is_err());
+    }
+    Ok(())
+}

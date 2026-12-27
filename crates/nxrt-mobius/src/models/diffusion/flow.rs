@@ -862,3 +862,4 @@ pub mod shared;
 pub mod distilled;
 
 pub mod refined;
+pub mod video;

@@ -512,7 +512,7 @@ impl VideoTransformer {
     }
 }
 
-pub(super) fn project(
+pub(in crate::models::diffusion) fn project(
     op: &mut OpBuilder<'_>,
     x: Value,
     projection: [&Parameter; 2],
