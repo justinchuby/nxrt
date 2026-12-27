@@ -51,6 +51,22 @@ pub struct PatchGrid {
     pub bias: Parameter,
 }
 
+fn position_bank(count: usize, width: usize, scale: f32) -> Vec<u8> {
+    let stride = width * 4;
+    let mut bank = vec![0u8; count * stride];
+    for i in 0..width / 2 {
+        let freq = 10000f64.powf(-(i as f64) / (width / 2) as f64);
+        for (coordinate, row) in bank.chunks_exact_mut(stride).enumerate() {
+            let x = coordinate as f32 / scale;
+            let (sin, cos) = (f64::from(x) * freq).sin_cos();
+            for (j, v) in [(i, sin), (i + width / 2, cos)] {
+                row[4 * j..4 * j + 4].copy_from_slice(&(v as f32).to_le_bytes());
+            }
+        }
+    }
+    bank
+}
+
 impl PatchGrid {
     fn embed(&self, op: &mut OpBuilder<'_>, sample: Value) -> Result<Value> {
         let side = self.size / self.patch;
@@ -73,17 +89,7 @@ impl PatchGrid {
         let y = op.transpose(&y, &[0, 2, 1])?;
         // Both axes reuse the same bank. Store all sines before all cosines.
         let stride = d / 2 * 4;
-        let mut bank = vec![0u8; side * stride];
-        for i in 0..d / 4 {
-            let freq = 10000f64.powf(-(i as f64) / (d / 4) as f64);
-            for (coordinate, row) in bank.chunks_exact_mut(stride).enumerate() {
-                let x = coordinate as f32 / self.interpolation;
-                let (sin, cos) = (f64::from(x) * freq).sin_cos();
-                for (j, v) in [(i, sin), (i + d / 4, cos)] {
-                    row[4 * j..4 * j + 4].copy_from_slice(&(v as f32).to_le_bytes());
-                }
-            }
-        }
+        let bank = position_bank(side, d / 2, self.interpolation);
         let mut data = Vec::with_capacity(bytes);
         for y in bank.chunks_exact(stride) {
             for x in bank.chunks_exact(stride) {
@@ -119,6 +125,11 @@ pub struct CaptionBlock {
     pub table: Parameter,
     pub attention: PromptAttention,
 }
+pub struct TemporalBlocks {
+    pub frames: usize,
+    pub layers: Vec<(PatchBlock, Parameter)>,
+}
+
 pub enum PatchConditioning {
     Labels {
         layers: Vec<LabelBlock>,
@@ -128,9 +139,10 @@ pub enum PatchConditioning {
         tokens: usize,
         channels: usize,
         projection: Mlp,
-        time: Mlp,
+        time: Box<Mlp>,
         modulation: Linear,
         layers: Vec<CaptionBlock>,
+        temporal: Option<TemporalBlocks>,
         output: Parameter,
     },
 }
@@ -148,10 +160,16 @@ fn table<const N: usize>(
     param: &Parameter,
     rows: &Value,
     d: usize,
+    video: bool,
 ) -> Result<[Value; N]> {
     let p = read_parameter(op, param, F)?;
     let y = op.add(rows, &p)?;
-    let y = op.reshape_to(&y, &[0, 1, (N * d) as i64])?;
+    let width = (N * d) as i64;
+    let y = if video {
+        op.reshape_to(&y, &[0, 1, 1, width])?
+    } else {
+        op.reshape_to(&y, &[0, 1, width])?
+    };
     split_last(op, &y, &[d; N])?
         .try_into()
         .map_err(|_| invalid("invalid modulation table"))
@@ -187,9 +205,18 @@ impl PatchTransformer {
                 .filter(|&n| n <= isize::MAX as usize)
                 .ok_or_else(bad)
         };
-        check(&[b, grid.size, grid.size, grid.channels.max(channels)])?;
+        let temporal = match &self.conditioning {
+            PatchConditioning::Caption { temporal, .. } => temporal.as_ref(),
+            _ => None,
+        };
+        let frames = temporal.map_or(1, |v| v.frames);
+        if frames == 0 || temporal.is_some_and(|v| v.layers.len() != n) {
+            return Err(bad());
+        }
+        check(&[b, frames, grid.size, grid.size, grid.channels.max(channels)])?;
         let side = grid.size / grid.patch;
-        check(&[b, side, side, d, 6])?;
+        check(&[b, frames, side, side, d, 6])?;
+        let patches = side * side;
         if let PatchConditioning::Caption {
             tokens, channels, ..
         } = &self.conditioning
@@ -197,16 +224,16 @@ impl PatchTransformer {
             check(&[b, *tokens, (*channels).max(d)])?;
         }
         let mut g = GraphBuilder::new(limits);
-        let x = g.input(
-            "sample",
-            F,
-            vec![
-                b.into(),
-                grid.channels.into(),
-                grid.size.into(),
-                grid.size.into(),
-            ],
-        )?;
+        let mut shape = vec![
+            b.into(),
+            grid.channels.into(),
+            grid.size.into(),
+            grid.size.into(),
+        ];
+        if temporal.is_some() {
+            shape.insert(2, frames.into());
+        }
+        let x = g.input("sample", F, shape)?;
         let t = g.input("timestep", F, vec![b.into()])?;
         let (input, frequency_shift) = match &self.conditioning {
             PatchConditioning::Labels { layers, .. } if layers.len() == n => (
@@ -229,7 +256,18 @@ impl PatchTransformer {
             _ => return Err(bad()),
         };
         let op = &mut g.ops();
+        let size = grid.size as i64;
+        let x = if temporal.is_some() {
+            let x = op.transpose(&x, &[0, 2, 1, 3, 4])?;
+            op.reshape_to(&x, &[-1, grid.channels as i64, size, size])?
+        } else {
+            x
+        };
         let mut x = grid.embed(op, x)?;
+        if temporal.is_some() {
+            x = op.reshape_to(&x, &[b as i64, frames as i64, patches as i64, d as i64])?;
+        }
+
         let features = TimeFeatures {
             width: 256,
             frequency_shift,
@@ -249,7 +287,7 @@ impl PatchTransformer {
             let caption = projection.forward(op, input.clone())?;
             let emb = time.forward(op, features.clone())?;
             let rows = unsqueeze(op, &emb, &[1])?;
-            finish = Some(table::<2>(op, output, &rows, d)?);
+            finish = Some(table::<2>(op, output, &rows, d, false)?);
             let activated = Activation::Silu.forward(op, emb)?;
             let values = modulation.forward(op, activated)?;
             Some((caption, op.reshape_to(&values, &[0, 6, d as i64])?))
@@ -274,32 +312,122 @@ impl PatchTransformer {
                 (PatchConditioning::Caption { layers, .. }, Some((caption, rows))) => {
                     let layer = &layers[index];
                     (
-                        table(op, &layer.table, rows, d)?,
+                        table(op, &layer.table, rows, d, temporal.is_some())?,
                         self.epsilon,
                         Some((&layer.attention, caption)),
                     )
                 }
                 _ => return Err(bad()),
             };
-            let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = params;
-            let norm = affine(op, &x, &shift, &scale, eps)?;
-            let y = block
-                .attention
-                .forward(op, [&norm, &norm, &norm], heads, None)?;
-            x = residual(op, &x, &gate, y)?;
-            if let Some((attention, text)) = cross {
-                let y = attention.forward(op, [&x, text, text], heads, None)?;
-                x = op.add(&x, &y)?;
+            let spatial = BlockLayout {
+                heads,
+                width: d as i64,
+                sequence: patches as i64,
+                video: temporal.is_some(),
+                epsilon: self.epsilon,
+            };
+            x = spatial.apply(op, block, x, params, eps, cross)?;
+            if let (Some(video), Some((_, rows))) = (temporal, &shared) {
+                let (block, table_weight) = &video.layers[index];
+                let params = table(op, table_weight, rows, d, true)?;
+                x = op.transpose(&x, &[0, 2, 1, 3])?;
+                if index == 0 && frames > 1 {
+                    op.check_inline_budget(frames * d * 4)?;
+                    let positions = op.constant(&TensorData::from_raw(
+                        F,
+                        vec![1, 1, frames, d],
+                        position_bank(frames, d, 1.),
+                    ))?;
+                    x = op.add(&x, &positions)?;
+                }
+                let axis = BlockLayout {
+                    sequence: frames as i64,
+                    ..spatial
+                };
+                x = axis.apply(op, block, x, params, self.epsilon, None)?;
+                x = op.transpose(&x, &[0, 2, 1, 3])?;
             }
-            let norm = affine(op, &x, &ff_shift, &ff_scale, self.epsilon)?;
-            let y = block.mlp.forward(op, norm)?;
-            x = residual(op, &x, &ff_gate, y)?;
+        }
+        if temporal.is_some() {
+            x = op.reshape_to(&x, &[b as i64, -1, d as i64])?;
         }
         let [shift, scale] = finish.ok_or_else(bad)?;
         let x = affine(op, &x, &shift, &scale, 1e-6)?;
         let y = self.output.forward(op, x)?;
+        let y = if temporal.is_some() {
+            op.reshape_to(&y, &[-1, patches as i64, self.output.output_width() as i64])?
+        } else {
+            y
+        };
         let y = grid.restore(op, y, channels)?;
+        let y = if temporal.is_some() {
+            let y = op.reshape_to(&y, &[b as i64, frames as i64, channels as i64, size, size])?;
+            op.transpose(&y, &[0, 2, 1, 3, 4])?
+        } else {
+            y
+        };
         g.output("noise_pred", &y)?;
         g.finish()
+    }
+}
+
+// Video rows keep [batch, groups, sequence, width] between attention calls.
+// Modulation broadcasts across groups without expanding per-video tensors.
+struct BlockLayout {
+    heads: i64,
+    width: i64,
+    sequence: i64,
+    video: bool,
+    epsilon: f32,
+}
+impl BlockLayout {
+    fn apply(
+        &self,
+        op: &mut OpBuilder<'_>,
+        block: &PatchBlock,
+        mut x: Value,
+        params: [Value; 6],
+        attention_eps: f32,
+        cross: Option<(&PromptAttention, &Value)>,
+    ) -> Result<Value> {
+        let shape = if self.video {
+            Some(op.shape(&x)?)
+        } else {
+            None
+        };
+        let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = params;
+        let norm = affine(op, &x, &shift, &scale, attention_eps)?;
+        let norm = if self.video {
+            op.reshape_to(&norm, &[-1, self.sequence, self.width])?
+        } else {
+            norm
+        };
+        let y = block
+            .attention
+            .forward(op, [&norm, &norm, &norm], self.heads, None)?;
+        let y = if let Some(shape) = &shape {
+            op.reshape(&y, shape)?
+        } else {
+            y
+        };
+        x = residual(op, &x, &gate, y)?;
+        if let Some((attention, text)) = cross {
+            // Fold all frame queries together so the caption keys and values are projected once.
+            let queries = if self.video {
+                op.reshape_to(&x, &[0, -1, self.width])?
+            } else {
+                x.clone()
+            };
+            let y = attention.forward(op, [&queries, text, text], self.heads, None)?;
+            let y = if let Some(shape) = &shape {
+                op.reshape(&y, shape)?
+            } else {
+                y
+            };
+            x = op.add(&x, &y)?;
+        }
+        let norm = affine(op, &x, &ff_shift, &ff_scale, self.epsilon)?;
+        let y = block.mlp.forward(op, norm)?;
+        residual(op, &x, &ff_gate, y)
     }
 }

@@ -241,3 +241,13 @@ takes unmasked FP32 `encoder_hidden_states` shaped [batch, tokens, caption
 channels]. The PixArt profile excludes additional size and aspect embeddings.
 The output `noise_pred` retains every channel, including predicted variance
 where present. The caller owns the scheduler, text encoder and codec.
+
+### Latte video predictions
+
+Use `PatchImageModel::Latte { text_tokens }` with the configured
+`video_length`. Input `sample` and output `noise_pred` are FP32 tensors
+in [batch, channel, frame, height, width] order. Provide a raw timestep
+and unmasked caption sequence per clip. The fixed square profile uses
+single adaptive normalization and approximate GELU with alternating spatial
+and temporal attention. It emits one prediction for the entire clip.
+Text encoding, scheduling and video decoding remain caller responsibilities.

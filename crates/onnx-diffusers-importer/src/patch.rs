@@ -14,6 +14,7 @@ use std::sync::Arc;
 pub enum PatchImageModel {
     DiT,
     PixArt { text_tokens: usize },
+    Latte { text_tokens: usize },
 }
 
 #[derive(Deserialize)]
@@ -35,7 +36,9 @@ struct Config {
     sample_size: usize,
     patch_size: usize,
     activation_fn: String,
-    num_embeds_ada_norm: usize,
+    num_embeds_ada_norm: Option<usize>,
+    video_length: Option<usize>,
+    #[serde(default)]
     upcast_attention: bool,
     norm_type: String,
     norm_elementwise_affine: bool,
@@ -55,7 +58,7 @@ impl SourceProfile for Config {
 
 impl PatchImageModel {
     /// Import a standalone transformer directory at the configured sample size.
-    /// Inputs use raw time, NCHW samples and either class labels or unmasked captions.
+    /// Inputs use raw time, NCHW images or NCTHW videos and either class labels or unmasked captions.
     pub fn import(
         self,
         dir: &Path,
@@ -68,6 +71,7 @@ impl PatchImageModel {
         let name = match self {
             Self::DiT => "DiTTransformer2DModel",
             Self::PixArt { .. } => "PixArtTransformer2DModel",
+            Self::Latte { .. } => "LatteTransformer3DModel",
         };
         let source = Component::read(dir.into(), Role::Denoiser, name.into(), config)?;
         let c: Config =
@@ -100,9 +104,26 @@ impl PatchImageModel {
                 && !c.upcast_attention
                 && c.norm_eps.is_finite()
                 && c.norm_eps > 0.
-                && c.num_embeds_ada_norm > 0,
+                && (matches!(self, Self::Latte { .. })
+                    || c.num_embeds_ada_norm.is_some_and(|n| n > 0)),
             "unsupported patch activation or normalization"
         );
+        let frames = match self {
+            Self::Latte { .. } => {
+                ensure!(
+                    c.video_length.is_some_and(|n| n > 0)
+                        && c.interpolation_scale.is_none()
+                        && c.use_additional_conditions.is_none()
+                        && c.attention_type.is_none(),
+                    "invalid Latte video configuration"
+                );
+                c.video_length
+            }
+            _ => {
+                ensure!(c.video_length.is_none(), "unexpected video length");
+                None
+            }
+        };
         let interpolation = match self {
             Self::DiT => {
                 ensure!(
@@ -116,15 +137,17 @@ impl PatchImageModel {
                 );
                 1.
             }
-            Self::PixArt { text_tokens } => {
+            Self::PixArt { text_tokens } | Self::Latte { text_tokens } => {
                 ensure!(
                     text_tokens > 0
                         && c.norm_type == "ada_norm_single"
                         && c.cross_attention_dim == Some(d)
                         && c.caption_channels.is_some_and(|n| n > 0)
-                        && !c.use_additional_conditions.unwrap_or(size == 128)
+                        && !c
+                            .use_additional_conditions
+                            .unwrap_or(frames.is_none() && size == 128)
                         && c.attention_type.as_deref().unwrap_or("default") == "default",
-                    "expected PixArt captions without size conditioning"
+                    "expected captions without size conditioning"
                 );
                 c.interpolation_scale.unwrap_or((size / 64).max(1) as f32)
             }
@@ -152,31 +175,30 @@ impl PatchImageModel {
         let time =
             |n: &str| projection(&format!("{n}.emb.timestep_embedder"), 256, Activation::Silu);
         let modulation = |n: &str| linear(&format!("{n}.linear"), d, 6 * d);
-        let attention = |i: usize, j: usize| {
-            bind.prompt_attention(
-                &format!("transformer_blocks.{i}.attn{j}"),
-                d,
-                d,
-                c.attention_bias,
-            )
+        let block = |name: &str| -> Result<PatchBlock> {
+            let ff = format!("{name}.ff.net");
+            Ok(PatchBlock {
+                attention: bind.prompt_attention(
+                    &format!("{name}.attn1"),
+                    d,
+                    d,
+                    c.attention_bias,
+                )?,
+                mlp: Mlp::new(
+                    linear(&format!("{ff}.0.proj"), d, 4 * d)?,
+                    linear(&format!("{ff}.2"), 4 * d, d)?,
+                    Activation::GeluTanh,
+                )?,
+            })
         };
         let blocks = (0..c.num_layers)
-            .map(|i| {
-                let ff = format!("transformer_blocks.{i}.ff.net");
-                Ok(PatchBlock {
-                    attention: attention(i, 1)?,
-                    mlp: Mlp::new(
-                        linear(&format!("{ff}.0.proj"), d, 4 * d)?,
-                        linear(&format!("{ff}.2"), 4 * d, d)?,
-                        Activation::GeluTanh,
-                    )?,
-                })
-            })
+            .map(|i| block(&format!("transformer_blocks.{i}")))
             .collect::<Result<Vec<_>>>()?;
         let (conditioning, output) = match self {
             Self::DiT => {
                 let rows = c
                     .num_embeds_ada_norm
+                    .context("missing class count")?
                     .checked_add(1)
                     .context("class count overflow")?;
                 let layers = (0..c.num_layers)
@@ -200,12 +222,17 @@ impl PatchImageModel {
                     "proj_out_2",
                 )
             }
-            Self::PixArt { text_tokens } => {
+            Self::PixArt { text_tokens } | Self::Latte { text_tokens } => {
                 let channels = c.caption_channels.context("missing caption width")?;
                 let layers = (0..c.num_layers)
                     .map(|i| {
                         Ok(CaptionBlock {
-                            attention: attention(i, 2)?,
+                            attention: bind.prompt_attention(
+                                &format!("transformer_blocks.{i}.attn2"),
+                                d,
+                                d,
+                                c.attention_bias,
+                            )?,
                             table: bind.parameter(
                                 format!("transformer_blocks.{i}.scale_shift_table"),
                                 &[6, d],
@@ -213,8 +240,23 @@ impl PatchImageModel {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let temporal = frames
+                    .map(|frames| -> Result<_> {
+                        let layers = (0..c.num_layers)
+                            .map(|i| {
+                                let n = format!("temporal_transformer_blocks.{i}");
+                                Ok((
+                                    block(&n)?,
+                                    bind.parameter(format!("{n}.scale_shift_table"), &[6, d])?,
+                                ))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok(TemporalBlocks { frames, layers })
+                    })
+                    .transpose()?;
                 (
                     PatchConditioning::Caption {
+                        temporal,
                         tokens: text_tokens,
                         channels,
                         projection: projection(
@@ -222,7 +264,7 @@ impl PatchImageModel {
                             channels,
                             Activation::GeluTanh,
                         )?,
-                        time: time("adaln_single")?,
+                        time: Box::new(time("adaln_single")?),
                         modulation: modulation("adaln_single")?,
                         layers,
                         output: bind.parameter("scale_shift_table".into(), &[2, d])?,
