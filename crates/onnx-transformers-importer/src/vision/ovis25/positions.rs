@@ -1,5 +1,4 @@
 use super::*;
-use crate::resolver::checkpoint_identity;
 use nxrt_mobius::models::packed_bicubic_positions::PackedBicubicPositions;
 
 const NAMESPACE: &str = "visual_tokenizer.vit.vision_model.embeddings.position_embedding.";
@@ -85,17 +84,6 @@ fn axis_taps(side: usize, target: usize, position: usize) -> [(usize, f32); 4] {
     })
 }
 
-#[derive(Deserialize)]
-struct StandalonePositions {
-    architectures: Option<Vec<String>>,
-    hidden_size: Option<NonZeroUsize>,
-    image_size: Option<NonZeroUsize>,
-    patch_size: Option<NonZeroUsize>,
-    spatial_merge_size: Option<NonZeroUsize>,
-    dtype: Option<String>,
-    torch_dtype: Option<String>,
-}
-
 /// Import the pinned standalone Ovis2.5 vision table and its explicit
 /// source-precision tap arithmetic. This does not import the encoder.
 pub fn import_ovis25_position_taps_checkpoint(
@@ -108,19 +96,7 @@ pub fn import_ovis25_position_taps_checkpoint(
         "Ovis2.5 vision positions do not take a text context_limit"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    ensure!(
-        checkpoint_identity(&bytes)?.model_type == "ovis2_5_vision",
-        "Ovis2.5 position taps require a standalone ovis2_5_vision checkpoint"
-    );
-    let cfg: StandalonePositions = serde_json::from_slice(&bytes)
-        .context("read standalone Ovis2.5 vision position geometry")?;
-    ensure!(
-        cfg.architectures
-            .as_deref()
-            .is_none_or(|a| a == ["Ovis2_5VisionModel"]),
-        "Ovis2.5 position taps require Ovis2_5VisionModel, got {:?}",
-        cfg.architectures
-    );
+    let cfg = StandaloneVision::parse(&bytes)?;
     let image = cfg.image_size.map_or(512, NonZeroUsize::get);
     let patch = cfg.patch_size.map_or(16, NonZeroUsize::get);
     let side = image / patch;
@@ -131,12 +107,7 @@ pub fn import_ovis25_position_taps_checkpoint(
     let namespace = "embeddings.position_embedding.";
     let key = "embeddings.position_embedding.weight";
     let source = open_component_weights(directory, namespace, &[key], admission.clone())?;
-    let mut roles = Roles::in_namespace(
-        &source,
-        namespace,
-        "weight",
-        declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?,
-    )?;
+    let mut roles = Roles::in_namespace(&source, namespace, "weight", cfg.dtype()?)?;
     let table = roles.take_parameter("weight", &[rows, hidden])?;
     let model = PackedBicubicPositions { table, side };
     let graph = model
