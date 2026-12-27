@@ -51,6 +51,58 @@ fn open(g: Graph, b: TensorKvBinding<'_>) -> anyhow::Result<InvocationSession> {
 }
 
 #[test]
+fn standard_attention_binds_one_row_per_distinct_operand() -> anyhow::Result<()> {
+    for roles in [[0, 0, 2], [0, 1, 0], [0, 1, 1], [0, 0, 0]] {
+        let counts = StoreCounts::chunks();
+        let (mut graph, binding) = fused(
+            KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?)),
+            false,
+        );
+        let ports = [graph.inputs()[1], graph.inputs()[3], graph.inputs()[4]];
+        for (i, &role) in roles.iter().enumerate() {
+            if i != role {
+                graph.replace_all_uses(ports[i], ports[role]);
+                graph.retain_inputs(|id| id != ports[i]);
+            }
+        }
+        let mut reference = binding.clone();
+        reference.owner = KvOwner::dense(8.try_into()?);
+        let mut dense = open(graph.clone(), reference)?;
+        let mut paged = open(graph, binding)?;
+        assert!(paged.row_provider().is_some(), "{roles:?}");
+        let a = paged.empty("bank")?;
+        let b = dense.empty("bank")?;
+        let tensors = [[1., 2., 3., 4.], [0., 1., -2., 1.], [7., 8., 9., -1.]]
+            .map(|x| Tensor::from_f32(&[1, 1, 2, 2], &x).unwrap());
+        let feeds = ["q", "k", "v"]
+            .into_iter()
+            .zip(&tensors)
+            .enumerate()
+            .filter_map(|(i, arg)| (i == roles[i]).then_some(arg))
+            .collect::<Vec<_>>();
+        let got = paged.invoke(&feeds, &[("bank", &a)])?;
+        let want = dense.invoke(&feeds, &[("bank", &b)])?;
+        assert!(!paged.has_tensor_projection());
+        assert_eq!(counts.calls(), (1, 0, 1));
+        for (actual, expected) in got
+            .tensor("y")?
+            .to_vec_f32()
+            .into_iter()
+            .zip(want.tensor("y")?.to_vec_f32())
+        {
+            assert!(
+                (actual - expected).abs() < 2e-5,
+                "{roles:?}: {actual} vs {expected}"
+            );
+        }
+        let [key, value] = got.state("updated")?.export()?;
+        assert_eq!(key.to_vec_f32(), tensors[roles[1]].to_vec_f32());
+        assert_eq!(value.to_vec_f32(), tensors[roles[2]].to_vec_f32());
+    }
+    Ok(())
+}
+
+#[test]
 fn fused_attention_claims_one_node_or_keeps_extra_tensor_consumers() -> anyhow::Result<()> {
     let counts = Arc::new(StoreCounts::default());
     let owner = KvOwner::with_store(2.try_into()?, counts.observe(pool(10)?));

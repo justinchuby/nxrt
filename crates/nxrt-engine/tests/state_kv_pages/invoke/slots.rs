@@ -38,6 +38,13 @@ fn pair_graph() -> anyhow::Result<Graph> {
 }
 
 fn pair(owner: &KvOwner) -> anyhow::Result<InvocationSession> {
+    pair_with(owner, cpu()?)
+}
+
+fn pair_with(
+    owner: &KvOwner,
+    providers: ExecutionProviderOrder,
+) -> anyhow::Result<InvocationSession> {
     let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&pair_graph()?))?;
     let (graph, weights) =
         nxrt_loader::load_model_ir_bytes_with_weights(&bytes, ".", &Default::default())?;
@@ -45,7 +52,7 @@ fn pair(owner: &KvOwner) -> anyhow::Result<InvocationSession> {
     Ok(InvocationSession::new(
         graph,
         weights,
-        cpu()?,
+        providers,
         &[("a", owner.clone()), ("b", owner.clone())],
     )?)
 }
@@ -255,10 +262,21 @@ fn only_the_selected_sibling_enters_the_head() -> anyhow::Result<()> {
         "kv_tensor_0",
         Some("right"),
     )])?;
+    assert!(bound.session().row_provider().is_some());
     let head = StateSlots::start(&[("history", bound.session().empty("kv_tensor_0")?)])?;
     let x = Tensor::from_f32(&[1, 1, 1, 2], &[1., 2.])?;
     let y = Tensor::from_f32(&[1, 1, 1, 2], &[3., 4.])?;
-    let results = bound.run(head.reserve(&head.version()?)?, &[("x", &x), ("y", &y)])?;
+    // Even an unobserved write must pass the input guards.
+    let base = head.version()?;
+    let wrong = Tensor::zeros(DataType::Float32, vec![1, 1, 2, 1])?;
+    assert!(
+        bound
+            .run(head.reserve(&base)?, &[("x", &wrong), ("y", &y)])
+            .is_err()
+    );
+    assert_eq!(head.version()?, base);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    let results = bound.run(head.reserve(&base)?, &[("x", &x), ("y", &y)])?;
     assert!(results.outputs.is_empty());
     assert_eq!(
         results.state.get().get("history")?.export()?[0].to_vec_f32(),

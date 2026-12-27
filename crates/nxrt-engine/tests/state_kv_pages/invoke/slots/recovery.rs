@@ -3,13 +3,16 @@ use super::*;
 use nxrt_engine::managed::{ManagedState, ManagedTrajectory};
 use nxrt_session::state::SlotRecovery;
 
-fn setup(owner: &KvOwner, rows: bool) -> anyhow::Result<(ManagedComponents, ManagedState)> {
-    setup_at(owner, rows, 1)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Execution {
+    Dense,
+    Mixed,
+    Paged,
 }
 
-fn setup_at(
+fn setup(
     owner: &KvOwner,
-    rows: bool,
+    mode: Execution,
     length: usize,
 ) -> anyhow::Result<(ManagedComponents, ManagedState)> {
     let mut spec = program()?;
@@ -27,6 +30,17 @@ fn setup_at(
         .insert("inspect_aux".into(), reader);
     let mut sessions = executors(owner)?;
     sessions.insert("inspect_aux".into(), reader_session(owner.clone())?);
+    if mode == Execution::Mixed {
+        // Force a tensor-only provider on the two-slot component. The
+        // same paged store must not infer prefix identity after reimport.
+        let tensor = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
+        sessions.insert("populate".into(), pair_with(owner, tensor)?);
+    }
+    let rows = mode != Execution::Dense;
+    assert_eq!(
+        sessions["populate"].row_provider().is_some(),
+        mode == Execution::Paged
+    );
     assert_eq!(sessions["advance"].row_provider().is_some(), rows);
     assert_eq!(sessions["advance"].has_tensor_projection(), !rows);
     let seed = row(-4.)?;
@@ -56,14 +70,14 @@ fn read(components: &mut ManagedComponents, state: &ManagedState) -> anyhow::Res
 
 #[test]
 fn every_retained_boundary_matches_serial_on_rows_and_tensor_lowering() -> anyhow::Result<()> {
-    for rows in [false, true] {
+    for mode in [Execution::Dense, Execution::Mixed, Execution::Paged] {
         let store = pool(64)?;
-        let owner = if rows {
+        let owner = if mode != Execution::Dense {
             KvOwner::with_store(12.try_into()?, Arc::new(store.clone()))
         } else {
             KvOwner::dense(12.try_into()?)
         };
-        let (mut components, base) = setup(&owner, rows)?;
+        let (mut components, base) = setup(&owner, mode, 1)?;
         let before = read(&mut components, &base)?;
         let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
         for accepted in 0..=4usize {
@@ -107,25 +121,32 @@ fn every_retained_boundary_matches_serial_on_rows_and_tensor_lowering() -> anyho
             assert_eq!(read(&mut components, &state)?, before);
             assert_eq!(state.version()?, *source.version());
             let attempt = attempt.unwrap();
-            // Step 3 appended one row only to first. Step 4 reimported
-            // both through a tensor projection. Its outputs cannot prove
-            // prefix identity, even with the same paged backing.
-            assert_eq!(attempt.retained_snapshots(), if rows { 4 } else { 5 });
-            assert_eq!(
-                attempt.recovery(2.try_into()?, "first")?,
-                if rows {
-                    SlotRecovery::ExactPrefix { rows: 3 }
+            // Step 3 updates only first. Step 4 replaces both, either
+            // through a proven append or an independent tensor import.
+            let pins = match mode {
+                Execution::Dense => 5,
+                Execution::Mixed => 4,
+                Execution::Paged => 0,
+            };
+            assert_eq!(attempt.retained_snapshots(), pins);
+            let recovery = |direct, rows| {
+                if direct {
+                    SlotRecovery::ExactPrefix { rows }
                 } else {
                     SlotRecovery::Retained
                 }
+            };
+            assert_eq!(
+                attempt.recovery(2.try_into()?, "first")?,
+                recovery(mode != Execution::Dense, 3)
             );
             assert_eq!(
                 attempt.recovery(2.try_into()?, "second")?,
-                SlotRecovery::Retained
+                recovery(mode == Execution::Paged, 3)
             );
             assert_eq!(
                 attempt.recovery(3.try_into()?, "first")?,
-                SlotRecovery::Retained
+                recovery(mode == Execution::Paged, 4)
             );
             assert!(attempt.recovery(1.try_into()?, "missing").is_err());
             if let Some((name, y)) = expected {
@@ -163,8 +184,8 @@ fn every_retained_boundary_matches_serial_on_rows_and_tensor_lowering() -> anyho
 fn failed_or_cancelled_attempt_cannot_publish_a_prefix() -> anyhow::Result<()> {
     let store = pool(32)?;
     let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
-    let (mut components, state) = setup(&owner, true)?;
-    let (mut foreign, _sibling) = setup(&owner, true)?;
+    let (mut components, state) = setup(&owner, Execution::Paged, 1)?;
+    let (mut foreign, _sibling) = setup(&owner, Execution::Paged, 1)?;
     let original = state.snapshot()?;
     let live = store.live_page_counts()?;
     let x = row(3.)?;
@@ -213,7 +234,7 @@ fn failed_or_cancelled_attempt_cannot_publish_a_prefix() -> anyhow::Result<()> {
 fn later_capacity_failure_releases_all_private_versions() -> anyhow::Result<()> {
     let store = pool(16)?;
     let owner = KvOwner::with_store(3.try_into()?, Arc::new(store.clone()));
-    let (mut components, state) = setup(&owner, true)?;
+    let (mut components, state) = setup(&owner, Execution::Paged, 1)?;
     let base = state.version()?;
     let before = read(&mut components, &state)?;
     let live = store.live_page_counts()?;
@@ -238,7 +259,7 @@ fn later_capacity_failure_releases_all_private_versions() -> anyhow::Result<()> 
 fn recovery_budget_refuses_unproven_prefixes_without_publishing() -> anyhow::Result<()> {
     let store = pool(32)?;
     let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
-    let (mut components, state) = setup(&owner, true)?;
+    let (mut components, state) = setup(&owner, Execution::Mixed, 1)?;
     let original = state.version()?;
     let live = store.live_page_counts()?;
     let x = row(3.)?;
@@ -275,8 +296,9 @@ fn nested_winner_promotes_both_slots_at_one_pinned_boundary() -> anyhow::Result<
     for length in [0usize, 1, 2, 3, 6] {
         let store = pool(32)?;
         let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
-        let (mut graph, parent) = setup_at(&owner, true, length)?;
-        let (mut serial, reference) = setup_at(&KvOwner::dense(12.try_into()?), false, length)?;
+        let (mut graph, parent) = setup(&owner, Execution::Paged, length)?;
+        let (mut serial, reference) =
+            setup(&KvOwner::dense(12.try_into()?), Execution::Dense, length)?;
         let original = parent.snapshot()?;
         let baseline = store.live_page_counts()?;
         let (child, outer) = original.fork_for_promotion()?;
@@ -309,7 +331,11 @@ fn nested_winner_promotes_both_slots_at_one_pinned_boundary() -> anyhow::Result<
         // hide an allocation during either promotion.
         let intermediate = child.snapshot()?;
         let (leaf, inner) = intermediate.fork_for_promotion()?;
+        let pages = store.live_page_counts()?.0;
         append(&mut graph, &leaf, 11.)?;
+        // One tail per store, even with Q = K = V on the first writer
+        // and no reader on the second.
+        assert_eq!(store.live_page_counts()?.0, pages + 2);
         let chosen = leaf.snapshot()?;
         append(&mut graph, &leaf, 99.)?;
         let before = store.live_page_counts()?;
