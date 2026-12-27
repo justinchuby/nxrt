@@ -188,7 +188,8 @@ pub trait SharedEpContextArtifact: Send + Sync + Any {
     /// Stable identifier of this compiled context within its namespace.
     fn context_id(&self) -> &str;
 
-    /// Total memory footprint in bytes retained by this shared context.
+    /// Logical bytes reported by the EP (e.g. unique weights or encoded
+    /// binary size). Physical device residency may be opaque to the EP.
     fn byte_size(&self) -> usize;
 
     /// Number of graph profiles currently attached to this shared context.

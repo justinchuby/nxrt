@@ -154,7 +154,12 @@ impl ExecutionProvider for MockCompiledEp {
         ))
     }
 
-    fn bind_context(&self, graph: &Graph, ctx: &EpContext) -> EpResult<Vec<Node>> {
+    fn bind_context(
+        &self,
+        graph: &Graph,
+        ctx: &EpContext,
+        _session: Option<&nxrt_ep_api::SharedWeightSessionGuard>,
+    ) -> EpResult<Vec<Node>> {
         if ctx.data == b"missing" {
             return Ok(Vec::new());
         }
@@ -458,8 +463,9 @@ fn binding_rejects_missing_or_rewired_executables_without_partial_replacement() 
             );
         }
         let mock = MockCompiledEp::new();
-        let err = nxrt_executor::bind_ep_context_nodes(&mut graph, Path::new("."), &eps(&mock))
-            .unwrap_err();
+        let err =
+            nxrt_executor::bind_ep_context_nodes(&mut graph, Path::new("."), &eps(&mock), None)
+                .unwrap_err();
         assert!(err.to_string().contains(expected), "{err}");
         assert_eq!(loader_ep_context_nodes(&graph).count(), 2);
         assert!(mock.loaded().is_empty());

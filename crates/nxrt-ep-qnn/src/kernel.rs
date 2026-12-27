@@ -129,6 +129,35 @@ pub struct QnnCompiledGraphKernel {
     inner: Arc<CompiledGraphInner>,
 }
 
+/// A shared graph handle needs a single synchronization domain for its
+/// execution descriptors. Weak entries release scratch when a graph goes
+/// idle, even if a sibling keeps another graph in the binary live.
+#[derive(Default)]
+pub(crate) struct ReplayKernels(
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<CompiledGraphInner>>>,
+);
+
+impl ReplayKernels {
+    pub(crate) fn bind(
+        &self,
+        context: &Arc<QnnSharedContext>,
+        info: &crate::runtime::ContextGraphMetadata,
+    ) -> Result<QnnCompiledGraphKernel> {
+        let mut kernels = self.0.lock().expect("QNN replay kernel mutex poisoned");
+        if let Some(inner) = kernels.get(&info.name).and_then(std::sync::Weak::upgrade) {
+            return Ok(QnnCompiledGraphKernel { inner });
+        }
+        let kernel = QnnCompiledGraphKernel::new(
+            context.clone(),
+            info.name.clone(),
+            info.inputs.clone(),
+            info.outputs.clone(),
+        )?;
+        kernels.insert(info.name.clone(), Arc::downgrade(&kernel.inner));
+        Ok(kernel)
+    }
+}
+
 struct CompiledGraphInner {
     /// Optional `rpcmem` zero-copy bindings on HTP (zero allocations per `execute_raw` call).
     /// Declared BEFORE `shared_context` (and explicitly cleared in `Drop`) so every

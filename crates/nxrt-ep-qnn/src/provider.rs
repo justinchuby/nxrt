@@ -795,8 +795,13 @@ impl ExecutionProvider for QnnExecutionProvider {
         Ok(())
     }
 
-    fn bind_context(&self, graph: &Graph, ctx: &EpContext) -> nxrt_ep_api::Result<Vec<Node>> {
-        self.bind_binary(graph, ctx).map_err(Into::into)
+    fn bind_context(
+        &self,
+        graph: &Graph,
+        ctx: &EpContext,
+        session: Option<&SharedWeightSessionGuard>,
+    ) -> nxrt_ep_api::Result<Vec<Node>> {
+        self.bind_binary(graph, ctx, session).map_err(Into::into)
     }
 
     fn hardware_profile(&self) -> Option<EpHardwareProfile> {

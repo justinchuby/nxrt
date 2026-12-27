@@ -3865,7 +3865,14 @@ pub trait ExecutionProvider: Send + Sync {
     /// Return one private executable node per occurrence, preserving the exact
     /// boundary. Pin the binary's resources on those nodes without changing
     /// shared provider state. A failed session build can drop them all.
-    fn bind_context(&self, _graph: &Graph, _ctx: &EpContext) -> Result<Vec<Node>> {
+    /// Only the calling session's guard authorizes cross-session reuse of
+    /// immutable artifacts. A provider can outlive or serve several sessions.
+    fn bind_context(
+        &self,
+        _graph: &Graph,
+        _ctx: &EpContext,
+        _session: Option<&crate::SharedWeightSessionGuard>,
+    ) -> Result<Vec<Node>> {
         Err(EpError::UnsupportedContext {
             ep: self.name().to_string(),
         })

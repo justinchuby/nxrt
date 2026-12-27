@@ -2155,8 +2155,15 @@ fn htp_real_hardware_fp16_and_cross_session_shared_context() {
 
     // Replay both named partitions using only the packaged boundary and
     // QnnSystem metadata. Keep the low-level test above as an independent oracle.
-    let owner = Arc::new(ep);
+    use nxrt_session::state::{GraphStateBinding, StateExtent, TensorSlot, TensorStateSpec};
+    let group = nxrt_session::SharedWeightGroup::anonymous();
+    let owner = Arc::new(QnnExecutionProvider::with_shared_context(
+        shared.clone(),
+        None,
+    ));
+    let mut sessions = Vec::new();
     for (graph, name, rows, x, y) in [
+        (&g_ar1, "ar1_decode", 1, &x1_bytes, &y1_bytes),
         (&g_ar1, "ar1_decode", 1, &x1_bytes, &y1_bytes),
         (&g_ar64, "ar64_prefill", 64, &x64_bytes, &y64_bytes),
     ] {
@@ -2164,12 +2171,59 @@ fn htp_real_hardware_fp16_and_cross_session_shared_context() {
         let mut replay = nxrt_session::InferenceSession::builder()
             .model_graph(model, Default::default())
             .execution_provider(owner.clone())
+            .weight_sharing_group(&group)
             .build()
             .unwrap();
         let input =
             nxrt_session::Tensor::from_raw(DataType::Float16, vec![1, rows, hidden], x).unwrap();
         assert_eq!(replay.run(&[("x", &input)]).unwrap()[0].as_bytes(), y);
+        sessions.push(replay);
     }
+
+    assert_eq!(
+        group.stats().ep_shared_contexts,
+        2,
+        "compiler and one shared binary"
+    );
+
+    // Pass a published FP16 result between the two AR-1 sessions. Check both
+    // steps against direct HTP execution while the AR-64 session stays live.
+    let spec = TensorStateSpec::new(
+        &group,
+        vec![TensorSlot {
+            name: "history".into(),
+            dtype: DataType::Float16,
+            shape: [1, 1, hidden].map(StateExtent::Fixed).into(),
+        }],
+    )
+    .unwrap();
+    let input =
+        nxrt_session::Tensor::from_raw(DataType::Float16, vec![1, 1, hidden], &x1_bytes).unwrap();
+    let head = spec.start(vec![("history", input)]).unwrap();
+    let mut second = vec![0u8; hidden * 2];
+    k1.execute_raw(&[&y1_bytes], &mut [&mut second]).unwrap();
+    for (session, expected) in sessions.drain(..2).zip([&y1_bytes, &second]) {
+        let mut feedback = session
+            .bind_state(
+                &spec,
+                &[GraphStateBinding {
+                    slot: "history",
+                    input: "x",
+                    output: "y",
+                }],
+            )
+            .unwrap();
+        let result = feedback
+            .run(head.reserve(&head.version().unwrap()).unwrap(), &[])
+            .unwrap();
+        assert_eq!(
+            result.state.get().get("history").unwrap().as_bytes(),
+            expected
+        );
+    }
+    assert_eq!(group.stats().ep_shared_contexts, 2);
+    drop(sessions);
+    assert_eq!(group.stats().ep_shared_contexts, 1);
 
     // Warm latency measurement on HTP.
     for _ in 0..5 {
