@@ -1908,7 +1908,7 @@ fn voxtral_realtime_encoder_replays_beyond_the_sliding_window() {
 }
 
 #[test]
-fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
+fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_state() {
     use nxrt_preprocess::audio::{
         AnalysisFrameCount, AnalysisWindow, CenterPadding, LogMelConfig, LogMelExtractor,
         MelLogarithm, SpectrumProjection, WindowFunction, WindowSampling,
@@ -1919,14 +1919,16 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
         import_voxtral_realtime_stem_checkpoint,
     };
     let root = tempfile::tempdir().unwrap();
-    let (cfg, mut tensors) = voxtral_realtime_encoder_fixture();
+    let (mut cfg, mut tensors) = voxtral_realtime_encoder_fixture();
+    let (text, text_tensors) = voxtral_realtime_text::text_fixture();
+    cfg["text_config"] = text;
     for (name, shape) in [
         ("audio_tower.embedder.conv1.weight", vec![3, 1, 3]),
         ("audio_tower.embedder.conv1.bias", vec![3]),
         ("audio_tower.embedder.conv2.weight", vec![3, 3, 3]),
         ("audio_tower.embedder.conv2.bias", vec![3]),
-        ("multi_modal_projector.linear_1.weight", vec![3, 6]),
-        ("multi_modal_projector.linear_2.weight", vec![3, 3]),
+        ("multi_modal_projector.linear_1.weight", vec![4, 6]),
+        ("multi_modal_projector.linear_2.weight", vec![4, 4]),
     ] {
         let data = (0..shape.iter().product::<usize>())
             .map(|i| (i * 3 % 13) as f32 / 16. - 0.375)
@@ -1938,6 +1940,8 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
             bytes: voxtral_bf16_bytes(&data),
         });
     }
+    let audio_tensors = tensors.len();
+    tensors.extend(text_tensors);
     write_checkpoint(root.path(), &cfg, &tensors, true);
     let processor = json!({
         "processor_class": "VoxtralRealtimeProcessor",
@@ -2014,7 +2018,7 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
     let opts = ImportOptions::default();
     let (whole, weights) =
         import_voxtral_realtime_audio_checkpoint(root.path(), admission.clone(), opts).unwrap();
-    for t in tensors {
+    for t in &tensors[..audio_tensors] {
         let w = weights.named_initializer(&t.name).unwrap();
         assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
     }
@@ -2048,9 +2052,7 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
         Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap(),
         Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap(),
     ];
-    for (samples, audio_tokens, split) in
-        [(&prepared[..], 2, 4), (&waveform_features.data[..], 16, 8)]
-    {
+    let mut check_audio = |samples: &[f32], audio_tokens, split| {
         let stem_out = stem
             .run(&[
                 ("input_features", &input(samples, 2)),
@@ -2092,7 +2094,7 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
                 .unwrap()
         };
         let all = run(samples, 0, [&h1, &h2, &k, &v]);
-        assert_eq!(all[0].shape, [1, audio_tokens, 3]);
+        assert_eq!(all[0].shape, [1, audio_tokens, 4]);
         for (actual, expected) in all.iter().zip([
             &projected[0],
             &stem_out[1],
@@ -2114,7 +2116,16 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
         for (actual, expected) in second[1..].iter().zip(&all[1..]) {
             assert_eq!(actual.as_bytes(), expected.as_bytes());
         }
-    }
+        all
+    };
+    check_audio(&prepared, 2, 4);
+    let audio = check_audio(&waveform_features.data, 16, 8);
+    voxtral_realtime_text::assert_waveform_generation(
+        root.path(),
+        &profile.padding,
+        &plan,
+        &audio[0],
+    );
 }
 
 #[test]

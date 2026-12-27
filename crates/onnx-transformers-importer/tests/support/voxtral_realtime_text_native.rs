@@ -1,20 +1,16 @@
 use super::*;
-use onnx_transformers_importer::import_voxtral_realtime_text_checkpoint;
+use onnx_transformers_importer::{
+    VoxtralRealtimeOfflinePlan, VoxtralRealtimePadding, import_voxtral_realtime_text_checkpoint,
+};
 
-#[test]
-fn voxtral_realtime_text_conditions_tied_logits_and_replays_local_kv() {
-    let root = tempfile::tempdir().unwrap();
+pub(super) fn text_fixture() -> (Value, Vec<SourceTensor>) {
     let cfg = json!({
-        "model_type": "voxtral_realtime", "dtype": "bfloat16",
-        "audio_config": {"model_type": "voxtral_realtime_encoder", "hidden_size": 4},
-        "text_config": {
-            "model_type": "voxtral_realtime_text", "hidden_size": 4, "vocab_size": 5,
-            "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
-            "head_dim": 2, "intermediate_size": 3, "tie_word_embeddings": true,
-            "sliding_window": 3, "rope_parameters": {"rope_type": "default", "rope_theta": 1000000.0}
-        }
+        "model_type": "voxtral_realtime_text", "hidden_size": 4, "vocab_size": 5,
+        "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 2, "intermediate_size": 3, "tie_word_embeddings": true,
+        "sliding_window": 3, "rope_parameters": {"rope_type": "default", "rope_theta": 1000000.0}
     });
-    let tensors: Vec<_> = [
+    let tensors = [
         ("embed_tokens.weight", vec![5, 4]),
         ("norm.weight", vec![4]),
         ("layers.0.input_layernorm.weight", vec![4]),
@@ -43,6 +39,26 @@ fn voxtral_realtime_text_conditions_tied_logits_and_replays_local_kv() {
         }
     })
     .collect();
+    (cfg, tensors)
+}
+
+fn ints(values: &[i64], shape: Vec<usize>) -> Tensor {
+    let bytes = values
+        .iter()
+        .flat_map(|i| i.to_le_bytes())
+        .collect::<Vec<_>>();
+    Tensor::from_raw(DataType::Int64, shape, &bytes).unwrap()
+}
+
+#[test]
+fn voxtral_realtime_text_conditions_tied_logits_and_replays_local_kv() {
+    let root = tempfile::tempdir().unwrap();
+    let (text, tensors) = text_fixture();
+    let cfg = json!({
+        "model_type": "voxtral_realtime", "dtype": "bfloat16",
+        "audio_config": {"model_type": "voxtral_realtime_encoder", "hidden_size": 4},
+        "text_config": text,
+    });
     write_checkpoint(root.path(), &cfg, &tensors, true);
     let (artifact, weights) = import_voxtral_realtime_text_checkpoint(
         root.path(),
@@ -64,13 +80,6 @@ fn voxtral_realtime_text_conditions_tied_logits_and_replays_local_kv() {
         0.25, 1., -0.5, 0.125, 1., -0.125, 0.5, -1., -0.75, 0.25, -0.5, 0.75, 0.25, 0.5, -0.5,
         -0.25, 1., -1., 0.125, 0.75, 0.25, -0.5, 0.25, -0.5, 1.5, -0.125, -0.25, 0.75,
     ];
-    let ints = |values: &[i64], shape: Vec<usize>| {
-        let bytes = values
-            .iter()
-            .flat_map(|i| i.to_le_bytes())
-            .collect::<Vec<_>>();
-        Tensor::from_raw(DataType::Int64, shape, &bytes).unwrap()
-    };
     let mut run = |start, n: usize, delay, audio: &[f32], key: &Tensor, value: &Tensor| {
         let tokens = ints(&ids[start..start + n], vec![1, n]);
         let positions = ints(
@@ -130,4 +139,80 @@ fn voxtral_realtime_text_conditions_tied_logits_and_replays_local_kv() {
     assert_eq!(logits, all[0].as_bytes());
     assert_eq!(state[0].as_bytes(), all[1].as_bytes());
     assert_eq!(state[1].as_bytes(), all[2].as_bytes());
+}
+
+pub(super) fn assert_waveform_generation(
+    checkpoint: &Path,
+    padding: &VoxtralRealtimePadding,
+    plan: &VoxtralRealtimeOfflinePlan,
+    audio: &Tensor,
+) {
+    let (artifact, weights) = import_voxtral_realtime_text_checkpoint(
+        checkpoint,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let mut model = session(artifact.into_parts().0, weights, "none");
+    let [1, rows, width] = audio.shape.as_slice() else {
+        panic!(
+            "expected single-stream projected audio, got {:?}",
+            audio.shape
+        );
+    };
+    assert_eq!(*rows, plan.padded_samples / padding.samples_per_token.get());
+    let row_bytes = audio.as_bytes().len() / rows;
+    let delay = ints(&[padding.delay_tokens.try_into().unwrap()], vec![]);
+    let mut run = |start: usize, tokens: &[i64], key: &Tensor, value: &Tensor| {
+        let end = start + tokens.len();
+        let positions = (start..end)
+            .map(|position| i64::try_from(position).unwrap())
+            .collect::<Vec<_>>();
+        let embeds = Tensor::from_raw(
+            DataType::BFloat16,
+            vec![1, tokens.len(), *width],
+            &audio.as_bytes()[start * row_bytes..end * row_bytes],
+        )
+        .unwrap();
+        model
+            .run(&[
+                ("input_ids", &ints(tokens, vec![1, tokens.len()])),
+                ("position_ids", &ints(&positions, vec![1, tokens.len()])),
+                ("num_delay_tokens", &delay),
+                ("audio_embeds", &embeds),
+                ("past_state.0.key", key),
+                ("past_state.0.value", value),
+            ])
+            .unwrap()
+    };
+    let mut tokens = vec![padding.bos_id];
+    tokens.resize(1 + plan.streaming_pad_tokens, padding.streaming_pad_id);
+    assert_eq!(tokens, [1, 2, 2, 2]);
+    assert_eq!(padding.delay_tokens, 2);
+    assert!(*rows > tokens.len());
+    let empty = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap();
+    let mut out = run(0, &tokens, &empty, &empty);
+    let mut logits = out[0].as_bytes().to_vec();
+    for position in tokens.len()..*rows {
+        let vocab = out[0].shape[2];
+        let last = out[0].as_bytes().rchunks_exact(vocab * 2).next().unwrap();
+        let mut best = (0, f32::NEG_INFINITY);
+        for (id, bytes) in last.chunks_exact(2).enumerate() {
+            let score = half::bf16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+            assert!(score.is_finite());
+            if score > best.1 {
+                best = (id, score);
+            }
+        }
+        tokens.push(best.0.try_into().unwrap());
+        out = run(position, &tokens[position..], &out[1], &out[2]);
+        logits.extend_from_slice(out[0].as_bytes());
+    }
+    let replay = run(0, &tokens, &empty, &empty);
+    assert_eq!(replay[0].shape, [1, *rows, 5]);
+    assert_eq!(logits, replay[0].as_bytes());
+    for (actual, expected) in out[1..].iter().zip(&replay[1..]) {
+        assert_eq!(actual.shape, [1, 1, 2, 2]);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
 }

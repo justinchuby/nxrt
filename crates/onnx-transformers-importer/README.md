@@ -1770,7 +1770,11 @@ for a fixed reference (1.5 in the released processor) or `extract` for clip-peak
 normalization when the reference is null. Pack the mel-major output as
 `[1, mel_bins, audio_tokens, mel_frames_per_token]` in the graph's input dtype.
 The text prefix is BOS followed by the planned number of streaming-pad IDs.
-Live chunk scheduling and transcription execution are separate.
+Pass the prefix with the same number of leading projected audio rows and the
+tokenizer's `delay_tokens` as `num_delay_tokens`. On each continuation step,
+feed the generated token with the next projected audio row at its absolute
+text position and carry the decoder's returned KV history. Live chunk
+scheduling and transcription execution are separate.
 
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,
