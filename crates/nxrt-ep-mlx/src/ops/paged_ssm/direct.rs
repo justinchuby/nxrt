@@ -131,7 +131,8 @@ impl Primitive for Direct {
         }
         let specs = self.specs(x)?;
         let cap = self.capacity > 0;
-        for (i, write) in [self.state, self.updates && cap].into_iter().enumerate() {
+        let writes = [self.state, self.updates && cap];
+        for (i, write) in writes.into_iter().enumerate() {
             if !write {
                 continue;
             }
@@ -142,15 +143,8 @@ impl Primitive for Direct {
                     "state destination {i} must be contiguous {shape:?}, dtype {dtype}"
                 ));
             }
-            let addr = dst.address()?.0;
-            for (j, input) in x[..n + i].iter().enumerate() {
-                if (j < n || self.state) && input.len() != 0 && addr == input.address()?.0 {
-                    return Err(format!(
-                        "state destination {i} aliases input {j}, provide disjoint storage"
-                    ));
-                }
-            }
         }
+        primitive::check_state_writes(x, n, writes)?;
         y[0].allocate()?;
         y[1].allocate()?;
         if cap {

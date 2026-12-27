@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::raw::c_void;
 
 use crate::mlx::{self, Array, VectorArray};
+use crate::shadow::ranges_overlap;
 use crate::sys::mlx as mlxsys;
 use crate::sys::ort;
 
@@ -4862,13 +4863,6 @@ struct CopyJob {
     src: usize,
     dst: usize,
     len: usize,
-}
-
-fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
-    a_len > 0
-        && b_len > 0
-        && a_start < b_start.saturating_add(b_len)
-        && b_start < a_start.saturating_add(a_len)
 }
 
 #[cfg(target_os = "macos")]

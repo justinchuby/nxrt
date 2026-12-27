@@ -391,11 +391,21 @@ impl Drop for VectorArray {
     }
 }
 
+thread_local! {
+    // MLX reports synchronous encoder exceptions through its C error handler.
+    // Never attach another thread's error or an earlier call's error to eval.
+    static EVAL_ERROR: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
 /// Evaluate the whole boundary graph in one shot (mirrors the C++ single-`mlx_eval` boundary).
 pub fn eval(outputs: &VectorArray) -> Result<(), String> {
+    EVAL_ERROR.set(None);
     let rc = unsafe { mlx::mlx_eval(outputs.as_raw()) };
     if rc != 0 {
-        return Err("mlx_eval failed".to_string());
+        return Err(match EVAL_ERROR.take() {
+            Some(message) => format!("mlx_eval failed: {message}"),
+            None => format!("mlx_eval failed (status {rc}), check the MLX runtime log"),
+        });
     }
     Ok(())
 }
@@ -665,6 +675,7 @@ unsafe extern "C" fn log_mlx_error(
     let _ = std::panic::catch_unwind(|| {
         let msg = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy();
         log::error!("MLX error: {msg}");
+        EVAL_ERROR.set(Some(msg.into_owned()));
     });
 }
 
