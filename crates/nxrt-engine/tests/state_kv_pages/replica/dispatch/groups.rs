@@ -385,36 +385,9 @@ fn reject_incompatible_query_groups_before_allocating() -> anyhow::Result<()> {
         err.to_string().contains("requires query width 3"),
         "{err:#}"
     );
-    // Checking only the largest static extent would accept this region.
-    // Each history gets four queries in this particular replica layout.
-    let mut g = GraphBuilder::new(Limits {
-        max_nodes: 2,
-        max_inline_bytes: 0,
-    });
-    let past = g.kv_state_input("bank")?;
-    for (name, width) in [("long", 4usize), ("short", 1)] {
-        let q = g.input(
-            name,
-            DataType::Float32,
-            vec![1.into(), 2.into(), width.into(), 2.into()],
-        )?;
-        let y = past.attention(&mut g.ops(), &q, None)?;
-        g.output(&format!("{name}_out"), &y)?;
-    }
-    let graph = g.finish()?;
-    let bank = NativeKvInput {
-        input: graph.inputs()[0],
-        capacity: 32768.try_into()?,
-    };
-    let graph = NativeStateGraph::new(graph, &[bank]).map_err(anyhow::Error::msg)?;
-    let mut regions = graph
-        .partition_kv_rows()
-        .expect("valid independent readers")
-        .regions;
-    assert_eq!(regions.len(), 1);
-    let err = compile(8, regions.pop().unwrap().0);
+    let err = compile(6, mixed_bank(false)?);
     assert!(
-        err.to_string().contains("requires query width 1"),
+        err.to_string().contains("requires query width 4"),
         "{err:#}"
     );
     let err = compile(8, super::region()?);
@@ -422,5 +395,185 @@ fn reject_incompatible_query_groups_before_allocating() -> anyhow::Result<()> {
         err.to_string().contains("one table row per query"),
         "{err:#}"
     );
+    Ok(())
+}
+
+fn mixed_graph(symbolic: bool) -> anyhow::Result<(Graph, NativeKvInput)> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let past = g.kv_state_input("bank")?;
+    let length = g.symbol("keys")?;
+    // Neither declaration states that the query axis broadcasts.
+    // Sharing one mask across unequal widths forces that axis to one.
+    let mask_rows = g.symbol("mask_rows")?;
+    let keep = g.input("keep", DataType::Bool, vec![mask_rows, length])?;
+    let wide = if symbolic {
+        g.symbol("queries")?
+    } else {
+        4.into()
+    };
+    for (name, width) in [("short", 1.into()), ("long", wide)] {
+        let q = g.input(
+            name,
+            DataType::Float32,
+            vec![1.into(), 2.into(), width, 2.into()],
+        )?;
+        let mut options = KvAttentionOptions::default();
+        options.visibility.causal = true;
+        let y = past.attention_with_options(&mut g.ops(), &q, options, Some(&keep))?;
+        g.output(&format!("{name}_out"), &y)?;
+    }
+    let graph = g.finish()?;
+    let bank = NativeKvInput {
+        input: graph.inputs()[0],
+        capacity: 64.try_into()?,
+    };
+    Ok((graph, bank))
+}
+
+#[test]
+fn symbolic_mask_keeps_exact_constraints_from_other_ports() -> anyhow::Result<()> {
+    // The two readers require a shared singleton mask row. Giving that
+    // symbol to the long context as well would require it to equal four.
+    let (mut graph, bank) = mixed_graph(false)?;
+    let axis = graph.value(graph.inputs()[1]).tensor_shape().unwrap()[0];
+    let output = graph.outputs()[1];
+    let mut shape = graph.value(output).tensor_shape().unwrap().clone();
+    shape[2] = axis;
+    graph.value_mut(output).set_shape(shape);
+    let err = NativeStateGraph::new(graph, &[bank])
+        .err()
+        .expect("contradictory mask axis");
+    assert!(err.contains("cannot broadcast extent 4"), "{err}");
+    Ok(())
+}
+
+fn mixed_bank(symbolic: bool) -> anyhow::Result<KvRowRegion> {
+    let (graph, bank) = mixed_graph(symbolic)?;
+    let graph = NativeStateGraph::new(graph, &[bank]).map_err(anyhow::Error::msg)?;
+    let mut regions = graph
+        .partition_kv_rows()
+        .expect("valid independent readers")
+        .regions;
+    assert_eq!(regions.len(), 1);
+    Ok(regions.pop().unwrap().0)
+}
+
+#[test]
+fn different_query_widths_share_pages_and_padding() -> anyhow::Result<()> {
+    exercise_mixed(None)
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement"]
+fn metal_different_query_widths_share_pages_and_padding() -> anyhow::Result<()> {
+    exercise_mixed(Some(metal()?))
+}
+
+fn exercise_mixed(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    append(&cpu, &head, 1.)?;
+    let short = append(&cpu, &head, 2.)?;
+    for i in 3..17 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let long = append(&cpu, &head, 17.)?;
+    let layout = ReplicaLayout {
+        queries: 8,
+        ..LAYOUT
+    };
+    let placement = || match &plugin {
+        Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+        None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+    };
+    // One K/V pool, one table, one length vector, one padding row per
+    // history and exactly five Q and context rows per history and head.
+    let limit = 3 * 16 * 16 + 2 * 2 * 4 + 2 * 8 + 2 * 32 + 2 * 2 * 5 * 2 * 4 * 2;
+    let err = store
+        .compile_bound_rows(layout, mixed_bank(false)?, placement(), limit - 1, false)
+        .err()
+        .expect("one byte short");
+    assert!(
+        format!("{err:#}").contains(&format!("{limit} binding bytes")),
+        "{err:#}"
+    );
+    let rows = [("short", &[0.; 4][..]), ("long", &[0.; 16][..])];
+    let mut keep = [1; 17];
+    keep[1] = 0;
+    let masks = [2, 17].map(|n| [("keep", KvRowMask::padding(&keep[..n]))]);
+    let batch = [short.get(), long.get()].map(|h| {
+        (
+            h,
+            KvRowInputs {
+                rows: &rows,
+                masks: &masks[usize::from(h.rows() == 17)],
+            },
+        )
+    });
+    for bound in [true, false] {
+        let mut reader = if bound {
+            store.compile_bound_rows(layout, mixed_bank(false)?, placement(), limit, false)?
+        } else {
+            store
+                .host_replica(layout, &HostTensorAllocator::standalone())?
+                .compile_rows(mixed_bank(true)?, placement())?
+        };
+        assert_eq!(reader.runs_per_batch(), 1);
+        if plugin.is_some() {
+            assert!(
+                reader.graph().num_nodes() > 0
+                    && reader.graph().nodes().values().all(is_plugin_fused_node)
+            );
+        }
+        for round in 0..2 {
+            let (out, writes) = reader.read(&batch)?;
+            assert_eq!(writes.kv_bytes, if round == 0 { 19 * 16 } else { 0 });
+            assert_eq!(writes.pages, if round == 0 { 3 } else { 0 });
+            assert_eq!(out.len(), 2);
+            for (contexts, length) in out.iter().zip([2usize, 17]) {
+                assert_eq!(contexts.len(), 2);
+                for (ctx, n) in contexts.iter().zip([1, 4]) {
+                    assert_eq!(ctx.len(), 2 * n * 2);
+                    for (i, xy) in ctx.chunks_exact(2).enumerate() {
+                        let end = (length + i % n + 1).saturating_sub(n);
+                        let visible = (1..=end).filter(|&k| k != 2);
+                        let avg =
+                            visible.clone().sum::<usize>() as f32 / visible.count().max(1) as f32;
+                        assert!(
+                            (xy[0] - avg).abs() < 2e-5 && (xy[1] + avg).abs() < 2e-5,
+                            "length {length}, rows {n}, i {i}, {xy:?} vs {avg}"
+                        );
+                    }
+                }
+            }
+            if round == 0 {
+                let mut bad = batch;
+                let wrong = [("short", &[0.; 16][..]), ("long", &[0.; 4][..])];
+                bad[1].1.rows = &wrong;
+                assert!(reader.read(&bad).is_err());
+                // Four mask rows fit the long reader only. A failed bind
+                // must leave the previous resident pages intact.
+                let mut bad = batch;
+                let words = keep.repeat(4);
+                let grid = [("keep", KvRowMask::Boolean([1, 1, 4, 17], &words))];
+                bad[1].1.masks = &grid;
+                assert!(reader.read(&bad).is_err());
+            }
+        }
+        if bound {
+            let stats = reader
+                .binding_transfers()
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 32);
+            assert!(!stats.contains_key("mask1"));
+            for (name, output, n) in [("q", "context", 1), ("q1", "context1", 4)] {
+                assert_eq!(stats[name].host_upload_bytes, 2 * 2 * 2 * n * 2 * 4);
+                assert_eq!(stats[output].host_download_bytes, 2 * 2 * 2 * n * 2 * 4);
+            }
+        }
+    }
     Ok(())
 }

@@ -96,9 +96,10 @@ pub(super) fn plan_readers(
     layer: LayerTensorConfig,
     size: usize,
     region: &KvRowRegion,
+    widest: NonZeroUsize,
     limit: Option<usize>,
 ) -> Result<(Graph, ReaderPorts, Schedule)> {
-    let mut policies = Policy::resolve(region, size, layout.queries / layout.batch)?;
+    let mut policies = Policy::resolve(region, size, widest)?;
     let first = policies[0];
     let build = |rules: &[Policy], schedule| -> Result<_> {
         let (g, ports) = reader_graph(layout, layer, size, region, rules, schedule)?;
@@ -122,7 +123,11 @@ pub(super) fn plan_readers(
     // Attention's existing grouped head axis. Every operand other than
     // Q must be independent of the reader, including the logical window.
     let common_end = identical(region.reader_length_sources());
-    if common_score && common_end && identical(region.reader_options()) {
+    if common_score
+        && common_end
+        && identical(region.reader_options())
+        && policies.iter().all(|p| p.width == first.width)
+    {
         if identical(region.reader_queries()) {
             return build(&[first], Schedule::Repeat);
         }
@@ -146,7 +151,7 @@ pub(super) fn plan_readers(
                 .filter(|&h| {
                     nxrt_ir::checked_expected_bytes(
                         DataType::Float32,
-                        &[layout.batch, h, layout.queries / layout.batch, largest],
+                        &[layout.batch, h, first.width, largest],
                     )
                     .is_some_and(|n| n <= isize::MAX as usize)
                 })

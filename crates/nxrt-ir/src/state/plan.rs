@@ -678,6 +678,10 @@ impl KvPlan {
         let mut facts = HashMap::new();
         let mut controls = HashMap::new();
         let mut checked_masks = HashSet::new();
+        // A symbolic broadcast axis may be one or the consumer extent.
+        // Intersect these alternatives before checking any exact symbol
+        // assignments. The first reader must not bind every sibling.
+        let mut broadcasts = (!bound).then(HashMap::new);
         // An invocation supplies retained histories instead of tensor feeds.
         // Bind both original declarations before resolving dependent symbols.
         let paired = matches!(boundary, Boundary::Invocation) && self.has_tensor_history();
@@ -1054,8 +1058,22 @@ impl KvPlan {
                             || (Some(id) == keep && target.is_some_and(|t| t.repeats_keys()));
                         if !grid {
                             for (i, axis) in expected.iter_mut().enumerate() {
-                                if (i != 3 || repeat) && supplied[i] == Some(1) {
+                                if i == 3 && !repeat {
+                                    continue;
+                                }
+                                if supplied[i] == Some(1) {
                                     *axis = Some(1);
+                                } else if let Some(broadcasts) = &mut broadcasts
+                                    && supplied[i].is_none()
+                                    && let Some(extent) = *axis
+                                    && let Dim::Symbolic(symbol) = self.ports[&id].shape[i]
+                                {
+                                    let (_, _, allowed) =
+                                        broadcasts.entry(symbol).or_insert((id, i, extent));
+                                    if *allowed != extent {
+                                        *allowed = 1;
+                                    }
+                                    *axis = None;
                                 }
                             }
                         }
@@ -1092,6 +1110,21 @@ impl KvPlan {
                         }
                     }
                 }
+            }
+        }
+        for (symbol, (id, axis, allowed)) in broadcasts.into_iter().flatten() {
+            if let Some(&actual) = symbols.get(&symbol)
+                && actual != 1
+                && actual != allowed
+            {
+                let choices = if allowed == 1 {
+                    "1".to_owned()
+                } else {
+                    format!("1 or {allowed}")
+                };
+                return Err(error(format!(
+                    "mask {id:?} axis {axis} cannot broadcast extent {actual}, supply {choices} for the shared dimension"
+                )));
             }
         }
         if uniform {
