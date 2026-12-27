@@ -1482,88 +1482,92 @@ pub(crate) fn vector_path_available() -> bool {
     }
 }
 
-/// Approximate kernels use one implementation for all nonempty lengths on a
-/// given CPU. Only exact kernels opt into the short scalar path.
-/// Both NEON and AVX2 handle partial vectors, including a single element.
-///
-/// `input` and `output` must have equal length; the caller guarantees it.
-macro_rules! dispatch {
-    (@observe $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {
-        dispatch!(@route true, 1, $input, $output, $scalar, $vector, $neon)
-    };
-    ($input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {
-        dispatch!(@route false, 1, $input, $output, $scalar, $vector, $neon)
-    };
-    (@exact $input:expr, $output:expr, $scalar:expr, $vector:expr) => {
-        dispatch!(@route false, SIMD_MIN_LEN, $input, $output, $scalar, $vector)
-    };
-    (@route $observe:literal, $min:expr, $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {{
-        #[cfg(all(target_arch = "aarch64", not(miri)))]
-        {
-            let input: &[f32] = $input;
-            let output: &mut [f32] = $output;
-            debug_assert_eq!(input.len(), output.len());
-            if input.len() >= $min && std::arch::is_aarch64_feature_detected!("neon") {
-                if $observe {
-                    crate::dispatch_ledger::record_with(|| {
-                        crate::dispatch_ledger::Observation::elementwise(
-                            crate::dispatch_ledger::KernelFamily::Activations,
-                            "f32",
-                            input.len(),
-                            crate::dispatch_ledger::Isa::Neon,
-                        )
-                    });
-                }
-                // Choose once for the entire slice, including short tail chunks.
-                // SAFETY: runtime detection above; map bounds every lane access.
-                run_chunked(input, output, |i, o| unsafe { $neon(i, o) });
-                return;
-            }
-        }
-        dispatch!(@route $observe, $min, $input, $output, $scalar, $vector);
-    }};
+#[inline]
+fn record_activation(len: usize, isa: crate::dispatch_ledger::Isa) {
+    use crate::dispatch_ledger::{KernelFamily, Observation, record_with};
+    record_with(|| Observation::elementwise(KernelFamily::Activations, "f32", len, isa));
+}
 
-    (@route $observe:literal, $min:expr, $input:expr, $output:expr, $scalar:expr, $vector:expr) => {{
-        let input: &[f32] = $input;
-        let output: &mut [f32] = $output;
-        debug_assert_eq!(input.len(), output.len());
-        #[cfg(target_arch = "x86_64")]
-        {
-            if input.len() >= $min && vector_path_available() {
-                if $observe {
-                    crate::dispatch_ledger::record_with(|| {
-                        crate::dispatch_ledger::Observation::elementwise(
-                            crate::dispatch_ledger::KernelFamily::Activations,
-                            "f32",
-                            input.len(),
-                            crate::dispatch_ledger::Isa::Avx2Fma,
-                        )
-                    });
-                }
-                // Resolve the ISA once before splitting work across threads.
-                // SAFETY: guarded by the runtime AVX2+FMA detection above.
-                run_chunked(input, output, |i, o| unsafe { $vector(i, o) });
-                return;
-            }
-        }
-        if $observe {
-            crate::dispatch_ledger::record_with(|| {
-                crate::dispatch_ledger::Observation::elementwise(
-                    crate::dispatch_ledger::KernelFamily::Activations,
-                    "f32",
-                    input.len(),
-                    crate::dispatch_ledger::Isa::Scalar,
-                )
-            });
-        }
+#[inline]
+fn run_serial(input: &[f32], output: &mut [f32], body: impl FnOnce(&[f32], &mut [f32])) {
+    body(input, output);
+}
+
+/// Select the ISA once per slice. Only exact kernels may switch to scalar
+/// arithmetic for short inputs. The scalar scheduler is independent of this
+/// decision. Bias kernels must split at row boundaries on every ISA.
+macro_rules! dispatch {
+    (@observe $i:ident, $o:ident, $scalar:path, $avx:path, $neon:path) => {
+        dispatch!(@flat true, 1, $i, $o, $scalar, $avx, $neon; run_chunked())
+    };
+    ($i:ident, $o:ident, $scalar:path, $avx:path, $neon:path) => {
+        dispatch!($i, $o, $scalar, $avx, $neon; run_chunked())
+    };
+    ($i:ident, $o:ident, $scalar:path, $avx:path, $neon:path; $scheduler:ident $args:tt) => {
+        dispatch!(@flat false, 1, $i, $o, $scalar, $avx, $neon; $scheduler $args)
+    };
+    (@exact $i:ident, $o:ident, $scalar:expr, $avx:path) => {
+        dispatch!(@exact $i, $o, $scalar, $avx; run_chunked())
+    };
+    (@exact $i:ident, $o:ident, $scalar:expr, $avx:path; $scheduler:ident $args:tt) => {
+        dispatch!(@flat false, SIMD_MIN_LEN, $i, $o, $scalar, $avx; $scheduler $args)
+    };
+    (@flat $observe:literal, $min:expr, $i:ident, $o:ident, $scalar:expr, $avx:path $(, $neon:path)?; $scheduler:ident($($arg:ident),*)) => {{
+        dispatch!(@select $observe, $min, $i, $o, $avx $(, $neon)?; ($($arg),*));
         let scalar = $scalar;
-        run_chunked(input, output, |i, o| {
-            for (o, &i) in o.iter_mut().zip(i) {
-                *o = scalar(i);
+        $scheduler($i, $o, |input, output| {
+            for (y, &x) in output.iter_mut().zip(input) {
+                *y = scalar(x $(, $arg)*);
             }
         });
     }};
+    (@rows $i:ident, $o:ident, $bias:ident, $width:ident, $scalar:path, $avx:path, $neon:path) => {{
+        debug_assert_eq!($bias.len(), $width);
+        debug_assert_ne!($width, 0);
+        dispatch!(@select false, 1, $i, $o, $avx, $neon; [$bias, $width]);
+        run_chunked_rows($i, $o, $width, |input, output| {
+            for (xs, ys) in input.chunks($width).zip(output.chunks_mut($width)) {
+                for ((y, &x), &b) in ys.iter_mut().zip(xs).zip($bias) {
+                    *y = $scalar(x + b);
+                }
+            }
+        });
+    }};
+    (@select $observe:literal, $min:expr, $i:ident, $o:ident, $avx:path $(, $neon:path)?; $layout:tt) => {{
+        use crate::dispatch_ledger::Isa;
+        debug_assert_eq!($i.len(), $o.len());
+        $(
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            if $i.len() >= $min && std::arch::is_aarch64_feature_detected!("neon") {
+                if $observe {
+                    record_activation($i.len(), Isa::Neon);
+                }
+                dispatch!(@run $i, $o, $neon, $layout);
+                return;
+            }
+        )?
+        #[cfg(target_arch = "x86_64")]
+        if $i.len() >= $min && vector_path_available() {
+            if $observe {
+                record_activation($i.len(), Isa::Avx2Fma);
+            }
+            dispatch!(@run $i, $o, $avx, $layout);
+            return;
+        }
+        if $observe {
+            record_activation($i.len(), Isa::Scalar);
+        }
+    }};
+    (@run $i:ident, $o:ident, $kernel:path, ($($arg:ident),*)) => {
+        // SAFETY: @select checked the ISA. The kernel bounds partial vectors.
+        run_chunked($i, $o, |x, y| unsafe { $kernel(x, y $(, $arg)*) })
+    };
+    (@run $i:ident, $o:ident, $kernel:path, [$bias:ident, $width:ident]) => {
+        // SAFETY: @select checked the ISA. @rows verified the bias layout.
+        run_chunked_rows($i, $o, $width, |x, y| unsafe { $kernel(x, $bias, $width, y) })
+    };
 }
+
 /// `y = tanh(x)`.
 pub(crate) fn tanh_f32_slice(input: &[f32], output: &mut [f32]) {
     dispatch!(input, output, tanh_scalar, tanh_avx2, neon_erf::tanh);
@@ -1697,20 +1701,7 @@ pub(crate) fn cos_f32_slice(input: &[f32], output: &mut [f32]) {
 
 /// `y = LeakyRelu(x, alpha)`.
 pub(crate) fn leaky_relu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
-    debug_assert_eq!(input.len(), output.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if input.len() >= SIMD_MIN_LEN && vector_path_available() {
-            // SAFETY: guarded by the runtime AVX2+FMA detection above.
-            run_chunked(input, output, |i, o| unsafe {
-                leaky_relu_avx2(i, o, alpha)
-            });
-            return;
-        }
-    }
-    for (y, x) in output.iter_mut().zip(input) {
-        *y = leaky_relu_scalar(*x, alpha);
-    }
+    dispatch!(@exact input, output, leaky_relu_scalar, leaky_relu_avx2; run_serial(alpha));
 }
 
 // Historical ARM64 bodies used only by the same-binary absorption diagnostic.
@@ -1719,86 +1710,22 @@ pub(crate) fn leaky_relu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32
 
 /// `y = HardSigmoid(x, alpha, beta)`.
 pub(crate) fn hard_sigmoid_f32_slice(input: &[f32], output: &mut [f32], alpha: f32, beta: f32) {
-    debug_assert_eq!(input.len(), output.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if input.len() >= SIMD_MIN_LEN && vector_path_available() {
-            // SAFETY: guarded by the runtime AVX2+FMA detection above.
-            run_chunked(input, output, |i, o| unsafe {
-                hard_sigmoid_avx2(i, o, alpha, beta)
-            });
-            return;
-        }
-    }
-    for (y, x) in output.iter_mut().zip(input) {
-        *y = hard_sigmoid_scalar(*x, alpha, beta);
-    }
+    dispatch!(@exact input, output, hard_sigmoid_scalar, hard_sigmoid_avx2; run_serial(alpha, beta));
 }
 
 /// `y = ThresholdedRelu(x, alpha)`.
 pub(crate) fn thresholded_relu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
-    debug_assert_eq!(input.len(), output.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if input.len() >= SIMD_MIN_LEN && vector_path_available() {
-            // SAFETY: guarded by the runtime AVX2+FMA detection above.
-            run_chunked(input, output, |i, o| unsafe {
-                thresholded_relu_avx2(i, o, alpha)
-            });
-            return;
-        }
-    }
-    for (y, x) in output.iter_mut().zip(input) {
-        *y = thresholded_relu_scalar(*x, alpha);
-    }
+    dispatch!(@exact input, output, thresholded_relu_scalar, thresholded_relu_avx2; run_serial(alpha));
 }
 
 /// `y = Selu(x, alpha, gamma)`.
 pub(crate) fn selu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32, gamma: f32) {
-    debug_assert_eq!(input.len(), output.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if vector_path_available() {
-            // SAFETY: guarded by the runtime AVX2+FMA detection above.
-            run_chunked(input, output, |i, o| unsafe {
-                selu_avx2(i, o, alpha, gamma)
-            });
-            return;
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        // SAFETY: runtime NEON detection; map bounds every lane access.
-        run_chunked(input, output, |i, o| unsafe {
-            neon_erf::selu(i, o, alpha, gamma)
-        });
-        return;
-    }
-    for (y, x) in output.iter_mut().zip(input) {
-        *y = selu_scalar(*x, alpha, gamma);
-    }
+    dispatch!(input, output, selu_scalar, selu_avx2, neon_erf::selu; run_serial(alpha, gamma));
 }
 
 /// `y = Elu(x, alpha)`.
 pub(crate) fn elu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
-    debug_assert_eq!(input.len(), output.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if vector_path_available() {
-            // SAFETY: guarded by the runtime AVX2+FMA detection above.
-            run_chunked(input, output, |i, o| unsafe { elu_avx2(i, o, alpha) });
-            return;
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        // SAFETY: runtime NEON detection; map bounds every lane access.
-        run_chunked(input, output, |i, o| unsafe { neon_erf::elu(i, o, alpha) });
-        return;
-    }
-    for (y, x) in output.iter_mut().zip(input) {
-        *y = elu_scalar(*x, alpha);
-    }
+    dispatch!(input, output, elu_scalar, elu_avx2, neon_erf::elu; run_serial(alpha));
 }
 
 /// `y = max(0,x) + min(0, alpha·(exp(x/alpha) − 1))`, `Celu`.
@@ -1806,55 +1733,13 @@ pub(crate) fn elu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
 /// `alpha` must be non-zero; ONNX requires it and the reciprocal below would
 /// otherwise be infinite.
 pub(crate) fn celu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
-    debug_assert_eq!(input.len(), output.len());
     debug_assert!(alpha != 0.0);
-    #[cfg(target_arch = "x86_64")]
-    {
-        if vector_path_available() {
-            // SAFETY: guarded by the runtime AVX2+FMA detection above.
-            run_chunked(input, output, |i, o| unsafe { celu_avx2(i, o, alpha) });
-            return;
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        // SAFETY: runtime NEON detection; map bounds every lane access.
-        run_chunked(input, output, |i, o| unsafe { neon_erf::celu(i, o, alpha) });
-        return;
-    }
-    run_chunked(input, output, |i, o| {
-        for (o, &i) in o.iter_mut().zip(i) {
-            *o = celu_scalar(i, alpha);
-        }
-    });
+    dispatch!(input, output, celu_scalar, celu_avx2, neon_erf::celu; run_chunked(alpha));
 }
 
 /// `y = x·sigmoid(alpha·x)`, the `QuickGelu` / Swish form.
 pub(crate) fn quick_gelu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
-    debug_assert_eq!(input.len(), output.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if vector_path_available() {
-            // SAFETY: guarded by the runtime AVX2+FMA detection above.
-            run_chunked(input, output, |i, o| unsafe {
-                quick_gelu_avx2(i, o, alpha)
-            });
-            return;
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        // SAFETY: runtime NEON detection; map bounds every lane access.
-        run_chunked(input, output, |i, o| unsafe {
-            neon_erf::quick_gelu(i, o, alpha)
-        });
-        return;
-    }
-    run_chunked(input, output, |i, o| {
-        for (o, &i) in o.iter_mut().zip(i) {
-            *o = quick_gelu_scalar(i, alpha);
-        }
-    });
+    dispatch!(input, output, quick_gelu_scalar, quick_gelu_avx2, neon_erf::quick_gelu; run_chunked(alpha));
 }
 
 /// `tanh_gelu(x[i] + bias[i % width])` for every element, without ever
@@ -1878,36 +1763,7 @@ pub(crate) fn tanh_gelu_bias_f32_slice(
     width: usize,
     output: &mut [f32],
 ) {
-    debug_assert_eq!(input.len(), output.len());
-    debug_assert_eq!(bias.len(), width);
-    debug_assert!(width != 0);
-    #[cfg(target_arch = "x86_64")]
-    {
-        // Use the same polynomial as the unbiased kernel even for narrow rows.
-        if vector_path_available() {
-            // SAFETY: guarded by the runtime AVX2+FMA detection above; the
-            // debug asserts above are the caller's contract.
-            run_chunked_rows(input, output, width, |i, o| unsafe {
-                tanh_gelu_bias_avx2(i, bias, width, o)
-            });
-            return;
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        // SAFETY: runtime NEON detection; the row mapper bounds every tail.
-        run_chunked_rows(input, output, width, |i, o| unsafe {
-            neon_erf::tanh_gelu_bias(i, bias, width, o)
-        });
-        return;
-    }
-    run_chunked_rows(input, output, width, |i, o| {
-        for (row_in, row_out) in i.chunks(width).zip(o.chunks_mut(width)) {
-            for ((o, &v), &b) in row_out.iter_mut().zip(row_in).zip(bias) {
-                *o = tanh_gelu_scalar(v + b);
-            }
-        }
-    });
+    dispatch!(@rows input, output, bias, width, tanh_gelu_scalar, tanh_gelu_bias_avx2, neon_erf::tanh_gelu_bias);
 }
 
 /// `erf_gelu(x[i] + bias[i % width])`, the `BiasGelu` contrib op.
@@ -1921,35 +1777,7 @@ pub(crate) fn erf_gelu_bias_f32_slice(
     width: usize,
     output: &mut [f32],
 ) {
-    debug_assert_eq!(input.len(), output.len());
-    debug_assert_eq!(bias.len(), width);
-    debug_assert!(width != 0);
-    #[cfg(target_arch = "x86_64")]
-    {
-        if vector_path_available() {
-            // SAFETY: guarded by the runtime AVX2+FMA detection above; the
-            // debug asserts above are the caller's contract.
-            run_chunked_rows(input, output, width, |i, o| unsafe {
-                erf_gelu_bias_avx2(i, bias, width, o)
-            });
-            return;
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        // SAFETY: runtime NEON detection; the row mapper bounds every tail.
-        run_chunked_rows(input, output, width, |i, o| unsafe {
-            neon_erf::gelu_bias(i, bias, width, o)
-        });
-        return;
-    }
-    run_chunked_rows(input, output, width, |i, o| {
-        for (row_in, row_out) in i.chunks(width).zip(o.chunks_mut(width)) {
-            for ((o, &v), &b) in row_out.iter_mut().zip(row_in).zip(bias) {
-                *o = erf_gelu_scalar(v + b);
-            }
-        }
-    });
+    dispatch!(@rows input, output, bias, width, erf_gelu_scalar, erf_gelu_bias_avx2, neon_erf::gelu_bias);
 }
 
 // ---------------------------------------------------------------------------
@@ -3458,14 +3286,14 @@ mod tests {
         eprintln!("tanh worst scaled error: {worst:e}");
     }
 
-    fn check_chunk_lengths(activate: fn(&[f32], &mut [f32])) {
+    fn check_chunk_lengths(activate: impl Fn(&[f32], &mut [f32], usize)) {
         let input: Vec<_> = (-64..=64).map(|i| i as f32 / 13.0).collect();
-        let mut whole = vec![0.0; input.len()];
-        activate(&input, &mut whole);
         for width in [1, 2, 3, 4, 7, 8, 17, 31, 32, 33] {
+            let mut whole = vec![0.0; input.len()];
+            activate(&input, &mut whole, width);
             let mut split = vec![f32::NAN; input.len()];
             for (x, y) in input.chunks(width).zip(split.chunks_mut(width)) {
-                activate(x, y);
+                activate(x, y, width);
             }
             for (i, (a, b)) in whole.iter().zip(split).enumerate() {
                 assert_eq!(a.to_bits(), b.to_bits(), "width {width}, index {i}");
@@ -3480,7 +3308,8 @@ mod tests {
             ($name:ident, $kernel:expr) => {
                 #[test]
                 fn $name() {
-                    check_chunk_lengths($kernel);
+                    let kernel: fn(&[f32], &mut [f32]) = $kernel;
+                    check_chunk_lengths(|x, y, _| kernel(x, y));
                 }
             };
         }
@@ -3521,13 +3350,20 @@ mod tests {
         check!(elu, |x, y| elu_f32_slice(x, y, 1.5));
         check!(celu, |x, y| celu_f32_slice(x, y, 1.25));
         check!(quick_gelu, |x, y| quick_gelu_f32_slice(x, y, 1.702));
-        check!(bias_gelu, |x, y| erf_gelu_bias_f32_slice(x, &[0.125], 1, y));
-        check!(bias_fast_gelu, |x, y| tanh_gelu_bias_f32_slice(
-            x,
-            &[0.125],
-            1,
-            y
-        ));
+        #[test]
+        fn bias_gelu_rows() {
+            check_bias_rows(erf_gelu_bias_f32_slice);
+        }
+
+        #[test]
+        fn bias_fast_gelu_rows() {
+            check_bias_rows(tanh_gelu_bias_f32_slice);
+        }
+
+        fn check_bias_rows(activate: fn(&[f32], &[f32], usize, &mut [f32])) {
+            let bias = std::array::from_fn::<_, 33, _>(|i| (i + 1) as f32 / 8.0);
+            check_chunk_lengths(|x, y, width| activate(x, &bias[..width], width, y));
+        }
     }
 
     #[test]
