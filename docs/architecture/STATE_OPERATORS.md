@@ -2405,20 +2405,19 @@ runtime responsible for that copy.
 #### Recover directly on a larger profile
 
 If the old runtime is unavailable, a replacement may only support a
-larger capacity. With an exact Host checkpoint, run the next step there
-without recreating the small profile. Choose the source explicitly.
-Use `stage_repair` for an equal-shape copy that preserves the epoch.
-Use `plan_growth_from_checkpoint` when the new capacity and the next
-step must commit together.
+larger capacity. An exact Device pin or Host checkpoint can supply the
+next step directly. Use an equal-shape handoff to preserve the epoch.
+Use growth to commit the new capacity and the next step together.
 
 ```text
-old Device n ── reserve ──────────────────────────────────────┐
-      │                                                      │
-      └─ saved Host n → grow live rows into upload buffers    │
-                       upload unchanged slots from same pin   │
-                                  ↓                          │
-                        larger Device step + fence            │
-                                  └─────────── publish once → n+1
+head at n ── reserve ───────────────────────────────┐
+                                                    │
+saved Device n  ─┐                                  │
+                 ├─ choose one → grow live rows     │
+saved Host n    ─┘               keep other slots   │
+                                        ↓           │
+                            larger step + fence     │
+                                        └─ publish → n+1
 ```
 
 ```rust
@@ -2430,13 +2429,19 @@ let ready = inputs.warmup(&ordinary, &mut outputs, scratch_limit)?;
 let next = ready.publish()?;
 ```
 
-The plan pins the checkpoint through staging. A stale epoch or another
-lineage fails before any transfer. Every slot comes from the same cut,
-including unchanged slots that could otherwise share a Device allocation.
-Upload unchanged slots directly from the pin. Only slots that need a new
-layout count toward the peak Host staging budget. No command goes to the
-source runtime. Keep the checkpoint until success
-to retry after a failed upload, lost fence or cancellation.
+For a Device pin retained with `into_pin()`, replace the planning call
+with `larger.plan_growth_from_replica(head.reserve(saved.version())?,
+&saved, &prefixes)?`. The plan retains the selected pin through staging.
+A stale epoch or another lineage fails before any transfer. Every slot
+comes from the same cut. The ticket supplies write authority even when
+its original runtime has lost a fence.
+
+With a Host checkpoint, upload unchanged slots directly from the pin.
+Only slots that need a new layout count toward peak Host staging. With
+a Device pin, read live prefixes from that runtime. Unchanged slots
+share backing within the same runtime or use the bounded Host bridge.
+Keep an independent pin until success to allow another attempt after a
+failed upload, lost fence or cancellation.
 
 [The C fixture](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
 moves a two-row FP32 buffer from width two to four plus a scalar carry
@@ -2448,6 +2453,10 @@ transfer volume. With an empty prefix only the
 4-byte carry is read back. From an existing 20-byte Host checkpoint
 the same step needs zero readback, 36 uploaded bytes and 32 bytes of
 temporary Host staging. The checkpoint itself is accounted separately.
+The standby test loses the primary fence, cancels the first larger
+dispatch and retries from the retained Device copy. Each attempt reads
+20 bytes from the standby and uploads 36 bytes. The original head stays
+on the failed runtime through both attempts until the retry publishes.
 The test reverses output order and defers the
 scalar update until Flush. It also injects failures during readback,
 upload, the first fence and an unrelated later fence.

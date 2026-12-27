@@ -152,9 +152,34 @@ pub struct ResidentHandoff<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum HandoffInput<'a> {
+pub(super) enum HandoffInput<'a> {
     Device(&'a ResidentState),
     Host(&'a VersionPin<TensorState>),
+}
+
+impl HandoffInput<'_> {
+    pub(super) fn shares_with(self, target: &ResidentFeedbackSession) -> bool {
+        matches!(self, Self::Device(state)
+            if target.stream().shares_runtime_with(&state.layout.stream))
+    }
+
+    // Growth and equal-profile transfers must import unchanged slots
+    // from the same selected representation, with identical ownership.
+    pub(super) fn import(
+        self,
+        target: &ResidentFeedbackSession,
+        i: usize,
+        host_staging: usize,
+    ) -> nxrt_ep_api::Result<PluginDeviceTensor> {
+        match self {
+            Self::Host(pin) => target.upload_pinned_slot(pin, i),
+            Self::Device(base) => {
+                target
+                    .stream()
+                    .import_resident(&base.layout.stream, &base.values[i], host_staging)
+            }
+        }
+    }
 }
 
 /// A complete, fenced representation of the original logical version.
@@ -282,14 +307,7 @@ impl<'a> ResidentHandoff<'a> {
             HandoffInput::Host(_) => ResidentTransfer::Checkpoint {
                 upload_bytes: bytes,
             },
-            HandoffInput::Device(state)
-                if self
-                    .target
-                    .stream()
-                    .shares_runtime_with(&state.layout.stream) =>
-            {
-                ResidentTransfer::Shared { bytes }
-            }
+            input if input.shares_with(self.target) => ResidentTransfer::Shared { bytes },
             HandoffInput::Device(_) => ResidentTransfer::ViaHost {
                 bytes_per_direction: bytes,
                 peak_staging_bytes: peak,
@@ -359,18 +377,14 @@ impl ResidentPrefetch<'_> {
         self.head.check_replica_source(expected)?;
         let i = self.values.len();
         let target = self.route.target;
-        let tensor = match self.route.input {
-            HandoffInput::Host(pin) => target.upload_pinned_slot(pin, i),
-            HandoffInput::Device(base) => target.stream().import_resident(
-                &base.layout.stream,
-                &base.values[i],
-                self.host_staging,
-            ),
-        }
-        .map_err(|source| crate::SessionError::ResidentHandoff {
-            slot: target.layout.spec.0.slots[i].name.clone(),
-            source,
-        })?;
+        let tensor = self
+            .route
+            .input
+            .import(target, i, self.host_staging)
+            .map_err(|source| crate::SessionError::ResidentHandoff {
+                slot: target.layout.spec.0.slots[i].name.clone(),
+                source,
+            })?;
         self.values.push(tensor);
         if self.values.len() < target.layout.slots.len() {
             return Ok(ControlFlow::Continue(self));
