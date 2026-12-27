@@ -11,6 +11,14 @@ pub struct SlotBinding<'a> {
     pub successor: Option<&'a str>,
 }
 
+/// Borrow an ordinary tensor from the previous invocation for this input.
+/// Stateful ports are connected separately by [SlotBinding].
+#[derive(Clone, Copy, Debug)]
+pub struct TensorLink<'a> {
+    pub output: &'a str,
+    pub input: &'a str,
+}
+
 /// One immutable version of a caller-defined atomic bundle.
 #[derive(Clone)]
 pub struct StateSlots(HashMap<Arc<str>, StateValue>);
@@ -84,12 +92,47 @@ impl PendingInvocation {
         Ok(&self.point.outputs)
     }
 
+    /// Run another session under the original ticket. It sees the latest
+    /// private slots and may also borrow ordinary outputs from the last call.
+    /// Only its ordinary results survive. Any error aborts the entire attempt.
+    /// Use [Self::retain] instead to preserve selectable intermediate cuts.
+    pub fn then<'a>(
+        mut self,
+        next: &mut BoundInvocation,
+        links: &[TensorLink<'_>],
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<Self> {
+        let tensors = tensors.into();
+        let mut linked;
+        let feeds = if links.is_empty() {
+            tensors
+        } else {
+            linked = tensors.arguments(tensors.iter().len() + links.len());
+            for (name, value) in tensors.iter() {
+                linked.push(name, value)?;
+            }
+            for &TensorLink { output, input } in links {
+                let value = self.point.outputs.get(output).and_then(SessionOutput::as_tensor)
+                    .ok_or_else(|| rejected(format!(
+                        "cannot link output {output:?} to input {input:?}, select a tensor output of the preceding invocation"
+                    )))?;
+                linked.push(input, Input::Tensor(value))?;
+            }
+            linked.state_inputs()
+        };
+        let mut result = next.evaluate_checked(&self.ticket, &self.point.state, feeds)?;
+        next.replace(&mut self.point.state, &mut result);
+        self.point.outputs = result.outputs;
+        Ok(self)
+    }
+
     pub fn publish(self) -> Result<SlotResults> {
         self.point.publish(self.ticket)
     }
 
     /// Opt into retaining exact invocation boundaries under this reservation.
-    /// The first successful invocation counts against the caller's limit.
+    /// The current result counts as one cut, including all preceding
+    /// [Self::then] calls. Earlier intermediate results cannot be selected.
     pub fn retain(self, limit: NonZeroUsize) -> SlotTrajectory {
         SlotTrajectory::new(self.ticket, limit, self.point)
     }
@@ -287,6 +330,17 @@ impl BoundInvocation {
                 "read-only entrypoint, call read with a pinned version".into(),
             ));
         }
+        self.evaluate_checked(ticket, base, tensors)
+    }
+
+    // A chain can end in a read of private state. Only the first call
+    // needs a successor to justify the original write reservation.
+    fn evaluate_checked(
+        &mut self,
+        ticket: &WriteTicket<StateSlots>,
+        base: &StateSlots,
+        tensors: StateInputs<'_>,
+    ) -> Result<InvocationOutputs> {
         ticket.ensure_active()?;
         let result = self.evaluate(base, tensors)?;
         ticket.ensure_active()?;

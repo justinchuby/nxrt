@@ -251,7 +251,7 @@ bazelisk test --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
 |Workload|What the test checks|Limit of the evidence|
 |---|---|---|
 |Classifier|[Stateless admission](../../../crates/nxrt-executor/src/selected/tests/stateless.rs) allocates nothing. A [stateful classifier](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/collections.rs) returns ordinary collections alongside feedback.|The allocation check covers state admission and inventory visits only.|
-|Diffusion|A [solver loop](../../../crates/nxrt-mobius/src/state/tests/conformance/native_loop.rs) restores history and draws. An [untaken branch](../../../crates/nxrt-mobius/src/state/tests/conformance/native_if.rs) skips an invalid gather and consumes no randomness.|The loop can use tensor lowering. Fixed Device storage is tested separately.|
+|Diffusion|A [cross-session iteration](../../../crates/nxrt-mobius/src/state/tests/conformance/iteration.rs) commits draws, latents and history together. A [solver loop](../../../crates/nxrt-mobius/src/state/tests/conformance/native_loop.rs) restores history and draws. An [untaken branch](../../../crates/nxrt-mobius/src/state/tests/conformance/native_if.rs) skips an invalid gather and consumes no randomness.|The loop can use tensor lowering. Fixed Device storage is tested separately.|
 |Music generation|[ACE fixtures](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs) resume and fork codes and compare windowed rendering with serial output.|Synthetic graphs exercise workflow semantics.|
 |Recurrent stream|[Scan](../../../crates/nxrt-mobius/src/state/tests/conformance/native_scan.rs) carries a hidden vector across sessions and variable chunks. A final-step failure rolls back the whole chunk.|Native CPU with fixed per-step tensor shapes.|
 |Streaming audio|[Window tests](../../../crates/nxrt-mobius/src/state/tests/conformance.rs) check chunk boundaries and flush. [Filter chains](../../../crates/nxrt-mobius/src/state/tests/conformance/stream/chain.rs) advance both histories at the accepted cut.|No real-time latency bound.|
@@ -259,6 +259,16 @@ bazelisk test --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
 |Recommendation|[Indexed reads](../../../crates/nxrt-session/src/state/publication/tests/indexed.rs) combine shared weights with pinned row corrections under a buffer budget.|Demand paging of expert weights needs separate evidence.|
 |Transformer|[Projected decode](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs) checks traffic at 32K. [Forks](../../../crates/nxrt-engine/tests/state_kv_pages/batch/agents.rs) exercise tail copies, rewind and eviction.|Host counters exclude device-private allocations.|
 |Multi-model pipelines|[Mixed workflows](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs) hand off committed values under budget. [Device tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs) cover sharing, explicit copies and recovery after lost replay.|The default Device tests simulate transfers and completion.|
+
+The optional `metal_chain_commits_solver_and_draws_together` case uses
+the trusted Drift Metal setup and exclusive lock described below. Run the
+ignored case in `bazel-bin/_nxrt-mobius-test` with
+`NXRT_DRIFT_COMPILE_PARTITION=0` and `1`. The sampler and readout run on CPU.
+All solver nodes must run on Metal for the first two committed iterations.
+The last two iterations use a freshly loaded CPU session. The test checks
+the exact FP32 recurrence and Philox counter after each commit, including
+a cancelled first attempt. The plugin uses Host I/O. This checks continuity
+and placement without claiming Device-resident state or transfer overlap.
 
 For interoperability, [the two-step comparison](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/portable.rs)
 checks managed slots against explicit tensor feedback. Both paths use NXRT.
