@@ -114,10 +114,12 @@ fn ports(
 impl InvocationSession {
     /// Supply one owner per opaque input by its original graph name. This
     /// authorizes sharing but never establishes an output-to-input mapping.
+    /// Pass an EP order alone or [`SessionResources`] to opt tensor stages
+    /// into the same weight group as sibling sessions.
     pub fn new(
         graph: Graph,
         weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
+        resources: impl Into<SessionResources>,
         bindings: &[(&str, impl Clone + Into<StateOwner>)],
     ) -> Result<Self> {
         let mut owners = HashMap::new();
@@ -155,7 +157,7 @@ impl InvocationSession {
         Self::prepare(
             InvocationGraph::Native(admitted),
             weights,
-            providers,
+            resources.into(),
             owners,
             &HashMap::new(),
         )
@@ -167,7 +169,7 @@ impl InvocationSession {
     pub fn from_tensor_kv(
         graph: Graph,
         weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
+        resources: impl Into<SessionResources>,
         bindings: &[TensorKvBinding<'_>],
     ) -> Result<Self> {
         let mut owners = HashMap::new();
@@ -191,7 +193,7 @@ impl InvocationSession {
         Self::prepare(
             InvocationGraph::Paired(admitted),
             weights,
-            providers,
+            resources.into(),
             owners,
             &aliases,
         )
@@ -200,7 +202,7 @@ impl InvocationSession {
     fn prepare(
         admitted: InvocationGraph,
         weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
+        resources: SessionResources,
         mut owners: HashMap<ValueId, StateOwner>,
         aliases: &PortNames<'_>,
     ) -> Result<Self> {
@@ -225,7 +227,7 @@ impl InvocationSession {
             StateOwner::Bundle(_) => true,
         });
         let select =
-            |graph: &InvocationGraph| Rows::select(graph, &out_ports, &providers, &weights, chunks);
+            |graph: &InvocationGraph| Rows::select(graph, &out_ports, &resources, &weights, chunks);
         // A split is all or nothing. If a reader cannot be claimed, retain
         // the original graph with all scatter and attention edges together.
         let (writes, direct) = match replacements {
@@ -266,7 +268,7 @@ impl InvocationSession {
             let readers = direct.map(|rows| {
                 Box::new(replacement::Readers {
                     rows,
-                    wider: Wider::new(admitted, weights, providers),
+                    wider: Wider::new(admitted, weights, resources),
                 })
             });
             Execution::Replacements {
@@ -277,13 +279,13 @@ impl InvocationSession {
         } else if let Some(rows) = direct {
             let wider = rows
                 .dynamic_rows()
-                .then(|| Wider::new(admitted, weights, providers));
+                .then(|| Wider::new(admitted, weights, resources));
             Execution::Rows {
                 rows: Box::new(rows),
                 wider,
             }
         } else {
-            let projection = Projection::new(admitted, weights, providers)?;
+            let projection = Projection::new(admitted, weights, &resources)?;
             Execution::Tensor(Box::new(projection))
         };
         Ok(Self {

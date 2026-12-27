@@ -3,13 +3,14 @@ use super::*;
 use nxrt_loader::{OnnxLoadLimits, PackageGraphs};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_model_io::PipelineAssets;
-use nxrt_session::{ExecutionProviderOrder, state::StateOwner};
+use nxrt_session::{ExecutionProviderOrder, SessionResources, state::StateOwner};
 use std::path::Path;
 
 /// Runtime choices for an immutable package. No provider, cache layout or
 /// capacity comes from graph names or package-supplied code.
 pub struct ManagedLoadOptions {
-    pub providers: ExecutionProviderOrder,
+    /// EP order and optional immutable weight sharing across all components.
+    pub resources: SessionResources,
     pub allocator: HostTensorAllocator,
     pub scope: crate::ProcessorAllocationScope,
     pub limits: OnnxLoadLimits,
@@ -80,7 +81,7 @@ impl ManagedLoadOptions {
         )?;
         Ok((
             Self {
-                providers: ExecutionProviderOrder::new(cpu),
+                resources: ExecutionProviderOrder::new(cpu).into(),
                 allocator,
                 scope,
                 limits: config.onnx_load_limits,
@@ -402,21 +403,23 @@ impl ManagedWorkflow {
                 let (graph, store) = source
                     .executable(path, files, &options.limits)
                     .with_context(context)?;
-                let session = InferenceSession::from_graph_with_providers(
-                    graph,
-                    store,
-                    path.parent().context("missing graph parent directory")?,
-                    options.providers.clone(),
-                    None,
-                )
-                .with_context(context)?;
+                let session = options
+                    .resources
+                    .builder()
+                    .model_graph_in(
+                        graph,
+                        store,
+                        path.parent().context("missing graph parent directory")?,
+                    )
+                    .build()
+                    .with_context(context)?;
                 tensors.insert(id.clone(), session);
             } else {
                 let (graph, store) = source
                     .source(path, files, &options.limits)
                     .with_context(context)?;
                 let session =
-                    InvocationSession::new(graph, store, options.providers.clone(), &inputs)
+                    InvocationSession::new(graph, store, options.resources.clone(), &inputs)
                         .with_context(context)?;
                 opaque.insert(id.clone(), session);
             }

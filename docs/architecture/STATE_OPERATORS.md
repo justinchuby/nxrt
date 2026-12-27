@@ -265,6 +265,25 @@ for cancellation, capacity errors, explicit handoff and archive replay.
 
 ## Named invocation without a manifest
 
+Share immutable weights independently of state ownership. Pass an
+`ExecutionProviderOrder` for independent execution, or reuse one configuration
+across ordinary graphs, native invocations and recognized tensor graphs.
+
+```rust,ignore
+let group = SharedWeightGroup::new("siblings");
+let resources = SessionResources::from(order).weight_sharing_group(&group);
+let encoder = resources.builder().model_graph(graph, weights).build()?;
+let first = InvocationSession::new(native, store, resources.clone(), &owners)?;
+let second = InvocationSession::from_tensor_kv(tensor, other_store, resources, &bindings)?;
+```
+
+Each built tensor session joins the group for its own lifetime. Input
+projections and output consumers can reuse a tied matrix. A row-only graph
+with no tensor stages needs no weight registration. A width fallback joins
+on first preparation and releases its registration if validation fails.
+The group handle selects the sharing scope. A matching label, EP order or
+weight digest grants no access to another invocation's state.
+
 Bind each state projection and tensor stage to its ordered source ports.
 Session I/O metadata precedes private provider rewrites. Check the prepared
 graph too, before dispatch. A provider can allocate new graph-local IDs,
@@ -948,6 +967,12 @@ same resource. The loader rejects conflicting qualified types before mapping
 weights. It creates one owner per slot ID or uses the supplied
 `ManagedLoadOptions::owners` override. Separate loads can also hand off
 history when the caller supplies matching owners.
+
+Package entrypoints already share source mappings in one load. To also
+share immutable weights with explicitly constructed siblings, set
+`ManagedLoadOptions::resources` to their `SessionResources`. The loader
+applies it to ordinary components and every prepared tensor stage of an
+opaque component. The package cannot request group membership.
 
 ```rust,ignore
 let programs = ManagedWorkflow::open_package_group(root, &[None, Some("next")], options)?;

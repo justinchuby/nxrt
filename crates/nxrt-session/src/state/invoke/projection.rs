@@ -3,11 +3,7 @@
 use super::*;
 
 pub(super) enum Wider {
-    Source(
-        Box<InvocationGraph>,
-        Arc<WeightStore>,
-        ExecutionProviderOrder,
-    ),
+    Source(Box<InvocationGraph>, Arc<WeightStore>, SessionResources),
     Prepared(Box<Projection>),
 }
 
@@ -15,17 +11,17 @@ impl Wider {
     pub(super) fn new(
         graph: InvocationGraph,
         weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
+        resources: SessionResources,
     ) -> Self {
-        Self::Source(Box::new(graph), weights, providers)
+        Self::Source(Box::new(graph), weights, resources)
     }
     pub(super) fn ready(&self) -> bool {
         matches!(self, Self::Prepared(_))
     }
     pub(super) fn prepare(&mut self) -> Result<&mut Projection> {
-        if let Self::Source(graph, weights, providers) = self {
+        if let Self::Source(graph, weights, resources) = self {
             // Retain the original on preparation failure so a later call can retry.
-            let plan = Projection::new((**graph).clone(), weights.clone(), providers.clone())?;
+            let plan = Projection::new((**graph).clone(), weights.clone(), resources)?;
             *self = Self::Prepared(Box::new(plan));
         }
         let Self::Prepared(p) = self else {
@@ -57,7 +53,7 @@ impl Projection {
     pub(super) fn new(
         admitted: InvocationGraph,
         weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
+        resources: &SessionResources,
     ) -> Result<Self> {
         let projected = admitted.lower().map_err(rejected)?;
         let graph = projected.graph;
@@ -83,11 +79,7 @@ impl Projection {
             }
         }
         let kv_plan = projected.plan.kv_guards();
-        let session = crate::state::prepare_tensor(
-            InferenceSession::builder().execution_providers(providers),
-            graph,
-            weights,
-        )?;
+        let session = crate::state::prepare_tensor(resources.builder(), graph, weights)?;
         Ok(Self {
             session,
             kv_plan,
