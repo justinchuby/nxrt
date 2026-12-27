@@ -59,8 +59,10 @@ impl<const N: usize> JointGrid<N> {
             columns,
             ..
         } = self;
-        if [text, rows, columns].contains(&0) {
-            return Err(invalid("empty joint grid"));
+        if N < 2 || [text, rows, columns].contains(&0) {
+            return Err(invalid(
+                "expected a joint grid with at least two nonempty axes",
+            ));
         }
         let sequence = rows
             .checked_mul(columns)
@@ -154,7 +156,7 @@ impl<const N: usize> JointGrid<N> {
                 "expected positive joint grid extents and even rotary axis widths fitting the graph budget",
             )
         };
-        if !matches!(N, 2..=4)
+        if !matches!(N, 1..=4)
             || [batch, sequence, heads].contains(&0)
             || axes.iter().any(|&d| d == 0 || !d.is_multiple_of(2))
         {
@@ -848,6 +850,7 @@ mod tests {
     }
 }
 
+pub mod fused;
 pub mod prefix;
 
 pub mod multimodal;
