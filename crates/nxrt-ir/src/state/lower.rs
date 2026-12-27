@@ -210,7 +210,7 @@ fn project_kv(
                 state: KvSource::Native(state),
                 query,
                 mask,
-                alignment: KvAlignment::End,
+                alignment: alignment @ (KvAlignment::End | KvAlignment::External(_)),
                 options,
                 scores,
                 output,
@@ -221,7 +221,10 @@ fn project_kv(
                     .ok_or_else(|| error(format!("missing KVAttention for {output:?}")))?;
                 let [key, value] = ports[&state];
                 let mut inputs = vec![Some(query), Some(key), Some(value), mask];
-                if options.visibility != KvVisibility::default() {
+                if let Some(valid) = alignment.lengths() {
+                    // Even an unrestricted read must exclude the padded suffix.
+                    inputs.extend([None, None, Some(valid)]);
+                } else if options.visibility != KvVisibility::default() {
                     let valid = *lengths
                         .entry(state)
                         .or_insert_with(|| external_lengths(graph, key));

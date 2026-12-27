@@ -5,7 +5,7 @@ pub use bundle::{BundleField, BundleSpec, StateBundle};
 mod kv_state;
 mod tensor_if;
 mod tensor_loop;
-pub use kv_state::KvState;
+pub use kv_state::{KvAttentionInputs, KvState};
 pub use nxrt_ir::scan::ScanAxis;
 pub use tensor_loop::LoopOutputs;
 

@@ -633,7 +633,8 @@ interval and explicit mask.
 
 |Reader|First query|Valid keys|
 |---|---:|---:|
-|Native KVAttention|L − U|L|
+|Native KVAttention without lengths|L − U|L|
+|Native KVAttention with prefix N|N − U|N|
 |[Standard Attention](https://onnx.ai/onnx/operators/onnx__Attention.html) with P past keys and T new keys|P|P + T|
 |Standard Attention with neither past nor lengths|0|L|
 |Standard Attention with nonpad length N|N − U|N|
@@ -645,7 +646,11 @@ survive. Reading the concatenated bank with no past or length inputs gives
 let a fused reader use the native end alignment. Recheck shared symbols
 when binding. No position rule can shorten the published history.
 
-The seventh standard input can provide a frontier in two ways.
+Native input four is the optional INT64 graph input `nonpad_kv_seqlen[B]`.
+Omit slot three with an empty name when no mask is needed. Export maps
+this to standard input seven, including on noncausal reads. Both ingress
+paths record `KvAlignment::External` on that reader. The seventh standard
+input can provide a frontier in two ways.
 
 - `Expand(Shape(K, 2:3), Shape(K, 0:1))` proves the entire key is valid.
   The row proof can absorb all three nodes, including shared ones.
@@ -2924,7 +2929,7 @@ Concrete shapes must agree with all declared symbols.
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
 |`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Identity edges from that version. Flat graphs omit an unused V alias.|
-|`KVAttention(Q,S,mask?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional Boolean mask or FP32 additive bias of rank zero through four. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
+|`KVAttention(Q,S,mask?,nonpad_kv_seqlen?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional Boolean mask or FP32 additive bias of rank zero through four and INT64 [B] valid lengths. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching lengths, visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
 State defines what persists. Operators define what it means. EPs decide how to execute it.
@@ -3205,8 +3210,8 @@ them individually. A hole inside a query keeps the explicit mask active.
 False and additive negative
 infinity exclude a key. A fully hidden row yields zero. A finite bias
 is added after softcap, using the original logical key index.
-All positions remain relative to the physical input sequence including
-padding. Use explicit visibility for other alignments.
+Padding masks leave the query origin unchanged. Use `nonpad_kv_seqlen`
+to align queries to the valid end of a right-padded prefix.
 
 For append-order linear bias, all visible keys satisfy j ≤ i. The
 distance term `slope[h] * (j - i)` and the key term `slope[h] * j` give
@@ -5034,10 +5039,9 @@ Check every consumer before uploading. A generated position or chunk
 rule can depend on the query position, so its staged grid also depends
 on U. Budget all contexts and requested reductions before allocating the bindings.
 
-For native KVAttention the last query aligns to the last key in that lane.
-For a bank of length
-`L`, query `i` uses logical position `L - U + i`. Repeating an input bank
-creates independent invocations with the same alignment.
+For native KVAttention the last query aligns to the last valid key in
+that lane. Query `i` uses logical position `N - U + i`, where N defaults
+to the bank length L. Repeated inputs can have independent valid lengths.
 
 ```text
 L = 2, U = 4        query index   0   1   2   3

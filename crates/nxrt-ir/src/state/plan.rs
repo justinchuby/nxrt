@@ -309,6 +309,15 @@ impl KvPlan {
             let v = g
                 .try_value(id)
                 .ok_or_else(|| error(format!("unknown KV operand {id:?}")))?;
+            if matches!(role, Role::Lengths)
+                && (v.tensor_dtype() != Some(DataType::Int64)
+                    || !v.is_graph_input()
+                    || g.is_initializer(id))
+            {
+                return Err(error(format!(
+                    "nonpad_kv_seqlen {id:?} must be an INT64 [B] graph input without an initializer, supply one valid length per lane"
+                )));
+            }
             if v.tensor_dtype() != Some(dtype) || g.is_initializer(id) {
                 return Err(error(format!(
                     "{id:?} requires a {dtype:?} tensor with no initializer"
@@ -964,9 +973,9 @@ impl KvPlan {
                     observe(q);
                     if let Some(id) = alignment.lengths() {
                         let batch = facts[&id][0];
-                        if !agree(batch, k[0]) {
+                        if !agree(batch, k[0]) || !agree(batch, q[0]) {
                             return Err(error(format!(
-                                "nonpad_kv_seqlen {id:?} must supply one length per KV batch lane, got {batch:?} for {k:?}"
+                                "nonpad_kv_seqlen {id:?} must supply one length per KV batch lane, got {batch:?} for Q {q:?} and K {k:?}"
                             )));
                         }
                         if let Some(&(name, bytes)) = controls.get(&id) {
