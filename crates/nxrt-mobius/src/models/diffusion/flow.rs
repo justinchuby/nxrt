@@ -7,7 +7,7 @@ use crate::{
     models::dense::{Rotary, RotaryLayout},
     nn::{Linear, RmsNorm},
 };
-use nxrt_ir::{Attribute, DataType, TensorData};
+use nxrt_ir::{Attribute, DataType};
 
 /// Image tokens follow the text in raster order.
 #[derive(Clone, Copy)]
@@ -105,26 +105,10 @@ impl JointGrid {
                 }
             }
         }
-        let mut cache = |bytes| -> Result<Value> {
-            let tensor =
-                TensorData::from_raw(DataType::Float32, vec![1, sequence, width / 2], bytes);
-            let v = op.constant(&tensor)?;
-            let v = op.cast(&v, dtype)?;
-            if batch == 1 {
-                return Ok(v);
-            }
-            op.onnx(
-                "Expand",
-                &[
-                    (&v).into(),
-                    Input::Ints(&[batch as i64, sequence as i64, (width / 2) as i64]),
-                ],
-                &[],
-            )
-        };
+        let [cos, sin] = super::phase_tables(op, dtype, batch, sequence, width, [cos, sin])?;
         Ok(JointAttention {
-            cos: cache(cos)?,
-            sin: cache(sin)?,
+            cos,
+            sin,
             heads,
             width: width as i64,
         })

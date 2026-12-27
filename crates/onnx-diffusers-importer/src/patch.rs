@@ -15,6 +15,7 @@ pub enum PatchImageModel {
     DiT,
     PixArt { text_tokens: usize },
     Latte { text_tokens: usize },
+    Allegro { text_tokens: usize },
 }
 
 #[derive(Deserialize)]
@@ -33,14 +34,21 @@ struct Config {
     #[serde(rename = "norm_num_groups")]
     _norm_num_groups: Option<usize>,
     attention_bias: bool,
-    sample_size: usize,
+    sample_size: Option<usize>,
+    sample_height: Option<usize>,
+    sample_width: Option<usize>,
+    sample_frames: Option<usize>,
+    patch_size_t: Option<usize>,
+    interpolation_scale_t: Option<f32>,
+    interpolation_scale_h: Option<f32>,
+    interpolation_scale_w: Option<f32>,
     patch_size: usize,
     activation_fn: String,
     num_embeds_ada_norm: Option<usize>,
     video_length: Option<usize>,
     #[serde(default)]
     upcast_attention: bool,
-    norm_type: String,
+    norm_type: Option<String>,
     norm_elementwise_affine: bool,
     norm_eps: f32,
     cross_attention_dim: Option<usize>,
@@ -58,7 +66,7 @@ impl SourceProfile for Config {
 
 impl PatchImageModel {
     /// Import a standalone transformer directory at the configured sample size.
-    /// Inputs use raw time, NCHW images or NCTHW videos and either class labels or unmasked captions.
+    /// Inputs use raw time, NCHW images or NCTHW videos and class labels or caption states. Allegro also requires a caption mask.
     pub fn import(
         self,
         dir: &Path,
@@ -72,6 +80,7 @@ impl PatchImageModel {
             Self::DiT => "DiTTransformer2DModel",
             Self::PixArt { .. } => "PixArtTransformer2DModel",
             Self::Latte { .. } => "LatteTransformer3DModel",
+            Self::Allegro { .. } => "AllegroTransformer3DModel",
         };
         let source = Component::read(dir.into(), Role::Denoiser, name.into(), config)?;
         let c: Config =
@@ -79,16 +88,51 @@ impl PatchImageModel {
         let d = c
             .num_attention_heads
             .checked_mul(c.attention_head_dim)
-            .filter(|&d| (4..=65536).contains(&d) && d.is_multiple_of(4))
+            .filter(|&d| {
+                (4..=65536).contains(&d)
+                    && (matches!(self, Self::Allegro { .. }) || d.is_multiple_of(4))
+            })
             .context("invalid patch transformer width")?;
         let p = c.patch_size;
-        let size = c.sample_size;
+        let scales = [
+            c.interpolation_scale_t,
+            c.interpolation_scale_h,
+            c.interpolation_scale_w,
+        ];
+        let extent = if matches!(self, Self::Allegro { .. }) {
+            ensure!(
+                c.sample_size.is_none()
+                    && c.patch_size_t == Some(1)
+                    && c.video_length.is_none()
+                    && c.norm_type.is_none()
+                    && c.num_embeds_ada_norm.is_none()
+                    && c.interpolation_scale.is_none()
+                    && c.attention_type.is_none()
+                    && c.use_additional_conditions.is_none()
+                    && c.attention_head_dim.is_multiple_of(6),
+                "invalid Allegro patch or rotary configuration"
+            );
+            [
+                c.sample_height.context("missing height")?,
+                c.sample_width.context("missing width")?,
+            ]
+        } else {
+            ensure!(
+                c.sample_height.is_none()
+                    && c.sample_width.is_none()
+                    && c.sample_frames.is_none()
+                    && c.patch_size_t.is_none()
+                    && scales.iter().all(Option::is_none),
+                "unexpected volume configuration"
+            );
+            [c.sample_size.context("missing sample size")?; 2]
+        };
+        let size = extent[0];
         let out = c.out_channels.unwrap_or(c.in_channels);
         ensure!(
             batch > 0
-                && size > 0
                 && p > 0
-                && size.is_multiple_of(p)
+                && extent.iter().all(|n| *n > 0 && n.is_multiple_of(p))
                 && c.in_channels > 0
                 && out > 0
                 && (1..=256).contains(&c.num_layers),
@@ -104,7 +148,7 @@ impl PatchImageModel {
                 && !c.upcast_attention
                 && c.norm_eps.is_finite()
                 && c.norm_eps > 0.
-                && (matches!(self, Self::Latte { .. })
+                && (matches!(self, Self::Latte { .. } | Self::Allegro { .. })
                     || c.num_embeds_ada_norm.is_some_and(|n| n > 0)),
             "unsupported patch activation or normalization"
         );
@@ -124,10 +168,10 @@ impl PatchImageModel {
                 None
             }
         };
-        let interpolation = match self {
+        let positions = match self {
             Self::DiT => {
                 ensure!(
-                    c.norm_type == "ada_norm_zero"
+                    c.norm_type.as_deref() == Some("ada_norm_zero")
                         && c.cross_attention_dim.is_none()
                         && c.caption_channels.is_none()
                         && c.interpolation_scale.is_none()
@@ -135,12 +179,12 @@ impl PatchImageModel {
                         && c.attention_type.is_none(),
                     "expected label-conditioned DiT"
                 );
-                1.
+                PatchPositions::Spatial { interpolation: 1. }
             }
             Self::PixArt { text_tokens } | Self::Latte { text_tokens } => {
                 ensure!(
                     text_tokens > 0
-                        && c.norm_type == "ada_norm_single"
+                        && c.norm_type.as_deref() == Some("ada_norm_single")
                         && c.cross_attention_dim == Some(d)
                         && c.caption_channels.is_some_and(|n| n > 0)
                         && !c
@@ -149,18 +193,35 @@ impl PatchImageModel {
                         && c.attention_type.as_deref().unwrap_or("default") == "default",
                     "expected captions without size conditioning"
                 );
-                c.interpolation_scale.unwrap_or((size / 64).max(1) as f32)
+                PatchPositions::Spatial {
+                    interpolation: c.interpolation_scale.unwrap_or((size / 64).max(1) as f32),
+                }
+            }
+            Self::Allegro { text_tokens } => {
+                ensure!(
+                    text_tokens > 0
+                        && c.cross_attention_dim == Some(d)
+                        && c.caption_channels.is_some_and(|n| n > 0),
+                    "expected Allegro captions"
+                );
+                let [Some(t), Some(h), Some(w)] = scales else {
+                    bail!("missing Allegro axis scale")
+                };
+                PatchPositions::Volume {
+                    frames: c.sample_frames.context("missing frame count")?,
+                    scales: [t, h, w],
+                }
             }
         };
         let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
         let bind = Bindings::new(&c, &inspected)?;
         let grid = PatchGrid {
             batch,
-            size,
+            extent,
             patch: p,
             channels: c.in_channels,
             width: d,
-            interpolation,
+            positions,
             kernel: bind.parameter("pos_embed.proj.weight".into(), &[d, c.in_channels, p, p])?,
             bias: bind.parameter("pos_embed.proj.bias".into(), &[d])?,
         };
@@ -222,7 +283,9 @@ impl PatchImageModel {
                     "proj_out_2",
                 )
             }
-            Self::PixArt { text_tokens } | Self::Latte { text_tokens } => {
+            Self::PixArt { text_tokens }
+            | Self::Latte { text_tokens }
+            | Self::Allegro { text_tokens } => {
                 let channels = c.caption_channels.context("missing caption width")?;
                 let layers = (0..c.num_layers)
                     .map(|i| {
@@ -256,6 +319,7 @@ impl PatchImageModel {
                     .transpose()?;
                 (
                     PatchConditioning::Caption {
+                        masked: matches!(self, Self::Allegro { .. }),
                         temporal,
                         tokens: text_tokens,
                         channels,
