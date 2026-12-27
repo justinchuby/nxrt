@@ -1,23 +1,6 @@
 use super::*;
 
-type TensorWriter<'a> = dyn FnMut(&str, &[usize]) + 'a;
-fn attention(t: &mut TensorWriter<'_>, name: &str, kv: usize) {
-    for (k, w) in [("to_q", 24), ("to_k", kv), ("to_v", kv), ("to_out.0", 24)] {
-        t(&format!("{name}.{k}.weight"), &[24, w]);
-    }
-    for k in ["q", "k"] {
-        t(&format!("{name}.norm_{k}.weight"), &[8]);
-    }
-}
-fn ff(t: &mut TensorWriter<'_>, name: &str) {
-    for (k, shape) in [(1, [64, 24]), (2, [24, 64]), (3, [64, 24])] {
-        t(&format!("{name}.w{k}.weight"), &shape);
-    }
-}
-fn linear(t: &mut TensorWriter<'_>, name: &str, i: usize, o: usize) {
-    t(&format!("{name}.weight"), &[o, i]);
-    t(&format!("{name}.bias"), &[o]);
-}
+use super::refiners::*;
 fn snapshot(t: &mut TensorWriter<'_>) {
     linear(t, "x_embedder", 8, 24);
     linear(t, "t_embedder.mlp.0", 256, 1024);
@@ -31,17 +14,7 @@ fn snapshot(t: &mut TensorWriter<'_>) {
     attention(t, "perceiver.layers.0.self_attention", 24);
     ff(t, "perceiver.layers.0.ffn");
     for n in ["noise_refiner.0", "layers.0", "layers.1"] {
-        attention(t, &format!("{n}.attention"), 24);
-        ff(t, &format!("{n}.feed_forward"));
-        for k in [
-            "attention_norm1",
-            "attention_norm2",
-            "ffn_norm1",
-            "ffn_norm2",
-        ] {
-            t(&format!("{n}.{k}.weight"), &[24]);
-        }
-        linear(t, &format!("{n}.adaLN_modulation.0"), 24, 96);
+        block(t, n, true);
     }
     attention(t, "layers.1.cross_attention", 10);
     t("layers.1.cross_attn_gate", &[1]);
@@ -91,15 +64,7 @@ fn native_fibo2_resampling_and_editing() -> Result<()> {
         named_weights(
             &dir.join("diffusion_pytorch_model.safetensors"),
             dtype,
-            |name, n| {
-                let mut w = distinct_weights(name, n);
-                if name.starts_with("t_embedder") {
-                    for x in &mut w {
-                        *x *= 0.125;
-                    }
-                }
-                w
-            },
+            sample_weights,
             snapshot,
         );
         let build = |contexts: &[[usize; 2]]| {

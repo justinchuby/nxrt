@@ -418,6 +418,8 @@ pub mod aura;
 pub mod chroma;
 pub mod fibo2;
 pub mod flux2;
+mod refiners;
+pub mod zimage;
 
 use nxrt_mobius::models::diffusion::patch::{PatchGrid, PatchPositions};
 enum PatchStorage {

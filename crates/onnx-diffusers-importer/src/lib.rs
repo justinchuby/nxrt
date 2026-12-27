@@ -149,6 +149,7 @@ mod flow;
 pub use flow::aura::import_auraflow;
 pub use flow::chroma::import_chroma;
 pub use flow::fibo2::import_fibo2;
+pub use flow::zimage::import_z_image;
 pub use flow::{FlowGeometry, PackedImageModel, flux2::import_flux2, sd3::import_sd3};
 mod checker;
 
