@@ -65,7 +65,7 @@ pub struct GatedSpatialConv {
     pub temporal: Option<Parameter>,
 }
 impl GatedSpatialConv {
-    fn apply(
+    pub(super) fn apply(
         &self,
         op: &mut OpBuilder<'_>,
         x: &Value,

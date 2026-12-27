@@ -2,6 +2,7 @@
 use super::*;
 mod ltx;
 mod sana;
+mod world;
 use crate::spatial::{Bindings, SourceProfile};
 pub use ltx::{LtxModel, LtxVideo};
 use nxrt_ir::DataType;
@@ -13,6 +14,7 @@ use nxrt_mobius::{
 };
 pub use sana::{SanaImage, SanaVideo};
 use std::sync::Arc;
+pub use world::SanaWorld;
 
 #[derive(Clone, Copy)]
 pub enum PatchImageModel {
