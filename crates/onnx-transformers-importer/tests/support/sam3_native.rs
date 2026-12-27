@@ -1112,6 +1112,16 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
             .named_initializer("detector_model.detr_decoder.query_embed.weight")
             .is_some()
     );
+    let filter = onnx_transformers_importer::import_sam3_video_detection_filter(
+        &wrapped,
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let planner = onnx_transformers_importer::import_sam3_video_frame_planner(
+        &wrapped,
+        ImportOptions::default(),
+    )
+    .unwrap();
     let wrapped = session(m.graph, m.weights, "none")
         .run(&[
             ("vision_features", &image),
@@ -1125,6 +1135,38 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
         assert_eq!(actual.shape, expected.shape);
         assert_eq!(actual.as_bytes(), expected.as_bytes());
     }
+    let logits = wrapped[0].to_vec_f32();
+    let pixels = std::num::NonZeroUsize::new(6).unwrap();
+    let selected = filter
+        .select_for_prompt(
+            7,
+            &wrapped[2].to_vec_f32(),
+            wrapped[3].to_vec_f32()[0],
+            &logits,
+            pixels,
+        )
+        .unwrap();
+    // The two queries overlap completely and tie in score.
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].query, 0);
+    assert_eq!(selected[0].detection.prompt_id, 7);
+    assert_eq!(selected[0].detection.mask_logits, &logits[..6]);
+    let plan = planner
+        .plan(
+            &Default::default(),
+            onnx_transformers_importer::Sam3VideoFrame {
+                index: 0,
+                reverse: false,
+                streaming: false,
+                pixels,
+                detections: std::slice::from_ref(&selected[0].detection),
+                tracks: &[],
+                tracker_scores: &Default::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(plan.update.new_objects.len(), 1);
+    assert_eq!(plan.update.new_objects[0].detection_index, 0);
     near(&out[0].to_vec_f32(), &[4.; 12], "composed masks");
     near(
         &out[1].to_vec_f32(),

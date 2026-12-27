@@ -368,7 +368,7 @@ pub use vision::sam3::{
 };
 pub use vision::sam3::{
     Sam3VideoAssociation, Sam3VideoAssociationDetection, Sam3VideoAssociationTrack,
-    Sam3VideoAssociator, Sam3VideoDetection, Sam3VideoDetectionFilter,
+    Sam3VideoAssociator, Sam3VideoDetection, Sam3VideoDetectionFilter, Sam3VideoSelectedMask,
     import_sam3_video_associator, import_sam3_video_detection_filter,
 };
 pub use vision::sam3::{
