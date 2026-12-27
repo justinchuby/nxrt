@@ -172,6 +172,27 @@ pub fn import_clip_text_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedClipText> {
+    import_text(directory, admission, options, None)
+}
+
+/// Return the hidden rows entering a selected block, counted from the end.
+/// One selects the penultimate hidden state. A projected tower also returns
+/// its final normalized and projected text embedding.
+pub fn import_clip_text_conditioning(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    from_end: std::num::NonZeroUsize,
+) -> Result<ImportedClipText> {
+    import_text(directory, admission, options, Some(from_end))
+}
+
+fn import_text(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    from_end: Option<std::num::NonZeroUsize>,
+) -> Result<ImportedClipText> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let profile = Profile::read(&bytes)?;
     let max_sequence_length = options.context_limit.map_or(profile.positions(), |limit| {
@@ -179,14 +200,22 @@ pub fn import_clip_text_checkpoint(
     });
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let (sequence, stack, projector) = profile.bind(&source)?;
-    let graph = sequence
-        .build_pooled_text(
+    let graph = match from_end {
+        Some(depth) => sequence.build_text_conditioning(
+            &stack,
+            depth,
+            profile.pool(),
+            projector.as_ref(),
+            options.graph_limits,
+        ),
+        None => sequence.build_pooled_text(
             &stack,
             profile.pool(),
             projector.as_ref(),
             options.graph_limits,
-        )
-        .context("build the CLIP text graph; check original tensor geometry and graph limits")?;
+        ),
+    }
+    .context("build the CLIP text graph; check original tensor geometry and graph limits")?;
     let (artifact, weights) = bind_component(
         "clip_text",
         ComponentArtifact::from_graph(graph),
@@ -263,6 +292,7 @@ fn default_eos() -> Option<u32> {
 }
 
 pub(crate) struct Profile {
+    storage: DataType,
     backbone: PreNormText,
     pub(crate) projected_width: Option<usize>,
     eos: u32,
@@ -342,14 +372,16 @@ impl Profile {
                 && cfg.use_bfloat16 != Some(true)
                 && cfg.chunk_size_feed_forward.unwrap_or(0) == 0
                 && cfg.pruned_heads.as_ref().is_none_or(BTreeMap::is_empty),
-            "CLIP text requires an unpruned Float32 eager text tower without auxiliary outputs, cross-attention, or execution overrides"
+            "CLIP text requires an unpruned eager text tower without auxiliary outputs, cross-attention, or execution overrides"
         );
         let local = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
+        let storage = local
+            .or(dtype)
+            .context("CLIP text requires an explicit original storage dtype")?;
         ensure!(
-            local.or(dtype) == Some(DataType::Float32)
-                && local.is_none_or(|d| d == DataType::Float32)
-                && dtype.is_none_or(|d| d == DataType::Float32),
-            "CLIP text requires original explicitly declared Float32 weights; got config dtype {dtype:?} and text dtype {local:?}"
+            local.zip(dtype).is_none_or(|(a, b)| a == b)
+                && (!paired || storage == DataType::Float32),
+            "CLIP text storage must agree across declarations and paired checkpoints require Float32; got config dtype {dtype:?} and text dtype {local:?}"
         );
         let hidden = cfg.hidden_size.unwrap_or(512);
         let intermediate = cfg.intermediate_size.unwrap_or(2048);
@@ -391,6 +423,7 @@ impl Profile {
             ),
         };
         Ok(Self {
+            storage,
             backbone: PreNormText {
                 vocab,
                 hidden,
@@ -444,7 +477,7 @@ impl Profile {
                 "CLIP text must contain exactly one original embedding namespace (projected and paired checkpoints require text_model.); restore the original weights"
             ),
         };
-        let (stack, mut roles) = self.backbone.bind(source, prefix)?;
+        let (stack, mut roles) = self.backbone.bind_typed(source, prefix, self.storage)?;
         let projector = self
             .projected_width
             .map(|width| roles.linear("text_projection", width, self.backbone.hidden, false))

@@ -257,6 +257,20 @@ pub enum DeviceGraphCaptureResult {
     NotCapturable(CaptureDeclineReport),
 }
 
+/// Whether this invocation produced fresh outputs and whether the
+/// installation can be used again. Errors grant no permission to retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "check whether this invocation executed before consuming bound outputs"]
+pub enum DeviceGraphReplayResult {
+    /// Completed with the recording still installed.
+    Replayed,
+    /// Completed once, including any eager suffix. Re-warm on the next call.
+    ExecutedAndRetired,
+    /// Retired before submission. Outputs are stale. The caller can execute
+    /// once with the current inputs, then install a fresh recording.
+    NotExecuted,
+}
+
 pub(super) enum ScopedRunResult {
     Executed,
     NotCapturable(CaptureDeclineReport),

@@ -1,0 +1,26 @@
+[package]
+name = "onnx-diffusers-importer"
+description = "Local Diffusers checkpoint frontend for portable ONNX workflows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["safetensors", "onnx", "diffusers"]
+categories = ["science", "parser-implementations"]
+
+[dependencies]
+anyhow.workspace = true
+nxrt-loader.workspace = true
+nxrt-ir.workspace = true
+nxrt-mobius.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+nxrt-ep-cpu.workspace = true
+nxrt-session.workspace = true
+nxrt-memory-api.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true
