@@ -2,7 +2,7 @@
 //! keeps page authority. A replica owns its allocations and local slot map.
 mod bound;
 mod dispatch;
-pub use dispatch::ReplicaRowSession;
+pub use dispatch::{ReplicaRowGroup, ReplicaRowSession};
 
 use super::{PagedHistory, PagedKvStore};
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
@@ -128,7 +128,40 @@ impl Source {
     }
 }
 
+#[derive(Clone)]
+struct ReplicaAllocator {
+    host: HostTensorAllocator,
+    shared: Option<(Arc<PluginSharedTensorAllocator>, ProcessorAllocationScope)>,
+}
+
+impl ReplicaAllocator {
+    fn zeros(&self, dtype: DataType, shape: Vec<usize>) -> Result<Tensor> {
+        let Some((shared, scope)) = &self.shared else {
+            return Ok(self.host.zeros(dtype, shape)?);
+        };
+        let bytes = nxrt_ir::checked_expected_bytes(dtype, &shape)
+            .context("shared replica shape overflow")?;
+        let funding =
+            scope.reserve_external(bytes.try_into()?, ProcessorAllocationRole::SemanticState)?;
+        let buffer = shared.allocate(dtype, &shape)?;
+        ensure!(
+            buffer.byte_len() == bytes,
+            "shared replica allocation size differs from {bytes} bytes, check plugin allocator"
+        );
+        // SAFETY: the allocator certifies Host access. We own a fresh,
+        // exclusive buffer, initialize it completely and transfer both
+        // its owner and funding to a Tensor before exposing any view.
+        unsafe {
+            std::ptr::write_bytes(buffer.address().as_ptr().cast::<u8>(), 0, bytes);
+            Ok(self
+                .host
+                .adopt_plugin_output(dtype, shape, buffer, funding)?)
+        }
+    }
+}
+
 pub struct PagedReplica {
+    allocator: ReplicaAllocator,
     // Identity only. A bound view owns a copy and must not pin the source lease.
     store: Weak<Mutex<super::Pool>>,
     layout: ReplicaLayout,
@@ -147,7 +180,13 @@ impl PagedKvStore {
         layout: ReplicaLayout,
         host: &HostTensorAllocator,
     ) -> Result<PagedReplica> {
-        self.make_replica(layout, |dtype, shape| Ok(host.zeros(dtype, shape)?))
+        self.make_replica(
+            layout,
+            ReplicaAllocator {
+                host: host.clone(),
+                shared: None,
+            },
+        )
     }
 
     /// All payloads, including indices, must use the requested plugin allocator.
@@ -165,30 +204,19 @@ impl PagedKvStore {
                 && shared.supports_dtype(DataType::Int32),
             "paged replica requires Host-accessible shared FP32 and INT32 storage, choose a compatible plugin or request a Host replica"
         );
-        self.make_replica(layout, |dtype, shape| {
-            let bytes = nxrt_ir::checked_expected_bytes(dtype, &shape)
-                .context("shared replica shape overflow")?;
-            let funding = scope
-                .reserve_external(bytes.try_into()?, ProcessorAllocationRole::SemanticState)?;
-            let buffer = shared.allocate(dtype, &shape)?;
-            ensure!(
-                buffer.byte_len() == bytes,
-                "shared replica allocation size differs from {bytes} bytes, check plugin allocator"
-            );
-            // SAFETY: the allocator certifies Host access. We own a fresh,
-            // exclusive buffer, initialize it completely and transfer both
-            // its owner and funding to a Tensor before exposing any view.
-            unsafe {
-                std::ptr::write_bytes(buffer.address().as_ptr().cast::<u8>(), 0, bytes);
-                Ok(host.adopt_plugin_output(dtype, shape, buffer, funding)?)
-            }
-        })
+        self.make_replica(
+            layout,
+            ReplicaAllocator {
+                host: host.clone(),
+                shared: Some((shared.clone(), scope.clone())),
+            },
+        )
     }
 
     fn make_replica(
         &self,
         layout: ReplicaLayout,
-        mut allocate: impl FnMut(DataType, Vec<usize>) -> Result<Tensor>,
+        allocator: ReplicaAllocator,
     ) -> Result<PagedReplica> {
         let (size, layers) = {
             let loan = self.read()?;
@@ -207,7 +235,7 @@ impl PagedKvStore {
             payload_bytes = nxrt_ir::checked_expected_bytes(dtype, &shape)
                 .and_then(|n| payload_bytes.checked_add(n))
                 .context("replica payload overflow, reduce the page or batch capacity")?;
-            allocate(dtype, shape).context(
+            allocator.zeros(dtype, shape).context(
                 "allocate paged replica, check the shared storage contract and available budget",
             )
         };
@@ -228,6 +256,7 @@ impl PagedKvStore {
             tensor(DataType::Int32, vec![batch + 1])?,
         ];
         Ok(PagedReplica {
+            allocator,
             store: Arc::downgrade(&self.0),
             layout,
             layers: buffers,
@@ -248,7 +277,7 @@ impl PagedReplica {
     /// Bind compatible immutable histories, including frozen private candidates. Never materialize a full
     /// present tensor. Reordering alone does not move resident KV pages.
     pub fn bind(&mut self, inputs: &[ReplicaInput<'_>]) -> Result<ReplicaView<'_>> {
-        let writes = self.upload(inputs, Indices::Full)?;
+        let writes = self.upload(inputs, Indices::Full, None)?;
         let [table, mapping, past, cumulative] = &self.indices;
         Ok(ReplicaView {
             layers: &self.layers,
@@ -262,10 +291,21 @@ impl PagedReplica {
 
     // A compiled Attention graph consumes only the table and pools.
     // Slot mapping belongs to the public view of a sequence update.
-    fn upload(&mut self, inputs: &[ReplicaInput<'_>], indices: Indices) -> Result<ReplicaWrites> {
+    fn upload(
+        &mut self,
+        inputs: &[ReplicaInput<'_>],
+        indices: Indices,
+        reader_table: Option<&mut Tensor>,
+    ) -> Result<ReplicaWrites> {
         let layout = match indices {
             Indices::Full => self.layout,
-            Indices::Table => self.layout.projection(),
+            Indices::Table => ReplicaLayout {
+                batch: reader_table
+                    .as_ref()
+                    .map_or(self.layout.batch, |t| t.shape[0]),
+                ..self.layout
+            }
+            .projection(),
         };
         let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
         let loan = store.read()?;
@@ -288,7 +328,7 @@ impl PagedReplica {
             writes.pages += usize::from(update.source.is_some());
         }
         let [table, mapping, past, cumulative] = &mut self.indices;
-        writes.index_bytes += update(table, placement.table(&rows))?;
+        writes.index_bytes += update(reader_table.unwrap_or(table), placement.table(&rows))?;
         if matches!(indices, Indices::Full) {
             let slots = rows.iter().flat_map(|span| span.row.slots()).map(|slot| {
                 let slot = slot as usize;
