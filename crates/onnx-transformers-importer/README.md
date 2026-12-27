@@ -858,6 +858,9 @@ the matching detector and Int64 `original_sizes` in height-width order.
 It does not select frames from a clip.
 The engine's `PyramidFrameDetector` binds these split graphs using the head's
 `skip_levels` and reuses one detector pyramid for all prepared prompts in a frame.
+`TrackingFrameVision` runs both prepared vision paths on one normalized frame
+and binds raw tracker features for propagation and external-mask seeding.
+Pass no detector prompts on a tracker-only frame.
 `import_sam3_prompt_checkpoint` also accepts the video parent. Its
 `pooler_output` contains per-token detector features. Use the engine's
 `FramePromptEncoder` to pair them with the matching Boolean keep mask and
