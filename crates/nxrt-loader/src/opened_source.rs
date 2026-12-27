@@ -186,16 +186,19 @@ impl OpenedWeightSource {
                     self.length()
                 ))
             })?;
-        self.verify_unchanged()?;
         let mut bytes = vec![0; len];
-        self.read_metadata_bytes(&mut bytes).map_err(|source| {
-            LoaderError::OpenedSourceValidation {
+        self.read_header(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn read_header(&self, bytes: &mut [u8]) -> Result<(), LoaderError> {
+        self.verify_unchanged()?;
+        self.read_metadata_bytes(bytes)
+            .map_err(|source| LoaderError::OpenedSourceValidation {
                 label: self.logical_label().into(),
                 source: Box::new(source),
-            }
-        })?;
-        self.verify_unchanged()?;
-        Ok(bytes)
+            })?;
+        self.verify_unchanged()
     }
 
     #[cfg(any(unix, windows))]

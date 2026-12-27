@@ -49,6 +49,22 @@ fn metal_streamed_log_normalizers_match_fp64() -> Result<()> {
 
 #[test]
 #[ignore = "requires a built Drift Metal backend and a Metal device"]
+fn metal_independent_pool_layouts() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+    let backend = Arc::new(Backend::load(&path)?);
+    assert!(backend.builder_api.supports_subgroup());
+    // Both score paths, one padded pool and one directly addressable
+    // pool. Vary the physical page and both KV heads in each row.
+    for keys in [48, 528] {
+        let pages = 2 * (keys / 16);
+        compare::<12, 7>(backend.clone(), keys, 0, 2, pages, false, 0)?;
+        compare::<7, 12>(backend.clone(), keys, 0, 2, pages, false, 0)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift Metal backend and a Metal device"]
 fn metal_indexed_lookahead() -> Result<()> {
     let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
     let backend = Arc::new(Backend::load(&path)?);

@@ -14,7 +14,8 @@ pub use layers::{
     SparsePagedLayers,
 };
 pub use replica::{
-    PagedReplica, ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites,
+    PagedReplica, ReplicaInput, ReplicaLayout, ReplicaRowGroup, ReplicaRowSession, ReplicaView,
+    ReplicaWrites,
 };
 
 use super::{PagedKvStep, PagedRowOutputs, RowNormalizers};

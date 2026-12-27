@@ -16,23 +16,38 @@ fn macos_min_flag() -> Option<String> {
         .map(|ver| format!("-mmacosx-version-min={ver}"))
 }
 
+enum ShaderTarget {
+    Baseline,
+    Nax,
+}
+
 // A sandboxed Bazel action cannot repair a stale global Clang module.
-// Use the same build-local cache and deployment target for probes and shaders.
-fn metal_compiler(out: &Path) -> Command {
+// Use the same build-local cache and target for a probe and its shaders.
+fn metal_compiler(out: &Path, target: ShaderTarget) -> Command {
     let mut cmd = Command::new("xcrun");
     cmd.args(["-sdk", &metal_sdk(), "metal"]);
     let mut cache = std::ffi::OsString::from("-fmodules-cache-path=");
     cache.push(out.join("metal-modules"));
     cmd.arg(cache);
-    if let Some(flag) = macos_min_flag() {
-        cmd.arg(flag);
+    match target {
+        ShaderTarget::Baseline => {
+            if let Some(flag) = macos_min_flag() {
+                cmd.arg(flag);
+            }
+        }
+        ShaderTarget::Nax => {
+            // Match nxrt_mlx_device_info's availability check. Older targets
+            // accept Metal 4 but lay out transposed cooperative RHS tiles
+            // differently, silently dropping K terms in packed projections.
+            cmd.args(["-std=metal4.0", "-mmacosx-version-min=26.2"]);
+        }
     }
     cmd
 }
 
 fn probe_metal4_nax(out: &Path) -> bool {
-    let mut cmd = metal_compiler(out);
-    cmd.args(["-x", "metal", "-std=metal4.0", "-fsyntax-only"]);
+    let mut cmd = metal_compiler(out, ShaderTarget::Nax);
+    cmd.args(["-x", "metal", "-fsyntax-only"]);
     cmd.arg("src/metal/probe.metal")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -40,16 +55,13 @@ fn probe_metal4_nax(out: &Path) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn compile_metallib(out: &Path, source: &str, stem: &str, std_flag: Option<&str>) {
+fn compile_metallib(out: &Path, source: &str, stem: &str, target: ShaderTarget) {
     let sdk = metal_sdk();
     let source = Path::new(source);
     let air = out.join(format!("{stem}.air"));
     let lib = out.join(format!("{stem}.metallib"));
-    let mut compile_cmd = metal_compiler(out);
+    let mut compile_cmd = metal_compiler(out, target);
     compile_cmd.arg("-c");
-    if let Some(std_flag) = std_flag {
-        compile_cmd.arg(std_flag);
-    }
     compile_cmd.args(["-O3", "-fno-fast-math"]);
     let compile = compile_cmd
         .arg("-o")
@@ -65,10 +77,6 @@ fn compile_metallib(out: &Path, source: &str, stem: &str, std_flag: Option<&str>
         .status()
         .expect("xcrun metallib failed to launch");
     assert!(link.success(), "{stem} metallib link failed");
-}
-
-fn compile_metal4_metallib(out: &Path, source: &str, stem: &str) {
-    compile_metallib(out, source, stem, Some("-std=metal4.0"));
 }
 
 pub fn build() {
@@ -116,16 +124,22 @@ pub fn build() {
         &out,
         "src/metal/paged_ssm/gdn_direct.metal",
         "gdn_direct",
-        None,
+        ShaderTarget::Baseline,
     );
     let has_metal4_nax = probe_metal4_nax(&out);
     if has_metal4_nax {
-        compile_metal4_metallib(
+        compile_metallib(
             &out,
             "src/metal/paged_attention/paged_attention_int8_nax.metal",
             "int8_paged_nax",
+            ShaderTarget::Nax,
         );
-        compile_metal4_metallib(&out, "src/metal/matmul/nax_matmul.metal", "nax_matmul");
+        compile_metallib(
+            &out,
+            "src/metal/matmul/nax_matmul.metal",
+            "nax_matmul",
+            ShaderTarget::Nax,
+        );
         println!("cargo:rustc-cfg=has_metal4_nax");
     }
     println!("cargo:rustc-link-arg=-Wl,-rpath,{mlx}/lib");

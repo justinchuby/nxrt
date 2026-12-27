@@ -1608,6 +1608,15 @@ Reusing the same application slot for another handle creates a fresh
 identity. A write ticket reserves one attempt. Its cancellation observer
 can only abort that attempt, and returns its original result if publication
 won the race. An aborted write releases its reservation immediately.
+
+**Cancellation revokes the right to publish. Execution may finish.**
+An admitted forward can finish in private, including a fused or captured
+graph. The runtime checks cancellation at invocation boundaries and
+arbitrates cancellation against publication atomically. For example,
+a paged chunk checks between tokens, even during sparse replay. It needs
+no layer boundaries or provider interrupts. A provider can stop early
+when safe. Releasing a reservation never makes in-flight storage reusable.
+
 An exact replica install checks the logical version and the precise
 source backing again after comparison. Existing pins keep their original
 allocation. Restore and reset advance the epoch even for identical data.
@@ -5000,6 +5009,18 @@ let next = pending.publish()?;
 let rows = next.state.get().rows(); // no tensor export
 ```
 
+To resume an existing dense prefix, import one complete layer and lane.
+Supply contiguous Host FP32 K and V in `[1, heads, length, width]` order.
+The store copies the rows once and releases a partial import on failure.
+The caller must establish model and prefix compatibility. A snapshot
+restores values only. It carries no authority to publish into the old lineage.
+
+```rust
+let restored = StateHandle::new(store.import_history(history, &[key, value])?);
+let prefix = restored.pin()?;
+let branch = prefix.fork();
+```
+
 A pin or a full fork shares the same immutable sequence until a write.
 Use `pin.get().fork_at(rows)` to start an independent shorter branch or
 `PagedHistory::rewind(ticket, rows)` to publish a shorter prefix at a fresh
@@ -5067,7 +5088,9 @@ FP32 histories for synchronous tensor readers, with a fixed physical shape.
 let layout = ReplicaLayout {
     blocks: 3, batch: 2, blocks_per_sequence: 2, queries: 2,
 };
+let bytes = store.replica_payload_bytes(layout)?;
 let mut replica = store.shared_replica(layout, &host, &allocator, &scope)?;
+assert_eq!(replica.payload_bytes(), bytes);
 let view = replica.bind(&[
     a.get().replica_input(NonZeroUsize::MIN),
     b.get().replica_input(NonZeroUsize::MIN),
@@ -5083,6 +5106,14 @@ committed rows to read. Respect each sequence's length, including when
 another member sees a longer span of the same block. The table contains
 replica-local indices. Never write to the slots or interpret table padding
 as a live block. The source page size must be a power of two of at least 16.
+
+The price covers every FP32 key and value pool at its own width and the
+four INT32 index tensors. It excludes workspace, allocator overhead and
+later sibling tables. Querying the price reserves nothing. A shared
+replica reserves the entire payload before its first plugin allocation.
+Each tensor takes its share of that reservation. If construction fails,
+the partial tensors and unused credit drop together. The caller can retry
+with a smaller layout or explicitly select ordinary Host storage.
 
 The [index row](../../crates/nxrt-kv/src/paged_index.rs) borrows a
 page-aligned range under the store's read loan. The same checks guard
@@ -5648,6 +5679,37 @@ Contexts follow ticket, token and graph output order. The same
 without replay. Drop the candidate to accept zero. See the
 [ragged and page-boundary tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/chunks.rs).
 
+#### Sharing a projection between sessions
+
+Two sessions that alternate can share one K/V allocation and its page
+placement. Each still compiles its own graph, schedule, staging and scratch.
+Start with a Host or plugin-shared replica sized for the widest batch.
+
+```rust
+let group = replica.into_reader_group();
+let mut wide = group.compile_rows(8, 8, wide_region, first_builder)?;
+let mut single = group.compile_rows(1, 1, single_region, second_builder)?;
+drop(group); // Both sessions retain the projection.
+```
+
+The counts are batch rows and total queries. Appending a chunk uses one
+table row per query. Smaller batches need an exact INT32 table allocated
+under the original budget. Each smaller session reserves an additional
+`batch * blocks_per_sequence * 4` bytes before compilation on shared
+storage. A failed plan returns the reservation. The actual table is
+allocated only after successful compilation. An allocator
+may require a buffer matching the full compiled port. Equal batch sizes
+reuse the original table. Every dispatch updates its table against the
+current placement, including after another session moved or evicted pages.
+
+Keep the source store and history alive separately. Feed each session the
+appropriate pin or ticket. The projection confers no publication rights.
+A dispatch holds the projection through its last synchronous reader.
+Conflicting access returns `PagedStoreBusy`. Use independent replicas for
+overlapping execution. Failed staging discards the private candidate.
+Executor-owned persistent bindings and captured addresses stay local to
+one executor. See the [32K handoff](../validation/state-kv/fork.md#alternating-sessions).
+
 #### Reusing bindings across batches
 
 When the executor accepts persistent I/O and synchronous ranged writes,
@@ -5676,8 +5738,12 @@ invalidates the whole projection. Retrying then refreshes all slots even
 if an address or page number was recycled.
 
 Optional recording follows one successful eager read. A pre-submit decline
-allows eager execution. A replay that retires its graph already produced
-the current context. A failed execution or download discards every private
+allows eager execution. On replay, only `DeviceGraphReplayResult::NotExecuted`
+permits an eager invocation. The old output bindings are stale in that case.
+`Replayed` and `ExecutedAndRetired` both produced the current context.
+The latter requires a fresh warmup on the next call. Never retry a replay
+error automatically, since a device may already have executed part of
+the graph. A failed execution or download discards every private
 fork and requires rebuilding the reader. The caller retains the original
 committed versions. Inspect `binding_transfers()`, `capture_decline()` and
 `captured_segments()` separately. A provider may still gather dense KV

@@ -1,0 +1,148 @@
+# onnx-diffusers-importer
+
+Inspect an immutable local Diffusers snapshot in Rust. The inspection API
+reads configuration files only. It never downloads models, runs Python or
+maps weights. A successful inventory does not prove inference support.
+
+```rust,no_run
+use onnx_diffusers_importer::{inspect_diffusers, Limits, Role};
+use std::path::Path;
+
+let model = inspect_diffusers(Path::new("snapshot"), Limits::default())?;
+println!("{:?} {}", model.pipeline, model.components[&Role::Denoiser].class);
+# Ok::<(), anyhow::Error>(())
+```
+
+| Pipeline | Denoiser | Sequence conditioning | Latent input |
+| --- | --- | --- | --- |
+| Stable Diffusion | Conditional UNet | CLIP hidden states | VAE channels |
+| Stable Diffusion XL | Conditional UNet | Concatenated CLIP hidden states | VAE channels |
+| FLUX | Transformer | T5 hidden states plus separate CLIP pooled input | Four times VAE channels |
+
+Supply materialized component directories and regular JSON files. The caller
+must keep the snapshot immutable. Symlinked members, custom code and unknown
+pipeline declarations are rejected. The inspector records declared safety
+and watermark requirements. The assembled workflow handles supported safety
+processing and rejects a required watermark.
+
+Use `model.inspect_weights(Role::Denoiser, Some("fp16"), WeightLimits::default())`
+to pin the exact component files and inspect bounded tensor headers. Passing
+`None` selects the unsuffixed checkpoint. An ambiguous single-file and indexed
+layout fails. Variant names select files and never control arithmetic or rewrite
+storage. Call `admit` with the application mapping authority on the returned
+inventory to map its original handles. Tensor bytes borrow those mappings.
+
+## Conditional UNet component
+
+Call `model.import_unet(variant, weight_limits, graph_limits, admission)` for a
+validated SD or SDXL denoiser. Supply a mapping authority and explicit Mobius
+graph budgets. Pass the result's `graph` and `weights.keyed_files()` together
+to the session builder. Storage must have one floating dtype across the UNet
+(F16, BF16 or F32). The importer keeps original layouts and rejects unused
+parameters before requesting bulk mappings.
+
+The component predicts `noise_pred` for a single model evaluation. Supply
+`sample` in NCHW, `encoder_hidden_states` in batch, sequence, channel order,
+and an F32 `timestep` vector with one coordinate per batch row. SDXL also
+takes projected `text_embeds` and six F32 `time_ids` per row (original height
+and width, crop top and left, target height and width). Supply samples and
+text in the checkpoint dtype. Scheduling, classifier-free guidance, text
+encoding, decoding and safety checks belong to the enclosing workflow.
+
+## Decode-only AutoencoderKL
+
+`model.import_decoder(variant, weight_limits, graph_limits, admission)` returns
+a component and its latent contract. Supply NCHW `latent` values after applying
+`latents / scaling_factor + shift_factor` in the workflow. The `image` output
+is raw NCHW decoder output. The workflow applies final image normalization.
+Only SD 1.x can omit the scaling factor in this profile. FLUX requires an
+explicit shift. FP16 checkpoints requesting upcast use FP32 graph arithmetic
+while retaining FP16 source storage.
+
+The importer skips the encoder namespace and enabled encoder-side quantization
+projection. Every other weight must be used. The decoder accepts either the complete
+`to_q`, `to_k`, `to_v`, `to_out.0` set or the original SD 1.5
+`query`, `key`, `value`, `proj_attn` set. Mixed layouts fail validation.
+
+## Prompt preparation
+
+Call `import_diffusers(root, admission, options)` with `TokenPipelineOptions`
+to include fixed-length tokenizer assets in the model artifact. CLIP needs
+`vocab.json` and `merges.txt`. T5 needs a Unigram `tokenizer.json` with
+the standard trailing EOS template. At the application boundary, load
+`tokenizer.json` from the artifact with `nxrt_model_io::Tokenizer::from_json_bytes`
+and call `encode_i64` on each prompt to prepare `input_ids`. For SDXL and
+FLUX, repeat with `tokenizer_2.json` and the same prompts for `input_ids_2`.
+Each tower applies its own padding and truncation. Pass the resulting
+tensors to the workflow. Use `import_token_pipeline` when supplying your own
+tokenizers.
+
+## Token-conditioned reference workflow
+
+`import_token_pipeline(root, admission, options)` assembles a portable model
+with a CLIP text encoder, conditional UNet, deterministic scheduler, decode-only
+VAE and RGB normalization. The SD reference profile accepts an unclipped
+epsilon DDIM or skipped-PRK PNDM scheduler and FP32 model inputs.
+All components use the unsuffixed checkpoint. The caller supplies pretokenized prompts.
+
+- Provide `input_ids` as fully padded int64 CLIP rows at the encoder context
+  length. The mask is all ones. For guidance, provide all negative rows
+  followed by all positive rows. Use `guidance_scale: None` for positive only.
+- With `NoiseInput::Supplied`, provide `noise` as FP32 NCHW for the original batch at latent resolution.
+  The workflow initializes it once, reads actual timesteps from the schedule
+  and carries only the original batch between iterations.
+- Read `image` as FP32 NCHW RGB in [0, 1]. Set `max_output_pixels` for the
+  whole decoded batch. Image geometry and the step count are import options.
+
+The offline Native Engine regression serializes the assembled components,
+references original SafeTensors through hard links, loads a temporary package
+and checks every pixel against a two-step synthetic reference.
+
+With skipped-PRK PNDM, N requested steps require N+1 denoiser evaluations.
+The correction uses the initial sample, preserves the first prediction and
+repeats the second model timestep. Three invocation-local history cells feed
+the subsequent multistep estimates. When a checker is declared, the pipeline
+requires its paired RGB feature extractor. It computes a quantized bicubic
+center crop for the original projected CLIP vision tower, checks special
+and ordinary concept thresholds and emits a Boolean `flagged` vector.
+Only the checked full-resolution image is published. Flagged rows become
+black, and other rows preserve their floating pixel values. The supported
+profile requires an FP32 checker and equal scalar resize and crop sizes.
+
+For SDXL, supply a second padded batch in `input_ids_2` with the same row
+ordering and sequence length. Both towers contribute their penultimate
+hidden states. The second also supplies the projected pooled embedding.
+Original and target sizes both equal the decoded size, with zero crop.
+Guided calls require explicit negative tokens for both towers. Omitting a
+negative prompt to request zero embeddings is outside this interface.
+
+## Packed flow transformer
+
+Use `import_flow_transformer` with the batch, T5 sequence length and spatial
+patch grid. Rows and columns count 2×2 latent patches. Supply FP32 packed
+`sample`, normalized `timestep`, T5 `encoder_hidden_states` and CLIP
+`pooled_projections`. For checkpoints declaring `guidance_embeds`, provide
+one `guidance` value per batch row. This reference graph uses FP32 arithmetic
+with the original weight storage. Its `noise_pred` is the flow velocity.
+
+For a FLUX token workflow, set `t5_tokens` to an explicit nonzero sequence
+length up to 512. Supply padded CLIP and T5 rows as `input_ids` and
+`input_ids_2` respectively. The two context lengths are independent. Set
+`guidance_scale` only for checkpoints declaring a guidance embedding.
+Use the original batch for both text inputs and even latent height and width
+for the NCHW noise. The workflow packs once before FlowMatch Euler sampling
+and unpacks once before scaling and shifting the decoder input. For SD and
+SDXL, leave `t5_tokens` unset.
+
+### Request-local seeded noise
+
+Select `NoiseInput::Philox` at import to replace the noise port with a
+`stream` input of type UINT32[6]. Use `PhiloxSeed::new(seed).root()` for
+a fresh request. The word order is counter, label and seed, each low word
+first. A single Philox4x32-10 draw fills the complete NCHW batch in row-major
+order, using adjacent lanes for Box-Muller normal samples. The workflow
+never retains or advances a stream across requests. Reusing a stream replays
+the draw. Use distinct seeds or split labels for independent requests.
+
+Transcendental rounding can vary by provider. Use identical supplied noise
+when comparing implementations with different RNG algorithms.

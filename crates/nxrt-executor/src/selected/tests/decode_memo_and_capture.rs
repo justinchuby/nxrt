@@ -3591,6 +3591,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
 
     struct SealedGraph {
         segments: Mutex<Option<Vec<Vec<RecordedOp>>>>,
+        fail_after_launch: Mutex<bool>,
         extra_segment: bool,
     }
 
@@ -3615,6 +3616,9 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
                 .expect("only live sealed segments can replay");
             for op in segment {
                 op();
+            }
+            if std::mem::take(&mut *self.fail_after_launch.lock().unwrap()) {
+                return Err(EpError::KernelFailed("injected post-launch failure".into()));
             }
             Ok(())
         }
@@ -3892,6 +3896,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
             let segments = std::mem::take(&mut *self.0.segments.lock().unwrap());
             let executable = Arc::new(SealedGraph {
                 segments: Mutex::new(Some(segments)),
+                fail_after_launch: Mutex::new(false),
                 extra_segment: std::mem::take(&mut *self.0.report_extra_segment.lock().unwrap()),
             });
             *self.0.sealed.lock().unwrap() = Some(executable.clone());
@@ -4055,7 +4060,10 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
     write_f32(&mut bindings[0], &[10.0, 20.0]);
     write_f32(&mut bindings[1], &[f32::NAN, f32::NAN]);
     let token_replays = *state.replay_calls.lock().unwrap();
-    assert!(exec.replay_device_graph(&mut bindings).unwrap());
+    assert_eq!(
+        exec.replay_device_graph(&mut bindings).unwrap(),
+        DeviceGraphReplayResult::Replayed
+    );
     assert_eq!(read_f32(&mut bindings[1]), vec![22.0, 42.0]);
     assert!(
         !exec.buffers.contains_key(&v),
@@ -4067,16 +4075,39 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         "only recording may replay by token"
     );
 
-    // Step 4: if the capture schedule is missing, replay must retire the graph
-    // and return Ok(false) rather than falling through to whole-graph replay.
-    exec.cap_mut().capture_schedule = None;
-    assert!(
-        !exec.replay_device_graph(&mut bindings).unwrap(),
-        "replay with missing capture_schedule must retire and request recapture"
-    );
-    assert!(exec.cap().device_graph_token.is_none());
-    assert!(exec.cap().device_graph_executable.is_none());
-    assert!(!executable.is_live());
+    // A lost schedule and a provider eviction both leave stale bytes.
+    // Only a subsequent eager invocation may publish the new result.
+    for lost_schedule in [true, false] {
+        let sealed = state.sealed.lock().unwrap().clone().unwrap();
+        if lost_schedule {
+            exec.cap_mut().capture_schedule = None;
+        } else {
+            sealed.segments.lock().unwrap().take();
+        }
+        write_f32(&mut bindings[0], &[30.0, 40.0]);
+        write_f32(&mut bindings[1], &[-1.0, -2.0]);
+        assert_eq!(
+            exec.replay_device_graph(&mut bindings).unwrap(),
+            DeviceGraphReplayResult::NotExecuted,
+        );
+        assert_eq!(read_f32(&mut bindings[1]), vec![-1.0, -2.0]);
+        assert!(exec.cap().device_graph_token.is_none());
+        assert!(exec.cap().device_graph_executable.is_none());
+        assert!(!executable.is_live());
+        exec.run_with_device_bindings(&[], &mut bindings).unwrap();
+        assert_eq!(read_f32(&mut bindings[1]), vec![62.0, 82.0]);
+        assert!(matches!(
+            exec.try_capture_with_device_bindings(&[], &mut bindings)
+                .unwrap(),
+            DeviceGraphCaptureResult::Captured(_)
+        ));
+    }
+
+    let sealed = state.sealed.lock().unwrap().clone().unwrap();
+    *sealed.fail_after_launch.lock().unwrap() = true;
+    let error = exec.replay_device_graph(&mut bindings).unwrap_err();
+    assert!(error.to_string().contains("injected post-launch failure"));
+    exec.reset_device_graph().unwrap();
 
     *state.fail_install.lock().unwrap() = true;
     *state.fail_abort.lock().unwrap() = true;

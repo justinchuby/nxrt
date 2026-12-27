@@ -290,17 +290,21 @@ fn shared_page_gather() -> anyhow::Result<()> {
     );
     let host = session.host_tensor_allocator()?;
     let (store, cpu) = setup()?;
-    eprintln!("paged replica control, ordinary Host storage");
+    assert_eq!(store.replica_payload_bytes(LAYOUT)?, 812);
+    let tight = nxrt_engine::ProcessorAllocationScope::standalone(811);
+    let refusal = store
+        .shared_replica(LAYOUT, &host, &shared, &tight)
+        .err()
+        .expect("the last index byte exceeds the shared payload budget");
+    assert!(format!("{refusal:#}").contains("812 bytes"), "{refusal:#}");
+    let role = nxrt_engine::ProcessorAllocationRole::SemanticState;
+    tight.reserve_external(811, role)?;
+    eprintln!("paged replica explicit Host fallback after shared budget rejection");
     let mut control = store.host_replica(LAYOUT, &host)?;
     exercise(&store, &cpu, &mut control, &mut session)?;
     drop(control);
-    let tight = nxrt_engine::ProcessorAllocationScope::standalone(811);
-    assert!(
-        store
-            .shared_replica(LAYOUT, &host, &shared, &tight)
-            .is_err()
-    );
-    // A late refusal after both KV slabs must release all preceding credits.
+    // Admission must fail on the entire payload. Retry a smaller layout
+    // under the same authority without disturbing the source.
     let small = ReplicaLayout {
         blocks: 2,
         ..LAYOUT
@@ -316,6 +320,7 @@ fn shared_page_gather() -> anyhow::Result<()> {
     );
     exercise(&store, &cpu, &mut replica, &mut session)?;
     drop(replica);
+    budget.reserve_external(812, role)?;
     let _retry = store.shared_replica(LAYOUT, &host, &shared, &budget)?;
     Ok(())
 }
@@ -390,16 +395,22 @@ fn invalid_authority_or_capacity_is_rejected_before_refilling() -> anyhow::Resul
         blocks: 2,
         ..LAYOUT
     };
+    let invalid = ReplicaLayout {
+        blocks: usize::MAX,
+        ..layout
+    };
+    let refused = store.replica_payload_bytes(invalid).unwrap_err();
     assert!(
+        refused.to_string().contains("invalid replica shape"),
+        "{refused:#}"
+    );
+    assert_eq!(
         store
-            .host_replica(
-                ReplicaLayout {
-                    blocks: usize::MAX,
-                    ..layout
-                },
-                &host
-            )
-            .is_err()
+            .host_replica(invalid, &host)
+            .err()
+            .unwrap()
+            .to_string(),
+        refused.to_string()
     );
     let mut replica = store.host_replica(layout, &host)?;
     let a = store.start()?;
@@ -463,13 +474,15 @@ fn hybrid_replica_projects_each_layer_and_ragged_suffix() -> anyhow::Result<()> 
             },
         )?
         .publish_prefix(19.try_into()?)?;
-    let mut replica = store.host_replica(
-        ReplicaLayout {
-            queries: 5,
-            ..LAYOUT
-        },
-        &HostTensorAllocator::standalone(),
-    )?;
+    let layout = ReplicaLayout {
+        queries: 5,
+        ..LAYOUT
+    };
+    let price = store.replica_payload_bytes(layout)?;
+    // Distinct layer widths and four independent INT32 index tensors.
+    assert_eq!(price, 3 * 16 * (4 + 5) * 4 + (4 + 5 + 2 + 3) * 4);
+    let mut replica = store.host_replica(layout, &HostTensorAllocator::standalone())?;
+    assert_eq!(replica.payload_bytes(), price);
     let view = replica.bind(&[
         pin.get().replica_input(4.try_into()?),
         pin.get().replica_input(NonZeroUsize::MIN),

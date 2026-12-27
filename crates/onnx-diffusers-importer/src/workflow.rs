@@ -1,0 +1,771 @@
+//! Explicit token and noise inputs for a deterministic reference workflow.
+use super::*;
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
+use nxrt_loader::{ExternalMappingAdmission, WeightStore, bind_graph_keyed_weights};
+use nxrt_metadata::{
+    BatchLayout, ComponentPorts, LiteralValue, MetadataBuilder, ScalarValue, TensorContract,
+    TensorDimension, WorkflowBuilder, WorkflowCarry, WorkflowEmitMode, WorkflowLoopIteration,
+    WorkflowOutputRole, WorkflowStep,
+};
+use nxrt_mobius::{
+    assembly::{ModelArtifact, ModelAssembly, tensor_contract},
+    builder::{GraphBuilder, Limits as GraphLimits},
+    component::ComponentArtifact,
+    models::diffusion::policy::LatentShape,
+};
+use onnx_transformers_importer::{
+    ImportOptions, import_clip_text_checkpoint, import_clip_text_conditioning,
+};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug)]
+pub enum NoiseInput {
+    /// Explicit FP32 NCHW latents before scheduler scaling.
+    Supplied,
+    /// A request-local UINT32[6] Philox stream. One normal draw covers the batch.
+    Philox,
+}
+
+pub struct TokenPipelineOptions {
+    pub noise: NoiseInput,
+    pub config_limits: Limits,
+    pub weight_limits: WeightLimits,
+    pub graph_limits: GraphLimits,
+    /// Upper bound across every decoded image in the request.
+    pub max_output_pixels: usize,
+    pub batch: usize,
+    pub latent_height: usize,
+    pub latent_width: usize,
+    pub steps: usize,
+    /// Required for FLUX only. Includes all padding tokens.
+    pub t5_tokens: Option<std::num::NonZeroUsize>,
+    /// CFG for SD or the embedding value for a guidance-distilled flow transformer.
+    pub guidance_scale: Option<f32>,
+}
+
+struct Stage {
+    name: &'static str,
+    graph: Graph,
+    weights: Arc<WeightStore>,
+}
+
+impl Stage {
+    fn policy(name: &'static str, graph: Graph) -> Self {
+        Self {
+            name,
+            graph,
+            weights: Arc::new(WeightStore::new()),
+        }
+    }
+    fn learned(name: &'static str, component: ComponentGraph) -> Result<Self> {
+        let (graph, weights) = bind_graph_keyed_weights(
+            component.graph,
+            &component.weights.keyed_files(),
+            None,
+            &Default::default(),
+        )?;
+        Ok(Self {
+            name,
+            graph,
+            weights,
+        })
+    }
+    fn ports(&self) -> Result<ComponentPorts> {
+        let ports = |ids: &[nxrt_ir::ValueId]| -> Result<BTreeMap<String, TensorContract>> {
+            ids.iter()
+                .map(|&id| {
+                    let name = self
+                        .graph
+                        .value(id)
+                        .name
+                        .clone()
+                        .context("missing port name")?;
+                    let mut port = tensor_contract(&self.graph, id, BatchLayout::Shared)?;
+                    // Symbols are graph-local. The invocation links establish cross-graph constraints.
+                    for dim in &mut port.shape {
+                        if matches!(dim, TensorDimension::Symbol(_)) {
+                            *dim = TensorDimension::Any;
+                        }
+                    }
+                    Ok((name, port))
+                })
+                .collect()
+        };
+        Ok(ComponentPorts {
+            inputs: ports(self.graph.inputs())?,
+            outputs: ports(self.graph.outputs())?,
+            ..Default::default()
+        })
+    }
+}
+
+fn invoke<const N: usize, const M: usize>(
+    name: &str,
+    inputs: [(&str, &str); N],
+    outputs: [(&str, &str); M],
+) -> WorkflowStep {
+    WorkflowStep::Invoke {
+        component: name.into(),
+        inputs: inputs.map(|(k, v)| (k.into(), v.into())).into(),
+        outputs: outputs.map(|(k, v)| (k.into(), v.into())).into(),
+        state_groups: Default::default(),
+    }
+}
+
+fn contract(dtype: &str, dims: &[usize]) -> Result<TensorContract> {
+    Ok(TensorContract {
+        dtype: dtype.into(),
+        shape: dims
+            .iter()
+            .map(|&n| Ok(TensorDimension::Fixed(i64::try_from(n)?)))
+            .collect::<Result<Vec<_>>>()?,
+        batch_layout: BatchLayout::Shared,
+        optional: false,
+        padding: vec![],
+    })
+}
+
+fn transform(
+    name: &'static str,
+    limits: GraphLimits,
+    shape: &[usize],
+    scale: f32,
+    shift: f32,
+    clip: bool,
+) -> Result<Stage> {
+    let mut g = GraphBuilder::new(limits);
+    let input = g.input(
+        "x",
+        DataType::Float32,
+        shape.iter().copied().map(Into::into).collect(),
+    )?;
+    let mut op = g.ops();
+    let scalar = |v: f32| TensorData::from_raw(DataType::Float32, vec![], v.to_le_bytes().to_vec());
+    let factor = op.constant(&scalar(scale))?;
+    let mut y = op.mul(&input, &factor)?;
+    if shift != 0. {
+        let offset = op.constant(&scalar(shift))?;
+        y = op.add(&y, &offset)?;
+    }
+    if clip {
+        y = op.onnx("Clip", &[(&y).into(), 0f32.into(), 1f32.into()], &[])?;
+    }
+    g.output("y", &y)?;
+    Ok(Stage::policy(name, g.finish()?))
+}
+
+/// Accept pretokenized rows and an explicit noise source. In guided mode all negative
+/// rows precede all positive rows. The attention mask is all ones for CLIP.
+pub fn import_token_pipeline(
+    root: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    o: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
+    assemble(root, admission, o, false)
+}
+
+/// Include bounded tokenizer assets for application-side prompt preparation.
+/// The numerical workflow receives padded IDs in negative-first batch order.
+pub fn import_diffusers(
+    root: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
+    assemble(root, admission, options, true)
+}
+
+fn assemble(
+    root: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    o: TokenPipelineOptions,
+    with_assets: bool,
+) -> Result<ModelArtifact<WeightStore>> {
+    let i = inspect_diffusers(root, o.config_limits)?;
+    let flow = i.pipeline == Pipeline::FluxPipeline;
+    ensure!(
+        flow == o.t5_tokens.is_some(),
+        "supply an explicit T5 sequence length only for FLUX"
+    );
+    let checked = i.components.contains_key(&Role::SafetyChecker);
+    ensure!(
+        i.add_watermarker != Some(true)
+            && checked == i.components.contains_key(&Role::FeatureExtractor),
+        "unsupported pipeline or required output processing: {:?}",
+        i.requirements
+    );
+    let guided = !flow && o.guidance_scale.is_some();
+    if flow {
+        let embedded = i.components[&Role::Denoiser].config["guidance_embeds"]
+            .as_bool()
+            .context("missing flow guidance declaration")?;
+        ensure!(
+            embedded == o.guidance_scale.is_some() && o.guidance_scale.is_none_or(f32::is_finite),
+            "supply finite guidance exactly when the transformer requires an embedding"
+        );
+    } else if let Some(scale) = o.guidance_scale {
+        ensure!(
+            scale.is_finite() && scale > 1.,
+            "use None for unguided generation or a finite scale greater than one"
+        );
+    }
+    let (b, h, w, c) = (
+        o.batch,
+        o.latent_height,
+        o.latent_width,
+        usize::try_from(i.latent_channels)?,
+    );
+    let levels = i.components[&Role::Autoencoder].config["block_out_channels"]
+        .as_array()
+        .context("missing VAE resolutions")?
+        .len();
+    ensure!(
+        (1..=16).contains(&levels),
+        "expected 1 to 16 VAE resolutions"
+    );
+    let expansion = 1usize << (levels - 1);
+    let pixels = [b, h, w, expansion, expansion]
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul)
+        .context("output pixel count overflow")?;
+    ensure!(
+        pixels > 0 && pixels <= o.max_output_pixels && pixels <= isize::MAX as usize / 12,
+        "requested {pixels} output pixels exceeds the image budget or has invalid geometry"
+    );
+    let spatial = LatentShape::Spatial {
+        batch: b,
+        channels: c,
+        height: h,
+        width: w,
+    };
+    let limits = o.graph_limits;
+    let f = DataType::Float32;
+    let latent = [b, c, h, w];
+    let geometry = o.t5_tokens.map(|n| FlowGeometry {
+        batch: b,
+        text_tokens: n.get(),
+        rows: h / 2,
+        columns: w / 2,
+    });
+    let (shape, state_shape, initial) = if let Some(grid) = geometry {
+        ensure!(
+            grid.text_tokens <= 512 && b.saturating_mul(grid.text_tokens) <= 1_048_576,
+            "FLUX T5 context exceeds the token budget"
+        );
+        let (packed, graph) = spatial.pack(limits)?;
+        (
+            packed,
+            vec![b, grid.rows * grid.columns, c * 4],
+            Some(graph),
+        )
+    } else {
+        (spatial, latent.to_vec(), None)
+    };
+    let assets = with_assets.then(|| i.tokenizers(&o)).transpose()?;
+    let schedule = i.schedule(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
+    let evaluations = schedule.rows.len();
+    let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);
+    let denoiser = if let Some(grid) = geometry {
+        Stage::learned(
+            "transformer",
+            i.import_flow_transformer(grid, None, o.weight_limits, limits, admission.clone())?,
+        )?
+    } else {
+        Stage::learned(
+            "unet",
+            i.import_unet(None, o.weight_limits, limits, admission.clone())?,
+        )?
+    };
+    let decoder = i.import_decoder(None, o.weight_limits, limits, admission.clone())?;
+    let factor = decoder.spatial_factor;
+    let image = [
+        b,
+        3,
+        h.checked_mul(factor).context("image height overflow")?,
+        w.checked_mul(factor).context("image width overflow")?,
+    ];
+
+    let vae = Stage::learned("vae", decoder.component)?;
+    ensure!(
+        denoiser
+            .graph
+            .value(denoiser.graph.inputs()[0])
+            .tensor_dtype()
+            == Some(f)
+            && vae.graph.value(vae.graph.inputs()[0]).tensor_dtype() == Some(f),
+        "this reference workflow requires FP32 graph inputs"
+    );
+    let steps = contract("int64", &[])?;
+    let cell = nxrt_metadata::WorkflowStateCell {
+        contract: contract("float32", &state_shape)?,
+        class: Default::default(),
+        scope: nxrt_metadata::WorkflowStateScope::Invocation,
+        initializer: "initial".into(),
+        recurrence: nxrt_metadata::ShapeRecurrence::Invariant,
+        management: Default::default(),
+        release_boundary: None,
+        service_group: None,
+        session: None,
+    };
+    let mut carried = vec![WorkflowCarry {
+        cell: "state".into(),
+        initial: Some("initial".into()),
+        next: "updated".into(),
+    }];
+    let mut stages = vec![
+        prep,
+        denoiser,
+        vae,
+        Stage::policy("solver", shape.solver(limits, f)?),
+        transform(
+            "normalize",
+            limits,
+            &latent,
+            decoder.scaling_factor.recip(),
+            decoder.shift_factor,
+            false,
+        )?,
+        transform("pixels", limits, &image, 0.5, 0.5, true)?,
+    ];
+    if checked {
+        stages.push(Stage::learned(
+            "checker",
+            i.checker(image, &o, admission.clone())?,
+        )?);
+    }
+    let mut body = vec![invoke(
+        "prepare",
+        [
+            ("state", "state"),
+            ("schedule", "schedule"),
+            ("step", "index"),
+        ],
+        [("sample", "sample"), ("timestep", "time")],
+    )];
+    let (conditioned, clip, prediction) =
+        conditioning(root, &i, &o, admission, image, geometry, &mut stages)?;
+    let mut workflow = conditioned
+        .state("state", cell.clone())
+        .literal_input(
+            "schedule",
+            contract("float32", &[evaluations, 4])?,
+            LiteralValue::Elements(
+                schedule
+                    .rows
+                    .into_iter()
+                    .flatten()
+                    .map(|v| ScalarValue::Float(v.into()))
+                    .collect(),
+            ),
+        )
+        .literal_input(
+            "count",
+            steps.clone(),
+            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(evaluations)?)),
+        )
+        .literal_input(
+            "repeat",
+            contract("bool", &[])?,
+            LiteralValue::Scalar(ScalarValue::Bool(true)),
+        )
+        .output(
+            "image",
+            WorkflowOutputRole::Tensor,
+            contract("float32", &image)?,
+        );
+    body.push(prediction);
+    let estimate = if let Some(scale) = o.guidance_scale.filter(|_| guided) {
+        workflow = workflow.literal_input(
+            "scale",
+            contract("float32", &[])?,
+            LiteralValue::Scalar(ScalarValue::Float(scale.into())),
+        );
+        stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
+        body.push(invoke(
+            "guidance",
+            [("prediction", "prediction"), ("guidance_scale", "scale")],
+            [("estimate", "guided")],
+        ));
+        "guided"
+    } else {
+        "prediction"
+    };
+    let (base, estimate) = if schedule.linear_multistep {
+        stages.push(Stage::policy("history", shape.linear_multistep(limits)?));
+        for (name, next) in [
+            ("oldest", "older"),
+            ("older", "previous"),
+            ("previous", "newest"),
+        ] {
+            workflow = workflow.state(name, cell.clone());
+            carried.push(WorkflowCarry {
+                cell: name.into(),
+                initial: Some("initial".into()),
+                next: next.into(),
+            });
+        }
+        body.push(invoke(
+            "history",
+            [
+                ("step", "index"),
+                ("state", "state"),
+                ("initial", "initial"),
+                ("estimate", estimate),
+                ("previous", "previous"),
+                ("older", "older"),
+                ("oldest", "oldest"),
+            ],
+            [
+                ("base", "base"),
+                ("corrected", "corrected"),
+                ("newest", "newest"),
+            ],
+        ));
+        ("base", "corrected")
+    } else {
+        ("state", estimate)
+    };
+    body.push(invoke(
+        "solver",
+        [
+            ("state", base),
+            ("estimate", estimate),
+            ("step", "index"),
+            ("schedule", "schedule"),
+        ],
+        [("next_state", "updated")],
+    ));
+    workflow = match o.noise {
+        NoiseInput::Supplied => {
+            workflow.application_input("noise", "noise", contract("float32", &latent)?)
+        }
+        NoiseInput::Philox => {
+            let mut g = GraphBuilder::new(limits);
+            let stream = g.input("stream", DataType::Uint32, vec![6.into()])?;
+            let (values, _) = g.ops().philox_draw(
+                &stream,
+                &latent,
+                nxrt_mobius::state::RngDistribution::Normal,
+            )?;
+            g.output("samples", &values)?;
+            stages.push(Stage::policy("draw_noise", g.finish()?));
+            workflow
+                .application_input("stream", "stream", contract("uint32", &[6])?)
+                .step(invoke(
+                    "draw_noise",
+                    [("stream", "stream")],
+                    [("samples", "noise")],
+                ))
+        }
+    };
+    if let Some(graph) = initial {
+        ensure!(
+            schedule.initial_noise_sigma == 1.,
+            "unexpected flow noise scaling"
+        );
+        stages.push(Stage::policy("pack", graph));
+        stages.push(Stage::policy("unpack", spatial.unpack(limits)?));
+        workflow = workflow.step(invoke(
+            "pack",
+            [("latent", "noise")],
+            [("tokens", "initial")],
+        ));
+    } else {
+        stages.push(transform(
+            "initialize",
+            limits,
+            &latent,
+            schedule.initial_noise_sigma,
+            0.,
+            false,
+        )?);
+        workflow = workflow.step(invoke("initialize", [("x", "noise")], [("y", "initial")]));
+    }
+    workflow = workflow.onnx_component("clip", "clip.onnx", clip.ports()?);
+    let mut model = ModelAssembly::new(
+        "clip",
+        ComponentArtifact::from_graph(clip.graph),
+        clip.weights,
+    );
+    for stage in stages {
+        workflow =
+            workflow.onnx_component(stage.name, format!("{}.onnx", stage.name), stage.ports()?);
+        model = model.component(
+            stage.name,
+            ComponentArtifact::from_graph(stage.graph),
+            stage.weights,
+        )?;
+    }
+    workflow = workflow.step(WorkflowStep::Loop {
+        setup: vec![],
+        steps: body,
+        continue_when: "repeat".into(),
+        max_iterations: "count".into(),
+        termination: Default::default(),
+        iteration: Some(Box::new(WorkflowLoopIteration {
+            locality_group: None,
+            value: "index".into(),
+            contract: steps,
+        })),
+        carried,
+        carried_groups: vec![],
+    });
+    let source = if flow {
+        workflow = workflow.step(invoke(
+            "unpack",
+            [("tokens", "state")],
+            [("latent", "spatial")],
+        ));
+        "spatial"
+    } else {
+        "state"
+    };
+    workflow = workflow
+        .step(invoke("normalize", [("x", source)], [("y", "latent")]))
+        .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))
+        .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]));
+    workflow = if checked {
+        workflow
+            .output(
+                "flagged",
+                WorkflowOutputRole::Tensor,
+                contract("bool", &[b])?,
+            )
+            .step(invoke(
+                "checker",
+                [("rgb", "rgb")],
+                [("checked", "checked"), ("flagged", "decisions")],
+            ))
+            .emit("flagged", "decisions", WorkflowEmitMode::Replace)
+            .emit("image", "checked", WorkflowEmitMode::Replace)
+    } else {
+        workflow.emit("image", "rgb", WorkflowEmitMode::Replace)
+    };
+    let mut builder = MetadataBuilder::new().workflow(workflow.build()?);
+    if let Some(assets) = assets {
+        let mut artifacts = Vec::new();
+        for (name, bytes) in assets {
+            model = model.asset(name, bytes.into())?;
+            artifacts.push(nxrt_metadata::schema::TokenizerArtifact {
+                location: name.into(),
+                format: nxrt_metadata::TokenizerArtifactFormat::HuggingFaceJson,
+            });
+        }
+        builder = builder.package(nxrt_metadata::PackageFacts {
+            tokenizer: Some(nxrt_metadata::TokenizerFacts {
+                algorithm: Some("bpe".into()),
+                byte_level: true,
+                vocab_size: Some(usize::try_from(
+                    i.components[&Role::TextEncoder].dimension("vocab_size")?,
+                )?),
+                artifacts,
+                special_tokens: None,
+            }),
+            ..Default::default()
+        });
+    }
+    let metadata = builder.build()?;
+    Ok(model.metadata(metadata)?.finish()?)
+}
+
+/// Build the request-local encoders once and return the invocation used in each iteration.
+fn conditioning(
+    root: &Path,
+    i: &Inventory,
+    o: &TokenPipelineOptions,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    image: [usize; 4],
+    geometry: Option<FlowGeometry>,
+    stages: &mut Vec<Stage>,
+) -> Result<(WorkflowBuilder, Stage, WorkflowStep)> {
+    let xl = i.pipeline == Pipeline::StableDiffusionXLPipeline;
+    let guided = geometry.is_none() && o.guidance_scale.is_some();
+    let b = o.batch;
+    let limits = o.graph_limits;
+    let f = DataType::Float32;
+    let rows = b
+        .checked_mul(if guided { 2 } else { 1 })
+        .context("batch overflow")?;
+    let text_options = || ImportOptions {
+        graph_limits: limits,
+        context_limit: None,
+    };
+    let tower = |folder: &str| {
+        import_clip_text_conditioning(
+            &root.join(folder),
+            admission.clone(),
+            text_options(),
+            std::num::NonZeroUsize::MIN,
+        )
+    };
+    let encoder = if xl {
+        tower("text_encoder")?
+    } else {
+        import_clip_text_checkpoint(
+            &root.join("text_encoder"),
+            admission.clone(),
+            text_options(),
+        )?
+    };
+    let second = xl.then(|| tower("text_encoder_2")).transpose()?;
+    let seq = encoder.max_sequence_length;
+    ensure!(
+        encoder.projected_width.is_none(),
+        "expected a non-projected CLIP text encoder"
+    );
+
+    let tokens = rows.checked_mul(seq).context("token shape overflow")?;
+    ensure!(
+        tokens <= 1_048_576,
+        "token batch exceeds the reference profile"
+    );
+    let clip = Stage {
+        name: "clip",
+        graph: encoder.graph,
+        weights: encoder.weights,
+    };
+    let t5 = geometry
+        .map(|grid| {
+            onnx_transformers_importer::import_t5_encoder_checkpoint(
+                &root.join("text_encoder_2"),
+                admission.clone(),
+                ImportOptions {
+                    graph_limits: limits,
+                    context_limit: std::num::NonZeroUsize::new(grid.text_tokens),
+                },
+            )
+        })
+        .transpose()?;
+    let mut workflow = WorkflowBuilder::new()
+        .application_input("input_ids", "input_ids", contract("int64", &[rows, seq])?)
+        .literal_input(
+            "mask",
+            contract("int64", &[rows, seq])?,
+            LiteralValue::Elements(vec![ScalarValue::Integer(1); tokens]),
+        );
+    let first_ids = [("input_ids", "input_ids"), ("attention_mask", "mask")];
+    let mut inputs = BTreeMap::from([
+        ("sample".into(), "sample".into()),
+        ("timestep".into(), "time".into()),
+        ("encoder_hidden_states".into(), "context".into()),
+    ]);
+    if let Some(t5) = t5 {
+        let length = t5.encoder.max_sequence_length;
+        ensure!(
+            Some(length) == o.t5_tokens.map(|v| v.get()),
+            "T5 encoder context shorter than requested"
+        );
+        let output = t5.encoder.output_name;
+        stages.push(Stage {
+            name: "t5",
+            graph: t5.encoder.graph,
+            weights: t5.encoder_weights,
+        });
+        workflow = workflow
+            .application_input(
+                "input_ids_2",
+                "input_ids_2",
+                contract("int64", &[b, length])?,
+            )
+            .literal_input(
+                "t5_mask",
+                contract("int64", &[b, length])?,
+                LiteralValue::Elements(vec![ScalarValue::Integer(1); b * length]),
+            )
+            .step(invoke(
+                "clip",
+                first_ids,
+                [
+                    ("last_hidden_state", "clip_rows"),
+                    ("pooler_output", "pooled"),
+                ],
+            ))
+            .step(invoke(
+                "t5",
+                [("input_ids", "input_ids_2"), ("attention_mask", "t5_mask")],
+                [(&output, "context")],
+            ));
+        inputs.insert("pooled_projections".into(), "pooled".into());
+        if let Some(value) = o.guidance_scale {
+            workflow = workflow.literal_input(
+                "embedding_scale",
+                contract("float32", &[b])?,
+                LiteralValue::Elements(vec![ScalarValue::Float(value.into()); b]),
+            );
+            inputs.insert("guidance".into(), "embedding_scale".into());
+        }
+    } else if let Some(second) = second {
+        ensure!(
+            seq == second.max_sequence_length && second.projected_width.is_some(),
+            "SDXL needs matching CLIP sequence lengths and a projected second tower"
+        );
+        let mut join = GraphBuilder::new(limits);
+        let mut input = |name: &str, role: Role| -> Result<_> {
+            let width = usize::try_from(i.components[&role].dimension("hidden_size")?)?;
+            Ok(join.input(name, f, vec![rows.into(), seq.into(), width.into()])?)
+        };
+        let a = input("first", Role::TextEncoder)?;
+        let b = input("second", Role::SecondTextEncoder)?;
+        let context = join.ops().onnx(
+            "Concat",
+            &[(&a).into(), (&b).into()],
+            &[("axis", Attribute::Int(2))],
+        )?;
+        join.output("context", &context)?;
+        stages.push(Stage {
+            name: "clip2",
+            graph: second.graph,
+            weights: second.weights,
+        });
+        stages.push(Stage::policy("join_text", join.finish()?));
+        let size = [image[2], image[3], 0, 0, image[2], image[3]];
+        workflow = workflow
+            .application_input(
+                "input_ids_2",
+                "input_ids_2",
+                contract("int64", &[rows, seq])?,
+            )
+            .literal_input(
+                "geometry",
+                contract("float32", &[rows, 6])?,
+                LiteralValue::Elements(
+                    (0..rows)
+                        .flat_map(|_| size.map(|n| ScalarValue::Float(n as f64)))
+                        .collect(),
+                ),
+            )
+            .step(invoke("clip", first_ids, [("hidden_states", "first_rows")]))
+            .step(invoke(
+                "clip2",
+                [("input_ids", "input_ids_2"), ("attention_mask", "mask")],
+                [("hidden_states", "second_rows"), ("text_embeds", "pooled")],
+            ))
+            .step(invoke(
+                "join_text",
+                [("first", "first_rows"), ("second", "second_rows")],
+                [("context", "context")],
+            ));
+        inputs.insert("text_embeds".into(), "pooled".into());
+        inputs.insert("time_ids".into(), "geometry".into());
+    } else {
+        workflow = workflow.step(invoke(
+            "clip",
+            first_ids,
+            [
+                ("last_hidden_state", "context"),
+                ("pooler_output", "pooled"),
+            ],
+        ));
+    }
+    let prediction = WorkflowStep::Invoke {
+        component: if geometry.is_some() {
+            "transformer"
+        } else {
+            "unet"
+        }
+        .into(),
+        inputs,
+        outputs: BTreeMap::from([("noise_pred".into(), "prediction".into())]),
+        state_groups: Default::default(),
+    };
+    Ok((workflow, clip, prediction))
+}

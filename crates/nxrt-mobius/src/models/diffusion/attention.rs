@@ -1,0 +1,161 @@
+//! Pre-normalized self attention, text cross attention and a gated feed-forward layer.
+use super::invalid;
+use crate::{
+    Result,
+    builder::{Module, OpBuilder, Value},
+    models::spatial_prompt_encoder::PromptAttention,
+    nn::{Activation, LayerNorm, Linear, ProjectionPair},
+};
+use std::num::NonZeroUsize;
+
+/// A context-conditioned block over raster rows. The first half of the
+/// feed-forward projection contains values, the second half contains gates.
+pub struct ContextBlock {
+    pub heads: NonZeroUsize,
+    pub norms: [LayerNorm; 3],
+    pub spatial: PromptAttention,
+    pub context: PromptAttention,
+    pub value_gate: ProjectionPair,
+    pub output: Linear,
+}
+
+impl Module for ContextBlock {
+    type Inputs = (Value, Value);
+    type Outputs = Value;
+    fn forward(&self, op: &mut OpBuilder<'_>, (rows, context): Self::Inputs) -> Result<Value> {
+        let heads = i64::try_from(self.heads.get())
+            .map_err(|_| invalid("head count exceeds Int64; check the attention profile"))?;
+        let width = self.output.output_width();
+        for layer in [&self.spatial, &self.context] {
+            let inner = layer.query.output_width();
+            if !inner.is_multiple_of(self.heads.get())
+                || layer.key.output_width() != inner
+                || layer.value.output_width() != inner
+                || layer.output.input_width() != inner
+                || layer.query.input_width() != width
+                || layer.output.output_width() != width
+                || layer.key.input_width() != layer.value.input_width()
+            {
+                return Err(invalid(format!(
+                    "attention projections must join at width {inner} over {heads} heads and return {width} channels; check projection shapes"
+                )));
+            }
+        }
+        if self.spatial.key.input_width() != width
+            || self.value_gate.input_width() != width
+            || self.value_gate.output_widths() != [self.output.input_width(); 2]
+        {
+            return Err(invalid(
+                "self attention and gated projection do not match the residual width; check the original matrices",
+            ));
+        }
+        let norm = self.norms[0].forward(op, rows.clone())?;
+        let attended = self
+            .spatial
+            .forward(op, [&norm, &norm, &norm], heads, None)?;
+        let rows = op.add(&rows, &attended)?;
+        let norm = self.norms[1].forward(op, rows.clone())?;
+        let attended = self
+            .context
+            .forward(op, [&norm, &context, &context], heads, None)?;
+        let rows = op.add(&rows, &attended)?;
+        let norm = self.norms[2].forward(op, rows.clone())?;
+        let (value, gate) = self.value_gate.forward(op, norm)?;
+        let product = Activation::GeluErf.gated(op, gate, value)?;
+        let update = self.output.forward(op, product)?;
+        op.add(&rows, &update)
+    }
+}
+
+use super::{GroupNorm, SpatialContext};
+use crate::models::spatial_conv::SpatialProjection;
+
+/// Map between NCHW feature maps and raster rows without transposing weights.
+pub enum RasterProjection {
+    Pointwise([SpatialProjection; 2]),
+    Affine([Linear; 2]),
+}
+
+pub struct SpatialTransformer {
+    pub norm: GroupNorm,
+    pub projections: RasterProjection,
+    pub layers: Vec<ContextBlock>,
+}
+
+impl SpatialTransformer {
+    pub fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ctx: &SpatialContext<'_>,
+        x: &Value,
+        channels: usize,
+        text: &Value,
+    ) -> Result<Value> {
+        if self.layers.is_empty() {
+            return Err(invalid(
+                "a spatial transformer requires at least one context block",
+            ));
+        }
+        let mut y = self.norm.forward(op, ctx, x, channels)?;
+        if let RasterProjection::Pointwise(pair) = &self.projections {
+            let (projected, width) = ctx.conv(op, &pair[0], &y, channels, 1)?;
+            if width != channels {
+                return Err(invalid(
+                    "pointwise attention input projection must preserve channel width",
+                ));
+            }
+            y = projected;
+        }
+        let (mut rows, shape) = raster_rows(op, &y, channels)?;
+        if let RasterProjection::Affine(pair) = &self.projections {
+            if pair
+                .iter()
+                .any(|p| p.input_width() != channels || p.output_width() != channels)
+            {
+                return Err(invalid(
+                    "affine spatial projections must preserve channel width",
+                ));
+            }
+            rows = pair[0].forward(op, rows)?;
+        }
+        for layer in &self.layers {
+            rows = layer.forward(op, (rows, text.clone()))?;
+        }
+        if let RasterProjection::Affine(pair) = &self.projections {
+            rows = pair[1].forward(op, rows)?;
+        }
+        let mut update = restore_raster(op, &rows, &shape)?;
+        if let RasterProjection::Pointwise(pair) = &self.projections {
+            let (projected, width) = ctx.conv(op, &pair[1], &update, channels, 1)?;
+            if width != channels {
+                return Err(invalid(
+                    "pointwise attention output projection must preserve channel width",
+                ));
+            }
+            update = projected;
+        }
+        op.add(x, &update)
+    }
+}
+
+pub(super) fn raster_rows(
+    op: &mut OpBuilder<'_>,
+    y: &Value,
+    channels: usize,
+) -> Result<(Value, Value)> {
+    let shape = op.shape(y)?;
+    let mut rows = op.reshape_to(
+        y,
+        &[
+            0,
+            i64::try_from(channels).map_err(|_| invalid("raster channels exceed Int64"))?,
+            -1,
+        ],
+    )?;
+    rows = op.transpose(&rows, &[0, 2, 1])?;
+    Ok((rows, shape))
+}
+pub(super) fn restore_raster(op: &mut OpBuilder<'_>, rows: &Value, shape: &Value) -> Result<Value> {
+    let raster = op.transpose(rows, &[0, 2, 1])?;
+    op.reshape(&raster, shape)
+}

@@ -1749,6 +1749,64 @@ mod tests {
     }
 
     #[test]
+    fn int8_nax_scatter_rejects_shared_destinations_before_writing() {
+        let _guard = EnvGuard::set(&[("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None)]);
+        mlx_wrap::install_error_handler();
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = make_gpu_ctx(&mut plan, &stream);
+        if !require_nax_or_skip(&ctx) {
+            return;
+        }
+        let case = Int8Case::new(1, 8, 303);
+        let arrays = case.build_arrays(&mut ctx);
+        let mut overlapping = arrays;
+        let mut backing = case.keys.clone();
+        backing
+            .extend_from_slice(&case.values[..(INT8_BLOCK * INT8_KV_HEADS * INT8_HEAD) as usize]);
+        let storage = i8_array(
+            &mut ctx,
+            &backing,
+            &[case.num_blocks + 1, INT8_BLOCK, INT8_KV_HEADS, INT8_HEAD],
+        );
+        // Two individually valid aligned views, shifted by one physical page.
+        for offset in [0, 1] {
+            overlapping[1 + offset as usize] = ctx
+                .slice(
+                    storage,
+                    &[offset, 0, 0, 0],
+                    &[
+                        case.num_blocks + offset,
+                        INT8_BLOCK,
+                        INT8_KV_HEADS,
+                        INT8_HEAD,
+                    ],
+                )
+                .unwrap();
+        }
+        let run = |ctx: &mut TranslationContext, inputs: &[mlx::mlx_array; 9]| {
+            let (out, scattered) =
+                int8_attention(ctx, inputs, case.nq, case.past + case.nq, case.scale, true)
+                    .unwrap();
+            assert!(scattered);
+            let mut results = VectorArray::new();
+            results.append(out);
+            mlx_wrap::eval(&results)
+        };
+        let error = run(&mut ctx, &overlapping).unwrap_err();
+        assert!(error.contains("overlaps input"), "{error}");
+        // SAFETY: this evaluated INT8 array owns the full cache and is
+        // retained by ctx. No write was submitted for the rejected pair.
+        let cache =
+            unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_int8(storage), backing.len()) };
+        assert_eq!(cache, backing);
+        run(&mut ctx, &arrays).unwrap();
+        verify_inplace_scatter(&case, arrays[1], arrays[2]);
+    }
+
+    #[test]
     fn int8_decode_nax_matches_fp32_oracle_and_scatters_inplace() {
         let _guard = EnvGuard::set(&[
             ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),

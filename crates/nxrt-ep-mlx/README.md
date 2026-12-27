@@ -24,6 +24,18 @@ Use an empty prefix on the first run. Keep `libmlx.dylib`, `libmlxc.dylib` and
 search path. Rebuild the plugin when changing SDKs. Mixing a system MLX with
 the patched allocator can invalidate storage ownership.
 
+The plugin and baseline shaders keep the configured deployment target.
+The optional NAX probe and libraries target macOS 26.2, matching the runtime
+device check. Earlier shader targets can compile the same Metal 4 source
+with a different transposed weight layout. To check every K coordinate in
+decode and prefill on supported hardware, run
+
+```sh
+bazelisk test --repo_env=MLX_PREFIX --test_env=ONNXRUNTIME_EP_MLX_REQUIRE_NAX=1 \
+  --test_arg=--test-threads=1 --test_arg=ops::packed_matmul::tests:: \
+  //:nxrt-ep-mlx-test
+```
+
 For NXRT's Metal provider configuration, set `NXRT_EP=metal` and
 `NXRT_METAL_EP_LIB` to the absolute path of `libnxrt_ep_mlx.dylib`
 (under `target/debug` with the build above). For direct Native registration see
@@ -86,6 +98,12 @@ An `mlx.eval` span measures host wall time including GPU completion.
   node in a plugin partition still uses host image decoding.
 * Both providers use the same semantic-state ABI and reject queries they cannot
   validate. NXRT's arena and original-input backing protocols govern MLX storage.
+* Embedded Metal libraries implement direct state writes for causal convolution,
+  Gated DeltaNet and the NAX INT8 paged scatter. At encoding, each active
+  destination must occupy a disjoint byte range from every other operand.
+  Sliced views include the byte offset exactly once. Read-only inputs can share
+  storage. A rejected layout leaves the write unsubmitted. Supply separate
+  destinations before retrying. See the [hardware checks](../../docs/validation/state-kv/README.md#embedded-metal-state-kernels).
 * The optional [Host alias query](../nxrt-ep-api/include/nxrt_host_alias.h)
   checks the compiled ports and exact row count. A terminal replacement scatter
   can publish dense axis-2 updates directly into the exclusive Host destination.
