@@ -2260,8 +2260,12 @@ allow repetition before a short binding can serve a longer history.
 For `Singleton`, the tensor replica binds one column and uses standard
 ONNX `Expand` to the projected key capacity. Lengths and windows still
 limit visibility. Drift indexed Attention verifies the literal expansion
-and reads key zero at the correct batch, head and query. A plain short
-mask continues to hide the remaining keys. A symbolic width reserves
+and reads key zero at the correct batch, head and query. An authored
+`Expand` can also repeat a complete padding or bias row over those three
+axes. In that case the indexed reader keeps the original row and uses
+the actual key index. Only the source must fit the device tensor limits
+when streaming eliminates the private grid. A plain short mask continues
+to hide the remaining keys. A symbolic width reserves
 room for full rows so the same plan can rebind a longer operand.
 
 The selection may precede or follow expansion. Exact FP32 scalar zero

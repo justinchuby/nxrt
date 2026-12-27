@@ -1,5 +1,5 @@
 //! Read logical K/V through a common Gather table. Only the private
-//! page projections and proven key broadcasts disappear. The table stays live on every call.
+//! page projections and proven mask broadcasts disappear. The table stays live on every call.
 use super::*;
 use nxrt_ir::{
     Graph, NodeId, ValueId, WeightRef, as_static_shape,
@@ -171,7 +171,7 @@ fn read(g: &Graph, output: ValueId) -> Option<Read> {
 // Attention zero-extends a short mask. Only an explicit Expand proven
 // to cover the whole logical key axis can turn one column into a repeat.
 // Validate the intermediate without requiring a materializable score grid.
-fn key_broadcast(
+fn mask_broadcast(
     g: &Graph,
     mask: ValueId,
     dtype: DataType,
@@ -214,7 +214,10 @@ fn key_broadcast(
         .ok()?;
     let input = shape(g, source, dtype)?;
     let output = as_static_shape(g.value(mask).shape())?;
-    (input.last() == Some(&1)
+    // The two broadcasts prove every source axis is either singleton
+    // or the corresponding score extent. Preserve per-key addressing
+    // when the author expanded only the batch, head or query axes.
+    (!input.is_empty()
         && output.last() == Some(&scores[3])
         && nxrt_ir::broadcast_shapes(&input, &target).ok()? == output
         && nxrt_ir::broadcast_shapes(&output, &scores).ok()? == scores)
@@ -263,7 +266,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
             return None;
         }
         boolean_mask = dtype == DataType::Bool;
-        let mask = if let Some((source, id)) = key_broadcast(g, mask, dtype, scores) {
+        let mask = if let Some((source, id)) = mask_broadcast(g, mask, dtype, scores) {
             expansion = Some((mask, id));
             source
         } else {
@@ -295,7 +298,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         return None;
     }
     let (mut geometry, mask) = (attention.geometry, attention.mask);
-    if expansion.is_some() {
+    if expansion.is_some() && inputs[3].last() == Some(&1) {
         // The scalar-mask flag selects key zero only. B/H/Q still index the operand.
         geometry[11] = 1;
     }
@@ -625,6 +628,19 @@ mod tests {
         }
     }
 
+    fn expand_row(g: &mut Graph, row: ValueId, grid: [usize; 4]) -> ValueId {
+        let target = g.create_value(DataType::Int64, static_shape([4]));
+        g.set_initializer(target, dimensions(grid.map(|n| n as i64)));
+        let mask = g.create_value(g.value(row).dtype(), static_shape(grid));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(row), Some(target)],
+            vec![mask],
+        ));
+        mask
+    }
+
     #[test]
     fn packed_masks_keep_rows_independent_and_zero_extend() {
         assert_eq!(pack_visibility(&[255], 1), [1]);
@@ -655,10 +671,13 @@ mod tests {
         for (row, key) in [31, 32, 127, 128].into_iter().enumerate() {
             bits[row * 129 + key] = 255;
         }
-        // A scalar, a short vector and a per-head mask have different tails.
+        let mut padding = [0u8; 192];
+        padding[157] = 1;
+        // A scalar, a short vector, an expanded padding row and per-head masks.
         for (shape, strides, data, expected) in [
             (&[][..], &[][..], &[1u8][..], [96.5; 4]),
             (&[1], &[1], &[1], [1.; 4]),
+            (&[192], &[1], &padding, [158.; 4]),
             (
                 &[2, 2, 1, 129],
                 &[258, 129, 129, 1],
@@ -671,9 +690,14 @@ mod tests {
             g.add_input(mask);
             let id = g.value(g.outputs()[0]).producer().unwrap();
             let mut inputs = g.node(id).inputs().to_vec();
-            inputs.push(Some(mask));
+            inputs.push(Some(if shape == [192] {
+                expand_row(&mut g, mask, [2, 2, 1, 192])
+            } else {
+                mask
+            }));
             g.set_node_inputs(id, inputs);
             rewrite(&mut g);
+            assert_eq!(g.num_nodes(), 1);
             let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
             let kernel = plan.prepare(backend.clone())?;
             let fp = DataType::Float32;
@@ -832,25 +856,52 @@ mod tests {
         }
     }
 
+    fn oversized_grid(depth: usize) -> Graph {
+        let mut g = with_depth(1, 2, 65536, depth);
+        let (q, y) = (g.inputs()[0], g.outputs()[0]);
+        g.value_mut(q).set_shape(static_shape([2, 2, 4096, depth]));
+        g.value_mut(y).set_shape(static_shape([2, 2, 4096, 3]));
+        let id = g.value(y).producer().unwrap();
+        let mut inputs = g.node(id).inputs().to_vec();
+        inputs.resize(6, None);
+        let lengths = g.create_value(DataType::Int64, static_shape([2]));
+        g.add_input(lengths);
+        inputs.push(Some(lengths));
+        g.set_node_inputs(id, inputs);
+        g
+    }
+
     #[test]
     fn only_streaming_can_exceed_the_materialized_score_limit() {
         // The logical score count exceeds i32::MAX. All ports still fit.
         for (subgroup, depth, fused) in [(false, 4, false), (true, 4, true), (true, 129, false)] {
-            let mut g = with_depth(1, 2, 65536, depth);
-            let (q, y) = (g.inputs()[0], g.outputs()[0]);
-            g.value_mut(q).set_shape(static_shape([2, 2, 4096, depth]));
-            g.value_mut(y).set_shape(static_shape([2, 2, 4096, 3]));
-            let id = g.value(y).producer().unwrap();
-            let mut inputs = g.node(id).inputs().to_vec();
-            inputs.resize(6, None);
-            let lengths = g.create_value(DataType::Int64, static_shape([2]));
-            g.add_input(lengths);
-            inputs.push(Some(lengths));
-            g.set_node_inputs(id, inputs);
+            let mut g = oversized_grid(depth);
             Fuse { subgroup }.run(&mut g, &PassContext::new()).unwrap();
             g.validate().unwrap();
             assert_eq!(g.num_nodes() == 1, fused);
         }
+    }
+
+    #[test]
+    fn expanded_bias_can_exceed_the_tensor_limit_when_only_the_row_is_bound() {
+        // Over three billion logical scores. Only one FP32 bias row is live.
+        let mut g = oversized_grid(4);
+        let bias = g.create_value(DataType::Float32, static_shape([196608]));
+        g.add_input(bias);
+        let grid = expand_row(&mut g, bias, [2, 2, 4096, 196608]);
+        let id = g.value(g.outputs()[0]).producer().unwrap();
+        g.replace_input(id, 3, Some(grid));
+        Fuse { subgroup: true }
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+        g.validate().unwrap();
+        assert_eq!(g.num_nodes(), 1);
+        let node = g.nodes().values().next().unwrap();
+        let plan = Plan::resolve(&g, node).unwrap();
+        assert_eq!(node.inputs()[3], Some(bias));
+        assert_eq!(plan.inputs[3], [196608]);
+        assert_eq!(plan.mask, Some([1, 1, 1, 196608]));
+        assert_eq!(plan.geometry[11], 0);
     }
 
     #[test]
