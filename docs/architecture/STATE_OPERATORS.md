@@ -2023,7 +2023,7 @@ head n on quarantined A                      upload to fresh B
 ```rust
 use nxrt_session::state::ResidentTransferLimits;
 
-let saved = head.pin()?.host_checkpoint(&host, 36)?;
+let saved = head.pin()?.host_checkpoint(&host, 20)?;
 // Later, after settling the failed submission and opening a compatible plan.
 let limits = ResidentTransferLimits { host_staging: 16, device_inputs: 20 };
 let repair = replacement_plan.stage_repair(&head, &saved, limits)?;
@@ -2031,8 +2031,15 @@ repair.install(&head)?;
 assert_eq!(&head.version()?, saved.version());
 ```
 
-For 4-byte and 16-byte slots, capture admits 20 retained bytes plus
-16 bytes for the largest staging allocation before reading either slot.
+For 4-byte and 16-byte slots, capture admits 20 Host payload bytes before
+reading either slot. Each synchronous transfer writes directly into its
+final tensor on the supplied Host allocator. There is no extra staging slot.
+The allocator may independently refuse the next destination. On refusal
+or cancellation the attempt releases completed destinations. If a copy
+loses completion, its runtime quarantines both endpoints and retains their
+funding. [Fixture tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+check the actual destination address and the live Host charges in each case.
+
 Repair needs a matching spec and concrete profile. Only the destination
 runtime receives transfers. Staging checks the current lineage and epoch.
 Installation also checks that the representation seen when staging began
@@ -2048,7 +2055,7 @@ advancing the head.
 ```rust
 use nxrt_session::state::StateDecision;
 
-let result = ready.publish_with_checkpoint(&host, 36, |candidate| {
+let result = ready.publish_with_checkpoint(&host, 20, |candidate| {
     // Inspect ordinary outputs here if the caller needs to veto the step.
     Ok(StateDecision::Publish)
 })?;
@@ -2059,8 +2066,8 @@ if let Some((step, saved)) = result {
 ```
 
 A veto skips the state copy. On acceptance the caller pays for the new
-checkpoint plus one temporary slot while the old checkpoint is still live.
-Check cancellation between slots. Only the successful publication supplies
+checkpoint while the old checkpoint is still live. Check cancellation
+between slots and after the last readback. Only the successful publication supplies
 the version for the completed copy. A failed copy returns no output handles
 and leaves the old epoch current. A lost fence on the original runtime can
 still require its previous checkpoint. Ordinary publication adds no copy.
@@ -2135,7 +2142,7 @@ Device parent n ── download ──► Host pin n
 ```
 
 ```rust
-let saved = parent.pin()?.host_checkpoint(&host, 36)?;
+let saved = parent.pin()?.host_checkpoint(&host, 20)?;
 let (branch, point) = saved.fork_for_promotion();
 let next = cpu.run(branch.reserve(&branch.version()?)?, inputs)?;
 let selected = device.upload_checkpoint(&next.state, limits)?;
