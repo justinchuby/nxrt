@@ -1,26 +1,9 @@
 //! Check the actual serialized native model, not only the tensor export.
 use super::*;
 use nxrt_ir::{Node, NodeId, state::native_schema};
-use nxrt_session::{
-    ExecutionProviderOrder,
-    state::{BundleOwner, InvocationSession, SlotBinding, StateSlots, WriteOutcome},
-};
+use nxrt_session::state::{BundleOwner, InvocationSession, SlotBinding, StateSlots, WriteOutcome};
 
 type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-fn open(graph: &Graph, owner: &BundleOwner) -> Check<InvocationSession> {
-    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(graph))?;
-    let (graph, weights) =
-        nxrt_loader::load_model_ir_bytes_with_weights(&bytes, ".", &Default::default())?;
-    assert!(graph.model_metadata_props.is_empty());
-    let cpu = nxrt_ep_cpu::CpuExecutionProvider::new()?;
-    Ok(InvocationSession::new(
-        graph,
-        weights,
-        ExecutionProviderOrder::new(Arc::new(cpu)),
-        &[("checkpoint", owner.clone())],
-    )?)
-}
 
 #[test]
 fn loop_cancellation_rolls_back_both_fields_and_the_next_draw() -> Check {
@@ -31,7 +14,7 @@ fn loop_cancellation_rolls_back_both_fields_and_the_next_draw() -> Check {
         input: "checkpoint",
         successor: Some("updated"),
     }];
-    let mut step = open(&model, &owner)?.bind_slots(&ports)?;
+    let mut step = open_checkpoint(&model, &owner)?.bind_slots(&ports)?;
     let init = step.session().initial_fields(
         "checkpoint",
         vec![
@@ -59,7 +42,7 @@ fn loop_cancellation_rolls_back_both_fields_and_the_next_draw() -> Check {
     drop(step);
     assert_eq!(head.version()?, *cold.version());
 
-    let mut retry = open(&model, &owner)?.bind_slots(&ports)?;
+    let mut retry = open_checkpoint(&model, &owner)?.bind_slots(&ports)?;
     let done = retry.run(head.reserve(cold.version())?, &feeds)?;
     assert_eq!(done.outputs["draws"].as_tensor().unwrap().shape, [2, 4]);
     assert_eq!(done.outputs["draws"].as_tensor().unwrap().as_bytes(), draws);
@@ -147,7 +130,7 @@ fn loop_scope_does_not_admit_captures_or_implicit_draws() -> Check {
     let mut outputs = body.outputs().to_vec();
     outputs[1] = out;
     body.set_outputs(outputs);
-    let e = open(&hidden, &BundleOwner::new())
+    let e = open_checkpoint(&hidden, &BundleOwner::new())
         .err()
         .expect("a hidden generator cannot roll back");
     assert!(
@@ -239,7 +222,7 @@ fn solver_restores_schedule_and_history_across_scan_modes() -> Check {
     let (latent, next) = init.ops().rng_draw(&seed, &[4], RngDistribution::Uniform)?;
     init.output("latent", &latent)?;
     init.rng_output("next", &next)?;
-    let mut init = open(&init.finish()?, &owner)?;
+    let mut init = open_checkpoint(&init.finish()?, &owner)?;
     let streams = PhiloxSeed::new(42).split(&[1.try_into()?, 2.try_into()?])?;
     let words = |input: [u32; 6]| {
         Tensor::from_raw(
@@ -250,9 +233,9 @@ fn solver_restores_schedule_and_history_across_scan_modes() -> Check {
     };
     let seed = init.initial_fields("checkpoint", vec![(RngState::FIELD, words(streams[0])?)])?;
     let start = init.invoke(&[], &[("checkpoint", &seed)])?;
-    let mut traced = open(&solver(true, true)?, &owner)?;
-    let mut plain = open(&solver(false, true)?, &owner)?;
-    let mut deterministic = open(&solver(false, false)?, &owner)?;
+    let mut traced = open_checkpoint(&solver(true, true)?, &owner)?;
+    let mut plain = open_checkpoint(&solver(false, true)?, &owner)?;
+    let mut deterministic = open_checkpoint(&solver(false, false)?, &owner)?;
     let first = traced.initial_fields(
         "checkpoint",
         vec![

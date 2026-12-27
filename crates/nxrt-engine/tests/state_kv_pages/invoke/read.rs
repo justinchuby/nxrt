@@ -117,3 +117,57 @@ fn declared_read_length_is_checked_before_page_export() -> anyhow::Result<()> {
     assert_eq!(counts.calls(), (1, 0, 0));
     Ok(())
 }
+
+#[test]
+fn if_can_capture_only_the_dynamic_value_side_of_a_read() -> anyhow::Result<()> {
+    let builder = || {
+        GraphBuilder::new(Limits {
+            max_nodes: 8,
+            max_inline_bytes: 0,
+        })
+    };
+    let arm = || -> anyhow::Result<GraphBuilder> {
+        let mut b = builder();
+        let shape = ["batch", "heads", "length", "width"]
+            .into_iter()
+            .map(|name| b.symbol(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows = b.input("rows", DataType::Float32, shape)?;
+        let dims = b.ops().unary("Shape", &rows)?;
+        b.output("dims", &dims)?;
+        Ok(b)
+    };
+    let mut g = builder();
+    let prior = g.kv_state_input("kv_tensor_0")?;
+    let condition = g.input("values", DataType::Bool, vec![])?;
+    let [k, v] = prior.read(&mut g.ops())?;
+    let result = g
+        .ops()
+        .tensor_if(&condition, (arm()?, &[&v]), (arm()?, &[&k]))?;
+    g.output("shape", &result[0])?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    let store = limited_pool(12, nxrt_kv::LayerTensorConfig::with_widths(1, 2, 3))?;
+    let cap = 8.try_into()?;
+    for owner in [
+        KvOwner::dense(cap),
+        KvOwner::with_store(cap, Arc::new(store)),
+    ] {
+        let mut s = session(graph.clone(), cpu()?, &owner)?;
+        for n in [1, 3] {
+            let prior = s.initial(
+                "kv_tensor_0",
+                [
+                    Tensor::zeros(DataType::Float32, vec![1, 1, n, 2])?,
+                    Tensor::zeros(DataType::Float32, vec![1, 1, n, 3])?,
+                ],
+            )?;
+            for (values, width) in [(true, 3), (false, 2)] {
+                let choose = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(values)])?;
+                let out = s.invoke(&[("values", &choose)], &[("kv_tensor_0", &prior)])?;
+                assert_eq!(out.tensor("shape")?.to_vec_i64(), [1, 1, n as i64, width]);
+            }
+        }
+    }
+    Ok(())
+}

@@ -3,9 +3,9 @@
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, TypeProto, ValueId, onnx::type_proto};
 use std::collections::{HashMap, HashSet};
 mod bundle;
-mod tensor_loop;
+mod tensor_control;
 pub use bundle::{BundleAppend, BundleField, BundleOp, BundleSpec, bundle_type};
-pub use tensor_loop::validate_tensor_loop_body;
+pub use tensor_control::{validate_tensor_if_branches, validate_tensor_loop_body};
 mod conv;
 mod effects;
 mod visibility;
