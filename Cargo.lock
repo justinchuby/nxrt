@@ -3989,6 +3989,7 @@ version = "0.1.0-dev.9"
 dependencies = [
  "anyhow",
  "half",
+ "nxrt-engine",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-memory-api",
