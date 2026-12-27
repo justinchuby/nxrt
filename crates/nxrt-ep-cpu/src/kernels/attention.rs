@@ -757,6 +757,25 @@ struct AttnMaskBias<'a> {
     pad_limits: &'a [Option<i64>],
 }
 
+impl AttnMaskBias<'_> {
+    /// Exclusive end before any mask holes. The causal frontier is monotone
+    /// in query order and padding is fixed for each batch lane.
+    fn row_end(&self, b: usize, i: usize, capacity: usize) -> usize {
+        let mut end = capacity;
+        if let Some(limit) = self.pad_limits[b] {
+            end = end.min(usize::try_from(limit.max(0)).unwrap_or(usize::MAX));
+        }
+        if self.is_causal {
+            let frontier = self.offsets[b].saturating_add(i as i64).saturating_add(1);
+            end = end.min(usize::try_from(frontier.max(0)).unwrap_or(usize::MAX));
+        }
+        match self.mask {
+            Mask::None => end,
+            Mask::Float { keys, .. } | Mask::Bool { keys, .. } => end.min(*keys),
+        }
+    }
+}
+
 impl AttnBias for AttnMaskBias<'_> {
     #[inline]
     fn at(&self, b: usize, head: usize, i: usize, j: usize) -> f32 {
@@ -773,6 +792,15 @@ impl AttnBias for AttnMaskBias<'_> {
 
     fn key_prefix(&self, capacity: usize, queries: std::ops::Range<usize>) -> usize {
         debug_assert!(capacity <= self.total_seq);
+        if queries.is_empty() {
+            return 0;
+        }
+        // Both products share a width across heads and batch lanes. The
+        // last query bounds every earlier row, even for negative offsets.
+        let capacity = (0..self.pad_limits.len())
+            .map(|b| self.row_end(b, queries.end - 1, capacity))
+            .max()
+            .unwrap_or(0);
         let Mask::Bool { data, shape, keys } = self.mask else {
             return capacity;
         };
@@ -814,20 +842,10 @@ impl AttnBias for AttnMaskBias<'_> {
     #[cfg(any(target_os = "macos", target_os = "ios", test))]
     fn add_row(&self, b: usize, head: usize, i: usize, row: &mut [f32]) {
         debug_assert!(row.len() <= self.total_seq);
-        let mut end = row.len();
-        if let Some(limit) = self.pad_limits[b] {
-            end = end.min(limit.max(0) as usize);
-        }
-        if self.is_causal {
-            let frontier = self.offsets[b].saturating_add(i as i64).saturating_add(1);
-            end = end.min(frontier.max(0) as usize);
-        }
+        let end = self.row_end(b, i, row.len());
         let shape = match self.mask {
             Mask::None => &[][..],
-            Mask::Float { shape, keys, .. } | Mask::Bool { shape, keys, .. } => {
-                end = end.min(*keys);
-                *shape
-            }
+            Mask::Float { shape, .. } | Mask::Bool { shape, .. } => *shape,
         };
         let (active, padded) = row.split_at_mut(end);
         for score in padded {
@@ -1977,6 +1995,31 @@ mod tests {
     }
 
     #[test]
+    fn implicit_prefix_intersects_lane_frontiers_before_combining_them() {
+        let mut bias = AttnMaskBias {
+            mask: &Mask::None,
+            is_causal: true,
+            offsets: &[-80, 4],
+            pad_limits: &[Some(300), Some(53)],
+            total_seq: 512,
+        };
+        assert_eq!(bias.key_prefix(512, 0..64), 53);
+        assert_eq!(bias.key_prefix(512, 64..128), 53);
+        assert_eq!(bias.key_prefix(512, 128..192), 112);
+        assert_eq!(bias.key_prefix(64, 128..192), 64);
+        assert_eq!(bias.key_prefix(512, 0..0), 0);
+        bias.is_causal = false;
+        assert_eq!(bias.key_prefix(512, 0..64), 300);
+        let short = Mask::Float {
+            data: Cow::Borrowed(&[0.]),
+            shape: &[1],
+            keys: 17,
+        };
+        bias.mask = &short;
+        assert_eq!(bias.key_prefix(512, 0..64), 17);
+    }
+
+    #[test]
     fn row_bias_matches_pointwise_broadcast_causal_and_padding() {
         for shape in [&[][..], &[0], &[1], &[3, 4], &[2, 1, 7], &[2, 1, 3, 6]] {
             let len = shape.iter().product::<usize>();
@@ -2003,6 +2046,20 @@ mod tests {
                         offsets: &[-2, 2],
                         pad_limits: &[None, Some(4)],
                     };
+                    for start in 0..3 {
+                        for end in start + 1..=3 {
+                            let prefix = bias.key_prefix(6, start..end);
+                            for b in 0..2 {
+                                for h in 0..2 {
+                                    for i in start..end {
+                                        for j in prefix..6 {
+                                            assert_eq!(bias.at(b, h, i, j), f32::NEG_INFINITY);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for b in 0..2 {
                         for h in 0..2 {
                             for i in 0..3 {
@@ -3660,6 +3717,52 @@ mod tests {
         approx(&run(24, 2), &masked, 1e-5);
         approx(&run(23, 1), &capped, 1e-5);
         approx(&run(23, 2), &masked, 1e-5);
+    }
+
+    #[test]
+    fn grouped_causal_prefill_keeps_global_offsets_and_physical_key_strides() {
+        // More than six query blocks, with a partial final block. Zero dot
+        // products make the expected output the mean of each visible prefix.
+        let (sq, sk) = (387, 513);
+        let lengths = [369_i64, 401];
+        let q = Owned::zeros_f32(&[2, 4, sq, 2]);
+        let k = Owned::zeros_f32(&[2, 2, sk, 2]);
+        let values: Vec<_> = (0..4 * sk).map(|i| i as f32 / 1024.).collect();
+        let v = Owned::f32(&[2, 2, sk, 1], &values);
+        let mut out = Owned::zeros_f32(&[2, 4, sq, 1]);
+        kernel_v(24, Some(0.5), true, None, None, 0, 0.0)
+            .execute(
+                &[
+                    q.view(),
+                    k.view(),
+                    v.view(),
+                    absent(),
+                    absent(),
+                    absent(),
+                    Owned::i64(&[2], &lengths).view(),
+                ],
+                &mut [out.view_mut()],
+            )
+            .unwrap();
+        let result = out.to_f32();
+        for (b, length) in lengths.into_iter().enumerate() {
+            for h in 0..4 {
+                for i in 0..sq {
+                    let last = length - sq as i64 + i as i64;
+                    let base = (b * 2 + h / 2) * sk;
+                    let expected = if last < 0 {
+                        0.
+                    } else {
+                        (base as f32 + last as f32 / 2.) / 1024.
+                    };
+                    let actual = result[(b * 4 + h) * sq + i];
+                    assert!(
+                        (actual - expected).abs() < 1e-5,
+                        "{b} {h} {i}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
