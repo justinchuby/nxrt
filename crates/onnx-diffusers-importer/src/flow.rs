@@ -418,6 +418,7 @@ pub mod aura;
 pub mod chroma;
 pub mod fibo2;
 pub mod flux2;
+pub mod hunyuan;
 pub mod lumina;
 mod refiners;
 pub mod zimage;

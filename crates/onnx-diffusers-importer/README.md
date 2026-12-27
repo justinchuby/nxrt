@@ -716,3 +716,21 @@ spatial patches. Each chunk attends through its own end. Read
 and one prediction, including the upstream attention padding. It
 recomputes history on each call and has no persistent KV cache.
 These profiles cover inference without a separate clean training clip.
+
+### HunyuanVideo and HunyuanVideo 1.5
+
+Call `import_hunyuan_video` with `VideoGeometry` and convert the result with
+`into_transformer()`. Supply FP32 `sample` in [batch, channels, frames,
+height, width] order, `timestep` in model units per batch row, and
+`encoder_hidden_states` in [batch, tokens, features] order. Use unpadded
+embeddings of the specified lengths. Read `noise_pred` in sample order.
+
+* `HunyuanVideo::Base` takes `pooled_projections` and, for distilled
+  checkpoints, `guidance`. For latent concatenation supply the combined
+  sample. First-frame token replacement is unsupported.
+* `HunyuanVideo::V15` takes `encoder_hidden_states_2` (ByT5) and
+  `image_embeds`. As in Diffusers, an all-zero image tensor across the
+  batch disables image attention. MeanFlow checkpoints take `timestep_r`.
+
+These profiles use RMS query/key normalization and 4× feed-forward
+expansion. Prompt encoding, sampling and video decoding remain external.
