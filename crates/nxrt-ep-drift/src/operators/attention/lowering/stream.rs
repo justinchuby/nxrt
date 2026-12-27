@@ -1,6 +1,6 @@
 //! One workgroup owns a query row. Revisit K to normalize before touching
 //! V. Neither scores nor probabilities leave the workgroup.
-use super::super::indexed::Pages;
+use super::super::indexed::{MaskStorage, Pages};
 use super::{Bias, Builder, Result, Value, indexed_read, literal};
 
 pub(crate) fn eligible(d: [i32; 16]) -> bool {
@@ -117,11 +117,12 @@ pub(super) fn emit(
     } else {
         "0".into()
     };
-    let end = if flags & 1 != 0 {
+    let mut end = if flags & 1 != 0 {
         "frontier + 1"
     } else {
         "valid"
-    };
+    }
+    .to_owned();
     let mut visibility = String::new();
     let mut bias = String::new();
     if let Some(mask) = mask {
@@ -139,7 +140,9 @@ pub(super) fn emit(
         };
         let mk = if mask.scalar { "0" } else { "kpos" };
         let row = format!("{mb} * {} + {mh}", mask.heads);
-        if mask.boolean {
+        if pages.mask_storage == MaskStorage::RowEnds {
+            end = format!("min({end}, args.mask.Read({mq}, {row}, 0, 0).x)");
+        } else if mask.boolean {
             visibility = format!(
                 r#"
       int word = {mk} / 32;

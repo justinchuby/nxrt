@@ -912,12 +912,19 @@ impl Kernel for AttentionKernel {
             let mask = input(3).ok_or_else(invalid)?;
             if self
                 .pages
-                .is_some_and(|p| p.boolean_mask != (mask.dtype == DataType::Bool))
+                .is_some_and(|p| p.mask_storage.dtype() != mask.dtype)
             {
                 return Err(invalid());
             }
             match mask.dtype {
                 DataType::Float32 => sources.push(bind_float(3)?),
+                DataType::Int32 if self.pages.is_some() => {
+                    let pointer = mask.data_ptr::<i32>();
+                    if pointer.is_null() || !pointer.is_aligned() {
+                        return Err(invalid());
+                    }
+                    sources.push(pointer.cast());
+                }
                 DataType::Bool => {
                     let pointer = mask.data_ptr::<u8>();
                     if pointer.is_null() {
