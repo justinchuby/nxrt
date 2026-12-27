@@ -40,6 +40,20 @@ pub(crate) struct Bindings<'a, C> {
 }
 
 impl<'a, C: SourceProfile> Bindings<'a, C> {
+    pub fn prompt_attention(
+        &self,
+        name: &str,
+        width: usize,
+        context: usize,
+        bias: bool,
+    ) -> Result<PromptAttention> {
+        Ok(PromptAttention {
+            query: self.linear(&format!("{name}.to_q"), width, width, bias)?,
+            key: self.linear(&format!("{name}.to_k"), context, width, bias)?,
+            value: self.linear(&format!("{name}.to_v"), context, width, bias)?,
+            output: self.linear(&format!("{name}.to_out.0"), width, width, true)?,
+        })
+    }
     pub fn parameter(&self, name: String, shape: &[usize]) -> Result<Parameter> {
         let t = self
             .tensors

@@ -1245,3 +1245,4 @@ fn native_packed_predictions_match_diffusers() -> Result<()> {
     }
     Ok(())
 }
+mod patch;

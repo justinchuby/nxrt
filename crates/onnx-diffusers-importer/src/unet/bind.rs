@@ -1,8 +1,5 @@
 use super::*;
-use nxrt_mobius::{
-    models::spatial_prompt_encoder::PromptAttention,
-    nn::{LayerNorm, ProjectionPair},
-};
+use nxrt_mobius::nn::{LayerNorm, ProjectionPair};
 
 impl Bindings<'_, Config> {
     fn block(&self, n: &str, c: usize, heads: usize) -> Result<ContextBlock> {
@@ -15,15 +12,7 @@ impl Bindings<'_, Config> {
                 self.dtype,
             )?)
         };
-        let attention = |j, d| -> Result<PromptAttention> {
-            let name = format!("{n}.attn{j}");
-            Ok(PromptAttention {
-                query: self.linear(&format!("{name}.to_q"), c, c, false)?,
-                key: self.linear(&format!("{name}.to_k"), d, c, false)?,
-                value: self.linear(&format!("{name}.to_v"), d, c, false)?,
-                output: self.linear(&format!("{name}.to_out.0"), c, c, true)?,
-            })
-        };
+        let attention = |j, d| self.prompt_attention(&format!("{n}.attn{j}"), c, d, false);
         Ok(ContextBlock {
             frame_layout: self.config.frame_layout,
             heads: heads.try_into()?,

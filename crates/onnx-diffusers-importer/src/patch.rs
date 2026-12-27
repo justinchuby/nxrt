@@ -1,0 +1,245 @@
+//! Fixed-grid patch transformers with external labels or caption states.
+use super::*;
+use crate::spatial::{Bindings, SourceProfile};
+use nxrt_ir::DataType;
+use nxrt_loader::ExternalMappingAdmission;
+use nxrt_mobius::{
+    builder::Limits as GraphLimits,
+    models::diffusion::patch::*,
+    nn::{Activation, Mlp},
+};
+use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+pub enum PatchImageModel {
+    DiT,
+    PixArt { text_tokens: usize },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    _class_name: String,
+    _diffusers_version: Option<String>,
+    _name_or_path: Option<String>,
+    num_attention_heads: usize,
+    attention_head_dim: usize,
+    in_channels: usize,
+    out_channels: Option<usize>,
+    num_layers: usize,
+    #[serde(rename = "dropout")]
+    _dropout: Option<f32>,
+    #[serde(rename = "norm_num_groups")]
+    _norm_num_groups: Option<usize>,
+    attention_bias: bool,
+    sample_size: usize,
+    patch_size: usize,
+    activation_fn: String,
+    num_embeds_ada_norm: usize,
+    upcast_attention: bool,
+    norm_type: String,
+    norm_elementwise_affine: bool,
+    norm_eps: f32,
+    cross_attention_dim: Option<usize>,
+    caption_channels: Option<usize>,
+    interpolation_scale: Option<f32>,
+    use_additional_conditions: Option<bool>,
+    attention_type: Option<String>,
+}
+
+impl SourceProfile for Config {
+    fn compute_dtype(&self, _: DataType) -> DataType {
+        DataType::Float32
+    }
+}
+
+impl PatchImageModel {
+    /// Import a standalone transformer directory at the configured sample size.
+    /// Inputs use raw time, NCHW samples and either class labels or unmasked captions.
+    pub fn import(
+        self,
+        dir: &Path,
+        batch: usize,
+        config: Limits,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<ComponentGraph> {
+        let name = match self {
+            Self::DiT => "DiTTransformer2DModel",
+            Self::PixArt { .. } => "PixArtTransformer2DModel",
+        };
+        let source = Component::read(dir.into(), Role::Denoiser, name.into(), config)?;
+        let c: Config =
+            serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
+        let d = c
+            .num_attention_heads
+            .checked_mul(c.attention_head_dim)
+            .filter(|&d| (4..=65536).contains(&d) && d.is_multiple_of(4))
+            .context("invalid patch transformer width")?;
+        let p = c.patch_size;
+        let size = c.sample_size;
+        let out = c.out_channels.unwrap_or(c.in_channels);
+        ensure!(
+            batch > 0
+                && size > 0
+                && p > 0
+                && size.is_multiple_of(p)
+                && c.in_channels > 0
+                && out > 0
+                && (1..=256).contains(&c.num_layers),
+            "invalid patch geometry or depth"
+        );
+        let output_width = p
+            .checked_mul(p)
+            .and_then(|n| n.checked_mul(out))
+            .context("patch output overflow")?;
+        ensure!(
+            c.activation_fn == "gelu-approximate"
+                && !c.norm_elementwise_affine
+                && !c.upcast_attention
+                && c.norm_eps.is_finite()
+                && c.norm_eps > 0.
+                && c.num_embeds_ada_norm > 0,
+            "unsupported patch activation or normalization"
+        );
+        let interpolation = match self {
+            Self::DiT => {
+                ensure!(
+                    c.norm_type == "ada_norm_zero"
+                        && c.cross_attention_dim.is_none()
+                        && c.caption_channels.is_none()
+                        && c.interpolation_scale.is_none()
+                        && c.use_additional_conditions.is_none()
+                        && c.attention_type.is_none(),
+                    "expected label-conditioned DiT"
+                );
+                1.
+            }
+            Self::PixArt { text_tokens } => {
+                ensure!(
+                    text_tokens > 0
+                        && c.norm_type == "ada_norm_single"
+                        && c.cross_attention_dim == Some(d)
+                        && c.caption_channels.is_some_and(|n| n > 0)
+                        && !c.use_additional_conditions.unwrap_or(size == 128)
+                        && c.attention_type.as_deref().unwrap_or("default") == "default",
+                    "expected PixArt captions without size conditioning"
+                );
+                c.interpolation_scale.unwrap_or((size / 64).max(1) as f32)
+            }
+        };
+        let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
+        let bind = Bindings::new(&c, &inspected)?;
+        let grid = PatchGrid {
+            batch,
+            size,
+            patch: p,
+            channels: c.in_channels,
+            width: d,
+            interpolation,
+            kernel: bind.parameter("pos_embed.proj.weight".into(), &[d, c.in_channels, p, p])?,
+            bias: bind.parameter("pos_embed.proj.bias".into(), &[d])?,
+        };
+        let linear = |n: &str, i, o| bind.linear(n, i, o, true);
+        let projection = |n: &str, i, act| -> Result<Mlp> {
+            Ok(Mlp::new(
+                linear(&format!("{n}.linear_1"), i, d)?,
+                linear(&format!("{n}.linear_2"), d, d)?,
+                act,
+            )?)
+        };
+        let time =
+            |n: &str| projection(&format!("{n}.emb.timestep_embedder"), 256, Activation::Silu);
+        let modulation = |n: &str| linear(&format!("{n}.linear"), d, 6 * d);
+        let attention = |i: usize, j: usize| {
+            bind.prompt_attention(
+                &format!("transformer_blocks.{i}.attn{j}"),
+                d,
+                d,
+                c.attention_bias,
+            )
+        };
+        let blocks = (0..c.num_layers)
+            .map(|i| {
+                let ff = format!("transformer_blocks.{i}.ff.net");
+                Ok(PatchBlock {
+                    attention: attention(i, 1)?,
+                    mlp: Mlp::new(
+                        linear(&format!("{ff}.0.proj"), d, 4 * d)?,
+                        linear(&format!("{ff}.2"), 4 * d, d)?,
+                        Activation::GeluTanh,
+                    )?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (conditioning, output) = match self {
+            Self::DiT => {
+                let rows = c
+                    .num_embeds_ada_norm
+                    .checked_add(1)
+                    .context("class count overflow")?;
+                let layers = (0..c.num_layers)
+                    .map(|i| {
+                        let n = format!("transformer_blocks.{i}.norm1");
+                        Ok(LabelBlock {
+                            time: time(&n)?,
+                            classes: bind.parameter(
+                                format!("{n}.emb.class_embedder.embedding_table.weight"),
+                                &[rows, d],
+                            )?,
+                            modulation: modulation(&n)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    PatchConditioning::Labels {
+                        layers,
+                        output: linear("proj_out_1", d, 2 * d)?,
+                    },
+                    "proj_out_2",
+                )
+            }
+            Self::PixArt { text_tokens } => {
+                let channels = c.caption_channels.context("missing caption width")?;
+                let layers = (0..c.num_layers)
+                    .map(|i| {
+                        Ok(CaptionBlock {
+                            attention: attention(i, 2)?,
+                            table: bind.parameter(
+                                format!("transformer_blocks.{i}.scale_shift_table"),
+                                &[6, d],
+                            )?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    PatchConditioning::Caption {
+                        tokens: text_tokens,
+                        channels,
+                        projection: projection(
+                            "caption_projection",
+                            channels,
+                            Activation::GeluTanh,
+                        )?,
+                        time: time("adaln_single")?,
+                        modulation: modulation("adaln_single")?,
+                        layers,
+                        output: bind.parameter("scale_shift_table".into(), &[2, d])?,
+                    },
+                    "proj_out",
+                )
+            }
+        };
+        let graph = PatchTransformer {
+            grid,
+            heads: c.num_attention_heads,
+            epsilon: c.norm_eps,
+            blocks,
+            conditioning,
+            output: linear(output, d, output_width)?,
+        }
+        .build(budget)?;
+        bind.finish(graph, inspected, admission)
+    }
+}
