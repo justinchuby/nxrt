@@ -4102,25 +4102,35 @@ batches, and one batch may run several readers serially.
 
 |Input|When it changes|Shape on the private graph|
 |---|---|---|
-|Unmasked linear bias without a left bound|Once per reader|FP32 `[1,H,1,C]`|
+|Unmasked linear bias with proven zero origin and sufficient budget|Once per persistent binding|FP32 `[1,H,1,C]`|
 |Valid lengths|Once per distinct source per batch, refreshed on serial reuse across different sources|INT64 `[B]`|
 |Proven single key repeated by Expand|Once per distinct mask binding|Boolean or FP32 `[B,H,R,1]`|
-|Other explicit mask, local or masked linear bias, coordinate rule|Once per distinct staged row in a joint graph, or per serial execution unless shared across the batch|Boolean or FP32 `[B,H,R,C]`|
+|Other explicit mask, dynamic linear bias, coordinate rule|Once per distinct staged row in a joint graph, or per serial execution unless shared across the batch|Boolean or FP32 `[B,H,R,C]`|
 
 `B` counts projected histories and `C` is the projected page capacity.
 `R` is one for a proven query broadcast and U otherwise. A symbolic
 mask axis reserves U rows even if a particular invocation supplies one.
 Coordinate and chunk membership predicates depend on the query.
-`H` is one only when both slopes and visibility allow sharing. An
-unbounded linear reader with a common end forces the projection to start at key zero.
-Its bias therefore depends only on the immutable slopes and column
-index. Persistent bindings upload it once after admission, retrying
-initialization if the first upload fails. A local reader of that same
-edge can use the ramp with its own window. With independent ends, stage
-the ramp at the absolute keys of the current projection. Distinct linear terms retain
-separate biases even if their shapes match.
+`H` is one only when both slopes and visibility allow sharing.
 
-For a local linear rule, apply the slope to the original key index.
+A linear bias multiplies each slope by the **absolute** key index. When
+every nonempty projection starts at key zero, the column index suffices.
+Even a local reader can then reuse an immutable ramp and let Attention
+apply its window. Distinct score edges retain separate biases.
+
+A reader without a left or chunk bound fixes the origin if it uses the
+full physical history. With independent valid lengths, each length source
+needs such a reader unless the physical history already fixes the origin.
+For example, if the only global reader has length zero, a local reader
+ending at 35 may start on page 2. Column 0 then represents key 32 for
+16-row pages. Stage the bias using the absolute keys in that case.
+
+Persistent bindings upload the ramp once, retrying after failed
+initialization. If the additional ports would exceed the binding budget,
+plan again with dynamic staging for the affected readers before compiling.
+The [position tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/positions.rs)
+check transfer counts and compare both schedules to direct CPU reads.
+
 Coordinate readers consume the full logical INT32 history for each query
 through `KvRowMask::Coordinates` shaped `[1,1,1,L]`, even when only a
 suffix of the pages is projected. Entry `L-U+i` supplies query `i`.

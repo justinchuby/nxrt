@@ -97,10 +97,36 @@ pub(super) fn bounded_layout(
 }
 
 impl Policy {
+    // A linear bias is slope * absolute_key. A global sibling pins the
+    // projection to key zero if it reads the physical end. Otherwise it
+    // could be empty, so require a global reader for every length source.
+    pub(super) fn can_pin_ramps(region: &KvRowRegion) -> bool {
+        let common_end = identical(region.reader_length_sources());
+        if !region.reader_options().any(|rule| {
+            matches!(rule.score, Some(KvScoreKind::Linear { masked: false, .. }))
+                && !(common_end && rule.attention.visibility.left.is_none())
+        }) {
+            return false;
+        }
+        let mut global = std::collections::HashSet::new();
+        for (rule, end) in region.reader_options().zip(region.reader_length_sources()) {
+            if rule.attention.visibility.left.is_none() && chunk_size(rule.score).is_none() {
+                if common_end || end.is_none() {
+                    return true;
+                }
+                global.insert(end);
+            }
+        }
+        region
+            .reader_length_sources()
+            .all(|end| global.contains(&end))
+    }
+
     pub(super) fn resolve(
         region: &KvRowRegion,
         page_size: usize,
         widest: NonZeroUsize,
+        pin_ramps: bool,
     ) -> Result<Vec<Self>> {
         let common_end = identical(region.reader_length_sources());
         // A page boundary enforces a chunk boundary only when every
@@ -141,16 +167,17 @@ impl Policy {
                     KvScoreKind::Visibility { shared_heads, .. }
                     | KvScoreKind::MaskedChunk { shared_heads, .. },
                 ) => ScorePort::Rows(DataType::Bool, heads(shared_heads)),
-                // An unbounded reader with a common end pins the origin at
-                // zero. An independent empty reader cannot guarantee that
-                // for a sibling sharing the ramp. Stage absolute keys then.
+                // An unbounded reader with a common end needs no sibling
+                // proof and retains its own ramp even in a tight budget.
                 Some(KvScoreKind::Linear {
                     masked: false,
                     shared_heads,
-                }) if common_end && rule.attention.visibility.left.is_none() => ScorePort::Linear {
-                    index,
-                    heads: heads(shared_heads),
-                },
+                }) if pin_ramps || (common_end && rule.attention.visibility.left.is_none()) => {
+                    ScorePort::Linear {
+                        index,
+                        heads: heads(shared_heads),
+                    }
+                }
                 Some(
                     KvScoreKind::Additive { shared_heads, .. }
                     | KvScoreKind::Linear { shared_heads, .. },
