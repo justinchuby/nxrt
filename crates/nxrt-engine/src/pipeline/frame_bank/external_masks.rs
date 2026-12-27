@@ -1,4 +1,4 @@
-use super::{FrameBankEntry, FrameBankRuntime, FrameBankSnapshot};
+use super::{FrameBankEntry, FrameBankRuntime, FrameBankSnapshot, clone_output, output_indices};
 use anyhow::{Context, Result, ensure};
 use nxrt_session::{InferenceSession, Tensor, state::VersionPin};
 use std::collections::HashSet;
@@ -178,30 +178,4 @@ impl ExternalMaskFrameInitializer {
             ],
         ))
     }
-}
-
-fn output_indices<const N: usize>(
-    session: &InferenceSession,
-    names: [&str; N],
-) -> Result<[usize; N]> {
-    let mut indices = [0; N];
-    for (index, name) in indices.iter_mut().zip(names) {
-        *index = session
-            .outputs()
-            .iter()
-            .position(|port| port.name == name)
-            .with_context(|| {
-                format!("missing output {name:?}; provide a graph that declares this port")
-            })?;
-    }
-    Ok(indices)
-}
-
-fn clone_output(outputs: &[Tensor], index: usize) -> Result<Tensor> {
-    outputs.get(index).cloned().with_context(|| {
-        format!(
-            "prepared graph returned {} outputs; expected output index {index}",
-            outputs.len()
-        )
-    })
 }

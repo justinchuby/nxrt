@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use nxrt_session::{
-    Tensor,
+    InferenceSession, Tensor,
     state::{InvocationSession, StateHandle, StateValue, VersionPin},
 };
 
@@ -11,6 +11,34 @@ pub use external_masks::{
     ExternalMaskFrame, ExternalMaskFrameInitializer, ExternalMaskPrediction,
     InitializedExternalMaskBatch,
 };
+mod propagation;
+pub use propagation::{FrameHistory, FramePropagation, FramePropagationInput, PropagatedFrame};
+
+fn output_indices<const N: usize>(
+    session: &InferenceSession,
+    names: [&str; N],
+) -> Result<[usize; N]> {
+    let mut indices = [0; N];
+    for (index, name) in indices.iter_mut().zip(names) {
+        *index = session
+            .outputs()
+            .iter()
+            .position(|port| port.name == name)
+            .with_context(|| {
+                format!("missing output {name:?}; provide a graph that declares this port")
+            })?;
+    }
+    Ok(indices)
+}
+
+fn clone_output(outputs: &[Tensor], index: usize) -> Result<Tensor> {
+    outputs.get(index).cloned().with_context(|| {
+        format!(
+            "prepared graph returned {} outputs; expected output index {index}",
+            outputs.len()
+        )
+    })
+}
 
 /// A committed frame bank and its caller-owned frame-to-slot metadata.
 pub struct FrameBankSnapshot<M> {
@@ -160,7 +188,7 @@ mod tests {
     use nxrt_session::{ExecutionProviderOrder, cpu_allocator, state::BundleOwner};
     use std::{num::NonZeroUsize, sync::Arc};
 
-    fn bank_fixture() -> FrameBankRuntime<i32> {
+    pub(super) fn bank_fixture() -> FrameBankRuntime<i32> {
         let model = SpatialFrameBank {
             capacity: NonZeroUsize::new(2).unwrap(),
             pixels: NonZeroUsize::MIN,
