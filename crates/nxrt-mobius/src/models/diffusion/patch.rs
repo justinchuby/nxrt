@@ -68,12 +68,16 @@ pub struct PatchGrid {
 }
 
 fn position_bank(count: usize, width: usize, scale: f32) -> Vec<u8> {
+    position_bank_at(count, width, |i| i as f32 / scale)
+}
+
+fn position_bank_at(count: usize, width: usize, position: impl Fn(usize) -> f32) -> Vec<u8> {
     let stride = width * 4;
     let mut bank = vec![0u8; count * stride];
     for i in 0..width / 2 {
         let freq = 10000f64.powf(-(i as f64) / (width / 2) as f64);
         for (coordinate, row) in bank.chunks_exact_mut(stride).enumerate() {
-            let x = coordinate as f32 / scale;
+            let x = position(coordinate);
             let (sin, cos) = (f64::from(x) * freq).sin_cos();
             for (j, v) in [(i, sin), (i + width / 2, cos)] {
                 row[4 * j..4 * j + 4].copy_from_slice(&(v as f32).to_le_bytes());
@@ -314,10 +318,9 @@ impl PatchTransformer {
                     op,
                     b,
                     [frames, rows, columns],
-                    scales,
+                    rotary::Coordinates::Interpolated(scales),
                     self.heads,
                     d / self.heads,
-                    crate::models::dense::RotaryLayout::SplitHalves,
                 )
             })
             .transpose()?;

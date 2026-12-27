@@ -328,8 +328,20 @@ frames and attend through the end of the current group.
 Supply FP32 `sample` [batch, in_channels, frames, height, width],
 `encoder_hidden_states` [batch, tokens, text_dim] and `timestep` [batch].
 The output `noise_pred` uses the same grid and the configured output channels.
-This text-conditioned profile covers a single prediction. Image projections,
-FPS injection, per-token timesteps and diffusion forcing are outside it.
+The graph covers a single prediction. FPS injection, per-token timesteps,
+diffusion forcing, image encoding and latent decoding remain outside it.
+
+For image editing select `VideoDenoiser::ChronoEdit { extent }`. Two-frame
+edits require a temporal patch size of one and use the endpoints of the
+configured rotary prefix. Longer clips use consecutive temporal positions.
+
+Image-conditioned ChronoEdit, Wan and SkyReels V2 checkpoints require 512
+caption tokens and a separate FP32 `encoder_hidden_states_image` input of
+shape [batch, image_tokens, image_dim]. When `pos_embed_seq_len` is present,
+supply pairs in consecutive rows of shape [2 × batch, pos_embed_seq_len / 2,
+image_dim]. The graph combines the two rows per sample before adding the
+original learned positions. Image and caption attention share the query
+projection and normalize scores independently.
 
 For Wan VACE use `VideoDenoiser::WanVace { extent, control_frames }` with the
 same video and caption inputs. Add FP32 `control_hidden_states`

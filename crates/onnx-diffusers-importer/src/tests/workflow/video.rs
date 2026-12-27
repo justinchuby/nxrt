@@ -1,11 +1,19 @@
 use super::*;
 
 fn snapshot(model: VideoDenoiser, depth: usize) -> TempDir {
+    fixture(model, depth, false)
+}
+
+fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
+    let paired = image && matches!(model, VideoDenoiser::Wan { .. });
+    let edit = matches!(model, VideoDenoiser::ChronoEdit { .. });
     let sky = matches!(model, VideoDenoiser::SkyReelsV2 { .. });
     let vace = matches!(model, VideoDenoiser::WanVace { .. });
     let root = tempdir().unwrap();
-    let t = if sky { 1 } else { 2 };
-    let name = if sky {
+    let t = if sky || image { 1 } else { 2 };
+    let name = if edit {
+        "ChronoEditTransformer3DModel"
+    } else if sky {
         "SkyReelsV2Transformer3DModel"
     } else if vace {
         "WanVACETransformer3DModel"
@@ -24,6 +32,13 @@ fn snapshot(model: VideoDenoiser, depth: usize) -> TempDir {
         cfg["vace_in_channels"] = json!(3);
         cfg["vace_layers"] = json!([0, 2]);
     }
+    if image {
+        cfg["image_dim"] = json!(12);
+        cfg["added_kv_proj_dim"] = json!(16);
+        if paired {
+            cfg["pos_embed_seq_len"] = json!(6);
+        }
+    }
     write(root.path(), "transformer/config.json", cfg);
     let names = || {
         (0..depth)
@@ -37,8 +52,14 @@ fn snapshot(model: VideoDenoiser, depth: usize) -> TempDir {
         "F32",
         |name, n| weight_values(name.strip_prefix("vace_").unwrap_or(name), n),
         |tensor| {
+            if paired {
+                tensor("condition_embedder.image_embedder.pos_embed", &[1, 6, 12]);
+            }
             tensor("scale_shift_table", &[1, 2, 16]);
             for n in names() {
+                if image {
+                    tensor(&format!("{n}.attn2.norm_added_k.weight"), &[16]);
+                }
                 tensor(&format!("{n}.scale_shift_table"), &[1, 6, 16]);
                 for a in ["attn1", "attn2"] {
                     for axis in ["q", "k"] {
@@ -50,6 +71,17 @@ fn snapshot(model: VideoDenoiser, depth: usize) -> TempDir {
                 tensor(&format!("{n}.weight"), s);
                 tensor(&format!("{n}.bias"), &s[..1]);
             };
+            if image {
+                let n = "condition_embedder.image_embedder";
+                pair(&format!("{n}.norm1"), &[12]);
+                pair(&format!("{n}.ff.net.0.proj"), &[12, 12]);
+                pair(&format!("{n}.ff.net.2"), &[16, 12]);
+                pair(&format!("{n}.norm2"), &[16]);
+                for n in names() {
+                    pair(&format!("{n}.attn2.add_k_proj"), &[16, 16]);
+                    pair(&format!("{n}.attn2.add_v_proj"), &[16, 16]);
+                }
+            }
             pair("patch_embedding", &[16, 2, t, 2, 2]);
             if vace {
                 pair("vace_patch_embedding", &[16, 3, t, 2, 2]);
@@ -365,6 +397,147 @@ fn native_sparse_video_control_matches_reference_and_zero_scale_wan() -> Result<
             changed[field] = bad;
             write(&dir, "config.json", changed);
             assert!(import(&root, model).is_err(), "{field}");
+        }
+    }
+    Ok(())
+}
+
+// Diffusers 0fe91f0 CPU, paired Wan positions, grouped SkyReels and
+// ChronoEdit with two temporal spans plus a consecutive three-frame clip.
+#[test]
+fn native_image_attention_and_edit_positions() -> Result<()> {
+    for (model, span, reference, delta) in [
+        (
+            VideoDenoiser::ChronoEdit { extent: [2, 2, 4] },
+            8,
+            &[
+                0.795744, -0.514606, 0.792355, -0.479076, -1.267246, -0.86636, -1.289398, -0.87924,
+                0.828913, -0.489721, 0.84944, -0.513377, -1.374379, -0.904812, -1.405201,
+                -0.911302,
+            ][..],
+            0.0076805,
+        ),
+        (
+            VideoDenoiser::ChronoEdit { extent: [2, 2, 4] },
+            2,
+            &[
+                0.795739, -0.514668, 0.79235, -0.479135, -1.267228, -0.866254, -1.289382,
+                -0.879141, 0.828917, -0.489653, 0.849443, -0.513308, -1.374396, -0.904922,
+                -1.405218, -0.911414,
+            ][..],
+            0.0076804,
+        ),
+        (
+            VideoDenoiser::ChronoEdit { extent: [3, 2, 4] },
+            8,
+            &[
+                0.781811, -0.425337, 0.801061, -0.448325, -1.291855, -0.874827, -1.322439,
+                -0.880321, 0.858048, -0.515274, 0.836769, -0.58468, -1.409636, -0.897144, -1.38427,
+                -0.953538, 0.835146, -0.396108, 0.814168, -0.431209, -1.350691, -0.912237,
+                -1.355535, -0.864925,
+            ][..],
+            0.0081498,
+        ),
+        (
+            VideoDenoiser::Wan { extent: [2, 2, 4] },
+            0,
+            &[
+                0.795039, -0.513879, 0.791599, -0.478306, -1.268772, -0.86458, -1.290881,
+                -0.877404, 0.828131, -0.488781, 0.84867, -0.512437, -1.375922, -0.903098,
+                -1.406791, -0.909585,
+            ][..],
+            0.0026112,
+        ),
+        (
+            VideoDenoiser::SkyReelsV2 { extent: [4, 2, 4] },
+            0,
+            &[
+                0.818152, -0.467944, 0.797719, -0.524707, -1.317313, -0.845284, -1.285703,
+                -0.891893, 0.809264, -0.473461, 0.830426, -0.498214, -1.363414, -0.925508,
+                -1.396215, -0.932752, 0.879379, -0.440607, 0.855448, -0.472153, -1.384646,
+                -0.877801, -1.385405, -0.832387, 0.80591, -0.495158, 0.80101, -0.456722, -1.329529,
+                -0.90549, -1.35109, -0.917652,
+            ][..],
+            0.0079834,
+        ),
+    ] {
+        let root = fixture(model, 2, true);
+        let dir = root.path().join("transformer");
+        let cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
+        if span != 0 {
+            let mut changed = cfg.clone();
+            changed["rope_temporal_skip_len"] = json!(span);
+            write(&dir, "config.json", changed);
+        }
+        let build = || {
+            model.import(
+                &dir,
+                1,
+                Limits::default(),
+                WeightLimits::default(),
+                dance::limits(),
+                Arc::new(Admission),
+            )
+        };
+        let mut engine = package(root.path(), build()?.into_transformer()?)?;
+        let frames = reference.len() / 8;
+        let batch = if matches!(model, VideoDenoiser::Wan { .. }) {
+            2
+        } else {
+            1
+        };
+        let mut predict = |sign: f32| -> Result<Vec<f32>> {
+            let image = values(batch * 36)
+                .into_iter()
+                .map(|v| v * sign)
+                .collect::<Vec<_>>();
+            let req = PipelineGenerateRequest::new(GenerateRequest {
+                prompt: GeneratePrompt::TokenIds(vec![]),
+                options: Default::default(),
+            })
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(16 * frames), &[1, 2, frames as i64, 2, 4])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(5120), &[1, 512, 10])?,
+            )
+            .with_input(
+                "encoder_hidden_states_image",
+                Tensor::from_slice_f32(&image, &[batch as i64, 3, 12])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[3.25], &[1])?);
+            Ok(engine
+                .run_pipeline_outputs(req)?
+                .aggregate("noise_pred")
+                .unwrap()
+                .to_vec_f32()?)
+        };
+        let y = predict(1.)?;
+        assert_eq!(y.len(), reference.len());
+        for (i, (a, b)) in y.iter().zip(reference).enumerate() {
+            assert!(
+                (a - b).abs() < 2e-5,
+                "span {span}, frames {frames}, index {i}: {a} vs {b}"
+            );
+        }
+        let diff = y
+            .iter()
+            .zip(predict(-1.)?)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!((diff - delta).abs() < 2e-5, "image delta {diff} vs {delta}");
+        for (k, v) in [
+            ("added_kv_proj_dim", json!(12)),
+            ("pos_embed_seq_len", json!(5)),
+            ("image_dim", json!(11)),
+            ("rope_temporal_skip_len", json!(0)),
+        ] {
+            let mut changed = cfg.clone();
+            changed[k] = v;
+            write(&dir, "config.json", changed);
+            assert!(build().is_err(), "{k}");
         }
     }
     Ok(())
