@@ -69,12 +69,12 @@ impl PluginRuntime {
         )
     }
 
-    fn load(
+    /// Registration selects and owns the hardware descriptor used both for
+    /// compiled model validation and for execution. It never creates an EP.
+    pub(super) fn registered_factory(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
-        purpose: PluginLoadPurpose,
     ) -> Result<Self> {
-        let library_path = &library.path;
         let mut runtime = Self::create_factory(library, registration_name)?;
         if !library.contract.host_accessible() {
             if unsafe { (*runtime.factory).ort_version_supported } < 23 {
@@ -102,10 +102,24 @@ impl PluginRuntime {
             }
             runtime.registered_device = Some(registration);
         }
-        let hardware = [runtime.registered_device.as_ref().map_or_else(
+        Ok(runtime)
+    }
+
+    pub(super) fn hardware(&self) -> *const ort::OrtHardwareDevice {
+        self.registered_device.as_ref().map_or_else(
             super::device::cpu_hardware_device,
             super::device::RegisteredDevice::hardware,
-        )];
+        )
+    }
+
+    fn load(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+        purpose: PluginLoadPurpose,
+    ) -> Result<Self> {
+        let library_path = &library.path;
+        let mut runtime = Self::registered_factory(library, registration_name)?;
+        let hardware = [runtime.hardware()];
         let metadata = [ptr::null()];
         let factory_ep_name = unsafe { (*runtime.factory).GetName }.and_then(|get_name| {
             let ptr = unsafe { get_name(runtime.factory) };
@@ -240,13 +254,6 @@ impl PluginRuntime {
             )));
         }
         Ok(())
-    }
-
-    pub(super) fn create_factory_only(
-        library: &super::PluginLibrary,
-        registration_name: Option<&CStr>,
-    ) -> Result<Self> {
-        Self::create_factory(library, registration_name)
     }
 
     fn create_factory(
