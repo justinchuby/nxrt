@@ -6,7 +6,7 @@ mod workflow;
 use anyhow::{Context, Result, ensure};
 use nxrt_metadata::{BranchAccess, SlotInitializer, WorkflowView};
 use nxrt_session::{
-    SessionOutput, Tensor,
+    HostTensorAllocator, SessionOutput, Tensor,
     state::{
         BoundInvocation, ForkPoint, InvocationSession, InvocationType, PendingKvChunk,
         SharedStateInput, SlotBinding, SlotTrajectory, StateHandle, StateInputs, StateSlots,
@@ -308,10 +308,17 @@ impl ManagedComponents {
                     });
                 }
                 let shared = shared.context("missing slot binding")?;
-                ensure!(
-                    slot.initializer == SlotInitializer::Required || !shared.requires_bundle_seed(),
-                    "slot {id:?} requires an explicit TensorBundle seed, set initializer to required"
-                );
+                match slot.initializer {
+                    SlotInitializer::Zero => ensure!(
+                        shared.bundle_spec().is_some_and(|b| b.has_static_shapes()),
+                        "slot {id:?} needs a fixed-shape TensorBundle for zero initialization, use required for an explicit value"
+                    ),
+                    SlotInitializer::Empty => ensure!(
+                        shared.bundle_spec().is_none() || shared.supports_empty_bundle(),
+                        "slot {id:?} cannot start empty, use initializer required or zero for fixed shapes"
+                    ),
+                    SlotInitializer::Required => {}
+                }
                 slots.insert(id.clone(), (slot.initializer, shared));
             }
         }
@@ -355,11 +362,17 @@ impl ManagedComponents {
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedState> {
         Ok(ManagedState {
             policy: self.policy.clone(),
-            head: StateHandle::new(self.initial_slots(initial)?),
+            head: StateHandle::new(
+                self.initial_slots(initial, &HostTensorAllocator::standalone())?,
+            ),
         })
     }
 
-    fn initial_slots(&self, initial: &[(&str, StateValue)]) -> Result<StateSlots> {
+    fn initial_slots(
+        &self,
+        initial: &[(&str, StateValue)],
+        allocator: &HostTensorAllocator,
+    ) -> Result<StateSlots> {
         let mut supplied = BTreeMap::new();
         for (id, value) in initial {
             ensure!(
@@ -377,6 +390,9 @@ impl ManagedComponents {
                 SlotInitializer::Empty => input
                     .empty()
                     .with_context(|| format!("initializing slot {id}"))?,
+                SlotInitializer::Zero => input
+                    .zeroed_fields(allocator)
+                    .with_context(|| format!("zeroing slot {id}"))?,
                 SlotInitializer::Required => {
                     let value = supplied
                         .get(id.as_str())

@@ -842,7 +842,7 @@ fn one_feed_reaches_both_the_tensor_producer_and_paged_kernel() -> anyhow::Resul
 
 #[test]
 fn moved_package_keeps_growing_positions_with_their_pages() -> anyhow::Result<()> {
-    for mode in ["empty", "required"] {
+    for mode in ["empty", "required", "zero"] {
         run_position_package(mode)?;
     }
     Ok(())
@@ -879,17 +879,21 @@ fn run_position_package(mode: &str) -> anyhow::Result<()> {
         "history".into(),
         KvOwner::with_store(opts.capacity, counts.observe(pool(8)?)).into(),
     );
+    if mode == "zero" {
+        refuses(&path, None, opts, "fixed-shape TensorBundle");
+        return Ok(());
+    }
     let mut program = ManagedWorkflow::open_package(&path, None, opts)?;
     let seed = program.initial_fields(
         "carry",
         vec![("rows", Tensor::zeros(DataType::Int32, vec![1, 0])?)],
-    )?;
+    );
     let mut head = if mode == "empty" {
-        assert!(program.start(&[("carry", seed)]).is_err());
+        assert!(seed.is_err());
         program.start(&[])?
     } else {
         assert!(program.start(&[]).is_err());
-        program.start(&[("carry", seed)])?
+        program.start(&[("carry", seed?)])?
     };
     let request = |position: i32, v: f32| -> anyhow::Result<_> {
         let mut args = feeds([0., 0.])?;

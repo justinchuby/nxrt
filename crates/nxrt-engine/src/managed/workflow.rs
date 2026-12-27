@@ -12,7 +12,7 @@ use nxrt_metadata::{
     ComponentImplementation, PipelineSpec, StateManagement, WorkflowInputSource,
     WorkflowPublicationMode, WorkflowStep,
 };
-use nxrt_session::{HostTensorAllocator, InferenceSession};
+use nxrt_session::InferenceSession;
 pub use package::{ManagedLoadOptions, PreparedWorkflowPackage};
 use std::collections::BTreeSet;
 
@@ -364,32 +364,33 @@ impl ManagedWorkflow {
     /// Import a caller-provided history under the shared requirements of
     /// all graphs using this slot. No execution or publication occurs.
     pub fn initial_kv(&self, slot: &str, pair: [Tensor; 2]) -> Result<StateValue> {
-        let (init, shared) = self.graphs.slots.get(slot).with_context(|| {
-            format!("unknown KV slot {slot:?}, choose a declared required slot")
-        })?;
-        ensure!(
-            *init == SlotInitializer::Required,
-            "slot {slot:?} starts empty, omit the supplied value"
-        );
-        shared
+        self.required_input(slot)?
             .initial(slot, pair)
             .with_context(|| format!("import initial KV for slot {slot:?}"))
     }
 
     /// Supply one complete initial value checked against all slot consumers.
     pub fn initial_fields(&self, slot: &str, fields: Vec<(&str, Tensor)>) -> Result<StateValue> {
-        let (_, shared) = self.graphs.slots.get(slot).with_context(|| {
-            format!("unknown state slot {slot:?}, choose a declared bundle slot")
-        })?;
-        shared
+        self.required_input(slot)?
             .initial_fields(fields)
             .with_context(|| format!("import initial fields for slot {slot:?}"))
+    }
+
+    fn required_input(&self, slot: &str) -> Result<&SharedStateInput> {
+        let (init, shared) = self.graphs.slots.get(slot).with_context(|| {
+            format!("unknown state slot {slot:?}, choose a declared required slot")
+        })?;
+        ensure!(
+            *init == SlotInitializer::Required,
+            "slot {slot:?} starts automatically, omit the supplied value"
+        );
+        Ok(shared)
     }
 
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedWorkflowState> {
         Ok(ManagedWorkflowState {
             policy: self.graphs.policy.clone(),
-            slots: Arc::new(self.graphs.initial_slots(initial)?),
+            slots: Arc::new(self.graphs.initial_slots(initial, &self.allocator)?),
             runtime: self.plan.worker(),
             parent: None,
         })
@@ -449,7 +450,7 @@ impl ManagedWorkflow {
         for (id, (init, input)) in &target.slots {
             ensure!(
                 *init == SlotInitializer::Required,
-                "destination slot {id:?} starts empty, declare a required initializer for handoff"
+                "destination slot {id:?} starts automatically, declare a required initializer for handoff"
             );
             let value = state.slots.get(id).with_context(|| {
                 format!("missing source slot {id:?}, use matching slot names for handoff")
@@ -682,7 +683,11 @@ impl ManagedBackend {
     pub(crate) fn turn(&mut self, id: Option<&str>) -> Result<impl WorkflowNodeHost + '_> {
         let frame = match id.and_then(|id| self.histories.get(id)) {
             Some(head) => head.clone(),
-            None => Arc::new(self.program.graphs.initial_slots(&[])?),
+            None => Arc::new(
+                self.program
+                    .graphs
+                    .initial_slots(&[], &self.program.allocator)?,
+            ),
         };
         let entry = if let Some(id) = id {
             self.histories

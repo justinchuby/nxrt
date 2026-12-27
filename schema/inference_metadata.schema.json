@@ -5028,6 +5028,11 @@
           "type": "string"
         },
         {
+          "const": "zero",
+          "description": "Initialize every field of a fixed-shape TensorBundle with zero bits.",
+          "type": "string"
+        },
+        {
           "const": "required",
           "description": "The caller must supply a compatible immutable value at start.",
           "type": "string"
