@@ -2,6 +2,15 @@ use super::{FrameBankEntry, clone_output, output_indices};
 use anyhow::{Context, Result, bail};
 use nxrt_session::{InferenceSession, Tensor};
 
+/// One propagated frame's memory inputs after mask policy, before encoding.
+pub struct PlannedFrameMemory<'a> {
+    pub slot: usize,
+    pub raw_vision_features: &'a Tensor,
+    pub mask_logits: &'a Tensor,
+    pub object_score_logits: &'a Tensor,
+    pub pointer: &'a Tensor,
+}
+
 /// Unpublished memory for one frame. Keep it private until the entire frame
 /// update is ready to commit.
 pub struct EncodedFrameMemory {
