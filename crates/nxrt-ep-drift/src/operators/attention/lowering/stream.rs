@@ -112,7 +112,7 @@ pub(super) fn emit(
         format!("int valid = {keys};\n  int frontier = qpos;")
     };
     let group = heads / kh;
-    let start = if window > 0 {
+    let mut start = if window > 0 {
         format!("max(0, max(0, frontier) - {})", window - 1)
     } else {
         "0".into()
@@ -140,7 +140,13 @@ pub(super) fn emit(
         };
         let mk = if mask.scalar { "0" } else { "kpos" };
         let row = format!("{mb} * {} + {mh}", mask.heads);
-        if pages.mask_storage == MaskStorage::RowEnds {
+        if pages.mask_storage == MaskStorage::Intervals {
+            // Clamp before stripe arithmetic, including for an empty
+            // interval whose start is INT32_MAX.
+            let bounds = format!("args.mask.Read({mq}, {row}, 0, 0)");
+            start = format!("max({start}, min(valid, {bounds}.x))");
+            end = format!("min({end}, {bounds}.y)");
+        } else if pages.mask_storage == MaskStorage::RowEnds {
             end = format!("min({end}, args.mask.Read({mq}, {row}, 0, 0).x)");
         } else if mask.boolean {
             visibility = format!(

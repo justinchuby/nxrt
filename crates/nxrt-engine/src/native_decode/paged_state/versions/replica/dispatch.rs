@@ -10,7 +10,7 @@ use super::{PagedHistory, PagedKvStore, PagedReplica, ReplicaInput, ReplicaLayou
 use anyhow::{Context, Result, ensure};
 use nxrt_ep_api::attention_window::AttentionWindow;
 use nxrt_ir::{
-    Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef,
+    Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef,
     state::{BoundKvRows, KvHistory, KvRowCounts, KvRowInputs, KvRowRegion, KvScore},
     static_shape,
 };
@@ -20,7 +20,7 @@ use nxrt_session::{
     state::{StateConflict, WriteTicket},
 };
 use schedule::{Schedule, plan_readers};
-use score::{Policy, ScorePort, bounded_layout, fill_mask, fill_repeated};
+use score::{Policy, RowBounds, ScorePort, bounded_layout, fill_mask, fill_repeated};
 use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
 /// Explicit synchronous placement for one KV pair and fixed per-reader extents.
@@ -65,7 +65,8 @@ pub(super) enum Operand {
         kv_heads: usize,
     },
     Linear(usize),
-    RowEnds {
+    Bounds {
+        kind: RowBounds,
         index: usize,
         shared: bool,
     },
@@ -86,7 +87,7 @@ impl Operand {
             Self::PackedQueries { .. } => !matches!(refresh, Refresh::Reader),
             Self::Lengths { shared, .. }
             | Self::Query { shared, .. }
-            | Self::RowEnds { shared, .. }
+            | Self::Bounds { shared, .. }
             | Self::Mask { shared, .. } => !shared || !matches!(refresh, Refresh::Reader),
         }
     }
@@ -159,7 +160,7 @@ impl Staged {
                     }
                 }
             }
-            Operand::RowEnds { index, .. } => {
+            Operand::Bounds { kind, index, .. } => {
                 for ((dst, row), range) in bytes
                     .chunks_exact_mut(bytes.len() / rows.len())
                     .zip(rows)
@@ -170,12 +171,19 @@ impl Staged {
                     let mut query = row.queries()[base + index];
                     query.options.visibility = Default::default();
                     query.valid_keys = range.end;
-                    for (i, word) in dst.chunks_exact_mut(4).enumerate() {
-                        let (_, end) =
+                    for (i, bounds) in dst.chunks_exact_mut(kind.words() * 4).enumerate() {
+                        let (start, end) =
                             AttentionWindow::reader_range(&query, row.read_len(), query.count - i);
-                        // ReplicaLayout bounds every projected key index by INT32.
-                        let relative = end.saturating_sub(range.start) as i32;
-                        word.copy_from_slice(&relative.to_le_bytes());
+                        // Clip both endpoints before rebasing. The projection
+                        // can miss this chunk entirely or belong to a sibling.
+                        let relative = |key: usize| {
+                            ((key.clamp(range.start, range.end) - range.start) as i32).to_le_bytes()
+                        };
+                        let (lower, upper) = bounds.split_at_mut(bounds.len() - 4);
+                        if kind == RowBounds::Interval {
+                            lower.copy_from_slice(&relative(start.min(end)));
+                        }
+                        upper.copy_from_slice(&relative(end));
                     }
                 }
             }
@@ -803,6 +811,78 @@ fn identical<T: PartialEq>(mut values: impl Iterator<Item = T>) -> bool {
         .is_some_and(|first| values.all(|value| value == first))
 }
 
+impl RowBounds {
+    fn visibility(
+        self,
+        g: &mut Graph,
+        bounds: ValueId,
+        batch: usize,
+        rows: usize,
+        time: usize,
+    ) -> ValueId {
+        // Keep the ramp symbolic so constructing a candidate before budget
+        // admission stays O(1). Gather preserves the INT32 bounds in providers
+        // whose standalone Split is restricted to floating-point inputs.
+        let args = [0, time as i32, 1].map(|value| {
+            let id = g.create_value(DataType::Int32, static_shape([]));
+            g.set_initializer(
+                id,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int32,
+                    vec![],
+                    value.to_le_bytes().to_vec(),
+                ))),
+            );
+            Some(id)
+        });
+        let keys = g.create_value(DataType::Int32, static_shape([time]));
+        g.insert_node(Node::new(NodeId(0), "Range", args.to_vec(), vec![keys]));
+        let (lower, upper) = if self == RowBounds::Interval {
+            let [start, end] = [0i32, 1].map(|index| {
+                let column = g.create_value(DataType::Int32, static_shape([1]));
+                g.set_initializer(
+                    column,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Int32,
+                        vec![1],
+                        index.to_le_bytes().to_vec(),
+                    ))),
+                );
+                let result = g.create_value(DataType::Int32, static_shape([batch, 1, rows, 1]));
+                let mut gather = Node::new(
+                    NodeId(0),
+                    "Gather",
+                    vec![Some(bounds), Some(column)],
+                    vec![result],
+                );
+                gather.attributes.insert("axis".into(), Attribute::Int(3));
+                g.insert_node(gather);
+                result
+            });
+            (Some(start), end)
+        } else {
+            (None, bounds)
+        };
+        let mut predicate = |op, lhs, rhs| {
+            let result = g.create_value(DataType::Bool, static_shape([batch, 1, rows, time]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                op,
+                vec![Some(lhs), Some(rhs)],
+                vec![result],
+            ));
+            result
+        };
+        let before = predicate("Less", keys, upper);
+        if let Some(lower) = lower {
+            let after = predicate("GreaterOrEqual", keys, lower);
+            predicate("And", after, before)
+        } else {
+            before
+        }
+    }
+}
+
 fn reader_graph(
     layout: ReplicaLayout,
     layer: LayerTensorConfig,
@@ -913,15 +993,23 @@ fn reader_graph(
                     ],
                 ))
             }
-            ScorePort::RowEnds => {
-                ports.stages.push(Operand::RowEnds {
+            ScorePort::Bounds(kind) => {
+                ports.stages.push(Operand::Bounds {
+                    kind,
                     index: i,
                     shared: shared_mask,
                 });
                 Some(input(
-                    port_name("ends", i),
+                    port_name(
+                        if kind == RowBounds::End {
+                            "ends"
+                        } else {
+                            "bounds"
+                        },
+                        i,
+                    ),
                     DataType::Int32,
-                    vec![batch, 1, policy.width, 1],
+                    vec![batch, 1, policy.width, kind.words()],
                 ))
             }
             ScorePort::Linear { index, heads } => {
@@ -938,32 +1026,9 @@ fn reader_graph(
     // Preserve ordinary ONNX Attention semantics on every provider.
     // A short vector without Expand would hide all subsequent keys.
     for (_, mask, policy) in &mut readers {
-        if let ScorePort::RowEnds = policy.score {
-            // Express k < end in ordinary ONNX. Keep the ramp symbolic so
-            // constructing a candidate before budget admission stays O(1).
-            let args = [0, time as i32, 1].map(|value| {
-                let id = g.create_value(DataType::Int32, static_shape([]));
-                g.set_initializer(
-                    id,
-                    WeightRef::Inline(Arc::new(TensorData::from_raw(
-                        DataType::Int32,
-                        vec![],
-                        value.to_le_bytes().to_vec(),
-                    ))),
-                );
-                Some(id)
-            });
-            let keys = g.create_value(DataType::Int32, static_shape([time]));
-            g.insert_node(Node::new(NodeId(0), "Range", args.to_vec(), vec![keys]));
-            let visible =
-                g.create_value(DataType::Bool, static_shape([batch, 1, policy.width, time]));
-            g.insert_node(Node::new(
-                NodeId(0),
-                "Less",
-                vec![Some(keys), *mask],
-                vec![visible],
-            ));
-            *mask = Some(visible);
+        if let ScorePort::Bounds(kind) = policy.score {
+            let bounds = mask.context("missing paged score bounds, rebuild the replica reader")?;
+            *mask = Some(kind.visibility(&mut g, bounds, batch, policy.width, time));
         } else if let ScorePort::Repeated(dtype, heads) = policy.score {
             let target = g.create_value(DataType::Int64, static_shape([1]));
             g.set_initializer(
