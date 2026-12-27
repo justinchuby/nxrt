@@ -1374,6 +1374,13 @@ internally and returns both `last_hidden_state` and `visual_tokens`.
 `import_ovis25_transformers_vision_embeddings_checkpoint` also projects
 the soft tokens with the original `vte.weight` table, returning
 `visual_embeddings` in `text_config.hidden_size` without loading text weights.
+On 12 prepared patches from two unequal grids, the released BF16
+`ovis-community/Ovis2.5-2B` checkpoint at `da59606320c7e77f3c167c4ac6436f9f3d4f75c4`
+produced the same top visual token at all three merge positions as
+Transformers 5.27.1 eager CPU. The soft probabilities still differed by
+4.025% relative L2 and the projected embeddings by 3.657%. Matching top
+tokens does not establish soft-feature or image-to-text parity.
+
 `import_ovis25_transformers_visual_prompt_checkpoint` assembles decoder
 embeddings from text IDs and separate `image_features` and `video_features`
 streams. Supply projected rows in batch-major placeholder order and an
