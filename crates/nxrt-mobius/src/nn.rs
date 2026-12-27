@@ -998,3 +998,5 @@ fn flattened_lookup_uses_logical_rank_and_retains_storage() -> Result<()> {
     assert_eq!(table.dims(), [6, 4]);
     Ok(())
 }
+mod choice;
+pub use choice::ExpertChoice;

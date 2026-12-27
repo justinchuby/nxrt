@@ -500,6 +500,7 @@ pub mod ernie;
 pub mod hunyuan_dit;
 pub mod ideogram;
 pub mod krea;
+pub mod nucleus;
 pub mod omnigen;
 pub mod prior;
 pub mod prx;
