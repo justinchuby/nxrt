@@ -1,6 +1,6 @@
 //! Explicit token and noise inputs for a deterministic reference workflow.
 use super::*;
-use nxrt_ir::{DataType, Graph, TensorData};
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 use nxrt_loader::{ExternalMappingAdmission, WeightStore, bind_graph_keyed_weights};
 use nxrt_metadata::{
     BatchLayout, ComponentPorts, LiteralValue, MetadataBuilder, ScalarValue, TensorContract,
@@ -13,7 +13,9 @@ use nxrt_mobius::{
     component::ComponentArtifact,
     models::diffusion::policy::LatentShape,
 };
-use onnx_transformers_importer::{ImportOptions, import_clip_text_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, import_clip_text_checkpoint, import_clip_text_conditioning,
+};
 use std::sync::Arc;
 
 pub struct TokenPipelineOptions {
@@ -148,8 +150,9 @@ pub fn import_token_pipeline(
     o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
     let i = inspect_diffusers(root, o.config_limits)?;
+    let xl = i.pipeline == Pipeline::StableDiffusionXLPipeline;
     ensure!(
-        i.pipeline == Pipeline::StableDiffusionPipeline
+        (xl || i.pipeline == Pipeline::StableDiffusionPipeline)
             && i.requirements.is_empty()
             && !i.components.contains_key(&Role::SafetyChecker)
             && i.add_watermarker != Some(true),
@@ -200,14 +203,28 @@ pub fn import_token_pipeline(
     let rows = b
         .checked_mul(if guided { 2 } else { 1 })
         .context("batch overflow")?;
-    let encoder = import_clip_text_checkpoint(
-        &root.join("text_encoder"),
-        admission.clone(),
-        ImportOptions {
-            graph_limits: limits,
-            context_limit: None,
-        },
-    )?;
+    let text_options = || ImportOptions {
+        graph_limits: limits,
+        context_limit: None,
+    };
+    let tower = |folder: &str| {
+        import_clip_text_conditioning(
+            &root.join(folder),
+            admission.clone(),
+            text_options(),
+            std::num::NonZeroUsize::MIN,
+        )
+    };
+    let encoder = if xl {
+        tower("text_encoder")?
+    } else {
+        import_clip_text_checkpoint(
+            &root.join("text_encoder"),
+            admission.clone(),
+            text_options(),
+        )?
+    };
+    let second = xl.then(|| tower("text_encoder_2")).transpose()?;
     let seq = encoder.max_sequence_length;
     ensure!(
         encoder.projected_width.is_none(),
@@ -319,26 +336,98 @@ pub fn import_token_pipeline(
         )?,
         transform("pixels", limits, &image, 0.5, 0.5, true)?,
     ];
-    let mut body = vec![
-        invoke(
-            "prepare",
+    let mut body = vec![invoke(
+        "prepare",
+        [
+            ("state", "state"),
+            ("schedule", "schedule"),
+            ("step", "index"),
+        ],
+        [("sample", "sample"), ("timestep", "time")],
+    )];
+    let first_ids = [("input_ids", "input_ids"), ("attention_mask", "mask")];
+    let noise = [("noise_pred", "prediction")];
+    if let Some(second) = second {
+        ensure!(
+            seq == second.max_sequence_length && second.projected_width.is_some(),
+            "SDXL needs matching CLIP sequence lengths and a projected second tower"
+        );
+        let mut join = GraphBuilder::new(limits);
+        let mut input = |name: &str, role: Role| -> Result<_> {
+            let width = usize::try_from(i.components[&role].dimension("hidden_size")?)?;
+            Ok(join.input(name, f, vec![rows.into(), seq.into(), width.into()])?)
+        };
+        let a = input("first", Role::TextEncoder)?;
+        let b = input("second", Role::SecondTextEncoder)?;
+        let context = join.ops().onnx(
+            "Concat",
+            &[(&a).into(), (&b).into()],
+            &[("axis", Attribute::Int(2))],
+        )?;
+        join.output("context", &context)?;
+        stages.push(Stage {
+            name: "clip2",
+            graph: second.graph,
+            weights: second.weights,
+        });
+        stages.push(Stage::policy("join_text", join.finish()?));
+        let size = [image[2], image[3], 0, 0, image[2], image[3]];
+        workflow = workflow
+            .application_input(
+                "input_ids_2",
+                "input_ids_2",
+                contract("int64", &[rows, seq])?,
+            )
+            .literal_input(
+                "geometry",
+                contract("float32", &[rows, 6])?,
+                LiteralValue::Elements(
+                    (0..rows)
+                        .flat_map(|_| size.map(|n| ScalarValue::Float(n as f64)))
+                        .collect(),
+                ),
+            )
+            .step(invoke("clip", first_ids, [("hidden_states", "first_rows")]))
+            .step(invoke(
+                "clip2",
+                [("input_ids", "input_ids_2"), ("attention_mask", "mask")],
+                [("hidden_states", "second_rows"), ("text_embeds", "pooled")],
+            ))
+            .step(invoke(
+                "join_text",
+                [("first", "first_rows"), ("second", "second_rows")],
+                [("context", "context")],
+            ));
+        body.push(invoke(
+            "unet",
             [
-                ("state", "state"),
-                ("schedule", "schedule"),
-                ("step", "index"),
+                ("sample", "sample"),
+                ("timestep", "time"),
+                ("encoder_hidden_states", "context"),
+                ("text_embeds", "pooled"),
+                ("time_ids", "geometry"),
             ],
-            [("sample", "sample"), ("timestep", "time")],
-        ),
-        invoke(
+            noise,
+        ));
+    } else {
+        workflow = workflow.step(invoke(
+            "clip",
+            first_ids,
+            [
+                ("last_hidden_state", "context"),
+                ("pooler_output", "pooled"),
+            ],
+        ));
+        body.push(invoke(
             "unet",
             [
                 ("sample", "sample"),
                 ("timestep", "time"),
                 ("encoder_hidden_states", "context"),
             ],
-            [("noise_pred", "prediction")],
-        ),
-    ];
+            noise,
+        ));
+    }
     let estimate = if let Some(scale) = o.guidance_scale {
         workflow = workflow.literal_input(
             "scale",
@@ -416,14 +505,6 @@ pub fn import_token_pipeline(
         )?;
     }
     workflow = workflow
-        .step(invoke(
-            "clip",
-            [("input_ids", "input_ids"), ("attention_mask", "mask")],
-            [
-                ("last_hidden_state", "context"),
-                ("pooler_output", "pooled"),
-            ],
-        ))
         .step(invoke("initialize", [("x", "noise")], [("y", "initial")]))
         .step(WorkflowStep::Loop {
             setup: vec![],

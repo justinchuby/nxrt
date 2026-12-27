@@ -90,3 +90,10 @@ The correction uses the initial sample, preserves the first prediction and
 repeats the second model timestep. Three invocation-local history cells feed
 the subsequent multistep estimates. The pipeline still rejects a declared
 safety checker until its processing is supported.
+
+For SDXL, supply a second padded batch in `input_ids_2` with the same row
+ordering and sequence length. Both towers contribute their penultimate
+hidden states. The second also supplies the projected pooled embedding.
+Original and target sizes both equal the decoded size, with zero crop.
+Guided calls require explicit negative tokens for both towers. Omitting a
+negative prompt to request zero embeddings is outside this interface.
