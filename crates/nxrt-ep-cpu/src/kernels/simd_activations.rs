@@ -1484,8 +1484,10 @@ pub(crate) fn vector_path_available() -> bool {
 
 #[inline]
 fn record_activation(len: usize, isa: crate::dispatch_ledger::Isa) {
-    use crate::dispatch_ledger::{KernelFamily, Observation, record_with};
-    record_with(|| Observation::elementwise(KernelFamily::Activations, "f32", len, isa));
+    use crate::dispatch_ledger::{KernelFamily, Observation};
+    crate::dispatch_ledger::record_with(|| {
+        Observation::elementwise(KernelFamily::Activations, "f32", len, isa)
+    });
 }
 
 #[inline]
