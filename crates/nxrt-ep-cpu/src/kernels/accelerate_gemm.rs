@@ -155,23 +155,10 @@ pub(super) fn sgemm_nt(
 
 // ─── BNNS fp16→f32 MatMul (prefill / batch-decode, M≥2) ─────────────
 
-/// BNNS NDArray descriptor — matches Apple's C struct layout exactly (176 bytes).
-/// Row-major convention: `size[0]` = columns (N), `size[1]` = rows (M).
-#[repr(C)]
-struct BNNSNDArrayDescriptor {
-    flags: u32,
-    layout: u32,
-    size: [usize; 8],
-    stride: [usize; 8],
-    data: *mut std::ffi::c_void,
-    data_type: u32,
-    _pad0: u32,
-    table_data: *mut std::ffi::c_void,
-    table_data_type: u32,
-    data_scale: f32,
-    data_bias: f32,
-    _pad1: u32,
-}
+use crate::kernels::bnns::{
+    BNNS_DATA_TYPE_FLOAT32, BNNSFilter, BNNSFilterDestroy, BNNSFilterParameters,
+    BNNSNDArrayDescriptor, descriptor,
+};
 
 /// BNNS broadcast matmul parameters — matches Apple's C struct (544 bytes).
 #[repr(C)]
@@ -189,17 +176,8 @@ struct BNNSLayerParametersBroadcastMatMul {
     o_desc: BNNSNDArrayDescriptor,
 }
 
-/// Opaque BNNS filter handle.
-type BNNSFilter = *mut std::ffi::c_void;
-
-/// BNNSFilterParameters — pass null for defaults.
-#[repr(C)]
-struct BNNSFilterParameters {
-    _opaque: [u8; 0],
-}
-
 const BNNS_DATA_TYPE_FLOAT16: u32 = 0x10010;
-const BNNS_DATA_TYPE_FLOAT32: u32 = 0x10020;
+
 const BNNS_DATA_LAYOUT_ROW_MAJOR_MATRIX: u32 = 0x20000;
 
 unsafe extern "C" {
@@ -215,7 +193,6 @@ unsafe extern "C" {
         output: *mut std::ffi::c_void,
     ) -> i32;
 
-    fn BNNSFilterDestroy(filter: BNNSFilter);
 }
 
 fn make_nd_desc(
@@ -224,26 +201,13 @@ fn make_nd_desc(
     data_type: u32,
     data: *mut std::ffi::c_void,
 ) -> BNNSNDArrayDescriptor {
-    let mut size = [0usize; 8];
-    let mut stride = [0usize; 8];
-    size[0] = cols;
-    size[1] = rows;
-    stride[0] = 1;
-    stride[1] = cols;
-    BNNSNDArrayDescriptor {
-        flags: 0,
-        layout: BNNS_DATA_LAYOUT_ROW_MAJOR_MATRIX,
-        size,
-        stride,
-        data,
+    descriptor(
         data_type,
-        _pad0: 0,
-        table_data: std::ptr::null_mut(),
-        table_data_type: 0,
-        data_scale: 0.0,
-        data_bias: 0.0,
-        _pad1: 0,
-    }
+        BNNS_DATA_LAYOUT_ROW_MAJOR_MATRIX,
+        &[cols, rows],
+        &[1, cols],
+        data,
+    )
 }
 
 /// Returns `true` if BNNS fp16→f32 matmul is available on this system.

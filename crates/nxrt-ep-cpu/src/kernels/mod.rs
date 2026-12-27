@@ -877,6 +877,8 @@ pub(crate) mod routed_moe;
 // The GEMV is an F16C/AVX2 kernel with no portable body: off x86 the decode
 // path is unchanged, so the module is not compiled at all rather than left as
 // dead code.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod bnns;
 mod dequantize_packed;
 mod dequantize_packed_gather;
 mod expert_shapes;
