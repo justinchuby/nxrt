@@ -4,6 +4,9 @@ use super::*;
 pub struct PackedHistory {
     pub image: [Linear; 2],
     pub image_tokens: usize,
+    pub frames: FrameHistory,
+}
+pub struct FrameHistory {
     /// Current, clean, 2x, 4x frame positions, in input order.
     pub indices: [Vec<i64>; 4],
     pub kernels: [[Parameter; 2]; 3],
@@ -11,7 +14,7 @@ pub struct PackedHistory {
 
 const STRIDES: [usize; 4] = [1, 1, 2, 4];
 const PORTS: [&str; 3] = ["latents_clean", "latents_history_2x", "latents_history_4x"];
-impl PackedHistory {
+impl FrameHistory {
     fn tokens(&self, i: usize, h: usize, w: usize) -> Option<usize> {
         let stride = STRIDES[i];
         self.indices[i]
@@ -20,63 +23,34 @@ impl PackedHistory {
             .checked_mul(h.div_ceil(stride))?
             .checked_mul(w.div_ceil(stride))
     }
-    pub(super) fn count<const N: usize>(&self, model: &JointVideo<N>) -> Result<usize> {
-        let JointGrid {
-            rows: h,
-            columns: w,
-            ..
-        } = model.grid;
+    fn count(&self, frames: usize, h: usize, w: usize) -> Result<usize> {
         let bad = || invalid("invalid packed frame geometry");
-        if N != 3
-            || model.patch != [1, 2, 2]
-            || self.indices[0].len() != model.frames
-            || self.image_tokens == 0
-            || self.indices.iter().any(Vec::is_empty)
-        {
+        if self.indices[0].len() != frames || self.indices.iter().any(Vec::is_empty) {
             return Err(bad());
         }
         (1..4)
             .try_fold(0usize, |n, i| n.checked_add(self.tokens(i, h, w)?))
             .ok_or_else(bad)
     }
-    pub(super) fn inputs<const N: usize>(
+    fn project(
         &self,
         g: &mut GraphBuilder,
-        model: &JointVideo<N>,
-        text: &mut Value,
+        b: usize,
+        channels: usize,
+        [h, w]: [usize; 2],
+        ports: [&str; 3],
     ) -> Result<Vec<Value>> {
-        let JointGrid {
-            batch: b,
-            rows: h,
-            columns: w,
-            ..
-        } = model.grid;
-        let vision = g.input(
-            "image_embeds",
-            F,
-            vec![
-                b.into(),
-                self.image_tokens.into(),
-                self.image[0].input_width().into(),
-            ],
-        )?;
-        let vision = mlp(&mut g.ops(), &self.image, vision, Activation::Silu)?;
-        *text = g.ops().onnx(
-            "Concat",
-            &[(&vision).into(), (&*text).into()],
-            &[("axis", Attribute::Int(1))],
-        )?;
         let mut history = Vec::with_capacity(3);
         for i in (0..3).rev() {
             let s = STRIDES[i + 1];
             let patch = [s, s * 2, s * 2];
             let size = [self.indices[i + 1].len(), h * 2, w * 2];
             let mut x = g.input(
-                PORTS[i],
+                ports[i],
                 F,
                 vec![
                     b.into(),
-                    model.channels.into(),
+                    channels.into(),
                     size[0].into(),
                     size[1].into(),
                     size[2].into(),
@@ -99,7 +73,8 @@ impl PackedHistory {
     pub(super) fn attention<const N: usize>(
         &self,
         op: &mut OpBuilder<'_>,
-        model: &JointVideo<N>,
+        grid: JointGrid<N>,
+        theta: f64,
         seq: usize,
         text: usize,
     ) -> Result<JointAttention> {
@@ -107,7 +82,7 @@ impl PackedHistory {
             rows: h,
             columns: w,
             ..
-        } = model.grid;
+        } = grid;
         let mut spans = Vec::new();
         let mut start = text;
         for i in (0..4).rev() {
@@ -117,10 +92,10 @@ impl PackedHistory {
             spans.push((start..start + n, STRIDES[i], &self.indices[i]));
             start += n;
         }
-        model.grid.phase_attention(
+        grid.phase_attention(
             op,
             F,
-            model.theta,
+            theta,
             seq,
             |token| {
                 let mut points = [[0.; 4]; 3];
@@ -154,3 +129,44 @@ impl PackedHistory {
         )
     }
 }
+
+impl PackedHistory {
+    pub(super) fn count<const N: usize>(&self, model: &JointVideo<N>) -> Result<usize> {
+        if N != 3 || model.patch != [1, 2, 2] || self.image_tokens == 0 {
+            return Err(invalid("invalid packed frame geometry"));
+        }
+        self.frames
+            .count(model.frames, model.grid.rows, model.grid.columns)
+    }
+    pub(super) fn inputs<const N: usize>(
+        &self,
+        g: &mut GraphBuilder,
+        model: &JointVideo<N>,
+        text: &mut Value,
+    ) -> Result<Vec<Value>> {
+        let JointGrid {
+            batch: b,
+            rows: h,
+            columns: w,
+            ..
+        } = model.grid;
+        let vision = g.input(
+            "image_embeds",
+            F,
+            vec![
+                b.into(),
+                self.image_tokens.into(),
+                self.image[0].input_width().into(),
+            ],
+        )?;
+        let vision = mlp(&mut g.ops(), &self.image, vision, Activation::Silu)?;
+        *text = g.ops().onnx(
+            "Concat",
+            &[(&vision).into(), (&*text).into()],
+            &[("axis", Attribute::Int(1))],
+        )?;
+        self.frames.project(g, b, model.channels, [h, w], PORTS)
+    }
+}
+mod denoiser;
+pub use denoiser::HistoryAttention;

@@ -5,6 +5,10 @@ fn snapshot(model: VideoDenoiser, depth: usize) -> TempDir {
 }
 
 fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
+    checkpoint(model, depth, image, None)
+}
+fn checkpoint(model: VideoDenoiser, depth: usize, image: bool, gain: Option<usize>) -> TempDir {
+    let helios = matches!(model, VideoDenoiser::Helios { .. });
     let far = matches!(model, VideoDenoiser::AnyFlowFar { .. });
     let dual = far || matches!(model, VideoDenoiser::AnyFlow { .. });
     let paired = image && matches!(model, VideoDenoiser::Wan { .. });
@@ -12,8 +16,10 @@ fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
     let sky = matches!(model, VideoDenoiser::SkyReelsV2 { .. });
     let vace = matches!(model, VideoDenoiser::WanVace { .. });
     let root = tempdir().unwrap();
-    let t = if dual || sky || image { 1 } else { 2 };
-    let name = if far {
+    let t = if helios || dual || sky || image { 1 } else { 2 };
+    let name = if helios {
+        "HeliosTransformer3DModel"
+    } else if far {
         "AnyFlowFARTransformer3DModel"
     } else if dual {
         "AnyFlowTransformer3DModel"
@@ -30,6 +36,20 @@ fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
  "in_channels":2,"out_channels":1,"text_dim":10,"freq_dim":8,"ffn_dim":24,"num_layers":depth,
  "cross_attn_norm":!sky,"qk_norm":"rms_norm_across_heads","eps":1e-6,"image_dim":null,
  "added_kv_proj_dim":null,"rope_max_seq_len":16,"pos_embed_seq_len":null});
+    if helios {
+        cfg.as_object_mut().unwrap().remove("rope_max_seq_len");
+        cfg["rope_dim"] = json!([4, 2, 2]);
+        cfg["rope_theta"] = json!(10000.0);
+        cfg["has_multi_term_memory_patch"] = json!(true);
+        cfg["guidance_cross_attn"] = json!(gain != Some(2));
+        cfg["zero_history_timestep"] = json!(gain != Some(2));
+        cfg["is_amplify_history"] = json!(gain.is_some());
+        cfg["history_scale_mode"] = json!(if gain == Some(1) {
+            "scalar"
+        } else {
+            "per_head"
+        });
+    }
     if sky {
         cfg["num_frame_per_block"] = json!(2);
         cfg["inject_sample_info"] = json!(false);
@@ -70,13 +90,29 @@ fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
             .path()
             .join("transformer/diffusion_pytorch_model.safetensors"),
         "F32",
-        |name, n| weight_values(name.strip_prefix("vace_").unwrap_or(name), n),
+        |name, n| {
+            if helios {
+                distinct_weights(name, n)
+            } else {
+                weight_values(name.strip_prefix("vace_").unwrap_or(name), n)
+            }
+        },
         |tensor| {
             if paired {
                 tensor("condition_embedder.image_embedder.pos_embed", &[1, 6, 12]);
             }
-            tensor("scale_shift_table", &[1, 2, 16]);
+            tensor(
+                if helios {
+                    "norm_out.scale_shift_table"
+                } else {
+                    "scale_shift_table"
+                },
+                &[1, 2, 16],
+            );
             for n in names() {
+                if let Some(width) = gain {
+                    tensor(&format!("{n}.attn1.history_key_scale"), &[width]);
+                }
                 if image && !dual {
                     tensor(&format!("{n}.attn2.norm_added_k.weight"), &[16]);
                 }
@@ -110,6 +146,11 @@ fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
             }
             if far {
                 pair("far_patch_embedding", &[16, 2, 1, 4, 4]);
+            }
+            if helios {
+                pair("patch_short", &[16, 2, 1, 2, 2]);
+                pair("patch_mid", &[16, 2, 2, 4, 4]);
+                pair("patch_long", &[16, 2, 4, 8, 8]);
             }
             pair("patch_embedding", &[16, 2, t, 2, 2]);
             if vace {
@@ -712,6 +753,133 @@ fn anyflow_dual_timesteps_and_compressed_chunk_visibility() -> Result<()> {
             bad[key] = v;
             write(&dir, "config.json", bad);
             assert!(build().is_err(), "{key}");
+        }
+    }
+    Ok(())
+}
+
+// Diffusers 0fe91f03 CPU, two blocks. The per-head case uses the same
+// time and full cross-attention for history and current rows.
+#[test]
+fn helios_multiscale_history_and_key_amplification() -> Result<()> {
+    for (gain, expected) in [
+        (
+            None,
+            [
+                -1.355166, 1.241747, -1.470928, 1.491813, 1.664796, 1.087978, 1.680323, 1.126291,
+                -1.3536, 1.329784, -1.350834, 1.344411, 1.424899, 1.187426, 1.379584, 1.147813,
+                -1.303856, 1.306553, -1.337086, 1.189651, 1.583426, 1.056592, 1.712119, 1.128751,
+                -1.420635, 1.421046, -1.350411, 1.316539, 1.561535, 1.170181, 1.442554, 1.20165,
+            ],
+        ),
+        (
+            Some(2),
+            [
+                -1.35385, 1.273958, -1.4735, 1.524741, 1.692432, 1.09532, 1.713764, 1.137071,
+                -1.356265, 1.363809, -1.355989, 1.378292, 1.456073, 1.202459, 1.414085, 1.16528,
+                -1.306661, 1.342828, -1.337923, 1.220387, 1.615639, 1.069337, 1.74381, 1.13974,
+                -1.423002, 1.456479, -1.351394, 1.346506, 1.593359, 1.185046, 1.472463, 1.214155,
+            ],
+        ),
+        (
+            Some(1),
+            [
+                -1.355016, 1.244009, -1.470231, 1.490133, 1.662, 1.089745, 1.67885, 1.126724,
+                -1.353239, 1.331674, -1.35045, 1.344052, 1.424299, 1.190143, 1.380166, 1.150096,
+                -1.30382, 1.308952, -1.33612, 1.188888, 1.581156, 1.058531, 1.71001, 1.129891,
+                -1.419919, 1.423455, -1.349688, 1.316717, 1.560444, 1.172978, 1.442631, 1.203518,
+            ],
+        ),
+    ] {
+        let model = VideoDenoiser::Helios {
+            extent: [2, 4, 4],
+            indices: [&[8, 9], &[0], &[6, 7], &[2, 3, 5]],
+        };
+        let root = checkpoint(model, 2, false, gain);
+        let dir = root.path().join("transformer");
+        let build = |variant: VideoDenoiser| {
+            variant.import(
+                &dir,
+                1,
+                Limits::default(),
+                WeightLimits::default(),
+                dance::limits(),
+                Arc::new(Admission),
+            )
+        };
+        assert!(
+            build(VideoDenoiser::Helios {
+                extent: [2, 4, 4],
+                indices: [&[8], &[0], &[6, 7], &[2, 3, 5]]
+            })
+            .is_err()
+        );
+        let graph = build(model)?;
+        // Eight current queries still see all six history keys in the last block.
+        assert!(
+            graph
+                .graph
+                .nodes()
+                .values()
+                .filter(|n| n.op_type == "Attention")
+                .any(|n| {
+                    let mut lengths = n.input_values().map(|id| {
+                        graph
+                            .graph
+                            .value(id)
+                            .shape()
+                            .get(2)
+                            .and_then(|d| d.as_static())
+                    });
+                    lengths.next() == Some(Some(8))
+                        && lengths.next() == Some(Some(14))
+                        && lengths.next() == Some(Some(14))
+                })
+        );
+        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&values(64), &[1, 2, 2, 4, 4])?,
+        )
+        .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+        );
+        for (name, frames) in [
+            ("latents_history_short", 1),
+            ("latents_history_mid", 2),
+            ("latents_history_long", 3),
+        ] {
+            req = req.with_input(
+                name,
+                Tensor::from_slice_f32(&values(frames * 32), &[1, 2, frames as i64, 4, 4])?,
+            );
+        }
+        let result = engine.run_pipeline_outputs(req)?;
+        let y = result.aggregate("noise_pred").unwrap();
+        assert_eq!(y.shape(), [1, 1, 2, 4, 4]);
+        for (i, (actual, reference)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - reference).abs() < 5e-5,
+                "gain {gain:?} at {i}: {actual} vs {reference}"
+            );
+        }
+        let cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+        for (key, value) in [
+            ("rope_dim", json!([4, 3, 1])),
+            ("history_scale_mode", json!("unknown")),
+            ("has_multi_term_memory_patch", json!(false)),
+        ] {
+            let mut invalid = cfg.clone();
+            invalid[key] = value;
+            write(root.path(), "transformer/config.json", invalid);
+            assert!(build(model).is_err(), "{key}");
         }
     }
     Ok(())

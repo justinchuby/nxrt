@@ -435,31 +435,7 @@ impl VideoTransformer {
             };
             let y = block.attention.projection.output.forward(op, y)?;
             x = gated(op, &x, &gate, y)?;
-            let query = match &block.cross_norm {
-                Some(norm) => norm.forward(op, x.clone())?,
-                None => x.clone(),
-            };
-            let [q, k, v] = block.cross.project(op, query, text.clone())?;
-            let y = attend(op, &q, &k, &v, self.heads, self.heads, None)?;
-            // Image and caption have separate softmax denominators, but
-            // share the normalized query and final output projection.
-            let y = match (&block.image, &image) {
-                (Some(mem), Some(states)) => {
-                    let k = mem.key.forward(op, states.clone())?;
-                    let k = mem.norm.forward(op, k)?;
-                    let v = mem.value.forward(op, states.clone())?;
-                    let extra = attend(op, &q, &k, &v, self.heads, self.heads, None)?;
-                    op.add(&y, &extra)?
-                }
-                (None, None) => y,
-                _ => {
-                    return Err(invalid(
-                        "image memory and projected states must be supplied together",
-                    ));
-                }
-            };
-            let y = block.cross.projection.output.forward(op, y)?;
-            x = op.add(&x, &y)?;
+            x = block.condition(op, x, &text, image.as_ref(), self.heads)?;
             let y = modulate(op, &x, &ff_shift, &ff_scale)?;
             let y = block.ff.forward(op, y)?;
             gated(op, &x, &ff_gate, y)
@@ -540,7 +516,7 @@ pub(in crate::models::diffusion) fn project<const N: usize>(
     let y = op.reshape_to(&y, &[0, 0, -1])?;
     op.transpose(&y, &[0, 2, 1])
 }
-pub(super) fn restore(
+pub(in crate::models::diffusion) fn restore(
     op: &mut OpBuilder<'_>,
     y: Value,
     extent: [usize; 3],
@@ -555,4 +531,41 @@ pub(super) fn restore(
     let y = op.transpose(&y, &[0, 7, 1, 4, 2, 5, 3, 6])?;
     let y = op.reshape_to(&y, &[0, c, frames as i64, height as i64, width as i64])?;
     Ok(y)
+}
+
+impl VideoBlock {
+    pub(in crate::models::diffusion) fn condition(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        text: &Value,
+        image: Option<&Value>,
+        heads: usize,
+    ) -> Result<Value> {
+        let query = match &self.cross_norm {
+            Some(norm) => norm.forward(op, x.clone())?,
+            None => x.clone(),
+        };
+        let [q, k, v] = self.cross.project(op, query, text.clone())?;
+        let y = attend(op, &q, &k, &v, heads, heads, None)?;
+        // Image and caption have separate softmax denominators, but
+        // share the normalized query and final output projection.
+        let y = match (&self.image, image) {
+            (Some(mem), Some(states)) => {
+                let k = mem.key.forward(op, states.clone())?;
+                let k = mem.norm.forward(op, k)?;
+                let v = mem.value.forward(op, states.clone())?;
+                let extra = attend(op, &q, &k, &v, heads, heads, None)?;
+                op.add(&y, &extra)?
+            }
+            (None, None) => y,
+            _ => {
+                return Err(invalid(
+                    "image memory and projected states must be supplied together",
+                ));
+            }
+        };
+        let y = self.cross.projection.output.forward(op, y)?;
+        op.add(&x, &y)
+    }
 }
