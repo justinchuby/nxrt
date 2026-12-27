@@ -19,9 +19,7 @@ mod tests;
 mod growth;
 pub use growth::{ResidentGrowth, ResidentGrowthCost, StagedResidentGrowth};
 mod handoff;
-pub use handoff::{
-    ResidentCheckpoint, ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentTransfer,
-};
+pub use handoff::{ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentTransfer};
 
 /// Per-transfer payload ceilings in bytes. The default permits sharing
 /// existing buffers only. Provider-private storage is outside these counts.

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     HostTensorAllocator,
-    state::{FeedbackSession, StateHandle, StateVersion, TensorState},
+    state::{FeedbackSession, StateHandle, TensorState},
 };
 use std::{ops::ControlFlow, sync::Arc};
 
@@ -30,7 +30,7 @@ struct Payload {
 }
 
 impl Payload {
-    fn admit_checkpoint(state: &ResidentState, host_limit: usize) -> Result<Self> {
+    fn admit_checkpoint(state: &ResidentState, host_limit: usize) -> Result<()> {
         let mut payload = Payload::default();
         for value in &state.values {
             payload.add(value.byte_len())?;
@@ -45,7 +45,7 @@ impl Payload {
                 payload.bytes, payload.peak
             )));
         }
-        Ok(payload)
+        Ok(())
     }
 
     fn add(&mut self, len: usize) -> Result<()> {
@@ -57,50 +57,17 @@ impl Payload {
     }
 }
 
-/// A complete independent Host copy paired with its original logical
-/// version. Contains no pin or Device plan. Capture before losing the device.
-pub struct ResidentCheckpoint {
-    version: StateVersion,
-    host: Arc<TensorState>,
-    payload: Payload,
-}
-
-impl ResidentCheckpoint {
-    /// Admit retained payload plus one slot of temporary readback before
-    /// starting any transfer. The allocator funds the retained Host tensors.
-    pub fn capture(
-        source: &VersionPin<ResidentState>,
+impl VersionPin<ResidentState> {
+    /// Download a complete Host replica of this version. Admit the retained
+    /// bytes plus one temporary slot before readback. The resulting pin
+    /// retains neither the source allocations nor the Device plan.
+    pub fn host_checkpoint(
+        &self,
         host: &HostTensorAllocator,
         host_limit: usize,
-    ) -> Result<Self> {
-        let payload = Payload::admit_checkpoint(source.get(), host_limit)?;
-        Ok(Self {
-            version: source.version().clone(),
-            host: Arc::new(source.get().download(host)?),
-            payload,
-        })
-    }
-
-    pub fn version(&self) -> &StateVersion {
-        &self.version
-    }
-
-    /// Repair the current version on a compatible destination without
-    /// touching the original runtime. Pin the current representation now
-    /// so a racing handoff or commit invalidates installation.
-    pub fn stage(
-        &self,
-        head: &StateHandle<ResidentState>,
-        target: &ResidentFeedbackSession,
-        limits: ResidentTransferLimits,
-    ) -> Result<ResidentReplica> {
-        let source = head.pin()?;
-        self.version.check(source.version())?;
-        limits.check("checkpoint upload", self.payload.peak, self.payload.bytes)?;
-        Ok(ResidentReplica {
-            source,
-            state: target.upload(&self.host)?,
-        })
+    ) -> Result<VersionPin<TensorState>> {
+        Payload::admit_checkpoint(self.get(), host_limit)?;
+        Ok(self.verified_replica(self.get().download(host)?))
     }
 }
 
@@ -112,11 +79,11 @@ impl FeedbackSession {
     pub fn take_over_checkpoint(
         &self,
         head: &StateHandle<ResidentState>,
-        checkpoint: &ResidentCheckpoint,
+        checkpoint: &VersionPin<TensorState>,
     ) -> Result<StateHandle<TensorState>> {
         let source = head.pin()?;
-        checkpoint.version.check(source.version())?;
-        let host = &checkpoint.host;
+        checkpoint.version().check(source.version())?;
+        let host = checkpoint.get();
         if !Arc::ptr_eq(&self.spec.0, &host.spec.0) {
             return Err(rejected("foreign checkpoint spec. Bind the Host session with the source TensorStateSpec and weight group".into()));
         }
@@ -138,7 +105,7 @@ impl FeedbackSession {
                 }
             }
         }
-        Ok(head.transfer_verified(&source, host.clone())?)
+        Ok(head.transfer_to(&source, checkpoint.clone())?)
     }
 }
 
@@ -155,11 +122,11 @@ impl ReadyResidentStep {
         host: &HostTensorAllocator,
         host_limit: usize,
         decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
-    ) -> Result<Option<(PublishedResidentStep, ResidentCheckpoint)>> {
+    ) -> Result<Option<(PublishedResidentStep, VersionPin<TensorState>)>> {
         let Some(ready) = self.accepted(decide)? else {
             return Ok(None);
         };
-        let payload = Payload::admit_checkpoint(&ready.state, host_limit)?;
+        Payload::admit_checkpoint(&ready.state, host_limit)?;
         let host = Arc::new(ready.state.download_checked(host, || {
             ready.ticket.ensure_active()?;
             Ok(())
@@ -167,11 +134,7 @@ impl ReadyResidentStep {
         // Only the successful commit supplies a version. Never predict
         // an epoch or sample the latest head after releasing the ticket.
         let step = ready.publish()?;
-        let checkpoint = ResidentCheckpoint {
-            version: step.state.version().clone(),
-            host,
-            payload,
-        };
+        let checkpoint = step.state.verified_replica(host);
         Ok(Some((step, checkpoint)))
     }
 }
@@ -203,14 +166,52 @@ impl ResidentFeedbackSession {
         limits: ResidentTransferLimits,
     ) -> Result<StateHandle<ResidentState>> {
         head.check_transfer(source)?;
+        let replica = self.upload_checkpoint(source, limits)?;
+        Ok(head.transfer_to(source, replica)?)
+    }
+
+    /// Make a read-only Device replica of an exact Host version. Use this
+    /// pin to fork or to promote a Host branch to its Device parent. This
+    /// alone never moves write authority or installs a representation.
+    pub fn upload_checkpoint(
+        &self,
+        checkpoint: &VersionPin<TensorState>,
+        limits: ResidentTransferLimits,
+    ) -> Result<VersionPin<ResidentState>> {
+        let replica = self.upload_bounded(checkpoint.get(), limits)?;
+        Ok(checkpoint.verified_replica(replica))
+    }
+
+    /// Repair a Device head from a Host pin of the same lineage and epoch.
+    /// This includes the original Host pin retained across a takeover.
+    /// Installation rechecks the current physical pin after the upload.
+    pub fn stage_repair(
+        &self,
+        head: &StateHandle<ResidentState>,
+        checkpoint: &VersionPin<TensorState>,
+        limits: ResidentTransferLimits,
+    ) -> Result<ResidentReplica> {
+        let source = head.pin()?;
+        checkpoint.version().check(source.version())?;
+        Ok(ResidentReplica {
+            source,
+            state: self.upload_bounded(checkpoint.get(), limits)?,
+        })
+    }
+
+    fn upload_bounded(
+        &self,
+        state: &TensorState,
+        limits: ResidentTransferLimits,
+    ) -> Result<ResidentState> {
         let mut payload = Payload::default();
-        for tensor in &source.get().values {
+        for tensor in &state.values {
             payload.add(tensor.try_as_host_bytes()?.len())?;
         }
-        limits.check("Host takeover", payload.peak, payload.bytes)?;
-        let replica = self.upload(source.get())?;
+        limits.check("checkpoint upload", payload.peak, payload.bytes)?;
+        let replica = self.upload(state)?;
         self.stream().ensure_idle()?;
-        Ok(head.transfer_verified(source, replica)?)
+        Ok(replica)
     }
 
     /// Match slots by their shared schema, independently of the two graphs'

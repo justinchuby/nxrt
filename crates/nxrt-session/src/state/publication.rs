@@ -113,6 +113,15 @@ impl<T> VersionPin<T> {
         &self.value
     }
 
+    /// Only for adapters that completed a lossless conversion of this
+    /// exact pin. A replica grants read access, never a second writer.
+    pub(super) fn verified_replica<U>(&self, value: impl Into<Arc<U>>) -> VersionPin<U> {
+        VersionPin {
+            version: self.version.clone(),
+            value: value.into(),
+        }
+    }
+
     fn check_representation(&self, current: &Self) -> Result<(), StateConflict> {
         self.version.check(&current.version)?;
         if !Arc::ptr_eq(&self.value, &current.value) {
@@ -223,12 +232,15 @@ impl<T> StateHandle<T> {
     }
 
     fn from_shared(value: Arc<T>, lineage: Arc<()>) -> Self {
-        Self::from_version(value, StateVersion { lineage, epoch: 0 })
+        Self::from_pin(VersionPin {
+            value,
+            version: StateVersion { lineage, epoch: 0 },
+        })
     }
 
-    fn from_version(value: Arc<T>, version: StateVersion) -> Self {
+    fn from_pin(pin: VersionPin<T>) -> Self {
         Self(Arc::new(Mutex::new(Head {
-            current: Some(VersionPin { version, value }),
+            current: Some(pin),
             writer: None,
         })))
     }
@@ -319,15 +331,16 @@ impl<T> StateHandle<T> {
         lock(&self.0).check_transfer(source)
     }
 
-    /// Only for adapters that proved a complete lossless copy of this pin.
+    /// Move the writer to a complete replica of this exact version.
     /// Prepare the destination privately. Closing the old handle (including
     /// all aliases) is the sole linearization point. Pins survive the move.
-    pub(super) fn transfer_verified<U>(
+    pub(super) fn transfer_to<U>(
         &self,
         source: &VersionPin<T>,
-        replica: impl Into<Arc<U>>,
+        replica: VersionPin<U>,
     ) -> Result<StateHandle<U>, StateConflict> {
-        let destination = StateHandle::from_version(replica.into(), source.version.clone());
+        replica.version.check(source.version())?;
+        let destination = StateHandle::from_pin(replica);
         let retired = {
             let mut head = lock(&self.0);
             head.check_transfer(source)?;
