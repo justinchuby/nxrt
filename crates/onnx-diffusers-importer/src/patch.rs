@@ -1,7 +1,9 @@
 //! Fixed-grid patch transformers with external labels or caption states.
 use super::*;
+mod ltx;
 mod sana;
 use crate::spatial::{Bindings, SourceProfile};
+pub use ltx::{LtxModel, LtxVideo};
 use nxrt_ir::DataType;
 use nxrt_loader::ExternalMappingAdmission;
 use nxrt_mobius::{
