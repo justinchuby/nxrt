@@ -23,7 +23,7 @@ mod paired;
 mod plan;
 mod projection;
 mod recognize;
-pub use paired::RecognizedKvGraph;
+pub use paired::{KvReplacement, RecognizedKvGraph};
 mod rows;
 pub use conv::{ConvChainPlan, ConvChainRegion, ConvRegion, ConvSource};
 use effects::KvEffects;

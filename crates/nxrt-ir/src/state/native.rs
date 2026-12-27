@@ -187,8 +187,8 @@ impl NativeStatePlan {
     pub fn kv(&self) -> Option<&KvPlan> {
         self.kv.as_deref()
     }
-    pub fn into_kv_guards(self) -> Option<Arc<KvPlan>> {
-        self.kv
+    pub fn kv_guards(&self) -> Option<Arc<KvPlan>> {
+        self.kv.clone()
     }
 }
 

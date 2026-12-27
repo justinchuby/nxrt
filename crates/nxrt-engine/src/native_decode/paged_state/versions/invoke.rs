@@ -6,7 +6,7 @@ use nxrt_ir::{DataType, state::KvHistory};
 use nxrt_kv::{KvKind, LayerKv, PagedKvCache, SequenceId};
 use nxrt_session::{
     SessionError, Tensor,
-    state::{ExactKvPrefixes, KvRowStore, RowAppend, RowRead, StoredKv},
+    state::{ExactKvPrefixes, KvRowStore, RowAppend, RowRead, RowReplacement, StoredKv},
 };
 
 type Result<T> = std::result::Result<T, SessionError>;
@@ -31,6 +31,10 @@ fn check(cache: &PagedKvCache, h: KvHistory) -> anyhow::Result<()> {
 }
 
 impl KvRowStore for PagedKvStore {
+    fn supports_replacements(&self) -> bool {
+        true
+    }
+
     fn check_exact_import(&self, history: KvHistory) -> Result<()> {
         let loan = self.read().map_err(failure)?;
         check(loan.cache(), history).map_err(failure)
@@ -89,13 +93,24 @@ impl ExactKvPrefixes for PagedHistory {
     }
 }
 
-/// Stage one head-major block in chronological order. The caller owns
-/// a private sequence and retires it on any failure. Scratch is one token.
 fn append_block(
     cache: &mut PagedKvCache,
     sequence: SequenceId,
     h: KvHistory,
+    step: [&[f32]; 2],
+) -> anyhow::Result<()> {
+    visit_block(h, step, |row| {
+        cache.append_token_kv(sequence, &[row])?;
+        Ok(())
+    })
+}
+
+/// Visit a head-major update in input order. Single rows and single heads
+/// borrow their inputs. A multi-head block gathers one row at a time.
+fn visit_block(
+    h: KvHistory,
     [k, v]: [&[f32]; 2],
+    mut visit: impl FnMut(LayerKv<'_>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     if h.length == 0 {
         return Ok(());
@@ -105,7 +120,7 @@ fn append_block(
             .chunks_exact(h.heads * h.key_width)
             .zip(v.chunks_exact(h.heads * h.value_width))
         {
-            cache.append_token_kv(sequence, &[LayerKv { key, value }])?;
+            visit(LayerKv { key, value })?;
         }
         return Ok(());
     }
@@ -119,13 +134,10 @@ fn append_block(
                 row.copy_from_slice(&source[offset..offset + width]);
             }
         }
-        cache.append_token_kv(
-            sequence,
-            &[LayerKv {
-                key: &key,
-                value: &value,
-            }],
-        )?;
+        visit(LayerKv {
+            key: &key,
+            value: &value,
+        })?;
     }
     Ok(())
 }
@@ -220,6 +232,36 @@ impl StoredKv for PagedHistory {
             Tensor::from_f32(&shape(g.key_width), &layer.key)?,
             Tensor::from_f32(&shape(g.value_width), &layer.value)?,
         ])
+    }
+
+    fn replace(&self, request: RowReplacement<'_>) -> Result<Box<dyn StoredKv>> {
+        let mut loan = self.store.write().map_err(failure)?;
+        let cache = loan.cache();
+        let h = request.history();
+        check(cache, h).map_err(failure)?;
+        cache
+            .validate_attention_cut(self.sequence, h.length, 0, 0)
+            .map_err(failure)?;
+        // The child shares every page until its first write. Dropping the
+        // candidate rolls back earlier detachments if a later page is full.
+        let child = Candidate::fork(cache, self.sequence, h.length).map_err(failure)?;
+        let seq = child.sequence();
+        let mut slots = request.slots(0).expect("validated single lane");
+        let block = KvHistory {
+            length: request.row_count(),
+            ..h
+        };
+        visit_block(block, request.updates(), |row| {
+            let slot = slots.next().expect("one slot per checked update");
+            child.cache.write_token_kv(seq, slot, &[row])?;
+            Ok(())
+        })
+        .map_err(failure)?;
+        Ok(Box::new(PagedHistory {
+            store: self.store.clone(),
+            sequence: child.commit(),
+            length: h.length,
+        }))
     }
 
     fn append(&self, request: RowAppend<'_>) -> Result<Box<dyn StoredKv>> {

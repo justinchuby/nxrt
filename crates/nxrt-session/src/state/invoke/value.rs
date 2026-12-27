@@ -6,6 +6,12 @@ use nxrt_ir::state::BoundKvRows;
 use std::num::NonZeroUsize;
 
 pub trait KvRowStore: Send + Sync {
+    /// Every imported and derived version supports private fixed-bank
+    /// replacements for all validated slot maps within its geometry.
+    fn supports_replacements(&self) -> bool {
+        false
+    }
+
     /// Import a validated FP32 pair. A failed import must release all staging.
     fn import(&self, history: KvHistory, tensors: &[Tensor; 2]) -> Result<Box<dyn StoredKv>>;
 
@@ -48,6 +54,14 @@ pub trait StoredKv: Send + Sync {
     /// Fork privately. Run the supplied dispatch exactly once and retain
     /// the child only after the writer and its synchronous reads succeed.
     fn append(&self, request: RowAppend<'_>) -> Result<Box<dyn StoredKv>>;
+
+    /// Produce a new full bank, preserving all untouched rows and the
+    /// immutable parent. An error discards the entire private candidate.
+    fn replace(&self, _request: RowReplacement<'_>) -> Result<Box<dyn StoredKv>> {
+        Err(rejected(
+            "KV store claimed fixed writes without implementing replacement".into(),
+        ))
+    }
 
     /// Opt in only when this pinned version preserves every row exactly.
     /// A rolling, lossy or evictable store
@@ -136,6 +150,12 @@ impl KvOwner {
     }
     pub fn capacity(&self) -> NonZeroUsize {
         self.0.capacity
+    }
+    pub(super) fn supports_replacements(&self) -> bool {
+        self.0
+            .store
+            .as_ref()
+            .is_some_and(|s| s.supports_replacements())
     }
     pub(super) fn supports_rows(&self) -> bool {
         self.0.store.is_some()
@@ -495,6 +515,23 @@ impl StateValue {
                 ..history
             },
             backing,
+        }))
+    }
+
+    pub(super) fn replace_rows(&self, request: RowReplacement<'_>) -> Result<Self> {
+        let kv = self.kv()?;
+        let Backing::Stored { value, .. } = &kv.backing else {
+            return Err(rejected("KV replacement requires a bound row store".into()));
+        };
+        let next = value.replace(request)?;
+        Ok(Self::from_kv(KvSnapshot {
+            owner: kv.owner.clone(),
+            history: kv.history,
+            // An arbitrary write grants no prefix recovery across the edit.
+            backing: Backing::Stored {
+                value: next,
+                appended: false,
+            },
         }))
     }
 
