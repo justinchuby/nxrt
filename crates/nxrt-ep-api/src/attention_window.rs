@@ -93,18 +93,30 @@ impl AttentionWindow {
             reader.valid_keys.min(end),
             remaining,
         );
-        if let nxrt_ir::state::KvScore::SameChunk { size, .. } = reader.score {
-            // Integer ONNX Div truncates toward zero. A query just
-            // before key zero still lies in chunk zero. Earlier
-            // chunks have no keys. Causality independently clips hi.
-            if remaining.saturating_sub(end) >= size.get() {
-                return (0, 0);
+        use nxrt_ir::state::{KvIndexRule, KvScore};
+        let KvScore::Indices { rule, .. } = reader.score else {
+            return (lo, hi);
+        };
+        match rule {
+            KvIndexRule::SameChunk { size } => {
+                // Integer ONNX Div truncates toward zero. A query just
+                // before key zero still lies in chunk zero. Earlier
+                // chunks have no keys. Causality independently clips hi.
+                if remaining.saturating_sub(end) >= size.get() {
+                    return (0, 0);
+                }
+                let position = end.saturating_sub(remaining);
+                let start = position - position % size;
+                (lo.max(start), hi.min(start.saturating_add(size.get())))
             }
-            let position = end.saturating_sub(remaining);
-            let start = position - position % size;
-            (lo.max(start), hi.min(start.saturating_add(size.get())))
-        } else {
-            (lo, hi)
+            KvIndexRule::BidirectionalPrefix { length } => {
+                // The predicate uses the observed history, even when
+                // nonpad lengths align a separate reader window earlier.
+                let causal_end = end
+                    .checked_sub(remaining)
+                    .map_or(0, |q| q.saturating_add(1));
+                (lo, hi.min(length.max(causal_end)))
+            }
         }
     }
 
