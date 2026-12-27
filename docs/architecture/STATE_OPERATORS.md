@@ -2251,11 +2251,18 @@ was assigned a new symbol on reload.
 The expanded operand always covers the full key axis. A target ending
 in one only preserves the supplied key length. A target supplying the
 full length can also repeat one source key across the whole axis. For
-example, `[Hq,U,1]` can disable individual rows. The EP must support
-`broadcast_keys` on that reader. Use the stored width to address each
-row, then apply its single value to all eligible keys. Plain masks and
-readers sharing a source without this expansion still require exact
-coverage. Tensor replicas stage repeated values in the projected window.
+example, `[Hq,U,1]` can disable individual rows. `KvMaskKeys` records
+what the EP can rely on across bindings. `Full` needs exact coverage,
+`Singleton` stores one column and `FullOrSingleton` must accept either
+extent. Use the stored width to address each row. Every consumer must
+allow repetition before a short binding can serve a longer history.
+
+For `Singleton`, the tensor replica binds one column and uses standard
+ONNX `Expand` to the projected key capacity. Lengths and windows still
+limit visibility. Drift indexed Attention verifies the literal expansion
+and reads key zero at the correct batch, head and query. A plain short
+mask continues to hide the remaining keys. A symbolic width reserves
+room for full rows so the same plan can rebind a longer operand.
 
 The selection may precede or follow expansion. Exact FP32 scalar zero
 and negative infinity let the reader use Boolean visibility directly.
@@ -3597,8 +3604,10 @@ Drift can index the physical pages directly for multiple queries per
 lane when the graph supplies `nonpad_kv_seqlen`. Without lengths the
 multi-row case stays eligible for tiled attention. Drift packs each
 Boolean row into 32-bit words for indexed reads. At 32,768 keys the
-shader input is 4,096 bytes per row. The engine binding remains byte
-addressed.
+shader input for a full Boolean row is 4,096 bytes. For a repeated
+column it is one word per row. With two heads and 18 independent
+queries the repeated mask takes 36 binding bytes (144 for FP32),
+independent of key count.
 
 On a backend with 32-lane subgroups, Drift can stream an indexed FP32
 row with at least 512 logical key slots and key and value widths up to
@@ -3726,7 +3735,8 @@ batches, and one batch may run several readers serially.
 |---|---|---|
 |Unmasked linear bias without a left bound|Once per reader|FP32 `[1,H,1,C]`|
 |Valid lengths|Once per batch|INT64 `[B]`|
-|Explicit mask, local or masked linear bias, coordinate rule|Once per distinct staged row in a joint graph, or per serial execution unless shared across the batch|Boolean or FP32 `[B,H,R,C]`|
+|Proven single key repeated by Expand|Once per distinct mask binding|Boolean or FP32 `[B,H,R,1]`|
+|Other explicit mask, local or masked linear bias, coordinate rule|Once per distinct staged row in a joint graph, or per serial execution unless shared across the batch|Boolean or FP32 `[B,H,R,C]`|
 
 `B` counts projected histories and `C` is the projected page capacity.
 `R` is one for a proven query broadcast and U otherwise. A symbolic

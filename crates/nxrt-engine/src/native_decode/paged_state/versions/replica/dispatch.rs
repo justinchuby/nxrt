@@ -20,7 +20,7 @@ use nxrt_session::{
     state::{StateConflict, WriteTicket},
 };
 use schedule::{Schedule, plan_readers};
-use score::{Policy, ScorePort, bounded_layout, fill_mask};
+use score::{Policy, ScorePort, bounded_layout, fill_mask, fill_repeated};
 use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
 /// Explicit synchronous placement for one KV pair and a fixed total query count.
@@ -63,6 +63,7 @@ pub(super) enum Operand {
     },
     Linear(usize),
     Mask {
+        repeated: bool,
         rows: usize,
         index: usize,
         heads: usize,
@@ -146,6 +147,7 @@ impl Staged {
                 }
             }
             Operand::Mask {
+                repeated,
                 index,
                 heads,
                 rows: mask_rows,
@@ -153,6 +155,10 @@ impl Staged {
             } => {
                 let row_bytes = bytes.len() / rows.len();
                 for ((dst, row), range) in bytes.chunks_exact_mut(row_bytes).zip(rows).zip(ranges) {
+                    if repeated {
+                        fill_repeated(dst, heads, mask_rows, row.queries()[base + index].score)?;
+                        continue;
+                    }
                     fill_mask(
                         dst,
                         heads,
@@ -826,8 +832,10 @@ fn reader_graph(
         });
         let mask = match policy.score {
             ScorePort::Lengths | ScorePort::Shared { .. } => None,
-            ScorePort::Rows(dtype, heads) => {
+            ScorePort::Rows(dtype, heads) | ScorePort::Repeated(dtype, heads) => {
+                let repeated = matches!(policy.score, ScorePort::Repeated(..));
                 ports.stages.push(Operand::Mask {
+                    repeated,
                     rows: policy.mask_rows,
                     index: i,
                     heads,
@@ -836,7 +844,12 @@ fn reader_graph(
                 Some(input(
                     port_name("mask", i),
                     dtype,
-                    vec![batch, heads, policy.mask_rows, time],
+                    vec![
+                        batch,
+                        heads,
+                        policy.mask_rows,
+                        if repeated { 1 } else { time },
+                    ],
                 ))
             }
             ScorePort::Linear { index, heads } => {
@@ -849,6 +862,30 @@ fn reader_graph(
             }
         };
         readers.push((q, mask, policy));
+    }
+    // Preserve ordinary ONNX Attention semantics on every provider.
+    // A short vector without Expand would hide all subsequent keys.
+    for (_, mask, policy) in &mut readers {
+        if let ScorePort::Repeated(dtype, heads) = policy.score {
+            let target = g.create_value(DataType::Int64, static_shape([1]));
+            g.set_initializer(
+                target,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    vec![1],
+                    (time as i64).to_le_bytes().to_vec(),
+                ))),
+            );
+            let expanded =
+                g.create_value(dtype, static_shape([batch, heads, policy.mask_rows, time]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Expand",
+                vec![*mask, Some(target)],
+                vec![expanded],
+            ));
+            *mask = Some(expanded);
+        }
     }
     let [key, value] =
         [(keys, layer.key_width), (values, layer.value_width)].map(|(pool, width)| {

@@ -236,9 +236,10 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                     Score::Chunk => assert_eq!(ports["mask"].host_upload_bytes, 2 * 4 * 32),
                     Score::Padding => assert_eq!(ports["mask"].host_upload_bytes, 2 * 32),
                     Score::RepeatKeep => {
-                        assert_eq!(ports["mask"].host_upload_bytes, 2 * 2 * 4 * 32)
+                        assert_eq!(ports["mask"].host_upload_bytes, 2 * 2 * 4)
                     }
-                    Score::RepeatBias | Score::Bias => {
+                    Score::RepeatBias => assert_eq!(ports["mask"].host_upload_bytes, 2 * 2 * 4 * 4),
+                    Score::Bias => {
                         assert_eq!(ports["mask"].host_upload_bytes, 2 * 2 * 4 * 32 * 4)
                     }
                 }
@@ -256,7 +257,14 @@ pub(super) fn long_bank(
 ) -> anyhow::Result<()> {
     let n = pin.rows();
     assert_eq!(n, 32768);
-    for (queries, local) in [(1, false), (18, false), (18, true)] {
+    for (queries, local, score) in [
+        (1, false, Score::Padding),
+        (18, false, Score::Padding),
+        (18, true, Score::Padding),
+        (1, false, Score::RepeatKeep),
+        (18, false, Score::RepeatKeep),
+        (18, false, Score::RepeatBias),
+    ] {
         let q = [("q", &[0.; 18 * 2 * 2][..queries * 4])];
         let layout = ReplicaLayout {
             blocks: n / 16,
@@ -274,12 +282,18 @@ pub(super) fn long_bank(
         let pages = if local { 3 } else { n / 16 };
         // One complete mask row already hides every unused key. A
         // multi-query bank also needs live lengths for row alignment.
-        let length_bytes = if queries == 1 { 0 } else { 8 };
-        let budget = pages * (16 * 16 + 4 + 16) + length_bytes + queries * 2 * 2 * 4 * 2;
+        let repeated = !matches!(score, Score::Padding);
+        let length_bytes = if queries == 1 && !repeated { 0 } else { 8 };
+        let mask_bytes = match score {
+            Score::RepeatKeep => queries * 2,
+            Score::RepeatBias => queries * 2 * 4,
+            _ => pages * 16,
+        };
+        let budget = pages * (16 * 16 + 4) + mask_bytes + length_bytes + queries * 2 * 2 * 4 * 2;
         let compile = |limit| {
             store.compile_bound_rows(
                 layout,
-                bank(Score::Padding, None, &[rule])?,
+                bank(score, repeated.then_some(queries), &[rule])?,
                 match &plugin {
                     Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
                     None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
@@ -299,7 +313,19 @@ pub(super) fn long_bank(
         }
         let mut keep = vec![u8::from(local); n];
         keep[n - 1] = 1;
-        let masks = [("keep", KvRowMask::padding(&keep))];
+        let visible = (0..queries * 2)
+            .map(|i| u8::from(i % 5 != 0))
+            .collect::<Vec<_>>();
+        let bias = visible
+            .iter()
+            .map(|&v| if v == 0 { f32::NEG_INFINITY } else { 0.25 })
+            .collect::<Vec<_>>();
+        let shape = [1, 2, queries, 1];
+        let masks = [match score {
+            Score::RepeatKeep => ("scalar", KvRowMask::Boolean(shape, &visible)),
+            Score::RepeatBias => ("scalar", KvRowMask::Additive(shape, &bias)),
+            _ => ("keep", KvRowMask::padding(&keep)),
+        }];
         let feeds = KvRowInputs {
             rows: &q,
             masks: &masks,
@@ -308,7 +334,9 @@ pub(super) fn long_bank(
         assert_eq!(writes.pages, if local { 2 } else { pages });
         assert_eq!(result[0][0].len(), 2 * queries * 2);
         for (i, v) in result[0][0].chunks_exact(2).enumerate() {
-            let x = if local && i % queries != queries - 1 {
+            let x = if repeated {
+                f32::from(visible[i]) * (1. + 16. / n as f32)
+            } else if local && i % queries != queries - 1 {
                 1.
             } else {
                 17.
@@ -318,7 +346,7 @@ pub(super) fn long_bank(
         let stats = reader
             .binding_transfers()
             .collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(stats["mask"].host_upload_bytes, (pages * 16) as u64);
+        assert_eq!(stats["mask"].host_upload_bytes, mask_bytes as u64);
         if length_bytes == 0 {
             assert!(!stats.contains_key("lengths"));
         } else {

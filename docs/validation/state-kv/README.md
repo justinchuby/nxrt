@@ -870,7 +870,11 @@ bazel-bin/_nxrt-ep-drift-test --ignored --exact --nocapture \
 ```
 
 The engine test `replica::dispatch::lengths::metal_reads_committed_32k_bank`
-reads a real published 32K history with 18 queries and one compact mask.
+reads a published 32K history with one or 18 queries. It checks padding
+and repeated per-query masks against exact binding budgets. For two
+heads and 18 queries the repeated column costs 36 Boolean or 144 FP32
+bytes, including rows with no visible keys. These counts measure the
+engine binding before any provider packing.
 Run it with partition compilation both on and off. With compilation on,
 the full reader emitted one node. The 48-key local view retained the
 three-stage fallback. Both preserve the version and exact binding limits.
