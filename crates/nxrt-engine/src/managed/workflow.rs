@@ -44,24 +44,50 @@ pub struct WorkflowHandoff<'a> {
     target: &'a ManagedWorkflow,
     state: &'a mut ManagedWorkflowState,
     host_copy_bytes: u64,
+    migrations: BTreeMap<&'a str, nxrt_session::state::StateMigration<'a>>,
 }
 
 impl WorkflowHandoff<'_> {
-    /// Tensor payload to copy into a different Host allocation scope.
-    /// Excludes descriptors and table capacity. Opaque slots stay in place.
+    /// Logical Host payload for cross-scope tensor carries and migrated slots.
+    /// Excludes staging, descriptors, allocator overhead and store packing.
     pub fn host_copy_bytes(&self) -> u64 {
         self.host_copy_bytes
     }
 
-    /// Stage all tensor carries before changing either execution authority.
+    /// Opaque slots changing owners, including empty histories.
+    pub fn migrated_slots(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.migrations
+            .iter()
+            .map(|(&id, plan)| (id, plan.payload_bytes()))
+    }
+
+    /// Stage all tensor carries and owner changes before transferring authority.
     /// A failed allocation or copy leaves the original state usable.
-    pub fn install(self) -> Result<()> {
+    pub fn install(mut self) -> Result<()> {
         let runtime = self
             .target
             .plan
             .worker_with_carries(&self.state.runtime, SESSION)?;
-        self.state.runtime = runtime;
-        self.state.policy = self.target.graphs.policy.clone();
+        let slots = if self.migrations.is_empty() {
+            self.state.slots.clone()
+        } else {
+            let mut values = Vec::with_capacity(self.target.graphs.slots.len());
+            for id in self.target.graphs.slots.keys() {
+                let value = match self.migrations.remove(id.as_str()) {
+                    Some(plan) => plan.stage(&self.target.allocator).with_context(|| {
+                        format!("migrating slot {id:?} into the destination owner")
+                    })?,
+                    None => self.state.slots.get(id)?.clone(),
+                };
+                values.push((id.as_str(), value));
+            }
+            Arc::new(StateSlots::new(&values)?)
+        };
+        *self.state = ManagedWorkflowState {
+            policy: self.target.graphs.policy.clone(),
+            slots,
+            runtime,
+        };
         Ok(())
     }
 }
@@ -368,6 +394,25 @@ impl ManagedWorkflow {
         &'a self,
         state: &'a mut ManagedWorkflowState,
     ) -> Result<WorkflowHandoff<'a>> {
+        self.plan_transfer(state, None)
+    }
+
+    /// Like [Self::plan_handoff], but allow exact Host migration of foreign
+    /// owners. Bound the total logical copy payload before any export or
+    /// import. The caller still vouches for matching model semantics.
+    pub fn plan_migration<'a>(
+        &'a self,
+        state: &'a mut ManagedWorkflowState,
+        max_host_bytes: u64,
+    ) -> Result<WorkflowHandoff<'a>> {
+        self.plan_transfer(state, Some(max_host_bytes))
+    }
+
+    fn plan_transfer<'a>(
+        &'a self,
+        state: &'a mut ManagedWorkflowState,
+        migration_budget: Option<u64>,
+    ) -> Result<WorkflowHandoff<'a>> {
         let target = &self.graphs;
         ensure!(
             !Arc::ptr_eq(&target.policy, &state.policy),
@@ -378,7 +423,8 @@ impl ManagedWorkflow {
                 "handoff would grant branch access, use a destination that also denies branching",
             )?;
         }
-        let host_copy_bytes = self.plan.check_carries(&state.runtime, SESSION)?;
+        let mut host_copy_bytes = self.plan.check_carries(&state.runtime, SESSION)?;
+        let mut migrations = BTreeMap::new();
         let source = state.runtime.resolved_state_plan().opaque_slots();
         for group in source.groups().values() {
             for id in group.binding.slots.keys() {
@@ -396,16 +442,33 @@ impl ManagedWorkflow {
             let value = state.slots.get(id).with_context(|| {
                 format!("missing source slot {id:?}, use matching slot names for handoff")
             })?;
-            input.validate(value).with_context(|| {
-                format!(
-                    "cannot hand off slot {id:?}, check shared owners and destination contracts"
-                )
-            })?;
+            if migration_budget.is_some() {
+                if let Some(plan) = input.plan_migration(value)
+                    .with_context(|| format!("cannot migrate slot {id:?}, check the destination contract and lossless storage support"))?
+                {
+                    host_copy_bytes = host_copy_bytes.checked_add(u64::try_from(plan.payload_bytes())?)
+                        .context("migration payload exceeds u64, share owners or reduce state size")?;
+                    migrations.insert(id.as_str(), plan);
+                }
+            } else {
+                input.validate(value).with_context(|| {
+                    format!(
+                        "cannot hand off slot {id:?}, check shared owners and destination contracts"
+                    )
+                })?;
+            }
+        }
+        if let Some(limit) = migration_budget {
+            ensure!(
+                host_copy_bytes <= limit,
+                "migration requires {host_copy_bytes} Host payload bytes, budget is {limit}, share owners or raise the limit"
+            );
         }
         Ok(WorkflowHandoff {
             target: self,
             state,
             host_copy_bytes,
+            migrations,
         })
     }
 

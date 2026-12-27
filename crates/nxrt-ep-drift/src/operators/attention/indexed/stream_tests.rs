@@ -1,5 +1,5 @@
-//! Compare the private page reader with a logical FP64 reference. The
-//! physical pool is deliberately much smaller than either logical table.
+//! Compare the private page reader with a logical FP64 reference across
+//! repeated and disjoint physical pages.
 use super::*;
 use nxrt_ep_api::{DevicePtr, DevicePtrMut};
 use nxrt_ir::{DeviceId, compute_contiguous_strides};
@@ -10,12 +10,37 @@ fn metal_grouped_long_history() -> Result<()> {
     let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
     let backend = Arc::new(Backend::load(&path)?);
     for (keys, window) in [(32768, 0), (528, 37)] {
-        compare(backend.clone(), keys, window)?;
+        compare::<32, 64>(backend.clone(), keys, window, 16, 5)?;
     }
     Ok(())
 }
 
-fn compare(backend: Arc<Backend>, keys: usize, window: i32) -> Result<()> {
+#[test]
+#[ignore = "requires a built Drift Metal backend and a Metal device"]
+fn metal_single_query_long_history() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+    let backend = Arc::new(Backend::load(&path)?);
+    for (keys, window) in [(32768, 0), (8192, 0), (4112, 37)] {
+        compare::<32, 64>(backend.clone(), keys, window, 1, 5)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift Metal backend and a Metal device"]
+fn metal_single_query_disjoint_pages() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+    let backend = Arc::new(Backend::load(&path)?);
+    compare::<128, 128>(backend, 8192, 0, 1, 1024)
+}
+
+fn compare<const D: usize, const V: usize>(
+    backend: Arc<Backend>,
+    keys: usize,
+    window: i32,
+    queries: usize,
+    pages: usize,
+) -> Result<()> {
     let spec = AttentionSpec {
         q_heads: None,
         kv_heads: None,
@@ -30,9 +55,9 @@ fn compare(backend: Arc<Backend>, keys: usize, window: i32) -> Result<()> {
     };
     let columns = keys / 16;
     let mut inputs = vec![
-        vec![2, 4, 16, 32],
-        vec![2, 2, keys, 32],
-        vec![2, 2, keys, 64],
+        vec![2, 4, queries, D],
+        vec![2, 2, keys, D],
+        vec![2, 2, keys, V],
         vec![2, 1, 1, keys - 1],
         vec![],
         vec![],
@@ -42,8 +67,8 @@ fn compare(backend: Arc<Backend>, keys: usize, window: i32) -> Result<()> {
     let output = attention.outputs[0].clone();
     let (geometry, mask) = (attention.geometry, attention.mask);
     inputs.drain(4..6);
-    inputs[1] = vec![5, 16, 2, 32];
-    inputs[2] = vec![5, 16, 2, 64];
+    inputs[1] = vec![pages, 16, 2, D];
+    inputs[2] = vec![pages, 16, 2, V];
     inputs.push(vec![2, columns]);
     let plan = Plan {
         inputs,
@@ -51,7 +76,7 @@ fn compare(backend: Arc<Backend>, keys: usize, window: i32) -> Result<()> {
         geometry,
         mask,
         pages: Pages {
-            count: 5,
+            count: pages as i32,
             size: 16,
             columns: columns as i32,
             boolean_mask: true,
@@ -59,63 +84,93 @@ fn compare(backend: Arc<Backend>, keys: usize, window: i32) -> Result<()> {
         external_cache: true,
     };
     let kernel = plan.prepare(backend)?;
-    let q: Vec<f32> = (0..128 * 32)
+    let disjoint = pages == 2 * columns;
+    let q: Vec<f32> = (0..8 * queries * D)
         .map(|i| {
-            if i % 32 == 31 {
-                (i / 32 % 13) as f32 - 6.
+            if disjoint {
+                ((i * 17 % 43) as f32 - 21.) / 16.
+            } else if i % D == D - 1 {
+                (i / D % 13) as f32 - 6.
             } else {
                 0.
             }
         })
         .collect();
-    let k: Vec<f32> = (0..160 * 32)
-        .map(|i| (i / 32 % 19) as f32 / 4. - 2.)
+    let k: Vec<f32> = (0..pages * 16 * 2 * D)
+        .map(|i| {
+            if disjoint {
+                ((i * 29 % 1031) as f32 - 515.) / 512.
+            } else {
+                (i / D % 19) as f32 / 4. - 2.
+            }
+        })
         .collect();
-    let v: Vec<f32> = (0..160 * 64)
-        .map(|i| ((i / 64 * 7 + i % 64) % 29) as f32 / 16.)
+    let v: Vec<f32> = (0..pages * 16 * 2 * V)
+        .map(|i| ((i / V * 7 + i % V) % 29) as f32 / 16.)
         .collect();
-    let blocks: Vec<i32> = (0..2 * columns).map(|i| ((i * 3 + 1) % 5) as i32).collect();
+    let blocks: Vec<i32> = (0..2 * columns)
+        .map(|i| ((i * 3 + 1) % pages) as i32)
+        .collect();
     let mask: Vec<u8> = (0..2 * (keys - 1))
         .map(|i| u8::from(i % 7 != 0 && i % 17 != 1))
         .collect();
-    for lengths in [[keys, 9], [0, keys - 31]] {
+    let first = if disjoint {
+        [keys, keys - 11]
+    } else {
+        [keys, 9]
+    };
+    for lengths in [first, [0, keys - 31]] {
         let lengths64 = lengths.map(|n| n as i64);
-        let out = run(
-            &plan,
-            kernel.as_ref(),
-            &[
-                (q.as_ptr().cast(), DataType::Float32),
-                (k.as_ptr().cast(), DataType::Float32),
-                (v.as_ptr().cast(), DataType::Float32),
-                (mask.as_ptr().cast(), DataType::Bool),
-                (lengths64.as_ptr().cast(), DataType::Int64),
-                (blocks.as_ptr().cast(), DataType::Int32),
-            ],
-        )?;
-        for (row, actual) in out.chunks_exact(64).enumerate() {
-            let batch = row / 64;
-            let head = row / 16 % 4;
-            let end = (lengths[batch] + row % 16 + 1).saturating_sub(16);
+        let ports = [
+            (q.as_ptr().cast(), DataType::Float32),
+            (k.as_ptr().cast(), DataType::Float32),
+            (v.as_ptr().cast(), DataType::Float32),
+            (mask.as_ptr().cast(), DataType::Bool),
+            (lengths64.as_ptr().cast(), DataType::Int64),
+            (blocks.as_ptr().cast(), DataType::Int32),
+        ];
+        let execute = || run(&plan, kernel.as_ref(), &ports);
+        let out = execute()?;
+        if disjoint && lengths == first {
+            // Include view setup, synchronous dispatch and Host result.
+            // Compare the complete output outside each timed interval.
+            let mut samples = Vec::new();
+            for _ in 0..11 {
+                let start = std::time::Instant::now();
+                let repeated = execute()?;
+                samples.push(start.elapsed().as_nanos());
+                assert_eq!(out, repeated);
+            }
+            samples.sort_unstable();
+            println!("disjoint median_ns={}", samples[5]);
+        }
+        for (row, actual) in out.chunks_exact(V).enumerate() {
+            let batch = row / (4 * queries);
+            let head = row / queries % 4;
+            let end = (lengths[batch] + row % queries + 1).saturating_sub(queries);
             let start = if window == 0 {
                 0
             } else {
                 end.saturating_sub(window as usize)
             };
             // Collapse repeated physical rows only in the reference.
-            let mut counts = [0u32; 80];
+            let mut counts = vec![0u32; 16 * pages];
             for t in start..end.min(keys - 1) {
                 if mask[batch * (keys - 1) + t] != 0 {
                     counts[blocks[batch * columns + t / 16] as usize * 16 + t % 16] += 1;
                 }
             }
             let mut denom = 0.;
-            let mut expected = [0_f64; 64];
+            let mut expected = [0_f64; V];
             for (token, n) in counts.into_iter().enumerate().filter(|&(_, n)| n > 0) {
                 let idx = token * 2 + head / 2;
-                let dot = f64::from(q[row * 32 + 31]) * f64::from(k[idx * 32 + 31]) * 0.25;
+                let dot = (0..D)
+                    .map(|d| f64::from(q[row * D + d]) * f64::from(k[idx * D + d]))
+                    .sum::<f64>()
+                    * 0.25;
                 let w = (3. * (dot / 3.).tanh()).exp() * f64::from(n);
                 denom += w;
-                for (s, &x) in expected.iter_mut().zip(&v[idx * 64..]) {
+                for (s, &x) in expected.iter_mut().zip(&v[idx * V..]) {
                     *s += w * f64::from(x);
                 }
             }
@@ -188,31 +243,41 @@ fn metal_bias_and_unmasked_rows_skip_zero_weight_values() -> Result<()> {
         rows[2] = 0.;
         rows[h] = f32::INFINITY;
         rows[41] = f32::INFINITY;
-        rows[511] = f32::NAN;
+        rows[511 + 75] = f32::NAN;
         // Row two is entirely hidden. Row three has equal finite logits.
         rows[3 * 511..3 * 511 + 2].fill(0.);
         rows[4 * 511 + h] = 0.;
-        rows[4 * 511 + 2] = -1000.;
+        rows[4 * 511 + 75] = -1000.;
     }
-    for biased in [false, true] {
+    // Repeat the same ten rows as ten independent decode heads. The
+    // fixed bank has no lengths and must use the top-left causal origin.
+    for (queries, live, biased) in [
+        (5, true, false),
+        (5, true, true),
+        (1, true, false),
+        (1, true, true),
+        (1, false, false),
+        (1, false, true),
+    ] {
+        let heads = 10 / queries;
         let spec = AttentionSpec {
             q_heads: None,
             kv_heads: None,
-            causal: false,
+            causal: !live && !biased,
             window: -1,
             scale: None,
             softcap: 0.,
             mask_present: biased,
             has_past: false,
-            external_cache: true,
+            external_cache: live,
             present: false,
         };
         let lengths = [if biased { 512i64 } else { 2 }];
         let mut inputs = vec![
-            vec![1, 2, 5, 3],
+            vec![1, heads, queries, 3],
             vec![1, 1, 512, 3],
             vec![1, 1, 512, 5],
-            vec![1, 2, 5, 511],
+            vec![1, heads, queries, 511],
             vec![],
             vec![],
             vec![1],
@@ -225,17 +290,21 @@ fn metal_bias_and_unmasked_rows_skip_zero_weight_values() -> Result<()> {
         if biased {
             ports.push((bias.as_ptr().cast(), fp));
         }
-        ports.extend([
-            (lengths.as_ptr().cast(), DataType::Int64),
-            (table.as_ptr().cast(), DataType::Int32),
-        ]);
+        if live {
+            ports.push((lengths.as_ptr().cast(), DataType::Int64));
+        } else {
+            inputs.truncate(3 + usize::from(biased));
+        }
+        ports.push((table.as_ptr().cast(), DataType::Int32));
         let attention = spec.geometry(&inputs).unwrap();
         let (geometry, mask, output) = (
             attention.geometry,
             attention.mask,
             attention.outputs[0].clone(),
         );
-        inputs.drain(3 + usize::from(biased)..6);
+        if live {
+            inputs.drain(3 + usize::from(biased)..6);
+        }
         inputs[1].swap(1, 2);
         inputs[2].swap(1, 2);
         inputs.push(vec![1, 1]);
@@ -250,7 +319,7 @@ fn metal_bias_and_unmasked_rows_skip_zero_weight_values() -> Result<()> {
                 columns: 1,
                 boolean_mask: false,
             },
-            external_cache: true,
+            external_cache: live,
         };
         let kernel = plan.prepare(backend.clone())?;
         let out = run(&plan, kernel.as_ref(), &ports)?;
@@ -258,8 +327,10 @@ fn metal_bias_and_unmasked_rows_skip_zero_weight_values() -> Result<()> {
             let h = i / 5;
             let want = if biased {
                 [[7., f32::NAN, 0., 4., 2.], [9., f32::NAN, 0., 4., 6.]][h][i % 5]
-            } else {
+            } else if live {
                 4.
+            } else {
+                2.
             };
             assert!(
                 row.iter()

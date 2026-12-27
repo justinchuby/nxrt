@@ -9,6 +9,15 @@ pub trait KvRowStore: Send + Sync {
     /// Import a validated FP32 pair. A failed import must release all staging.
     fn import(&self, history: KvHistory, tensors: &[Tensor; 2]) -> Result<Box<dyn StoredKv>>;
 
+    /// Opt into migration only if import preserves every FP32 row exactly.
+    /// Check geometry without reserving storage. Recheck during import.
+    fn check_exact_import(&self, _history: KvHistory) -> Result<()> {
+        Err(rejected(
+            "store cannot guarantee exact KV import, share the owner or choose a lossless store"
+                .into(),
+        ))
+    }
+
     /// Accept a whole head-major block in one private append, and support
     /// every query reading the resulting version. Default stores get one row.
     fn supports_chunks(&self) -> bool {
@@ -27,6 +36,12 @@ pub trait KvRowStore: Send + Sync {
 /// Host projection is explicit even on a unified-memory device.
 pub trait StoredKv: Send + Sync {
     fn export(&self) -> Result<[Tensor; 2]>;
+    /// Opt in when export reconstructs this complete logical history
+    /// exactly. This does not require support for interior prefix cuts.
+    fn supports_exact_export(&self) -> bool {
+        false
+    }
+
     /// Pin the complete current version for synchronous access. A borrow
     /// cannot allocate a successor or expose a writer to the provider.
     fn read(&self, request: RowRead<'_>) -> Result<()>;
@@ -145,21 +160,80 @@ impl KvOwner {
         value.kv().is_ok_and(|kv| self.same_owner(&kv.owner))
     }
 
-    pub(super) fn create(&self, history: KvHistory, tensors: [Tensor; 2]) -> Result<StateValue> {
-        check_pair(history, &tensors)?;
-        let backing = match &self.0.store {
-            Some(store) => Backing::Stored {
-                value: store.import(history, &tensors)?,
-                appended: false,
-            },
-            None => {
-                let [k, v] = tensors;
-                Backing::Dense(Box::new([
-                    k.into_owned_host_contiguous()?,
-                    v.into_owned_host_contiguous()?,
-                ]))
+    pub(super) fn check_migration(&self, source: &StateValue) -> Result<()> {
+        let kv = source.kv()?;
+        if kv.history.length > self.capacity().get() {
+            return Err(rejected(format!(
+                "cannot migrate {} rows into KV capacity {}, choose a larger owner",
+                kv.history.length,
+                self.capacity()
+            )));
+        }
+        if let Backing::Stored { value, .. } = &kv.backing
+            && !value.supports_exact_export()
+        {
+            return Err(rejected("store cannot guarantee exact KV export, share the owner or restore a complete history".into()));
+        }
+        if let Some(store) = &self.0.store {
+            store.check_exact_import(kv.history)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn migrate(
+        &self,
+        source: &StateValue,
+        allocator: &crate::HostTensorAllocator,
+    ) -> Result<StateValue> {
+        // A store may have become unavailable since planning.
+        self.check_migration(source)?;
+        let kv = source.kv()?;
+        let staging;
+        let pair = match &kv.backing {
+            Backing::Dense(pair) => pair.as_ref(),
+            Backing::Stored { .. } => {
+                staging = source.export()?;
+                &staging
             }
         };
+        if let Some(store) = &self.0.store {
+            return self.import(store.as_ref(), kv.history, pair);
+        }
+        self.create(
+            kv.history,
+            [
+                allocator.copy_tensor(&pair[0])?,
+                allocator.copy_tensor(&pair[1])?,
+            ],
+        )
+    }
+
+    fn import(
+        &self,
+        store: &dyn KvRowStore,
+        history: KvHistory,
+        pair: &[Tensor; 2],
+    ) -> Result<StateValue> {
+        Ok(StateValue::from_kv(KvSnapshot {
+            owner: self.clone(),
+            history,
+            backing: Backing::Stored {
+                value: store.import(history, pair)?,
+                appended: false,
+            },
+        }))
+    }
+
+    pub(super) fn create(&self, history: KvHistory, tensors: [Tensor; 2]) -> Result<StateValue> {
+        check_pair(history, &tensors)?;
+        if let Some(store) = &self.0.store {
+            return self.import(store.as_ref(), history, &tensors);
+        }
+        let [k, v] = tensors;
+        let backing = Backing::Dense(Box::new([
+            k.into_owned_host_contiguous()?,
+            v.into_owned_host_contiguous()?,
+        ]));
         Ok(StateValue::from_kv(KvSnapshot {
             owner: self.clone(),
             history,

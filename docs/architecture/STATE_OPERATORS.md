@@ -958,6 +958,52 @@ Across scopes it copies them into the consumer's budget. The plan reports
 payload bytes only. Installation also needs space for descriptors and tables.
 Dropping the plan or failing any allocation leaves the producer in charge.
 
+#### Changing owners explicitly
+
+For independently opened programs, use the same admission rules and opt
+into lossless Host copies for foreign owners. A matching slot name still
+requires the caller to verify model semantics. No branch permission can be
+gained by changing storage.
+
+```rust,ignore
+let plan = consumer.plan_migration(&mut state, max_host_bytes)?;
+for (slot, bytes) in plan.migrated_slots() {
+    println!("{slot} changes owners ({bytes} payload bytes)");
+}
+plan.install()?;
+```
+
+```text
+producer state ──► check all contracts and total payload
+                              │
+                              ▼
+                 stage a private destination
+                   shared slot    ──► pin
+                   foreign slot   ──► exact Host import
+                   tensor carry   ──► share or copy
+                              │
+                 ┌────────────┴────────────┐
+              failure                    success
+                 ▼                         ▼
+           drop staging              publish together
+           resume producer           advance on consumer
+```
+
+The budget covers each migrating slot once plus cross-scope tensor
+carries. It is a logical payload limit. Physical pages, temporary export
+buffers, packing and allocator overhead can raise peak memory. Even empty
+histories need a new owner when crossing domains. Planning checks the full
+bundle schema, KV geometry, capacity and store capabilities without
+exporting, importing or reserving pages. A stored source must guarantee
+exact export of the pinned history. A receiving store must guarantee exact
+FP32 import. Neither guarantee requires prefix recovery. Dense KV can feed
+a store directly. Dense destination tensors use the receiving allocator.
+
+Only installation touches payloads. All replacements stay private until
+the last import succeeds. A failed transfer releases the candidates and
+leaves the producer, its turn number and existing forks intact. Ordinary
+`plan_handoff` continues to reject foreign owners.
+
 The [package test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
 moves opaque recurrent and KV slots. The [mixed test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
 keeps two KV histories, LSTM state, an accumulator, a random stream and a
@@ -3428,10 +3474,19 @@ shader input is 4,096 bytes per row. The engine binding remains byte
 addressed.
 
 On a backend with 32-lane subgroups, Drift can stream an indexed FP32
-row with live lengths, multiple queries, at least 512 logical key slots
-and key and value widths up to 128 each. One subgroup owns a query and
-head. It scans 32 keys at a time to compute the row maximum and normalizer.
-A second pass recomputes weights and reads V only for nonzero probability.
+row with at least 512 logical key slots and key and value widths up to
+128 each. With live lengths the final query aligns with the final valid
+key. A fixed bank with one query uses the ONNX top-left causal origin,
+even if many keys are present.
+
+One workgroup owns a query and head. Multi-row reads use one subgroup
+per workgroup. For a single query, up to eight subgroups share a row
+as device thread and local storage limits permit. Each visits interleaved
+32-key tiles. They rescale their partial sums to the same row maximum
+before reading any V. Empty stripes still participate in both barriers.
+The largest configuration uses 3,648 bytes of threadgroup memory regardless
+of history length. A second pass recomputes weights, reads V only for
+nonzero probability and merges the partial contexts in subgroup order.
 This trades a second K read for eliminating the two dense intermediate
 matrices. In particular, a NaN in V cannot poison a row after its weight
 has rounded to zero. Caller-supplied biases retain their declared shape.

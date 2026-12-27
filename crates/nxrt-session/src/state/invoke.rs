@@ -25,7 +25,7 @@ use rows::Rows;
 mod projection;
 use projection::{Projection, Wider};
 mod shared_input;
-pub use shared_input::{SharedStateInput, StateOwner};
+pub use shared_input::{SharedStateInput, StateMigration, StateOwner};
 mod slots;
 pub use slots::{
     BoundInvocation, PendingInvocation, PendingKvChunk, SlotBinding, SlotRecovery, SlotResults,
