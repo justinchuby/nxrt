@@ -1122,26 +1122,35 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
         ImportOptions::default(),
     )
     .unwrap();
-    let wrapped = session(m.graph, m.weights, "none")
-        .run(&[
-            ("vision_features", &image),
-            ("vision_positions", &image),
-            ("prompt_features", &prompt),
-            ("prompt_mask", &mask),
-        ])
-        .unwrap();
-    assert_eq!(wrapped.len(), out.len());
-    for (actual, expected) in wrapped.iter().zip(&out) {
+    let wrapped =
+        nxrt_engine::pipeline::frame_bank::FrameDetector::new(session(m.graph, m.weights, "none"))
+            .unwrap()
+            .detect(&[
+                ("vision_features", &image),
+                ("vision_positions", &image),
+                ("prompt_features", &prompt),
+                ("prompt_mask", &mask),
+            ])
+            .unwrap();
+    for (actual, expected) in [
+        &wrapped.mask_logits,
+        &wrapped.boxes,
+        &wrapped.class_logits,
+        &wrapped.presence_logits,
+    ]
+    .into_iter()
+    .zip(&out)
+    {
         assert_eq!(actual.shape, expected.shape);
         assert_eq!(actual.as_bytes(), expected.as_bytes());
     }
-    let logits = wrapped[0].to_vec_f32();
+    let logits = wrapped.mask_logits.to_vec_f32();
     let pixels = std::num::NonZeroUsize::new(6).unwrap();
     let selected = filter
         .select_for_prompt(
             7,
-            &wrapped[2].to_vec_f32(),
-            wrapped[3].to_vec_f32()[0],
+            &wrapped.class_logits.to_vec_f32(),
+            wrapped.presence_logits.to_vec_f32()[0],
             &logits,
             pixels,
         )
