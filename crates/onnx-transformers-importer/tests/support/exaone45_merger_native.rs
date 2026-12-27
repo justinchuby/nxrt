@@ -66,15 +66,16 @@ fn exaone45_vision_switches_segments_and_restores_processor_order() {
             add(key(&format!("mlp.{r}.bias")), &[out], vec![0.; out]);
         }
     }
+    let vision = json!({"model_type": "exaone4_5_vision", "hidden_size": 8, "out_hidden_size": 8,
+        "spatial_merge_size": 1, "in_channels": 8, "patch_size": 1, "temporal_patch_size": 1,
+        "depth": 2, "num_heads": 2, "num_key_value_heads": 1, "intermediate_size": 3,
+        "window_size": 2, "fullatt_block_indexes": [1]});
     write_mapped_checkpoint(
         root.path(),
         &weights,
         &json!({
             "model_type": "exaone4_5", "dtype": "float32",
-            "vision_config": {"model_type": "exaone4_5_vision", "hidden_size": 8, "out_hidden_size": 8,
-                "spatial_merge_size": 1, "in_channels": 8, "patch_size": 1, "temporal_patch_size": 1,
-                "depth": 2, "num_heads": 2, "num_key_value_heads": 1, "intermediate_size": 3,
-                "window_size": 2, "fullatt_block_indexes": [1]}
+            "vision_config": vision.clone()
         }),
         |key| Some(format!("model.visual.{key}")),
         &[("model.language_model.extra", &[1], &[1.])],
@@ -158,25 +159,65 @@ fn exaone45_vision_switches_segments_and_restores_processor_order() {
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
-    let output = session
-        .run(&[
-            (
-                "pixel_values",
-                &Tensor::from_f32(&[10, 8], &pixels.concat()).unwrap(),
-            ),
-            (
-                "position_yx",
-                &Tensor::from_i64(&[10, 2], &metadata.position_yx.concat()).unwrap(),
-            ),
-            ("patch_order", &tensor1(&metadata.patch_order)),
-            ("frame_ids", &tensor1(&metadata.frame_ids)),
-            ("window_ids", &tensor1(&metadata.window_ids)),
-            (
-                "merged_source_order",
-                &tensor1(&metadata.merged_source_order),
-            ),
-        ])
+    let run = |session: &mut InferenceSession| {
+        session
+            .run(&[
+                (
+                    "pixel_values",
+                    &Tensor::from_f32(&[10, 8], &pixels.concat()).unwrap(),
+                ),
+                (
+                    "position_yx",
+                    &Tensor::from_i64(&[10, 2], &metadata.position_yx.concat()).unwrap(),
+                ),
+                ("patch_order", &tensor1(&metadata.patch_order)),
+                ("frame_ids", &tensor1(&metadata.frame_ids)),
+                ("window_ids", &tensor1(&metadata.window_ids)),
+                (
+                    "merged_source_order",
+                    &tensor1(&metadata.merged_source_order),
+                ),
+            ])
+            .unwrap()
+    };
+    let output = run(&mut session);
+    let standalone = tempfile::tempdir().unwrap();
+    let mut vision = vision;
+    vision["dtype"] = json!("float32");
+    vision["architectures"] = json!(["Exaone4_5_VisionModel"]);
+    write_mapped_checkpoint(
+        standalone.path(),
+        &weights,
+        &vision,
+        |key| Some(key.to_owned()),
+        &[],
+    );
+    let bare = import_exaone45_vision_checkpoint(
+        standalone.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let weight = bare
+        .weights
+        .named_initializer("blocks.0.attn.qkv.weight")
         .unwrap();
+    assert!(
+        bare.weights
+            .external_mmap_provenance(weight.weight())
+            .is_some()
+    );
+    let mut standalone_session = InferenceSession::builder()
+        .model_graph(bare.graph, bare.weights)
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
+        .build()
+        .unwrap();
+    let bare = run(&mut standalone_session);
+    assert_eq!(bare.len(), output.len());
+    for (bare, wrapped) in bare.iter().zip(&output) {
+        assert_eq!(bare.shape, wrapped.shape);
+        assert_eq!(bare.as_bytes(), wrapped.as_bytes());
+    }
     let check = |actual: &[f32], expected: &[f32]| {
         for (a, b) in actual.iter().zip(expected) {
             assert!((a - b).abs() < 2e-5, "{a} vs {b}");
