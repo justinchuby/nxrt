@@ -15,6 +15,59 @@ fn builder(group: &SharedWeightGroup) -> SessionBuilder {
         .weight_sharing_group(group)
 }
 
+// These two fixed-size feedback graphs use no EP workspace. Enforce
+// that bound on every call, including after recovery. Tensor outputs,
+// weights and ordinary Rust allocations are outside this pool.
+fn without_workspace(group: &SharedWeightGroup) -> SessionBuilder {
+    use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, DerivedWeightMemory};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        0,
+        0,
+    )));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+    let resources = CpuMemoryResources::new(
+        DerivedWeightMemory::governed(books.as_ref(), HolderId::new(1)).unwrap(),
+        Default::default(),
+    )
+    .unwrap()
+    .with_workspace_pool(pool)
+    .unwrap();
+    let cpu = CpuExecutionProvider::initialized_with_resources(resources).unwrap();
+    SessionBuilder::new()
+        .weight_sharing_group(group)
+        .execution_provider(Arc::new(cpu))
+}
+
+#[test]
+fn feedback_workspace_bound_refuses_a_kernel_that_requires_staging() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, y] = ["x", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float16, static_shape([2, 3, 4])));
+    graph.add_input(x);
+    graph.insert_node(Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]));
+    graph.add_output(y);
+    let group = SharedWeightGroup::new("staging-control");
+    let mut session = without_workspace(&group)
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .build()
+        .unwrap();
+    let input = Tensor::from_raw(DataType::Float16, vec![2, 3, 4], &[0; 48]).unwrap();
+    let error = session.run(&[("x", &input)]).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot reserve 96 bytes"),
+        "{error}"
+    );
+}
+
 fn solver(group: &SharedWeightGroup, label: &str) -> InferenceSession {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -48,7 +101,7 @@ fn solver(group: &SharedWeightGroup, label: &str) -> InferenceSession {
     for out in [h1, y, x1] {
         g.add_output(out);
     }
-    builder(group)
+    without_workspace(group)
         .weight_sharing_profile_name(label)
         .model_graph(g, Arc::new(WeightStore::new()))
         .build()
@@ -175,6 +228,16 @@ fn sibling_profiles_share_weights_and_resume_a_branched_latent_solver() {
     assert_eq!(group.stats().active_sessions, 0);
     assert_eq!(group.stats().unique_weights, 0);
     check(&next.state, [9., -3.], [3., 3.]);
+    // Resume the checkpoint on a fresh executor and reproduce the
+    // uninterrupted trajectory, without changing the other branch.
+    reserve(&head).restore(&step.state).unwrap();
+    let mut reopened = solver(&group, "a").bind_state(&schema, &ports()).unwrap();
+    let replay = reopened
+        .run(reserve(&head), &[("adelta", &vector(2., 1.))])
+        .unwrap();
+    check(&replay.state, [9., -3.], [3., 3.]);
+    assert_eq!(replay.outputs[0].as_bytes(), next.outputs[0].as_bytes());
+    check(&fork.pin().unwrap(), [3., 0.], [0., 0.]);
 }
 
 #[test]
@@ -507,26 +570,29 @@ fn streaming_ring_wraps_and_flushes_samples_and_cursor_together() {
         ],
     )
     .unwrap();
-    let mut session = builder(&group)
-        .model_graph(g, Arc::new(WeightStore::new()))
-        .build()
-        .unwrap()
-        .bind_state(
-            &spec,
-            &[
-                GraphStateBinding {
-                    slot: "cursor",
-                    input: "cursor",
-                    output: "next",
-                },
-                GraphStateBinding {
-                    slot: "samples",
-                    input: "samples",
-                    output: "updated",
-                },
-            ],
-        )
-        .unwrap();
+    let open = || {
+        without_workspace(&group)
+            .model_graph(g.clone(), Arc::new(WeightStore::new()))
+            .build()
+            .unwrap()
+            .bind_state(
+                &spec,
+                &[
+                    GraphStateBinding {
+                        slot: "cursor",
+                        input: "cursor",
+                        output: "next",
+                    },
+                    GraphStateBinding {
+                        slot: "samples",
+                        input: "samples",
+                        output: "updated",
+                    },
+                ],
+            )
+            .unwrap()
+    };
+    let mut session = open();
     let head = spec
         .start(vec![
             ("samples", Tensor::from_f32(&[3], &[0.; 3]).unwrap()),
@@ -562,17 +628,46 @@ fn streaming_ring_wraps_and_flushes_samples_and_cursor_together() {
             [((i + 1) % 3) as i64]
         );
     }
+    // No suspended call or surviving executor. The branch writes a
+    // different sample at the wrap position while the parent flushes.
     let flushed = head.pin().unwrap();
+    let fork = flushed.fork();
+    drop(session);
+    assert_eq!(group.stats().active_sessions, 0);
+    let mut session = open();
+    let alternate = session
+        .run(
+            reserve(&fork),
+            &[("frame", &Tensor::from_f32(&[1], &[-5.]).unwrap())],
+        )
+        .unwrap();
+    let check_ring = |pin: &VersionPin<TensorState>, samples: [f32; 3], cursor: i64| {
+        assert_eq!(pin.get().get("samples").unwrap().to_vec_f32(), samples);
+        assert_eq!(pin.get().get("cursor").unwrap().to_vec_i64(), [cursor]);
+    };
+    check_ring(&alternate.state, [31., 32., -5.], 0);
+    let flush = reserve(&head);
+    assert_eq!(flush.cancellation().cancel(), WriteOutcome::Aborted);
+    assert_eq!(flush.restore(&empty), Err(StateConflict::Cancelled));
+    assert_eq!(head.version().unwrap(), *flushed.version());
+    check_ring(&head.pin().unwrap(), oracle, 2);
     reserve(&head).restore(&empty).unwrap();
+    check_ring(&head.pin().unwrap(), [0.; 3], 0);
     let step = session
         .run(
             reserve(&head),
             &[("frame", &Tensor::from_f32(&[1], &[9.]).unwrap())],
         )
         .unwrap();
-    assert_eq!(
-        step.state.get().get("samples").unwrap().to_vec_f32(),
-        [9., 0., 0.]
-    );
-    assert_eq!(flushed.get().get("samples").unwrap().to_vec_f32(), oracle);
+    check_ring(&step.state, [9., 0., 0.], 1);
+    check_ring(&fork.pin().unwrap(), [31., 32., -5.], 0);
+    check_ring(&flushed, oracle, 2);
+    reserve(&head).restore(&flushed).unwrap();
+    let resumed = session
+        .run(
+            reserve(&head),
+            &[("frame", &Tensor::from_f32(&[1], &[33.]).unwrap())],
+        )
+        .unwrap();
+    check_ring(&resumed.state, [31., 32., 33.], 0);
 }
