@@ -1,4 +1,4 @@
-//! Axis-local split-half rotary phases for a raster video sequence.
+//! Axis-local rotary phases for a raster video sequence.
 use super::*;
 use crate::models::dense::{Rotary, RotaryLayout};
 
@@ -7,6 +7,7 @@ pub(super) struct VolumeRotation {
     sin: Value,
     heads: usize,
     width: i64,
+    layout: RotaryLayout,
 }
 
 impl VolumeRotation {
@@ -17,8 +18,12 @@ impl VolumeRotation {
         scales: [f32; 3],
         heads: usize,
         width: usize,
+        layout: RotaryLayout,
     ) -> Result<Self> {
-        if !width.is_multiple_of(6)
+        if width < 6
+            || !width.is_multiple_of(2)
+            || (layout == RotaryLayout::SplitHalves && !width.is_multiple_of(6))
+            || extent.contains(&0)
             || scales
                 .iter()
                 .zip(extent)
@@ -30,21 +35,28 @@ impl VolumeRotation {
         }
         // The patch builder has bounded the complete batch of projected rows.
         let [frames, height, columns] = extent;
+        let bytes = [frames, height, columns, width, 4]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| invalid("rotary table size overflow"))?;
+        op.check_inline_budget(bytes)?;
         let tokens = frames * height * columns;
-        op.check_inline_budget(tokens * width * 4)?;
-        let half = width / 6;
+        let spatial = width / 6;
+        let halves = [width / 2 - 2 * spatial, spatial, spatial];
         let mut cos = Vec::with_capacity(tokens * width * 2);
         let mut sin = Vec::with_capacity(tokens * width * 2);
         let banks =
-            std::array::from_fn::<_, 3, _>(|i| position_bank(extent[i], half * 2, scales[i]));
+            std::array::from_fn::<_, 3, _>(|i| position_bank(extent[i], halves[i] * 2, scales[i]));
         for token in 0..tokens {
-            for (coord, bank) in [
+            for ((coord, bank), half) in [
                 token / (height * columns),
                 token / columns % height,
                 token % columns,
             ]
             .into_iter()
             .zip(&banks)
+            .zip(halves)
             {
                 let start = coord * half * 8;
                 sin.extend_from_slice(&bank[start..start + half * 4]);
@@ -57,15 +69,20 @@ impl VolumeRotation {
             sin,
             heads,
             width: width as i64,
+            layout,
         })
     }
 
     pub(super) fn apply(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
-        // Group the first halves of all axes, then the second halves. The dot
-        // product is invariant under this common permutation of queries and keys.
-        let x = op.reshape_to(&x, &[0, 0, self.heads as i64, 3, 2, self.width / 6])?;
-        let x = op.transpose(&x, &[0, 1, 2, 4, 3, 5])?;
-        let x = op.reshape_to(&x, &[0, 0, -1])?;
+        let x = if self.layout == RotaryLayout::AdjacentPairs {
+            x
+        } else {
+            // Group the first halves of all axes, then the second halves. The dot
+            // product is invariant under this common permutation of queries and keys.
+            let x = op.reshape_to(&x, &[0, 0, self.heads as i64, 3, 2, self.width / 6])?;
+            let x = op.transpose(&x, &[0, 1, 2, 4, 3, 5])?;
+            op.reshape_to(&x, &[0, 0, -1])?
+        };
         Rotary::apply_phases(
             op,
             &x,
@@ -73,7 +90,7 @@ impl VolumeRotation {
             &self.sin,
             self.heads,
             self.width,
-            RotaryLayout::SplitHalves,
+            self.layout,
         )
     }
 }

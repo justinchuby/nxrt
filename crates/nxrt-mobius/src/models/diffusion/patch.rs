@@ -40,6 +40,7 @@ pub(super) fn residual(op: &mut OpBuilder<'_>, x: &Value, gate: &Value, y: Value
 }
 
 mod rotary;
+pub mod video;
 use rotary::VolumeRotation;
 
 #[derive(Clone, Copy)]
@@ -316,6 +317,7 @@ impl PatchTransformer {
                     scales,
                     self.heads,
                     d / self.heads,
+                    crate::models::dense::RotaryLayout::SplitHalves,
                 )
             })
             .transpose()?;

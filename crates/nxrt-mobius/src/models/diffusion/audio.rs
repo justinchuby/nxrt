@@ -1,9 +1,8 @@
 //! Latent sequence denoisers with a variable number of audio frames.
-use super::{flow::FlowActivation, invalid, unsqueeze};
+use super::{attend, flow::FlowActivation, invalid, unsqueeze};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    functional::{SdpaLayout, SdpaOptions, sdpa_with_window},
     models::{
         absolute_seq2seq::sequence_positions,
         dense::{Rotary, RotaryLayout},
@@ -100,33 +99,6 @@ fn audio_rows(op: &mut OpBuilder<'_>, x: &Value, prefix: i64) -> Result<Value> {
             Input::Ints(&[1]),
         ],
         &[],
-    )
-}
-
-fn attend(
-    op: &mut OpBuilder<'_>,
-    q: &Value,
-    k: &Value,
-    v: &Value,
-    heads: usize,
-    kv: usize,
-    window: Option<[usize; 2]>,
-) -> Result<Value> {
-    sdpa_with_window(
-        op,
-        q,
-        k,
-        v,
-        SdpaOptions {
-            layout: SdpaLayout::Packed {
-                query_heads: heads as i64,
-                kv_heads: kv as i64,
-            },
-            mask: None,
-            scale: None,
-            right_aligned_causal: None,
-        },
-        window,
     )
 }
 

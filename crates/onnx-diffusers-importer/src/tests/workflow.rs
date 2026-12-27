@@ -1247,3 +1247,17 @@ fn native_packed_predictions_match_diffusers() -> Result<()> {
 }
 mod audio;
 mod patch;
+
+mod video;
+fn values(n: usize) -> Vec<f32> {
+    (0..n).map(|i| ((i % 19) as f32 - 9.) / 32.).collect()
+}
+fn weight_values(name: &str, n: usize) -> Vec<f32> {
+    let mut v = values(n);
+    if name.starts_with("transformer_blocks.1.") || name.starts_with("blocks.1.") {
+        for f in &mut v {
+            *f *= -0.75;
+        }
+    }
+    v
+}

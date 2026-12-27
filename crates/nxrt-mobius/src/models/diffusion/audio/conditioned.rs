@@ -4,9 +4,10 @@ use super::super::{
     patch::{affine, modulate, residual},
 };
 use super::*;
+use crate::functional::{SdpaLayout, SdpaOptions};
 use crate::{
     models::convnext::global_response,
-    nn::{Activation, RmsNorm, split_last},
+    nn::{Activation, split_last},
 };
 
 pub struct TextConv {
@@ -91,10 +92,7 @@ impl Stream {
         op.div(&total, &n)
     }
 }
-pub struct StreamAttention {
-    pub projection: PromptAttention,
-    pub norms: Option<[RmsNorm; 2]>,
-}
+pub use super::super::StreamAttention;
 struct Layout {
     heads: usize,
     rope: Rotary,
@@ -116,14 +114,7 @@ impl Layout {
         };
         let p = &layer.projection;
         let source = context.unwrap_or_else(|| x.clone());
-        let mut q = p.query.forward(op, x)?;
-        let mut k = p.key.forward(op, source.clone())?;
-        let v = p.value.forward(op, source)?;
-        // These norms span all heads before the split.
-        if let Some([qn, kn]) = &layer.norms {
-            q = qn.forward(op, q)?;
-            k = kn.forward(op, k)?;
-        }
+        let [q, k, v] = layer.project(op, x, source)?;
         let q = self
             .rope
             .rotate(op, &q, &self.audio.cos, &self.audio.sin, self.heads)?;

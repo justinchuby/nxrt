@@ -300,3 +300,52 @@ pub use decoder::{DecoderStage, EncoderStage, LatentDecoder, LatentEncoder};
 pub mod audio;
 pub mod patch;
 pub mod waveform;
+
+/// Project then optionally normalize across the complete packed width.
+pub struct StreamAttention {
+    pub projection: super::spatial_prompt_encoder::PromptAttention,
+    pub norms: Option<[crate::nn::RmsNorm; 2]>,
+}
+
+impl StreamAttention {
+    fn project(&self, op: &mut OpBuilder<'_>, x: Value, source: Value) -> Result<[Value; 3]> {
+        let p = &self.projection;
+        let mut q = p.query.forward(op, x)?;
+        let mut k = p.key.forward(op, source.clone())?;
+        let v = p.value.forward(op, source)?;
+        // These norms span all heads before the split.
+        if let Some([qn, kn]) = &self.norms {
+            q = qn.forward(op, q)?;
+            k = kn.forward(op, k)?;
+        }
+        Ok([q, k, v])
+    }
+}
+
+use crate::functional::{SdpaLayout, SdpaOptions, sdpa_with_window};
+fn attend(
+    op: &mut OpBuilder<'_>,
+    q: &Value,
+    k: &Value,
+    v: &Value,
+    heads: usize,
+    kv: usize,
+    window: Option<[usize; 2]>,
+) -> Result<Value> {
+    sdpa_with_window(
+        op,
+        q,
+        k,
+        v,
+        SdpaOptions {
+            layout: SdpaLayout::Packed {
+                query_heads: heads as i64,
+                kv_heads: kv as i64,
+            },
+            mask: None,
+            scale: None,
+            right_aligned_causal: None,
+        },
+        window,
+    )
+}

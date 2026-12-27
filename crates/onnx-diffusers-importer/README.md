@@ -315,3 +315,18 @@ with one for valid positions. For `use_latent_condition`, also provide
 `latent_cond` with the sample shape. Output `velocity` has the sample shape
 and zeros at padded frames. Text encoding, integration and audio decoding
 remain external.
+
+### Volumetric video prediction
+
+Select `VideoDenoiser::Wan { extent }` or `VideoDenoiser::SkyReelsV2 { extent }`.
+Use `import` with a transformer directory and batch size, then call
+`into_transformer()`. Set `extent` to the three latent dimensions
+[frames, height, width] before patching. Each dimension must contain whole
+patches. SkyReels V2 groups larger than one require whole groups of patched
+frames and attend through the end of the current group.
+
+Supply FP32 `sample` [batch, in_channels, frames, height, width],
+`encoder_hidden_states` [batch, tokens, text_dim] and `timestep` [batch].
+The output `noise_pred` uses the same grid and the configured output channels.
+This text-conditioned profile covers a single prediction. Image projections,
+FPS injection, per-token timesteps and diffusion forcing are outside it.

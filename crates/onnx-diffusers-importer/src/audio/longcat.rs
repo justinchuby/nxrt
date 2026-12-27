@@ -1,10 +1,7 @@
 //! Bind the two normalization modes of LongCat Audio DiT.
 use super::*;
 use conditioned::*;
-use nxrt_mobius::{
-    models::diffusion::{TimeEmbedding, TimeFeatures},
-    nn::RmsNorm,
-};
+use nxrt_mobius::models::diffusion::{TimeEmbedding, TimeFeatures};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -111,29 +108,13 @@ pub fn import_longcat_audio(
     let blocks = (0..c.dit_depth)
         .map(|i| {
             let n = format!("blocks.{i}");
-            let attention = |key: &str| -> Result<_> {
-                let p = format!("{n}.{key}");
-                let project = |a: &str| linear(&format!("{p}.{a}"), d, d);
-                let rms = |a: &str| -> Result<_> {
-                    Ok(RmsNorm::new(
-                        b.parameter(format!("{p}.{a}_norm.weight"), &[d])?,
-                        c.eps,
-                        b.dtype,
-                    )?)
-                };
-                Ok(StreamAttention {
-                    projection: PromptAttention {
-                        query: project("to_q")?,
-                        key: project("to_k")?,
-                        value: project("to_v")?,
-                        output: project("to_out.0")?,
-                    },
-                    norms: if c.qk_norm {
-                        Some([rms("q")?, rms("k")?])
-                    } else {
-                        None
-                    },
-                })
+            let attention = |key: &str| {
+                b.stream_attention(
+                    &format!("{n}.{key}"),
+                    d,
+                    c.eps,
+                    c.qk_norm.then_some(["q_norm", "k_norm"]),
+                )
             };
             Ok(ConditionedBlock {
                 modulation: if global {
