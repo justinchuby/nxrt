@@ -454,8 +454,14 @@ fn failure_after_dispatch_discards_the_private_bank_without_replay() -> anyhow::
     let result = bound
         .stage(slots.reserve(pin.version())?, &inputs)?
         .publish()?;
-    assert_eq!(result.outputs["old"].to_vec_f32()[0], 14.);
-    assert_eq!(result.outputs["new"].to_vec_f32()[0], 102.);
+    assert_eq!(
+        result.outputs["old"].as_tensor().unwrap().to_vec_f32()[0],
+        14.
+    );
+    assert_eq!(
+        result.outputs["new"].as_tensor().unwrap().to_vec_f32()[0],
+        102.
+    );
     assert_eq!(pool.live_page_counts()?, (5, 3));
     assert_eq!(counts.replacements(), 2);
     assert_eq!(counts.reads(), 4);

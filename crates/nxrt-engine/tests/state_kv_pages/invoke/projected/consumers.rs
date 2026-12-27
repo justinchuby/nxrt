@@ -250,8 +250,8 @@ fn check_failed_append(
             let step = attempt?;
             assert_eq!(step.state.get().get("kv")?.history()?.length, 1);
             assert_eq!(
-                step.outputs["score"].to_vec_f32(),
-                [step.outputs["logits"].to_vec_f32()[1]]
+                step.outputs["score"].as_tensor().unwrap().to_vec_f32(),
+                [step.outputs["logits"].as_tensor().unwrap().to_vec_f32()[1]]
             );
             assert_eq!(counts.calls(), (1, 0, 2));
         }

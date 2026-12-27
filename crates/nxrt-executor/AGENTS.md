@@ -6,7 +6,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Invoke the selected provider’s `optimize_graph` directly before capability checks, on its private candidate. Preserve the CUDA fallback source before optimization or weight derivation and restore it before invoking the replacement provider.
 - Provider-facing graph preparation shared by selected and mixed native execution: operator coverage facts, bounded ONNX IR function legalization, and restoration of compiled EP contexts for caller-selected providers.
 - The selected runtime's immutable graph and initializer backing. Graph-kernel preparation and rebind evidence use that exact source and its graph-owned node.
-- Omit the state scope only for a flat executor with a complete empty provider inventory. Reject undeclared mutable kernel bindings and retain logical state across shape changes.
+- Omit the state scope only for a flat executor with a complete empty inventory. Keep executor-managed containers out of provider state queries. Reject undeclared mutable kernel bindings and retain logical state across shape changes.
 - Compiled-runtime state ownership and its typed failures: logical node-state inventories, semantic addresses shared by shape plans, and the private provider artifact transaction, readiness, and captured use leases.
 - Concrete kernel compilation and exact graph-rebind evidence for the selected artifact owner. Precommit provider calls exclude rollback without transferring a held lock to the caller. Session decides placement, cache eviction, capture retirement, and workspace loans.
 - Transactional staging and failure cleanup of provider-owned or read-only Host initializer buffers.

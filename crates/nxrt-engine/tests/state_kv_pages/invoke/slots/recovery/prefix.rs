@@ -89,8 +89,8 @@ fn compare_outputs(
     reference: &nxrt_session::state::SlotResults,
 ) {
     for key in ["context", "second"] {
-        let values = actual.outputs[key].to_vec_f32();
-        let expected = reference.outputs[key].to_vec_f32();
+        let values = actual.outputs[key].as_tensor().unwrap().to_vec_f32();
+        let expected = reference.outputs[key].as_tensor().unwrap().to_vec_f32();
         assert_eq!(values.len(), expected.len());
         for (x, y) in values.into_iter().zip(expected) {
             assert!((x - y).abs() < 2e-5, "{key}: {x} vs {y}");

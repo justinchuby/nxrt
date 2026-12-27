@@ -115,7 +115,7 @@ impl Projection {
                 args.push((name, t));
             }
         }
-        let mut values = self.session.run(&args)?.into_iter();
+        let mut values = self.session.run_outputs(&args)?.into_iter();
         let mut next = || {
             values.next().ok_or_else(|| {
                 rejected("incomplete tensor projection, check provider output arity".into())
@@ -124,12 +124,20 @@ impl Projection {
         let mut result = InvocationOutputs::default();
         for port in outputs {
             if let Some(version) = port.lineage {
+                let mut field = || {
+                    next()?.into_tensor().ok_or_else(|| {
+                        rejected(format!(
+                            "projected field of state {:?} must be a tensor, check the provider output signature",
+                            port.name
+                        ))
+                    })
+                };
                 let root = version.root;
                 let source = states[&root];
                 let discarded = selected.is_some_and(|ids| !ids.contains(&port.id));
                 if let Some(binding) = source.bundle() {
                     let fields = (0..binding.spec.fields.len())
-                        .map(|_| next())
+                        .map(|_| field())
                         .collect::<Result<Vec<_>>>()?;
                     let prior = port.prior(source, |name| {
                         tensors.iter().find_map(|&(n, t)| (n == name).then_some(t))
@@ -146,7 +154,7 @@ impl Projection {
                     }
                     continue;
                 }
-                let pair = [next()?, next()?];
+                let pair = [field()?, field()?];
                 if discarded {
                     // Validate even a discarded branch, without charging the
                     // state store for a version nobody can observe.
@@ -167,7 +175,9 @@ impl Projection {
                 };
                 result.states.insert(port.name.clone(), version);
             } else {
-                result.tensors.insert(port.name.clone(), next()?);
+                let value = next()?;
+                port.check_output(&value)?;
+                result.outputs.insert(port.name.clone(), value);
             }
         }
         if values.next().is_some() {

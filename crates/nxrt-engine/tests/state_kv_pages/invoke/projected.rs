@@ -239,8 +239,8 @@ fn projected_prefix_matches_a_shorter_run_and_resumes_in_a_second_session() -> a
             let actual = consumer.run(branch.reserve(cut.version())?, &feeds)?;
             let expected = producer.run(oracle.reserve(short.state.version())?, &feeds)?;
             assert_eq!(
-                actual.outputs["global"].as_bytes(),
-                expected.outputs["global"].as_bytes()
+                actual.outputs["global"].as_tensor().unwrap().as_bytes(),
+                expected.outputs["global"].as_tensor().unwrap().as_bytes()
             );
         }
     }

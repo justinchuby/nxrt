@@ -333,7 +333,9 @@ impl Rows {
                     if !direct {
                         pending.push((id, tensor));
                     } else if let Some(index) = port {
-                        result.tensors.insert(outputs[*index].name.clone(), tensor);
+                        result
+                            .outputs
+                            .insert(outputs[*index].name.clone(), SessionOutput::Tensor(tensor));
                     }
                 }
             }
@@ -383,9 +385,9 @@ impl Rows {
         }
         for port in outputs {
             if port.lineage.is_none() {
-                result.tensors.insert(
+                result.outputs.insert(
                     port.name.clone(),
-                    computed.remove(&port.id).expect("proven tensor result"),
+                    SessionOutput::Tensor(computed.remove(&port.id).expect("proven tensor result")),
                 );
             }
         }

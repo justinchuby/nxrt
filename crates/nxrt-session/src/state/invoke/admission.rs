@@ -45,6 +45,7 @@ type PortNames<'a> = HashMap<ValueId, Option<&'a str>>;
 fn ports(
     graph: &Graph,
     ids: &[ValueId],
+    output: bool,
     schema: &state::NativeSchema,
     aliases: &PortNames<'_>,
     resolve: impl Fn(ValueId) -> Option<(NativeStateVersion, StateRequirements)>,
@@ -84,10 +85,12 @@ fn ports(
                     name: ty.name.clone(),
                     requirements,
                 }
+            } else if output && let Some(ty) = CollectionType::declared(value) {
+                InvocationType::Collection(ty)
             } else {
                 let dtype = value.tensor_dtype().ok_or_else(|| {
                     rejected(format!(
-                        "port {name:?} needs a tensor type or a supported opaque state type"
+                        "port {name:?} needs a tensor or supported opaque state type. Only outputs may also declare tensor sequences or sequences of Float32 maps keyed by String or Int64"
                     ))
                 })?;
                 InvocationType::Tensor {
@@ -212,11 +215,17 @@ impl InvocationSession {
             .enumerate()
             .map(|(i, p)| (p.name.clone(), i))
             .collect();
+        // Row stages exchange tensors only. Keep collection producers in
+        // the complete projected graph, including their state dependencies.
+        let tensor_stages = !out_ports
+            .iter()
+            .any(|p| matches!(p.kind, InvocationType::Collection(_)));
         let replacements = match &admitted {
             InvocationGraph::Paired(graph)
-                if owners.values().all(
-                    |owner| matches!(owner, StateOwner::Kv(kv) if kv.supports_replacements()),
-                ) =>
+                if tensor_stages
+                    && owners.values().all(
+                        |owner| matches!(owner, StateOwner::Kv(kv) if kv.supports_replacements()),
+                    ) =>
             {
                 graph.replacements()
             }
@@ -242,7 +251,8 @@ impl InvocationSession {
                 let rows = select(&InvocationGraph::Paired(readers))?;
                 (rows.is_some().then_some(writes), rows)
             }
-            None if admitted.source().1.kv().is_some()
+            None if tensor_stages
+                && admitted.source().1.kv().is_some()
                 && owners.values().all(|owner| match owner {
                     StateOwner::Kv(kv) => kv.supports_rows(),
                     StateOwner::Bundle(_) => true,
@@ -343,8 +353,8 @@ impl InvocationSession {
             Some((v, specs[&v.root].clone()))
         };
         Ok((
-            ports(graph, graph.inputs(), schema, aliases, resolve)?,
-            ports(graph, graph.outputs(), schema, aliases, resolve)?,
+            ports(graph, graph.inputs(), false, schema, aliases, resolve)?,
+            ports(graph, graph.outputs(), true, schema, aliases, resolve)?,
         ))
     }
 }
