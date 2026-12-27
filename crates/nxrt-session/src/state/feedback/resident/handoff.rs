@@ -28,6 +28,19 @@ pub enum ResidentTransfer {
     },
 }
 
+impl ResidentTransfer {
+    fn admit(self, limits: ResidentTransferLimits) -> Result<()> {
+        match self {
+            Self::Shared { .. } => Ok(()),
+            Self::ViaHost {
+                peak_staging_bytes,
+                bytes_per_direction,
+            } => limits.check("handoff", peak_staging_bytes, bytes_per_direction),
+            Self::Checkpoint { upload_bytes } => limits.check("checkpoint upload", 0, upload_bytes),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Payload {
     bytes: usize,
@@ -111,6 +124,48 @@ impl FeedbackSession {
 }
 
 impl ReadyResidentStep {
+    /// Inspect the cost of backing this candidate on a separate runtime.
+    /// Sharing one runtime would lose both copies on a single lost fence.
+    /// Independent runtimes can still share a physical device.
+    pub fn standby_transfer(&self, standby: &ResidentFeedbackSession) -> Result<ResidentTransfer> {
+        let payload = standby.handoff_payload(&self.state)?;
+        let transfer = HandoffInput::Device(&self.state).transfer(standby, &payload);
+        if matches!(transfer, ResidentTransfer::Shared { .. }) {
+            return Err(rejected(
+                "resident standby shares the candidate runtime and its quarantine. Use an independent runtime or a Host checkpoint".into(),
+            ));
+        }
+        Ok(transfer)
+    }
+
+    /// Publish only after a full, fenced copy exists on the standby.
+    /// A veto skips all state copies. Keep the previous recovery pin until
+    /// success in case the primary loses its fence during readback.
+    pub fn publish_with_standby(
+        self,
+        standby: &ResidentFeedbackSession,
+        limits: ResidentTransferLimits,
+        decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
+    ) -> Result<Option<(PublishedResidentStep, ResidentPin)>> {
+        let Some(ready) = self.accepted(decide)? else {
+            return Ok(None);
+        };
+        ready.ticket.ensure_active()?;
+        ready.standby_transfer(standby)?.admit(limits)?;
+        let input = HandoffInput::Device(&ready.state);
+        let mut values = Vec::with_capacity(ready.state.values.len());
+        for i in 0..ready.state.values.len() {
+            ready.ticket.ensure_active()?;
+            values.push(input.copy_slot(standby, i, limits.host_staging)?);
+        }
+        standby.stream().ensure_idle()?;
+        let backup = ResidentState {
+            layout: standby.layout.clone(),
+            values,
+        };
+        ready.publish_backed(backup).map(Some)
+    }
+
     /// Require an independent Host checkpoint for this commit. Decide first
     /// so a veto copies no state. Budget the new checkpoint independently
     /// of any previous one the caller keeps until this method succeeds.
@@ -128,15 +183,20 @@ impl ReadyResidentStep {
             return Ok(None);
         };
         Payload::admit_checkpoint(&ready.state, host_limit)?;
-        let host = Arc::new(ready.state.download_checked(host, || {
+        let host = ready.state.download_checked(host, || {
             ready.ticket.ensure_active()?;
             Ok(())
-        })?);
+        })?;
+        ready.publish_backed(host).map(Some)
+    }
+
+    fn publish_backed<T, G>(self, backup: T) -> Result<(PublishedResidentStep, VersionPin<T, G>)> {
+        let backup = Arc::new(backup);
         // Only the successful commit supplies a version. Never predict
         // an epoch or sample the latest head after releasing the ticket.
-        let step = ready.publish()?;
-        let checkpoint = step.state.verified_replica(host);
-        Ok(Some((step, checkpoint)))
+        let step = self.publish()?;
+        let checkpoint = step.state.verified_replica(backup);
+        Ok((step, checkpoint))
     }
 }
 
@@ -158,6 +218,34 @@ pub(super) enum HandoffInput<'a> {
 }
 
 impl HandoffInput<'_> {
+    fn transfer(self, target: &ResidentFeedbackSession, payload: &Payload) -> ResidentTransfer {
+        let Payload { bytes, peak } = *payload;
+        match self {
+            Self::Host(_) => ResidentTransfer::Checkpoint {
+                upload_bytes: bytes,
+            },
+            input if input.shares_with(target) => ResidentTransfer::Shared { bytes },
+            Self::Device(_) => ResidentTransfer::ViaHost {
+                bytes_per_direction: bytes,
+                peak_staging_bytes: peak,
+            },
+        }
+    }
+
+    fn copy_slot(
+        self,
+        target: &ResidentFeedbackSession,
+        i: usize,
+        host_staging: usize,
+    ) -> Result<PluginDeviceTensor> {
+        self.import(target, i, host_staging).map_err(|source| {
+            crate::SessionError::ResidentHandoff {
+                slot: target.layout.spec.0.slots[i].name.clone(),
+                source,
+            }
+        })
+    }
+
     pub(super) fn shares_with(self, target: &ResidentFeedbackSession) -> bool {
         matches!(self, Self::Device(state)
             if target.stream().shares_runtime_with(&state.layout.stream))
@@ -302,17 +390,7 @@ impl<'a> ResidentHandoff<'a> {
     }
 
     pub fn transfer(&self) -> ResidentTransfer {
-        let Payload { bytes, peak } = self.payload;
-        match self.input {
-            HandoffInput::Host(_) => ResidentTransfer::Checkpoint {
-                upload_bytes: bytes,
-            },
-            input if input.shares_with(self.target) => ResidentTransfer::Shared { bytes },
-            HandoffInput::Device(_) => ResidentTransfer::ViaHost {
-                bytes_per_direction: bytes,
-                peak_staging_bytes: peak,
-            },
-        }
+        self.input.transfer(self.target, &self.payload)
     }
 
     /// Check the entire payload before the first provider call. A competing
@@ -323,18 +401,7 @@ impl<'a> ResidentHandoff<'a> {
         limits: ResidentTransferLimits,
     ) -> Result<ResidentPrefetch<'a>> {
         head.check_replica_source(self.expected)?;
-        match self.transfer() {
-            ResidentTransfer::Shared { .. } => {}
-            ResidentTransfer::ViaHost {
-                peak_staging_bytes,
-                bytes_per_direction,
-            } => {
-                limits.check("handoff", peak_staging_bytes, bytes_per_direction)?;
-            }
-            ResidentTransfer::Checkpoint { upload_bytes } => {
-                limits.check("checkpoint upload", 0, upload_bytes)?;
-            }
-        }
+        self.transfer().admit(limits)?;
         Ok(ResidentPrefetch {
             head,
             host_staging: limits.host_staging,
@@ -377,14 +444,7 @@ impl ResidentPrefetch<'_> {
         self.head.check_replica_source(expected)?;
         let i = self.values.len();
         let target = self.route.target;
-        let tensor = self
-            .route
-            .input
-            .import(target, i, self.host_staging)
-            .map_err(|source| crate::SessionError::ResidentHandoff {
-                slot: target.layout.spec.0.slots[i].name.clone(),
-                source,
-            })?;
+        let tensor = self.route.input.copy_slot(target, i, self.host_staging)?;
         self.values.push(tensor);
         if self.values.len() < target.layout.slots.len() {
             return Ok(ControlFlow::Continue(self));
