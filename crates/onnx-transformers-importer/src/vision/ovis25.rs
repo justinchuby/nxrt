@@ -98,8 +98,34 @@ struct StandaloneVision {
     spatial_merge_size: Option<NonZeroUsize>,
     num_channels: Option<NonZeroUsize>,
     temporal_patch_size: Option<NonZeroUsize>,
+    num_hidden_layers: Option<NonZeroUsize>,
+    num_attention_heads: Option<NonZeroUsize>,
+    intermediate_size: Option<NonZeroUsize>,
+    layer_norm_eps: Option<f32>,
+    hidden_act: Option<String>,
+    layer_types: Option<Vec<String>>,
+    rope_parameters: Option<StandaloneRope>,
+    output_attentions: Option<bool>,
+    output_hidden_states: Option<bool>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandaloneRope {
+    rope_type: String,
+    rope_theta: f64,
+}
+
+fn is_standalone_vision(bytes: &[u8]) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct ModelType<'a> {
+        model_type: &'a str,
+    }
+    let model: ModelType<'_> =
+        serde_json::from_slice(bytes).context("read Ovis2.5 vision model_type")?;
+    Ok(model.model_type == "ovis2_5_vision")
 }
 
 impl StandaloneVision {
@@ -145,13 +171,7 @@ pub fn import_ovis25_patch_stem_checkpoint(
         "Ovis2.5 patch projection does not use a text context_limit; omit it"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    #[derive(Deserialize)]
-    struct ModelType<'a> {
-        model_type: &'a str,
-    }
-    let model: ModelType<'_> =
-        serde_json::from_slice(&bytes).context("read Ovis2.5 patch projection model_type")?;
-    let (source, stem, patch_shape) = if model.model_type == "ovis2_5_vision" {
+    let (source, stem, patch_shape) = if is_standalone_vision(&bytes)? {
         let cfg = StandaloneVision::parse(&bytes)?;
         let channels = cfg.num_channels.map_or(3, NonZeroUsize::get)
             .checked_mul(cfg.temporal_patch_size.map_or(1, NonZeroUsize::get))

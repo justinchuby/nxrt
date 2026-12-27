@@ -543,6 +543,66 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
             ("frame_ids", &ids),
         ])
         .unwrap();
+    let standalone = tempfile::tempdir().unwrap();
+    let bare_config = json!({
+        "model_type": "ovis2_5_vision", "architectures": ["Ovis2_5VisionModel"],
+        "dtype": "bfloat16", "hidden_size": 4, "num_hidden_layers": 2,
+        "num_attention_heads": 1, "intermediate_size": 1, "layer_norm_eps": 0.25,
+        "spatial_merge_size": 1, "rope_parameters": {"rope_type": "axial", "rope_theta": 1234.}
+    });
+    let bare_tensors = tensors
+        .iter()
+        .map(|tensor| {
+            let role = tensor
+                .name
+                .strip_prefix("visual_tokenizer.vit.vision_model.")
+                .unwrap();
+            SourceTensor {
+                name: role.strip_prefix("encoder.").unwrap_or(role).into(),
+                shape: tensor.shape.clone(),
+                dtype: tensor.dtype,
+                bytes: tensor.bytes.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+    write_checkpoint(standalone.path(), &bare_config, &bare_tensors, false);
+    let bare = import_ovis25_vision_encoder_checkpoint(
+        standalone.path(),
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let key = bare
+        .weights
+        .named_initializer("layers.0.self_attn.q_proj.weight")
+        .unwrap();
+    assert!(
+        bare.weights
+            .external_mmap_provenance(key.weight())
+            .is_some()
+    );
+    let mut native = session(bare.graph, bare.weights, "none");
+    let packed = native
+        .run(&[
+            ("hidden_states", &states),
+            ("position_yx", &pos),
+            ("frame_ids", &ids),
+        ])
+        .unwrap();
+    assert_eq!(packed[0].shape, [3, 4]);
+    let tail = Tensor::from_raw(DataType::BFloat16, vec![1, 4], &states.as_bytes()[16..]).unwrap();
+    let tail_pos = Tensor::from_i64(&[1, 2], &[0, 0]).unwrap();
+    let tail_id = Tensor::from_i64(&[1], &[0]).unwrap();
+    let separate = native
+        .run(&[
+            ("hidden_states", &tail),
+            ("position_yx", &tail_pos),
+            ("frame_ids", &tail_id),
+        ])
+        .unwrap();
+    for (packed, separate) in packed.iter().zip(separate) {
+        assert_eq!(&packed.as_bytes()[16..], separate.as_bytes());
+    }
     let factors = |f: fn(f32) -> f32| {
         Tensor::from_f32(
             &[3, 2],
