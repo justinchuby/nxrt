@@ -1,5 +1,6 @@
 use super::*;
 use crate::tensor::copy_storage_elements;
+use nxrt_ir::scan::{ScanAxis, ScanSpec};
 
 fn required_node_output(node: &Node, index: usize, op: &str) -> Result<ValueId> {
     node.outputs()
@@ -1506,18 +1507,13 @@ impl Executor {
         Ok(())
     }
 
-    // The Scan operator's body specs derive from these independent ONNX
-    // attributes/inputs; bundling them into a context struct belongs with the
-    // control-flow decomposition (Dallas #6).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn scan_body_specs(
         &self,
         node: &Node,
         state: &[Tensor],
         scan_inputs: &[Tensor],
         input_axes: &[usize],
-        num_scan_outputs: usize,
-        output_axes: &[i64],
+        output_axes: &[ScanAxis],
         resolved: &FastMap<ValueId, Vec<usize>>,
     ) -> Result<OptionalTensorSpecs> {
         let body = self
@@ -1538,7 +1534,7 @@ impl Executor {
                 ),
             });
         }
-        let expected_outputs = state.len() + num_scan_outputs;
+        let expected_outputs = state.len() + output_axes.len();
         if body.outputs().len() != expected_outputs {
             return Err(RuntimeError::ControlFlow {
                 op: "Scan".to_string(),
@@ -1638,7 +1634,7 @@ impl Executor {
                     .flatten()
                     .or_else(|| {
                         resolved.get(&node_output).and_then(|shape| {
-                            normalize_axis(axis, shape.len()).map(|axis| {
+                            axis.resolve(shape.len()).map(|axis| {
                                 let mut elem_shape = shape.clone();
                                 elem_shape.remove(axis);
                                 elem_shape
@@ -1646,13 +1642,13 @@ impl Executor {
                         })
                     });
                 if let Some(shape) = &elem_shape
-                    && normalize_axis(axis, shape.len() + 1).is_none()
+                    && axis.resolve(shape.len() + 1).is_none()
                 {
                     return Err(RuntimeError::ControlFlow {
                         op: "Scan".to_string(),
                         reason: format!(
-                            "scan_output_axes[{index}]={axis} is out of range for output rank {}",
-                            shape.len() + 1
+                            "scan_output_axes[{index}]={} is out of range for output rank {}",
+                            axis.axis(), shape.len() + 1
                         ),
                     });
                 }
@@ -1670,64 +1666,13 @@ impl Executor {
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
-        let raw_num_scan_inputs = node
-            .attr("num_scan_inputs")
-            .and_then(|a| a.as_int())
-            .ok_or_else(|| RuntimeError::ControlFlow {
-                op: "Scan".to_string(),
-                reason: "required attribute 'num_scan_inputs' is missing or not an INT".to_string(),
-            })?;
-        let num_scan_inputs = usize::try_from(raw_num_scan_inputs)
-            .ok()
-            .filter(|&count| count != 0)
-            .ok_or_else(|| RuntimeError::ControlFlow {
-                op: "Scan".to_string(),
-                reason: format!(
-                    "'num_scan_inputs' must be a positive INT, got {raw_num_scan_inputs}"
-                ),
-            })?;
-
-        let total_inputs = node.inputs().len();
-        if total_inputs < num_scan_inputs {
-            return Err(RuntimeError::ControlFlow {
-                op: "Scan".to_string(),
-                reason: format!(
-                    "node has {total_inputs} input(s) but num_scan_inputs={num_scan_inputs}"
-                ),
-            });
-        }
-        let num_state = total_inputs - num_scan_inputs;
-        if node.outputs().len() < num_state {
-            return Err(RuntimeError::ControlFlow {
-                op: "Scan".to_string(),
-                reason: format!(
-                    "declares {} output(s) but has {num_state} state variable(s)",
-                    node.outputs().len()
-                ),
-            });
-        }
-        let num_scan_outputs = node.outputs().len() - num_state;
-        let input_axes_raw = scan_list_attr(node, "scan_input_axes", num_scan_inputs, 0)?;
-        let input_directions = scan_list_attr(node, "scan_input_directions", num_scan_inputs, 0)?;
-        let output_axes = scan_list_attr(node, "scan_output_axes", num_scan_outputs, 0)?;
-        let output_directions =
-            scan_list_attr(node, "scan_output_directions", num_scan_outputs, 0)?;
-        for (name, values) in [
-            ("scan_input_directions", &input_directions),
-            ("scan_output_directions", &output_directions),
-        ] {
-            for (index, &value) in values.iter().enumerate() {
-                if !matches!(value, 0 | 1) {
-                    return Err(RuntimeError::ControlFlow {
-                        op: "Scan".to_string(),
-                        reason: format!(
-                            "{name}[{index}] must be 0 (forward) or 1 (reverse), got {value}"
-                        ),
-                    });
-                }
-            }
-        }
-
+        let spec = ScanSpec::from_node(node).map_err(|reason| RuntimeError::ControlFlow {
+            op: "Scan".to_string(),
+            reason,
+        })?;
+        let num_state = spec.carries;
+        let num_scan_inputs = spec.inputs.len();
+        let num_scan_outputs = spec.outputs.len();
         let mut state: Vec<Tensor> = Vec::with_capacity(num_state);
         for slot in node.inputs().iter().take(num_state) {
             let vid = slot.ok_or_else(|| RuntimeError::ControlFlow {
@@ -1747,16 +1692,18 @@ impl Executor {
         }
 
         let mut input_axes = Vec::with_capacity(num_scan_inputs);
-        for (index, (input, &raw_axis)) in scan_inputs.iter().zip(&input_axes_raw).enumerate() {
-            let axis = normalize_axis(raw_axis, input.shape.len()).ok_or_else(|| {
-                RuntimeError::ControlFlow {
-                    op: "Scan".to_string(),
-                    reason: format!(
-                        "scan_input_axes[{index}]={raw_axis} is out of range for input rank {}",
-                        input.shape.len()
-                    ),
-                }
-            })?;
+        for (index, (input, &raw_axis)) in scan_inputs.iter().zip(&spec.inputs).enumerate() {
+            let axis =
+                raw_axis
+                    .resolve(input.shape.len())
+                    .ok_or_else(|| RuntimeError::ControlFlow {
+                        op: "Scan".to_string(),
+                        reason: format!(
+                            "scan_input_axes[{index}]={} is out of range for input rank {}",
+                            raw_axis.axis(),
+                            input.shape.len()
+                        ),
+                    })?;
             input_axes.push(axis);
         }
         let trip_count = scan_inputs[0].shape[input_axes[0]];
@@ -1782,8 +1729,7 @@ impl Executor {
             &state,
             &scan_inputs,
             &input_axes,
-            num_scan_outputs,
-            &output_axes,
+            &spec.outputs,
             resolved,
         )?;
         let mut scan_acc: Vec<TensorStackAccumulator> = (0..num_scan_outputs)
@@ -1795,10 +1741,14 @@ impl Executor {
             for (index, ((input, &axis), &direction)) in scan_inputs
                 .iter()
                 .zip(&input_axes)
-                .zip(&input_directions)
+                .zip(&spec.inputs)
                 .enumerate()
             {
-                let source_index = if direction == 0 { 0 } else { trip_count - 1 };
+                let source_index = if direction.reversed() {
+                    trip_count - 1
+                } else {
+                    0
+                };
                 let (shape, bytes) = scan_slice(input, axis, source_index, index)?;
                 scan_slices.push(Tensor::from_raw_in(
                     self.output_host_allocator(),
@@ -1838,14 +1788,14 @@ impl Executor {
                     for (index, (((input, &axis), &direction), slice)) in scan_inputs
                         .iter()
                         .zip(&input_axes)
-                        .zip(&input_directions)
+                        .zip(&spec.inputs)
                         .zip(scan_slices.iter_mut())
                         .enumerate()
                     {
-                        let source_index = if direction == 0 {
-                            step
-                        } else {
+                        let source_index = if direction.reversed() {
                             trip_count - 1 - step
+                        } else {
+                            step
                         };
                         let (_, bytes) = scan_slice(input, axis, source_index, index)?;
                         slice.overwrite_bytes(&bytes)?;
@@ -1874,13 +1824,13 @@ impl Executor {
                 external,
             )?;
         }
-        for (s, ((acc, empty_spec), (&axis, &direction))) in scan_acc
+        for (s, ((acc, empty_spec), &axis)) in scan_acc
             .into_iter()
             .zip(empty_specs)
-            .zip(output_axes.iter().zip(&output_directions))
+            .zip(&spec.outputs)
             .enumerate()
         {
-            let (dtype, shape, bytes) = acc.finish_scan(axis, direction, empty_spec, s)?;
+            let (dtype, shape, bytes) = acc.finish_scan(axis, empty_spec, s)?;
             self.store_output_bytes(
                 required_node_output(node, num_state + s, "Scan")?,
                 dtype,
@@ -2068,8 +2018,7 @@ impl TensorStackAccumulator {
 
     pub(super) fn finish_scan(
         self,
-        axis: i64,
-        direction: i64,
+        axis: ScanAxis,
         empty_spec: Option<(DataType, Vec<usize>)>,
         output_index: usize,
     ) -> Result<(DataType, Vec<usize>, Vec<u8>)> {
@@ -2086,15 +2035,19 @@ impl TensorStackAccumulator {
                 });
             }
         };
-        let axis = normalize_axis(axis, output_rank).ok_or_else(|| RuntimeError::ControlFlow {
-            op: "Scan".to_string(),
-            reason: format!(
-                "scan_output_axes[{output_index}]={axis} is out of range for output rank \
-                 {output_rank}"
-            ),
-        })?;
+        let reverse = axis.reversed();
+        let axis = axis
+            .resolve(output_rank)
+            .ok_or_else(|| RuntimeError::ControlFlow {
+                op: "Scan".to_string(),
+                reason: format!(
+                    "scan_output_axes[{output_index}]={} is out of range for output rank \
+                 {output_rank}",
+                    axis.axis()
+                ),
+            })?;
         if let Some(dtype) = self.dtype {
-            self.materialize(dtype, axis, direction == 1)
+            self.materialize(dtype, axis, reverse)
         } else {
             let (dtype, mut shape) = empty_spec.expect("empty spec checked above");
             shape.insert(axis, 0);
