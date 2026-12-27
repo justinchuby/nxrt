@@ -16,7 +16,7 @@ use onnx_transformers_importer::{
 };
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     num::NonZeroUsize,
     path::Path,
     sync::Arc,
@@ -121,13 +121,19 @@ impl Stage {
     }
 }
 
+fn stream_token(output: &mut impl Write, token: i64) -> Result<()> {
+    writeln!(output, "{token}").context("write Voxtral token to stdout")?;
+    output.flush().context("flush Voxtral token to stdout")
+}
+
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (checkpoint, clip, text) = match args.as_slice() {
-        [checkpoint, clip] => (checkpoint, clip, false),
-        [checkpoint, clip, flag] if flag == "--text" => (checkpoint, clip, true),
+    let (checkpoint, clip, text, stream) = match args.as_slice() {
+        [checkpoint, clip] => (checkpoint, clip, false, false),
+        [checkpoint, clip, flag] if flag == "--text" => (checkpoint, clip, true, false),
+        [checkpoint, clip, flag] if flag == "--stream-tokens" => (checkpoint, clip, false, true),
         _ => anyhow::bail!(
-            "usage: voxtral_realtime CHECKPOINT_DIRECTORY (AUDIO_FILE|-) [--text]; '-' reads mono PCM16LE at the checkpoint rate"
+            "usage: voxtral_realtime CHECKPOINT_DIRECTORY (AUDIO_FILE|-) [--text|--stream-tokens]; '-' reads mono PCM16LE at the checkpoint rate"
         ),
     };
     let root = Path::new(checkpoint);
@@ -282,18 +288,50 @@ fn run() -> Result<()> {
             }
         }
         let token = i64::try_from(best.0)?;
-        generated.push(token);
+        if stream {
+            stream_token(&mut io::stdout().lock(), token)?;
+        } else {
+            generated.push(token);
+        }
         tokens.clear();
         tokens.push(token);
     }
     if let Some(tokenizer) = tokenizer {
         println!("{}", tokenizer.decode(&generated)?);
-    } else {
+    } else if !stream {
         println!("{}", serde_json::to_string(&generated)?);
     }
     Ok(())
 }
 
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_token_records_are_flushed_individually() {
+        #[derive(Default)]
+        struct RecordingWriter {
+            bytes: Vec<u8>,
+            boundaries: Vec<usize>,
+        }
+        impl Write for RecordingWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.boundaries.push(self.bytes.len());
+                Ok(())
+            }
+        }
+        let mut output = RecordingWriter::default();
+        stream_token(&mut output, 32).unwrap();
+        stream_token(&mut output, 1531).unwrap();
+        assert_eq!(output.bytes, b"32\n1531\n");
+        assert_eq!(output.boundaries, [3, 8]);
+    }
+}
 fn main() -> Result<()> {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
