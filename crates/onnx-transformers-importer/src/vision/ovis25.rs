@@ -44,7 +44,10 @@ pub use standalone::{
     import_ovis25_standalone_vision_checkpoint, import_ovis25_transformers_vision_checkpoint,
 };
 pub use text::{ImportedOvis25Text, import_ovis25_text_checkpoint};
-pub use tokenizer::import_ovis25_visual_tokenizer_checkpoint;
+pub use tokenizer::{
+    import_ovis25_transformers_visual_tokenizer_checkpoint,
+    import_ovis25_visual_tokenizer_checkpoint,
+};
 pub use vision_pipeline::{
     ImportedOvis25Vision, Ovis25VisionInputs, import_ovis25_vision_checkpoint,
 };
@@ -122,6 +125,8 @@ struct StandaloneVision {
     rope_parameters: Option<StandaloneRope>,
     output_attentions: Option<bool>,
     output_hidden_states: Option<bool>,
+    vocab_size: Option<NonZeroUsize>,
+    num_visual_indicator_tokens: Option<NonZeroUsize>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }

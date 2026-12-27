@@ -1271,6 +1271,9 @@ and language model are not part of this graph.
 `import_ovis25_transformers_vision_checkpoint` uses the same tower math
 for the published Transformers parent layout (`vision_config`), binding
 the publisher's original `visual_tokenizer.vit.vision_model.*` weights.
+`import_ovis25_transformers_visual_tokenizer_checkpoint` imports the
+matching soft-token head separately. Feed the last encoder block's
+pre-normalization rows, not the tower's post-normalized `last_hidden_state`.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from

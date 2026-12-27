@@ -11,6 +11,35 @@ struct PublishedParent {
     torch_dtype: Option<String>,
 }
 
+pub(super) fn read_published_vision(bytes: &[u8]) -> Result<(StandaloneVision, Option<DataType>)> {
+    ensure!(
+        checkpoint_identity(bytes)?.model_type == "ovis2_5",
+        "Transformers Ovis2.5 vision requires an ovis2_5 parent with vision_config"
+    );
+    let parent: PublishedParent = serde_json::from_slice(bytes)
+        .context("read the published Transformers Ovis2.5 parent vision_config")?;
+    ensure!(
+        parent
+            .architectures
+            .as_deref()
+            .is_none_or(|a| a == ["Ovis2_5ForConditionalGeneration"] || a == ["Ovis2_5Model"]),
+        "Transformers Ovis2.5 vision requires the original Ovis2_5 model or generation class, got {:?}",
+        parent.architectures
+    );
+    let mut cfg = StandaloneVision::parse(&serde_json::to_vec(&parent.vision_config)?)?;
+    if let Some(rope) = &mut cfg.rope_parameters
+        && rope.rope_type == "default"
+    {
+        // The published vision config predates the axial label.
+        rope.rope_type = "axial".into();
+    }
+    let declared = cfg.dtype()?.or(declared_dtype(
+        parent.dtype.as_deref(),
+        parent.torch_dtype.as_deref(),
+    )?);
+    Ok((cfg, declared))
+}
+
 pub struct ImportedOvis25StandaloneVision {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
@@ -102,31 +131,7 @@ fn import_vision(
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let (cfg, prefix, declared) = if parent {
-        ensure!(
-            checkpoint_identity(&bytes)?.model_type == "ovis2_5",
-            "Transformers Ovis2.5 vision requires an ovis2_5 parent with vision_config"
-        );
-        let parent: PublishedParent = serde_json::from_slice(&bytes)
-            .context("read the published Transformers Ovis2.5 parent vision_config")?;
-        ensure!(
-            parent
-                .architectures
-                .as_deref()
-                .is_none_or(|a| a == ["Ovis2_5ForConditionalGeneration"] || a == ["Ovis2_5Model"]),
-            "Transformers Ovis2.5 vision requires the original Ovis2_5 model or generation class, got {:?}",
-            parent.architectures
-        );
-        let mut cfg = StandaloneVision::parse(&serde_json::to_vec(&parent.vision_config)?)?;
-        if let Some(rope) = &mut cfg.rope_parameters
-            && rope.rope_type == "default"
-        {
-            // The published vision config predates the axial label.
-            rope.rope_type = "axial".into();
-        }
-        let declared = cfg.dtype()?.or(declared_dtype(
-            parent.dtype.as_deref(),
-            parent.torch_dtype.as_deref(),
-        )?);
+        let (cfg, declared) = read_published_vision(&bytes)?;
         (cfg, PUBLISHED_PREFIX, declared)
     } else {
         let cfg = StandaloneVision::parse(&bytes)?;
