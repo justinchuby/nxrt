@@ -1202,6 +1202,10 @@ private outputs alive until all consumers finish. Publish only on successful
 completion. The [tests](../../crates/nxrt-session/src/state/publication/tests.rs)
 model this boundary with delayed callbacks, slot reuse and an independent
 reader. They also compare 4,096 operations against a deep-copy oracle.
+Each simulated migration queues two copies from the same pin. Randomly
+ordered completions distinguish an advanced epoch from an intervening
+replica install at the same epoch. In either case the losing callback
+must leave the current backing untouched.
 
 ### Recover a lost response without running the model again
 
@@ -1329,6 +1333,15 @@ This reference path replaces full tensors. It can copy borrowed output
 storage and materialize the entire present cache. It gives no guarantee of
 bounded device scratch or page reuse. See the [Native CPU examples](../../crates/nxrt-session/src/state/feedback/tests.rs)
 for cancellation, flush, branch isolation and cross-session attention.
+
+The latent solver and three-sample ring tests run with a zero-byte CPU
+workspace pool. The same configuration rejects an FP16 Softmax needing
+96 bytes of staging. This limit applies to governed workspace only.
+Both examples tear down every session before resuming from a checkpoint.
+The solver compares its output bytes with uninterrupted execution.
+The ring retains its last samples for the caller and restores the empty
+bundle to start a new stream. Cancelling that restore leaves the samples
+and cursor intact. A fork can independently overwrite the next position.
 
 ### Share scratch between synchronous Host phases
 
