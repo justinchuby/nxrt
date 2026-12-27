@@ -221,7 +221,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     // Only the streaming shader can admit a logical score matrix larger
     // than a Drift tensor. Every actual port, including masks, passed shape().
     let attention = spec.geometry(&inputs).or_else(|| {
-        if !subgroup || !spec.external_cache {
+        if !subgroup {
             return None;
         }
         let a = spec.geometry_with_options(&inputs, false)?;

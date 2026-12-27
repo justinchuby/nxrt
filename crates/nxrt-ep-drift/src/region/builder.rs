@@ -23,6 +23,7 @@ pub(crate) struct Api {
     primitive: drift::Api,
     subgroup: bool,
     max_workgroup_bytes: u32,
+    max_workgroup_x: u32,
     tensor_ops: bool,
     needs_gles_log: bool,
 }
@@ -38,6 +39,7 @@ impl Api {
             primitive,
             subgroup,
             max_workgroup_bytes: info.max_workgroup_bytes,
+            max_workgroup_x: info.max_group_size[0].min(info.max_threads_per_group),
             tensor_ops,
             needs_gles_log: backend_name == "opengl_es",
         })
@@ -662,6 +664,10 @@ impl<'a> Builder<'a> {
             group,
             source,
         )
+    }
+
+    pub(crate) fn max_workgroup_x(&self) -> u32 {
+        self.api.max_workgroup_x
     }
 
     pub(crate) fn max_workgroup_bytes(&self) -> u32 {
@@ -2595,6 +2601,7 @@ MAIN_FUNCTION($0) {
             needs_gles_log: false,
             subgroup: false,
             max_workgroup_bytes: 0,
+            max_workgroup_x: 0,
             tensor_ops: false,
         }
     }
