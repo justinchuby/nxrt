@@ -8,6 +8,7 @@ use nxrt_ir::{TensorData, WeightRef};
 
 mod circular;
 mod denoising;
+mod frontier;
 mod native_loop;
 mod positions;
 mod readers;

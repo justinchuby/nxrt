@@ -57,7 +57,9 @@ fn canonical_slots(graph: &Graph, slots: ValueId, capacity: usize) -> bool {
                 .all(|(i, bytes)| bytes == (i as i64).to_le_bytes());
     }
     producer(graph, slots, "Range").is_ok_and(|range| {
-        range.inputs().len() == 3
+        super::standard_output(range, slots)
+            && range.attributes.is_empty()
+            && range.inputs().len() == 3
             && [0, capacity as i64, 1]
                 .into_iter()
                 .enumerate()
@@ -163,7 +165,10 @@ impl Prefix {
             }
             Self::Mask(mask) => {
                 let causal = producer(graph, mask, "LessOrEqual")?;
-                if !canonical_slots(graph, input(causal, 0)?, capacity)
+                if !super::standard_output(causal, mask)
+                    || causal.inputs().len() != 2
+                    || !causal.attributes.is_empty()
+                    || !canonical_slots(graph, input(causal, 0)?, capacity)
                     || graph.value(mask).tensor_dtype() != Some(DataType::Bool)
                     || graph
                         .value(mask)
@@ -178,6 +183,21 @@ impl Prefix {
             }
         }
     }
+}
+
+// Under the contiguous-write contract, row i of a U-row query sees
+// slots through end - U + i. The equivalence needs one position per
+// query. Broadcasting one position over many queries is different, as
+// is shifting the anchor of a pre-existing Attention window.
+fn can_use_lengths(graph: &Graph, node: &Node, positions: ValueId) -> bool {
+    graph.effective_opset(node).is_some_and(|v| v >= 24)
+        && node.attr("left_window_size").is_none()
+        && node.attr("right_window_size").is_none()
+        && matches!(
+            (node.inputs()[0].and_then(|q| graph.value(q).tensor_shape()).map(Vec::as_slice),
+             graph.value(positions).tensor_shape().map(Vec::as_slice)),
+            (Some([Dim::Static(1), _, queries, _]), Some([Dim::Static(1), tokens])) if queries == tokens
+        )
 }
 
 // A tensor graph with an explicit causal mask can also use bounded reads.
@@ -207,7 +227,8 @@ fn mask_end(graph: &mut Graph, positions: ValueId, zero: ValueId) -> ValueId {
 }
 
 /// Restrict fixed K/V reads and their score operands to the last written
-/// position. The caller supplies one sequence with contiguous absolute writes.
+/// position. The caller supplies one sequence with consecutive, increasing
+/// nonnegative absolute write positions inside the bank, in query order.
 /// Visibility holes never shorten the written prefix. Storage and observable
 /// presents retain their full capacity. Verify all readers before mutation.
 pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Result<(), String> {
@@ -225,6 +246,18 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
     if attention.is_empty() {
         return Err("logical prefix requires fixed causal Attention".into());
     }
+    // Lexical consumers have no positional edge. They still observe the
+    // original capacity of both the mask and any storage conversion.
+    let captured: std::collections::HashSet<_> = graph
+        .captured_inputs_by_node()
+        .into_values()
+        .flatten()
+        .collect();
+    let private_to = |id, readers| {
+        !graph.value(id).is_graph_output()
+            && !captured.contains(&id)
+            && graph.num_uses(id) == readers
+    };
     let mut verified = Vec::new();
     let mut shared = None;
     for id in attention {
@@ -294,11 +327,8 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
                 || !matches!(graph.value(present).tensor_shape().map(Vec::as_slice), Some([Dim::Static(1), _, Dim::Static(n), _]) if *n == capacity)
                 || graph.value(output).tensor_dtype() != Some(DataType::Float32)
                 || graph.value(output).tensor_shape() != graph.value(present).tensor_shape()
-                || cast.is_some_and(|n| {
-                    !super::standard_output(n, output)
-                        || graph.value(output).is_graph_output()
-                        || graph.num_uses(output) != 1
-                })
+                || cast
+                    .is_some_and(|n| !super::standard_output(n, output) || !private_to(output, 1))
             {
                 return Err(format!(
                     "logical prefix requires fixed BNSH K/V, exclusive casts and shared linear write positions at {id:?} input {slot}"
@@ -306,7 +336,8 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
             }
             Ok((cast.map(Node::id), present, output))
         };
-        verified.push((id, verify_read(1)?, verify_read(2)?));
+        let implicit = matches!(prefix, Prefix::Mask(_)) && can_use_lengths(graph, node, positions);
+        verified.push((id, verify_read(1)?, verify_read(2)?, implicit));
     }
     let (prefix, positions) = shared.ok_or("logical prefix has no shared control")?;
     if graph.value(positions).tensor_dtype() != Some(DataType::Int64)
@@ -317,6 +348,22 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
     {
         return Err("logical prefix requires INT64 positions shaped [1, tokens]".into());
     }
+    // A private comparison can shrink at its source. Observable values
+    // retain their original shape even if every Attention drops the mask.
+    let private = match prefix {
+        Prefix::Mask(mask) if private_to(mask, verified.len()) => {
+            let comparison = graph.value(mask).producer().expect("verified causal mask");
+            // Only the proved Range and Unsqueeze can become dead here.
+            let producers = graph
+                .node(comparison)
+                .input_values()
+                .filter(|&id| private_to(id, 1))
+                .filter_map(|id| graph.value(id).producer())
+                .collect::<Vec<_>>();
+            Some((mask, comparison, producers))
+        }
+        _ => None,
+    };
     let zero = i64_vector(graph, &[0]);
     let kv_axis = i64_vector(graph, &[2]);
     let end = match prefix {
@@ -338,9 +385,17 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
         })
     };
     let mut score_axis = None;
-    for (id, key, value) in verified {
+    let mut explicit = false;
+    for (id, key, value, implicit) in verified {
         let mut node = graph.node(id).clone();
-        if let Some(operand) = node.inputs()[3]
+        if implicit {
+            node.attributes
+                .insert("is_causal".into(), Attribute::Int(1));
+            node.set_input(3, None);
+            node.extend_inputs([None, None, Some(end)]);
+        } else if private.is_some() {
+            explicit = true;
+        } else if let Some(operand) = node.inputs()[3]
             && let Some(key_axis) = graph.value(operand).shape().len().checked_sub(1)
         {
             let axis = *score_axis.get_or_insert_with(|| i64_vector(graph, &[-1]));
@@ -361,6 +416,24 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
             graph.replace_node(cast, cast_node);
         }
         graph.replace_node(id, node);
+    }
+    if let Some((mask, comparison, producers)) = private {
+        if explicit {
+            // Older schemas and unaligned queries still need explicit
+            // scores. Limit the slot vector before comparing it to rows.
+            let slots = graph.node(comparison).inputs()[0].expect("verified slots");
+            let columns = graph.create_value(DataType::Int64, vec![active]);
+            append(graph, "Slice", &[slots, zero, end, zero], columns);
+            graph.replace_input(comparison, 0, Some(columns));
+            let mut shape = graph.value(mask).shape().to_vec();
+            shape[3] = active;
+            graph
+                .value_mut(mask)
+                .set_tensor_facts(DataType::Bool, shape);
+        } else {
+            graph.remove_node(comparison);
+            graph.remove_nodes(&producers);
+        }
     }
     Ok(())
 }
