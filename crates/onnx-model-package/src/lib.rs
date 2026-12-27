@@ -5,7 +5,7 @@ pub mod archive;
 mod graph;
 pub use graph::ArchiveGraphIndex;
 mod prepared;
-pub use prepared::{PreparedArtifact, PreparedSelection, PreparedTarget};
+pub use prepared::{PreparedArtifact, PreparedExport, PreparedSelection, PreparedTarget};
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -460,16 +460,15 @@ fn prepared_selection_checks_only_the_exact_member_before_approval() {
     assert!(error.to_string().contains("assets/plan"), "{error}");
 }
 
-#[test]
-fn repack_preserves_shared_executor_and_verifies_all_source_members() {
-    use crate::{PreparedArtifact, PreparedSelection, SelectionRequest};
+const SHARED_EXECUTOR: &str = r#"{"model_file":"source.onnx","opaque_provider_option":[42,true]}"#;
+
+fn shared_source(weights: &str, executor: &str) -> Vec<u8> {
     let mut w = PackageWriter::new(Cursor::new(Vec::new()));
     let variant =
         serde_json::json!({"variant_directory":"v", "executor_info":{"nxrt":"exec.json"}});
     let component =
         serde_json::json!({"component_name":"model","variants":{"warm":variant, "other":variant}})
             .to_string();
-    let executor = r#"{"model_file":"source.onnx","opaque_provider_option":[42,true]}"#;
     for (name, bytes) in [
         ("components/component.json", component.as_str()),
         (
@@ -478,21 +477,36 @@ fn repack_preserves_shared_executor_and_verifies_all_source_members() {
         ),
         ("v/exec.json", executor),
         ("v/source.onnx", "graph"),
-        ("weights.bin", "data"),
+        (WEIGHT, weights),
     ] {
         w = w
             .add_file(name, bytes.len() as u64, bytes.as_bytes())
             .unwrap();
     }
-    let mut bytes = w.finish().unwrap().into_inner();
+    w.finish().unwrap().into_inner()
+}
+
+#[test]
+fn repack_preserves_shared_executor_and_verifies_all_source_members() {
+    use crate::{PreparedArtifact, PreparedSelection, SelectionRequest};
+    let mut bytes = shared_source("data", SHARED_EXECUTOR);
     let mut original = open(bytes.clone()).unwrap();
     let artifact = PreparedArtifact {
         target: prepared_target(),
         file: "a/plan.bin".into(),
     };
+    fn export(artifact: &PreparedArtifact) -> crate::PreparedExport<'_, &[u8]> {
+        crate::PreparedExport {
+            component: "model",
+            variant: "warm",
+            artifact,
+            length: 4,
+            source: b"plan",
+        }
+    }
     let repack = |archive: &mut PackageArchive<Cursor<Vec<u8>>>, artifact: &PreparedArtifact| {
         archive
-            .repack_with_prepared(Cursor::new(Vec::new()), "model", "warm", artifact, b"plan")
+            .repack_with_prepared(Cursor::new(Vec::new()), [export(artifact)])
             .map(Cursor::into_inner)
     };
     for file in [
@@ -509,7 +523,7 @@ fn repack_preserves_shared_executor_and_verifies_all_source_members() {
         assert!(repack(&mut original, &invalid).is_err(), "{file}");
     }
     let not_empty = original
-        .repack_with_prepared(Cursor::new(vec![1]), "model", "warm", &artifact, b"plan")
+        .repack_with_prepared(Cursor::new(vec![1]), [export(&artifact)])
         .unwrap_err();
     assert!(not_empty.to_string().contains("empty destination"));
     let result = repack(&mut original, &artifact).unwrap();
@@ -543,7 +557,7 @@ fn repack_preserves_shared_executor_and_verifies_all_source_members() {
     );
     assert_eq!(
         updated.read("v/exec.json", 4096).unwrap(),
-        executor.as_bytes()
+        SHARED_EXECUTOR.as_bytes()
     );
     let doc: serde_json::Value =
         serde_json::from_slice(&updated.read("manifest.json", 4096).unwrap()).unwrap();
@@ -585,4 +599,163 @@ fn repack_preserves_shared_executor_and_verifies_all_source_members() {
     bytes[span.start as usize] ^= 1;
     let err = repack(&mut open(bytes).unwrap(), &artifact).unwrap_err();
     assert!(err.to_string().contains("weights.bin"), "{err}");
+}
+
+#[test]
+fn repack_streams_shared_weights_once_for_all_variants_and_targets() {
+    use crate::{PreparedArtifact, PreparedExport, PreparedSelection, SelectionRequest};
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let reader = Counted {
+        source: Cursor::new(shared_source(&"x".repeat(1 << 20), SHARED_EXECUTOR)),
+        reads: reads.clone(),
+    };
+    let mut archive = PackageArchive::open(reader, Limits::default()).unwrap();
+    let weights = archive.stored_range_unverified_full(WEIGHT).unwrap();
+    let profiles = [
+        ("warm", "small", "8", "one"),
+        ("other", "alt", "8", "two"),
+        ("warm", "large", "16", "three"),
+    ]
+    .map(|(variant, file, capacity, bytes)| {
+        let mut target = prepared_target();
+        target.capacity = capacity.into();
+        (
+            variant,
+            PreparedArtifact {
+                target,
+                file: file.into(),
+            },
+            bytes.as_bytes(),
+        )
+    });
+    let exports = || {
+        profiles
+            .iter()
+            .map(|(variant, artifact, bytes)| PreparedExport {
+                component: "model",
+                variant,
+                artifact,
+                length: bytes.len() as u64,
+                source: *bytes,
+            })
+    };
+    reads.take();
+    let result = archive
+        .repack_with_prepared(Cursor::new(Vec::new()), exports())
+        .unwrap()
+        .into_inner();
+    let copied: u64 = reads
+        .take()
+        .iter()
+        .map(|r| {
+            r.end
+                .min(weights.end)
+                .saturating_sub(r.start.max(weights.start))
+        })
+        .sum();
+    assert_eq!(copied, weights.end - weights.start);
+    assert_eq!(
+        archive
+            .repack_with_prepared(Cursor::new(Vec::new()), exports().rev())
+            .unwrap()
+            .into_inner(),
+        result
+    );
+    // Individually valid shared documents must not expand without bound.
+    let huge = SHARED_EXECUTOR.to_owned() + &" ".repeat(crate::MAX_JSON_BYTES as usize / 2);
+    let mut oversized = open(shared_source("data", &huge)).unwrap();
+    let mut sink = Cursor::new(Vec::new());
+    let error = oversized
+        .repack_with_prepared(&mut sink, exports())
+        .unwrap_err();
+    assert!(error.to_string().contains("shared JSON budget"), "{error}");
+    assert!(sink.get_ref().is_empty());
+
+    let mut updated = open(result).unwrap();
+    updated.verify_all().unwrap();
+    for (variant, artifact, bytes) in profiles {
+        let index = updated
+            .select_graph_index(None, &SelectionRequest::named(variant), 4096)
+            .unwrap();
+        let selected = index
+            .load_prepared(
+                &artifact.target,
+                16,
+                |name, limit| updated.read(name, limit),
+                |_, data| data == bytes,
+            )
+            .unwrap();
+        assert_eq!(selected, PreparedSelection::Admitted(bytes.to_vec()));
+    }
+}
+
+#[test]
+fn repack_preflights_the_whole_batch_and_checks_stream_lengths() {
+    use crate::{PreparedArtifact, PreparedExport};
+    struct Unread;
+    impl Read for Unread {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("opened a payload before validating all destinations")
+        }
+    }
+    let mut archive = open(shared_source("data", SHARED_EXECUTOR)).unwrap();
+    let first = PreparedArtifact {
+        target: prepared_target(),
+        file: "plan".into(),
+    };
+    let mut sink = Cursor::new(Vec::new());
+    assert!(
+        archive
+            .repack_with_prepared::<_, Unread>(&mut sink, [])
+            .is_err()
+    );
+    for (variant, file, length, message) in [
+        ("warm", "second", 1, "already has"),
+        ("other", "plan", 1, "colliding"),
+        ("other", "PLAN", 1, "colliding"),
+        ("other", "plan/nested", 1, "colliding"),
+        ("other", "second", 0, "nonempty"),
+    ] {
+        let second = PreparedArtifact {
+            target: prepared_target(),
+            file: file.into(),
+        };
+        let exports = [
+            PreparedExport {
+                component: "model",
+                variant: "warm",
+                artifact: &first,
+                length: 1,
+                source: Unread,
+            },
+            PreparedExport {
+                component: "model",
+                variant,
+                artifact: &second,
+                length,
+                source: Unread,
+            },
+        ];
+        let error = archive
+            .repack_with_prepared(&mut sink, exports)
+            .unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert!(sink.get_ref().is_empty());
+    }
+    for length in [3, 5] {
+        let export = PreparedExport {
+            component: "model",
+            variant: "warm",
+            artifact: &first,
+            length,
+            source: &b"plan"[..],
+        };
+        let error = archive
+            .repack_with_prepared(Cursor::new(Vec::new()), [export])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("v/plan") && error.to_string().contains("source length"),
+            "{error}"
+        );
+    }
 }

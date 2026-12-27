@@ -3,7 +3,7 @@
 use super::*;
 use anyhow::{Context, ensure};
 use onnx_model_package::{
-    PreparedArtifact, PreparedSelection, PreparedTarget, SelectionRequest,
+    PreparedArtifact, PreparedExport, PreparedSelection, PreparedTarget, SelectionRequest,
     archive::{PackageArchive, PackageWriter},
 };
 use sha2::{Digest, Sha256};
@@ -156,13 +156,16 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
     };
     PackageArchive::open(File::open(&portable)?, Default::default())?.repack_with_prepared(
         File::create_new(&warmed)?,
-        "model",
-        "portable",
-        &PreparedArtifact {
-            target: target.clone(),
-            file: "prepared/pipelines".into(),
-        },
-        &bytes,
+        [PreparedExport {
+            component: "model",
+            variant: "portable",
+            artifact: &PreparedArtifact {
+                target: target.clone(),
+                file: "prepared/pipelines".into(),
+            },
+            length: bytes.len() as u64,
+            source: File::open(files[0].path())?,
+        }],
     )?;
     let (_, _, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
         &warmed,

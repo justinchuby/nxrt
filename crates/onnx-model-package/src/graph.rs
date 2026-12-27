@@ -23,10 +23,17 @@ impl<R: Read + Seek> PackageArchive<R> {
         limit: u64,
     ) -> Result<T, PackageError> {
         let bytes = self.read(name, limit.min(MAX_JSON_BYTES))?;
-        serde_json::from_slice(&bytes).map_err(|source| PackageError::Json {
-            path: name.into(),
-            source,
-        })
+        parse_document(name, &bytes)
+    }
+
+    // A shared external executor can be inlined once per selected variant.
+    // Bound that expansion before constructing the complete output document.
+    fn inline_document(&mut self, path: &str, remaining: &mut u64) -> Result<Value, PackageError> {
+        let bytes = self.read(path, *remaining).map_err(|error| PackageError::Invalid(format!(
+            "cannot inline {path:?} with {remaining} bytes left in the shared JSON budget, check the source or reduce inline metadata: {error}"
+        )))?;
+        *remaining -= bytes.len() as u64;
+        parse_document(path, &bytes)
     }
 
     fn component_member(
@@ -79,48 +86,94 @@ impl<R: Read + Seek> PackageArchive<R> {
         })
     }
 
-    /// Publish a warmed execution artifact alongside its original portable graph.
+    /// Stream warmed artifacts and the portable source into one new archive.
     /// Supply a fresh, empty sink distinct from the immutable input. Discard the
     /// sink on error and authenticate the new distribution before release.
     /// The host owns target identity and must exclude runtime handles and state.
     ///
-    /// An exact target or member collision is an error. Only the selected
-    /// component and executor are inlined when originally external. Other
-    /// variants keep their references. All source members except the regenerated
-    /// manifest are streamed through CRC verification, including unused members.
-    pub fn repack_with_prepared<W: std::io::Write + Seek>(
+    /// Targets must be unique per variant and member names across the archive.
+    /// Validate the whole index before reading payloads. Emit new profiles in
+    /// file order and stream original members once through CRC verification.
+    /// The sum of inlined external JSON inputs and the final manifest each
+    /// have an independent [`MAX_JSON_BYTES`] limit.
+    pub fn repack_with_prepared<'a, W: std::io::Write + Seek, S: Read>(
         &mut self,
         sink: W,
-        component: &str,
-        variant: &str,
-        artifact: &PreparedArtifact,
-        payload: &[u8],
+        exports: impl IntoIterator<Item = PreparedExport<'a, S>>,
     ) -> Result<W, PackageError> {
-        artifact.target.validate()?;
-        if payload.is_empty() || artifact.file.starts_with("sha256:") {
+        let mut groups = BTreeMap::new();
+        for export in exports {
+            export.artifact.target.validate()?;
+            if export.length == 0 || export.artifact.file.starts_with("sha256:") {
+                return Err(PackageError::Invalid(format!(
+                    "prepared file {:?} requires a nonempty payload and a new variant-relative path",
+                    export.artifact.file
+                )));
+            }
+            groups
+                .entry((export.component, export.variant))
+                .or_insert_with(Vec::new)
+                .push(export);
+        }
+        if groups.is_empty() {
             return Err(PackageError::Invalid(
-                "supply a nonempty prepared payload and a new variant-relative file".into(),
+                "supply at least one prepared export to repack".into(),
             ));
         }
-        let selected = self.select_graph_index(
-            Some(component),
-            &SelectionRequest::named(variant),
-            MAX_JSON_BYTES,
-        )?;
-        if selected
-            .executor
-            .prepared_artifacts(variant)?
-            .iter()
-            .any(|item| item.target == artifact.target)
-        {
+
+        let json_error = |source| PackageError::Json {
+            path: MANIFEST_FILE.into(),
+            source,
+        };
+        let mut manifest: Value = self.document(MANIFEST_FILE, MAX_JSON_BYTES)?;
+        let mut additions = Vec::new();
+        let mut remaining = MAX_JSON_BYTES;
+        for ((component, variant), mut group) in groups {
+            let selected = self.select_graph_index(
+                Some(component),
+                &SelectionRequest::named(variant),
+                MAX_JSON_BYTES,
+            )?;
+            let existing = selected.executor.prepared_artifacts(variant)?;
+            let mut targets: std::collections::HashSet<_> =
+                existing.iter().map(|a| &a.target).collect();
+            let index = self.prepared_index(&mut manifest, &selected, component, &mut remaining)?;
+            group.sort_unstable_by_key(|e| &e.artifact.file);
+            for export in group {
+                let artifact = export.artifact;
+                if !targets.insert(&artifact.target) {
+                    return Err(PackageError::Invalid(format!(
+                        "component {component:?} variant {variant:?} already has this prepared_v1 target for {:?}, use a distinct profile or rebuild from the source package",
+                        artifact.file
+                    )));
+                }
+                let member = selected.manifest.member(&selected.base, &artifact.file)?;
+                index.push(serde_json::to_value(artifact).map_err(json_error)?);
+                additions.push((member, export.length, export.source));
+            }
+        }
+        let updated = serde_json::to_vec(&manifest).map_err(json_error)?;
+        if updated.len() as u64 > MAX_JSON_BYTES {
             return Err(PackageError::Invalid(format!(
-                "variant {variant:?} already has this prepared_v1 target, use a distinct profile or rebuild from the source package"
+                "updated manifest exceeds {MAX_JSON_BYTES} bytes, reduce the selected component's inline metadata"
             )));
         }
-        let member = selected.manifest.member(&selected.base, &artifact.file)?;
-        // Keep unknown provider fields and the order of unselected variants.
-        // Copy on write so an external/shared executor stays unchanged.
-        let mut manifest: Value = self.document(MANIFEST_FILE, MAX_JSON_BYTES)?;
+        // Inlining can push a previously external document past the parser's
+        // nesting limit. Reject an unreadable index before writing anything.
+        let _: Manifest = serde_json::from_slice(&updated).map_err(json_error)?;
+        self.write_prepared(sink, &updated, additions)
+    }
+
+    // Inline only selected documents so shared executors stay unchanged.
+    // Preserve unknown provider fields and the order of unselected variants.
+    fn prepared_index<'doc>(
+        &mut self,
+        manifest: &'doc mut Value,
+        selected: &ArchiveGraphIndex,
+        component: &str,
+        remaining: &mut u64,
+    ) -> Result<&'doc mut Vec<Value>, PackageError> {
+        let variant = selected.variant.as_str();
         let malformed = || {
             PackageError::Invalid(format!(
                 "expected JSON objects for {component:?} variant {variant:?}, check the component and executor documents"
@@ -132,7 +185,7 @@ impl<R: Read + Seek> PackageArchive<R> {
             .ok_or_else(malformed)?;
         if let Some(reference) = component_doc.as_str() {
             let path = self.component_member(&selected.manifest, reference)?;
-            *component_doc = self.document(&path, MAX_JSON_BYTES)?;
+            *component_doc = self.inline_document(&path, remaining)?;
         }
         let entries = component_doc
             .get_mut("variants")
@@ -144,31 +197,14 @@ impl<R: Read + Seek> PackageArchive<R> {
         let executor = entries.get_mut(namespace).ok_or_else(malformed)?;
         if let Some(reference) = executor.as_str() {
             let path = selected.manifest.member(&selected.base, reference)?;
-            *executor = self.document(&path, MAX_JSON_BYTES)?;
+            *executor = self.inline_document(&path, remaining)?;
         }
-        let json_error = |source| PackageError::Json {
-            path: MANIFEST_FILE.into(),
-            source,
-        };
         let index = executor
             .as_object_mut()
             .ok_or_else(malformed)?
             .entry("prepared_v1")
             .or_insert_with(|| Value::Array(Vec::new()));
-        index
-            .as_array_mut()
-            .ok_or_else(malformed)?
-            .push(serde_json::to_value(artifact).map_err(json_error)?);
-        let updated = serde_json::to_vec(&manifest).map_err(json_error)?;
-        if updated.len() as u64 > MAX_JSON_BYTES {
-            return Err(PackageError::Invalid(format!(
-                "updated manifest exceeds {MAX_JSON_BYTES} bytes, reduce the selected component's inline metadata"
-            )));
-        }
-        // Inlining can push a previously external document past the parser's
-        // nesting limit. Reject an unreadable index before writing anything.
-        let _: Manifest = serde_json::from_slice(&updated).map_err(json_error)?;
-        self.write_prepared(sink, &updated, &member, payload)
+        index.as_array_mut().ok_or_else(malformed)
     }
 }
 
@@ -204,4 +240,14 @@ impl ArchiveGraphIndex {
             approve,
         )
     }
+}
+
+fn parse_document<T: for<'de> Deserialize<'de>>(
+    name: &str,
+    bytes: &[u8],
+) -> Result<T, PackageError> {
+    serde_json::from_slice(bytes).map_err(|source| PackageError::Json {
+        path: name.into(),
+        source,
+    })
 }

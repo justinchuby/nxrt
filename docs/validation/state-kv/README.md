@@ -559,7 +559,7 @@ bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
 ```
 
 Run three processes with independent cache directories. Start cold from
-a portable graph, then repack the resulting Metal archive into a new
+a portable graph, then stream the Metal archive from its file into a new
 `.nxrtpackage`. Request a deliberately mismatched device identity and
 run the same package from source. Finally admit the exact locally produced
 bytes and stage them under the host's cache filename in a private directory.
@@ -576,7 +576,7 @@ portability require separate evidence.
 
 |Binary|SHA-256|
 |---|---|
-|Drift plugin|`5e7241668cdc3d28277201c05f5a7a0e26b26fef81f8b7c546fbd293ac18d0d6`|
+|Drift plugin|`8ec0418b2f3e63bc8b51d1d381f6b9865d675d3b1ec7c1b7dc035e28e0ae29a5`|
 |Metal bridge|`a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`|
 
 #### Embedded Metal state kernels

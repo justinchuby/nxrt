@@ -60,12 +60,11 @@ impl<W: Write + Seek> PackageWriter<W> {
 }
 
 impl<R: Read + Seek> super::PackageArchive<R> {
-    pub(crate) fn write_prepared<W: Write + Seek>(
+    pub(crate) fn write_prepared<W: Write + Seek, S: Read>(
         &mut self,
         mut sink: W,
         manifest: &[u8],
-        name: &str,
-        payload: &[u8],
+        mut additions: Vec<(String, u64, S)>,
     ) -> Result<W> {
         if sink
             .seek(io::SeekFrom::End(0))
@@ -78,20 +77,23 @@ impl<R: Read + Seek> super::PackageArchive<R> {
             ));
         }
         // Detect aliases even when the incoming ZIP has different casing.
-        let mut names = self.members.keys().map(String::as_str).collect::<Vec<_>>();
+        let mut entries = super::BTreeMap::new();
         let mut check = Names::default();
-        check.insert(name)?;
-        for key in &names {
+        for key in self.members.keys() {
             check.insert(key)?;
+            entries.insert(key.as_str(), None);
+        }
+        for (key, length, source) in &mut additions {
+            check.insert(key)?;
+            entries.insert(key.as_str(), Some((*length, source)));
         }
         drop(check);
-        names.insert(names.partition_point(|&key| key < name), name);
         let mut writer = PackageWriter::new(sink);
-        for key in names {
+        for (key, addition) in entries {
             writer = if key == crate::MANIFEST_FILE {
                 writer.add_file(key, manifest.len() as u64, manifest)?
-            } else if key == name {
-                writer.add_file(key, payload.len() as u64, payload)?
+            } else if let Some((length, source)) = addition {
+                writer.add_file(key, length, source)?
             } else {
                 let member = self.members[key];
                 let source = self

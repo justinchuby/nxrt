@@ -731,7 +731,9 @@ the original checkpoint and uses separate sessions for its two steps.
 A provider can still make its own packed copy.
 
 Applications may serialize an array of `onnx_model_package::PreparedArtifact`
-as `executor_info.nxrt.prepared_v1`. For both directory and ZIP packages,
+as `executor_info.nxrt.prepared_v1`. For a ZIP distribution, [repack all
+warmed profiles together](../genai/MODEL_PACKAGE.md#repacking-after-warmup)
+to copy the portable weights once. For both directory and ZIP packages,
 [`open_package_graph_with_artifacts`](../genai/MODEL_PACKAGE.md#44-session-loading)
 binds the source and retains the selected variant for deferred payload reads. The host independently establishes the following identities
 from the admitted graph and live target.
