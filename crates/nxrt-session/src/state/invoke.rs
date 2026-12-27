@@ -337,7 +337,7 @@ impl InvocationSession {
         .then(|| symbols.clone());
         let state::BoundKvTransitions {
             successors: expected,
-            uniform_rows,
+            row_counts,
         } = if let Some(plan) = self.kv_plan() {
             plan.bind_successors(
                 tensor,
@@ -379,7 +379,7 @@ impl InvocationSession {
                             reader_symbols.expect("reader symbols"),
                         )
                         .ok()
-                        .and_then(|b| r.rows.direct_count(b.uniform_rows));
+                        .and_then(|b| r.rows.direct_counts(b.row_counts));
                     let Some(count) = count else {
                         return r.wider.prepare()?.invoke(
                             &self.outputs,
@@ -404,7 +404,7 @@ impl InvocationSession {
                 )
             }
             Execution::Rows { rows, wider } => {
-                if let Some(count) = rows.direct_count(uniform_rows) {
+                if let Some(count) = rows.direct_counts(row_counts) {
                     rows.invoke(&self.outputs, &feeds, &values, &expected, selected, count)
                 } else {
                     let fallback = wider.as_mut().ok_or_else(|| {

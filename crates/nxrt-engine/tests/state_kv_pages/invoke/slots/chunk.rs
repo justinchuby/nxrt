@@ -117,6 +117,7 @@ fn two_writers(
     owner: &KvOwner,
     other: &KvOwner,
     chained: bool,
+    widths: Option<[usize; 2]>,
 ) -> anyhow::Result<InvocationSession> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 4,
@@ -124,8 +125,10 @@ fn two_writers(
     });
     let a = g.kv_state_input("a")?;
     let b = g.kv_state_input("b")?;
-    let n = g.symbol("n")?;
-    let m = g.symbol("m")?;
+    let [n, m] = match widths {
+        Some(widths) => widths.map(Into::into),
+        None => [g.symbol("n")?, g.symbol("m")?],
+    };
     let x = g.input(
         "x",
         DataType::Float32,
@@ -165,7 +168,7 @@ fn write_only_chunks_append_without_reading_or_exporting_a_prefix() -> anyhow::R
     let store = pool(8)?;
     let counts = StoreCounts::chunks();
     let owner = KvOwner::with_store(8.try_into()?, counts.observe(store.clone()));
-    let mut session = two_writers(&owner, &owner, false)?;
+    let mut session = two_writers(&owner, &owner, false, None)?;
     assert!(session.row_provider().is_some());
     let first = session.initial("a", [batch(&[1., 2., 3.])?, batch(&[4., 5., 6.])?])?;
     let second = session.initial("b", [batch(&[7., 8.])?, batch(&[9., 10.])?])?;
@@ -192,13 +195,56 @@ fn write_only_chunks_append_without_reading_or_exporting_a_prefix() -> anyhow::R
     assert_eq!(bv.to_vec_f32(), batch(&[9., 10., 13., 14.])?.to_vec_f32());
     drop(out);
     assert_eq!(store.live_page_counts()?, initial);
-    // Different chunk widths require an exact fallback before either write.
+    // Independent writes need no common width for whole-step publication.
     let shorter = batch(&[15.])?;
     let out = session.invoke(&[("x", &x), ("y", &shorter)], &inputs)?;
     assert_eq!(out.state("a_out")?.history()?.length, 5);
     assert_eq!(out.state("b_out")?.history()?.length, 3);
-    assert!(session.has_tensor_projection());
-    assert_eq!(counts.calls().2, 2);
+    assert!(!session.has_tensor_projection());
+    assert_eq!(counts.calls(), (2, 2, 4));
+    Ok(())
+}
+
+#[test]
+fn negotiate_chunk_support_per_store_before_any_private_write() -> anyhow::Result<()> {
+    for fixed in [false, true] {
+        let multi = StoreCounts::chunks();
+        let single = Arc::new(StoreCounts::default());
+        let a = KvOwner::with_store(8.try_into()?, multi.observe(pool(8)?));
+        let b = KvOwner::with_store(8.try_into()?, single.observe(pool(8)?));
+        let s = two_writers(&a, &b, false, fixed.then_some([2, 1]))?;
+        assert!(s.row_provider().is_some());
+        let mut bound = s.bind_slots(&PAIR)?;
+        let head = StateSlots::start(&[
+            ("first", bound.session().empty("a")?),
+            ("second", bound.session().empty("b")?),
+        ])?;
+        let base = head.version()?;
+        let x = batch(&[1., 2.])?;
+        let y = batch(&[3.])?;
+        let feeds = [("x", &x), ("y", &y)];
+        // Independent widths do not authorize a common interior cut.
+        assert!(bound.stage_kv_chunk(head.reserve(&base)?, &feeds).is_err());
+        assert_eq!(head.version()?, base);
+        let out = bound.run(head.reserve(&base)?, &feeds)?;
+        assert_eq!(out.state.get().get("first")?.history()?.length, 2);
+        assert_eq!(out.state.get().get("second")?.history()?.length, 1);
+        assert_eq!(multi.calls(), (1, 0, 1));
+        assert_eq!(single.calls(), (1, 0, 1));
+        assert!(!bound.session().has_tensor_projection());
+        if fixed {
+            let unsupported = two_writers(&a, &b, false, Some([1, 2]))?;
+            assert!(unsupported.row_provider().is_none());
+            assert!(unsupported.has_tensor_projection());
+        } else {
+            let out = bound.run(head.reserve(out.state.version())?, &[("x", &y), ("y", &x)])?;
+            assert_eq!(out.state.get().get("first")?.history()?.length, 3);
+            assert_eq!(out.state.get().get("second")?.history()?.length, 3);
+            assert!(bound.session().has_tensor_projection());
+            assert_eq!(multi.calls(), (2, 1, 1));
+            assert_eq!(single.calls(), (2, 1, 1));
+        }
+    }
     Ok(())
 }
 
@@ -222,7 +268,7 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
         .insert("other".into(), reader);
     let mut sessions = executors(&dense)?;
     sessions.insert("other".into(), reader_session(paged.clone())?);
-    sessions.insert("populate".into(), two_writers(&dense, &paged, false)?);
+    sessions.insert("populate".into(), two_writers(&dense, &paged, false, None)?);
     let seed = batch(&[10.])?;
     let seed = sessions["populate"].initial("b", [seed.clone(), seed])?;
     let mut p = ManagedComponents::bind(spec.view(), sessions)?;
@@ -275,7 +321,7 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
 #[test]
 fn chained_successor_is_not_a_single_append() -> anyhow::Result<()> {
     let owner = KvOwner::dense(16.try_into()?);
-    let mut bound = two_writers(&owner, &owner, true)?.bind_slots(&PAIR)?;
+    let mut bound = two_writers(&owner, &owner, true, None)?.bind_slots(&PAIR)?;
     let head = StateSlots::start(&[
         ("first", bound.session().empty("a")?),
         ("second", bound.session().empty("b")?),

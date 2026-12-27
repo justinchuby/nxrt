@@ -8,9 +8,17 @@ use std::{num::NonZeroUsize, sync::Arc};
 #[derive(Debug, Default)]
 pub struct BoundKvTransitions {
     pub successors: HashMap<ValueId, KvHistory>,
-    /// One batch lane and the same positive row count for every update
-    /// and query, independent of the ranks of their source operands.
-    pub uniform_rows: Option<NonZeroUsize>,
+    /// Absent when one version needs incompatible row counts or batch lanes.
+    pub row_counts: Option<KvRowCounts>,
+}
+
+/// A direct row program appends and reads a single number of rows per
+/// observed version. The common case needs no per-version allocation.
+#[derive(Debug)]
+pub enum KvRowCounts {
+    Uniform(NonZeroUsize),
+    /// Keys are source anchors, including the K port for tensor pairs.
+    ByVersion(HashMap<ValueId, NonZeroUsize>),
 }
 
 /// Validated logical operations and their binding requirements.
@@ -600,7 +608,7 @@ impl KvPlan {
         symbols: HashMap<crate::SymbolId, usize>,
     ) -> Result<BoundKvTransitions, String> {
         let mut outputs = HashMap::new();
-        let uniform_rows = self.check(
+        let row_counts = self.check(
             inputs,
             histories,
             fields,
@@ -612,7 +620,7 @@ impl KvPlan {
         )?;
         Ok(BoundKvTransitions {
             successors: outputs,
-            uniform_rows,
+            row_counts,
         })
     }
 
@@ -624,7 +632,7 @@ impl KvPlan {
         boundary: Boundary,
         mut symbols: HashMap<crate::SymbolId, usize>,
         mut successor: impl FnMut(ValueId, KvHistory),
-    ) -> Result<Option<NonZeroUsize>, String> {
+    ) -> Result<Option<KvRowCounts>, String> {
         let bound = !matches!(boundary, Boundary::Static);
         let mut common = None;
         let mut uniform = true;
@@ -1055,7 +1063,32 @@ impl KvPlan {
                 }
             }
         }
-        Ok(common.filter(|_| uniform).and_then(NonZeroUsize::new))
+        if uniform {
+            return Ok(common.and_then(NonZeroUsize::new).map(KvRowCounts::Uniform));
+        }
+        // Only invocation dispatch consumes this proof. Resolve heterogeneous
+        // widths from already checked operands before any store is touched.
+        if !matches!(boundary, Boundary::Invocation) {
+            return Ok(None);
+        }
+        let mut counts = HashMap::new();
+        for &op in self.operations() {
+            let (observed, operand) = match op {
+                KvOp::Update { next, step, .. } => (next, step[0]),
+                KvOp::Attention { state, query, .. } => (state, query),
+                KvOp::Import { .. } | KvOp::Read { .. } => continue,
+            };
+            let [Some(1), _, Some(n), _] = facts[&operand] else {
+                return Ok(None);
+            };
+            let Some(n) = NonZeroUsize::new(n) else {
+                return Ok(None);
+            };
+            if *counts.entry(self.source(observed).anchor()).or_insert(n) != n {
+                return Ok(None);
+            }
+        }
+        Ok(Some(KvRowCounts::ByVersion(counts)))
     }
 }
 
