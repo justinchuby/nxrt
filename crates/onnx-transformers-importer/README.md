@@ -1292,7 +1292,13 @@ bicubic resize, then repeats and groups the positions in processor order.
 vision block, preserving separate Q, K and V tensors. Pass positioned
 `hidden_states`, Float32 half-head `rotary_cos` and `rotary_sin`, and
 Int64 `frame_ids` identifying attention segments for that layer.
-`import_ovis25_vision_encoder_checkpoint` composes all original blocks
+`import_ovis25_vision_encoder_checkpoint` also accepts the pinned standalone
+full-attention vision profile. The standalone path rounds attention scores
+and probabilities to the source dtype and uses the original root-level
+`layers.*` tensors. Window attention and optional diagnostic outputs are
+not admitted by this path.
+
+The encoder composes all original blocks
 for the released full-attention profile. Supply positioned patch rows
 and coordinates and frame IDs from `prepare_inputs`. The graph returns
 post-normalized `last_hidden_state` and the pre-normalization

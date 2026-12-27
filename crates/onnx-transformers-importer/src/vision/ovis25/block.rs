@@ -58,7 +58,11 @@ pub fn import_ovis25_vision_block_checkpoint(
 }
 
 pub(super) fn block_keys(layer: usize) -> [String; ROLES.len()] {
-    ROLES.map(|role| format!("{PREFIX}{layer}.{role}"))
+    keys(&format!("{PREFIX}{layer}."))
+}
+
+pub(super) fn keys(namespace: &str) -> [String; ROLES.len()] {
+    ROLES.map(|role| format!("{namespace}{role}"))
 }
 
 pub(super) fn depth(v: &Vision) -> Result<usize> {
@@ -82,10 +86,6 @@ pub(super) fn bind_block(
         .num_attention_heads
         .context("missing Ovis2.5 vit_config.num_attention_heads; restore original axial geometry")?
         .get();
-    ensure!(
-        width.is_multiple_of(heads) && (width / heads).is_multiple_of(4),
-        "Ovis2.5 hidden_size {width} and num_attention_heads {heads} must give a head width divisible by four"
-    );
     let mlp = v
         .intermediate_size
         .context("missing Ovis2.5 vit_config.intermediate_size; restore original MLP geometry")?
@@ -94,44 +94,88 @@ pub(super) fn bind_block(
         "missing Ovis2.5 vit_config.layer_norm_eps; restore original normalization geometry",
     )?;
     let namespace = format!("{PREFIX}{layer}.");
-    let mut roles =
-        Roles::in_namespace(source, &namespace, "self_attn.q_proj.weight", cfg.dtype()?)?;
-    let dtype = roles.dtype;
-    let norm = |roles: &mut Roles<'_>, name| -> Result<_> {
-        Ok(LayerNorm::new(
-            roles.take_parameter(&format!("{name}.weight"), &[width])?,
-            Some(roles.take_parameter(&format!("{name}.bias"), &[width])?),
-            eps,
-            DataType::Float32,
-        )?)
-    };
-    let linear = |roles: &mut Roles<'_>, name, input, output| -> Result<_> {
-        Ok(Linear::new(
-            roles.take_parameter(&format!("{name}.weight"), &[output, input])?,
-            Some(roles.take_parameter(&format!("{name}.bias"), &[output])?),
-            DataType::Float32,
-        )?)
-    };
-    let block = AffineFrameBlock {
-        attention_norm: norm(&mut roles, "layer_norm1")?,
-        qkv: FrameQkv::Separate(Box::new([
-            linear(&mut roles, "self_attn.q_proj", width, width)?,
-            linear(&mut roles, "self_attn.k_proj", width, width)?,
-            linear(&mut roles, "self_attn.v_proj", width, width)?,
-        ])),
-        attention_out: linear(&mut roles, "self_attn.out_proj", width, width)?,
-        ffn_norm: norm(&mut roles, "layer_norm2")?,
-        ffn_in: linear(&mut roles, "mlp.fc1", width, mlp)?,
-        ffn_out: linear(&mut roles, "mlp.fc2", mlp, width)?,
-        activation: Activation::GeluTanh,
-        attention_precision: PackedAttentionPrecision::Float32,
+    BlockGeometry {
+        width,
         heads,
-        dtype,
-    };
-    ensure!(
-        roles.source.is_empty(),
-        "unexpected Ovis2.5 block tensor {:?} under {namespace}; restore original checkpoint tensors",
-        roles.source.keys().next()
-    );
-    Ok(block)
+        mlp,
+        eps,
+    }
+    .bind(
+        source,
+        &namespace,
+        cfg.dtype()?,
+        PackedAttentionPrecision::Float32,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BlockGeometry {
+    pub width: usize,
+    pub heads: usize,
+    pub mlp: usize,
+    pub eps: f32,
+}
+
+impl BlockGeometry {
+    pub(super) fn bind(
+        self,
+        source: &AdmittedSafeTensors,
+        namespace: &str,
+        declared: Option<DataType>,
+        attention_precision: PackedAttentionPrecision,
+    ) -> Result<AffineFrameBlock> {
+        let Self {
+            width,
+            heads,
+            mlp,
+            eps,
+        } = self;
+        ensure!(
+            heads > 0
+                && width >= heads
+                && width.is_multiple_of(heads)
+                && (width / heads).is_multiple_of(4),
+            "Ovis2.5 hidden_size {width} and num_attention_heads {heads} must give a positive head width divisible by four"
+        );
+        let mut roles =
+            Roles::in_namespace(source, namespace, "self_attn.q_proj.weight", declared)?;
+        let dtype = roles.dtype;
+        let norm = |roles: &mut Roles<'_>, name| -> Result<_> {
+            Ok(LayerNorm::new(
+                roles.take_parameter(&format!("{name}.weight"), &[width])?,
+                Some(roles.take_parameter(&format!("{name}.bias"), &[width])?),
+                eps,
+                DataType::Float32,
+            )?)
+        };
+        let linear = |roles: &mut Roles<'_>, name, input, output| -> Result<_> {
+            Ok(Linear::new(
+                roles.take_parameter(&format!("{name}.weight"), &[output, input])?,
+                Some(roles.take_parameter(&format!("{name}.bias"), &[output])?),
+                DataType::Float32,
+            )?)
+        };
+        let block = AffineFrameBlock {
+            attention_norm: norm(&mut roles, "layer_norm1")?,
+            qkv: FrameQkv::Separate(Box::new([
+                linear(&mut roles, "self_attn.q_proj", width, width)?,
+                linear(&mut roles, "self_attn.k_proj", width, width)?,
+                linear(&mut roles, "self_attn.v_proj", width, width)?,
+            ])),
+            attention_out: linear(&mut roles, "self_attn.out_proj", width, width)?,
+            ffn_norm: norm(&mut roles, "layer_norm2")?,
+            ffn_in: linear(&mut roles, "mlp.fc1", width, mlp)?,
+            ffn_out: linear(&mut roles, "mlp.fc2", mlp, width)?,
+            activation: Activation::GeluTanh,
+            attention_precision,
+            heads,
+            dtype,
+        };
+        ensure!(
+            roles.source.is_empty(),
+            "unexpected Ovis2.5 block tensor {:?} under {namespace}; restore original checkpoint tensors",
+            roles.source.keys().next()
+        );
+        Ok(block)
+    }
 }

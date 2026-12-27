@@ -18,6 +18,8 @@ pub struct AffineFrameEncoder {
     pub blocks: Vec<AffineFrameBlock>,
     pub post_norm: LayerNorm,
     pub theta: f64,
+    /// Match sources that store generated rotary factors in activation dtype.
+    pub round_rotary_factors: bool,
 }
 
 impl AffineFrameEncoder {
@@ -68,7 +70,11 @@ impl AffineFrameEncoder {
         frames: &Value,
     ) -> Result<(Value, Value)> {
         let (_, dtype, head) = self.geometry()?;
-        let (cos, sin) = axial_factors(op, positions, head, self.theta)?;
+        let (mut cos, mut sin) = axial_factors(op, positions, head, self.theta)?;
+        if self.round_rotary_factors {
+            cos = super::round_source(op, cos, dtype)?;
+            sin = super::round_source(op, sin, dtype)?;
+        }
         let cos = unsqueeze(op, &cos, &[0])?;
         let sin = unsqueeze(op, &sin, &[0])?;
         let keep = same_segment(op, frames)?;

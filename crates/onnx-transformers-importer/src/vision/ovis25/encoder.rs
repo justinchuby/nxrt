@@ -1,6 +1,8 @@
 use super::*;
 use nxrt_mobius::{
-    models::grid_rotary_vision::{GridRotaryLayout, frame_encoder::AffineFrameEncoder},
+    models::grid_rotary_vision::{
+        GridRotaryLayout, frame_encoder::AffineFrameEncoder, segmented::PackedAttentionPrecision,
+    },
     nn::LayerNorm,
 };
 
@@ -69,7 +71,7 @@ pub(super) fn prepare_inputs(
     })
 }
 
-/// Import the published full-attention Ovis2.5 encoder from positioned patches.
+/// Import a parent or standalone full-attention Ovis2.5 encoder from positioned patches.
 /// Returns both post-normalized features and the final pre-norm tokenizer rows.
 pub fn import_ovis25_vision_encoder_checkpoint(
     directory: &Path,
@@ -80,7 +82,16 @@ pub fn import_ovis25_vision_encoder_checkpoint(
         options.context_limit.is_none(),
         "Ovis2.5 vision encoder does not use a text context_limit; omit it"
     );
-    let cfg = Parent::read(directory)?;
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    if is_standalone_vision(&bytes)? {
+        return import_standalone_encoder(
+            directory,
+            &StandaloneVision::parse(&bytes)?,
+            admission,
+            options,
+        );
+    }
+    let cfg = Parent::parse(&bytes)?;
     let depth = checked_depth(&cfg, options)?;
     let names = (0..depth).flat_map(block::block_keys).collect::<Vec<_>>();
     let keys = POST_KEYS
@@ -103,6 +114,114 @@ pub fn import_ovis25_vision_encoder_checkpoint(
         weights,
         dtype,
         layout,
+    })
+}
+
+fn import_standalone_encoder(
+    directory: &Path,
+    cfg: &StandaloneVision,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedOvis25VisionEncoder> {
+    let depth = cfg.num_hidden_layers.map_or(27, NonZeroUsize::get);
+    ensure!(
+        depth <= 512 && depth <= options.graph_limits.max_nodes,
+        "standalone Ovis2.5 vision depth {depth} exceeds the import limit"
+    );
+    ensure!(
+        cfg.layer_types
+            .as_ref()
+            .is_none_or(|layers| layers.len() == depth
+                && layers.iter().all(|layer| layer == "full_attention"))
+            && cfg
+                .hidden_act
+                .as_deref()
+                .is_none_or(|activation| activation == "gelu_pytorch_tanh")
+            && cfg.output_attentions != Some(true)
+            && cfg.output_hidden_states != Some(true),
+        "standalone Ovis2.5 vision encoder requires full attention, gelu_pytorch_tanh, and no optional output traces"
+    );
+    let theta = cfg
+        .rope_parameters
+        .as_ref()
+        .map_or(10_000., |rope| rope.rope_theta);
+    ensure!(
+        theta.is_finite()
+            && theta > 0.
+            && cfg
+                .rope_parameters
+                .as_ref()
+                .is_none_or(|rope| rope.rope_type == "axial"),
+        "standalone Ovis2.5 vision encoder requires axial RoPE with finite positive rope_theta"
+    );
+    let geometry = block::BlockGeometry {
+        width: cfg.hidden_size.map_or(1152, NonZeroUsize::get),
+        heads: cfg.num_attention_heads.map_or(16, NonZeroUsize::get),
+        mlp: cfg.intermediate_size.map_or(4304, NonZeroUsize::get),
+        eps: cfg.layer_norm_eps.unwrap_or(1e-6),
+    };
+    let namespaces = (0..depth)
+        .map(|i| format!("layers.{i}."))
+        .collect::<Vec<_>>();
+    let names = namespaces
+        .iter()
+        .flat_map(|ns| block::keys(ns))
+        .collect::<Vec<_>>();
+    let keys = ["post_layernorm.weight", "post_layernorm.bias"]
+        .into_iter()
+        .chain(names.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    let source = open_component_weights(directory, "layers.", &keys, admission.clone())?;
+    ensure!(
+        source
+            .tensors()
+            .filter(|(key, _)| key.starts_with("layers."))
+            .count()
+            == depth * block::ROLE_COUNT,
+        "standalone Ovis2.5 layer tensors do not match depth {depth}; restore the original tensor roles"
+    );
+    let mut roles = Roles::in_namespace(&source, "post_layernorm.", "weight", cfg.dtype()?)?;
+    let dtype = roles.dtype;
+    let post_norm = LayerNorm::new(
+        roles.take_parameter("weight", &[geometry.width])?,
+        Some(roles.take_parameter("bias", &[geometry.width])?),
+        geometry.eps,
+        DataType::Float32,
+    )?;
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected standalone Ovis2.5 post-normalization tensor; restore the original affine parameters"
+    );
+    let blocks = namespaces
+        .iter()
+        .map(|ns| geometry.bind(&source, ns, Some(dtype), PackedAttentionPrecision::Source))
+        .collect::<Result<_>>()?;
+    let model = AffineFrameEncoder {
+        blocks,
+        post_norm,
+        theta,
+        round_rotary_factors: true,
+    };
+    let graph = model
+        .build(options.graph_limits)
+        .context("build the standalone Ovis2.5 packed vision encoder")?;
+    let (graph, weights) = bind_graph(
+        "ovis25_standalone_vision_encoder",
+        graph,
+        &source,
+        admission,
+    )?;
+    Ok(ImportedOvis25VisionEncoder {
+        graph,
+        weights,
+        dtype,
+        layout: GridRotaryLayout {
+            patch_width: geometry.width,
+            hidden_width: geometry.width,
+            output_width: geometry.width,
+            heads: geometry.heads,
+            spatial_merge: cfg.spatial_merge_size.map_or(2, NonZeroUsize::get),
+        },
     })
 }
 
@@ -174,6 +293,7 @@ pub(super) fn bind_encoder(
         blocks,
         post_norm,
         theta: 10_000.,
+        round_rotary_factors: false,
     };
     let layout = GridRotaryLayout {
         patch_width: hidden,
