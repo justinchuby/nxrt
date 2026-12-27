@@ -372,3 +372,81 @@ mod sampling;
 
 #[path = "layers/receipts.rs"]
 mod receipts;
+
+#[test]
+fn cancellation_after_twenty_layers_keeps_all_thirty_two_at_one_cut() -> anyhow::Result<()> {
+    const LAYERS: usize = 32;
+    let pool = PagedKvStore::new(PagedKvCache::new_with_tensor_config(
+        PageTensorConfig {
+            num_layers: LAYERS,
+            num_kv_heads: 1,
+            head_dim: 2,
+            page_size: 4,
+            dtype: KvDType::F32,
+        },
+        3, // Shared seed, retry and uninterrupted reference. No room for a leaked tail.
+    ))?;
+    let stack = pool.bind_layers(
+        (0..LAYERS)
+            .map(|_| super::versions::program())
+            .collect::<anyhow::Result<_>>()?,
+    )?;
+    let head = stack.start(0u32)?;
+    let advance = |step: &mut PagedLayerStep<'_>, base: &u32, &x: &f32| {
+        for layer in 0..LAYERS {
+            read(step, layer, &[x, layer as f32])?;
+        }
+        Ok((*base + 1, ()))
+    };
+    let seed = stack
+        .stage(head.reserve(&head.version()?)?, &[1.], advance)?
+        .publish_prefix(NonZeroUsize::MIN)?;
+    let original = seed.get().export()?;
+    let ticket = head.reserve(seed.version())?;
+    let cancel = ticket.cancellation();
+    let mut replacement = None;
+    let mut observer = None;
+    let result = stack.stage(ticket, &[()], |step, _, _| -> anyhow::Result<(u32, ())> {
+        for layer in 0..20 {
+            read(step, layer, &[-99., -99.])?;
+        }
+        // Pin a branch during the partial write. Cancellation on another
+        // thread may admit a replacement before this callback unwinds.
+        let pin = head.pin()?;
+        assert_eq!(pin.version(), seed.version());
+        assert_eq!(pin.get().rows(), 1);
+        assert_eq!(*pin.get().carry(), 1);
+        observer = Some(pin.fork());
+        let outcome = std::thread::scope(|scope| scope.spawn(|| cancel.cancel()).join().unwrap());
+        assert_eq!(outcome, WriteOutcome::Aborted);
+        replacement = Some(head.reserve(seed.version())?);
+        read(step, 20, &[-99., -99.])?;
+        anyhow::bail!("cancelled writer reached layer 21")
+    });
+    let error = result
+        .err()
+        .expect("the cancelled candidate cannot publish");
+    assert_eq!(
+        error.downcast_ref::<StateConflict>(),
+        Some(&StateConflict::Cancelled)
+    );
+    assert_eq!(pool.live_page_counts()?, (1, 0));
+    let branch = observer.unwrap();
+    assert_eq!(branch.pin()?.get().export()?, original);
+    let retry = replacement.unwrap();
+    let after = retry.cancellation();
+    let accepted = stack
+        .stage(retry, &[2.], advance)?
+        .publish_prefix(NonZeroUsize::MIN)?;
+    assert_eq!(
+        after.cancel(),
+        WriteOutcome::Published(accepted.version().clone())
+    );
+    let reference = stack
+        .stage(branch.reserve(&branch.version()?)?, &[2.], advance)?
+        .publish_prefix(NonZeroUsize::MIN)?;
+    assert_eq!(accepted.get().export()?, reference.get().export()?);
+    assert_eq!(*accepted.get().carry(), 2);
+    assert_eq!(seed.get().export()?, original);
+    Ok(())
+}
