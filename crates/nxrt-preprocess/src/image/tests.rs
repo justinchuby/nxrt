@@ -1237,7 +1237,26 @@ fn adjusted_pixel_area_resize_matches_pinned_processor_geometry() {
             expected,
         );
     }
+
     assert!(pixel_area_dimensions(8000, 32, 200704, 2408448, 32).is_err());
+}
+
+#[test]
+fn float_bilinear_antialias_matches_torchvision_rgb() {
+    use crate::image::transform::resize_rgb;
+    let source =
+        RgbImage::from_raw(5, 7, (0..5 * 7 * 3).map(|i| (i * 31 + 17) as u8).collect()).unwrap();
+    let actual = resize_rgb(&source, 4, 3, Interpolation::BilinearFloatAntialias).unwrap();
+    assert_eq!(
+        actual.into_raw(),
+        [
+            123, 72, 103, 108, 139, 132, 164, 131, 92, 111, 114, 131, 136, 130, 161, 119, 89, 114,
+            123, 145, 134, 168, 116, 87, 123, 86, 117, 140, 171, 156, 99, 130, 116, 124, 155, 145
+        ],
+    );
+    let source = RgbImage::from_raw(2, 1, vec![0, 1, 254, 1, 2, 255]).unwrap();
+    let actual = resize_rgb(&source, 1, 1, Interpolation::BilinearFloatAntialias).unwrap();
+    assert_eq!(actual.into_raw(), [0, 2, 254]);
 }
 
 #[test]

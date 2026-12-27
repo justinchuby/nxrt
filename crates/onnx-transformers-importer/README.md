@@ -1294,7 +1294,8 @@ For the published image processor's resize geometry, use the
 `min_pixels` and `max_pixels` from `processor_config.json` and
 `size_multiple` equal to `patch_size * merge_size`. It expands a short
 axis below one merge block and caps extreme aspect ratios before applying
-the pixel budget. This mode specifies geometry only.
+the pixel budget. Set `interpolation: bilinear_float_antialias` for the
+published processor's antialiased RGB resize with one final uint8 rounding.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from
