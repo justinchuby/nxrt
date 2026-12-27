@@ -586,6 +586,54 @@ portability require separate evidence.
 |Drift plugin|`8ec0418b2f3e63bc8b51d1d381f6b9865d675d3b1ec7c1b7dc035e28e0ae29a5`|
 |Metal bridge|`a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`|
 
+##### Independent producers and receivers
+
+Use the same test binary and setup above on each host. Supply each host's
+own trusted plugin and bridge. Run the producer first. The export needs
+a new path on the private test volume. Transfer the package separately
+from the two trusted digests printed by the test. A digest obtained
+alongside an untrusted download cannot authorize executable code.
+
+```sh
+probe=bazel-bin/_nxrt-engine-test-state_kv_pages
+case_name=replica::dispatch::probe::prepared::metal_pipeline_distribution
+NXRT_TEST_METAL_EXPORT="$PWD/target/a.nxrtpackage" \
+  "$probe" --ignored --exact "$case_name" --test-threads=1 --nocapture
+
+# On a receiver expected to hit, use the package and pipeline digests from A.
+NXRT_TEST_METAL_IMPORT="$PWD/target/a.nxrtpackage" \
+NXRT_TEST_METAL_PACKAGE_SHA256="$package_a" NXRT_TEST_METAL_EXPECT="$pipeline_a" \
+  "$probe" --ignored --exact "$case_name" --test-threads=1 --nocapture
+
+# On a different target B, verify source fallback and add its warmed profile.
+# Omit the export variable to test only the miss.
+NXRT_TEST_METAL_IMPORT="$PWD/target/a.nxrtpackage" \
+NXRT_TEST_METAL_PACKAGE_SHA256="$package_a" NXRT_TEST_METAL_EXPECT=miss \
+NXRT_TEST_METAL_EXPORT="$PWD/target/ab.nxrtpackage" \
+  "$probe" --ignored --exact "$case_name" --test-threads=1 --nocapture
+```
+
+Repeat the hit command on both receivers with `ab.nxrtpackage`, its **new**
+package digest, and each receiver's expected pipeline digest. The probe
+checks a bounded private copy and the exact locally generated graph before
+dispatch. It uses a separate cold control for counters and the local Metal
+cache name, including the device registry ID. It never imports the sender's
+cache name. A changed plugin, bridge or device identity must miss. A denied
+matched payload fails the test. The control is test setup, so these runs
+do not measure application startup latency.
+
+On the M5 Ultra above, a second plugin built with
+`--@rules_rust//rust/settings:per_crate_rustc_flag=crates/nxrt-ep-drift/src/lib.rs@-Copt-level=1`
+had SHA-256 `00d0bfe3294bfd2740d43e5c11d5fa954b52b4a428f72caec6ac2011ef5f3230`.
+It missed the first profile and executed the source with four cold misses.
+After extending the package, each plugin loaded one archive with four hits
+and zero misses. Both builds produced identical pipeline bytes. Using a
+path derived from the payload digest and checking equality during repack
+retained two targets with one 68,288-byte member. The ZIP went from
+150,607 bytes with separate paths to 80,845 bytes with a shared path.
+This verifies selection across builds on one machine. Repeat on separate
+hosts before claiming cross-machine compatibility.
+
 #### Embedded Metal state kernels
 
 The [MLX build](../../../crates/nxrt-ep-mlx/build_metal.rs) embeds
