@@ -1289,6 +1289,13 @@ together with the tied Qwen3 decoder. Feed `inputs_embeds` and positions
 to the decoder and carry its declared KV state into continuation; use
 empty image and video features for ordinary text steps.
 
+For the published image processor's resize geometry, use the
+`nxrt-preprocess` image transform `mode: pixel_area_adjust_aspect`, with
+`min_pixels` and `max_pixels` from `processor_config.json` and
+`size_multiple` equal to `patch_size * merge_size`. It expands a short
+axis below one merge block and caps extreme aspect ratios before applying
+the pixel budget. This mode specifies geometry only.
+
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from
 `prepare_inputs` alongside checkpoint-dtype `patch_hidden_states`. It uses

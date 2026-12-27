@@ -200,6 +200,7 @@ pub(super) enum DynamicResize {
         min_pixels: usize,
         max_pixels: usize,
         size_multiple: usize,
+        adjust_aspect: bool,
     },
     PatchBudget {
         patch_size: usize,
@@ -833,7 +834,7 @@ fn typed_program_from_metadata(
                     }
                     "pad" | "longest_edge_pad" => ResizeMode::LongestEdgePad,
                     "longest_edge_pad_ceil" => ResizeMode::LongestEdgePadCeil,
-                    "pixel_area" => {
+                    "pixel_area" | "pixel_area_adjust_aspect" => {
                         let min_pixels = transform
                             .min_pixels
                             .context("pixel_area resize requires min_pixels metadata")?;
@@ -856,6 +857,7 @@ fn typed_program_from_metadata(
                             min_pixels,
                             max_pixels,
                             size_multiple,
+                            adjust_aspect: mode_name == "pixel_area_adjust_aspect",
                         });
                         ResizeMode::PixelArea
                     }
@@ -882,7 +884,7 @@ fn typed_program_from_metadata(
                         ResizeMode::PatchBudget
                     }
                     other => anyhow::bail!(
-                        "unsupported image resize transform mode '{other}'; expected stretch, crop, pad, pixel_area, or aspect_ratio_patch_budget"
+                        "unsupported image resize transform mode '{other}'; expected stretch, crop, pad, pixel_area, pixel_area_adjust_aspect, or aspect_ratio_patch_budget"
                     ),
                 };
                 let size = match mode {
