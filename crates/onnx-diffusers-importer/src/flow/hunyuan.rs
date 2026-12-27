@@ -2,13 +2,18 @@
 use super::*;
 use nxrt_mobius::{
     models::diffusion::flow::video::{
-        ExtraContext, JointVideo, RefinerBlock, TokenRefiner, VideoContext,
+        ExtraContext, JointVideo, PackedHistory, RefinerBlock, TokenRefiner, VideoContext,
     },
     nn::LayerNorm,
 };
 
 #[derive(Clone, Copy)]
-pub enum HunyuanVideo {
+pub enum HunyuanVideo<'a> {
+    Framepack {
+        image_tokens: usize,
+        /// Frame indices for current, clean, 2x history and 4x history.
+        indices: [&'a [i64]; 4],
+    },
     Base,
     V15 {
         byt5_tokens: usize,
@@ -33,6 +38,9 @@ struct Snapshot {
     patch_size_t: usize,
     qk_norm: String,
     guidance_embeds: Option<bool>,
+    has_image_proj: Option<bool>,
+    has_clean_x_embedder: Option<bool>,
+    image_proj_dim: Option<usize>,
     text_embed_dim: usize,
     pooled_projection_dim: Option<usize>,
     image_condition_type: Option<String>,
@@ -62,7 +70,7 @@ pub struct VideoGeometry {
 /// Import a joint video backbone for fixed unpadded conditioning lengths.
 pub fn import_hunyuan_video(
     dir: &Path,
-    model: HunyuanVideo,
+    model: HunyuanVideo<'_>,
     geometry: VideoGeometry,
     config: Limits,
     limits: WeightLimits,
@@ -76,6 +84,7 @@ pub fn import_hunyuan_video(
     } = geometry;
     let class = match model {
         HunyuanVideo::Base => "HunyuanVideoTransformer3DModel",
+        HunyuanVideo::Framepack { .. } => "HunyuanVideoFramepackTransformer3DModel",
         HunyuanVideo::V15 { .. } => "HunyuanVideo15Transformer3DModel",
     };
     let source = Component::read(dir.into(), Role::Denoiser, class.into(), config)?;
@@ -109,7 +118,7 @@ pub fn import_hunyuan_video(
         "expected RMS QK, 4x feed-forward and bounded nonempty layers"
     );
     let (stem, extra, single) = match model {
-        HunyuanVideo::Base => {
+        HunyuanVideo::Base | HunyuanVideo::Framepack { .. } => {
             ensure!(
                 matches!(
                     c.image_condition_type.as_deref(),
@@ -154,6 +163,14 @@ pub fn import_hunyuan_video(
             )
         }
     };
+    if !matches!(model, HunyuanVideo::Framepack { .. }) {
+        ensure!(
+            c.has_image_proj.is_none()
+                && c.has_clean_x_embedder.is_none()
+                && c.image_proj_dim.is_none(),
+            "unexpected history or image projection settings"
+        );
+    }
     let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
     let b = Bindings::new(&c, &inspected)?;
     let linear = |key: &str, i, o| b.linear(key, i, o, true);
@@ -172,8 +189,51 @@ pub fn import_hunyuan_video(
             linear(&format!("{key}.text_embedder.linear_2"), d, d)?,
         ])
     };
+    let history = if let HunyuanVideo::Framepack {
+        image_tokens,
+        indices,
+    } = model
+    {
+        ensure!(
+            patch == [1, 2, 2]
+                && valid(image_tokens)
+                && indices[0].len() == extent[0]
+                && indices
+                    .iter()
+                    .all(|ids| valid(ids.len()) && ids.iter().all(|i| i.unsigned_abs() <= 1 << 24))
+                && c.has_image_proj == Some(true)
+                && c.has_clean_x_embedder == Some(true)
+                && c.image_condition_type.is_none(),
+            "invalid Framepack conditioning or frame indices"
+        );
+        let i = c
+            .image_proj_dim
+            .filter(|&i| valid(i))
+            .context("missing image projection width")?;
+        let kernel = |suffix: &str, s| -> Result<_> {
+            let name = format!("clean_x_embedder.proj{suffix}");
+            Ok([
+                b.parameter(
+                    format!("{name}.weight"),
+                    &[d, c.in_channels, s, 2 * s, 2 * s],
+                )?,
+                b.parameter(format!("{name}.bias"), &[d])?,
+            ])
+        };
+        Some(PackedHistory {
+            image_tokens,
+            indices: indices.map(|x| x.to_vec()),
+            image: [
+                linear("image_projection.up", i, 3 * d)?,
+                linear("image_projection.down", 3 * d, d)?,
+            ],
+            kernels: [kernel("", 1)?, kernel("_2x", 2)?, kernel("_4x", 4)?],
+        })
+    } else {
+        None
+    };
     let context = match model {
-        HunyuanVideo::Base => VideoContext::Pooled(pooled(
+        HunyuanVideo::Base | HunyuanVideo::Framepack { .. } => VideoContext::Pooled(pooled(
             stem,
             c.pooled_projection_dim.context("missing pooled width")?,
         )?),
@@ -255,6 +315,7 @@ pub fn import_hunyuan_video(
         extra_time: extra
             .map(|name| time(&format!("{stem}.{name}")))
             .transpose()?,
+        history,
         context,
         refiner,
         dual,
