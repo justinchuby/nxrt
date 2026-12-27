@@ -342,6 +342,8 @@ struct VisionConfig {
     #[serde(rename = "transformers_version")]
     _transformers_version: Option<IgnoredAny>,
     // Legacy serialization includes generation and training metadata even on vision towers.
+    #[serde(rename = "eos_token_id")]
+    _eos_token_id: Option<u32>,
     #[serde(rename = "tf_legacy_loss")]
     _tf_legacy_loss: Option<bool>,
     #[serde(rename = "typical_p")]

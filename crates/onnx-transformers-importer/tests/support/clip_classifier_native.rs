@@ -513,6 +513,7 @@ fn nested_tower_preserves_original_names_and_requires_explicit_siblings() {
     w.remove("classifier.weight").unwrap();
     w.remove("classifier.bias").unwrap();
     let mut cfg = config()["vision_config"].clone();
+    cfg["eos_token_id"] = Value::Null;
     cfg["typical_p"] = json!(1.0);
     cfg["tf_legacy_loss"] = json!(false);
     let projection = vec![0.25; HIDDEN * PROJECTION];
