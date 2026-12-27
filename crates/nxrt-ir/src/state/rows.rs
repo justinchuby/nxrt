@@ -1,4 +1,4 @@
-//! Single-lane attention over an input history or a functional append.
+//! Single-lane reads, functional appends, or both at one history version.
 mod group;
 mod mask;
 pub use mask::{KvMaskKeys, KvPositionRule, KvRowMask, KvScore, KvScoreKind};
@@ -76,7 +76,7 @@ pub struct KvRowRegion {
     past: History,
     step: Option<[String; 2]>,
     queries: Vec<Reader>,
-    query_inputs: usize,
+    row_inputs: usize,
     mask_inputs: usize,
     heads: usize,
     fields: Vec<KvRowField>,
@@ -188,7 +188,9 @@ impl KvRowRegion {
                 _ => return None,
             }
         }
-        if readers == 0
+        // A write alone is observable through its exported successor.
+        // A borrow still needs a real reader. Never elide a KVRead.
+        if (readers == 0 && (step.is_none() || !reads.is_empty()))
             || !g.sparse_initializers().is_empty()
             || outputs.len() != readers + exports.len()
             || !outputs.ends_with(exports)
@@ -210,6 +212,15 @@ impl KvRowRegion {
             KvOp::Attention { valid_lengths, .. } => *valid_lengths,
             _ => None,
         }));
+        // Bind each immutable SSA value once even when Q, K and V share
+        // it. History and score operands use different binding contracts.
+        let mut row_ports = reads
+            .iter()
+            .filter_map(|op| match op {
+                KvOp::Attention { query, .. } => Some(*query),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
         let mut widths = [None, None];
         for &input in inputs {
             if matches!(source,KvSource::Native(id) if input == id) {
@@ -233,19 +244,34 @@ impl KvRowRegion {
                 }
             }
             dynamic |= !dims[0].is_static() || (!past.contains(&input) && !dims[2].is_static());
-            // Queries and keys share a contraction width. The value lane
-            // determines each context row independently.
-            let lane =
-                usize::from(past.get(1) == Some(&input) || step.is_some_and(|s| input == s[1]));
-            if let Some(d) = dims[3].as_static()
-                && *widths[lane].get_or_insert(d) != d
-            {
-                return None;
+            // Check every role of an aliased row. A query or key that is
+            // also a value constrains both feature widths.
+            let roles = [
+                row_ports.contains(&input)
+                    || past.first() == Some(&input)
+                    || step.is_some_and(|s| input == s[0]),
+                past.get(1) == Some(&input) || step.is_some_and(|s| input == s[1]),
+            ];
+            for (used, width) in roles.into_iter().zip(&mut widths) {
+                if used
+                    && let Some(d) = dims[3].as_static()
+                    && *width.get_or_insert(d) != d
+                {
+                    return None;
+                }
             }
         }
         let mut queries = Vec::with_capacity(readers);
         let mut heads = None;
-        let mut query_ports = HashSet::new();
+        if let Some(pair) = step {
+            row_ports.extend(pair);
+        }
+        if row_ports
+            .iter()
+            .any(|id| !inputs.contains(id) || past.contains(id) || mask_ports.contains(id))
+        {
+            return None;
+        }
         for &output in &outputs[..readers] {
             let (query, mask, valid_lengths, options, log_normalizer) =
                 reads.iter().find_map(|op| match op {
@@ -262,13 +288,6 @@ impl KvRowRegion {
                     }
                     _ => None,
                 })?;
-            if !inputs.contains(&query)
-                || past.contains(&query)
-                || step.is_some_and(|s| s.contains(&query))
-            {
-                return None;
-            }
-            query_ports.insert(query);
             let h = g.value(query).tensor_shape()?[1].as_static()?;
             let score = ScoreSource::prove(g, &plan, mask, inputs, h)?;
             if *heads.get_or_insert(h) != h {
@@ -320,21 +339,12 @@ impl KvRowRegion {
             .filter(|reader| reader.log_normalizer)
             .count();
         if nodes.len() != append_nodes + readers + extents.len() + rule_nodes + reductions
-            || inputs.len()
-                != past.len() + step.map_or(0, |s| s.len()) + query_ports.len() + mask_ports.len()
+            || inputs.len() != past.len() + row_ports.len() + mask_ports.len()
         {
             return None;
         }
         let step = match step {
-            Some([k, v])
-                if k != v
-                    && [k, v]
-                        .iter()
-                        .all(|id| inputs.contains(id) && !past.contains(id)) =>
-            {
-                Some([name(*k)?, name(*v)?])
-            }
-            Some(_) => return None,
+            Some([k, v]) => Some([name(*k)?, name(*v)?]),
             None => None,
         };
         let past = match source {
@@ -350,9 +360,9 @@ impl KvRowRegion {
             past,
             step,
             queries,
-            query_inputs: query_ports.len(),
+            row_inputs: row_ports.len(),
             mask_inputs: mask_ports.len(),
-            heads: heads?,
+            heads: heads.unwrap_or(0),
         })
     }
 
@@ -383,6 +393,7 @@ impl KvRowRegion {
     pub fn plan(&self) -> &KvPlan {
         &self.plan
     }
+    /// Zero for an append without readers. No query shape is bound in that case.
     pub fn query_heads(&self) -> usize {
         self.heads
     }
@@ -514,12 +525,10 @@ impl KvRowRegion {
             .ok_or_else(|| {
                 error("FP32 context row exceeds addressable size, reduce head count or value width")
             })?;
-        let writes = self.step.as_ref().map_or(0, |s| s.len());
-        if inputs.rows.len() != writes + self.query_inputs || inputs.masks.len() != self.mask_inputs
-        {
+        if inputs.rows.len() != self.row_inputs || inputs.masks.len() != self.mask_inputs {
             return Err(error(format!(
-                "supply {writes} append rows, {} queries and {} score masks, received {} FP32 rows and {} masks",
-                self.query_inputs,
+                "supply {} distinct FP32 row inputs and {} score masks, received {} FP32 rows and {} masks",
+                self.row_inputs,
                 self.mask_inputs,
                 inputs.rows.len(),
                 inputs.masks.len()

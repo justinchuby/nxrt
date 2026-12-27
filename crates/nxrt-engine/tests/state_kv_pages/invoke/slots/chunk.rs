@@ -161,6 +161,48 @@ fn batch(xs: &[f32]) -> anyhow::Result<Tensor> {
 }
 
 #[test]
+fn write_only_chunks_append_without_reading_or_exporting_a_prefix() -> anyhow::Result<()> {
+    let store = pool(8)?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(store.clone()));
+    let mut session = two_writers(&owner, &owner, false)?;
+    assert!(session.row_provider().is_some());
+    let first = session.initial("a", [batch(&[1., 2., 3.])?, batch(&[4., 5., 6.])?])?;
+    let second = session.initial("b", [batch(&[7., 8.])?, batch(&[9., 10.])?])?;
+    let initial = store.live_page_counts()?;
+    let x = batch(&[11., 12.])?;
+    let y = batch(&[13., 14.])?;
+    let inputs = [("a", &first), ("b", &second)];
+    let out = session.invoke(&[("x", &x), ("y", &y)], &inputs)?;
+    assert!(!session.has_tensor_projection());
+    assert_eq!(counts.calls(), (2, 0, 2));
+    assert_eq!(store.invocation_bytes_read(), 0);
+    assert_eq!(store.live_page_counts()?, (6, 2));
+    let [ak, av] = out.state("a_out")?.export()?;
+    assert_eq!(
+        ak.to_vec_f32(),
+        batch(&[1., 2., 3., 11., 12.])?.to_vec_f32()
+    );
+    assert_eq!(
+        av.to_vec_f32(),
+        batch(&[4., 5., 6., 11., 12.])?.to_vec_f32()
+    );
+    let [bk, bv] = out.state("b_out")?.export()?;
+    assert_eq!(bk.to_vec_f32(), batch(&[7., 8., 13., 14.])?.to_vec_f32());
+    assert_eq!(bv.to_vec_f32(), batch(&[9., 10., 13., 14.])?.to_vec_f32());
+    drop(out);
+    assert_eq!(store.live_page_counts()?, initial);
+    // Different chunk widths require an exact fallback before either write.
+    let shorter = batch(&[15.])?;
+    let out = session.invoke(&[("x", &x), ("y", &shorter)], &inputs)?;
+    assert_eq!(out.state("a_out")?.history()?.length, 5);
+    assert_eq!(out.state("b_out")?.history()?.length, 3);
+    assert!(session.has_tensor_projection());
+    assert_eq!(counts.calls().2, 2);
+    Ok(())
+}
+
+#[test]
 fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     let store = pool(20)?;
     let dense = KvOwner::dense(16.try_into()?);

@@ -314,6 +314,14 @@ impl Rows {
             let mut pending = SmallVec::<(_, _), 2>::new();
             for (group, past, bound) in ready {
                 let wiring = &group.wiring;
+                // All groups have been validated. A write with neither a
+                // reader nor a selected successor has no observable effect.
+                if let (Some(ids), Some(next)) = (selected, wiring.successor)
+                    && wiring.outputs.is_empty()
+                    && !ids.contains(&next)
+                {
+                    continue;
+                }
                 let (next, contexts) = past.dispatch_rows(
                     &group.program,
                     &bound,

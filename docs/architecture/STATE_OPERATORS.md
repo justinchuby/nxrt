@@ -658,8 +658,11 @@ history already contains a prefix. Each reader sees its own successor.
                   return all candidates together
 ```
 
-Each appended version must be public and have a reader. A history can
-also be borrowed directly. An EP must accept all regions before any
+Each appended version must be public. A writer can have zero readers.
+A bound invocation validates every group before dispatch and skips a
+write only when its successor is unselected and has no readers. Raw
+invocations retain all public successors. A history can also be
+borrowed directly. An EP must accept all regions before any
 compilation. An uncovered node, a chain of appends or a dense owner
 prevents the direct claim. Each input may have its own capacity, length and query
 geometry. Region-local version numbers apply only inside that region.
@@ -3539,7 +3542,7 @@ Use `KvRowRegion::native` for a typed graph and `KvRowRegion::probe` with
 `KvBinding` for tensor inputs. Both borrow the graph. A malformed native
 graph is an error. A declined region leaves tensor execution available. The
 probe grants no access to a cache. It accepts a closed set of reads of one
-incoming history or a direct append followed by reads of its successor.
+incoming history or a direct append with optional reads of its successor.
 For an append, all context outputs precede the opaque successor or the
 projected K,V pair. No extra computation may be skipped.
 
@@ -3547,10 +3550,17 @@ Check `region.appends()` during probing. The standalone page step, batch,
 layer and replica writers require an append. Use `InvocationSession` for
 [borrowed histories](#borrowing-paged-histories). The store handles
 `RowRead` with an immutable reader and `RowAppend` with a private writer.
-The kernel calls `KvRowDispatch::acquire()` exactly once and iterates
-`rows.read_len()` positions before masking. The dispatcher only stages the
-declared pair for an append. A wrong access mode, omitted acquisition or
+The kernel calls `KvRowDispatch::acquire()` exactly once. A write-only
+region has zero readers and zero query heads. It stages the supplied K,V
+pair and returns no contexts. Providers requiring attention must decline
+this profile. A wrong access mode, omitted acquisition, extra output or
 second attempt fails the invocation.
+
+Bind one named FP32 row per distinct Q,K,V graph value. The same value
+can supply several roles when its full axes satisfy each role. Masks and
+past state keep separate bindings. The [standard Attention tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired.rs)
+compare each alias combination with dense execution. The [write-only chunk test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs)
+checks zero history reads and exports on the direct path.
 
 ```text
 committed parent ── fork ── append one row ── read Q1, Q2, ...
