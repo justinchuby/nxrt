@@ -39,14 +39,17 @@ pub struct ImportedSam3Prompt {
 
 /// Import `Sam3Model.get_text_features`: causal CLIP features and the
 /// parent's biased projection of each token into detector width.
+/// For `Sam3VideoModel`, resolve the nested detector and bind its original
+/// `detector_model.*` weights. `pooler_output` contains the projected token rows.
 pub fn import_sam3_prompt_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3Prompt> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let (bytes, prefix) = crate::vision::sam3::detector_config(bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let text = bind_sam3_prompt(&bytes, &source, "")?;
+    let text = bind_sam3_prompt(&bytes, &source, prefix)?;
     let graph = text
         .sequence
         .build_causal_projected_text(&text.stack, &text.projector, options.graph_limits)

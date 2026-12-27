@@ -69,7 +69,7 @@ pub(super) fn parent_detector_config(bytes: &[u8]) -> Result<Vec<u8>> {
     serde_json::to_vec(&detector).context("resolve nested SAM3 Video detector config")
 }
 
-fn detector_config(bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str)> {
+pub(crate) fn detector_config(bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str)> {
     if checkpoint_identity(&bytes)?.model_type == "sam3_video" {
         Ok((parent_detector_config(&bytes)?, "detector_model."))
     } else {
