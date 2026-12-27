@@ -1,6 +1,6 @@
 //! Chronological membership uses logical key indices, independent of storage pages.
 use super::*;
-use nxrt_ir::state::{KvIndexRule, KvScoreKind, NativeKvInput, NativeStateGraph};
+use nxrt_ir::state::{KvIndexRule, KvMaskKeys, KvScoreKind, NativeKvInput, NativeStateGraph};
 use nxrt_mobius::nn::ChunkedAttentionMask;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -102,14 +102,21 @@ fn compare(rule: KvIndexRule) -> anyhow::Result<()> {
         let part = plan.partition_kv_rows().expect("compact chunk rule");
         let region = &part.regions[0].0;
         assert_eq!(region.mask_inputs(), usize::from(padding));
-        let kind = KvScoreKind::Indices {
-            rule,
-            masked: padding,
-            shared_heads: true,
+        let kind = if causal && matches!(rule, KvIndexRule::BidirectionalPrefix { .. }) {
+            padding.then_some(KvScoreKind::Visibility {
+                shared_heads: true,
+                keys: KvMaskKeys::Full,
+            })
+        } else {
+            Some(KvScoreKind::Indices {
+                rule,
+                masked: padding,
+                shared_heads: true,
+            })
         };
         assert_eq!(
             region.reader_options().map(|r| r.score).collect::<Vec<_>>(),
-            [Some(kind), None]
+            [kind, None]
         );
         let counts = StoreCounts::chunks();
         let owner = KvOwner::with_store(cap, counts.observe(pool(16)?));

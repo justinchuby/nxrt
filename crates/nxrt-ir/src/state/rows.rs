@@ -206,29 +206,42 @@ impl KvRowRegion {
             return None;
         }
         let name = |id: ValueId| g.value(id).name.clone();
-        // Dynamic dimensions are checked again against the concrete row
-        // geometry at bind time. Decline already incompatible static geometry.
-        let mut mask_ports = reads
-            .iter()
-            .filter_map(|op| match op {
-                KvOp::Attention { mask: Some(id), .. } => Some(*id),
-                _ => None,
-            })
-            .flat_map(|id| plan.score_inputs(id))
-            .collect::<HashSet<_>>();
-        mask_ports.extend(reads.iter().filter_map(|op| match op {
-            KvOp::Attention { valid_lengths, .. } => *valid_lengths,
-            _ => None,
-        }));
         // Bind each immutable SSA value once even when Q, K and V share
         // it. History and score operands use different binding contracts.
-        let mut row_ports = reads
-            .iter()
-            .filter_map(|op| match op {
-                KvOp::Attention { query, .. } => Some(*query),
-                _ => None,
-            })
-            .collect::<HashSet<_>>();
+        let mut row_ports = HashSet::new();
+        let mut mask_ports = HashSet::new();
+        let mut prefix_masks = HashMap::new();
+        for op in reads {
+            let KvOp::Attention {
+                query,
+                mask,
+                valid_lengths,
+                options,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            row_ports.insert(*query);
+            mask_ports.extend(*valid_lengths);
+            let Some(id) = *mask else { continue };
+            mask_ports.extend(plan.score_inputs(id));
+            if let Some(rule) = plan.score_rule(id)
+                && matches!(rule.term, projection::ScoreTerm::BidirectionalPrefix(_))
+            {
+                // Without lookahead, k <= valid_len - remaining <= observed_len
+                // - remaining. This implies (k < P || k <= q) even for q < 0.
+                // Preserve padding and the original plan's input checks.
+                let effective = prefix_masks.entry(id).or_insert(rule.visible);
+                let window = options.visibility;
+                if !window.causal && window.right != Some(0) {
+                    // Keep one shared grid if any sibling needs lookahead.
+                    *effective = Some(id);
+                }
+            }
+        }
+        // Dynamic dimensions are checked again against the concrete row
+        // geometry at bind time. Decline already incompatible static geometry.
         let mut widths = [None, None];
         for &input in inputs {
             if matches!(source,KvSource::Native(id) if input == id) {
@@ -294,6 +307,7 @@ impl KvRowRegion {
                     _ => None,
                 })?;
             let h = g.value(query).tensor_shape()?[1].as_static()?;
+            let mask = mask.and_then(|id| prefix_masks.get(&id).copied().unwrap_or(Some(id)));
             let score = ScoreSource::prove(g, &plan, mask, inputs, h)?;
             if *heads.get_or_insert(h) != h {
                 return None;
@@ -458,9 +472,9 @@ impl KvRowRegion {
         self.queries.iter().map(|q| q.query.as_str())
     }
 
-    /// Original mask or bias edge in context output order. Compare IDs
-    /// only within this region. The edge identifies the complete score
-    /// operand before each reader's own window, scale and softcap.
+    /// Effective mask or bias edge in context output order. Compare IDs
+    /// only within this region. A prefix predicate implied by all consumers'
+    /// windows is absent. Apply each reader's own window, scale and softcap.
     pub fn reader_score_sources(&self) -> impl Iterator<Item = Option<ValueId>> + '_ {
         self.queries.iter().map(|q| q.score_source)
     }

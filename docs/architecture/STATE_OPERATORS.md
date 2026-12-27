@@ -2842,9 +2842,20 @@ gives 32 queries a single 32 KiB padding row and bounds calling-thread
 allocations during the read below the 1 MiB Boolean grid alone. A tensor
 fallback may construct that grid. Neither path shortens the history.
 
-For an unpadded group the replica uploads one exclusive end per query
-as INT32 [B,1,U,1]. A single trailing query needs only the ordinary live
-length. A separate Boolean operand may contain holes and still uses rows.
+If every reader of a prefix mask is causal or has zero right extent,
+the row planner can drop the prefix test. With R queries remaining,
+every admitted key satisfies `k <= valid_length - R <= L - R = q`.
+The causal arm of the predicate already holds. A negative frontier admits
+no keys. Keep the original input checks and any explicit holes. A shared
+padding vector then needs only one row. A reader with lookahead keeps
+the original predicate for the whole group so no second mask is staged.
+Drift uses the causal shader for an explicit zero right extent. Positive
+right extents without causality still require another implementation.
+
+For an unpadded group that still needs the predicate, the replica uploads
+one exclusive end per query as INT32 [B,1,U,1]. A single trailing query
+needs only the ordinary live length. Explicit holes combined with
+lookahead can still require per-query Boolean rows.
 
 ```text
 observed version → max(P, q + 1) → clip and rebase to projected pages → ends
