@@ -99,13 +99,36 @@ pub(super) fn plan_readers(
     widest: NonZeroUsize,
     limit: Option<usize>,
 ) -> Result<(Graph, ReaderPorts, Schedule)> {
-    let mut policies = Policy::resolve(region, size, widest)?;
+    let plan = |pin_ramps| {
+        let policies = Policy::resolve(region, size, widest, pin_ramps)?;
+        select(layout, layer, size, region, policies, limit)
+    };
+    // A fixed bias can replace a serial scratch binding with several
+    // persistent inputs. Keep the compact dynamic plan under pressure.
+    if Policy::can_pin_ramps(region) {
+        let candidate = plan(true)?;
+        if limit.is_none_or(|max| candidate.1.binding_bytes().is_ok_and(|bytes| bytes <= max)) {
+            return Ok(candidate);
+        }
+    }
+    let result = plan(false)?;
+    if let Some(limit) = limit {
+        result.1.require_budget(limit)?;
+    }
+    Ok(result)
+}
+
+fn select(
+    layout: ReplicaLayout,
+    layer: LayerTensorConfig,
+    size: usize,
+    region: &KvRowRegion,
+    mut policies: Vec<Policy>,
+    limit: Option<usize>,
+) -> Result<(Graph, ReaderPorts, Schedule)> {
     let first = policies[0];
     let build = |rules: &[Policy], schedule| -> Result<_> {
         let (g, ports) = reader_graph(layout, layer, size, region, rules, schedule)?;
-        if let Some(limit) = limit {
-            ports.require_budget(limit)?;
-        }
         Ok((g, ports, schedule))
     };
     // Both packing Q and sharing a staged mask across windows may grow
