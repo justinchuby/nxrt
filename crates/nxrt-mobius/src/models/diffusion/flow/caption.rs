@@ -22,12 +22,7 @@ impl CaptionQuery<'_> {
         context: &Value,
     ) -> Result<Value> {
         let caption = slice(op, context, self.start, self.split)?;
-        let [q, k, v] = self
-            .rotary
-            .project_from(op, &self.layer.stream, query, &caption)?;
-        let q = self.rotary.rotate(op, &q)?;
-        let y = self.rotary.attend(op, &q, &k, &v, None)?;
-        self.layer.output.forward(op, y)
+        self.layer.forward(op, self.rotary, query, &caption)
     }
     pub(super) fn add_to_raster(
         &self,
@@ -44,5 +39,20 @@ impl CaptionQuery<'_> {
             &[(&left).into(), (&right).into()],
             &[("axis", Attribute::Int(1))],
         )
+    }
+}
+
+impl CaptionAttention {
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        rotary: &JointAttention,
+        query: &Value,
+        caption: &Value,
+    ) -> Result<Value> {
+        let [q, k, v] = rotary.project_from(op, &self.stream, query, caption)?;
+        let q = rotary.rotate(op, &q)?;
+        let y = rotary.attend(op, &q, &k, &v, None)?;
+        self.output.forward(op, y)
     }
 }

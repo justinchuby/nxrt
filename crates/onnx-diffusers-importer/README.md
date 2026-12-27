@@ -797,3 +797,21 @@ enable extra text attention. These paths exclude vision tokens from
 their keys and values. Decoder blocks restart from the original
 projected patches with the encoded video as context. The caller handles
 latent preparation, scheduling and decoding.
+
+### HunyuanDiT
+
+Call `import_hunyuan_dit` on the transformer directory with
+`[batch, latent_height, latent_width]`. Use `into_transformer()` for a
+single prediction. Supply FP32 NCHW `sample`, one FP32 `timestep` per
+row, FP32 `encoder_hidden_states` and `encoder_hidden_states_t5` at the
+configured text lengths, and int64 `text_embedding_mask` and
+`text_embedding_mask_t5` with 1 for valid tokens. The pooler reads
+all T5 rows before learned padding replaces masked caption rows.
+
+For style conditioning also supply FP32 `image_meta_size` with six
+values per row and int64 `style` with one zero per row. With
+`learn_sigma`, the second half of the `noise_pred` channels carries
+the variance prediction. The profile uses the centered 512px rotary
+grid, even block depth, LayerNorm and approximate GELU. Text encoding,
+ControlNet residuals, scheduling and image decoding are outside this
+profile.
