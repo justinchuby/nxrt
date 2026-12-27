@@ -1909,9 +1909,14 @@ fn voxtral_realtime_encoder_replays_beyond_the_sliding_window() {
 
 #[test]
 fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
+    use nxrt_preprocess::audio::{
+        AnalysisFrameCount, AnalysisWindow, CenterPadding, LogMelConfig, LogMelExtractor,
+        MelLogarithm, SpectrumProjection, WindowFunction, WindowSampling,
+    };
     use onnx_transformers_importer::{
         import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
-        import_voxtral_realtime_projector_checkpoint, import_voxtral_realtime_stem_checkpoint,
+        import_voxtral_realtime_input_profile, import_voxtral_realtime_projector_checkpoint,
+        import_voxtral_realtime_stem_checkpoint,
     };
     let root = tempfile::tempdir().unwrap();
     let (cfg, mut tensors) = voxtral_realtime_encoder_fixture();
@@ -1934,6 +1939,77 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
         });
     }
     write_checkpoint(root.path(), &cfg, &tensors, true);
+    let processor = json!({
+        "processor_class": "VoxtralRealtimeProcessor",
+        "feature_extractor": {
+            "feature_extractor_type": "VoxtralRealtimeFeatureExtractor",
+            "feature_size": 1, "sampling_rate": 1600, "hop_length": 16,
+            "n_fft": 40, "win_length": 40, "padding_value": 0,
+            "padding_side": "right", "global_log_mel_max": 1.5
+        }
+    });
+    let processor_path = root.path().join("processor_config.json");
+    std::fs::write(&processor_path, processor.to_string()).unwrap();
+    std::fs::write(
+        root.path().join("tekken.json"),
+        json!({
+            "audio": {
+                "sampling_rate": 1600, "frame_rate": 25,
+                "audio_encoding_config": {"num_mel_bins": 1, "hop_length": 16},
+                "transcription_delay_ms": 80,
+                "streaming_n_left_pad_tokens": 1, "transcription_format": "streaming"
+            },
+            "special_tokens": [
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 2, "token_str": "[STREAMING_PAD]", "is_control": true}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let profile = import_voxtral_realtime_input_profile(root.path()).unwrap();
+    let mut mismatched = processor;
+    mismatched["feature_extractor"]["hop_length"] = json!(8);
+    std::fs::write(processor_path, mismatched.to_string()).unwrap();
+    let Err(mismatch) = import_voxtral_realtime_input_profile(root.path()) else {
+        panic!("an inconsistent processor hop was accepted");
+    };
+    assert!(mismatch.to_string().contains("hop 8"));
+    let waveform = (0..65)
+        .map(|i| ((i * 31 % 101) - 50) as f32 / 100.)
+        .collect::<Vec<_>>();
+    let plan = profile
+        .padding
+        .offline_plan(waveform.len().try_into().unwrap())
+        .unwrap();
+    assert_eq!(
+        (plan.left_samples, plan.right_samples, plan.padded_samples),
+        (64, 895, 1024)
+    );
+    let mut padded = vec![0.; plan.padded_samples];
+    padded[plan.left_samples..][..waveform.len()].copy_from_slice(&waveform);
+    let waveform_features = LogMelExtractor::from_config(LogMelConfig {
+        projection: SpectrumProjection::Power,
+        logarithm: MelLogarithm::default(),
+        center_padding: CenterPadding::Reflect,
+        frame_count: AnalysisFrameCount::HopFloor,
+        window: AnalysisWindow {
+            function: WindowFunction::Hann,
+            sampling: WindowSampling::Periodic,
+        },
+        n_mels: profile.mel_bins,
+        sample_rate: profile.sample_rate,
+        n_fft: profile.fft_length,
+        hop_length: profile.hop_length,
+        win_length: profile.fft_length,
+    })
+    .unwrap()
+    .extract_with_log_reference(&padded, profile.sample_rate, profile.log_reference.unwrap())
+    .unwrap();
+    assert_eq!(waveform_features.shape(), [1, 1, 64]);
+    assert_eq!(profile.mel_frames_per_token, 4);
+    assert_eq!(waveform_features.data[0], -0.625);
+    assert!(waveform_features.data[4..9].iter().any(|&x| x > -0.625));
     let admission = Arc::new(Admission::default());
     let opts = ImportOptions::default();
     let (whole, weights) =
@@ -1957,7 +2033,7 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
     let projector =
         import_voxtral_realtime_projector_checkpoint(root.path(), admission, opts).unwrap();
     let mut projector = session(projector.graph, projector.weights, "none");
-    let samples = [0.5, -1., 2., 3., 0.25, 1.5, -3., 1.75];
+    let prepared = [0.5, -1., 2., 3., 0.25, 1.5, -3., 1.75];
     let input = |rows: &[f32], group| {
         Tensor::from_raw(
             DataType::BFloat16,
@@ -1972,61 +2048,72 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
         Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap(),
         Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap(),
     ];
-    let stem_out = stem
-        .run(&[
-            ("input_features", &input(&samples, 2)),
-            ("past_state.0.convolution", &h1),
-            ("past_state.1.convolution", &h2),
-        ])
-        .unwrap();
-    let ids = (0i64..4).flat_map(i64::to_le_bytes).collect::<Vec<_>>();
-    let ids = Tensor::from_raw(DataType::Int64, vec![1, 4], &ids).unwrap();
-    let encoded = encoder
-        .run(&[
-            ("inputs_embeds", &stem_out[0]),
-            ("position_ids", &ids),
-            ("past_state.0.key", &k),
-            ("past_state.0.value", &v),
-        ])
-        .unwrap();
-    let packed =
-        Tensor::from_raw(DataType::BFloat16, vec![1, 2, 2, 3], encoded[0].as_bytes()).unwrap();
-    let projected = projector.run(&[("audio_hidden_states", &packed)]).unwrap();
-    let mut run = |rows: &[f32], offset: i64, [h1, h2, k, v]: [&Tensor; 4]| {
-        let offset = Tensor::from_raw(DataType::Int64, vec![], &offset.to_le_bytes()).unwrap();
-        audio
+    for (samples, audio_tokens, split) in
+        [(&prepared[..], 2, 4), (&waveform_features.data[..], 16, 8)]
+    {
+        let stem_out = stem
             .run(&[
-                ("input_features", &input(rows, 4)),
-                ("position_offset", &offset),
-                ("past_state.0.convolution", h1),
-                ("past_state.1.convolution", h2),
-                ("past_state.0.key", k),
-                ("past_state.0.value", v),
+                ("input_features", &input(samples, 2)),
+                ("past_state.0.convolution", &h1),
+                ("past_state.1.convolution", &h2),
             ])
-            .unwrap()
-    };
-    let all = run(&samples, 0, [&h1, &h2, &k, &v]);
-    assert_eq!(all[0].shape, [1, 2, 3]);
-    for (actual, expected) in all.iter().zip([
-        &projected[0],
-        &stem_out[1],
-        &stem_out[2],
-        &encoded[1],
-        &encoded[2],
-    ]) {
-        assert_eq!(actual.shape, expected.shape);
-        assert_eq!(actual.as_bytes(), expected.as_bytes());
-    }
-    let first = run(&samples[..4], 0, [&h1, &h2, &k, &v]);
-    let second = run(
-        &samples[4..],
-        2,
-        [&first[1], &first[2], &first[3], &first[4]],
-    );
-    let joined = [first[0].as_bytes(), second[0].as_bytes()].concat();
-    assert_eq!(joined, all[0].as_bytes());
-    for (actual, expected) in second[1..].iter().zip(&all[1..]) {
-        assert_eq!(actual.as_bytes(), expected.as_bytes());
+            .unwrap();
+        let encoder_frames = audio_tokens * 2;
+        let ids = (0..i64::try_from(encoder_frames).unwrap())
+            .flat_map(i64::to_le_bytes)
+            .collect::<Vec<_>>();
+        let ids = Tensor::from_raw(DataType::Int64, vec![1, encoder_frames], &ids).unwrap();
+        let encoded = encoder
+            .run(&[
+                ("inputs_embeds", &stem_out[0]),
+                ("position_ids", &ids),
+                ("past_state.0.key", &k),
+                ("past_state.0.value", &v),
+            ])
+            .unwrap();
+        let packed = Tensor::from_raw(
+            DataType::BFloat16,
+            vec![1, audio_tokens, 2, 3],
+            encoded[0].as_bytes(),
+        )
+        .unwrap();
+        let projected = projector.run(&[("audio_hidden_states", &packed)]).unwrap();
+        let mut run = |rows: &[f32], offset: i64, [h1, h2, k, v]: [&Tensor; 4]| {
+            let offset = Tensor::from_raw(DataType::Int64, vec![], &offset.to_le_bytes()).unwrap();
+            audio
+                .run(&[
+                    ("input_features", &input(rows, 4)),
+                    ("position_offset", &offset),
+                    ("past_state.0.convolution", h1),
+                    ("past_state.1.convolution", h2),
+                    ("past_state.0.key", k),
+                    ("past_state.0.value", v),
+                ])
+                .unwrap()
+        };
+        let all = run(samples, 0, [&h1, &h2, &k, &v]);
+        assert_eq!(all[0].shape, [1, audio_tokens, 3]);
+        for (actual, expected) in all.iter().zip([
+            &projected[0],
+            &stem_out[1],
+            &stem_out[2],
+            &encoded[1],
+            &encoded[2],
+        ]) {
+            assert_eq!(actual.shape, expected.shape);
+            assert_eq!(actual.as_bytes(), expected.as_bytes());
+        }
+        let first = run(&samples[..split], 0, [&h1, &h2, &k, &v]);
+        let second = run(
+            &samples[split..],
+            i64::try_from(split / 2).unwrap(),
+            [&first[1], &first[2], &first[3], &first[4]],
+        );
+        let joined = [first[0].as_bytes(), second[0].as_bytes()].concat();
+        assert_eq!(joined, all[0].as_bytes());
+        for (actual, expected) in second[1..].iter().zip(&all[1..]) {
+            assert_eq!(actual.as_bytes(), expected.as_bytes());
+        }
     }
 }
 

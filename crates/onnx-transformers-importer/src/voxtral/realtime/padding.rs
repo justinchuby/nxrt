@@ -88,6 +88,10 @@ impl VoxtralRealtimePadding {
 /// Read the realtime audio timing and special-token IDs, without opening weights.
 pub fn import_voxtral_realtime_padding(directory: &Path) -> Result<VoxtralRealtimePadding> {
     let model = Config::read(directory)?;
+    read_padding(directory, &model)
+}
+
+pub(super) fn read_padding(directory: &Path, model: &Config) -> Result<VoxtralRealtimePadding> {
     let bytes = read_checkpoint_metadata(directory, "tekken.json", 32 * 1024 * 1024)?;
     let tekken: Tekken = serde_json::from_slice(&bytes)
         .context("read Voxtral Realtime audio timing and special tokens from tekken.json")?;
@@ -115,7 +119,8 @@ pub fn import_voxtral_realtime_padding(directory: &Path) -> Result<VoxtralRealti
     // The stem subsamples once by two, then the projector groups encoder rows.
     let (group, _, _) = model.projector_geometry()?;
     ensure!(
-        hop.checked_mul(2).and_then(|n| n.checked_mul(group.get()))
+        hop.checked_mul(super::STEM_STRIDE)
+            .and_then(|n| n.checked_mul(group.get()))
             == Some(samples_per_token.get())
             && audio.audio_encoding_config.num_mel_bins.get() == model.mel_bins(),
         "Voxtral Realtime tekken.json audio hop or mel bins disagree with config.json stem/projector geometry; use assets from the same checkpoint"

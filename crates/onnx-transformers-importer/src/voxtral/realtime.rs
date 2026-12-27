@@ -15,17 +15,20 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 mod encoder;
+mod features;
 mod padding;
 mod text;
 pub use encoder::{
     import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
 };
+pub use features::{VoxtralRealtimeInputProfile, import_voxtral_realtime_input_profile};
 pub use padding::{
     VoxtralRealtimeOfflinePlan, VoxtralRealtimePadding, import_voxtral_realtime_padding,
 };
 pub use text::import_voxtral_realtime_text_checkpoint;
 
 const STEM_KEYS: [&str; 4] = ["conv1.weight", "conv1.bias", "conv2.weight", "conv2.bias"];
+const STEM_STRIDE: usize = 2;
 
 #[derive(Deserialize)]
 struct Config {
@@ -187,7 +190,7 @@ fn bind_stem(
     let mut roles = Roles::in_namespace(source, name, STEM_KEYS[0], declared)?;
     let dtype = roles.dtype;
     let hidden = cfg.audio_config.hidden_size.get();
-    let stages = [(1, cfg.mel_bins()), (2, hidden)]
+    let stages = [(1, cfg.mel_bins()), (STEM_STRIDE, hidden)]
         .into_iter()
         .map(|(i, input)| {
             Ok(StreamingMelConvolution {
