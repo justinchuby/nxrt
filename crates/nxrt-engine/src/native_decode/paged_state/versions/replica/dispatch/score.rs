@@ -7,7 +7,7 @@ use nxrt_ir::{
     DataType,
     state::{
         KvAlignment, KvAttentionOptions, KvIndexRule, KvMaskKeys, KvPositionRule, KvQueryRow,
-        KvRowMask, KvRowRegion, KvScore, KvScoreKind, KvScoreRows, KvVisibility,
+        KvReaderOptions, KvRowMask, KvRowRegion, KvScore, KvScoreKind, KvScoreRows, KvVisibility,
     },
 };
 use std::{num::NonZeroUsize, ops::Range};
@@ -107,34 +107,34 @@ pub(super) enum PageOrder {
     Compact,
 }
 
+fn fixed_ramp(rule: KvReaderOptions, common_end: bool, pin_ramps: bool) -> bool {
+    matches!(rule.score, Some(KvScoreKind::Linear { masked: false, .. }))
+        && (pin_ramps || (common_end && rule.attention.visibility.left.is_none()))
+}
+
 impl PageOrder {
-    pub(super) fn select(region: &KvRowRegion) -> Self {
+    pub(super) fn select(region: &KvRowRegion, pin_ramps: bool) -> Self {
+        let common_end = identical(region.reader_length_sources());
         // A common trailing frontier leaves no interior gaps. Appends
         // bind one new key and one query, so AfterPast ends at the tail.
         if region.readers() <= 1
-            || (identical(region.reader_length_sources())
+            || (common_end
                 && region
                     .reader_options()
                     .all(|r| r.alignment != KvAlignment::Start))
         {
             return Self::Contiguous;
         }
-        // Moving an ordinary window shifts its frontier and all its keys
-        // equally. Intrinsic index rules and a potentially pinned absolute
-        // ramp still depend on the distance between windows.
-        if region.reader_options().all(|r| match r.score {
-            None
-            | Some(
-                KvScoreKind::Visibility { .. }
-                | KvScoreKind::Additive { .. }
-                | KvScoreKind::Positions { .. },
-            ) => true,
-            Some(KvScoreKind::Linear { masked, .. }) => masked,
-            Some(KvScoreKind::Indices { .. }) => false,
-        }) {
-            Self::Compact
-        } else {
+        // Bounds are computed in source coordinates and both endpoints
+        // pass through the projection. Dynamic scores also look up the
+        // original key. Only a fixed ramp indexes directly by table column.
+        if region
+            .reader_options()
+            .any(|r| fixed_ramp(r, common_end, pin_ramps))
+        {
             Self::PreserveOffsets
+        } else {
+            Self::Compact
         }
     }
 }
@@ -192,10 +192,10 @@ impl Policy {
     // could be empty, so require a global reader for every length source.
     pub(super) fn can_pin_ramps(region: &KvRowRegion) -> bool {
         let common_end = identical(region.reader_length_sources());
-        if !region.reader_options().any(|rule| {
-            matches!(rule.score, Some(KvScoreKind::Linear { masked: false, .. }))
-                && !(common_end && rule.attention.visibility.left.is_none())
-        }) {
+        if !region
+            .reader_options()
+            .any(|rule| fixed_ramp(rule, common_end, true) && !fixed_ramp(rule, common_end, false))
+        {
             return false;
         }
         let mut global = std::collections::HashSet::new();
@@ -290,12 +290,10 @@ impl Policy {
                 Some(KvScoreKind::Linear {
                     masked: false,
                     shared_heads,
-                }) if pin_ramps || (common_end && rule.attention.visibility.left.is_none()) => {
-                    ScorePort::Linear {
-                        index,
-                        heads: heads(shared_heads),
-                    }
-                }
+                }) if fixed_ramp(rule, common_end, pin_ramps) => ScorePort::Linear {
+                    index,
+                    heads: heads(shared_heads),
+                },
                 Some(
                     KvScoreKind::Additive { shared_heads, .. }
                     | KvScoreKind::Linear { shared_heads, .. },

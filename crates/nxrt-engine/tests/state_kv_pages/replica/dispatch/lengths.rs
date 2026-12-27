@@ -461,6 +461,158 @@ fn metal_independent_prefixes_rebase_shared_pages_masks_and_serial_inputs() -> a
     check_prefixes(Some(metal()?))
 }
 
+#[test]
+fn packed_chunks_and_ramps_use_absolute_keys() -> anyhow::Result<()> {
+    check_score_windows(None, false)?;
+    check_score_windows(None, true)
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement"]
+fn metal_packed_chunks_and_ramps_use_absolute_keys() -> anyhow::Result<()> {
+    check_score_windows(Some(metal()?), false)
+}
+
+#[test]
+#[ignore = "requires Drift Metal whole-partition compilation for the score reduction"]
+fn metal_reduced_logit_preserves_the_original_column() -> anyhow::Result<()> {
+    check_score_windows(Some(metal()?), true)
+}
+
+fn score_window_region(size: usize, reduce: bool) -> anyhow::Result<KvRowRegion> {
+    use nxrt_ir::state::{KvScoreMode, NativeStateGraph};
+    use nxrt_mobius::{
+        builder::Input,
+        nn::{ChunkedAttentionMask, LinearDistanceBias},
+    };
+
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 64,
+        max_inline_bytes: 512,
+    });
+    let past = g.kv_state_input("history")?;
+    let mut row = |name, h: usize| {
+        g.input(
+            name,
+            DataType::Float32,
+            vec![1.into(), h.into(), 1.into(), 2.into()],
+        )
+    };
+    let q = row("q", 2)?;
+    let k = row("k", 1)?;
+    let v = row("v", 1)?;
+    let next = past.append(&mut g.ops(), &k, &v)?;
+    let opts = KvAttentionOptions {
+        visibility: KvVisibility {
+            causal: true,
+            left: Some(0),
+            right: None,
+        },
+        ..Default::default()
+    };
+    let chunk =
+        ChunkedAttentionMask::new(size)?.same_chunk_for_history(&mut g.ops(), &q, &next, None)?;
+    let bias = LinearDistanceBias::new(vec![0.125, -0.25])?.for_history(&mut g.ops(), &next)?;
+    let a = next.attention_with_options(&mut g.ops(), &q, opts, Some(&chunk))?;
+    g.output("first", &a)?;
+    let z = if reduce {
+        let [b, scores] =
+            next.attention_with_scores(&mut g.ops(), &q, opts, Some(&bias), KvScoreMode::Masked)?;
+        g.output("second", &b)?;
+        Some(g.ops().onnx(
+            "ReduceLogSumExp",
+            &[(&scores).into(), Input::Ints(&[-1])],
+            &[],
+        )?)
+    } else {
+        let b = next.attention_with_options(&mut g.ops(), &q, opts, Some(&bias))?;
+        g.output("second", &b)?;
+        None
+    };
+    g.kv_state_output("next", &next)?;
+    if let Some(z) = z {
+        g.output("z", &z)?;
+    }
+    let graph = g.finish()?;
+    let input = NativeKvInput {
+        input: graph.inputs()[0],
+        capacity: 64.try_into()?,
+    };
+    with_reader_lengths(NativeStateGraph::new(graph, &[input]).map_err(anyhow::Error::msg)?)
+}
+
+fn check_score_windows(
+    plugin: Option<Arc<PluginExecutionProvider>>,
+    reduce: bool,
+) -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=34 {
+        append(&cpu, &head, i as f32)?;
+    }
+    for size in [15, 64] {
+        let region = score_window_region(size, reduce)?;
+        let layout = ReplicaLayout {
+            batch: 1,
+            queries: 1,
+            blocks: 3,
+            blocks_per_sequence: 3,
+        };
+        let placement = match &plugin {
+            Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+            None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+        };
+        // Two KV pages and IDs, lengths, shared Q, contexts, bounds,
+        // a two-head ramp over 32 columns and optional log normalizers.
+        let limit = 512 + 8 + 16 + 16 + 32 + 8 + 256 + 8 * usize::from(reduce);
+        let mut reader = store.compile_bound_rows(layout, region, placement, limit, false)?;
+        assert_eq!(reader.runs_per_batch(), 1);
+        if plugin.is_some() {
+            assert!(reader.graph().nodes().values().all(is_plugin_fused_node));
+        }
+        let rows = [("q", &[0.; 4][..]), ("k", &[35., 1.]), ("v", &[35., -35.])];
+        for [a, b] in [
+            [35i64, 1],
+            [1, 35],
+            [30, 1],
+            [31, 35],
+            [33, 1],
+            [0, 35],
+            [35, 2],
+        ] {
+            let masks = [
+                ("a", KvRowMask::ValidLength(&a.to_le_bytes())),
+                ("b", KvRowMask::ValidLength(&b.to_le_bytes())),
+            ];
+            let (pending, _) = reader.stage_chunks([(
+                reserve(&head),
+                [KvRowInputs {
+                    rows: &rows,
+                    masks: &masks,
+                }],
+            )])?;
+            let chunk = &pending[0];
+            let first = if a as usize > 34 / size * size {
+                a as f32
+            } else {
+                0.
+            };
+            assert_eq!(chunk.contexts()[0].len(), 2);
+            for (actual, x) in chunk.contexts()[0].iter().zip([first, b as f32]) {
+                assert_eq!(actual, &[x, -x, x, -x]);
+            }
+            // Softmax hides a uniform shift. The sole visible logit
+            // reveals whether the ramp still uses the source column.
+            let key = (b - 1) as f32;
+            assert_eq!(
+                chunk.log_normalizer(0, 1),
+                reduce.then_some(&[key * 0.125, key * (-0.25)][..])
+            );
+        }
+    }
+    Ok(())
+}
+
 fn chunk_prefixes(
     plugin: Option<&Arc<PluginExecutionProvider>>,
     size: usize,

@@ -91,6 +91,14 @@ impl ReaderPorts {
     }
 }
 
+pub(super) struct ReaderPlan {
+    pub(super) layout: ReplicaLayout,
+    pub(super) order: PageOrder,
+    pub(super) graph: Graph,
+    pub(super) ports: ReaderPorts,
+    pub(super) schedule: Schedule,
+}
+
 pub(super) fn plan_readers(
     layout: ReplicaLayout,
     layer: LayerTensorConfig,
@@ -98,23 +106,65 @@ pub(super) fn plan_readers(
     region: &KvRowRegion,
     widest: NonZeroUsize,
     limit: Option<usize>,
-) -> Result<(Graph, ReaderPorts, Schedule)> {
-    let plan = |pin_ramps| {
+) -> Result<ReaderPlan> {
+    let plan = |pin_ramps| -> Result<ReaderPlan> {
+        let order = PageOrder::select(region, pin_ramps);
+        // Existing tensor replicas have already committed their physical
+        // layout. Only new bindings can shrink to the proven windows.
+        let layout = if limit.is_some() {
+            bounded_layout(layout, region, size, widest, order)
+        } else {
+            layout
+        };
+        let heads = region.query_heads();
+        let width = widest.get();
+        let capacity = size * layout.blocks_per_sequence;
+        let query_shape = [layout.batch, heads, width, layer.key_width];
+        for shape in [
+            query_shape,
+            [layout.batch, layer.num_kv_heads, capacity, layer.key_width],
+            [
+                layout.batch,
+                layer.num_kv_heads,
+                capacity,
+                layer.value_width,
+            ],
+            [layout.batch, heads, width, layer.value_width],
+            [layout.batch, heads, width, capacity],
+        ] {
+            ensure!(
+                nxrt_ir::checked_expected_bytes(DataType::Float32, &shape)
+                    .is_some_and(|n| n <= isize::MAX as usize),
+                "paged Attention shape {shape:?} exceeds addressable memory, reduce batch, heads or page capacity"
+            );
+        }
         let policies =
             Policy::resolve(region, size, layout.blocks_per_sequence, widest, pin_ramps)?;
-        select(layout, layer, size, region, policies, limit)
+        let (graph, ports, schedule) = select(layout, layer, size, region, policies, limit)?;
+        Ok(ReaderPlan {
+            layout,
+            order,
+            graph,
+            ports,
+            schedule,
+        })
     };
     // A fixed bias can replace a serial scratch binding with several
     // persistent inputs. Keep the compact dynamic plan under pressure.
     if Policy::can_pin_ramps(region) {
         let candidate = plan(true)?;
-        if limit.is_none_or(|max| candidate.1.binding_bytes().is_ok_and(|bytes| bytes <= max)) {
+        if limit.is_none_or(|max| {
+            candidate
+                .ports
+                .binding_bytes()
+                .is_ok_and(|bytes| bytes <= max)
+        }) {
             return Ok(candidate);
         }
     }
     let result = plan(false)?;
     if let Some(limit) = limit {
-        result.1.require_budget(limit)?;
+        result.ports.require_budget(limit)?;
     }
     Ok(result)
 }
