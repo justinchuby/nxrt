@@ -387,9 +387,7 @@ impl ResampledFlow {
         let cond = Activation::Silu.forward(op, noisy)?;
         let y = final_projection(op, x, cond, &self.final_scale, &self.output)?;
         let [r, w, c, p] = [grid.rows, grid.columns, c, p].map(|v| v as i64);
-        let y = op.reshape_to(&y, &[0, r, w, c, p, p])?;
-        let y = op.transpose(&y, &[0, 3, 1, 4, 2, 5])?;
-        let y = op.reshape_to(&y, &[0, c, r * p, w * p])?;
+        let y = restore_chw(op, &y, [r, w], c, [p, p])?;
         g.output("noise_pred", &y)?;
         g.finish()
     }

@@ -493,3 +493,4 @@ pub mod ernie;
 pub mod hunyuan_dit;
 pub mod ideogram;
 pub mod prior;
+pub mod prx;

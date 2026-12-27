@@ -496,9 +496,7 @@ impl<const N: usize> JointVideo<N> {
         let [pt, ph, pw] = self.patch.map(|x| x as i64);
         let [f, h, w] = [f, h, w].map(|x| x as i64);
         let y = if N == 2 {
-            let y = op.reshape_to(&y, &[0, h, w, c, ph, pw])?;
-            let y = op.transpose(&y, &[0, 3, 1, 4, 2, 5])?;
-            op.reshape_to(&y, &[0, c, h * ph, w * pw])?
+            super::restore_chw(op, &y, [h, w], c, [ph, pw])?
         } else {
             let y = op.reshape_to(&y, &[0, f, h, w, c, pt, ph, pw])?;
             let y = op.transpose(&y, &[0, 4, 1, 5, 2, 6, 3, 7])?;

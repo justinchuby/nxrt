@@ -1286,6 +1286,7 @@ mod kandinsky;
 mod ltx;
 mod lumina;
 mod prior;
+mod prx;
 mod refiners;
 mod sana;
 mod view;
