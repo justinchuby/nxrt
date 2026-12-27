@@ -53,6 +53,8 @@ use rotary::VolumeRotation;
 
 #[derive(Clone)]
 pub enum PatchPositions {
+    /// Positions are applied to attention after patch projection.
+    Rotary,
     /// A square position bank, cropped about the center of the raster.
     Cropped {
         side: usize,
@@ -104,26 +106,10 @@ fn position_bank_at(count: usize, width: usize, position: impl Fn(usize) -> f32)
 impl PatchGrid {
     pub(super) fn embed(&self, op: &mut OpBuilder<'_>, sample: Value) -> Result<Value> {
         let [rows, columns] = self.extent.map(|n| n / self.patch);
+        let projection = self.projection(op)?;
+        let y = self.project_grid(op, &projection, sample, rows * columns)?;
         let count = rows * columns;
         let d = self.width;
-        let kernel = read_parameter(op, &self.kernel, F)?;
-        // A flattened [out, channel * patch_h * patch_w] projection
-        // already has OIHW order. Reshape the weight instead of transposing
-        // and materializing every input patch.
-        let kernel = if self.kernel.binding().logical_shape.len() == 2 {
-            let p = self.patch as i64;
-            op.reshape_to(&kernel, &[d as i64, self.channels as i64, p, p])?
-        } else {
-            kernel
-        };
-        let bias = read_parameter(op, &self.bias, F)?;
-        let y = op.onnx(
-            "Conv",
-            &[(&sample).into(), (&kernel).into(), (&bias).into()],
-            &[("strides", Attribute::Ints(vec![self.patch as i64; 2]))],
-        )?;
-        let y = op.reshape_to(&y, &[0, d as i64, count as i64])?;
-        let y = op.transpose(&y, &[0, 2, 1])?;
         if let PatchPositions::Cropped { side, bank, origin } = &self.positions {
             let side = *side;
             let [top, left] = *origin;
@@ -174,6 +160,38 @@ impl PatchGrid {
         }
         let pos = op.constant(&TensorData::from_raw(F, vec![1, count, d], data))?;
         op.add(&y, &pos)
+    }
+    pub(super) fn projection(&self, op: &mut OpBuilder<'_>) -> Result<[Value; 2]> {
+        let d = self.width;
+        let kernel = read_parameter(op, &self.kernel, F)?;
+        // A flattened [out, channel * patch_h * patch_w] projection
+        // already has OIHW order. Reshape the weight instead of transposing
+        // and materializing every input patch.
+        let kernel = if self.kernel.binding().logical_shape.len() == 2 {
+            let p = self.patch as i64;
+            op.reshape_to(&kernel, &[d as i64, self.channels as i64, p, p])?
+        } else {
+            kernel
+        };
+        let bias = read_parameter(op, &self.bias, F)?;
+        Ok([kernel, bias])
+    }
+    pub(super) fn project_grid(
+        &self,
+        op: &mut OpBuilder<'_>,
+        [kernel, bias]: &[Value; 2],
+        sample: Value,
+        count: usize,
+    ) -> Result<Value> {
+        let d = self.width;
+        let y = op.onnx(
+            "Conv",
+            &[(&sample).into(), kernel.into(), bias.into()],
+            &[("strides", Attribute::Ints(vec![self.patch as i64; 2]))],
+        )?;
+        let y = op.reshape_to(&y, &[0, d as i64, count as i64])?;
+        let y = op.transpose(&y, &[0, 2, 1])?;
+        Ok(y)
     }
 
     pub(super) fn restore(
