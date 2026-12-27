@@ -853,6 +853,9 @@ returns prompt-tagged, borrowed mask rows for association. Apply suppression
 on the detector raster. For the published Video profile, validate both the
 detector and selected low-resolution tracker masks with the planner's
 `association_pixels`; do not substitute upscaled tracker masks.
+Apply `clean_low_res_mask` to propagated logits before association and to
+new detector masks only for output; detection filtering and external-mask
+initialization still use the original detector logits.
 Use `import_sam3_video_associator` to compare accepted detections with
 existing tracks on a common mask raster. It keeps prompt groups separate
 and returns new detections, unmatched and empty tracks, and candidates

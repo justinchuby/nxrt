@@ -5,6 +5,7 @@ use super::{
     },
     video_detections::read_video_policy,
     video_lifecycle::{Sam3VideoLifecycle, Sam3VideoLifecycleState, import_sam3_video_lifecycle},
+    video_mask_cleanup,
     video_memory_masks::prepare_sam3_video_memory_masks,
     video_occlusion::{Sam3VideoOcclusionPolicy, import_sam3_video_occlusion_policy},
     video_update::{
@@ -28,6 +29,7 @@ pub struct Sam3VideoFramePlanner {
     occlusion: Sam3VideoOcclusionPolicy,
     mask_side: NonZeroUsize,
     mask_pixels: NonZeroUsize,
+    fill_hole_area: usize,
 }
 
 /// Host metadata for one committed trajectory. Keep this alongside the
@@ -161,6 +163,7 @@ pub fn import_sam3_video_frame_planner(
     #[derive(Deserialize)]
     struct MaskGeometry {
         low_res_mask_size: Option<NonZeroUsize>,
+        fill_hole_area: Option<usize>,
     }
     let geometry: MaskGeometry = read_video_policy(directory, options)?;
     let mask_side = geometry
@@ -176,10 +179,25 @@ pub fn import_sam3_video_frame_planner(
         occlusion: import_sam3_video_occlusion_policy(directory, options)?,
         mask_side,
         mask_pixels,
+        fill_hole_area: geometry.fill_hole_area.unwrap_or(16),
     })
 }
 
 impl Sam3VideoFramePlanner {
+    /// Remove small holes and sprinkles from a propagated mask before
+    /// association, or from a new detector mask when constructing frame output.
+    /// Detection filtering and external-mask initialization use unmodified logits.
+    pub fn clean_low_res_mask(&self, shape: [usize; 2], mask: &mut [f32]) -> Result<()> {
+        let pixels = self.association_pixels(shape)?.get();
+        ensure!(
+            mask.len() == pixels && mask.iter().all(|value| !value.is_nan()),
+            "SAM3 Video mask cleanup expects {pixels} non-NaN logits for {shape:?}, received {} values; pass one complete low-resolution mask",
+            mask.len()
+        );
+        video_mask_cleanup::clean(mask, self.mask_side.get(), self.fill_hole_area);
+        Ok(())
+    }
+
     /// Validate the common low-resolution detector/selected-tracker raster.
     /// Association uses native low-resolution logits, not upscaled masks.
     pub fn association_pixels(&self, [height, width]: [usize; 2]) -> Result<NonZeroUsize> {
@@ -263,6 +281,58 @@ impl Sam3VideoFramePlanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sam3_video_cleanup_uses_eight_neighbors_and_preserves_tiny_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let planner = |area| {
+            std::fs::write(
+                &config,
+                format!(
+                    r#"{{"model_type":"sam3_video","low_res_mask_size":7,"fill_hole_area":{area}}}"#
+                ),
+            )
+            .unwrap();
+            import_sam3_video_frame_planner(dir.path(), ImportOptions::default()).unwrap()
+        };
+        let mut input = [-2.; 49];
+        for row in input.chunks_exact_mut(7).take(4) {
+            row[..4].fill(2.);
+        }
+        input[8] = 0.;
+        input[16] = -1.;
+        input[35] = 3.;
+        input[43] = 4.;
+        input[48] = 5.;
+
+        let mut one = input;
+        planner(1).clean_low_res_mask([7, 7], &mut one).unwrap();
+        let mut expected = input;
+        expected[48] = -0.1;
+        assert_eq!(one, expected);
+        let mut two = input;
+        let cleanup = planner(2);
+        cleanup.clean_low_res_mask([7, 7], &mut two).unwrap();
+        expected[8] = 0.1;
+        expected[16] = 0.1;
+        expected[35] = -0.1;
+        expected[43] = -0.1;
+        assert_eq!(two, expected);
+
+        let mut tiny = [-2.; 49];
+        tiny[0] = 2.;
+        cleanup.clean_low_res_mask([7, 7], &mut tiny).unwrap();
+        assert_eq!(tiny[0], 2.);
+        let mut disabled = input;
+        planner(0)
+            .clean_low_res_mask([7, 7], &mut disabled)
+            .unwrap();
+        assert_eq!(disabled, input);
+        tiny[0] = f32::NAN;
+        assert!(cleanup.clean_low_res_mask([7, 7], &mut tiny).is_err());
+        assert!(tiny[0].is_nan());
+    }
 
     #[test]
     fn sam3_video_frame_plan_replays_and_keeps_output_hiding_separate() {
