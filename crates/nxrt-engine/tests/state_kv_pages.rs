@@ -497,3 +497,28 @@ mod layers;
 
 #[path = "state_kv_pages/replica.rs"]
 mod replica;
+
+/// Shape slices use the query heads even for grouped attention. The final
+/// axis is the logical key length, independent of allocation capacity.
+fn live_score_grid(
+    g: &mut GraphBuilder,
+    history: &nxrt_mobius::builder::KvState,
+    q: &nxrt_mobius::builder::Value,
+    mask: &nxrt_mobius::builder::Value,
+) -> anyhow::Result<nxrt_mobius::builder::Value> {
+    use nxrt_ir::Attribute::Int;
+    let [k, _] = history.read(&mut g.ops())?;
+    let q_axes = g.ops().onnx("Shape", &[q.into()], &[("end", Int(3))])?;
+    let length = g.ops().onnx(
+        "Shape",
+        &[(&k).into()],
+        &[("start", Int(2)), ("end", Int(3))],
+    )?;
+    let target = g.ops().onnx(
+        "Concat",
+        &[(&q_axes).into(), (&length).into()],
+        &[("axis", Int(0))],
+    )?;
+    Ok(g.ops()
+        .onnx("Expand", &[mask.into(), (&target).into()], &[])?)
+}

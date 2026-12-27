@@ -2231,15 +2231,31 @@ They check which path exported the history and how many bytes moved.
 #### Broadcast masks in row plans
 
 Native and recognized tensor invocations can borrow the source of a
-private ONNX `Expand` for Boolean visibility or FP32 bias. The shape must
-be an immutable inline vector. Prove each repeated axis from the source
-and target, then check both operands against the live KV version. Only
-leading axes may repeat. The row reader still needs the exact key length.
+private ONNX `Expand` for Boolean visibility or FP32 bias. Accept a
+constant inline shape or derive the score axes from the reader itself.
 
 ```text
-keep [L] → Expand [1,H,U,L] → Where(keep, 0, −∞) → KVAttention
-  └──────────────────────────────────────────────→ row reader
+Shape(Q)[0:3] ──┐
+                ├─ Concat ── [B,Hq,U,L] ─┐
+Shape(K)[2:3] ──┘                        ↓
+keep [L] ───────────────────────────── Expand → Where(keep, 0, −∞) → KVAttention
+  └────────────────────────────────────────────────────────────────→ row reader
 ```
+
+The query slices must cover its first three axes in order. The key
+slice must read this exact version through `KVRead`, the corresponding
+tensor key or its identity projection. GQA uses the query head count.
+Check the declared grid against the live shapes even if a dimension
+was assigned a new symbol on reload.
+
+The expanded operand always covers the full key axis. A target ending
+in one only preserves the supplied key length. A target supplying the
+full length can also repeat one source key across the whole axis. For
+example, `[Hq,U,1]` can disable individual rows. The EP must support
+`broadcast_keys` on that reader. Use the stored width to address each
+row, then apply its single value to all eligible keys. Plain masks and
+readers sharing a source without this expansion still require exact
+coverage. Tensor replicas stage repeated values in the projected window.
 
 The selection may precede or follow expansion. Exact FP32 scalar zero
 and negative infinity let the reader use Boolean visibility directly.

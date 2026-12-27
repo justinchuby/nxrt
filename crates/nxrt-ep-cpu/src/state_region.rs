@@ -87,7 +87,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
             };
             let key_range = |remaining| AttentionWindow::reader_range(reader, end, remaining);
             let span = match visibility {
-                Some(([1, 1, 1, _], visible)) => {
+                Some(([1, 1, 1, l], visible)) if l == end => {
                     // The first query has the earliest window start and
                     // the last query aligns with the final key. Older holes
                     // cannot force per-key filtering inside this chunk.
@@ -113,11 +113,11 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 let token = index % rows.row_count();
                 let (lo, hi) = key_range(rows.row_count() - token);
                 let (lo, hi) = (lo.max(first), hi.min(last));
-                let range = |[_, h, u, _]: [usize; 4]| {
+                let range = |[_, h, u, width]: [usize; 4]| {
                     let start = ((if h == 1 { 0 } else { head * u })
                         + if u == 1 { 0 } else { token })
-                        * end;
-                    start..start + end
+                        * width;
+                    start..start + width
                 };
                 let read = RowRead {
                     history,
@@ -164,6 +164,15 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     }
                     KvScore::Mask(KvRowMask::Additive(shape, data)) => {
                         let row = &data[range(shape)];
+                        if let [value] = row {
+                            let visible = *value != f32::NEG_INFINITY;
+                            read.attend(
+                                keys.take(if visible { end } else { 0 }),
+                                Some(ScoreBias::Constant(*value)),
+                                &mut scores,
+                            )?;
+                            continue;
+                        }
                         // Skip hidden K/V and use the empty-row rule if all keys are hidden.
                         read.attend(
                             keys.filter(|&i| row[i] != f32::NEG_INFINITY),
@@ -183,7 +192,15 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     && span.is_none()
                 {
                     let row = &data[range(shape)];
-                    read.attend(keys.filter(|&i| row[i] == 1), bias, &mut scores)?;
+                    if let [keep] = row {
+                        read.attend(
+                            keys.take(if *keep == 1 { end } else { 0 }),
+                            bias,
+                            &mut scores,
+                        )?;
+                    } else {
+                        read.attend(keys.filter(|&i| row[i] == 1), bias, &mut scores)?;
+                    }
                 } else {
                     read.attend(keys, bias, &mut scores)?;
                 }
