@@ -693,6 +693,33 @@ on a suffix.
 
 ### 4.4 Session loading
 
+For direct tensor calls, select a manifest graph in a directory or ZIP and pass
+the returned IR and weight store to a Native session.
+
+```rust,ignore
+let (graph, weights) = nxrt_model_io::open_package_graph(
+    path,
+    None,
+    &onnx_model_package::SelectionRequest::named("cpu"),
+    &nxrt_loader::OnnxLoadLimits::default(),
+    None,
+)?;
+let session = InferenceSession::builder()
+    .model_graph(graph, weights)
+    .device(DevicePreference::Cpu)
+    .build()?;
+```
+
+The second argument selects a component. The default picks `model` or the sole
+component. The final argument accepts a mapping admission policy. Each selected
+JSON document is bounded by both the text budget and the 4 MiB package limit.
+Only graph dependencies are opened. The caller supplies tensor bindings and
+session options. Workflow metadata and tokenizers are optional and unused on
+this path. Keep the directory or ZIP immutable while mapped views are live.
+ZIP weights must use STORE and pass CRC verification before mapping.
+
+The following higher-level session builder integration remains a proposal.
+
 ```rust,ignore
 let session = InferenceSession::builder()
     .model("phi4-mini.ortpackage")

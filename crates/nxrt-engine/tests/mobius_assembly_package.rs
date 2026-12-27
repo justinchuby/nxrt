@@ -460,3 +460,107 @@ fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow:
 
 #[path = "mobius_assembly_package/paged.rs"]
 mod paged;
+
+#[test]
+fn stateless_classifier_runs_from_memory_directory_and_zip_without_workflow() -> anyhow::Result<()>
+{
+    use nxrt_model_io::open_package_graph;
+    use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+    use onnx_model_package::{SelectionRequest, archive::PackageWriter};
+
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let request = SelectionRequest::named("cpu");
+    let dir = tempfile::tempdir()?;
+    let variant = dir.path().join("cpu");
+    fs::create_dir(&variant)?;
+    let source = variant.join(WEIGHTS);
+    fs::write(&source, stateless_linear::safetensors(true))?;
+    let (graph, owner) = bind_graph_keyed_weights(
+        stateless_linear::graph(true),
+        &[KeyedWeightFile::safetensors(&source)],
+        None,
+        &limits,
+    )?;
+    let locations = [(source.canonicalize()?, WEIGHTS.to_owned())].into();
+    let bytes =
+        encode_model_with_external_data(&Model::new(&graph).with_weights(&owner), &locations)?;
+    fs::write(variant.join("classifier.onnx"), bytes)?;
+    fs::write(
+        dir.path().join("manifest.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": "1.0",
+            "components": {"classifier": {"component_name":"classifier","variants":{
+                "other":{"variant_directory":"absent","executor_info":{"nxrt":"missing.json"}},
+                "cpu":{"variant_directory":"cpu","executor_info":{"nxrt":{"model_file":"classifier.onnx"}}}
+            }}}
+        }))?,
+    )?;
+    let archive = dir.path().join("classifier.nxrtpackage");
+    let mut writer = PackageWriter::new(fs::File::create(&archive)?);
+    for member in [
+        "cpu/classifier.onnx",
+        "cpu/weights.safetensors",
+        "manifest.json",
+    ] {
+        let file = fs::File::open(dir.path().join(member))?;
+        writer = writer.add_file(member, file.metadata()?.len(), file)?;
+    }
+    drop(writer.finish()?);
+    let input = Tensor::from_f32(&[2, 3], &stateless_linear::INPUT)?;
+    let run = |graph: Graph, weights: Arc<nxrt_loader::WeightStore>| -> anyhow::Result<_> {
+        assert!(!nxrt_ir::state::uses_state_domain(&graph));
+        assert_eq!(graph.inputs().len(), 1);
+        assert_eq!(graph.outputs().len(), 1);
+        let weight = weights.named_initializer("weight").unwrap();
+        // An archive member has no reopenable filesystem path. Check the
+        // actual mapping and span used by the retained tensor for every source.
+        let (id, offset, length, _) = weights.external_mapping_key(weight.weight()).unwrap();
+        let view = weights.retained_bytes(weight.weight()).unwrap();
+        assert!(std::ptr::eq(
+            &*view,
+            weights.mmap_region_bytes(id, offset, length).unwrap()
+        ));
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, weights)
+            .device(DevicePreference::Cpu)
+            .build()?;
+        let outputs = session.run(&[("x", &input)])?;
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].shape, [2, 4]);
+        assert_eq!(outputs[0].to_vec_f32(), stateless_linear::expected(true));
+        Ok(view)
+    };
+    let original = run(graph, owner)?;
+    for path in [dir.path(), archive.as_path()] {
+        let small = nxrt_loader::OnnxLoadLimits {
+            text_bytes: 8.try_into().unwrap(),
+            ..limits
+        };
+        assert!(open_package_graph(path, None, &request, &small, None).is_err());
+        assert!(
+            open_package_graph(path, None, &SelectionRequest::named("other"), &limits, None)
+                .is_err()
+        );
+        let (graph, weights) = open_package_graph(path, None, &request, &limits, None)?;
+        // Only the returned view survives the reader, graph, weight store and session.
+        let retained = run(graph, weights)?;
+        assert_eq!(&*retained, &*original);
+    }
+
+    // Corrupt a separate copy, never bytes that still back a live mapping.
+    let mut corrupt = fs::read(&archive)?;
+    let zip = onnx_model_package::archive::PackageArchive::open(
+        std::io::Cursor::new(&corrupt),
+        Default::default(),
+    )?;
+    let span = zip.stored_range_unverified_full("cpu/weights.safetensors")?;
+    corrupt[span.end as usize - 1] ^= 1;
+    let damaged = dir.path().join("damaged.nxrtpackage");
+    fs::write(&damaged, corrupt)?;
+    let error = open_package_graph(&damaged, None, &request, &limits, None).unwrap_err();
+    assert!(
+        error.to_string().contains("cpu/weights.safetensors"),
+        "{error}"
+    );
+    Ok(())
+}

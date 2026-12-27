@@ -1,12 +1,69 @@
 //! Keep archive parsing and logical member resolution at package ingress.
 use crate::{ModelIoError, Result};
-use nxrt_loader::{LoaderError, PackageMembers};
+use nxrt_loader::{
+    ExternalMappingAdmission, LoaderError, OnnxLoadLimits, PackageGraphs, PackageMembers,
+    PackageRoot, WeightStore,
+};
 use onnx_model_package::archive::{Limits, PackageArchive};
+use onnx_model_package::{ModelPackage, SelectionRequest};
 use std::{
     fs::File,
     path::Path,
     sync::{Arc, Mutex},
 };
+
+/// Open a source graph and its external weights from a manifest directory or ZIP.
+/// Passing no component selects the manifest's default model. This does not
+/// interpret workflow metadata, tokenizer declarations or execution options.
+/// Keep the selected files immutable for the lifetime of all mapped views.
+pub fn open_package_graph(
+    path: &Path,
+    component: Option<&str>,
+    request: &SelectionRequest,
+    limits: &OnnxLoadLimits,
+    admission: Option<Arc<dyn ExternalMappingAdmission>>,
+) -> Result<(onnx_std::ir::Graph, Arc<WeightStore>)> {
+    let root = path.canonicalize()?;
+    let limit = limits.text_bytes.get() as u64;
+    let invalid = |e: onnx_model_package::PackageError| {
+        ModelIoError::InvalidArgument(format!("select graph in {}: {e}", path.display()))
+    };
+    let (source, model) = if root.is_dir() {
+        let package = ModelPackage::open_bounded(&root, limit).map_err(invalid)?;
+        let name = match component {
+            Some(name) => name,
+            None => package.manifest().model_component_name().map_err(invalid)?,
+        };
+        let selected = package.select_index(name, request).map_err(invalid)?;
+        (
+            PackageRoot::Directory(root.into()),
+            selected.model_path().map_err(invalid)?,
+        )
+    } else if root.is_file() {
+        let members = Members::open(File::open(&root)?)?;
+        let member = members
+            .lock()
+            .map_err(|e| ModelIoError::InvalidArgument(e.to_string()))?
+            .select_graph(component, request, limit)
+            .map_err(invalid)?;
+        let model = root.join(member);
+        (
+            PackageRoot::Members {
+                label: root.into(),
+                source: Arc::new(members),
+            },
+            model,
+        )
+    } else {
+        return Err(ModelIoError::InvalidArgument(format!(
+            "expected a package directory or regular archive file at {}",
+            path.display()
+        )));
+    };
+    PackageGraphs::new(source, admission)
+        .source(&model, &[], limits)
+        .map_err(|e| ModelIoError::InvalidArgument(format!("load {}: {e}", model.display())))
+}
 
 pub(crate) struct Members {
     file: Arc<File>,
