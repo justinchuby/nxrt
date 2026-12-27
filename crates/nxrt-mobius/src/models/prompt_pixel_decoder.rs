@@ -127,9 +127,17 @@ pub(super) fn nearest_like(op: &mut OpBuilder<'_>, x: &Value, skip: &Value) -> R
         &[(&shape).into(), Input::Ints(&[2]), Input::Ints(&[4])],
         &[],
     )?;
+    nearest_resize(op, x, Input::Missing, (&sizes).into())
+}
+pub(super) fn nearest_resize(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    scales: Input<'_>,
+    sizes: Input<'_>,
+) -> Result<Value> {
     op.onnx(
         "Resize",
-        &[x.into(), Input::Missing, Input::Missing, (&sizes).into()],
+        &[x.into(), Input::Missing, scales, sizes],
         &[
             ("axes", Attribute::Ints(vec![2, 3])),
             ("mode", Attribute::String(b"nearest".to_vec())),
