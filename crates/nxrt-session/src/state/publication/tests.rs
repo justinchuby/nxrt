@@ -507,3 +507,86 @@ fn passive_receipt_crosses_threads_without_retaining_or_aborting_the_owner() {
     assert_eq!(lost.outcome(), Some(&WriteOutcome::Aborted));
     assert_eq!(revoked.outcome(), Some(&WriteOutcome::Aborted));
 }
+
+#[test]
+fn promotion_requires_both_ends_of_the_exact_fork() {
+    let parent = StateHandle::new(String::from("base"));
+    let base = parent.pin().unwrap();
+    let (child, point) = base.fork_for_promotion();
+    let (sibling, other) = base.fork_for_promotion();
+    let chosen = child
+        .reserve(&child.version().unwrap())
+        .unwrap()
+        .publish_pinned("selected".into())
+        .unwrap();
+    let next = child
+        .reserve(chosen.version())
+        .unwrap()
+        .publish("later".into())
+        .unwrap();
+    let ticket = || parent.reserve(point.parent()).unwrap();
+    let wrong = sibling
+        .reserve(&sibling.version().unwrap())
+        .unwrap()
+        .publish_pinned("wrong".into())
+        .unwrap();
+    assert_eq!(chosen.version().epoch(), wrong.version().epoch());
+    assert_eq!(
+        ticket().promote(&point, &wrong).err(),
+        Some(StateConflict::WrongBranch)
+    );
+    assert_eq!(
+        ticket().promote(&other, &chosen).err(),
+        Some(StateConflict::WrongBranch)
+    );
+    assert_eq!(
+        child.reserve(&next).unwrap().promote(&point, &chosen).err(),
+        Some(StateConflict::Foreign)
+    );
+    let cancelled = ticket();
+    let receipt = cancelled.receipt();
+    assert_eq!(cancelled.cancellation().cancel(), WriteOutcome::Aborted);
+    let winner = ticket();
+    assert_eq!(
+        cancelled.promote(&point, &chosen).err(),
+        Some(StateConflict::Cancelled)
+    );
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert_eq!(
+        parent.reserve(point.parent()).err(),
+        Some(StateConflict::Busy)
+    );
+    let receipt = winner.receipt();
+    let promoted = winner.promote(&point, &chosen).unwrap();
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(promoted.version().clone()))
+    );
+    assert_eq!(promoted.version().epoch(), 1);
+    assert_ne!(promoted.version(), chosen.version());
+    assert!(std::ptr::eq(promoted.get(), chosen.get()));
+    assert_eq!(child.pin().unwrap().get(), "later");
+
+    // Even restoring the identical backing cannot revive a stale proof.
+    let restored = parent
+        .reserve(promoted.version())
+        .unwrap()
+        .restore(&base)
+        .unwrap();
+    let stale = parent.reserve(&restored).unwrap();
+    assert_eq!(
+        stale.promote(&point, &chosen).err(),
+        Some(StateConflict::Stale {
+            expected: 0,
+            actual: 2
+        })
+    );
+    assert_eq!(parent.version().unwrap(), restored);
+    assert!(std::ptr::eq(base.get(), parent.pin().unwrap().get()));
+    drop(parent);
+    drop(child);
+    drop(promoted);
+    assert_eq!(base.try_into_value().ok().as_deref(), Some("base"));
+    assert_eq!(chosen.try_into_value().ok().as_deref(), Some("selected"));
+    assert_eq!(point.parent().epoch(), 0);
+}

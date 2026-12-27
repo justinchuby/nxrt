@@ -805,6 +805,49 @@ See the [multi-slot tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 for rollback on a second-slot allocation failure, read-only access,
 cross-session forks and explicit branch selection with a one-page budget.
 
+### Promoting a fork
+
+Use an ordinary `fork()` for independent work. When several branches
+compete to continue one request, fork with a `ForkPoint`. Each point
+records the direct parent version and the new child identity. It holds
+no state payload, page, writer or link to earlier ancestors.
+
+```rust,ignore
+let (child, point) = parent.pin()?.fork_for_promotion();
+let selected = step.run(child.reserve(&child.version()?)?, &inputs)?.state;
+// Other branches can compute without reserving the parent.
+let committed = parent.reserve(point.parent())?.promote(&point, &selected)?;
+```
+
+```text
+parent @7 ──────┬─────────────────────────────────────► parent @8
+                │                                           ▲
+                ├── child A @0 ──► A @1 (pin) ──► A @2     │
+                │                    └── promote A @1 ──────┘
+                └── child B @0 ──► B @1 (now stale for parent @7)
+```
+
+The caller chooses a **committed, complete child snapshot**. It may be
+a previously accepted KV prefix or a whole step with coupled recurrent
+and RNG state. Recover partial work in the child first. Promotion shares
+that immutable bundle in one parent commit, without copying or consuming
+the child. Child updates after the pin are independent. The caller must
+coordinate any external effects and outputs with publication.
+
+A sibling, grandchild or unrelated pin fails the child check. For nested
+choices, promote one edge at a time from the leaf upward. Each edge has
+its own atomic commit. A stale outer choice leaves the inner result on
+its own branch. Any intervening parent commit invalidates the point,
+including restoration of identical data. Cancellation and receipts use
+the ordinary writer contract. Dropping rejected branches releases their
+ownership subject to remaining pins and in-flight work.
+
+For direct managed components, call `snapshot.fork_for_promotion()?`
+and `parent.promote(&point, &selected_snapshot)?`. Branch permission
+covers every group in the bundle. This API does not transfer state across
+workflow owners. See the [nested two-slot test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
+for selection at empty, partial and full page boundaries.
+
 ### Selecting a retained outcome
 
 A component invocation is an observable boundary. The runtime cannot assume
