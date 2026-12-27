@@ -736,15 +736,19 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
     let [b, h, q, _] = B::shape(&query);
     let physical = B::shape(&key);
     use super::indexed::MaskStorage;
-    let packed = matches!(&layout, CacheLayout::Indexed { pages, .. } if pages.mask_storage == MaskStorage::Packed);
-    let row_ends = matches!(&layout, CacheLayout::Indexed { pages, .. } if pages.mask_storage == MaskStorage::RowEnds);
+    let storage = match &layout {
+        CacheLayout::Indexed { pages, .. } => pages.mask_storage,
+        _ => MaskStorage::Bias,
+    };
+    let packed = storage == MaskStorage::Packed;
+    let row_bounds = matches!(storage, MaskStorage::RowEnds | MaskStorage::Intervals);
     let mut inputs = vec![(c"query", query), (c"key", key)];
     let ([_, kh, k, key_width], read_key) =
         layout.bind(physical, &mut inputs, ["key", "kpos", "key_head", "d"]);
     // A score slice covers four keys. Reuse the query read across valid
     // lanes while retaining the order of the depth reduction for each key.
     let reuse_query = q == 1
-        && !row_ends
+        && !row_bounds
         && key_width % 4 == 0
         && k % 4 == 0
         && o.lengths.is_none()
@@ -827,18 +831,26 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         inputs.push((c"lengths", lengths));
         code.push_str(SCORE_LENGTHS);
     }
-    if row_ends {
+    if row_bounds {
         // Keep the original length for aligning the causal/window frontier.
         code.push_str(
             r#"
   int mb = args.mask_batches == 1 ? 0 : batch;
   int mh = args.mask_heads == 1 ? 0 : head % args.query_heads;
   int mq = args.mask.Width() == 1 ? 0 : qpos;
-  valid = min(valid, args.mask.Read(mq, mb * args.mask_heads + mh, 0, 0).x);
+  int4 bounds = args.mask.Read(mq, mb * args.mask_heads + mh, 0, 0);
 "#,
         );
+        code.push_str(if storage == MaskStorage::Intervals {
+            "valid = min(valid, bounds.y);\n"
+        } else {
+            "valid = min(valid, bounds.x);\n"
+        });
     }
     code.push_str(SCORE_BOUNDS);
+    if storage == MaskStorage::Intervals {
+        code.push_str("blocked = blocked || kpos < bounds.x;\n");
+    }
     if o.window > 0 {
         code.push_str(SCORE_WINDOW);
     }
@@ -855,7 +867,7 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         && o.padding.is_none();
     if packed {
         code.push_str("if (visible[lane] == 0) { result[lane] = negative_infinity; continue; }\n");
-    } else if early_boolean && !row_ends {
+    } else if early_boolean && !row_bounds {
         code.push_str(MASK_COORDINATES);
         code.push_str(MASK_BOOLEAN_EARLY);
     }
@@ -3197,8 +3209,10 @@ pub(super) fn compile_with_pages(
                     true,
                 )
             }
-            // A signed exclusive end already occupies one word per row.
-            Some(MaskStorage::RowEnds) => (builder.word_input(shape)?, true),
+            // Signed bounds already use the shader word representation.
+            Some(MaskStorage::RowEnds | MaskStorage::Intervals) => {
+                (builder.word_input(shape)?, true)
+            }
             Some(MaskStorage::Bias) | None => (builder.float_input(shape)?, false),
         };
         Some(Bias {

@@ -4360,8 +4360,24 @@ the chunk, the projection and its local lengths are empty. The write
 still commits all 35 rows if accepted.
 
 When each reader has one query and all use the same page-aligned chunk
-size, the table itself enforces membership. Other chunks need Boolean
-visibility over the projection. Explicit holes still apply in either case.
+size, the table itself enforces membership. Otherwise a chunk without
+holes needs just an INT32 pair per query. Compute the half-open interval
+on the observed history, intersect it with the common page projection
+and subtract the first projected key. An empty intersection has equal
+endpoints. Keep live lengths and windows separate so the same interval
+can serve readers with different alignment. Explicit holes still need
+Boolean visibility over the projection.
+
+```text
+[batch, 1, queries, 2]  ── Gather column 0 ── start <= k ─┐
+                        └─ Gather column 1 ── k < end ───┴─ And → Attention
+                                              k = Range(0, capacity, 1)
+```
+
+The indexed Drift kernels read the two columns directly when the
+comparisons and gathers are private and exact. The streaming kernel
+iterates only over the intersection with the reader's own window.
+Providers executing the standard ONNX expressions may build the grid.
 
 Readers in the same graph can share a Boolean mask or FP32 additive bias
 when they consume the same score edge of the same KV version. A matching

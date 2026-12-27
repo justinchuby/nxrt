@@ -7,7 +7,7 @@ enum Score {
     Plain,
     Padding,
     Bias,
-    Chunk,
+    Chunk(usize),
     Prefix,
     PaddedPrefix,
     RepeatKeep,
@@ -44,8 +44,8 @@ fn bank(score: Score, fixed: Option<usize>, rules: &[KvVisibility]) -> anyhow::R
                 keep.as_ref(),
             )?)
         }
-        Score::Chunk => Some(
-            nxrt_mobius::nn::ChunkedAttentionMask::new(16)?.same_chunk_for_history(
+        Score::Chunk(size) => Some(
+            nxrt_mobius::nn::ChunkedAttentionMask::new(size)?.same_chunk_for_history(
                 &mut g.ops(),
                 &q,
                 &source,
@@ -165,7 +165,7 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
         Score::Plain,
         Score::Padding,
         Score::Bias,
-        Score::Chunk,
+        Score::Chunk(16),
         Score::Prefix,
         Score::PaddedPrefix,
         Score::RepeatKeep,
@@ -174,7 +174,7 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
         let masks: [Vec<_>; 2] = std::array::from_fn(|i| {
             let n = [2, 17][i];
             match score {
-                Score::Plain | Score::Chunk | Score::Prefix => vec![],
+                Score::Plain | Score::Chunk(_) | Score::Prefix => vec![],
                 Score::RepeatKeep => vec![("scalar", KvRowMask::Boolean([1, 2, 4, 1], &scalar))],
                 Score::RepeatBias => vec![("scalar", KvRowMask::Additive([1, 2, 4, 1], &repeated))],
                 Score::Padding | Score::PaddedPrefix => {
@@ -232,7 +232,9 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                             {
                                 continue;
                             }
-                            if matches!(score, Score::Chunk) && (k as i32 / 16 != pos / 16) {
+                            if let Score::Chunk(size) = score
+                                && k as i32 / size as i32 != pos / size as i32
+                            {
                                 continue;
                             }
                             if matches!(score, Score::RepeatKeep | Score::RepeatBias)
@@ -284,7 +286,11 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                         assert_eq!(ports["ends"].host_upload_bytes, 2 * 4 * 4);
                         assert!(!ports.contains_key("mask"));
                     }
-                    Score::Chunk | Score::PaddedPrefix => {
+                    Score::Chunk(_) => {
+                        assert!(!ports.contains_key("mask"));
+                        assert_eq!(ports["bounds"].host_upload_bytes, 2 * 4 * 8);
+                    }
+                    Score::PaddedPrefix => {
                         assert_eq!(ports["mask"].host_upload_bytes, 2 * 4 * 32)
                     }
                     Score::Padding => assert_eq!(ports["mask"].host_upload_bytes, 2 * 32),
@@ -314,6 +320,8 @@ pub(super) fn long_bank(
         (1, false, Score::Padding),
         (1, false, Score::Prefix),
         (18, false, Score::Prefix),
+        // Cross an unaligned boundary eight keys before the live end.
+        (18, false, Score::Chunk(n - 8)),
         (18, true, Score::Prefix),
         (18, true, Score::PaddedPrefix),
         (18, false, Score::PaddedPrefix),
@@ -342,6 +350,7 @@ pub(super) fn long_bank(
         // multi-query bank also needs live lengths for row alignment.
         let repeated = matches!(score, Score::RepeatKeep | Score::RepeatBias);
         let prefix = matches!(score, Score::Prefix);
+        let chunk = matches!(score, Score::Chunk(_));
         let length_bytes = if queries == 1 && !repeated && !prefix {
             0
         } else {
@@ -355,6 +364,7 @@ pub(super) fn long_bank(
                     0
                 }
             }
+            Score::Chunk(_) => queries * 8,
             Score::RepeatKeep => queries * 2,
             Score::RepeatBias => queries * 2 * 4,
             _ => pages * 16,
@@ -398,13 +408,19 @@ pub(super) fn long_bank(
         }];
         let feeds = KvRowInputs {
             rows: &q,
-            masks: if prefix { &[] } else { &masks },
+            masks: if prefix || chunk { &[] } else { &masks },
         };
         let (result, writes) = reader.read(&[(pin, feeds)])?;
         assert_eq!(writes.pages, if local { 2 } else { pages });
         assert_eq!(result[0][0].len(), 2 * queries * 2);
         for (i, v) in result[0][0].chunks_exact(2).enumerate() {
-            let x = if prefix {
+            let x = if let Score::Chunk(size) = score {
+                if n - queries + i % queries < size {
+                    1.
+                } else {
+                    1. + 16. / (n - size) as f32
+                }
+            } else if prefix {
                 if i % queries != queries - 1 {
                     1.
                 } else if local {
@@ -422,7 +438,7 @@ pub(super) fn long_bank(
             } else {
                 17.
             };
-            if prefix && !local && i % queries != queries - 1 {
+            if (prefix && !local && i % queries != queries - 1) || (chunk && x == 1.) {
                 // The uniform denominator is no longer a power of two.
                 // Summing 32753 copies of 1/32753 in FP32 gives 0.999664.
                 // Including the final 17 would instead give 1 + 16/32768.
@@ -437,7 +453,10 @@ pub(super) fn long_bank(
         let stats = reader
             .binding_transfers()
             .collect::<std::collections::HashMap<_, _>>();
-        if prefix {
+        if chunk {
+            assert!(!stats.contains_key("mask"));
+            assert_eq!(stats["bounds"].host_upload_bytes, mask_bytes as u64);
+        } else if prefix {
             assert!(!stats.contains_key("mask"));
             if queries > 1 && !local {
                 assert_eq!(stats["ends"].host_upload_bytes, mask_bytes as u64);

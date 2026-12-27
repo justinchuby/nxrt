@@ -34,6 +34,7 @@ pub(super) enum MaskStorage {
     Bias,
     Packed,
     RowEnds,
+    Intervals,
 }
 
 impl MaskStorage {
@@ -41,7 +42,7 @@ impl MaskStorage {
         match self {
             Self::Bias => DataType::Float32,
             Self::Packed => DataType::Bool,
-            Self::RowEnds => DataType::Int32,
+            Self::RowEnds | Self::Intervals => DataType::Int32,
         }
     }
 }
@@ -245,9 +246,38 @@ fn mask_broadcast(
         .then_some((source, n.id()))
 }
 
-/// Less(Range(0, keys, 1), end) broadcasts a signed exclusive bound
-/// over the complete key axis. Only the bound is a live shader operand.
-fn row_ends(g: &Graph, mask: ValueId, scores: [usize; 4]) -> Option<(ValueId, Vec<NodeId>)> {
+fn bound_column(g: &Graph, id: ValueId, index: i32) -> Option<(ValueId, NodeId)> {
+    let n = g.node(g.value(id).producer()?);
+    let &[Some(bounds), Some(column)] = n.inputs() else {
+        return None;
+    };
+    if !n.is_default_domain()
+        || n.op_type != "Gather"
+        || g.effective_opset(n)? == 0
+        || !n.overload.is_empty()
+        || n.has_runtime_artifact()
+        || n.outputs() != [Some(id)]
+        || n.attributes.len() != 1
+        || n.attr("axis")?.as_int()? != 3
+        || !g.is_constant_initializer(column)
+        || shape(g, column, DataType::Int32)? != [1]
+    {
+        return None;
+    }
+    let WeightRef::Inline(t) = g.initializer(column)? else {
+        return None;
+    };
+    (t.dtype == DataType::Int32 && t.dims == [1] && t.data.as_slice() == index.to_le_bytes())
+        .then_some((bounds, n.id()))
+}
+
+/// Prove k < end or start <= k < end over the complete key axis.
+/// Both forms bind a single signed operand, with one or two words per row.
+fn row_bounds(
+    g: &Graph,
+    mask: ValueId,
+    scores: [usize; 4],
+) -> Option<(ValueId, MaskStorage, Vec<NodeId>)> {
     let producer = |id, op: &str, version| {
         let n = g.node(g.value(id).producer()?);
         (n.is_default_domain()
@@ -262,7 +292,22 @@ fn row_ends(g: &Graph, mask: ValueId, scores: [usize; 4]) -> Option<(ValueId, Ve
             && !g.is_initializer(id))
         .then_some(n)
     };
-    let less = producer(mask, "Less", 9)?;
+    let mut nodes = Vec::new();
+    let (lower, upper) = if let Some(and) = producer(mask, "And", 7) {
+        let &[Some(a), Some(b)] = and.inputs() else {
+            return None;
+        };
+        nodes.push(and.id());
+        let (lower, upper) = if producer(a, "Less", 9).is_some() {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        (Some(lower), upper)
+    } else {
+        (None, mask)
+    };
+    let less = producer(upper, "Less", 9)?;
     let &[Some(keys), Some(ends)] = less.inputs() else {
         return None;
     };
@@ -277,7 +322,39 @@ fn row_ends(g: &Graph, mask: ValueId, scores: [usize; 4]) -> Option<(ValueId, Ve
     {
         return None;
     }
-    let mut nodes = vec![less.id()];
+    nodes.push(less.id());
+    let (source, storage) = if let Some(lower) = lower {
+        let ge = producer(lower, "GreaterOrEqual", 12)?;
+        let &[Some(k), Some(starts)] = ge.inputs() else {
+            return None;
+        };
+        // Require both columns from the same operand in start/end
+        // order. An observed intermediate keeps the original graph.
+        let (bounds, start_node) = bound_column(g, starts, 0)?;
+        let (other, end_node) = bound_column(g, ends, 1)?;
+        let private = |v| {
+            g.uses(v).len() == 1
+                && !g.outputs().contains(&v)
+                && !g.value(v).is_graph_input()
+                && !g.is_initializer(v)
+        };
+        if k != keys
+            || ![lower, upper, starts, ends].into_iter().all(private)
+            || [lower, upper].into_iter().any(|v| {
+                g.value(v).tensor_dtype() != Some(DataType::Bool)
+                    || g.value(v).tensor_shape() != g.value(mask).tensor_shape()
+            })
+            || bounds != other
+            || shape(g, starts, DataType::Int32)? != dims
+            || shape(g, bounds, DataType::Int32)? != [dims[0], dims[1], dims[2], 2]
+        {
+            return None;
+        }
+        nodes.extend([ge.id(), start_node, end_node]);
+        (bounds, MaskStorage::Intervals)
+    } else {
+        (ends, MaskStorage::RowEnds)
+    };
     let literal = |id| {
         if !g.is_constant_initializer(id) {
             return None;
@@ -313,11 +390,11 @@ fn row_ends(g: &Graph, mask: ValueId, scores: [usize; 4]) -> Option<(ValueId, Ve
                 return None;
             }
         }
-        if g.uses(keys).len() == 1 {
+        if g.uses(keys).len() == 1 + usize::from(lower.is_some()) {
             nodes.push(range.id());
         }
     }
-    Some((ends, nodes))
+    Some((source, storage, nodes))
 }
 
 struct Candidate {
@@ -362,9 +439,9 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
             return None;
         }
         let mask = if dtype == DataType::Bool
-            && let Some((source, nodes)) = row_ends(g, mask, scores)
+            && let Some((source, storage, nodes)) = row_bounds(g, mask, scores)
         {
-            mask_storage = MaskStorage::RowEnds;
+            mask_storage = storage;
             mask_projection = Some((mask, nodes));
             source
         } else {
@@ -405,7 +482,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     }
     let (mut geometry, mask) = (attention.geometry, attention.mask);
     if mask_projection.is_some()
-        && mask_storage != MaskStorage::RowEnds
+        && matches!(mask_storage, MaskStorage::Bias | MaskStorage::Packed)
         && inputs[3].last() == Some(&1)
     {
         // The scalar-mask flag selects key zero only. B/H/Q still index the operand.
@@ -981,7 +1058,7 @@ mod tests {
         g
     }
 
-    fn with_ends(page: usize, rows: usize, folded: bool) -> Graph {
+    fn with_bounds(page: usize, rows: usize, folded: bool, interval: bool) -> Graph {
         let mut g = with_pages(1, 2, page);
         let (q, y) = (g.inputs()[0], g.outputs()[0]);
         g.value_mut(q).set_shape(static_shape([2, 2, rows, 4]));
@@ -1007,17 +1084,52 @@ mod tests {
             });
             g.insert_node(Node::new(NodeId(0), "Range", args.to_vec(), vec![keys]));
         }
-        let ends = g.create_value(DataType::Int32, static_shape([2, 2, rows, 1]));
+        let columns = if interval { 2 } else { 1 };
+        let bounds = g.create_value(DataType::Int32, static_shape([2, 2, rows, columns]));
         let lengths = g.create_value(DataType::Int64, static_shape([2]));
-        g.add_input(ends);
+        g.add_input(bounds);
         g.add_input(lengths);
-        let mask = g.create_value(DataType::Bool, static_shape([2, 2, rows, width]));
-        g.insert_node(Node::new(
-            NodeId(0),
-            "Less",
-            vec![Some(keys), Some(ends)],
-            vec![mask],
-        ));
+        let mut compare = |op, column: i32| {
+            let limit = if interval {
+                let index = g.create_value(DataType::Int32, static_shape([1]));
+                g.set_initializer(index, literal(vec![1], column.to_le_bytes().to_vec()));
+                let v = g.create_value(DataType::Int32, static_shape([2, 2, rows, 1]));
+                let mut n = Node::new(
+                    NodeId(0),
+                    "Gather",
+                    vec![Some(bounds), Some(index)],
+                    vec![v],
+                );
+                n.attributes
+                    .insert("axis".into(), nxrt_ir::Attribute::Int(3));
+                g.insert_node(n);
+                v
+            } else {
+                bounds
+            };
+            let mask = g.create_value(DataType::Bool, static_shape([2, 2, rows, width]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                op,
+                vec![Some(keys), Some(limit)],
+                vec![mask],
+            ));
+            mask
+        };
+        let upper = compare("Less", 1);
+        let mask = if interval {
+            let lower = compare("GreaterOrEqual", 0);
+            let mask = g.create_value(DataType::Bool, static_shape([2, 2, rows, width]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "And",
+                vec![Some(upper), Some(lower)],
+                vec![mask],
+            ));
+            mask
+        } else {
+            upper
+        };
         let id = g.value(y).producer().unwrap();
         let mut inputs = g.node(id).inputs().to_vec();
         inputs.extend([Some(mask), None, None, Some(lengths)]);
@@ -1029,7 +1141,7 @@ mod tests {
     fn row_ends_require_exact_ramp_and_private_strict_comparison() {
         for folded in [false, true] {
             for case in 0..5 {
-                let mut g = with_ends(2, 3, folded);
+                let mut g = with_bounds(2, 3, folded, false);
                 let id = g.value(g.outputs()[0]).producer().unwrap();
                 let mask = g.node(id).inputs()[3].unwrap();
                 let less = g.value(mask).producer().unwrap();
@@ -1069,33 +1181,102 @@ mod tests {
     }
 
     #[test]
-    fn streaming_row_ends_never_require_an_addressable_visibility_grid() {
-        let mut g = with_ends(65536, 4096, false);
-        Fuse { subgroup: true }
-            .run(&mut g, &PassContext::new())
-            .unwrap();
-        g.validate().unwrap();
-        assert_eq!(g.num_nodes(), 1);
-        let p = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
-        assert!(p.pages.mask_storage == MaskStorage::RowEnds);
-        assert_eq!(p.inputs[3], [2, 2, 4096, 1]);
+    fn intervals_require_private_exact_columns_and_comparisons() {
+        for folded in [false, true] {
+            for case in 0..8 {
+                let mut g = with_bounds(2, 3, folded, true);
+                let producer = |v| g.value(v).producer().unwrap();
+                let att = producer(g.outputs()[0]);
+                let mask = g.node(att).inputs()[3].unwrap();
+                let and = g.node(producer(mask));
+                let upper = and.inputs()[0].unwrap();
+                let lower = and.inputs()[1].unwrap();
+                let ge = producer(lower);
+                let start = g.node(ge).inputs()[1].unwrap();
+                let col = producer(start);
+                let end = g.node(producer(upper)).inputs()[1];
+                match case {
+                    0 => (),
+                    1 => g.add_output(lower),
+                    2 => g.add_output(start),
+                    3 => g.node_mut(ge).set_op_type("Greater"),
+                    4 => {
+                        g.replace_input(ge, 1, end);
+                    }
+                    5 => {
+                        g.node_mut(col)
+                            .attributes_mut()
+                            .insert("axis".into(), nxrt_ir::Attribute::Int(1));
+                    }
+                    6 => {
+                        let axis = g.node(col).inputs()[1].unwrap();
+                        g.set_initializer(
+                            axis,
+                            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                                DataType::Int32,
+                                vec![1],
+                                1i32.to_le_bytes().to_vec(),
+                            ))),
+                        );
+                    }
+                    _ => {
+                        let other = g.create_value(DataType::Int32, static_shape([2, 2, 3, 2]));
+                        g.add_input(other);
+                        g.replace_input(col, 0, Some(other));
+                    }
+                }
+                rewrite(&mut g);
+                let node = g.node(g.value(g.outputs()[0]).producer().unwrap());
+                let plan = Plan::resolve(&g, node).unwrap();
+                assert_eq!(plan.pages.mask_storage == MaskStorage::Intervals, case == 0);
+                assert_eq!(g.num_nodes() == 1, case == 0);
+                if case != 0 {
+                    assert_eq!(node.inputs()[3], Some(mask));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_row_bounds_never_require_an_addressable_visibility_grid() {
+        for (interval, storage, columns) in [
+            (false, MaskStorage::RowEnds, 1),
+            (true, MaskStorage::Intervals, 2),
+        ] {
+            let mut g = with_bounds(65536, 4096, false, interval);
+            Fuse { subgroup: true }
+                .run(&mut g, &PassContext::new())
+                .unwrap();
+            g.validate().unwrap();
+            assert_eq!(g.num_nodes(), 1);
+            let p = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+            assert!(p.pages.mask_storage == storage);
+            assert_eq!(p.inputs[3], [2, 2, 4096, columns]);
+        }
     }
 
     #[test]
     #[ignore = "requires a built Drift Metal backend with subgroup support"]
-    fn metal_row_ends_clip_signed_limits_on_both_indexed_paths() -> Result<()> {
+    fn metal_row_bounds_clip_signed_limits_on_both_indexed_paths() -> Result<()> {
         let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
         let backend = Arc::new(Backend::load(&path)?);
         assert!(backend.builder_api.supports_subgroup());
-        for page in [16usize, 256] {
-            let mut g = with_ends(page, 3, false);
+        for (page, interval) in [(16usize, false), (256, false), (16, true), (256, true)] {
+            let mut g = with_bounds(page, 3, false, interval);
             Fuse { subgroup: true }
                 .run(&mut g, &PassContext::new())
                 .unwrap();
             g.validate().unwrap();
             assert_eq!(g.num_nodes(), 1);
             let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
-            assert!(plan.pages.mask_storage == MaskStorage::RowEnds);
+            assert!(
+                plan.pages.mask_storage
+                    == if interval {
+                        MaskStorage::Intervals
+                    } else {
+                        MaskStorage::RowEnds
+                    }
+            );
             let kernel = plan.prepare(backend.clone())?;
             let q = [0f32; 48];
             let k = vec![0f32; 3 * page * 4];
@@ -1106,8 +1287,22 @@ mod tests {
             let table = [0i32, 1, 2, 2, 1, 0];
             let lengths = [2 * page as i64, page as i64];
             let p = page as i32;
-            let mut ends = [i32::MIN, p, 2 * p, i32::MAX, 1, 0, p, 0, i32::MAX, 0, 1, -1];
-            let mut expected = [0., 2., 4., 4., 2., 0., 10., 0., 10., 0., 10., 0.];
+            let ends = [i32::MIN, p, 2 * p, i32::MAX, 1, 0, p, 0, i32::MAX, 0, 1, -1];
+            let (mut words, mut expected) = if interval {
+                let starts = [0, i32::MIN, p, i32::MAX, -1, 0, p - 1, p, p, 0, 1, -2];
+                let pairs = starts
+                    .into_iter()
+                    .zip(ends)
+                    .flat_map(|(a, b)| [a, b])
+                    .collect::<Vec<_>>();
+                (pairs, [0., 2., 6., 0., 2., 0., 10., 0., 0., 0., 0., 0.])
+            } else {
+                (
+                    ends.to_vec(),
+                    [0., 2., 4., 4., 2., 0., 10., 0., 10., 0., 10., 0.],
+                )
+            };
+            let stride = words.len() / 4;
             for _ in 0..2 {
                 let fp = DataType::Float32;
                 let output = stream_tests::run(
@@ -1117,7 +1312,7 @@ mod tests {
                         (q.as_ptr().cast(), fp),
                         (k.as_ptr().cast(), fp),
                         (v.as_ptr().cast(), fp),
-                        (ends.as_ptr().cast(), DataType::Int32),
+                        (words.as_ptr().cast(), DataType::Int32),
                         (lengths.as_ptr().cast(), DataType::Int64),
                         (table.as_ptr().cast(), DataType::Int32),
                     ],
@@ -1126,9 +1321,11 @@ mod tests {
                     assert_eq!(row, [want; 3], "page {page}");
                 }
                 // Swap the heads independently because batch lengths differ.
-                for (input, reference) in ends.chunks_exact_mut(6).zip(expected.chunks_exact_mut(6))
+                for (input, reference) in words
+                    .chunks_exact_mut(stride * 2)
+                    .zip(expected.chunks_exact_mut(6))
                 {
-                    input.rotate_left(3);
+                    input.rotate_left(stride);
                     reference.rotate_left(3);
                 }
             }
