@@ -3817,10 +3817,9 @@ pub trait ExecutionProvider: Send + Sync {
     ///
     /// When a session belongs to a [`crate::SharedWeightGroup`], the executor
     /// calls this hook with the content-addressed [`crate::WeightId`] of each
-    /// constant input so the EP can compile/repack/upload once into `group` and
-    /// return the shared `Arc` to all sibling sessions with zero duplicate copies.
+    /// constant input. Use [`crate::SharedWeightSessionGuard::get_or_compile_ep_weight`]
+    /// to share the prepared artifact with siblings in this session's group.
     /// The default delegates to [`Self::prepare_static_constants`].
-    #[allow(clippy::too_many_arguments)]
     fn prepare_shared_static_constants(
         &self,
         node: &Node,
@@ -3828,7 +3827,6 @@ pub trait ExecutionProvider: Send + Sync {
         constant_inputs: &[bool],
         constants: &[Option<crate::KernelConstantInput<'_>>],
         _weight_ids: &[Option<crate::shared_weights::WeightId>],
-        _group: &crate::shared_weights::SharedWeightGroup,
         _session: &crate::shared_weights::SharedWeightSessionGuard,
     ) -> Result<Option<Arc<dyn Any + Send + Sync>>> {
         self.prepare_static_constants(node, opset, constant_inputs, constants)
