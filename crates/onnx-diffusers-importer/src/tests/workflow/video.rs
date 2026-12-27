@@ -1,32 +1,44 @@
 use super::*;
 
-fn snapshot(sky: bool) -> TempDir {
+fn snapshot(model: VideoDenoiser, depth: usize) -> TempDir {
+    let sky = matches!(model, VideoDenoiser::SkyReelsV2 { .. });
+    let vace = matches!(model, VideoDenoiser::WanVace { .. });
     let root = tempdir().unwrap();
     let t = if sky { 1 } else { 2 };
     let name = if sky {
         "SkyReelsV2Transformer3DModel"
+    } else if vace {
+        "WanVACETransformer3DModel"
     } else {
         "WanTransformer3DModel"
     };
     let mut cfg = json!({"_class_name":name,"patch_size":[t,2,2],"num_attention_heads":2,"attention_head_dim":8,
- "in_channels":2,"out_channels":1,"text_dim":10,"freq_dim":8,"ffn_dim":24,"num_layers":2,
+ "in_channels":2,"out_channels":1,"text_dim":10,"freq_dim":8,"ffn_dim":24,"num_layers":depth,
  "cross_attn_norm":!sky,"qk_norm":"rms_norm_across_heads","eps":1e-6,"image_dim":null,
  "added_kv_proj_dim":null,"rope_max_seq_len":16,"pos_embed_seq_len":null});
     if sky {
         cfg["num_frame_per_block"] = json!(2);
         cfg["inject_sample_info"] = json!(false);
     }
+    if vace {
+        cfg["vace_in_channels"] = json!(3);
+        cfg["vace_layers"] = json!([0, 2]);
+    }
     write(root.path(), "transformer/config.json", cfg);
+    let names = || {
+        (0..depth)
+            .map(|i| format!("blocks.{i}"))
+            .chain((0..if vace { 2 } else { 0 }).map(|i| format!("vace_blocks.{i}")))
+    };
     named_weights(
         &root
             .path()
             .join("transformer/diffusion_pytorch_model.safetensors"),
         "F32",
-        weight_values,
+        |name, n| weight_values(name.strip_prefix("vace_").unwrap_or(name), n),
         |tensor| {
             tensor("scale_shift_table", &[1, 2, 16]);
-            for i in 0..2 {
-                let n = format!("blocks.{i}");
+            for n in names() {
                 tensor(&format!("{n}.scale_shift_table"), &[1, 6, 16]);
                 for a in ["attn1", "attn2"] {
                     for axis in ["q", "k"] {
@@ -39,6 +51,13 @@ fn snapshot(sky: bool) -> TempDir {
                 tensor(&format!("{n}.bias"), &s[..1]);
             };
             pair("patch_embedding", &[16, 2, t, 2, 2]);
+            if vace {
+                pair("vace_patch_embedding", &[16, 3, t, 2, 2]);
+                pair("vace_blocks.0.proj_in", &[16, 16]);
+                for i in 0..2 {
+                    pair(&format!("vace_blocks.{i}.proj_out"), &[16, 16]);
+                }
+            }
             pair("proj_out", &[4 * t, 16]);
             pair("condition_embedder.time_proj", &[96, 16]);
             for (k, width) in [("time", 8), ("text", 10)] {
@@ -51,8 +70,7 @@ fn snapshot(sky: bool) -> TempDir {
                     &[16, 16],
                 );
             }
-            for i in 0..2 {
-                let n = format!("blocks.{i}");
+            for n in names() {
                 if !sky {
                     pair(&format!("{n}.norm2"), &[16]);
                 }
@@ -103,15 +121,17 @@ fn native_video_patch_order_and_frame_visibility() -> Result<()> {
             ],
         ),
     ] {
-        let root = snapshot(sky);
-        let dir = root.path().join("transformer");
-        let build = |extent| {
-            let model = if sky {
+        let model = |extent| {
+            if sky {
                 VideoDenoiser::SkyReelsV2 { extent }
             } else {
                 VideoDenoiser::Wan { extent }
-            };
-            model.import(
+            }
+        };
+        let root = snapshot(model([4; 3]), 2);
+        let dir = root.path().join("transformer");
+        let build = |extent| {
+            model(extent).import(
                 &dir,
                 1,
                 Limits::default(),
@@ -149,16 +169,7 @@ fn native_video_patch_order_and_frame_visibility() -> Result<()> {
         assert_eq!(sliced_inputs, if sky { [4, 2, 2] } else { [0; 3] });
         let mut engine = package(root.path(), component.into_transformer()?)?;
         let mut predict = |x: &[f32]| -> Result<Vec<f32>> {
-            let req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input("sample", Tensor::from_slice_f32(x, &[1, 2, 4, 4, 4])?)
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-            )
-            .with_input("timestep", Tensor::from_slice_f32(&[3.25], &[1])?);
+            let req = request(x)?;
             Ok(engine
                 .run_pipeline_outputs(req)?
                 .aggregate("noise_pred")
@@ -201,6 +212,159 @@ fn native_video_patch_order_and_frame_visibility() -> Result<()> {
             changed[key] = bad;
             write(&dir, "config.json", changed);
             assert!(build([4, 4, 4]).is_err(), "{key}");
+        }
+    }
+    Ok(())
+}
+
+fn request(x: &[f32]) -> Result<PipelineGenerateRequest> {
+    Ok(PipelineGenerateRequest::new(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(vec![]),
+        options: Default::default(),
+    })
+    .with_input("sample", Tensor::from_slice_f32(x, &[1, 2, 4, 4, 4])?)
+    .with_input(
+        "encoder_hidden_states",
+        Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+    )
+    .with_input("timestep", Tensor::from_slice_f32(&[3.25], &[1])?))
+}
+
+// CPU reference from Diffusers 0fe91f0. Injection targets are backbone layers
+// zero and two, while control weights and scales are indexed zero and one.
+#[test]
+fn native_sparse_video_control_matches_reference_and_zero_scale_wan() -> Result<()> {
+    let extent = [4; 3];
+    let import = |root: &TempDir, model: VideoDenoiser| {
+        model.import(
+            &root.path().join("transformer"),
+            1,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    let plain = VideoDenoiser::Wan { extent };
+    let baseline = snapshot(plain, 3);
+    let mut wan = package(
+        baseline.path(),
+        import(&baseline, plain)?.into_transformer()?,
+    )?;
+    let x = values(128);
+    let unconditioned = wan
+        .run_pipeline_outputs(request(&x)?)?
+        .aggregate("noise_pred")
+        .unwrap()
+        .to_vec_f32()?;
+    for (frames, reference) in [
+        (
+            2,
+            [
+                [
+                    1.051508, -0.527811, 1.025557, -0.534694, -1.422552, -1.154963, -1.404423,
+                    -1.083771, 1.05514, -0.499173, 1.070713, -0.595462, -1.432399, -1.119883,
+                    -1.377529, -1.165354, -1.171036, 1.268831, -1.201789, 1.281294, 1.244857,
+                    0.916629, 1.217493, 0.937259, -1.253927, 1.297966, -1.120407, 1.315045,
+                    1.247975, 0.960073, 1.262898, 0.857016, 1.105001, -0.547381, 1.11266,
+                    -0.699179, -1.44249, -1.155234, -1.53145, -1.221047, 1.010863, -0.552343,
+                    0.986875, -0.53872, -1.397566, -1.071306, -1.374707, -1.059524, -1.137194,
+                    1.385335, -1.019313, 1.424965, 1.298746, 0.912173, 1.302641, 0.852501, -1.1906,
+                    1.298504, -1.216475, 1.300058, 1.204949, 0.904446, 1.180488, 0.929728,
+                ],
+                [
+                    1.142988, -0.509884, 1.142977, -0.468135, -1.313749, -0.844139, -1.316735,
+                    -0.829537, 1.201438, -0.434527, 1.242894, -0.526513, -1.376313, -0.864317,
+                    -1.339742, -0.947727, -0.61596, 1.047351, -0.670176, 1.096156, 1.310448,
+                    0.433363, 1.312732, 0.537699, -0.714978, 1.111217, -0.509327, 1.181364,
+                    1.363174, 0.628262, 1.397567, 0.570029, 1.413882, -0.454759, 1.414947,
+                    -0.565087, -1.422374, -1.107446, -1.501331, -1.063579, 1.210612, -0.456856,
+                    1.195462, -0.458084, -1.37955, -0.879291, -1.3674, -0.912193, -0.364359,
+                    1.043218, -0.498573, 1.066981, 1.568706, 0.519622, 1.565888, 0.583925,
+                    -0.732083, 1.141521, -0.806898, 1.243129, 1.38054, 0.640211, 1.368693,
+                    0.723786,
+                ],
+            ],
+        ),
+        (
+            4,
+            [
+                [
+                    1.042238, -0.530559, 1.027664, -0.547459, -1.422037, -1.152015, -1.40334,
+                    -1.104008, 1.045905, -0.494818, 1.070984, -0.582981, -1.426559, -1.093848,
+                    -1.389217, -1.149235, -1.163295, 1.260061, -1.183288, 1.285842, 1.236408,
+                    0.897831, 1.220948, 0.918243, -1.26078, 1.305114, -1.139837, 1.337244,
+                    1.236297, 0.979198, 1.261099, 0.89569, 1.120744, -0.541379, 1.129229,
+                    -0.683737, -1.457922, -1.17619, -1.543133, -1.241393, 1.027441, -0.547241,
+                    1.011321, -0.558176, -1.403334, -1.104318, -1.372314, -1.093955, -1.144142,
+                    1.359691, -1.013059, 1.367558, 1.314075, 0.924319, 1.319007, 0.863791,
+                    -1.183082, 1.285735, -1.184379, 1.298659, 1.220726, 0.918101, 1.203991,
+                    0.919719,
+                ],
+                [
+                    1.159222, -0.504413, 1.148723, -0.453455, -1.313198, -0.847744, -1.333689,
+                    -0.807914, 1.207841, -0.43586, 1.25527, -0.550415, -1.371979, -0.899841,
+                    -1.333342, -0.982863, -0.623473, 1.059462, -0.717158, 1.109759, 1.325028,
+                    0.459851, 1.317466, 0.585286, -0.685914, 1.077747, -0.487734, 1.163837,
+                    1.372445, 0.579116, 1.414014, 0.519743, 1.358426, -0.453333, 1.326508,
+                    -0.559743, -1.367656, -1.056027, -1.414717, -0.989795, 1.148721, -0.453086,
+                    1.128378, -0.416929, -1.334105, -0.808827, -1.345528, -0.842069, -0.335251,
+                    1.037818, -0.480116, 1.076998, 1.511934, 0.474403, 1.47446, 0.517189,
+                    -0.716773, 1.110033, -0.83816, 1.204555, 1.317489, 0.585402, 1.30131, 0.714171,
+                ],
+            ],
+        ),
+    ] {
+        let selected = |control_frames| VideoDenoiser::WanVace {
+            extent,
+            control_frames,
+        };
+        let model = selected(frames);
+        let root = snapshot(model, 3);
+        let mut engine = package(root.path(), import(&root, model)?.into_transformer()?)?;
+        let mut predict = |scales: &[f32]| -> Result<Vec<f32>> {
+            let req = request(&x)?
+                .with_input(
+                    "control_hidden_states",
+                    Tensor::from_slice_f32(&values(48 * frames), &[1, 3, frames as i64, 4, 4])?,
+                )
+                .with_input(
+                    "control_hidden_states_scale",
+                    Tensor::from_slice_f32(scales, &[scales.len() as i64])?,
+                );
+            Ok(engine
+                .run_pipeline_outputs(req)?
+                .aggregate("noise_pred")
+                .unwrap()
+                .to_vec_f32()?)
+        };
+        for (scales, expected) in [[0.6, -0.3], [-0.3, 0.6]].iter().zip(reference) {
+            let actual = predict(scales)?;
+            assert_eq!(actual.len(), expected.len());
+            for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (a - b).abs() < 2e-5,
+                    "frames {frames}, scales {scales:?}, index {i}: {a} vs {b}"
+                );
+            }
+        }
+        assert_eq!(predict(&[0., 0.])?, unconditioned);
+        for n in [0, 3, 6] {
+            assert!(import(&root, selected(n)).is_err());
+        }
+        let dir = root.path().join("transformer");
+        let config: Value = read_json(&dir.join("config.json"), Limits::default())?;
+        for (field, bad) in [
+            ("vace_layers", json!([])),
+            ("vace_layers", json!([1, 2])),
+            ("vace_layers", json!([0, 0])),
+            ("vace_layers", json!([0, 3])),
+            ("vace_in_channels", json!(4)),
+        ] {
+            let mut changed = config.clone();
+            changed[field] = bad;
+            write(&dir, "config.json", changed);
+            assert!(import(&root, model).is_err(), "{field}");
         }
     }
     Ok(())

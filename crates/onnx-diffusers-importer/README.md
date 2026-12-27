@@ -330,3 +330,12 @@ Supply FP32 `sample` [batch, in_channels, frames, height, width],
 The output `noise_pred` uses the same grid and the configured output channels.
 This text-conditioned profile covers a single prediction. Image projections,
 FPS injection, per-token timesteps and diffusion forcing are outside it.
+
+For Wan VACE use `VideoDenoiser::WanVace { extent, control_frames }` with the
+same video and caption inputs. Add FP32 `control_hidden_states`
+[batch, vace_in_channels, control_frames, height, width] and a rank-one
+FP32 `control_hidden_states_scale` with one value per entry in `vace_layers`.
+The layers must increase from zero. Supply ones for the upstream default.
+Control frames may cover a shorter clip in whole temporal patches. The graph
+pads the projected sequence to the sample length. Changing scales between
+requests reuses the same package.

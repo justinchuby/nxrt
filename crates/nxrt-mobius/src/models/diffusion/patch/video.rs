@@ -10,7 +10,23 @@ pub struct VideoBlock {
     pub cross: StreamAttention,
     pub ff: Mlp,
 }
+/// One residual injection after a selected backbone block.
+pub struct ControlStage {
+    pub layer: usize,
+    pub block: VideoBlock,
+    pub output: Linear,
+}
+
+pub struct VideoControl {
+    pub channels: usize,
+    pub frames: usize,
+    pub projection: [Parameter; 2],
+    pub input: Linear,
+    pub stages: Vec<ControlStage>,
+}
+
 pub struct VideoTransformer {
+    pub control: Option<VideoControl>,
     pub batch: usize,
     pub extent: [usize; 3],
     pub patch: [usize; 3],
@@ -86,7 +102,10 @@ impl VideoTransformer {
         {
             return Err(bad());
         }
-        for c in [self.channels, self.output_channels, d] {
+        for c in [self.channels, self.output_channels, d]
+            .into_iter()
+            .chain(self.control.as_ref().map(|c| c.channels))
+        {
             let size = self
                 .extent
                 .into_iter()
@@ -102,6 +121,19 @@ impl VideoTransformer {
         let group = self.frame_group.unwrap_or(f);
         if group == 0 || !f.is_multiple_of(group) {
             return Err(bad());
+        }
+        if let Some(c) = &self.control
+            && (c.frames == 0
+                || c.frames > self.extent[0]
+                || !c.frames.is_multiple_of(self.patch[0])
+                || c.channels == 0
+                || c.stages.is_empty()
+                || c.stages.iter().any(|s| s.layer >= self.blocks.len())
+                || c.stages.windows(2).any(|p| p[0].layer >= p[1].layer))
+        {
+            return Err(invalid(
+                "expected aligned video control frames and increasing in-range injection layers",
+            ));
         }
         let mut g = GraphBuilder::new(limits);
         let s = g.symbol("tokens")?;
@@ -123,6 +155,27 @@ impl VideoTransformer {
             vec![b.into(), s, self.text_width.into()],
         )?;
         let t = g.input("timestep", F, vec![b.into()])?;
+        let inputs = if let Some(c) = &self.control {
+            let z = g.input(
+                "control_hidden_states",
+                F,
+                vec![
+                    b.into(),
+                    c.channels.into(),
+                    c.frames.into(),
+                    height.into(),
+                    width.into(),
+                ],
+            )?;
+            let scales = g.input(
+                "control_hidden_states_scale",
+                F,
+                vec![c.stages.len().into()],
+            )?;
+            Some((c, z, scales))
+        } else {
+            None
+        };
         let op = &mut g.ops();
         let rope = VolumeRotation::new(
             op,
@@ -134,21 +187,50 @@ impl VideoTransformer {
             RotaryLayout::AdjacentPairs,
         )?;
         let [pt, ph, pw] = self.patch.map(|n| n as i64);
-        let weight = read_parameter(op, &self.projection[0], F)?;
-        let bias = read_parameter(op, &self.projection[1], F)?;
-        let y = op.onnx(
-            "Conv",
-            &[(&x).into(), (&weight).into(), (&bias).into()],
-            &[("strides", Attribute::Ints(vec![pt, ph, pw]))],
-        )?;
-        let y = op.reshape_to(&y, &[0, 0, -1])?;
-        let mut x = op.transpose(&y, &[0, 2, 1])?;
+        let project =
+            |op: &mut OpBuilder<'_>, x: Value, projection: &[Parameter; 2]| -> Result<Value> {
+                let weight = read_parameter(op, &projection[0], F)?;
+                let bias = read_parameter(op, &projection[1], F)?;
+                let y = op.onnx(
+                    "Conv",
+                    &[(&x).into(), (&weight).into(), (&bias).into()],
+                    &[("strides", Attribute::Ints(vec![pt, ph, pw]))],
+                )?;
+                let y = op.reshape_to(&y, &[0, 0, -1])?;
+                op.transpose(&y, &[0, 2, 1])
+            };
+        let mut x = project(op, x, &self.projection)?;
+        let mut control = if let Some((c, z, scales)) = inputs {
+            let mut z = project(op, z, &c.projection)?;
+            // Short clips are padded after the biased patch projection.
+            let pad = (f - c.frames / self.patch[0]) * h * w;
+            if pad > 0 {
+                z = op.onnx(
+                    "Pad",
+                    &[
+                        (&z).into(),
+                        Input::Ints(&[0, pad as i64]),
+                        Input::F32(0.),
+                        Input::Ints(&[1]),
+                    ],
+                    &[],
+                )?;
+            }
+            let z = c.input.forward(op, z)?;
+            Some((
+                op.add(&z, &x)?,
+                scales,
+                c.stages.iter().enumerate().peekable(),
+            ))
+        } else {
+            None
+        };
         let text = self.text.forward(op, text)?;
         let time = self.time.forward(op, t)?;
         let active = Activation::Silu.forward(op, time.clone())?;
         let params = self.modulation.forward(op, active)?;
         let params = op.reshape_to(&params, &[0, 6, d as i64])?;
-        for block in &self.blocks {
+        let apply = |op: &mut OpBuilder<'_>, block: &VideoBlock, mut x: Value| -> Result<Value> {
             let [shift, scale, gate, ff_shift, ff_scale, ff_gate] =
                 table(op, &block.table, &params, d, false)?;
             let y = affine(op, &x, &shift, &scale, self.epsilon)?;
@@ -174,7 +256,24 @@ impl VideoTransformer {
             x = op.add(&x, &y)?;
             let y = affine(op, &x, &ff_shift, &ff_scale, self.epsilon)?;
             let y = block.ff.forward(op, y)?;
-            x = residual(op, &x, &ff_gate, y)?;
+            residual(op, &x, &ff_gate, y)
+        };
+        // Only retain the current control state. Each stage consumes the previous
+        // control state, never the updated backbone or the previous scaled hint.
+        for (i, block) in self.blocks.iter().enumerate() {
+            x = apply(op, block, x)?;
+            if let Some((state, scales, stages)) = &mut control
+                && let Some((index, stage)) = stages.next_if(|(_, stage)| stage.layer == i)
+            {
+                *state = apply(op, &stage.block, state.clone())?;
+                let hint = stage.output.forward(op, state.clone())?;
+                let scale = op.onnx(
+                    "Gather",
+                    &[(&*scales).into(), Input::I64(index as i64)],
+                    &[],
+                )?;
+                x = residual(op, &x, &scale, hint)?;
+            }
         }
         let time = unsqueeze(op, &time, &[1])?;
         let [shift, scale] = table(op, &self.table, &time, d, false)?;

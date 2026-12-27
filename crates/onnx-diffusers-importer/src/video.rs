@@ -13,8 +13,16 @@ use std::sync::Arc;
 /// Fixed latent extent in frames, height, width order before patching.
 #[derive(Clone, Copy)]
 pub enum VideoDenoiser {
-    Wan { extent: [usize; 3] },
-    SkyReelsV2 { extent: [usize; 3] },
+    Wan {
+        extent: [usize; 3],
+    },
+    WanVace {
+        extent: [usize; 3],
+        control_frames: usize,
+    },
+    SkyReelsV2 {
+        extent: [usize; 3],
+    },
 }
 
 #[derive(Deserialize)]
@@ -41,6 +49,8 @@ struct Config {
     pos_embed_seq_len: Option<usize>,
     inject_sample_info: Option<bool>,
     num_frame_per_block: Option<usize>,
+    vace_layers: Option<Vec<usize>>,
+    vace_in_channels: Option<usize>,
 }
 impl SourceProfile for Config {
     fn compute_dtype(&self, _: DataType) -> DataType {
@@ -60,6 +70,7 @@ impl VideoDenoiser {
     ) -> Result<ComponentGraph> {
         let (name, extent) = match self {
             Self::Wan { extent } => ("WanTransformer3DModel", extent),
+            Self::WanVace { extent, .. } => ("WanVACETransformer3DModel", extent),
             Self::SkyReelsV2 { extent } => ("SkyReelsV2Transformer3DModel", extent),
         };
         let source = Component::read(dir.into(), Role::Denoiser, name.into(), config)?;
@@ -110,7 +121,7 @@ impl VideoDenoiser {
             .context("video patch width overflow")?;
         let frames = extent[0] / t;
         let frame_group = match self {
-            Self::Wan { .. } => {
+            Self::Wan { .. } | Self::WanVace { .. } => {
                 ensure!(
                     c.num_frame_per_block.is_none() && c.inject_sample_info.is_none(),
                     "unexpected SkyReels configuration for Wan"
@@ -126,43 +137,97 @@ impl VideoDenoiser {
                 (n > 1).then_some(n)
             }
         };
+        let control_config = if let Self::WanVace { control_frames, .. } = self {
+            let layers = c.vace_layers.as_deref().context("missing vace_layers")?;
+            let channels = c.vace_in_channels.context("missing vace_in_channels")?;
+            ensure!(
+                layers.first() == Some(&0)
+                    && layers.windows(2).all(|pair| pair[0] < pair[1])
+                    && layers.iter().all(|&i| i < c.num_layers),
+                "VACE requires increasing layer indices starting at zero within the backbone"
+            );
+            ensure!(
+                (1..=262144).contains(&channels)
+                    && control_frames > 0
+                    && control_frames <= extent[0]
+                    && control_frames.is_multiple_of(t),
+                "expected positive VACE channels and whole control patches within the sample"
+            );
+            Some((layers, channels, control_frames))
+        } else {
+            ensure!(
+                c.vace_layers.is_none() && c.vace_in_channels.is_none(),
+                "unexpected VACE controls for {name}"
+            );
+            None
+        };
         let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
         let b = Bindings::new(&c, &inspected)?;
         let linear = |n: &str, i, o| b.linear(n, i, o, true);
-        let blocks = (0..c.num_layers)
-            .map(|i| {
-                let n = format!("blocks.{i}");
-                let attention = |idx| {
-                    b.stream_attention(
-                        &format!("{n}.attn{idx}"),
-                        d,
+        let block = |n: String| -> Result<VideoBlock> {
+            let attention = |idx| {
+                b.stream_attention(
+                    &format!("{n}.attn{idx}"),
+                    d,
+                    c.eps,
+                    Some(["norm_q", "norm_k"]),
+                )
+            };
+            Ok(VideoBlock {
+                table: b.parameter(format!("{n}.scale_shift_table"), &[1, 6, d])?,
+                attention: attention(1)?,
+                cross: attention(2)?,
+                cross_norm: if c.cross_attn_norm {
+                    Some(LayerNorm::new(
+                        b.parameter(format!("{n}.norm2.weight"), &[d])?,
+                        Some(b.parameter(format!("{n}.norm2.bias"), &[d])?),
                         c.eps,
-                        Some(["norm_q", "norm_k"]),
-                    )
-                };
-                Ok(VideoBlock {
-                    table: b.parameter(format!("{n}.scale_shift_table"), &[1, 6, d])?,
-                    attention: attention(1)?,
-                    cross: attention(2)?,
-                    cross_norm: if c.cross_attn_norm {
-                        Some(LayerNorm::new(
-                            b.parameter(format!("{n}.norm2.weight"), &[d])?,
-                            Some(b.parameter(format!("{n}.norm2.bias"), &[d])?),
-                            c.eps,
-                            b.dtype,
-                        )?)
-                    } else {
-                        None
-                    },
-                    ff: Mlp::new(
-                        linear(&format!("{n}.ffn.net.0.proj"), d, c.ffn_dim)?,
-                        linear(&format!("{n}.ffn.net.2"), c.ffn_dim, d)?,
-                        Activation::GeluTanh,
-                    )?,
-                })
+                        b.dtype,
+                    )?)
+                } else {
+                    None
+                },
+                ff: Mlp::new(
+                    linear(&format!("{n}.ffn.net.0.proj"), d, c.ffn_dim)?,
+                    linear(&format!("{n}.ffn.net.2"), c.ffn_dim, d)?,
+                    Activation::GeluTanh,
+                )?,
             })
+        };
+        let blocks = (0..c.num_layers)
+            .map(|i| block(format!("blocks.{i}")))
             .collect::<Result<Vec<_>>>()?;
+        let projection = |name: &str, channels| -> Result<_> {
+            Ok([
+                b.parameter(format!("{name}.weight"), &[d, channels, t, h, w])?,
+                b.parameter(format!("{name}.bias"), &[d])?,
+            ])
+        };
+        let control = if let Some((layers, channels, frames)) = control_config {
+            let stages = layers
+                .iter()
+                .enumerate()
+                .map(|(i, &layer)| {
+                    let n = format!("vace_blocks.{i}");
+                    Ok(ControlStage {
+                        layer,
+                        output: linear(&format!("{n}.proj_out"), d, d)?,
+                        block: block(n)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Some(VideoControl {
+                channels,
+                frames,
+                projection: projection("vace_patch_embedding", channels)?,
+                input: linear("vace_blocks.0.proj_in", d, d)?,
+                stages,
+            })
+        } else {
+            None
+        };
         let graph = VideoTransformer {
+            control,
             batch,
             extent,
             patch: c.patch_size,
@@ -172,13 +237,7 @@ impl VideoDenoiser {
             heads: c.num_attention_heads,
             epsilon: c.eps,
             frame_group,
-            projection: [
-                b.parameter(
-                    "patch_embedding.weight".into(),
-                    &[d, c.in_channels, t, h, w],
-                )?,
-                b.parameter("patch_embedding.bias".into(), &[d])?,
-            ],
+            projection: projection("patch_embedding", c.in_channels)?,
             time: TimeEmbedding {
                 features: TimeFeatures {
                     width: c.freq_dim,
