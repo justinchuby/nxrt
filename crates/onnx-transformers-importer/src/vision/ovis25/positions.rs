@@ -32,6 +32,7 @@ pub struct Ovis25PositionTaps {
     pub indices: Vec<[i64; 16]>,
     pub weights: Vec<[f32; 16]>,
 }
+pub(super) const STANDALONE_POSITION_KEY: &str = "embeddings.position_embedding.weight";
 
 impl ImportedOvis25PositionTaps {
     /// Derive taps for one grid in processor merge-block order.
@@ -42,28 +43,46 @@ impl ImportedOvis25PositionTaps {
         grid_thw: [usize; 3],
         max_elements: usize,
     ) -> Result<Ovis25PositionTaps> {
-        ensure!(
-            patch_shape[0]
-                .checked_mul(self.hidden)
-                .and_then(|n| n.checked_mul(16))
-                .is_some_and(|n| n <= max_elements),
-            "Ovis2.5 gathered position taps exceed the {max_elements}-element budget; split the input or reduce its grid"
-        );
-        let order = prepare_inputs(patch_shape, grid_thw, self.hidden, self.merge, usize::MAX)?;
-        let [_, h, w] = grid_thw;
-        let mut indices = Vec::with_capacity(order.position_order.len());
-        let mut weights = Vec::with_capacity(order.position_order.len());
-        for raster in order.position_order {
-            let raster = raster as usize;
-            let y = axis_taps(self.side, h, raster / w);
-            let x = axis_taps(self.side, w, raster % w);
-            indices.push(std::array::from_fn(|i| {
-                (y[i / 4].0 * self.side + x[i % 4].0) as i64
-            }));
-            weights.push(std::array::from_fn(|i| y[i / 4].1 * x[i % 4].1));
-        }
-        Ok(Ovis25PositionTaps { indices, weights })
+        prepare_taps(
+            self.side,
+            self.hidden,
+            self.merge,
+            patch_shape,
+            grid_thw,
+            max_elements,
+        )
     }
+}
+
+pub(super) fn prepare_taps(
+    side: usize,
+    hidden: usize,
+    merge: usize,
+    patch_shape: [usize; 2],
+    grid_thw: [usize; 3],
+    max_elements: usize,
+) -> Result<Ovis25PositionTaps> {
+    ensure!(
+        patch_shape[0]
+            .checked_mul(hidden)
+            .and_then(|n| n.checked_mul(16))
+            .is_some_and(|n| n <= max_elements),
+        "Ovis2.5 gathered position taps exceed the {max_elements}-element budget; split the input or reduce its grid"
+    );
+    let order = prepare_inputs(patch_shape, grid_thw, hidden, merge, usize::MAX)?;
+    let [_, h, w] = grid_thw;
+    let mut indices = Vec::with_capacity(order.position_order.len());
+    let mut weights = Vec::with_capacity(order.position_order.len());
+    for raster in order.position_order {
+        let raster = raster as usize;
+        let y = axis_taps(side, h, raster / w);
+        let x = axis_taps(side, w, raster % w);
+        indices.push(std::array::from_fn(|i| {
+            (y[i / 4].0 * side + x[i % 4].0) as i64
+        }));
+        weights.push(std::array::from_fn(|i| y[i / 4].1 * x[i % 4].1));
+    }
+    Ok(Ovis25PositionTaps { indices, weights })
 }
 
 fn axis_taps(side: usize, target: usize, position: usize) -> [(usize, f32); 4] {
@@ -97,19 +116,13 @@ pub fn import_ovis25_position_taps_checkpoint(
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let cfg = StandaloneVision::parse(&bytes)?;
-    let image = cfg.image_size.map_or(512, NonZeroUsize::get);
-    let patch = cfg.patch_size.map_or(16, NonZeroUsize::get);
-    let side = image / patch;
-    let rows = side.checked_mul(side).filter(|&n| n > 0 && i64::try_from(n).is_ok())
-        .context("Ovis2.5 position table needs a positive Int64 grid area; check image_size and patch_size")?;
-    let hidden = cfg.hidden_size.map_or(1152, NonZeroUsize::get);
-    let merge = cfg.spatial_merge_size.map_or(2, NonZeroUsize::get);
-    let namespace = "embeddings.position_embedding.";
-    let key = "embeddings.position_embedding.weight";
-    let source = open_component_weights(directory, namespace, &[key], admission.clone())?;
-    let mut roles = Roles::in_namespace(&source, namespace, "weight", cfg.dtype()?)?;
-    let table = roles.take_parameter("weight", &[rows, hidden])?;
-    let model = PackedBicubicPositions { table, side };
+    let source = open_component_weights(
+        directory,
+        "embeddings.position_embedding.",
+        &[STANDALONE_POSITION_KEY],
+        admission.clone(),
+    )?;
+    let model = bind_standalone(&cfg, &source)?;
     let graph = model
         .build_from_taps(options.graph_limits)
         .context("build pinned Ovis2.5 position tap arithmetic")?;
@@ -117,11 +130,26 @@ pub fn import_ovis25_position_taps_checkpoint(
     Ok(ImportedOvis25PositionTaps {
         graph,
         weights,
-        dtype: roles.dtype,
-        side,
-        hidden,
-        merge,
+        dtype: model.table.binding().storage_dtype,
+        side: model.side,
+        hidden: cfg.width(),
+        merge: cfg.merge(),
     })
+}
+
+pub(super) fn bind_standalone(
+    cfg: &StandaloneVision,
+    source: &AdmittedSafeTensors,
+) -> Result<PackedBicubicPositions> {
+    let image = cfg.image_size.map_or(512, NonZeroUsize::get);
+    let patch = cfg.patch_size.map_or(16, NonZeroUsize::get);
+    let side = image / patch;
+    let rows = side.checked_mul(side).filter(|&n| n > 0 && i64::try_from(n).is_ok())
+        .context("Ovis2.5 position table needs a positive Int64 grid area; check image_size and patch_size")?;
+    let namespace = "embeddings.position_embedding.";
+    let mut roles = Roles::in_namespace(source, namespace, "weight", cfg.dtype()?)?;
+    let table = roles.take_parameter("weight", &[rows, cfg.width()])?;
+    Ok(PackedBicubicPositions { table, side })
 }
 
 impl ImportedOvis25Positions {

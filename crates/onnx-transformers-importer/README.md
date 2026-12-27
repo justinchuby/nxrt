@@ -1260,6 +1260,12 @@ flattening, or `DeepStack(slot)` to normalize the flattened group from a
 configured DeepStack tap. Both return `pooler_output` through the original
 biased GELU projection.
 
+`import_ovis25_standalone_vision_checkpoint` composes the full-attention
+standalone `Ovis2_5VisionModel` from prepared Float32 patches through
+`last_hidden_state`, with one row per patch. Pass the interpolation taps,
+`position_yx`, and `frame_ids` from `prepare_inputs`. The visual tokenizer
+and language model are not part of this graph.
+
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from
 `prepare_inputs` alongside checkpoint-dtype `patch_hidden_states`. It uses

@@ -285,10 +285,12 @@ pub use vision::llava_onevision15::{
 pub use vision::mgp_str::{ImportedMgpStr, import_mgp_str_checkpoint};
 pub use vision::ovis25::{
     ImportedOvis25PatchStem, ImportedOvis25PositionTaps, ImportedOvis25Positions,
-    ImportedOvis25Text, ImportedOvis25Vision, ImportedOvis25VisionEncoder, Ovis25PositionInputs,
-    Ovis25PositionTaps, Ovis25VisionEncoderInputs, Ovis25VisionInputs, Ovis25VisualEmbeddingInput,
-    import_ovis25_patch_stem_checkpoint, import_ovis25_position_taps_checkpoint,
-    import_ovis25_positions_checkpoint, import_ovis25_text_checkpoint,
+    ImportedOvis25StandaloneVision, ImportedOvis25Text, ImportedOvis25Vision,
+    ImportedOvis25VisionEncoder, Ovis25PositionInputs, Ovis25PositionTaps,
+    Ovis25StandaloneVisionInputs, Ovis25VisionEncoderInputs, Ovis25VisionInputs,
+    Ovis25VisualEmbeddingInput, import_ovis25_patch_stem_checkpoint,
+    import_ovis25_position_taps_checkpoint, import_ovis25_positions_checkpoint,
+    import_ovis25_standalone_vision_checkpoint, import_ovis25_text_checkpoint,
     import_ovis25_vision_block_checkpoint, import_ovis25_vision_checkpoint,
     import_ovis25_vision_encoder_checkpoint, import_ovis25_visual_embedding_checkpoint,
     import_ovis25_visual_prompt_checkpoint, import_ovis25_visual_tokenizer_checkpoint,

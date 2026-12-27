@@ -1,5 +1,8 @@
 //! Resize a learned square position table and add it in packed patch order.
 
+use super::grid_rotary_vision::{
+    frame_encoder::AffineFrameEncoder, patch_projection::VideoPatchProjection,
+};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, OpBuilder, Parameter, Value},
@@ -22,10 +25,61 @@ impl PackedBicubicPositions {
         let patches = graph.input("patch_hidden_states", dtype, vec![rows, width.into()])?;
         let indices = graph.input("interp_indices", DataType::Int64, vec![rows, 16.into()])?;
         let weights = graph.input("interp_weights", DataType::Float32, vec![rows, 16.into()])?;
+        let positioned = self.forward_taps(&mut graph.ops(), &patches, &indices, &weights)?;
+        graph.output("patch_embeddings", &positioned)?;
+        graph.finish()
+    }
+
+    /// Compose a patch projection, source-precision position taps, and full
+    /// frame attention without exposing intermediate patch tensors.
+    pub fn build_frame_tower(
+        &self,
+        stem: &VideoPatchProjection,
+        encoder: &AffineFrameEncoder,
+        limits: Limits,
+    ) -> Result<Graph> {
+        let (width, dtype) = self.geometry()?;
+        let (encoder_width, encoder_dtype, _) = encoder.geometry()?;
+        if stem.hidden_width() != width
+            || stem.dtype() != dtype
+            || encoder_width != width
+            || encoder_dtype != dtype
+        {
+            return Err(invalid(
+                "patch stem, position table and frame encoder must share hidden width and dtype",
+            ));
+        }
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("packed_bicubic_frame_tower");
+        let rows = graph.symbol("packed_patches")?;
+        let pixels = graph.input(
+            "pixel_values",
+            DataType::Float32,
+            vec![rows, stem.patch_width().into()],
+        )?;
+        let indices = graph.input("interp_indices", DataType::Int64, vec![rows, 16.into()])?;
+        let weights = graph.input("interp_weights", DataType::Float32, vec![rows, 16.into()])?;
+        let positions = graph.input("position_yx", DataType::Int64, vec![rows, 2.into()])?;
+        let frames = graph.input("frame_ids", DataType::Int64, vec![rows])?;
         let mut op = graph.ops();
-        let table = read_parameter(&mut op, &self.table, dtype)?;
-        let taps = op.onnx("Gather", &[(&table).into(), (&indices).into()], &[])?;
-        let weights = op.cast(&weights, dtype)?;
+        let patches = stem.forward(&mut op, pixels)?;
+        let patches = self.forward_taps(&mut op, &patches, &indices, &weights)?;
+        let (normalized, _) = encoder.forward(&mut op, &patches, &positions, &frames)?;
+        graph.output("last_hidden_state", &normalized)?;
+        graph.finish()
+    }
+
+    fn forward_taps(
+        &self,
+        op: &mut OpBuilder<'_>,
+        patches: &Value,
+        indices: &Value,
+        weights: &Value,
+    ) -> Result<Value> {
+        let dtype = self.table.binding().storage_dtype;
+        let table = read_parameter(op, &self.table, dtype)?;
+        let taps = op.onnx("Gather", &[(&table).into(), indices.into()], &[])?;
+        let weights = op.cast(weights, dtype)?;
         let weights = op.onnx("Unsqueeze", &[(&weights).into(), Input::Ints(&[-1])], &[])?;
         let weighted = op.mul(&taps, &weights)?;
         let weighted = op.cast(&weighted, DataType::Float32)?;
@@ -35,9 +89,7 @@ impl PackedBicubicPositions {
             &[("keepdims", Attribute::Int(0))],
         )?;
         let positions = op.cast(&positions, dtype)?;
-        let positioned = op.add(&patches, &positions)?;
-        graph.output("patch_embeddings", &positioned)?;
-        graph.finish()
+        op.add(patches, &positions)
     }
 
     /// `grid_hw` resizes one spatial grid; `position_order` indexes it in

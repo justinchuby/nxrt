@@ -548,9 +548,10 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         "model_type": "ovis2_5_vision", "architectures": ["Ovis2_5VisionModel"],
         "dtype": "bfloat16", "hidden_size": 4, "num_hidden_layers": 2,
         "num_attention_heads": 1, "intermediate_size": 1, "layer_norm_eps": 0.25,
-        "spatial_merge_size": 1, "rope_parameters": {"rope_type": "axial", "rope_theta": 1234.}
+        "spatial_merge_size": 1, "rope_parameters": {"rope_type": "axial", "rope_theta": 1234.},
+        "patch_size": 1, "image_size": 2, "num_channels": 4
     });
-    let bare_tensors = tensors
+    let mut bare_tensors = tensors
         .iter()
         .map(|tensor| {
             let role = tensor
@@ -565,6 +566,30 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
             }
         })
         .collect::<Vec<_>>();
+    for (name, shape, bytes) in [
+        (
+            "embeddings.patch_embedding.weight",
+            vec![4, 4, 1, 1],
+            voxtral_bf16_bytes(&diag(1.)),
+        ),
+        (
+            "embeddings.patch_embedding.bias",
+            vec![4],
+            voxtral_bf16_bytes(&[0.25; 4]),
+        ),
+        (
+            "embeddings.position_embedding.weight",
+            vec![4, 4],
+            voxtral_bf16_bytes(&[0.5; 16]),
+        ),
+    ] {
+        bare_tensors.push(SourceTensor {
+            name: name.into(),
+            shape,
+            dtype: "BF16",
+            bytes,
+        });
+    }
     write_checkpoint(standalone.path(), &bare_config, &bare_tensors, false);
     let bare = import_ovis25_vision_encoder_checkpoint(
         standalone.path(),
@@ -603,6 +628,64 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
     for (packed, separate) in packed.iter().zip(separate) {
         assert_eq!(&packed.as_bytes()[16..], separate.as_bytes());
     }
+    let options = ImportOptions::default();
+    let tower = onnx_transformers_importer::import_ovis25_standalone_vision_checkpoint(
+        standalone.path(),
+        admission.clone(),
+        options,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(tower.prepare_inputs([4, 4], [2, 1, 2], 255, 16).is_err());
+    assert!(tower.prepare_inputs([4, 4], [2, 1, 2], 256, 15).is_err());
+    let meta = tower.prepare_inputs([4, 4], [2, 1, 2], 256, 16).unwrap();
+    let pixels = Tensor::from_f32(
+        &[4, 4],
+        &[
+            3., 1., 0., -1., 0., 2., 3., 1., -2., 1., 0., 4., 1., -2., 0., 3.,
+        ],
+    )
+    .unwrap();
+    let indices = Tensor::from_i64(&[4, 16], meta.taps.indices.as_flattened()).unwrap();
+    let weights = Tensor::from_f32(&[4, 16], meta.taps.weights.as_flattened()).unwrap();
+    let coordinates = Tensor::from_i64(&[4, 2], meta.encoder.position_yx.as_flattened()).unwrap();
+    let frames = Tensor::from_i64(&[4], &meta.encoder.frame_ids).unwrap();
+    let stem =
+        import_ovis25_patch_stem_checkpoint(standalone.path(), admission.clone(), options).unwrap();
+    let patches = session(stem.graph, stem.weights, "none")
+        .run(&[("pixel_values", &pixels)])
+        .unwrap();
+    let taps = onnx_transformers_importer::import_ovis25_position_taps_checkpoint(
+        standalone.path(),
+        admission.clone(),
+        options,
+    )
+    .unwrap();
+    let positioned = session(taps.graph, taps.weights, "none")
+        .run(&[
+            ("patch_hidden_states", &patches[0]),
+            ("interp_indices", &indices),
+            ("interp_weights", &weights),
+        ])
+        .unwrap();
+    let reference = native
+        .run(&[
+            ("hidden_states", &positioned[0]),
+            ("position_yx", &coordinates),
+            ("frame_ids", &frames),
+        ])
+        .unwrap();
+    let actual = session(tower.graph, tower.weights, "none")
+        .run(&[
+            ("pixel_values", &pixels),
+            ("interp_indices", &indices),
+            ("interp_weights", &weights),
+            ("position_yx", &coordinates),
+            ("frame_ids", &frames),
+        ])
+        .unwrap();
+    assert_eq!(actual.len(), 1);
+    assert_eq!(actual[0].shape, [4, 4]);
+    assert_eq!(actual[0].as_bytes(), reference[0].as_bytes());
     let factors = |f: fn(f32) -> f32| {
         Tensor::from_f32(
             &[3, 2],

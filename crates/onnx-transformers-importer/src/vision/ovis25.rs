@@ -23,6 +23,7 @@ mod block;
 mod embedding;
 mod encoder;
 mod positions;
+mod standalone;
 mod text;
 mod tokenizer;
 mod vision_pipeline;
@@ -38,6 +39,10 @@ pub use positions::{
     ImportedOvis25PositionTaps, ImportedOvis25Positions, Ovis25PositionInputs, Ovis25PositionTaps,
     import_ovis25_position_taps_checkpoint, import_ovis25_positions_checkpoint,
 };
+pub use standalone::{
+    ImportedOvis25StandaloneVision, Ovis25StandaloneVisionInputs,
+    import_ovis25_standalone_vision_checkpoint,
+};
 pub use text::{ImportedOvis25Text, import_ovis25_text_checkpoint};
 pub use tokenizer::import_ovis25_visual_tokenizer_checkpoint;
 pub use vision_pipeline::{
@@ -46,6 +51,15 @@ pub use vision_pipeline::{
 
 pub(crate) const REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("ovis2_5").with_explicit_component("import_ovis25_vision_checkpoint");
+pub(crate) const STANDALONE_REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("ovis2_5_vision")
+        .with_explicit_component("import_ovis25_standalone_vision_checkpoint");
+
+const STANDALONE_PATCH_NS: &str = "embeddings.patch_embedding.";
+const STANDALONE_PATCH_KEYS: [&str; 2] = [
+    "embeddings.patch_embedding.weight",
+    "embeddings.patch_embedding.bias",
+];
 
 #[derive(Deserialize)]
 struct Parent {
@@ -149,6 +163,22 @@ impl StandaloneVision {
     fn dtype(&self) -> Result<Option<DataType>> {
         declared_dtype(self.dtype.as_deref(), self.torch_dtype.as_deref())
     }
+
+    fn patch_shape(&self) -> Result<[usize; 3]> {
+        let channels = self.num_channels.map_or(3, NonZeroUsize::get)
+            .checked_mul(self.temporal_patch_size.map_or(1, NonZeroUsize::get))
+            .filter(|&n| i64::try_from(n).is_ok())
+            .context("Ovis2.5 folded channel count exceeds Int64; check num_channels and temporal_patch_size")?;
+        let patch = self.patch_size.map_or(16, NonZeroUsize::get);
+        Ok([channels, patch, patch])
+    }
+
+    fn width(&self) -> usize {
+        self.hidden_size.map_or(1152, NonZeroUsize::get)
+    }
+    fn merge(&self) -> usize {
+        self.spatial_merge_size.map_or(2, NonZeroUsize::get)
+    }
 }
 
 pub struct ImportedOvis25PatchStem {
@@ -173,29 +203,15 @@ pub fn import_ovis25_patch_stem_checkpoint(
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let (source, stem, patch_shape) = if is_standalone_vision(&bytes)? {
         let cfg = StandaloneVision::parse(&bytes)?;
-        let channels = cfg.num_channels.map_or(3, NonZeroUsize::get)
-            .checked_mul(cfg.temporal_patch_size.map_or(1, NonZeroUsize::get))
-            .filter(|&n| i64::try_from(n).is_ok())
-            .context("Ovis2.5 folded channel count exceeds Int64; check num_channels and temporal_patch_size")?;
-        let patch = cfg.patch_size.map_or(16, NonZeroUsize::get);
-        let shape = [channels, patch, patch];
-        let namespace = "embeddings.patch_embedding.";
+        let shape = cfg.patch_shape()?;
+        let namespace = STANDALONE_PATCH_NS;
         let source = open_component_weights(
             directory,
             namespace,
-            &[
-                "embeddings.patch_embedding.weight",
-                "embeddings.patch_embedding.bias",
-            ],
+            &STANDALONE_PATCH_KEYS,
             admission.clone(),
         )?;
-        let stem = bind_patch_projection(
-            &source,
-            namespace,
-            cfg.dtype()?,
-            cfg.hidden_size.map_or(1152, NonZeroUsize::get),
-            shape,
-        )?;
+        let stem = bind_patch_projection(&source, namespace, cfg.dtype()?, cfg.width(), shape)?;
         (source, stem, shape)
     } else {
         let cfg = Parent::parse(&bytes)?;
