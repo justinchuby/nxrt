@@ -104,21 +104,7 @@ impl DistilledFlow {
         let op = &mut g.ops();
         // Only image predictions escape this graph. Padded queries cannot
         // affect them when padded keys stay hidden at every layer.
-        let visible = op.onnx(
-            "Expand",
-            &[
-                Input::F32(1.),
-                Input::Ints(&[b as i64, (grid.rows * grid.columns) as i64]),
-            ],
-            &[],
-        )?;
-        let mask = op.onnx(
-            "Concat",
-            &[(&mask).into(), (&visible).into()],
-            &[("axis", Attribute::Int(1))],
-        )?;
-        let mask = op.cast(&mask, DataType::Bool)?;
-        attention.mask = Some(unsqueeze(op, &mask, &[1, 2])?);
+        attention.mask = Some(caption_visibility(op, &mask, grid.rows * grid.columns)?);
         let params = self.parameters(op, time)?;
         let mut image = self.image.forward(op, image)?;
         let mut text = self.text.forward(op, text)?;

@@ -870,3 +870,18 @@ that row. Read the NCHW output from `noise_pred`.
 This profile uses QK RMSNorm, optional text projection and three
 positive even rotary axis widths. Text encoding, scheduling and
 latent decoding stay with the caller.
+
+### PRX
+
+Use `import_prx` with `FlowGeometry` and `into_transformer()` for a
+single prediction. Rows and columns count patches. Supply FP32 NCHW
+`hidden_states`, FP32 `encoder_hidden_states` in [batch, text tokens,
+features] order, one FP32 `timestep` per row and an FP32
+`attention_mask` of shape [batch, text tokens]. Use 1 for visible
+tokens and 0 for padding. An all-ones mask selects the unmasked path.
+Read the NCHW result from `noise_pred`.
+
+Both direct and bottleneck patch projections support optional resolution
+conditioning. The graph derives height and width from the input grid
+before patching. Text encoding, scheduling and any latent decoding
+remain external.

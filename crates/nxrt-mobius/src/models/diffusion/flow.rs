@@ -352,21 +352,25 @@ impl JointAttention {
         op: &mut OpBuilder<'_>,
         streams: [(&Linear, &HeadNorm, Value); 2],
     ) -> Result<Value> {
-        let mut project = |(qkv, norm, x): (&Linear, &HeadNorm, Value)| -> Result<_> {
-            let y = qkv.forward(op, x)?;
-            let [q, k, v] = crate::nn::split_last(op, &y, &[self.heads * self.width as usize; 3])?
-                .try_into()
-                .map_err(|_| invalid("invalid fused projections"))?;
-            Ok([
-                self.prepare(op, q, Some(norm), Some(0))?,
-                self.prepare(op, k, Some(norm), Some(1))?,
-                self.prepare(op, v, None, None)?,
-            ])
-        };
         let [first, second] = streams;
-        let prefix = project(first)?;
-        let parts = project(second)?;
+        let prefix = self.fused_projection(op, first)?;
+        let parts = self.fused_projection(op, second)?;
         self.join_projected(op, Some(prefix), parts)
+    }
+    fn fused_projection(
+        &self,
+        op: &mut OpBuilder<'_>,
+        (qkv, norm, x): (&Linear, &HeadNorm, Value),
+    ) -> Result<[Value; 3]> {
+        let y = qkv.forward(op, x)?;
+        let [q, k, v] = crate::nn::split_last(op, &y, &[self.heads * self.width as usize; 3])?
+            .try_into()
+            .map_err(|_| invalid("invalid fused projections"))?;
+        Ok([
+            self.prepare(op, q, Some(norm), Some(0))?,
+            self.prepare(op, k, Some(norm), Some(1))?,
+            self.prepare(op, v, None, None)?,
+        ])
     }
     fn join_projected(
         &self,
@@ -975,4 +979,33 @@ fn indexed_phases(
     let freq = op.constant(&nxrt_ir::TensorData::from_raw(F, vec![axes.len()], bytes))?;
     let phase = op.mul(&pos, &freq)?;
     Ok([op.unary("Cos", &phase)?, op.unary("Sin", &phase)?])
+}
+
+pub mod prefix_kv;
+
+/// Unpack rows whose feature axis stores channels before patch coordinates.
+fn restore_chw(
+    op: &mut OpBuilder<'_>,
+    y: &Value,
+    [h, w]: [i64; 2],
+    c: i64,
+    [ph, pw]: [i64; 2],
+) -> Result<Value> {
+    let y = op.reshape_to(y, &[0, h, w, c, ph, pw])?;
+    let y = op.transpose(&y, &[0, 3, 1, 4, 2, 5])?;
+    op.reshape_to(&y, &[0, c, h * ph, w * pw])
+}
+
+fn caption_visibility(op: &mut OpBuilder<'_>, mask: &Value, images: usize) -> Result<Value> {
+    let mask = op.onnx(
+        "Pad",
+        &[
+            mask.into(),
+            Input::Ints(&[0, 0, 0, images as i64]),
+            Input::F32(1.),
+        ],
+        &[],
+    )?;
+    let mask = op.cast(&mask, DataType::Bool)?;
+    super::unsqueeze(op, &mask, &[1, 2])
 }
