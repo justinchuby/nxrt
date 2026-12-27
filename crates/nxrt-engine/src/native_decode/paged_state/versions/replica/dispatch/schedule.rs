@@ -107,13 +107,21 @@ pub(super) fn plan_readers(
         }
         Ok((g, ports, schedule))
     };
+    // Both packing Q and sharing a staged mask across windows may grow
+    // the live outputs. Keep the smaller single-reader program available
+    // until we know the bindings fit, before compiling either plan.
+    let combine = |rules: &[Policy], schedule| -> Result<_> {
+        let (g, ports) = reader_graph(layout, layer, size, region, rules, schedule)?;
+        if limit.is_none_or(|max| ports.binding_bytes().is_ok_and(|bytes| bytes <= max)) {
+            return Ok((g, ports, schedule));
+        }
+        build(&[first], Schedule::Serial)
+    };
+    let common_score = policies.len() > 1 && identical(region.reader_score_sources());
     // A batch of independent queries with the same score rule can use
     // Attention's existing grouped head axis. Every operand other than
     // Q must be independent of the reader, including the logical window.
-    if policies.len() > 1
-        && identical(region.reader_score_sources())
-        && identical(region.reader_options())
-    {
+    if common_score && identical(region.reader_options()) {
         if identical(region.reader_queries()) {
             return build(&[first], Schedule::Repeat);
         }
@@ -145,16 +153,19 @@ pub(super) fn plan_readers(
                 kv_heads: layer.num_kv_heads,
                 heads,
             };
-            let (g, ports) = reader_graph(layout, layer, size, region, &[first], packed)?;
-            if limit.is_none_or(|max| ports.binding_bytes().is_ok_and(|bytes| bytes <= max)) {
-                return Ok((g, ports, packed));
-            }
-            // The packed output and Q grow with the number of readers.
-            // Decide before compiling or acquiring any persistent binding.
-            return build(&[first], Schedule::Serial);
+            return combine(&[first], packed);
         }
     }
     if policies.len() > 1 && policies.iter().all(|p| *p == first) {
+        // Equal compiled policies can hide distinct left windows folded
+        // into the same score edge. Stage the widest mask once and use
+        // the projected length to align each narrower ONNX window.
+        if common_score && matches!(first.score, ScorePort::Rows(..)) {
+            Policy::share_scores(region, &mut policies);
+            if policies.iter().any(Policy::needs_lengths) {
+                return combine(&policies, Schedule::Joint);
+            }
+        }
         return build(&[first], Schedule::Serial);
     }
     Policy::share_scores(region, &mut policies);

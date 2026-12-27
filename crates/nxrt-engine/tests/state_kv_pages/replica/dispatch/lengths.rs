@@ -634,9 +634,18 @@ fn exercise_shared(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resu
                 Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
                 None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
             };
-            for bound in [false, true] {
-                let mut reader = if bound {
-                    store.compile_bound_rows(LAYOUT, region()?, placement(), budget, false)?
+            let shared_windows = serial && !distinct && left_differs;
+            // Exactly enough space for the second context and two lengths,
+            // one byte below that threshold, and the original serial budget.
+            let extra = if shared_windows {
+                &[0, 47, 48][..]
+            } else {
+                &[0][..]
+            };
+            for limit in std::iter::once(None).chain(extra.iter().map(|n| Some(budget + n))) {
+                let combined = shared_windows && limit.is_none_or(|n| n == budget + 48);
+                let mut reader = if let Some(limit) = limit {
+                    store.compile_bound_rows(LAYOUT, region()?, placement(), limit, false)?
                 } else {
                     store
                         .host_replica(LAYOUT, &HostTensorAllocator::standalone())?
@@ -678,18 +687,24 @@ fn exercise_shared(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resu
                         }
                     }
                 }
-                if bound {
+                let runs = if serial && (distinct || left_differs) && !combined {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(reader.runs_per_batch(), runs);
+                if limit.is_some() {
                     let stats = reader
                         .binding_transfers()
                         .collect::<std::collections::HashMap<_, _>>();
                     assert_eq!(stats["q"].host_upload_bytes, 64);
-                    assert_eq!(stats.contains_key("lengths"), lengths);
+                    assert_eq!(stats.contains_key("lengths"), lengths || combined);
                     let masks: Vec<_> = stats
                         .iter()
                         .filter(|(k, _)| k.starts_with("mask"))
                         .collect();
                     assert_eq!(masks.len(), ports);
-                    let transfers = 1 + usize::from(distinct || serial && left_differs);
+                    let transfers = 1 + usize::from(distinct || shared_windows && !combined);
                     assert_eq!(
                         masks.iter().map(|(_, v)| v.host_upload_bytes).sum::<u64>(),
                         (2 * transfers * row_bytes) as u64
