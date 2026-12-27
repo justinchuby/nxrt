@@ -368,8 +368,15 @@ impl SessionPlan {
     }
 
     pub(crate) fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
+        self.run_input_values(RegionInputs::Tensors(inputs))
+    }
+
+    pub(crate) fn run_input_values(
+        &mut self,
+        inputs: RegionInputs<'_>,
+    ) -> Result<Vec<SessionOutput>> {
         RegionOutputs::values(self.graph().outputs().len(), |outputs| {
-            self.execute_inputs(RegionInputs::Tensors(inputs), None, outputs)
+            self.execute_inputs(inputs, None, outputs)
         })
     }
 

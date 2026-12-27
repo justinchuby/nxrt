@@ -112,7 +112,14 @@ fn guarded_writes_match_dense_and_detach_each_page_once() -> anyhow::Result<()> 
         let reference = dense.initial("bank", data(8, 0)?)?;
         let [k, v] = data(2, 100)?;
         let inputs = [("k", &k), ("v", &v), ("slots", &slots)];
-        let actual = paged.invoke(&inputs, &[("bank", &old)])?;
+        let actual = paged.invoke(
+            nxrt_session::state::StateInputs::ScopedHost(&[
+                ("k", k.borrow_host()?),
+                ("v", v.borrow_host()?),
+                ("slots", slots.borrow_host()?),
+            ]),
+            &[("bank", &old)],
+        )?;
         let expected = dense.invoke(&inputs, &[("bank", &reference)])?;
         assert_eq!(pool.live_page_counts()?, (4 + detached, 4 - detached));
         for (a, b) in [

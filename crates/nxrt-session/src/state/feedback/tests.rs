@@ -506,7 +506,7 @@ fn guarded_attention_checks_lineage_order_and_capacity_across_handoff() {
     let reference = second.run(reserve(&sibling), &inputs).unwrap();
     let loans = inputs.map(|(name, t)| (name, t.borrow_host().unwrap()));
     let two = second
-        .run_scoped_host_inputs(reserve(&head), &loans)
+        .run(reserve(&head), StateInputs::ScopedHost(&loans))
         .unwrap();
     assert_eq!(two.outputs[0].to_vec_f32(), [5., 6.]);
     assert_eq!(two.outputs[0].as_bytes(), reference.outputs[0].as_bytes());
@@ -526,7 +526,7 @@ fn guarded_attention_checks_lineage_order_and_capacity_across_handoff() {
     );
     assert!(
         second
-            .run_scoped_host_inputs(reserve(&head), &loans)
+            .run(reserve(&head), StateInputs::ScopedHost(&loans))
             .is_err()
     );
     assert!(second.run(reserve(&head), &inputs).is_err());

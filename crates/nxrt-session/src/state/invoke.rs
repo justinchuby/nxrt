@@ -1,7 +1,8 @@
 //! Raw invocation of a state graph. Caller-supplied authorities and
 //! named results are independent of workflows, slot bindings and publication.
 use super::{
-    Binding, DataType, Graph, InferenceSession, Result, StateProgram, Tensor, WeightStore, rejected,
+    Binding, DataType, Graph, InferenceSession, Result, StateInputs, StateProgram, Tensor,
+    WeightStore, rejected,
 };
 use crate::{SessionOutput, SessionResources};
 use nxrt_ir::{
@@ -17,6 +18,8 @@ use std::{
     sync::Arc,
 };
 
+mod inputs;
+use inputs::{Feeds, Input};
 mod collection;
 pub use collection::CollectionType;
 mod bundle;
@@ -208,12 +211,12 @@ impl InvocationSession {
     }
 
     /// No implicit feedback. The application owns every returned version.
-    pub fn invoke(
+    pub fn invoke<'a>(
         &mut self,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
         states: &[(&str, &StateValue)],
     ) -> Result<InvocationOutputs> {
-        self.invoke_selected(tensors, states, None)
+        self.invoke_selected(tensors.into(), states, None)
     }
 
     // Raw callers retain all graph results. Managed callers only need
@@ -221,16 +224,19 @@ impl InvocationSession {
     // still need validation, including unselected tuple replacements.
     fn invoke_selected(
         &mut self,
-        tensors: &[(&str, &Tensor)],
+        tensors: StateInputs<'_>,
         states: &[(&str, &StateValue)],
         selected: Option<&HashSet<ValueId>>,
     ) -> Result<InvocationOutputs> {
         // Check all public names once. State ports occupy a name but never
         // provide a tensor to the KV shape and mask guards.
-        let mut feeds = HashMap::with_capacity(self.inputs.len());
+        let mut feeds = Feeds {
+            source: tensors,
+            named: HashMap::with_capacity(self.inputs.len()),
+        };
         let mut values = HashMap::with_capacity(self.bindings.len());
-        for &(name, t) in tensors {
-            if feeds.insert(name, Some(t)).is_some() {
+        for (name, t) in tensors.iter() {
+            if feeds.named.insert(name, Some(t)).is_some() {
                 return Err(rejected(format!(
                     "duplicate input {name:?}, bind each port once"
                 )));
@@ -245,17 +251,17 @@ impl InvocationSession {
                     "input {name:?} requires opaque state, supply a state value"
                 )));
             };
-            if dtype != t.dtype {
+            if dtype != t.dtype() {
                 return Err(rejected(format!(
                     "input {name:?} requires {dtype:?}, got {:?}",
-                    t.dtype
+                    t.dtype()
                 )));
             }
-            t.try_as_host_bytes()?;
+            t.bytes()?;
         }
         let mut symbols = HashMap::new();
         for &(name, value) in states {
-            if feeds.insert(name, None).is_some() {
+            if feeds.named.insert(name, None).is_some() {
                 return Err(rejected(format!(
                     "duplicate input {name:?}, bind each port once"
                 )));
@@ -275,21 +281,21 @@ impl InvocationSession {
         let split =
             matches!(&self.execution, Execution::Rows {rows, ..} if rows.needs_dimension_join());
         if split || !symbols.is_empty() || self.kv_plan().is_some_and(KvPlan::has_tensor_history) {
-            for &(name, value) in tensors {
+            for (name, value) in tensors.iter() {
                 let InvocationType::Tensor {
                     shape: Some(shape), ..
                 } = &self.inputs[self.by_name[name]].kind
                 else {
                     continue;
                 };
-                if shape.len() != value.shape.len() {
+                if shape.len() != value.shape().len() {
                     return Err(rejected(format!(
                         "input {name:?} requires rank {}, got {:?}, supply all declared axes",
                         shape.len(),
-                        value.shape
+                        value.shape()
                     )));
                 }
-                for (axis, (&dim, &extent)) in shape.iter().zip(&value.shape).enumerate() {
+                for (axis, (&dim, &extent)) in shape.iter().zip(value.shape()).enumerate() {
                     let expected = match dim {
                         nxrt_ir::Dim::Static(n) => n,
                         nxrt_ir::Dim::Symbolic(id) => *symbols.entry(id).or_insert(extent),
@@ -297,7 +303,7 @@ impl InvocationSession {
                     if extent != expected {
                         return Err(rejected(format!(
                             "input {name:?} axis {axis} must match state extent {expected} for {dim:?}, got shape {:?}, align the invocation inputs",
-                            value.shape
+                            value.shape()
                         )));
                     }
                 }
@@ -306,7 +312,7 @@ impl InvocationSession {
         if let Some(missing) = self
             .inputs
             .iter()
-            .find(|p| !feeds.contains_key(p.name.as_str()))
+            .find(|p| !feeds.named.contains_key(p.name.as_str()))
         {
             return Err(rejected(format!(
                 "missing input {:?}, supply {:?} explicitly",
@@ -314,11 +320,11 @@ impl InvocationSession {
             )));
         }
         let tensor = |name: &str| {
-            let t = feeds.get(name).copied().flatten()?;
+            let t = feeds.named.get(name).copied().flatten()?;
             Some(Binding {
-                dtype: t.dtype,
-                shape: &t.shape,
-                data: t.try_as_host_bytes().ok(),
+                dtype: t.dtype(),
+                shape: t.shape(),
+                data: t.bytes().ok(),
             })
         };
         let reader_symbols = matches!(

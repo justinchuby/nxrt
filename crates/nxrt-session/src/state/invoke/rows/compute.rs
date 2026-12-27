@@ -37,14 +37,14 @@ impl TensorStage {
 
     pub(super) fn run<'a>(
         &mut self,
-        resolve: impl Fn(&KvRowOperand) -> &'a Tensor,
+        source: StateInputs<'a>,
+        resolve: impl Fn(&KvRowOperand) -> Input<'a>,
     ) -> Result<Vec<Tensor>> {
-        let args = self
-            .inputs
-            .iter()
-            .map(|(name, source)| (name.as_str(), resolve(source)))
-            .collect::<Vec<_>>();
-        let results = self.session.run(&args)?;
+        let mut args = source.arguments(self.inputs.len());
+        for (name, op) in &self.inputs {
+            args.push(name, resolve(op))?;
+        }
+        let results = self.session.exec.run_inputs(args.region(), None)?;
         if results.len() != self.session.outputs().len() {
             return Err(rejected(format!(
                 "expected {} tensor stage outputs, got {}, preserve every declared result",

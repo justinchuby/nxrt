@@ -1,5 +1,6 @@
 //! A timestamped sensor updates two slots. Frame policy stays with the caller.
 use super::*;
+use crate::HostTensorRef;
 use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_memory_api::DeviceKey;
 use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
@@ -126,7 +127,10 @@ fn reuse_a_frame_before_publication_and_discard_late_or_cancelled_updates() {
     frame[tail..tail + 4].copy_from_slice(&3f32.to_le_bytes());
     let base = left.version().unwrap();
     let err = session
-        .run_scoped_host_inputs(reserve(&left), &feeds(&frame[1..], &stamp, &index))
+        .run(
+            reserve(&left),
+            StateInputs::ScopedHost(&feeds(&frame[1..], &stamp, &index)),
+        )
         .err()
         .unwrap();
     let payload = PIXELS * size_of::<f32>();
@@ -137,7 +141,10 @@ fn reuse_a_frame_before_publication_and_discard_late_or_cancelled_updates() {
     let invalid = (PIXELS as i64).to_le_bytes();
     assert!(
         session
-            .run_scoped_host_inputs(reserve(&left), &feeds(frame, &stamp, &invalid))
+            .run(
+                reserve(&left),
+                StateInputs::ScopedHost(&feeds(frame, &stamp, &invalid))
+            )
             .is_err()
     );
     assert_eq!(left.version().unwrap(), base);
@@ -145,7 +152,7 @@ fn reuse_a_frame_before_publication_and_discard_late_or_cancelled_updates() {
     let mut override_slot = feeds(frame, &stamp, &index);
     override_slot[1].0 = "previous";
     let conflict = session
-        .run_scoped_host_inputs(reserve(&left), &override_slot)
+        .run(reserve(&left), StateInputs::ScopedHost(&override_slot))
         .err()
         .unwrap();
     assert!(
@@ -156,12 +163,18 @@ fn reuse_a_frame_before_publication_and_discard_late_or_cancelled_updates() {
 
     let ticket = reserve(&left);
     let staged = session
-        .stage_scoped_host_inputs(ticket.base().get(), &feeds(frame, &stamp, &index))
+        .stage(
+            ticket.base().get(),
+            StateInputs::ScopedHost(&feeds(frame, &stamp, &index)),
+        )
         .unwrap();
     frame[tail..tail + 4].copy_from_slice(&7f32.to_le_bytes());
     stamp = 4i64.to_le_bytes();
     session
-        .run_scoped_host_inputs(reserve(&right), &feeds(frame, &stamp, &index))
+        .run(
+            reserve(&right),
+            StateInputs::ScopedHost(&feeds(frame, &stamp, &index)),
+        )
         .unwrap();
     check_stream(&left, 0, 0.);
     ticket.publish(staged.state).unwrap();
@@ -171,9 +184,9 @@ fn reuse_a_frame_before_publication_and_discard_late_or_cancelled_updates() {
 
     let cut = left.version().unwrap();
     let delayed = session
-        .run_scoped_host_inputs_with_decision(
+        .run_with_decision(
             reserve(&left),
-            &feeds(frame, &stamp, &index),
+            StateInputs::ScopedHost(&feeds(frame, &stamp, &index)),
             |out| {
                 Ok(if out[0].as_bytes() == [1] {
                     StateDecision::Publish
@@ -188,9 +201,9 @@ fn reuse_a_frame_before_publication_and_discard_late_or_cancelled_updates() {
     let ticket = reserve(&left);
     let cancel = ticket.cancellation();
     stamp = 11i64.to_le_bytes();
-    let late = session.run_scoped_host_inputs_with_decision(
+    let late = session.run_with_decision(
         ticket,
-        &feeds(frame, &stamp, &index),
+        StateInputs::ScopedHost(&feeds(frame, &stamp, &index)),
         |out| {
             assert_eq!(out[0].as_bytes(), [1]);
             assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
@@ -204,7 +217,10 @@ fn reuse_a_frame_before_publication_and_discard_late_or_cancelled_updates() {
     assert_eq!(left.version().unwrap(), cut);
     check_stream(&left, 10, 3.);
     session
-        .run_scoped_host_inputs(reserve(&left), &feeds(frame, &stamp, &index))
+        .run(
+            reserve(&left),
+            StateInputs::ScopedHost(&feeds(frame, &stamp, &index)),
+        )
         .unwrap();
     frame.fill(0);
     check_stream(&left, 11, 10.);

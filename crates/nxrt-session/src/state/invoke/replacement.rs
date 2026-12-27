@@ -65,7 +65,7 @@ impl<'a> RowReplacement<'a> {
 pub(super) fn invoke(
     writes: &[KvReplacement],
     outputs: &[InvocationPort],
-    feeds: &HashMap<&str, Option<&Tensor>>,
+    feeds: &Feeds<'_>,
     states: HashMap<ValueId, &StateValue>,
     expected: &HashMap<ValueId, KvHistory>,
     selected: Option<&HashSet<ValueId>>,
@@ -74,6 +74,7 @@ pub(super) fn invoke(
     let mut result = InvocationOutputs::default();
     let tensor = |name: &str| {
         feeds
+            .named
             .get(name)
             .copied()
             .flatten()
@@ -98,12 +99,9 @@ pub(super) fn invoke(
         let v = tensor(value)?;
         let request = RowReplacement {
             history,
-            count: k.shape[2],
-            updates: [rows::fp32(key, k)?, rows::fp32(value, v)?],
-            control: tensor(&write.control)?
-                .try_as_host_bytes()?
-                .as_chunks::<8>()
-                .0,
+            count: k.shape()[2],
+            updates: [k.fp32(key)?, v.fp32(value)?],
+            control: tensor(&write.control)?.bytes()?.as_chunks::<8>().0,
             write: write.write,
         };
         result

@@ -294,7 +294,9 @@ fn guarded_session_rejects_invalid_bindings_and_retries_from_same_parent() -> Re
         ];
         let output = if scoped {
             let views = feeds.map(|(name, t)| (name, t.borrow_host().unwrap()));
-            session.run_scoped_host_inputs(&views[..count])
+            session.run(nxrt_session::state::StateInputs::ScopedHost(
+                &views[..count],
+            ))
         } else {
             session.run(&feeds[..count])
         };

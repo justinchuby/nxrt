@@ -186,11 +186,26 @@ fn mixed_successors_cross_sessions_and_publish_together() -> anyhow::Result<()> 
         assert_eq!(raw.has_tensor_projection(), !paged);
         let empty = raw.empty("history")?;
         let seed = raw.initial_fields("prior", initial()?)?;
-        let a = row([1., 2.])?;
-        let out = raw.invoke(
-            &[("kv_tensor_0", &a)],
-            &[("history", &empty), ("prior", &seed)],
-        )?;
+        let mut bytes = [0_u8; 16];
+        let offset = bytes.as_ptr().align_offset(align_of::<f32>());
+        let shape = SHAPE;
+        let mut invoke = |source: &[u8]| -> anyhow::Result<_> {
+            let view = nxrt_session::HostTensorRef::new(DataType::Float32, &shape, source)?;
+            Ok(raw.invoke(
+                StateInputs::ScopedHost(&[("kv_tensor_0", view)]),
+                &[("history", &empty), ("prior", &seed)],
+            )?)
+        };
+        if paged && align_of::<f32>() > 1 {
+            let err = invoke(&bytes[offset + 1..]).err().unwrap();
+            assert!(format!("{err:#}").contains("unaligned"), "{err:#}");
+            assert_eq!(store.live_page_counts()?, (0, 0));
+        }
+        bytes[offset..offset + 8].copy_from_slice(row([1., 2.])?.try_as_host_bytes()?);
+        let out = invoke(&bytes[offset..])?;
+        // The same public feed becomes both a KV row and a retained field.
+        // Recycle the padded frame before observing either state.
+        bytes.fill(0);
         drop(raw);
         let history = out.state("extended")?;
         let carry = out.state("next")?;
@@ -794,7 +809,7 @@ fn one_feed_reaches_both_the_tensor_producer_and_paged_kernel() -> anyhow::Resul
     )?;
     for x in [[-0.5, 1.], [3.5, 7.]] {
         let out = s.invoke(
-            &[("x", &row(x)?)],
+            StateInputs::ScopedHost(&[("x", row(x)?.borrow_host()?)]),
             &[("prior", &carry), ("history", &cache)],
         )?;
         cache = out.state("extended")?.clone();
