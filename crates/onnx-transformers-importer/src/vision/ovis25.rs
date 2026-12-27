@@ -45,7 +45,10 @@ pub use standalone::{
     import_ovis25_transformers_vision_embeddings_checkpoint,
     import_ovis25_transformers_vision_tokens_checkpoint,
 };
-pub use text::{ImportedOvis25Text, import_ovis25_text_checkpoint};
+pub use text::{
+    ImportedOvis25Text, ImportedOvis25TransformersText, import_ovis25_text_checkpoint,
+    import_ovis25_transformers_text_checkpoint,
+};
 pub use tokenizer::{
     import_ovis25_transformers_visual_tokenizer_checkpoint,
     import_ovis25_visual_tokenizer_checkpoint,

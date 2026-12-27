@@ -1284,6 +1284,10 @@ embeddings from text IDs and separate `image_features` and `video_features`
 streams. Supply projected rows in batch-major placeholder order and an
 empty tensor for an unused modality. Boundary IDs use learned `vte.weight`
 indicator rows; this graph does not run the decoder.
+`import_ovis25_transformers_text_checkpoint` imports that prompt assembly
+together with the tied Qwen3 decoder. Feed `inputs_embeds` and positions
+to the decoder and carry its declared KV state into continuation; use
+empty image and video features for ordinary text steps.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from

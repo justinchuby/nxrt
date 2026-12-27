@@ -16,6 +16,43 @@ pub struct ImportedOvis25Text {
     pub visual_markers: [i64; 5],
 }
 
+pub struct ImportedOvis25TransformersText {
+    pub embeddings: Graph,
+    pub embedding_weights: Arc<WeightStore>,
+    pub decoder: ImportedCheckpoint,
+}
+
+/// Import published Ovis2.5 positive-marker prompt assembly and the tied
+/// Qwen3 decoder. Reuse the decoder's typed KV state across continuation.
+pub fn import_ovis25_transformers_text_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedOvis25TransformersText> {
+    #[derive(Deserialize)]
+    struct TextConfig {
+        text_config: config::Config,
+    }
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let prompt = embedding::PublishedPromptGeometry::read(&bytes)?;
+    let TextConfig { text_config: text } = serde_json::from_slice(&bytes)
+        .context("read the original Transformers Ovis2.5 Qwen3 text_config")?;
+    let source = open_text_weights(directory, Some(embedding::VISUAL_TABLE), admission.clone())?;
+    let definition = bind_qwen_definition(text, prompt.text_dtype, &source)?;
+    let (embeddings, embedding_weights, decoder) =
+        bind_placeholder_decoder_with(definition, &source, admission, options, |table| {
+            Ok(ComponentArtifact::from_graph(
+                prompt.build(table, &source, options)?,
+            ))
+        })
+        .context("build the published Ovis2.5 prompt and typed Qwen3 decoder")?;
+    Ok(ImportedOvis25TransformersText {
+        embeddings,
+        embedding_weights,
+        decoder,
+    })
+}
+
 /// Import Ovis2.5's original tied Qwen3 and visual-marker embedding assembly.
 /// Provide a feature row for each atom or indicator marker in batch-major
 /// prompt order. Continuation steps take no feature rows.
@@ -26,44 +63,8 @@ pub fn import_ovis25_text_checkpoint(
 ) -> Result<ImportedOvis25Text> {
     let mut cfg = Parent::read(directory)?;
     let text = read_qwen_config(&mut cfg)?;
-    let profile =
-        registry::built_in("qwen3").context("built-in Qwen3 decoder profile is not registered")?;
-    let geometry = text.geometry(profile)?;
-    ensure!(
-        geometry.tied_head,
-        "Ovis2.5 text requires the original tied Qwen3 embedding table"
-    );
-    let dtype = cfg.dtype()?;
-    let source = if directory
-        .join(INDEX)
-        .try_exists()
-        .context("inspect Ovis2.5 shard index")?
-    {
-        let index: ShardIndex = serde_json::from_slice(&read_checkpoint_metadata(
-            directory,
-            INDEX,
-            64 * 1024 * 1024,
-        )?)
-        .context("read Ovis2.5 SafeTensors index")?;
-        let keys = index
-            .weight_map
-            .keys()
-            .filter(|k| k.starts_with(NAMESPACE))
-            .cloned()
-            .collect::<Vec<_>>();
-        ensure!(
-            !keys.is_empty(),
-            "Ovis2.5 index contains no llm. tensors; restore the original nested Qwen3 weights"
-        );
-        index.open_selected(
-            directory,
-            keys.iter().map(String::as_str),
-            admission.clone(),
-        )?
-    } else {
-        open_checkpoint_weights(directory, admission.clone())?
-    };
-    let definition = definition_in_namespace(text, geometry, dtype, &source, NAMESPACE, "model.")?;
+    let source = open_text_weights(directory, None, admission.clone())?;
+    let definition = bind_qwen_definition(text, cfg.dtype()?, &source)?;
     let (embeddings, embedding_weights, decoder) =
         bind_placeholder_decoder_with(definition, &source, admission, options, |table| {
             let feature_dtype = table.binding().storage_dtype;
@@ -81,6 +82,56 @@ pub fn import_ovis25_text_checkpoint(
         decoder,
         visual_markers: VISUAL_MARKERS,
     })
+}
+
+fn bind_qwen_definition(
+    text: config::Config,
+    dtype: Option<DataType>,
+    source: &AdmittedSafeTensors,
+) -> Result<crate::DecoderDefinition> {
+    let profile =
+        registry::built_in("qwen3").context("built-in Qwen3 decoder profile is not registered")?;
+    let geometry = text.geometry(profile)?;
+    ensure!(
+        geometry.tied_head,
+        "Ovis2.5 text requires the original tied Qwen3 embedding table"
+    );
+    definition_in_namespace(text, geometry, dtype, source, NAMESPACE, "model.")
+}
+
+fn open_text_weights(
+    directory: &Path,
+    additional: Option<&str>,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<AdmittedSafeTensors> {
+    if directory
+        .join(INDEX)
+        .try_exists()
+        .context("inspect Ovis2.5 shard index")?
+    {
+        let index: ShardIndex = serde_json::from_slice(&read_checkpoint_metadata(
+            directory,
+            INDEX,
+            64 * 1024 * 1024,
+        )?)
+        .context("read Ovis2.5 SafeTensors index")?;
+        let mut keys = index
+            .weight_map
+            .keys()
+            .filter(|k| k.starts_with(NAMESPACE))
+            .cloned()
+            .collect::<Vec<_>>();
+        ensure!(
+            !keys.is_empty(),
+            "Ovis2.5 index contains no llm. tensors; restore the original nested Qwen3 weights"
+        );
+        keys.extend(additional.map(str::to_owned));
+        index
+            .open_selected(directory, keys.iter().map(String::as_str), admission)
+            .context("open original Ovis2.5 text and prompt shards")
+    } else {
+        open_checkpoint_weights(directory, admission)
+    }
 }
 
 pub(super) fn read_qwen_config(cfg: &mut Parent) -> Result<config::Config> {

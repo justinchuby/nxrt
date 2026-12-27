@@ -3267,6 +3267,158 @@ fn ovis25_replaces_negative_visual_markers_and_replays_tied_qwen3_kv() {
 }
 
 #[test]
+fn ovis25_transformers_prompt_and_decoder_replay_original_tied_qwen3() {
+    use onnx_transformers_importer::import_ovis25_transformers_text_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let standalone = tempfile::tempdir().unwrap();
+    let fixture = oracle::qwen(true, false);
+    let mut text = qwen_config(true, false);
+    text["tie_word_embeddings"] = json!(true);
+    text["dtype"] = json!("bfloat16");
+    text.as_object_mut().unwrap().remove("torch_dtype");
+    let mut tensors = hf_tensors(&fixture, false, "BF16");
+    tensors.retain(|tensor| tensor.name != HEAD_KEY);
+    write_checkpoint(standalone.path(), &text, &tensors, false);
+    let width = fixture.hidden;
+    let embedding = &tensors
+        .iter()
+        .find(|x| x.name == "model.embed_tokens.weight")
+        .unwrap()
+        .bytes;
+    let row = |id: usize| &embedding[id * width * 2..(id + 1) * width * 2];
+    let image = Tensor::from_raw(DataType::BFloat16, vec![1, width], row(3)).unwrap();
+    let video = Tensor::from_raw(DataType::BFloat16, vec![1, width], row(4)).unwrap();
+    let empty = Tensor::zeros(DataType::BFloat16, vec![0, width]).unwrap();
+    let vte = [0, 1, 2, 3, 4, 5, 6, 2]
+        .into_iter()
+        .flat_map(|id| row(id).iter().copied())
+        .collect();
+    for tensor in &mut tensors {
+        tensor.name = format!("llm.{}", tensor.name);
+    }
+    tensors.push(SourceTensor {
+        name: "vte.weight".into(),
+        shape: vec![8, width],
+        dtype: "BF16",
+        bytes: vte,
+    });
+    write_checkpoint(
+        root.path(),
+        &json!({
+            "model_type": "ovis2_5", "architectures": ["Ovis2_5ForConditionalGeneration"],
+            "text_config": text,
+            "vision_config": {"model_type": "ovis2_5_vision", "vocab_size": 8, "num_visual_indicator_tokens": 4},
+            "image_token_id": 1, "video_token_id": 2,
+            "image_start_token_id": 3, "image_end_token_id": 4,
+            "video_start_token_id": 5, "video_end_token_id": 6
+        }),
+        &tensors,
+        true,
+    );
+    let options = ImportOptions::default();
+    let admission = Arc::new(Admission::default());
+    let model = import_ovis25_transformers_text_checkpoint(root.path(), admission.clone(), options)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let bound = model
+        .embedding_weights
+        .named_initializer("vte.weight")
+        .unwrap();
+    assert!(
+        model
+            .embedding_weights
+            .external_mmap_provenance(bound.weight())
+            .is_some()
+    );
+    assert!(
+        model
+            .decoder
+            .weights
+            .named_initializer("vte.weight")
+            .is_none()
+    );
+    assert!(
+        model
+            .decoder
+            .weights
+            .named_initializer("llm.model.embed_tokens.weight")
+            .is_some()
+    );
+    assert_eq!(
+        model
+            .decoder
+            .model
+            .decoder
+            .state_groups
+            .iter()
+            .map(|group| group.ports.len())
+            .sum::<usize>(),
+        2 * fixture.head_dims.len()
+    );
+    let reference = import_checkpoint(standalone.path(), admission, options).unwrap();
+    let mut reference = session(reference.model.graph, reference.weights, "none");
+    let mut prompt = session(model.embeddings, model.embedding_weights, "none");
+    let mut decoder = session(model.decoder.model.graph, model.decoder.weights, "none");
+    let mut cache: BTreeMap<_, _> = fixture
+        .head_dims
+        .iter()
+        .enumerate()
+        .flat_map(|(layer, &dim)| {
+            ["key", "value"].map(|role| {
+                (
+                    format!("past_key_values.{layer}.{role}"),
+                    Tensor::zeros(DataType::Float32, vec![1, fixture.kv_heads, 0, dim]).unwrap(),
+                )
+            })
+        })
+        .collect();
+    for (ids, expected, start, img, vid) in [
+        (
+            &[3, 1, 4, 5, 2, 6][..],
+            &[4, 3, 5, 6, 4, 2][..],
+            0,
+            &image,
+            &video,
+        ),
+        (&[0][..], &[0][..], 6, &empty, &empty),
+    ] {
+        let positions = Tensor::from_i64(
+            &[1, ids.len()],
+            &(start..start + ids.len() as i64).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let ids = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
+        let expected = Tensor::from_i64(&[1, expected.len()], expected).unwrap();
+        let embeds = prompt
+            .run(&[
+                ("input_ids", &ids),
+                ("image_features", img),
+                ("video_features", vid),
+            ])
+            .unwrap();
+        let feeds = |first| {
+            [first, ("position_ids", &positions)]
+                .into_iter()
+                .chain(cache.iter().map(|(key, value)| (key.as_str(), value)))
+                .collect::<Vec<_>>()
+        };
+        let actual = decoder.run(&feeds(("inputs_embeds", &embeds[0]))).unwrap();
+        let expected = reference.run(&feeds(("input_ids", &expected))).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        cache.clear();
+        for ((port, actual), expected) in decoder.outputs().iter().zip(actual).zip(expected) {
+            assert_eq!(actual.shape, expected.shape);
+            near(&actual.to_vec_f32(), &expected.to_vec_f32(), &port.name);
+            if port.name.starts_with("present.") {
+                cache.insert(
+                    port.name.replacen("present.", "past_key_values.", 1),
+                    actual,
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn fun_asr_nano_replaces_audio_placeholders_and_replays_tied_qwen3_kv() {
     check_media_placeholder_decoder(PlaceholderDecoder::FunAsrNano);
 }
