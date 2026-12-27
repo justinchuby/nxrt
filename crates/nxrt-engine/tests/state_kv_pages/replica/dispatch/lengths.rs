@@ -638,6 +638,34 @@ fn metal_reads_committed_32k_bank() -> anyhow::Result<()> {
     boundary(Some(metal()?))
 }
 
+fn check_shared_indices(store: &PagedKvStore, history: &PagedHistory) -> anyhow::Result<()> {
+    use crate::invoke::allocation_observer;
+    let width = EDGE / 16;
+    let batch = 256;
+    let layout = ReplicaLayout {
+        blocks: width,
+        blocks_per_sequence: width,
+        batch,
+        queries: batch,
+    };
+    let mut replica = store.host_replica(layout, &HostTensorAllocator::standalone())?;
+    let inputs = vec![history.replica_input(NonZeroUsize::MIN); batch];
+    let first = replica.bind(&inputs)?;
+    assert_eq!(first.writes.pages, width);
+    assert_eq!(indices(first.slot_mapping), vec![(EDGE - 2) as i32; batch]);
+    let address = first.block_table.as_bytes().as_ptr();
+    let (again, [total, largest]) = allocation_observer::requested_bytes(|| replica.bind(&inputs));
+    let again = again?;
+    assert_eq!(again.writes, ReplicaWrites::default());
+    assert_eq!(again.block_table.as_bytes().as_ptr(), address);
+    let table_bytes = batch * width * size_of::<i32>();
+    assert!(
+        total < 32 * 1024,
+        "a repeated bind requested {total} bytes, largest {largest}, table {table_bytes}"
+    );
+    Ok(())
+}
+
 fn boundary(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
     use nxrt_engine::native_decode::PagedChunk;
     let store = PagedKvStore::new(PagedKvCache::new_with_tensor_config(
@@ -673,6 +701,9 @@ fn boundary(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
         .unwrap()
         .staged?
         .publish_prefix((EDGE - 1).try_into()?)?;
+    if plugin.is_none() {
+        check_shared_indices(&store, pin.get())?;
+    }
     let region = region_with(
         [None, Some(1)],
         [1.; 2],

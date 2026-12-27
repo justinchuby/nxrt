@@ -2,7 +2,7 @@
 //! read cache. The page store alone owns the committed versions.
 use super::dispatch::{POOL_PORTS, ReaderPorts, Refresh, Staged};
 use super::{
-    PagedKvStore, Placement, ReplicaInput, ReplicaLayout, ReplicaWrites, Source, index_plan,
+    PagedKvStore, Placement, ReplicaInput, ReplicaLayout, ReplicaWrites, Source, index_rows,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -21,6 +21,7 @@ pub(super) struct BoundPools {
     pub(super) decline: Option<String>,
     phase: Phase,
     resident: Option<Vec<Option<Source>>>,
+    placement: Placement,
     table: Tensor,
     page: Tensor,
     downloads: Vec<Tensor>,
@@ -85,6 +86,7 @@ impl BoundPools {
             ports,
             decline: None,
             phase: if capture { Phase::Warmup } else { Phase::Eager },
+            placement: Placement::default(),
             resident: None,
             table: host.zeros(DataType::Int32, shapes[0].2.clone())?,
             page: host.zeros(DataType::Uint8, vec![stride])?,
@@ -107,13 +109,14 @@ impl BoundPools {
         );
         let loan = store.read()?;
         let cache = loan.cache();
-        let plan = index_plan(store, cache, layout, inputs, super::Indices::Table)?;
-        let placement = Placement::build(cache, &plan, inputs, layout, self.resident.as_deref())?;
+        let rows = index_rows(store, cache, layout, inputs, super::Indices::Table)?;
+        let placement = &mut self.placement;
+        placement.build(cache, &rows, inputs, layout, self.resident.as_deref())?;
         // A ranged write may fail after changing memory. Trust no cached bytes
         // again until a complete refresh (including all padding) succeeds.
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
-        for (slot, update) in placement.updates(old.as_deref(), plan.block_size()) {
+        for (slot, update) in placement.updates(old.as_deref(), cache.page_table.page_size) {
             for (i, port) in self.ports[1..POOL_PORTS].iter_mut().enumerate() {
                 let stride = port.allocation_bytes() / layout.blocks;
                 let scratch = &mut self.page.unique_host_bytes_mut()?[..stride];
@@ -127,10 +130,12 @@ impl BoundPools {
             }
             writes.pages += usize::from(update.source.is_some());
         }
-        drop(loan);
         let bytes = self.table.unique_host_bytes_mut()?;
         let mut start = None;
-        for (i, value) in placement.table.iter().enumerate() {
+        for (i, value) in placement
+            .table(&rows, layout.blocks_per_sequence)
+            .enumerate()
+        {
             let offset = i * 4;
             let word = value.to_ne_bytes();
             if old.is_none() || bytes[offset..offset + 4] != word {
@@ -148,7 +153,7 @@ impl BoundPools {
                 .write_bytes(begin, &bytes[begin..])
                 .context("upload final paged block indices, retry the entire batch")?;
         }
-        self.resident = Some(placement.slots);
+        self.resident = Some(placement.finish(old));
         Ok(writes)
     }
 
