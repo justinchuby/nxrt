@@ -2343,8 +2343,25 @@ let recovered = cpu.take_over_checkpoint(&device_head, &next.state)?;
 Host takeover shares the immutable checkpoint without reading the source
 device. Validate the exact version, spec, fixed extents and shared symbols
 among feedback inputs. Ordinary feeds and invocation-specific guards
-remain checks on the next run. Returning to a device requires a compatible
-concrete profile and a budget for the complete Device input payload.
+remain checks on the next run. A fresh upload with `take_over_host`
+requires a compatible concrete profile and a budget for all Device inputs.
+
+If the Host writer has yet to advance, a retained standby can resume the
+same version directly. This also lets a caller pre-upload a Host checkpoint
+while deciding where to execute. The upload spends the budget once.
+
+```rust
+let replica = staging_plan.upload_checkpoint(&cpu_head.pin()?, limits)?;
+// Another binding on the same live runtime may consume the buffers.
+let active = execution_plan.take_over_replica(&cpu_head, &replica)?;
+```
+
+The [standby tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
+check zero additional transfer bytes and Device allocations. The replica
+must match the Host lineage and epoch, target spec, concrete shapes and
+healthy runtime. A different runtime requires an explicit upload. Fresh
+wrappers around the shared buffers prevent an old staged installation
+from becoming valid again after a round trip.
 
 Each successful move keeps the lineage and epoch. All clones of the old
 handle become revoked. Pass the returned handle to every future writer.

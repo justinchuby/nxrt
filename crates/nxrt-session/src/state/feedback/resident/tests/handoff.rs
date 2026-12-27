@@ -76,6 +76,29 @@ fn shared_runtime_rebinds_without_transfers_and_pins_the_original_buffers() {
     same_runtime(plugin);
 }
 
+#[test]
+fn preuploaded_host_version_can_resume_under_another_binding_on_the_runtime() {
+    let (_dir, plugin) = pair_fixture("preupload", "feedback-pair");
+    let (group, spec) = paired_schema(false);
+    let (provider, session) = paired_session(plugin, &group);
+    let from = bind_pair(&provider, &session, &spec, false);
+    let to = bind_pair(&provider, &session, &spec, false);
+    let host = StateHandle::new(
+        spec.initial(vec![
+            ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
+            ("x", Tensor::from_f32(&[1], &[1.]).unwrap()),
+        ])
+        .unwrap(),
+    );
+    let replica = from
+        .upload_checkpoint(&host.pin().unwrap(), BRIDGE)
+        .unwrap();
+    let active = to.take_over_replica(&host, &replica).unwrap();
+    drop((from, replica, session, provider, host));
+    advance(&to, &active);
+    assert_pair(&active.pin().unwrap(), 4., 3.);
+}
+
 fn siblings(source: StrictDevicePluginSpec, target: StrictDevicePluginSpec) {
     let (group, spec) = paired_schema(false);
     let (provider, session) = paired_session(source, &group);

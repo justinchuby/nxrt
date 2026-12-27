@@ -186,3 +186,83 @@ fn grow_and_commit_with_standby_then_recover_from_a_later_lost_fence() {
     assert_eq!(next.version().epoch(), 2);
     check_values(&next, &[7., 17., 18., 19., 5., 27., 28., 29.], 8.);
 }
+
+#[test]
+fn host_can_resume_on_a_standby_without_upload_after_primary_quarantine() {
+    let (group, spec) = profiles();
+    let cpu = host_profile(&group, &spec, 2);
+    let (_a, a) = fixture("lost-primary", "growth-late-failure", &group, &spec, 2);
+    let (_b, b) = fixture("retained", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    let host = saved
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
+        .unwrap();
+    assert!(
+        a.plan
+            .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().ensure_idle().is_err());
+    let usage = || (a.bytes(), b.bytes(), b.live_allocations());
+    let before = usage();
+    let recovered = cpu.take_over_checkpoint(&head, &host).unwrap();
+    let alias = recovered.clone();
+    assert!(a.plan.take_over_replica(&recovered, &step.state).is_err());
+    assert!(b.plan.take_over_replica(&recovered, &step.state).is_err());
+    let write = recovered.reserve(saved.version()).unwrap();
+    assert!(matches!(
+        b.plan.take_over_replica(&recovered, &saved),
+        Err(SessionError::StateConflict(StateConflict::Busy))
+    ));
+    drop(write);
+    let resumed = b.plan.take_over_replica(&recovered, &saved).unwrap();
+    assert_eq!(alias.version(), Err(StateConflict::Revoked));
+    assert_eq!(resumed.version().unwrap(), *saved.version());
+    assert_eq!(usage(), before);
+    drop((head, step, a, saved, host, cpu));
+    let next = ready(&b, reserve(&resumed)).publish().unwrap().state;
+    assert_eq!(next.version().epoch(), 2);
+    check_values(&next, &[7., 97., 5., 98.], 8.);
+}
+
+#[test]
+fn returning_to_the_same_device_buffers_cannot_revive_an_old_installation() {
+    let (group, spec) = profiles();
+    let mut cpu = host_profile(&group, &spec, 2);
+    let (_b, b) = fixture("return-retained", "growth-target", &group, &spec, 2);
+    let host = StateHandle::new(initial_bundle(&spec));
+    let pin = host.pin().unwrap();
+    let saved = b.plan.upload_checkpoint(&pin, COPY).unwrap();
+    assert!(matches!(
+        b.plan.take_over_replica(&pin.fork(), &saved),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    let first = b.plan.take_over_replica(&host, &saved).unwrap();
+    let original = first.pin().unwrap();
+    let late = b
+        .plan
+        .plan_handoff(&original)
+        .unwrap()
+        .stage(&first, Default::default())
+        .unwrap();
+    let recovered = cpu.take_over_checkpoint(&first, &pin).unwrap();
+    let second = b.plan.take_over_replica(&recovered, &original).unwrap();
+    assert!(matches!(
+        late.install(&second),
+        Err(SessionError::StateConflict(StateConflict::Replaced))
+    ));
+    let resumed = cpu.take_over_checkpoint(&second, &pin).unwrap();
+    let next = cpu
+        .run(resumed.reserve(pin.version()).unwrap(), &[])
+        .unwrap();
+    assert!(matches!(
+        b.plan.take_over_replica(&resumed, &saved),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert_eq!(resumed.version().unwrap(), *next.state.version());
+    assert_eq!((b.bytes(), b.live_allocations()), (20, 2));
+}
