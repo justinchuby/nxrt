@@ -955,3 +955,24 @@ pub mod video;
 pub use caption::CaptionAttention;
 pub mod prior;
 pub mod skip;
+
+pub mod length;
+
+/// Select one coordinate per frequency for a batch of [B, S, axes] positions.
+fn indexed_phases(
+    op: &mut OpBuilder<'_>,
+    positions: &Value,
+    axes: &[i64],
+    frequencies: impl Iterator<Item = f32>,
+) -> Result<[Value; 2]> {
+    let pos = op.onnx(
+        "Gather",
+        &[positions.into(), Input::Ints(axes)],
+        &[("axis", Attribute::Int(2))],
+    )?;
+    let pos = op.cast(&pos, F)?;
+    let bytes = frequencies.flat_map(f32::to_le_bytes).collect();
+    let freq = op.constant(&nxrt_ir::TensorData::from_raw(F, vec![axes.len()], bytes))?;
+    let phase = op.mul(&pos, &freq)?;
+    Ok([op.unary("Cos", &phase)?, op.unary("Sin", &phase)?])
+}

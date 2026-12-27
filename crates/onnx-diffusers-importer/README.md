@@ -855,3 +855,18 @@ is one sequence. FP32 `timestep` is a vector per batch or a matrix
 Read the final `image_tokens` rows of `noise_pred` for the target
 velocity. The graph returns all packed rows. The caller handles text
 encoding, patchification, scheduling and decoding.
+
+### Ernie Image
+
+Use `import_ernie_image` with `FlowGeometry` and `into_transformer()`
+for one prediction. Rows and columns count patches. Supply NCHW
+FP32 `hidden_states`, one FP32 `timestep` per row, FP32 `text_bth`
+of shape [batch, text_tokens, text_in_dim] and int64 `text_lens`
+of shape [batch]. Allocate at least one text slot. Each length is the
+number of valid leading tokens, from zero through `text_tokens`.
+It also sets the first rotary coordinate of every image patch in
+that row. Read the NCHW output from `noise_pred`.
+
+This profile uses QK RMSNorm, optional text projection and three
+positive even rotary axis widths. Text encoding, scheduling and
+latent decoding stay with the caller.

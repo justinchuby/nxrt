@@ -82,20 +82,11 @@ impl PackedRefiner {
                 }
             })
             .collect();
-        let pos = op.onnx(
-            "Gather",
-            &[(&pos).into(), Input::Ints(&axes)],
-            &[("axis", Attribute::Int(2))],
-        )?;
-        let pos = op.cast(&pos, F)?;
-        let bytes = (0..half)
-            .flat_map(|i| self.base.powf(i as f32 / half as f32).recip().to_le_bytes())
-            .collect();
-        let freq = op.constant(&TensorData::from_raw(F, vec![half], bytes))?;
-        let phase = op.mul(&pos, &freq)?;
+        let frequencies = (0..half).map(|i| self.base.powf(i as f32 / half as f32).recip());
+        let phases = indexed_phases(op, &pos, &axes, frequencies)?;
         Ok(JointAttention {
             mask,
-            phases: Some([op.unary("Cos", &phase)?, op.unary("Sin", &phase)?]),
+            phases: Some(phases),
             heads: self.heads,
             width: (2 * half) as i64,
         })

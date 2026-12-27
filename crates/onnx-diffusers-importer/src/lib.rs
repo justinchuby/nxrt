@@ -215,6 +215,7 @@ pub use audio::import_stable_audio;
 pub use audio::longcat::import_longcat_audio;
 
 mod video;
+pub use flow::ernie::import_ernie_image;
 pub use flow::hunyuan_dit::import_hunyuan_dit;
 pub use flow::ideogram::{Ideogram, IdeogramOptions, import_ideogram};
 pub use flow::prior::{PriorOptions, import_prior};
