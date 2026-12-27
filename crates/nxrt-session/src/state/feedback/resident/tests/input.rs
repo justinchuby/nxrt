@@ -37,18 +37,24 @@ fn consume(plan: &ResidentFeedbackSession, head: &ResidentHandle, feed: &PluginD
     assert_eq!(plan.stream().readback(x).unwrap(), 5f32.to_ne_bytes());
 }
 
+fn shared_plans(plugin: StrictDevicePluginSpec) -> [(ResidentFeedbackSession, ResidentHandle); 2] {
+    let (group, spec) = paired_schema(true);
+    let (provider, session) = paired_session(plugin, &group);
+    let seed = spec
+        .initial(vec![("x", Tensor::from_f32(&[1], &[1.]).unwrap())])
+        .unwrap();
+    std::array::from_fn(|_| {
+        let plan = bind_pair(&provider, &session, &spec, true);
+        let head = plan.start(&seed).unwrap();
+        (plan, head)
+    })
+}
+
 #[test]
 fn an_ordinary_reader_keeps_the_producers_bank_pinned_until_consumption() {
     let (_dir, plugin) = pair_fixture("edge-share", "feedback-feed");
     let copies = counter(&plugin);
-    let (group, spec) = paired_schema(true);
-    let (provider, session) = paired_session(plugin, &group);
-    let a = bind_pair(&provider, &session, &spec, true);
-    let b = bind_pair(&provider, &session, &spec, true);
-    let seed = spec
-        .initial(vec![("x", Tensor::from_f32(&[1], &[1.]).unwrap())])
-        .unwrap();
-    let (first, second) = (a.start(&seed).unwrap(), b.start(&seed).unwrap());
+    let [(a, first), (b, second)] = shared_plans(plugin);
     let feed = a.upload_input(1, &2f32.to_ne_bytes()).unwrap();
     let mut cycle = a
         .prepare_cycle(first.pin().unwrap().get(), &[&feed], &mut loans(&a), true)

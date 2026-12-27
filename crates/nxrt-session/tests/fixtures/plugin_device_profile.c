@@ -12,7 +12,7 @@ static bool packed_projection;
 static int8_t packed_codes[32];
 static float compiled_weight;
 static size_t copies;
-static size_t feedback_allocations;
+static size_t feedback_allocations, feedback_local_copies;
 static uintptr_t feedback_from, feedback_to;
 static size_t growth_bytes;
 // Observe address reuse without retaining or reading transfer payloads.
@@ -114,7 +114,7 @@ struct DeferredCall {
     struct ResidentStream *stream;
 };
 
-static bool pair_decline, pair_feed;
+static bool pair_decline, pair_feed, pair_no_local;
 static size_t fail_copy_at;
 struct ResidentStream {
     OrtSyncStreamImpl api;
@@ -1177,7 +1177,7 @@ static OrtStatus *create_allocator(OrtEpFactory *factory, const OrtMemoryInfo *i
 static void release_allocator(OrtEpFactory *factory, OrtAllocator *allocator) { free(allocator); }
 
 static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice *src,
-                     const OrtMemoryDevice *dst) { return true; }
+                     const OrtMemoryDevice *dst) { return !pair_no_local || src != dst; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
     if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && mode != 19 && mode != 20 && mode != 22 && streams != NULL))
@@ -1218,6 +1218,14 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
         growth_to = (uintptr_t)to;
     }
     if (mode == 18) {
+        const OrtMemoryInfo *memory;
+        OrtMemoryInfoDeviceType source, destination;
+        CHECK(api->GetTensorMemoryInfo(src[0], &memory));
+        api->MemoryInfoGetDeviceType(memory, &source);
+        CHECK(api->GetTensorMemoryInfo(dst[0], &memory));
+        api->MemoryInfoGetDeviceType(memory, &destination);
+        if (source != OrtMemoryInfoDeviceType_CPU && destination != OrtMemoryInfoDeviceType_CPU)
+            ++feedback_local_copies;
         feedback_from = (uintptr_t)from;
         feedback_to = (uintptr_t)to;
     }
@@ -1291,7 +1299,8 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     if (name && !strcmp(name, "growth-upload-failure")) fail_copy_at = 2;
     if (name && !strcmp(name, "growth-read-failure")) fail_copy_at = 4;
     growth_bytes = 0;
-    pair_feed = fail_copy_at || (name && !strcmp(name, "feedback-feed"));
+    pair_no_local = name && !strcmp(name, "feedback-no-local");
+    pair_feed = fail_copy_at || pair_no_local || (name && !strcmp(name, "feedback-feed"));
     pair_decline = name && !strcmp(name, "feedback-decline");
     mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success") || !strcmp(name, "batch-check")) ? 1 :
            name && !strcmp(name, "partial") ? 2 :
@@ -1319,6 +1328,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
         staged_infos[0] = staged_infos[1] = NULL;
     }
     copies = 0;
+    feedback_local_copies = 0;
     standard_factory = &factory;
     *count = capacity ? 1 : 0;
     if (capacity)
