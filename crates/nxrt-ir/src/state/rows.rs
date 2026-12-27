@@ -35,6 +35,7 @@ struct Reader {
     query: String,
     score_source: Option<ValueId>,
     score: ScoreSource,
+    shared_score_rows: bool,
     log_normalizer: bool,
     options: KvAttentionOptions,
 }
@@ -44,6 +45,9 @@ struct Reader {
 pub struct KvReaderOptions {
     pub attention: KvAttentionOptions,
     pub score: Option<KvScoreKind>,
+    /// The score operand broadcasts across query positions before
+    /// applying attention windows. A symbolic query extent is not proof.
+    pub shared_score_rows: bool,
     /// Emit [1,Hq,U,1] logsumexp over masked scores after this context.
     pub log_normalizer: bool,
 }
@@ -261,6 +265,21 @@ impl KvRowRegion {
             queries.push(Reader {
                 query: name(query)?,
                 score_source: mask,
+                shared_score_rows: mask.is_none_or(|id| {
+                    // Coordinate and chunk predicates depend on the query
+                    // even when the key validity input is shared.
+                    let visible = match plan.score_rule(id) {
+                        Some(rule) if matches!(rule.term, projection::ScoreTerm::Linear(_)) => {
+                            rule.visible
+                        }
+                        Some(_) => return false,
+                        None => Some(id),
+                    };
+                    visible.is_none_or(|id| {
+                        plan.operand_axes(id)
+                            .is_some_and(|shape| shape[2].as_static() == Some(1))
+                    })
+                }),
                 log_normalizer,
                 options,
                 score,
@@ -368,6 +387,7 @@ impl KvRowRegion {
         self.queries.iter().map(|q| KvReaderOptions {
             attention: q.options,
             score: q.score.kind(),
+            shared_score_rows: q.shared_score_rows,
             log_normalizer: q.log_normalizer,
         })
     }

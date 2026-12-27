@@ -18,6 +18,8 @@ use std::{
 };
 
 /// Exact batch and query counts. Blocks and row width are upper bounds.
+/// A compiled read-only bank groups `queries / batch` consecutive queries
+/// per history. Appending readers use one projected prefix per query.
 #[derive(Clone, Copy)]
 pub struct ReplicaLayout {
     pub blocks: usize,
@@ -223,7 +225,25 @@ impl PagedReplica {
     /// Bind compatible immutable histories, including frozen private candidates. Never materialize a full
     /// present tensor. Reordering alone does not move resident KV pages.
     pub fn bind(&mut self, inputs: &[ReplicaInput<'_>]) -> Result<ReplicaView<'_>> {
-        let layout = self.layout;
+        let writes = self.upload(inputs, Indices::Full)?;
+        let [table, mapping, past, cumulative] = &self.indices;
+        Ok(ReplicaView {
+            layers: &self.layers,
+            block_table: table,
+            slot_mapping: mapping,
+            past_seqlens: past,
+            cumulative_sequence_length: cumulative,
+            writes,
+        })
+    }
+
+    // A compiled Attention graph consumes only the table and pools.
+    // Slot mapping belongs to the public view of a sequence update.
+    fn upload(&mut self, inputs: &[ReplicaInput<'_>], indices: Indices) -> Result<ReplicaWrites> {
+        let layout = match indices {
+            Indices::Full => self.layout,
+            Indices::Table => self.layout.projection(),
+        };
         let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
         let loan = store.read()?;
         let cache = loan.cache();
@@ -249,21 +269,22 @@ impl PagedReplica {
         drop(loan);
         let [table, mapping, past, cumulative] = &mut self.indices;
         writes.index_bytes += update(table, placement.table.into_iter())?;
-        writes.index_bytes += update(mapping, placement.mapping.into_iter())?;
-        writes.index_bytes += update(past, plan.past_seqlens().iter().copied())?;
-        writes.index_bytes += update(
-            cumulative,
-            plan.cumulative_sequence_length().iter().copied(),
-        )?;
+        if matches!(indices, Indices::Full) {
+            let size = plan.block_size();
+            let slots = plan.slot_mapping().iter().map(|&slot| {
+                let slot = slot as usize;
+                let page = (slot / size) as PageId;
+                (placement.local[&page] * size + slot % size) as i32
+            });
+            writes.index_bytes += update(mapping, slots)?;
+            writes.index_bytes += update(past, plan.past_seqlens().iter().copied())?;
+            writes.index_bytes += update(
+                cumulative,
+                plan.cumulative_sequence_length().iter().copied(),
+            )?;
+        }
         self.resident = Some(placement.slots);
-        Ok(ReplicaView {
-            layers: &self.layers,
-            block_table: table,
-            slot_mapping: mapping,
-            past_seqlens: past,
-            cumulative_sequence_length: cumulative,
-            writes,
-        })
+        Ok(writes)
     }
 }
 
@@ -391,10 +412,15 @@ fn pack(
     Ok(offset)
 }
 
+enum Indices {
+    Full,
+    Table,
+}
+
 struct Placement {
     slots: Vec<Option<Source>>,
     table: Vec<i32>,
-    mapping: Vec<i32>,
+    local: HashMap<PageId, usize>,
 }
 
 impl Placement {
@@ -474,19 +500,10 @@ impl Placement {
                 *dst = local[&(id as PageId)] as i32;
             }
         }
-        let mapping = plan
-            .slot_mapping()
-            .iter()
-            .map(|&slot| {
-                let slot = slot as usize;
-                let page = (slot / size) as PageId;
-                (local[&page] * size + slot % size) as i32
-            })
-            .collect();
         Ok(Self {
             slots,
             table,
-            mapping,
+            local,
         })
     }
 }
