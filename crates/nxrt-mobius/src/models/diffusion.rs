@@ -263,3 +263,6 @@ mod spatial_tests;
 
 mod unet;
 pub use unet::{ConditionalUnet, ConditionedLayer, ResolutionStage};
+
+mod decoder;
+pub use decoder::{DecoderStage, LatentDecoder};

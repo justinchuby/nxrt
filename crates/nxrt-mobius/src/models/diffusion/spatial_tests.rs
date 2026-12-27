@@ -494,3 +494,136 @@ fn unet_resizes_to_odd_skip_extents_and_consumes_each_skip_once() {
         assert!((a - b).abs() < 2e-5, "element {i}: {a} vs {b}");
     }
 }
+
+#[test]
+fn latent_decoder_matches_reference_with_and_without_post_quant() {
+    use crate::models::spatial_prompt_encoder::PromptAttention;
+    // Diffusers 0.35.2 AutoencoderKL.decode, two resolutions, one group,
+    // one attention head, values(numel) for all parameters and inputs.
+    let references: [[f32; 72]; 2] = [
+        [
+            -0.276948, -0.229109, -0.243535, -0.239919, -0.253051, -0.241923, -0.262983, -0.215176,
+            -0.23651, -0.281049, -0.302836, -0.359909, -0.331058, -0.346747, -0.294886, -0.249483,
+            -0.152843, -0.118588, -0.259225, -0.213494, -0.205858, -0.219859, -0.247997, -0.310726,
+            -0.152914, -0.164754, -0.217471, -0.267555, -0.305067, -0.298477, -0.384158, -0.287754,
+            -0.208971, -0.115339, -0.071667, -0.089033, -0.23934, -0.275918, -0.389066, -0.418958,
+            -0.441401, -0.391075, -0.240134, -0.271858, -0.243912, -0.217383, -0.216027, -0.260512,
+            -0.299432, -0.291071, -0.278467, -0.252848, -0.226958, -0.296065, -0.160078, -0.186397,
+            -0.246032, -0.26645, -0.27898, -0.291602, -0.158445, -0.13732, -0.141181, -0.169604,
+            -0.219892, -0.305559, -0.179281, -0.143379, -0.145957, -0.13784, -0.139254, -0.126317,
+        ],
+        [
+            -0.273399, -0.218509, -0.236842, -0.238587, -0.252927, -0.241925, -0.263466, -0.217666,
+            -0.245221, -0.295762, -0.319208, -0.363416, -0.339313, -0.369727, -0.329896, -0.2643,
+            -0.149181, -0.122304, -0.253868, -0.20088, -0.176947, -0.197345, -0.244132, -0.315568,
+            -0.152282, -0.167693, -0.228431, -0.280417, -0.308364, -0.296736, -0.391197, -0.323536,
+            -0.221085, -0.11873, -0.076881, -0.09466, -0.219285, -0.22812, -0.34649, -0.400783,
+            -0.44167, -0.395189, -0.228268, -0.275896, -0.263837, -0.228662, -0.208764, -0.253113,
+            -0.31995, -0.300168, -0.261191, -0.240765, -0.227039, -0.295365, -0.148962, -0.163342,
+            -0.230984, -0.257587, -0.271408, -0.290312, -0.157603, -0.154482, -0.166863, -0.177119,
+            -0.212614, -0.297663, -0.19334, -0.159944, -0.159253, -0.148081, -0.142275, -0.128227,
+        ],
+    ];
+    for (post, expected) in [true, false].into_iter().zip(references) {
+        let mut tensors = BTreeMap::new();
+        for (name, shape) in [
+            ("post", vec![2, 2, 1, 1]),
+            ("in", vec![4, 2, 3, 3]),
+            ("n4", vec![4]),
+            ("n2", vec![2]),
+            ("c44", vec![4, 4, 3, 3]),
+            ("c42", vec![2, 4, 3, 3]),
+            ("c22", vec![2, 2, 3, 3]),
+            ("skip", vec![2, 4, 1, 1]),
+            ("linear", vec![4, 4]),
+            ("out", vec![3, 2, 3, 3]),
+        ] {
+            if name == "post" && !post {
+                continue;
+            }
+            let out = shape[0];
+            for (suffix, dims) in [("weight", shape), ("bias", vec![out])] {
+                let name = format!("{name}.{suffix}");
+                tensors.insert(
+                    name.clone(),
+                    TensorBinding {
+                        name,
+                        storage_dtype: FLOAT,
+                        storage_shape: dims.clone(),
+                        logical_shape: dims,
+                        packed_format: None,
+                    },
+                );
+            }
+        }
+        let group = |c| GroupNorm {
+            epsilon: 1e-6,
+            ..norm(&format!("n{c}"))
+        };
+        let residual = |i: usize, o: usize| ResidualBlock {
+            norms: [group(i), group(o)],
+            convolutions: [conv(&format!("c{i}{o}"), 3), conv(&format!("c{o}{o}"), 3)],
+            shortcut: (i != o).then(|| conv("skip", 1)),
+            time: None,
+        };
+        let linear = || {
+            Linear::new(
+                Parameter::new(tensors["linear.weight"].clone()),
+                Some(Parameter::new(tensors["linear.bias"].clone())),
+                FLOAT,
+            )
+            .unwrap()
+        };
+        let model = LatentDecoder {
+            latent_channels: 2,
+            post_quant: post.then(|| conv("post", 1)),
+            input: conv("in", 3),
+            middle: [residual(4, 4), residual(4, 4)],
+            attention: Some((
+                group(4),
+                PromptAttention {
+                    query: linear(),
+                    key: linear(),
+                    value: linear(),
+                    output: linear(),
+                },
+            )),
+            stages: vec![
+                DecoderStage {
+                    layers: vec![residual(4, 4), residual(4, 4)],
+                    upsample: Some(conv("c44", 3)),
+                },
+                DecoderStage {
+                    layers: vec![residual(4, 2), residual(2, 2)],
+                    upsample: None,
+                },
+            ],
+            norm: group(2),
+            output: conv("out", 3),
+        };
+        let ctx = SpatialContext {
+            tensors: &tensors,
+            dtype: FLOAT,
+        };
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 512,
+            max_inline_bytes: 8192,
+        });
+        let x = graph
+            .input(
+                "latent",
+                FLOAT,
+                vec![1.into(), 2.into(), 2.into(), 3.into()],
+            )
+            .unwrap();
+        let out = model.forward(&mut graph.ops(), &ctx, &x).unwrap();
+        graph.output("image", &out).unwrap();
+        let (_dir, mut session) = session(graph, &tensors, values);
+        let latent = Tensor::from_f32(&[1, 2, 2, 3], &values(12)).unwrap();
+        let y = session.run(&[("latent", &latent)]).unwrap();
+        assert_eq!(y[0].shape, [1, 3, 4, 6]);
+        for (i, (a, b)) in y[0].to_vec_f32().into_iter().zip(expected).enumerate() {
+            assert!((a - b).abs() < 2e-5, "post={post} element {i}: {a} vs {b}");
+        }
+    }
+}
