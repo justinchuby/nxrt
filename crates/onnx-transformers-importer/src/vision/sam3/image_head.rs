@@ -55,7 +55,7 @@ pub fn import_sam3_image_head_checkpoint(
     })
 }
 
-fn parent_detector_config(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn parent_detector_config(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut root: Value = serde_json::from_slice(bytes).context("read SAM3 Video config")?;
     pyramid::check_config(&root, "sam3_video", "Sam3VideoModel")?;
     let detector = root["detector_config"].take();

@@ -845,6 +845,14 @@ For detection from normalized pixels and text token IDs, use
 `import_sam3_text_prompted_image_checkpoint` on the parent checkpoint.
 `import_sam3_text_and_box_prompted_image_checkpoint` also accepts box
 prompts. Both use the detector's own neck and leave tracking separate.
+
+For split detector execution, `import_sam3_video_detector_vision_checkpoint`
+binds the parent detector's backbone and neck. Use the coarsest retained
+feature and position maps and successively finer skips with
+`import_sam3_image_head_checkpoint`. Use the separate tracker vision graph
+for raw features passed to tracking and memory; the two necks are not
+interchangeable.
+
 For each frame and prompt, `import_sam3_video_detection_filter` combines
 class and presence probabilities, applies the checkpoint's strict score
 threshold, and suppresses overlapping positive-logit masks when enabled.
