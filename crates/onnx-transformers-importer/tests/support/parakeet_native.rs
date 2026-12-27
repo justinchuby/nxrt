@@ -111,7 +111,9 @@ use onnx_transformers_importer::import_parakeet_subsampler_checkpoint;
 
 #[test]
 fn parakeet_tdt_step_initializes_on_blank_and_replays_on_later_blanks() {
-    use onnx_transformers_importer::import_parakeet_tdt_step_checkpoint;
+    use onnx_transformers_importer::{
+        import_parakeet_rnnt_step_checkpoint, import_parakeet_tdt_step_checkpoint,
+    };
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({
         "model_type": "parakeet_tdt", "architectures": ["ParakeetForTDT"], "dtype": "float32",
@@ -164,7 +166,7 @@ fn parakeet_tdt_step_initializes_on_blank_and_replays_on_later_blanks() {
     assert_eq!(imported.vocab_size.get(), 2);
     assert_eq!(imported.blank_token_id, 1);
     assert_eq!(imported.durations, [0, 2]);
-    for t in tensors {
+    for t in &tensors {
         let w = imported.weights.named_initializer(&t.name).unwrap();
         assert_eq!(imported.weights.bytes(w.weight()).unwrap(), t.bytes);
     }
@@ -240,6 +242,53 @@ fn parakeet_tdt_step_initializes_on_blank_and_replays_on_later_blanks() {
         assert_eq!(old.as_bytes(), new.as_bytes());
     }
     let token = run(0, &blank[1..]);
+    let rnnt = tempfile::tempdir().unwrap();
+    let mut cfg = cfg;
+    cfg["model_type"] = json!("parakeet_rnnt");
+    cfg["architectures"] = json!(["ParakeetForRNNT"]);
+    cfg.as_object_mut().unwrap().remove("durations");
+    cfg["max_symbols_per_step"] = json!(3);
+    let mut tensors = tensors;
+    for tensor in tensors
+        .iter_mut()
+        .filter(|t| t.name.starts_with("joint.head."))
+    {
+        tensor.shape[0] = 2;
+        tensor.bytes.truncate(8);
+    }
+    write_checkpoint(rnnt.path(), &cfg, &tensors, true);
+    let model = import_parakeet_rnnt_step_checkpoint(
+        rnnt.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.max_symbols_per_step.get(), 3);
+    assert_eq!(model.vocab_size.get(), 2);
+    assert_eq!(model.blank_token_id, 1);
+    let (graph, groups) = model.component.into_parts();
+    assert!(groups.is_empty());
+    let flat = nxrt_ir::state::NativeStateGraph::new(graph, &[])
+        .unwrap()
+        .lower()
+        .unwrap();
+    let mut model = session(flat.graph, model.weights, "none");
+    let ids = Tensor::from_i64(&[1, 1], &[1]).unwrap();
+    let out = model
+        .run(&[
+            ("encoder_frame", &frame),
+            ("decoder_input_ids", &ids),
+            (&names[0][0], &initial[0]),
+            (&names[0][1], &initial[1]),
+            (&names[1][0], &initial[2]),
+            (&names[1][1], &initial[3]),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 1, 1, 2]);
+    assert_eq!(out[0].as_bytes(), &first[0].as_bytes()[..8]);
+    for (actual, expected) in out[1..].iter().zip(&first[1..]) {
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
     let [h, c] = oracle(2., h, c);
     check(&token, h, c);
 }

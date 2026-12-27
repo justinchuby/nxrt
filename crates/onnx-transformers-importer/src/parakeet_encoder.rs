@@ -23,7 +23,10 @@ pub use encoder::{
     ImportedParakeetCtc, import_parakeet_ctc_checkpoint, import_parakeet_encoder_checkpoint,
 };
 pub use preprocessing::import_parakeet_preprocessing;
-pub use tdt::{ImportedParakeetTdtStep, import_parakeet_tdt_step_checkpoint};
+pub use tdt::{
+    ImportedParakeetRnntStep, ImportedParakeetTdtStep, import_parakeet_rnnt_step_checkpoint,
+    import_parakeet_tdt_step_checkpoint,
+};
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("parakeet_tdt")
     .with_explicit_component("import_parakeet_encoder_checkpoint");
@@ -32,6 +35,8 @@ pub(crate) const ENCODER_REGISTRATION: FamilyRegistration =
         .with_explicit_component("import_parakeet_encoder_checkpoint");
 pub(crate) const CTC_REGISTRATION: FamilyRegistration = FamilyRegistration::new("parakeet_ctc")
     .with_explicit_component("import_parakeet_ctc_checkpoint");
+pub(crate) const RNNT_REGISTRATION: FamilyRegistration = FamilyRegistration::new("parakeet_rnnt")
+    .with_explicit_component("import_parakeet_rnnt_step_checkpoint");
 
 #[derive(Deserialize)]
 struct Parent {

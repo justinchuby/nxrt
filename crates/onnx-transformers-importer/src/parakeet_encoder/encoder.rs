@@ -98,7 +98,7 @@ fn import_encoder(
     );
     let (config, EncoderStack { attention, stack }, namespace) =
         match resolver::checkpoint_identity(bytes)?.model_type.as_str() {
-            model_type @ ("parakeet_tdt" | "parakeet_ctc") => (
+            model_type @ ("parakeet_tdt" | "parakeet_rnnt" | "parakeet_ctc") => (
                 if model_type == "parakeet_ctc" {
                     let parent = Parent::parse_layout(bytes, "ParakeetForCTC")?;
                     let dtype = parent.encoder_dtype()?;
@@ -106,6 +106,10 @@ fn import_encoder(
                         matches!(dtype, Some(DataType::Float32 | DataType::BFloat16)),
                         "Parakeet CTC needs a Float32 or BF16 inference declaration and original Float32 tensor storage; got config dtype {dtype:?}"
                     );
+                    parent
+                } else if model_type == "parakeet_rnnt" {
+                    let parent = Parent::parse_layout(bytes, "ParakeetForRNNT")?;
+                    require_float32(parent.encoder_dtype()?)?;
                     parent
                 } else {
                     Parent::parse(bytes)?
@@ -132,7 +136,7 @@ fn import_encoder(
                 (config, fields, "")
             }
             other => anyhow::bail!(
-                "Parakeet encoder cannot read model_type {other:?}; supply a parakeet_encoder, parakeet_tdt or parakeet_ctc checkpoint"
+                "Parakeet encoder cannot read model_type {other:?}; supply a parakeet_encoder, parakeet_tdt, parakeet_rnnt or parakeet_ctc checkpoint"
             ),
         };
     let depth = attention.num_hidden_layers.get();

@@ -1555,7 +1555,15 @@ On the same speech clip, the Native CPU encoder and lowered predictor
 matched all 16 greedy token and duration decisions from Transformers 5.27.1
 Float32 eager, including blanks, across 36 valid encoder frames.
 `import_parakeet_tdt_step_checkpoint` imports the separate predictor/joint
-graph. Feed one Float32 `encoder_frame` `[batch, 1, encoder_width]` and
+graph for TDT. For the Float32 RNN-T parent, use the same encoder and
+preprocessing entry points with `import_parakeet_rnnt_step_checkpoint`.
+RNN-T returns vocabulary-only logits and the configured blank ID and symbol
+limit; the caller advances on blank or when that per-frame limit is reached.
+On the same speech clip, the released `nvidia/parakeet-rnnt-0.6b` checkpoint at
+`1b6b548f70b93d2410c3d13cc0654cab300f06ef` matched all 52 greedy token and
+frame-advance decisions from Transformers 5.27.1 Float32 eager.
+The following step inputs and feedback also apply to RNN-T.
+Feed one Float32 `encoder_frame` `[batch, 1, encoder_width]` and
 one Int64 `decoder_input_ids` token per lane. Initialize `past_prediction`
 with zero Float32 `prediction` [batch, 1, hidden] and false `initialized`
 [batch, 1]. Give each `past_lstm.{i}` a zero Float32 pair `h`, `c`
