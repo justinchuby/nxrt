@@ -200,6 +200,15 @@ fn spatial_program(
             && cfg.image_std.iter().all(|v| v.is_finite() && *v > 0.),
         "Ovis2.5 {modality} processor requires finite image_mean and positive finite rescale_factor and image_std; check processor_config.json"
     );
+    // The published Torchvision processor normalizes in pixel-code space.
+    let inverse_scale = cfg.rescale_factor.recip() as f32;
+    let mean = cfg.image_mean.map(|value| value * inverse_scale);
+    let std = cfg.image_std.map(|value| value * inverse_scale);
+    ensure!(
+        mean.iter().all(|value| value.is_finite())
+            && std.iter().all(|value| value.is_finite() && *value > 0.),
+        "Ovis2.5 {modality} pixel-space normalization is not representable in Float32; restore the original rescale_factor, image_mean and image_std"
+    );
     let output = |name: &str, source: &str, content: &str, dtype: &str| VisionOutputBinding {
         name: name.into(),
         source: source.into(),
@@ -227,15 +236,9 @@ fn spatial_program(
             },
             VisionTransform {
                 inputs: Some(vec!["resized".into()]),
-                outputs: Some(vec!["scaled".into()]),
-                scale: Some(cfg.rescale_factor),
-                ..VisionTransform::new("rescale")
-            },
-            VisionTransform {
-                inputs: Some(vec!["scaled".into()]),
                 outputs: Some(vec!["normalized".into()]),
-                mean: Some(cfg.image_mean.into()),
-                std: Some(cfg.image_std.into()),
+                mean: Some(mean.into()),
+                std: Some(std.into()),
                 ..VisionTransform::new("normalize")
             },
             VisionTransform {
@@ -370,10 +373,11 @@ mod tests {
                 .zip(row)
                 .enumerate()
             {
-                let expected = (f32::from(code) - 127.5) * (1. / 127.5);
-                assert!(
-                    (actual - expected).abs() <= f32::EPSILON,
-                    "patch {index} lane {lane}: {actual} vs {expected}"
+                let expected = (f32::from(code) - 127.5) / 127.5;
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "patch {index} lane {lane}"
                 );
             }
         }
@@ -402,7 +406,7 @@ mod tests {
         assert_eq!(grid.data, ImageTensorData::Int64(vec![1, 2, 2]));
         let pixels = bundle.tensor("pixel_values").unwrap();
         assert_eq!(pixels.shape, [4, 12]);
-        let middle = (128. * (1. / 255.) - 0.5) * 2.;
+        let middle = 0.5 / 127.5;
         let expected = [
             -1., -1., -1., -1., middle, middle, middle, middle, 1., 1., 1., 1.,
         ];
@@ -411,11 +415,7 @@ mod tests {
         };
         assert_eq!(rows.len(), 48);
         for row in rows.chunks_exact(12) {
-            assert!(
-                row.iter()
-                    .zip(expected)
-                    .all(|(a, b)| (a - b).abs() <= f32::EPSILON)
-            );
+            assert_eq!(row, expected);
         }
     }
 
