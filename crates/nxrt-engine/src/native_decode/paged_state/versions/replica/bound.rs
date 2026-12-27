@@ -6,7 +6,9 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
-use nxrt_session::{DeviceGraphCaptureResult, DeviceIoBinding, InferenceSession, Tensor};
+use nxrt_session::{
+    DeviceGraphCaptureResult, DeviceGraphReplayResult, DeviceIoBinding, InferenceSession, Tensor,
+};
 
 enum Phase {
     Eager,
@@ -228,13 +230,14 @@ impl BoundPools {
                     }
                 }
             }
-            Phase::Replay => {
-                return Ok(if session.replay_device_graph(&mut self.ports)? {
-                    Phase::Replay
-                } else {
-                    Phase::Warmup
-                });
-            }
+            Phase::Replay => match session.replay_device_graph(&mut self.ports)? {
+                DeviceGraphReplayResult::Replayed => return Ok(Phase::Replay),
+                DeviceGraphReplayResult::ExecutedAndRetired => return Ok(Phase::Warmup),
+                DeviceGraphReplayResult::NotExecuted => (
+                    session.run_with_device_bindings(&[], &mut self.ports)?,
+                    Phase::Record,
+                ),
+            },
             Phase::Failed => anyhow::bail!("rebuild the bound paged reader after failed execution"),
         };
         ensure!(
