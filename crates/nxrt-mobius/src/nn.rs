@@ -35,6 +35,39 @@ pub(crate) fn zeros(op: &mut OpBuilder<'_>, shape: Input<'_>, dtype: DataType) -
     )
 }
 
+pub(crate) fn scatter_add(
+    op: &mut OpBuilder<'_>,
+    base: &Value,
+    indices: &Value,
+    updates: &Value,
+) -> Result<Value> {
+    op.onnx(
+        "ScatterND",
+        &[base.into(), indices.into(), updates.into()],
+        &[("reduction", Attribute::String(b"add".to_vec()))],
+    )
+}
+
+/// Convert per-sample [batch, groups, selections] row IDs to offsets in
+/// a flat [batch * rows, ...] activation without expanding over channels.
+pub(crate) fn batch_row_indices(
+    op: &mut OpBuilder<'_>,
+    ids: &Value,
+    batch: i64,
+    rows: i64,
+) -> Result<Value> {
+    let end = batch
+        .checked_mul(rows)
+        .ok_or_else(|| invalid("row index overflow"))?;
+    let offsets = op.onnx(
+        "Range",
+        &[Input::I64(0), Input::I64(end), Input::I64(rows)],
+        &[],
+    )?;
+    let offsets = op.reshape_to(&offsets, &[batch, 1, 1])?;
+    op.add(ids, &offsets)
+}
+
 /// Read an original parameter using an explicit computation precision policy.
 /// This constructs graph operations; the canonical loader retains the payload.
 pub fn read_parameter(

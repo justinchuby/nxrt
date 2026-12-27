@@ -28,10 +28,6 @@ pub struct ChoiceFlow {
     pub final_modulation: Linear,
     pub output: Linear,
 }
-fn scaled(op: &mut OpBuilder<'_>, x: &Value, s: &Value) -> Result<Value> {
-    let s = op.onnx("Add", &[s.into(), Input::F32(1.)], &[])?;
-    op.mul(x, &s)
-}
 fn gated(op: &mut OpBuilder<'_>, x: &Value, g: &Value, y: Value) -> Result<Value> {
     let g = op.onnx("Clip", &[g.into(), Input::F32(-2.), Input::F32(2.)], &[])?;
     let g = op.unary("Tanh", &g)?;

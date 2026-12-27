@@ -12,19 +12,6 @@ pub struct ExpertChoice {
     pub scale: f32,
 }
 
-fn accumulate(
-    op: &mut OpBuilder<'_>,
-    base: &Value,
-    indices: &Value,
-    updates: &Value,
-) -> Result<Value> {
-    op.onnx(
-        "ScatterND",
-        &[base.into(), indices.into(), updates.into()],
-        &[("reduction", Attribute::String(b"add".to_vec()))],
-    )
-}
-
 impl ExpertChoice {
     pub fn add_to(
         &self,
@@ -78,20 +65,14 @@ impl ExpertChoice {
         };
         let scores = op.transpose(&scores, &[0, 2, 1])?;
         let [weights, ids] = topk_descending(op, &scores, self.capacity as i64)?;
-        let offsets = op.onnx(
-            "Range",
-            &[Input::I64(0), Input::I64(count), Input::I64(n)],
-            &[],
-        )?;
-        let offsets = op.reshape_to(&offsets, &[b, 1, 1])?;
-        let ids = op.add(&ids, &offsets)?;
+        let ids = batch_row_indices(op, &ids, b, n)?;
         let ids = op.transpose(&ids, &[1, 0, 2])?;
         let ids = op.reshape_to(&ids, &[-1])?;
         let indices = op.reshape_to(&ids, &[-1, 1])?;
         let weights = op.transpose(&weights, &[1, 0, 2])?;
         let weights = op.reshape_to(&weights, &[-1])?;
         let blank = zeros(op, Input::Ints(&[count]), DataType::Float32)?;
-        let sums = accumulate(op, &blank, &indices, &weights)?;
+        let sums = scatter_add(op, &blank, &indices, &weights)?;
         let sums = op.onnx("Gather", &[(&sums).into(), (&ids).into()], &[])?;
         let denom = op.onnx("Add", &[(&sums).into(), Input::F32(1e-12)], &[])?;
         let weights = op.onnx("Div", &[(&weights).into(), (&denom).into()], &[])?;
@@ -114,7 +95,7 @@ impl ExpertChoice {
         let y = op.reshape_to(&y, &[-1, d])?;
         let updates = op.mul(&y, &weights)?;
         let shared = op.reshape_to(shared, &[count, d])?;
-        let out = accumulate(op, &shared, &indices, &updates)?;
+        let out = scatter_add(op, &shared, &indices, &updates)?;
         op.reshape_to(&out, &[b, n, d])
     }
 }

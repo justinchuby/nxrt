@@ -395,13 +395,24 @@ impl<C: SourceProfile> Bindings<'_, C> {
         eps: Option<f32>,
         bias: bool,
     ) -> Result<AttentionStream> {
+        self.projected_stream(stem, text, [d, d], head, eps, bias)
+    }
+    fn projected_stream(
+        &self,
+        stem: &str,
+        text: bool,
+        [input, d]: [usize; 2],
+        head: usize,
+        eps: Option<f32>,
+        bias: bool,
+    ) -> Result<AttentionStream> {
         let projection = |axis: &str| {
             let key = if text {
                 format!("add_{axis}_proj")
             } else {
                 format!("to_{axis}")
             };
-            self.linear(&format!("{stem}.{key}"), d, d, bias)
+            self.linear(&format!("{stem}.{key}"), input, d, bias)
         };
         let norm = |axis: &str, eps| -> Result<_> {
             let prefix = if text { "norm_added" } else { "norm" };
@@ -505,3 +516,5 @@ pub mod nucleus;
 pub mod omnigen;
 pub mod prior;
 pub mod prx;
+
+pub mod mochi;

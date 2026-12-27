@@ -220,6 +220,7 @@ pub use flow::hidream::{HiDreamGeometry, import_hidream};
 pub use flow::hunyuan_dit::import_hunyuan_dit;
 pub use flow::ideogram::{Ideogram, IdeogramOptions, import_ideogram};
 pub use flow::krea::import_krea2;
+pub use flow::mochi::import_mochi;
 pub use flow::nucleus::import_nucleus_image;
 pub use flow::omnigen::{OmniReference, import_omnigen};
 pub use flow::prior::{PriorOptions, import_prior};
