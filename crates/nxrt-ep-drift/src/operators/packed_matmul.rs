@@ -1827,6 +1827,72 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+macro_rules! q8_weight_rows {
+    () => {
+        r#"  int base_col = slice * 4;
+  int c0 = base_col;
+  int c1 = min(base_col + 1, {last_col});
+  int c2 = min(base_col + 2, {last_col});
+  int c3 = min(base_col + 3, {last_col});
+  device const Q8Block* weights =
+      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
+  device const Q8Block* w0 = weights + c0 * {blocks};
+  device const Q8Block* w1 = weights + c1 * {blocks};
+  device const Q8Block* w2 = weights + c2 * {blocks};
+  device const Q8Block* w3 = weights + c3 * {blocks};"#
+    };
+}
+
+macro_rules! q8_four_dots {
+ () => {r#"    {read_x_pair}
+    device const Q8Block& b0 = w0[block];
+    ushort4 u0 = ushort4(b0.values[w_lane]);
+    t0 = fma(float(b0.scale), dot(x0, float4(as_type<char4>(u0.xy))) + dot(x1, float4(as_type<char4>(u0.zw))), t0);
+    device const Q8Block& b1 = w1[block];
+    ushort4 u1 = ushort4(b1.values[w_lane]);
+    t1 = fma(float(b1.scale), dot(x0, float4(as_type<char4>(u1.xy))) + dot(x1, float4(as_type<char4>(u1.zw))), t1);
+    device const Q8Block& b2 = w2[block];
+    ushort4 u2 = ushort4(b2.values[w_lane]);
+    t2 = fma(float(b2.scale), dot(x0, float4(as_type<char4>(u2.xy))) + dot(x1, float4(as_type<char4>(u2.zw))), t2);
+    device const Q8Block& b3 = w3[block];
+    ushort4 u3 = ushort4(b3.values[w_lane]);
+    t3 = fma(float(b3.scale), dot(x0, float4(as_type<char4>(u3.xy))) + dot(x1, float4(as_type<char4>(u3.zw))), t3);
+  }}
+  float r0 = ucl::SubGroupReduceAdd(t0);
+  float r1 = ucl::SubGroupReduceAdd(t1);
+  float r2 = ucl::SubGroupReduceAdd(t2);
+  float r3 = ucl::SubGroupReduceAdd(t3);"#};
+}
+
+fn q8_gate(enabled: bool, row: &str) -> impl std::fmt::Display + '_ {
+    std::fmt::from_fn(move |f| {
+        if enabled {
+            write!(f, "result *= args.gate.Read({row}, 0, 0).x;")
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[test]
+fn q8_projection_clamps_partial_columns_and_gates_once() {
+    for gate in [false, true] {
+        for (source, row) in [
+            (metal_q8_gemm_prefill(5, 7, 17, 4, 2, gate), "r"),
+            (metal_q8_gemm_prefill_split(5, 7, 17, 4, gate), "r"),
+            (metal_q8_4col(7, 17, 2, "READ_PAIR", gate), "row"),
+            (metal_q8_4col_split(7, 17, 4, "READ_PAIR", gate), "row"),
+        ] {
+            assert!(source.contains("min(base_col + 3, 6)"));
+            assert!(source.contains("weights + c3 * 17"));
+            assert_eq!(source.matches("args.gate.Read").count(), usize::from(gate));
+            if gate {
+                assert!(source.contains(&format!("args.gate.Read({row}, 0, 0)")));
+            }
+        }
+    }
+}
+
 fn metal_q8_gemm_prefill(
     rows: usize,
     columns: usize,
@@ -1837,12 +1903,9 @@ fn metal_q8_gemm_prefill(
 ) -> String {
     let last_col = columns - 1;
     let last_row = rows - 1;
-    let gate_epilogue = if has_gate {
-        "result *= args.gate.Read(r, 0, 0).x;"
-    } else {
-        ""
-    };
-    format!(
+    let gate_epilogue = q8_gate(has_gate, "r");
+    shader_template!(
+        tile_m, sg_per_wg, rows, last_col, blocks, last_row, columns, gate_epilogue;
         r#"
 MAIN_FUNCTION($0) {{
   struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
@@ -1854,17 +1917,9 @@ MAIN_FUNCTION($0) {{
   int row0 = ucl::GetGlobalId<1>() * {tile_m};
   int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
   if (row0 >= {rows} || slice >= args.output.Slices()) return;
-  int base_col = slice * 4;
-  int c0 = base_col;
-  int c1 = min(base_col + 1, {last_col});
-  int c2 = min(base_col + 2, {last_col});
-  int c3 = min(base_col + 3, {last_col});
-  device const Q8Block* weights =
-      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
-  device const Q8Block* w0 = weights + c0 * {blocks};
-  device const Q8Block* w1 = weights + c1 * {blocks};
-  device const Q8Block* w2 = weights + c2 * {blocks};
-  device const Q8Block* w3 = weights + c3 * {blocks};
+"#,
+        q8_weight_rows!(),
+        r#"
   float t0[{tile_m}];
   float t1[{tile_m}];
   float t2[{tile_m}];
@@ -1946,12 +2001,10 @@ fn metal_q8_gemm_prefill_split(
     let last_col = columns - 1;
     let block_stride = sg_per_slice * 8;
     let partial_count = sg_per_slice * rows;
-    let gate_epilogue = if has_gate {
-        "result *= args.gate.Read(r, 0, 0).x;"
-    } else {
-        ""
-    };
-    format!(
+    let gate_epilogue = q8_gate(has_gate, "r");
+    shader_template!(
+        partial_count, last_col, blocks, rows, block_stride, sg_per_slice, columns,
+        gate_epilogue;
         r#"
 MAIN_FUNCTION($0) {{
   struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
@@ -1963,17 +2016,9 @@ MAIN_FUNCTION($0) {{
   int w_lane = local & 3;
   int slice = ucl::GetGlobalId<2>();
   if (slice >= args.output.Slices()) return;
-  int base_col = slice * 4;
-  int c0 = base_col;
-  int c1 = min(base_col + 1, {last_col});
-  int c2 = min(base_col + 2, {last_col});
-  int c3 = min(base_col + 3, {last_col});
-  device const Q8Block* weights =
-      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
-  device const Q8Block* w0 = weights + c0 * {blocks};
-  device const Q8Block* w1 = weights + c1 * {blocks};
-  device const Q8Block* w2 = weights + c2 * {blocks};
-  device const Q8Block* w3 = weights + c3 * {blocks};
+"#,
+        q8_weight_rows!(),
+        r#"
   float t0[{rows}];
   float t1[{rows}];
   float t2[{rows}];
@@ -2053,12 +2098,9 @@ fn metal_q8_4col(
     has_gate: bool,
 ) -> String {
     let last_col = columns - 1;
-    let gate_epilogue = if has_gate {
-        "result *= args.gate.Read(row, 0, 0).x;"
-    } else {
-        ""
-    };
-    format!(
+    let gate_epilogue = q8_gate(has_gate, "row");
+    shader_template!(
+        sg_per_wg, last_col, blocks, read_x_pair, columns, gate_epilogue;
         r#"
 MAIN_FUNCTION($0) {{
   struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
@@ -2070,37 +2112,14 @@ MAIN_FUNCTION($0) {{
   int row = ucl::GetGlobalId<1>();
   int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
-  int base_col = slice * 4;
-  int c0 = base_col;
-  int c1 = min(base_col + 1, {last_col});
-  int c2 = min(base_col + 2, {last_col});
-  int c3 = min(base_col + 3, {last_col});
-  device const Q8Block* weights =
-      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
-  device const Q8Block* w0 = weights + c0 * {blocks};
-  device const Q8Block* w1 = weights + c1 * {blocks};
-  device const Q8Block* w2 = weights + c2 * {blocks};
-  device const Q8Block* w3 = weights + c3 * {blocks};
+"#,
+        q8_weight_rows!(),
+        r#"
   float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
   for (int block = b_lane; block < {blocks}; block += 8) {{
-    {read_x_pair}
-    device const Q8Block& b0 = w0[block];
-    ushort4 u0 = ushort4(b0.values[w_lane]);
-    t0 = fma(float(b0.scale), dot(x0, float4(as_type<char4>(u0.xy))) + dot(x1, float4(as_type<char4>(u0.zw))), t0);
-    device const Q8Block& b1 = w1[block];
-    ushort4 u1 = ushort4(b1.values[w_lane]);
-    t1 = fma(float(b1.scale), dot(x0, float4(as_type<char4>(u1.xy))) + dot(x1, float4(as_type<char4>(u1.zw))), t1);
-    device const Q8Block& b2 = w2[block];
-    ushort4 u2 = ushort4(b2.values[w_lane]);
-    t2 = fma(float(b2.scale), dot(x0, float4(as_type<char4>(u2.xy))) + dot(x1, float4(as_type<char4>(u2.zw))), t2);
-    device const Q8Block& b3 = w3[block];
-    ushort4 u3 = ushort4(b3.values[w_lane]);
-    t3 = fma(float(b3.scale), dot(x0, float4(as_type<char4>(u3.xy))) + dot(x1, float4(as_type<char4>(u3.zw))), t3);
-  }}
-  float r0 = ucl::SubGroupReduceAdd(t0);
-  float r1 = ucl::SubGroupReduceAdd(t1);
-  float r2 = ucl::SubGroupReduceAdd(t2);
-  float r3 = ucl::SubGroupReduceAdd(t3);
+"#,
+        q8_four_dots!(),
+        r#"
   if (part == 0) {{
     float4 result = float4(
         r0,
@@ -2124,12 +2143,9 @@ fn metal_q8_4col_split(
 ) -> String {
     let last_col = columns - 1;
     let block_stride = sg_per_slice * 8;
-    let gate_epilogue = if has_gate {
-        "result *= args.gate.Read(row, 0, 0).x;"
-    } else {
-        ""
-    };
-    format!(
+    let gate_epilogue = q8_gate(has_gate, "row");
+    shader_template!(
+        sg_per_slice, last_col, blocks, block_stride, read_x_pair, columns, gate_epilogue;
         r#"
 MAIN_FUNCTION($0) {{
   struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
@@ -2142,37 +2158,14 @@ MAIN_FUNCTION($0) {{
   int row = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
-  int base_col = slice * 4;
-  int c0 = base_col;
-  int c1 = min(base_col + 1, {last_col});
-  int c2 = min(base_col + 2, {last_col});
-  int c3 = min(base_col + 3, {last_col});
-  device const Q8Block* weights =
-      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
-  device const Q8Block* w0 = weights + c0 * {blocks};
-  device const Q8Block* w1 = weights + c1 * {blocks};
-  device const Q8Block* w2 = weights + c2 * {blocks};
-  device const Q8Block* w3 = weights + c3 * {blocks};
+"#,
+        q8_weight_rows!(),
+        r#"
   float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
   for (int block = b_lane; block < {blocks}; block += {block_stride}) {{
-    {read_x_pair}
-    device const Q8Block& b0 = w0[block];
-    ushort4 u0 = ushort4(b0.values[w_lane]);
-    t0 = fma(float(b0.scale), dot(x0, float4(as_type<char4>(u0.xy))) + dot(x1, float4(as_type<char4>(u0.zw))), t0);
-    device const Q8Block& b1 = w1[block];
-    ushort4 u1 = ushort4(b1.values[w_lane]);
-    t1 = fma(float(b1.scale), dot(x0, float4(as_type<char4>(u1.xy))) + dot(x1, float4(as_type<char4>(u1.zw))), t1);
-    device const Q8Block& b2 = w2[block];
-    ushort4 u2 = ushort4(b2.values[w_lane]);
-    t2 = fma(float(b2.scale), dot(x0, float4(as_type<char4>(u2.xy))) + dot(x1, float4(as_type<char4>(u2.zw))), t2);
-    device const Q8Block& b3 = w3[block];
-    ushort4 u3 = ushort4(b3.values[w_lane]);
-    t3 = fma(float(b3.scale), dot(x0, float4(as_type<char4>(u3.xy))) + dot(x1, float4(as_type<char4>(u3.zw))), t3);
-  }}
-  float r0 = ucl::SubGroupReduceAdd(t0);
-  float r1 = ucl::SubGroupReduceAdd(t1);
-  float r2 = ucl::SubGroupReduceAdd(t2);
-  float r3 = ucl::SubGroupReduceAdd(t3);
+"#,
+        q8_four_dots!(),
+        r#"
   if (part == 0) partials[sg] = float4(r0, r1, r2, r3);
   ucl::SyncThreads<WorkGroup, Local>();
   if (local == 0) {{
