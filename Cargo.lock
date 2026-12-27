@@ -3909,6 +3909,8 @@ name = "onnx-diffusers-importer"
 version = "0.1.0-dev.9"
 dependencies = [
  "anyhow",
+ "nxrt-loader",
+ "nxrt-memory-api",
  "serde",
  "serde_json",
  "tempfile",

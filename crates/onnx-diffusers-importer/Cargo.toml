@@ -10,10 +10,12 @@ categories = ["science", "parser-implementations"]
 
 [dependencies]
 anyhow.workspace = true
+nxrt-loader.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+nxrt-memory-api.workspace = true
 tempfile = "3"
 
 [lints]

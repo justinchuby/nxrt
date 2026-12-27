@@ -23,3 +23,10 @@ Supply materialized component directories and regular JSON files. The caller
 must keep the snapshot immutable. Symlinked members, custom code and unknown
 pipeline declarations are rejected. The inspector records declared safety
 and watermark requirements. It does not execute them.
+
+Use `model.inspect_weights(Role::Denoiser, Some("fp16"), WeightLimits::default())`
+to pin the exact component files and inspect bounded tensor headers. Passing
+`None` selects the unsuffixed checkpoint. An ambiguous single-file and indexed
+layout fails. Variant names select files and never control arithmetic or rewrite
+storage. Call `admit` with the application mapping authority on the returned
+inventory to map its original handles. Tensor bytes borrow those mappings.
