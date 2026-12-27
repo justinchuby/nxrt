@@ -93,6 +93,12 @@ impl Policy {
         page_size: usize,
         width: usize,
     ) -> Result<Vec<Self>> {
+        // Replica trimming and shared length lanes use the physical end.
+        // A per-reader frontier needs independent rebasing before that is safe.
+        ensure!(
+            !region.reader_options().any(|r| r.external_lengths),
+            "replica rows cannot rebase per-reader nonpad_kv_seqlen, use direct rows or tensor execution"
+        );
         // A page boundary enforces a chunk boundary only when every
         // reader can drop the earlier pages. A global sibling prevents it.
         let mut chunks = region.reader_options().map(|r| chunk_size(r.score));

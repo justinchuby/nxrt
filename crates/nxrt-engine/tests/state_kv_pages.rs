@@ -28,6 +28,20 @@ fn fixture() -> anyhow::Result<nxrt_ir::Graph> {
     fixture_with_geometry(16, 2)
 }
 
+fn fixture_with_length() -> anyhow::Result<nxrt_ir::Graph> {
+    let mut g = fixture()?;
+    let valid = g.create_named_value("valid", DataType::Int64, vec![1.into()]);
+    g.add_input(valid);
+    let node = g.value(g.outputs()[0]).producer().unwrap();
+    let mut inputs = g.node(node).inputs().to_vec();
+    inputs.resize(6, None);
+    inputs.push(Some(valid));
+    let mut reader = g.node(node).clone();
+    reader.set_inputs(inputs);
+    g.replace_node(node, reader);
+    Ok(g)
+}
+
 fn fixture_with_geometry(capacity: usize, value_width: usize) -> anyhow::Result<nxrt_ir::Graph> {
     fixture_with_masks(capacity, value_width, [None, None])
 }

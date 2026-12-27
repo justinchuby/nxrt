@@ -79,9 +79,9 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 | KvScore::Linear { visible, .. }
                 | KvScore::SameChunk { visible, .. } => visible,
                 KvScore::Plain | KvScore::Mask(KvRowMask::Additive(..)) => None,
-                KvScore::Mask(KvRowMask::Coordinates(..)) => {
+                KvScore::Mask(KvRowMask::Coordinates(..) | KvRowMask::ValidLength(_)) => {
                     return Err(EpError::KernelFailed(
-                        "coordinate row requires a position rule".into(),
+                        "coordinates and lengths require a typed reader control".into(),
                     ));
                 }
             };
@@ -92,7 +92,11 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     // the last query aligns with the final key. Older holes
                     // cannot force per-key filtering inside this chunk.
                     let (lo, _) = key_range(rows.row_count());
-                    crate::kernels::attention::boolean_span(visible, lo, end)
+                    crate::kernels::attention::boolean_span(
+                        visible,
+                        lo.min(reader.valid_keys),
+                        reader.valid_keys,
+                    )
                 }
                 _ => None,
             };
@@ -186,7 +190,11 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     )),
                     KvScore::Plain
                     | KvScore::SameChunk { .. }
-                    | KvScore::Mask(KvRowMask::Coordinates(..) | KvRowMask::Boolean(..)) => None,
+                    | KvScore::Mask(
+                        KvRowMask::Coordinates(..)
+                        | KvRowMask::ValidLength(_)
+                        | KvRowMask::Boolean(..),
+                    ) => None,
                 };
                 if let Some((shape, data)) = visibility
                     && span.is_none()

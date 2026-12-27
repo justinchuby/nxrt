@@ -549,11 +549,28 @@ Both paths validate concrete lengths, masks, symbols and capacity before a
 write. Recognition carries scale, softcap, Boolean masks, additive bias and
 optional score outputs. Causal and windowed reads require a proven alignment.
 For past/present Attention, the query count must equal the step key count.
-For standalone Attention, the query and key counts must agree unless the
-seventh input supplies the full length of that exact key via
-`Expand(Shape(K, 2:3), Shape(K, 0:1))`. The row proof can absorb those
-three extent nodes, even when multiple readers share them. A caller-supplied
-valid length can hide padding and cannot be assumed to equal the full length.
+Standalone Attention with a causal or window rule needs equal query and
+key counts or an explicit alignment. The seventh input can provide it in
+two ways.
+
+- `Expand(Shape(K, 2:3), Shape(K, 0:1))` proves the entire key is valid.
+  The row proof can absorb all three nodes, including shared ones.
+- A public INT64 `nonpad_kv_seqlen[B]` supplies a valid prefix per lane.
+  Keep its graph edge on each read. Recheck values against that version
+  on every binding, even when shapes are unchanged. Other computed lengths
+  still require the original tensor operators.
+
+For a prefix N and U queries, query i aligns to N − U + i, which can
+be negative. Intersect its window with [0, N) and any explicit mask. Keep
+the original key axis for addressing that mask. A zero prefix yields empty
+rows. The length controls visibility only. It never changes the history
+length, commit cursor, or another reader's alignment.
+
+Probe `KvReaderOptions::external_lengths` for every reader. Direct FP32
+rows consume `KvRowMask::ValidLength` as one borrowed INT64 per lane and
+expose the checked `KvQueryRow::valid_keys` to the kernel. The compiled
+replica currently rebases all readers from the same physical end and
+declines this additional requirement before allocating bindings.
 
 An EP may consume a row or a chunk from a closed append and its readers
 without exporting the history. An extra tensor user of K or V requires
@@ -2802,6 +2819,12 @@ the ordinary read-only paired graph and negotiate its row programs.
 The write controls say nothing about visibility. For example, wrapping
 a physical address does not rotate a caller's mask or imply a causal
 window. The mask still indexes the physical slots.
+
+For example, a caller can write slots 6 and 7 of an eight-slot bank, read
+the new bank with valid length 7 and read the old bank in full. The new
+reader skips slot 7 even though it was written. The successor still holds
+both updates. Direct paged execution can do this without exporting either
+bank or expanding a length to a score matrix.
 
 ```text
 old bank ─┬──────────────────────────→ old-version readers ─┐

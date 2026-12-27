@@ -34,6 +34,9 @@ struct Port {
 
 #[derive(Debug, Clone)]
 enum Source {
+    // A public [B] attention length. Unlike a projected padding mask,
+    // this control is observed as INT64 at both boundaries.
+    Lengths(String),
     Feed {
         name: String,
         dtype: DataType,
@@ -64,6 +67,7 @@ pub(super) enum Boundary {
 enum Role {
     Coordinates(projection::Coordinates),
     Input,
+    Lengths,
     Mask,
     Row,
     Computed,
@@ -230,7 +234,7 @@ impl KvPlan {
     pub(super) fn reads_feed(&self, id: ValueId) -> bool {
         self.ports
             .get(&id)
-            .is_some_and(|p| matches!(p.source, Source::Feed { .. }))
+            .is_some_and(|p| matches!(p.source, Source::Feed { .. } | Source::Lengths(_)))
     }
 
     pub(super) fn reads_field(&self, id: ValueId) -> bool {
@@ -277,6 +281,10 @@ impl KvPlan {
                 .tensor_shape()
                 .ok_or_else(|| error(format!("{id:?} needs a declared KV operand rank")))?;
             let shape = match (&role, declared.as_slice()) {
+                (Role::Lengths, &[b]) => [b, Dim::Static(1), Dim::Static(1), Dim::Static(1)],
+                (Role::Lengths, _) => return Err(error(format!(
+                    "nonpad_kv_seqlen {id:?} needs an INT64 vector [B], got {declared:?}"
+                ))),
                 (Role::Coordinates(_), &[b, l]) => [b, Dim::Static(1), Dim::Static(1), l],
                 (Role::Mask, dims)
                 | (Role::ScoreRule(projection::ScoreRule {
@@ -294,12 +302,16 @@ impl KvPlan {
                 }
             };
             let source = match (role, v.is_graph_input()) {
-                (Role::Input | Role::Row | Role::Mask, true) => {
+                (role @ (Role::Input | Role::Row | Role::Mask | Role::Lengths), true) => {
                     let name = v
                         .name
                         .clone()
                         .ok_or_else(|| error(format!("unnamed operand {id:?}")))?;
-                    Source::Feed { name, dtype }
+                    if matches!(role, Role::Lengths) {
+                        Source::Lengths(name)
+                    } else {
+                        Source::Feed { name, dtype }
+                    }
                 }
                 (Role::Coordinates(info), false) => Source::Coordinates(info),
                 (Role::ScoreRule(rule), false) => Source::ScoreRule(rule),
@@ -380,11 +392,15 @@ impl KvPlan {
                     state,
                     query,
                     mask,
+                    valid_lengths,
                     scores,
                     output,
                     ..
                 } => {
                     add(query, DataType::Float32, Role::Row)?;
+                    if let Some(id) = valid_lengths {
+                        add(id, DataType::Int64, Role::Lengths)?;
+                    }
                     if let Some(mask) = mask {
                         let dtype = match g.value(mask).tensor_dtype() {
                             Some(t @ (DataType::Bool | DataType::Float32)) => t,
@@ -458,6 +474,7 @@ impl KvPlan {
     pub fn has_value_guards(&self) -> bool {
         !self.indices.is_empty()
             || self.ports.values().any(|p| match &p.source {
+                Source::Lengths(_) => true,
                 Source::Feed { dtype, .. } => *dtype == DataType::Bool,
                 Source::Projected { proof, .. } => proof.binding(&p.shape).1 == DataType::Bool,
                 _ => false,
@@ -620,7 +637,7 @@ impl KvPlan {
         };
         type Shape = [Option<usize>; 4];
         let mut facts = HashMap::new();
-        let mut masks = HashMap::new();
+        let mut controls = HashMap::new();
         let mut checked_masks = HashSet::new();
         // An invocation supplies retained histories instead of tensor feeds.
         // Bind both original declarations before resolving dependent symbols.
@@ -651,6 +668,7 @@ impl KvPlan {
             let mut shape = p.shape.map(Dim::as_static);
             if bound {
                 let (name, dtype, declared): (&str, _, &[Dim]) = match &p.source {
+                    Source::Lengths(name) => (name, DataType::Int64, &p.shape[..1]),
                     Source::Feed { name, dtype } => {
                         let declared = if matches!(boundary, Boundary::Rows) {
                             p.shape.as_slice()
@@ -727,13 +745,19 @@ impl KvPlan {
                 if shape.contains(&None) {
                     return Err(error(format!("unresolved KV geometry from {name:?}")));
                 }
-                if dtype == DataType::Bool {
-                    masks.insert(
+                if dtype == DataType::Bool || matches!(p.source, Source::Lengths(_)) {
+                    controls.insert(
                         id,
                         (
                             name,
                             feed.data.ok_or_else(|| {
-                                error(format!("mask {name:?} needs readable Boolean data"))
+                                if dtype == DataType::Bool {
+                                    error(format!("mask {name:?} needs readable Boolean data"))
+                                } else {
+                                    error(format!(
+                                        "nonpad_kv_seqlen {name:?} needs readable INT64 data"
+                                    ))
+                                }
                             })?,
                         ),
                     );
@@ -887,6 +911,7 @@ impl KvPlan {
                     state,
                     query,
                     mask,
+                    valid_lengths,
                     scores,
                     output,
                     ..
@@ -894,6 +919,32 @@ impl KvPlan {
                     let (_, k, v) = versions[state.index()];
                     let q = facts[&query];
                     observe(q);
+                    if let Some(id) = valid_lengths {
+                        let batch = facts[&id][0];
+                        if !agree(batch, k[0]) {
+                            return Err(error(format!(
+                                "nonpad_kv_seqlen {id:?} must supply one length per KV batch lane, got {batch:?} for {k:?}"
+                            )));
+                        }
+                        if let Some(&(name, bytes)) = controls.get(&id) {
+                            let (lanes, extra) = bytes.as_chunks::<8>();
+                            if !extra.is_empty() || Some(lanes.len()) != batch {
+                                return Err(error(format!(
+                                    "nonpad_kv_seqlen {name:?} requires one INT64 per lane for batch {batch:?}, got {} bytes",
+                                    bytes.len()
+                                )));
+                            }
+                            for (lane, &raw) in lanes.iter().enumerate() {
+                                let n = i64::from_le_bytes(raw);
+                                if n < 0 || k[2].is_some_and(|keys| n as u64 > keys as u64) {
+                                    return Err(error(format!(
+                                        "nonpad_kv_seqlen {name:?} lane {lane} is {n}, supply a length from zero through the observed KV extent {:?}",
+                                        k[2]
+                                    )));
+                                }
+                            }
+                        }
+                    }
                     if q.contains(&Some(0))
                         || k[2] == Some(0)
                         || !agree(q[0], k[0])
@@ -979,7 +1030,7 @@ impl KvPlan {
                             expected = [axes[0], axes[1], q[2], k[2]];
                         }
                         verify(id, &self.ports[&id], expected, &mut symbols)?;
-                        if let Some(&(name, mask)) = masks.get(&id)
+                        if let Some(&(name, mask)) = controls.get(&id)
                             && checked_masks.insert(id)
                         {
                             let Some(width) = k[2] else {

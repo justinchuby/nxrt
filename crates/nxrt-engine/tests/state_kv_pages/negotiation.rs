@@ -151,7 +151,10 @@ impl ExecutionProvider for Mock {
 impl StateCompiler<KvRowRegion> for Mock {
     fn probe(&self, region: &KvRowRegion) -> StateSupport {
         if region.reader_options().any(|rule| {
-            rule.log_normalizer || rule.score.is_some() || rule.attention != Default::default()
+            rule.external_lengths
+                || rule.log_normalizer
+                || rule.score.is_some()
+                || rule.attention != Default::default()
         }) {
             StateSupport::Decline("only unrestricted reads supported")
         } else if matches!(self.fault, Fault::Decline) {
@@ -194,6 +197,62 @@ impl StateKernel<KvRowRegion> for Fault {
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn external_prefix_is_a_reader_requirement_and_checked_before_dispatch() -> anyhow::Result<()> {
+    let g = fixture_with_length()?;
+    let region = KvRowRegion::probe(&g, fixture_binding(&g, 16)).expect("external length");
+    assert!(region.plan().has_value_guards());
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::Compile,
+        fail_upload: None,
+        pause: None,
+    };
+    let cpu = CpuExecutionProvider::new()?;
+    let selected = StateProgram::select(region, &[&ep, &cpu])?;
+    assert_eq!(
+        selected.declines[0].reason,
+        "only unrestricted reads supported"
+    );
+    let program = selected.program.unwrap();
+    assert_eq!(program.provider(), cpu.name());
+    let q = [1., 2., 3., 4.];
+    let rows = [
+        ("q", q.as_slice()),
+        ("q2", &q),
+        ("k", &[1., 2.]),
+        ("v", &[3., 4.]),
+    ];
+    // The append grows two keys to three. Only the first reader is bounded.
+    for n in [-1i64, 0, 1, 3, 4, i64::MAX] {
+        let raw = n.to_le_bytes();
+        let masks = [("valid", KvRowMask::ValidLength(&raw))];
+        let result = program.region().bind(
+            2,
+            1,
+            2,
+            2,
+            KvRowInputs {
+                rows: &rows,
+                masks: &masks,
+            },
+        );
+        if (0..=3).contains(&n) {
+            let bound = result.map_err(anyhow::Error::msg)?;
+            assert_eq!(bound.read_len(), 3);
+            assert_eq!(bound.queries()[0].valid_keys, n as usize);
+            assert_eq!(bound.queries()[1].valid_keys, 3);
+        } else {
+            let error = result.err().expect("invalid length");
+            assert!(
+                error.contains("nonpad_kv_seqlen") && error.contains("lane 0"),
+                "{error}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
