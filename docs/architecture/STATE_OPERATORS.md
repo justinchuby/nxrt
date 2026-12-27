@@ -2121,6 +2121,10 @@ remains readable. To check two independent CUDA runtimes with a trusted
 plugin in `NXRT_CUDA_PLUGIN_PATH`, run
 `cargo test --locked -p nxrt-session --lib cuda_independent_feedback_consumes_a_published_output -- --ignored`.
 
+If the consumer already has a captured input address, use a
+[fixed feed refill](#feed-a-running-cycle-from-another-device-plan)
+to update that address between replays.
+
 ### Move a completed bundle between Device plans
 
 A second program may continue an iteration from the same logical version.
@@ -2904,6 +2908,47 @@ with and without confirmed completion. To require actual CUDA capture, use
 the same trusted plugin environment and run
 `cargo test --locked -p nxrt-session --lib cuda_fixed_feedback_captures_both_directions -- --ignored`.
 The fixture is a correctness check. It provides no evidence of GPU speedup.
+
+### Feed a running cycle from another Device plan
+
+Two captured programs may need to recycle their output and input addresses
+independently. An encoder can release a completed frame after readback,
+before a decoder uploads it. The decoder keeps its original input address
+in both replay directions.
+
+```text
+encoder output → synchronous read → owned Host frame → synchronous upload → decoder feed
+                                  ↑                  ↑
+                         release encoder        cancel or finish
+```
+
+```rust
+let frame = encoder_cycle.run(encoder_ticket)?.publish()?;
+let staged = decoder_cycle.stage_refill_via_host(
+    1, encoder.stream(), &frame.outputs[0], host_limit,
+)?;
+drop(frame);
+// The caller can discard a late frame here. The previous feed is still intact.
+staged.finish()?;
+let decoded = decoder_cycle.run(decoder_ticket)?.publish()?;
+```
+
+The receiving cycle is exclusively borrowed until finish or drop. Staging
+itself reserves no state writer. Each successful refill returns the Host
+workspace to the receiving stream. The limit covers one active payload.
+This path always copies through Host, including on one runtime. Use
+`plan_input` for a shareable binding when the consumer can follow the
+producer's address. Refilling an ordinary input does not publish state or
+roll back with a later veto. The caller controls retries.
+
+The [two-cycle test](../../crates/nxrt-session/src/state/feedback/resident/tests/input/fixed.rs)
+compares eight successive frames and both final states to scalar reference
+calculations. The C plugin reports allocation and copy counts and endpoint
+addresses. The test checks one readback and one upload per frame in
+addition to the diagnostic output read. A separate CUDA check requires
+both directions of both cycles to capture. Run
+`cargo test --locked -p nxrt-session --lib cuda_two_captured_cycles_exchange_frames -- --ignored`
+with a trusted `NXRT_CUDA_PLUGIN_PATH`.
 
 ## Which state belongs in the model?
 

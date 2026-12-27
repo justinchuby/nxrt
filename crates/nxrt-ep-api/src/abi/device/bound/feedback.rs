@@ -161,18 +161,48 @@ impl FixedDeviceFeedback {
     /// Update one ordinary feed after dropping its original owner and other
     /// readers. The same input address is stable across both executables.
     pub fn refill_input(&mut self, index: usize, bytes: &[u8]) -> Result<()> {
+        self.refill_target(index, bytes.len())?.write(bytes)
+    }
+
+    fn refill_target(&mut self, index: usize, len: usize) -> Result<RefillTarget<'_>> {
         if self.inputs.contains(&index) {
             return Err(kernel_error(format!(
                 "fixed Device input {index} is feedback; refill only unpaired inputs or prepare another cycle for new history"
             )));
         }
         let [first, other] = &mut self.directions;
-        first.refill(
+        first.refill_target(
             0,
             index,
-            bytes,
+            len,
             other.calls.as_deref().ok_or_else(invalidated)?,
         )
+    }
+
+    /// Read a completed tensor into one Host workspace for an ordinary feed.
+    /// Even a local source takes this explicit copy route because the input
+    /// address is fixed. No source handle is needed after synchronous readback.
+    pub fn stage_refill_via_host(
+        &mut self,
+        index: usize,
+        source: &PluginDeviceStream,
+        tensor: &PluginDeviceTensor,
+        host_limit: usize,
+    ) -> Result<StagedDeviceRefill<'_>> {
+        let len = tensor.byte_len();
+        let target = self.refill_target(index, len)?;
+        let sequence = &target.sequence;
+        let calls = sequence.calls.as_ref().ok_or_else(invalidated)?;
+        source.check_input_source(tensor, partition(&calls[0]), index)?;
+        if len > host_limit {
+            return Err(kernel_error(format!(
+                "fixed Device input {index} requires {len} Host staging bytes, limit {host_limit}. Increase the budget or use a compatible shared binding"
+            )));
+        }
+        sequence.stream.ensure_idle()?;
+        let workspace = RefillReadback(&sequence.stream.transfers);
+        let staging = workspace.finish(source.readback_staging(&tensor.0, workspace)?);
+        Ok(StagedDeviceRefill { target, staging })
     }
 
     /// Select the direction by the complete ordered input bank, never by

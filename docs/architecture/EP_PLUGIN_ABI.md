@@ -279,6 +279,16 @@ reader still owns it. A completed input can likewise be reclaimed and
 refilled on the exact runtime without changing its Device address. Refill
 is a synchronous Host upload outside capture.
 
+`FixedDeviceFeedback::stage_refill_via_host` explicitly bridges a completed
+Device tensor into an existing ordinary feed. Check both directions for
+external readers and verify source identity, port geometry and the Host
+payload limit before readback. Hold the exclusive cycle borrow across the
+pause. A staging value owns the completed bytes independently of the source
+runtime. Its `finish` reserves the target again and writes to the original
+address. Dropping before upload leaves that address unchanged. A failed
+copy with uncertain completion quarantines its endpoints on the runtime
+that issued the copy. Both transfers are synchronous and outside capture.
+
 For repeated uploads, resolve the invocation once and use its
 `upload_input` or `upload_retained_input` with the issuing runtime's
 stream. Both use the stream's allocator and synchronous upload transfer.
