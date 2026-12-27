@@ -6,11 +6,11 @@ use nxrt_mobius::{
     builder::Parameter,
     component::TensorBinding,
     models::{
-        diffusion::{GroupNorm, ResidualBlock},
+        diffusion::{GroupNorm, ResidualBlock, StreamAttention},
         spatial_conv::SpatialProjection,
         spatial_prompt_encoder::PromptAttention,
     },
-    nn::Linear,
+    nn::{Linear, RmsNorm},
 };
 use std::sync::Arc;
 
@@ -40,6 +40,28 @@ pub(crate) struct Bindings<'a, C> {
 }
 
 impl<'a, C: SourceProfile> Bindings<'a, C> {
+    pub fn stream_attention(
+        &self,
+        name: &str,
+        d: usize,
+        epsilon: f32,
+        norms: Option<[&str; 2]>,
+    ) -> Result<StreamAttention> {
+        let rms = |key: &str| -> Result<_> {
+            Ok(RmsNorm::new(
+                self.parameter(format!("{name}.{key}.weight"), &[d])?,
+                epsilon,
+                self.dtype,
+            )?)
+        };
+        Ok(StreamAttention {
+            projection: self.prompt_attention(name, d, d, true)?,
+            norms: match norms {
+                Some([q, k]) => Some([rms(q)?, rms(k)?]),
+                None => None,
+            },
+        })
+    }
     pub fn prompt_attention(
         &self,
         name: &str,

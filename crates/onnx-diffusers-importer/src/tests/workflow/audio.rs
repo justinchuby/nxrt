@@ -1,9 +1,5 @@
 use super::*;
 
-fn values(n: usize) -> Vec<f32> {
-    (0..n).map(|i| ((i % 19) as f32 - 9.) / 32.).collect()
-}
-
 fn snapshot() -> TempDir {
     let root = tempdir().unwrap();
     write(
@@ -138,15 +134,6 @@ fn stable_audio_reuses_one_package_for_two_lengths() -> Result<()> {
     Ok(())
 }
 
-fn weight_values(name: &str, n: usize) -> Vec<f32> {
-    let mut v = values(n);
-    if name.starts_with("transformer_blocks.1.") || name.starts_with("blocks.1.") {
-        for f in &mut v {
-            *f *= -0.75;
-        }
-    }
-    v
-}
 fn adaptive_snapshot(diff: bool) -> TempDir {
     let root = tempdir().unwrap();
     write(
