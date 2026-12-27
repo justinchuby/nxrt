@@ -130,3 +130,8 @@ mod tests;
 
 mod unet;
 pub use unet::UnetGraph;
+
+mod spatial;
+pub use spatial::ComponentGraph;
+mod vae;
+pub use vae::DecoderGraph;

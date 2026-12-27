@@ -29,91 +29,74 @@ fn checkpoint(xl: bool, dtype: &str) -> TempDir {
         c["transformer_layers_per_block"] = json!([1, 2]);
     }
     write(root.path(), "unet/config.json", c);
-    let mut header = serde_json::Map::new();
-    let mut bytes = Vec::new();
-    let mut add = |name: &str, dims: &[usize]| {
-        let bias = !(name.ends_with("to_q") || name.ends_with("to_k") || name.ends_with("to_v"));
-        for (suffix, shape) in [("weight", dims), ("bias", &dims[..1])]
-            .into_iter()
-            .take(if bias { 2 } else { 1 })
-        {
-            let start = bytes.len();
-            if dtype == "F32" {
-                bytes.extend(
-                    data(shape.iter().product())
-                        .into_iter()
-                        .flat_map(f32::to_le_bytes),
-                );
-            } else {
-                bytes.resize(start + 2 * shape.iter().product::<usize>(), 0);
+    component_weights(
+        &root.path().join("unet/diffusion_pytorch_model.safetensors"),
+        dtype,
+        data,
+        |pair| {
+            let mut add = |name: &str, dims: &[usize]| {
+                let bias =
+                    !(name.ends_with("to_q") || name.ends_with("to_k") || name.ends_with("to_v"));
+                pair(name, dims, bias)
+            };
+            for name in ["conv_in", "conv_out", "down_blocks.0.downsamplers.0.conv"] {
+                add(name, &[4, 4, 3, 3]);
             }
-            header.insert(
-                format!("{name}.{suffix}"),
-                json!({"dtype":dtype,"shape":shape,"data_offsets":[start,bytes.len()]}),
-            );
-        }
-    };
-    for name in ["conv_in", "conv_out", "down_blocks.0.downsamplers.0.conv"] {
-        add(name, &[4, 4, 3, 3]);
-    }
-    add("conv_norm_out", &[4]);
-    add("up_blocks.0.upsamplers.0.conv", &[8, 8, 3, 3]);
-    add("time_embedding.linear_1", &[16, 4]);
-    add("time_embedding.linear_2", &[16, 16]);
-    if xl {
-        add("add_embedding.linear_1", &[16, 40]);
-        add("add_embedding.linear_2", &[16, 16]);
-    }
-    for (n, i, o) in [
-        ("down_blocks.0.resnets.0", 4, 4),
-        ("down_blocks.1.resnets.0", 4, 8),
-        ("mid_block.resnets.0", 8, 8),
-        ("mid_block.resnets.1", 8, 8),
-        ("up_blocks.0.resnets.0", 16, 8),
-        ("up_blocks.0.resnets.1", 12, 8),
-        ("up_blocks.1.resnets.0", 12, 4),
-        ("up_blocks.1.resnets.1", 8, 4),
-    ] {
-        add(&format!("{n}.norm1"), &[i]);
-        add(&format!("{n}.norm2"), &[o]);
-        add(&format!("{n}.conv1"), &[o, i, 3, 3]);
-        add(&format!("{n}.conv2"), &[o, o, 3, 3]);
-        add(&format!("{n}.time_emb_proj"), &[o, 16]);
-        if i != o {
-            add(&format!("{n}.conv_shortcut"), &[o, i, 1, 1]);
-        }
-    }
-    for (n, d) in [
-        ("down_blocks.0.attentions.0", 4),
-        ("mid_block.attentions.0", 8),
-        ("up_blocks.1.attentions.0", 4),
-        ("up_blocks.1.attentions.1", 4),
-    ] {
-        add(&format!("{n}.norm"), &[d]);
-        for p in ["proj_in", "proj_out"] {
-            add(&format!("{n}.{p}"), &[d, d, 1, 1][..if xl { 2 } else { 4 }]);
-        }
-        for j in 0..if xl && d == 8 { 2 } else { 1 } {
-            let name = format!("{n}.transformer_blocks.{j}");
-            for k in 1..=3 {
-                add(&format!("{name}.norm{k}"), &[d]);
+            add("conv_norm_out", &[4]);
+            add("up_blocks.0.upsamplers.0.conv", &[8, 8, 3, 3]);
+            add("time_embedding.linear_1", &[16, 4]);
+            add("time_embedding.linear_2", &[16, 16]);
+            if xl {
+                add("add_embedding.linear_1", &[16, 40]);
+                add("add_embedding.linear_2", &[16, 16]);
             }
-            for (a, w) in [(1, d), (2, cross)] {
-                let path = format!("{name}.attn{a}");
-                for (key, width) in [("to_q", d), ("to_k", w), ("to_v", w), ("to_out.0", d)] {
-                    add(&format!("{path}.{key}"), &[d, width]);
+            for (n, i, o) in [
+                ("down_blocks.0.resnets.0", 4, 4),
+                ("down_blocks.1.resnets.0", 4, 8),
+                ("mid_block.resnets.0", 8, 8),
+                ("mid_block.resnets.1", 8, 8),
+                ("up_blocks.0.resnets.0", 16, 8),
+                ("up_blocks.0.resnets.1", 12, 8),
+                ("up_blocks.1.resnets.0", 12, 4),
+                ("up_blocks.1.resnets.1", 8, 4),
+            ] {
+                add(&format!("{n}.norm1"), &[i]);
+                add(&format!("{n}.norm2"), &[o]);
+                add(&format!("{n}.conv1"), &[o, i, 3, 3]);
+                add(&format!("{n}.conv2"), &[o, o, 3, 3]);
+                add(&format!("{n}.time_emb_proj"), &[o, 16]);
+                if i != o {
+                    add(&format!("{n}.conv_shortcut"), &[o, i, 1, 1]);
                 }
             }
-            add(&format!("{name}.ff.net.0.proj"), &[8 * d, d]);
-            add(&format!("{name}.ff.net.2"), &[d, 4 * d]);
-        }
-    }
-    let header = serde_json::to_vec(&header).unwrap();
-    fs::write(
-        root.path().join("unet/diffusion_pytorch_model.safetensors"),
-        [(header.len() as u64).to_le_bytes().to_vec(), header, bytes].concat(),
-    )
-    .unwrap();
+            for (n, d) in [
+                ("down_blocks.0.attentions.0", 4),
+                ("mid_block.attentions.0", 8),
+                ("up_blocks.1.attentions.0", 4),
+                ("up_blocks.1.attentions.1", 4),
+            ] {
+                add(&format!("{n}.norm"), &[d]);
+                for p in ["proj_in", "proj_out"] {
+                    add(&format!("{n}.{p}"), &[d, d, 1, 1][..if xl { 2 } else { 4 }]);
+                }
+                for j in 0..if xl && d == 8 { 2 } else { 1 } {
+                    let name = format!("{n}.transformer_blocks.{j}");
+                    for k in 1..=3 {
+                        add(&format!("{name}.norm{k}"), &[d]);
+                    }
+                    for (a, w) in [(1, d), (2, cross)] {
+                        let path = format!("{name}.attn{a}");
+                        for (key, width) in [("to_q", d), ("to_k", w), ("to_v", w), ("to_out.0", d)]
+                        {
+                            add(&format!("{path}.{key}"), &[d, width]);
+                        }
+                    }
+                    add(&format!("{name}.ff.net.0.proj"), &[8 * d, d]);
+                    add(&format!("{name}.ff.net.2"), &[d, 4 * d]);
+                }
+            }
+        },
+    );
     root
 }
 

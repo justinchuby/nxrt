@@ -1,82 +1,10 @@
 use super::*;
 use nxrt_mobius::{
-    builder::Parameter,
-    models::{spatial_conv::SpatialProjection, spatial_prompt_encoder::PromptAttention},
+    models::spatial_prompt_encoder::PromptAttention,
     nn::{LayerNorm, ProjectionPair},
 };
 
-pub(super) struct Bindings<'a> {
-    pub config: &'a Config,
-    pub tensors: BTreeMap<String, TensorBinding>,
-    pub dtype: DataType,
-}
-
-impl Bindings<'_> {
-    fn parameter(&self, name: String, shape: &[usize]) -> Result<Parameter> {
-        let t = self
-            .tensors
-            .get(&name)
-            .with_context(|| format!("missing original UNet parameter {name}"))?;
-        ensure!(
-            t.logical_shape == shape,
-            "{name} expected {shape:?}, got {:?}",
-            t.logical_shape
-        );
-        Ok(Parameter::new(t.clone()))
-    }
-
-    pub fn linear(&self, n: &str, input: usize, out: usize, bias: bool) -> Result<Linear> {
-        let w = self.parameter(format!("{n}.weight"), &[out, input])?;
-        let b = bias
-            .then(|| self.parameter(format!("{n}.bias"), &[out]))
-            .transpose()?;
-        Ok(Linear::new(w, b, self.dtype)?)
-    }
-
-    fn conv(
-        &self,
-        n: &str,
-        input: usize,
-        out: usize,
-        k: usize,
-        stride: usize,
-    ) -> Result<SpatialProjection> {
-        let weight = format!("{n}.weight");
-        let bias = format!("{n}.bias");
-        self.parameter(weight.clone(), &[out, input, k, k])?;
-        self.parameter(bias.clone(), &[out])?;
-        Ok(SpatialProjection {
-            weight,
-            bias,
-            stride,
-            padding: k / 2,
-            groups: 1,
-        })
-    }
-
-    fn norm(&self, n: &str, epsilon: f32) -> GroupNorm {
-        GroupNorm {
-            scale: format!("{n}.weight"),
-            bias: format!("{n}.bias"),
-            groups: self.config.groups,
-            epsilon,
-        }
-    }
-
-    fn residual(&self, n: &str, input: usize, out: usize) -> Result<ResidualBlock> {
-        Ok(ResidualBlock {
-            norms: [1, 2].map(|j| self.norm(&format!("{n}.norm{j}"), self.config.eps)),
-            convolutions: [
-                self.conv(&format!("{n}.conv1"), input, out, 3, 1)?,
-                self.conv(&format!("{n}.conv2"), out, out, 3, 1)?,
-            ],
-            time: Some(self.linear(&format!("{n}.time_emb_proj"), self.config.time, out, true)?),
-            shortcut: (input != out)
-                .then(|| self.conv(&format!("{n}.conv_shortcut"), input, out, 1, 1))
-                .transpose()?,
-        })
-    }
-
+impl Bindings<'_, Config> {
     fn block(&self, n: &str, c: usize, heads: usize) -> Result<ContextBlock> {
         let norm = |j| -> Result<LayerNorm> {
             let name = format!("{n}.norm{j}");
