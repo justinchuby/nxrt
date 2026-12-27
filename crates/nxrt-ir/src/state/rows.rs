@@ -411,6 +411,47 @@ impl KvRowRegion {
         self.queries.len()
     }
 
+    /// Resolve each query independently. A fixed extent belongs to its
+    /// own reader. Only symbolic axes use the requested specialization.
+    pub fn reader_widths(&self, dynamic: NonZeroUsize) -> impl Iterator<Item = NonZeroUsize> + '_ {
+        self.queries.iter().map(move |r| {
+            self.plan
+                .operand_axes(r.id)
+                .and_then(|axes| axes[2].as_static())
+                .and_then(NonZeroUsize::new)
+                .unwrap_or(dynamic)
+        })
+    }
+
+    /// Concrete Q axes for a read-only program. Keep the single-count
+    /// representation for uniform readers. Binding still verifies all
+    /// caller input sizes, shared symbols and masks against this plan.
+    pub fn specialize_reads(
+        &self,
+        dynamic: NonZeroUsize,
+        key_width: usize,
+    ) -> Result<KvRowCounts, String> {
+        if self.appends() || key_width == 0 {
+            return Err(error(
+                "query specialization needs a read-only region and positive key width, use bind_rows for an append",
+            ));
+        }
+        let first = self
+            .reader_widths(dynamic)
+            .next()
+            .ok_or_else(|| error("query specialization needs a reader"))?;
+        if self.reader_widths(dynamic).all(|n| n == first) {
+            return Ok(KvRowCounts(plan::RowGeometry::Uniform(first)));
+        }
+        let axes = self
+            .queries
+            .iter()
+            .zip(self.reader_widths(dynamic))
+            .map(|(r, n)| (r.id, [1, self.heads, n.get(), key_width]))
+            .collect();
+        Ok(KvRowCounts(plan::RowGeometry::ByOperand(axes)))
+    }
+
     /// Logical query sources in context output order. Equal names in a
     /// region denote one binding even when the readers use different rules.
     pub fn reader_queries(&self) -> impl Iterator<Item = &str> + '_ {

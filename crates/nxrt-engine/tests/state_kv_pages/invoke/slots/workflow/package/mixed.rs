@@ -377,8 +377,9 @@ fn replay_archive(
     let seed = program.initial_fields("carry", initial()?)?;
     let mut state = program.start(&[("carry", seed)])?;
     program.run_tensors(&mut state, feeds([1., 2.])?)?;
-    let mut fork = program.fork(&state)?;
-    for (s, x) in [(&mut state, [3., 4.]), (&mut fork, [-4., 6.])] {
+    let mut first = program.fork_for_promotion(&state)?;
+    let mut second_choice = program.fork_for_promotion(&state)?;
+    for (s, x) in [(&mut first, [3., 4.]), (&mut second_choice, [-4., 6.])] {
         let output = program.run_tensors(s, feeds(x)?)?;
         close(&output["result"].to_vec_f32()?, second(x));
         assert!(program.run_tensors(s, feeds([10., 11.])?).is_err());
@@ -388,8 +389,20 @@ fn replay_archive(
         assert_eq!(k.to_vec_f32(), [0., 0., 1., 2.]);
         assert_eq!(v.to_vec_f32(), [1., 2., x[0], x[1]]);
     }
-    // Three invocations, two explicit exports and no retries on overflow.
+    program.promote(&mut state, &second_choice)?;
+    assert!(program.promote(&mut state, &first).is_err());
+    drop((first, second_choice));
+    // Three invocations, two explicit exports, no retries or extra KV I/O at selection.
     assert_eq!(counts.calls(), expected);
+    assert_eq!(state.turn(), 2);
+    close(
+        &state.export_fields("carry")?[0].1.to_vec_f32(),
+        second([-4., 6.]),
+    );
+    assert_eq!(
+        state.export_kv("history")?[1].to_vec_f32(),
+        [1., 2., -4., 6.]
+    );
     Ok(())
 }
 

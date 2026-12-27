@@ -138,7 +138,7 @@ impl WorkflowAttempt<'_> {
             .control
             .check(GenerationBoundary::BeforeAcceptedPrefixCommit)?;
         selected.control.require_commit()?;
-        let old = std::mem::replace(selected.parent, last.state);
+        let old = selected.parent.replace_committed(last.state);
         selected.control.finish_commit();
         drop(old);
         Ok(outputs)

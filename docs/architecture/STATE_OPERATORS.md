@@ -1038,6 +1038,28 @@ program reuses the compiled plan and graph sessions serially. Fork copies
 committed tensor state and output cursors and shares immutable slot values.
 Every group must allow the fork.
 
+When several branches compete to continue the same workflow, keep the
+parent available while evaluating candidates. Choose a complete turn on
+the child first, optionally using a bounded `attempt`.
+
+```rust,ignore
+let mut candidate = program.fork_for_promotion(&state)?;
+let proposed = program.run_tensors(&mut candidate, inputs)?;
+if accept(&proposed) {
+    program.promote(&mut state, &candidate)?;
+    deliver(proposed)?;
+}
+```
+
+The candidate remembers only its direct parent's interpreter identity and
+turn. Promotion stages a normal fork of the winner, including tensor carries
+and output cursors, then replaces the parent under exclusive access. The
+child remains runnable. Failed staging leaves both branches available for
+retry. A successful replacement invalidates sibling candidates even when
+the turn number stays the same. Promote nested choices from the leaves up.
+Ordinary forks and handoffs start independent lineages. The caller must
+withhold speculative outputs and external effects until selection succeeds.
+
 Use `run` with a generation control for cancellation. The state already
 identifies the session. A failed graph, invalid output or cancellation before
 commit drops the private frame. The final slot swap is infallible and runs
@@ -3870,16 +3892,34 @@ let (contexts, writes) = reader.read(&[
 consume(&contexts[0], &contexts[1]);
 ```
 
-For read-only regions `ReplicaLayout.batch` counts histories and
-`queries` is the total number of queries. Each history supplies the same
-positive width `U = queries / batch`. This must match any fixed query
-axis in the region. If readers have different fixed widths, this layout
-declines before allocation. Use `InvocationSession` for independent query
-widths. Use the row partition of `NativeStateGraph` for a
-fixed multi-row graph. A symbolic axis can use different widths in
-different compiled sessions. Query and result tensors preserve the
-`[head, U, component]` order within each lane. Contexts are returned in
-batch order, then graph reader order.
+For a compiled read-only bank, `ReplicaLayout.batch` counts histories.
+Set `queries / batch` to the widest query group per history. A symbolic
+query axis takes that width. Each fixed reader keeps its own positive
+width U. All lanes use the same widths in a compiled session. A different
+session can specialize the symbolic axes again. Use the row partition of
+`NativeStateGraph` for fixed multi-row programs. Queries and results
+preserve `[head, U, component]` order within a lane. Contexts come back
+in batch order, then graph reader order.
+
+```text
+                      one bank per batch lane
+                              |
+                  one page table and K/V pool
+                       /                  \
+             Q [B,H,1,D]                  Q [B,H,4,D]
+                   |                             |
+              Attention ◄── mask [B,1,1,L] ──► Attention
+                   |                             |
+           context [B,H,1,Dv]           context [B,H,4,Dv]
+```
+
+With two histories and these readers, set `queries` to eight. The two
+readers use five actual rows per head per history. Stage one Boolean or
+additive row per shared mask head when the same score edge broadcasts
+to both widths. Even a symbolic mask axis must then resolve to one.
+Check every consumer before uploading. A generated position or chunk
+rule can depend on the query position, so its staged grid also depends
+on U. Budget all contexts before allocating the bindings.
 
 The last query aligns to the last key in that lane. For a bank of length
 `L`, query `i` uses logical position `L - U + i`. Repeating an input bank
@@ -4099,7 +4139,7 @@ split a session run into several device submissions.
 
 * Identical Q, score edge, length source and read options need one context computation.
   Return an independent result for each original output.
-* With different Q inputs and otherwise identical reads, pack queries
+* With equal query widths, different Q inputs and otherwise identical reads, pack queries
   within each KV group. Any score input must broadcast over the head axis.
   This leaves the page table, K/V, logical positions and mask unchanged.
   Unpack each result using the value width, which may differ from the key width.
@@ -4109,9 +4149,10 @@ split a session run into several device submissions.
   projected lengths for narrower windows. Budget the additional contexts
   and lengths before compilation.
 * If the combined bindings exceed the limit, reuse one set of
-  bindings serially. The same applies to compatible programs that need
-  different staged masks. Refresh a dynamic input for every batch and
-  again within the batch when its source or staged window changes.
+  bindings serially when shapes and kernels agree. Different widths need
+  separate Q and context bindings in a joint program. Refresh a dynamic
+  input for every batch and again within the batch when its source or
+  staged window changes.
 * Different compiled policies run in one graph with shared page views
   and one context per reader. Drift can remove a view when every consumer
   reads it through the indexed kernel. Other consumers keep the ordinary

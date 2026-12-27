@@ -14,6 +14,7 @@ use std::{num::NonZeroUsize, ops::Range};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Policy {
+    pub(super) width: usize,
     pub(super) score: ScorePort,
     pub(super) mask_rows: usize,
     pub(super) align_in_graph: bool,
@@ -55,17 +56,19 @@ pub(super) fn bounded_layout(
     mut layout: ReplicaLayout,
     region: &KvRowRegion,
     page: usize,
-) -> Result<ReplicaLayout> {
-    let preceding = layout.query_width(region, page)?.get() - 1;
+    widest: NonZeroUsize,
+) -> ReplicaLayout {
     // The widest window bounds the union only with a common end.
     // Independent prefixes can put two narrow windows many pages apart.
     if !identical(region.reader_length_sources()) {
         layout.blocks = layout.blocks.min(layout.batch * layout.blocks_per_sequence);
-        return Ok(layout);
+        return layout;
     }
     let width = region
         .reader_options()
-        .map(|rule| {
+        .zip(region.reader_widths(widest))
+        .map(|(rule, rows)| {
+            let preceding = rows.get() - 1;
             let mut width = layout.blocks_per_sequence;
             if let Some(left) = rule
                 .attention
@@ -90,24 +93,31 @@ pub(super) fn bounded_layout(
         .unwrap_or(layout.blocks_per_sequence);
     layout.blocks_per_sequence = width;
     layout.blocks = layout.blocks.min(layout.batch * width);
-    Ok(layout)
+    layout
 }
 
 impl Policy {
     pub(super) fn resolve(
         region: &KvRowRegion,
         page_size: usize,
-        width: usize,
+        widest: NonZeroUsize,
     ) -> Result<Vec<Self>> {
         let common_end = identical(region.reader_length_sources());
         // A page boundary enforces a chunk boundary only when every
         // reader can drop the earlier pages. A global sibling prevents it.
         let mut chunks = region.reader_options().map(|r| chunk_size(r.score));
         let common_chunk = chunks.next().flatten().filter(|size| {
-            width == 1 && size.get().is_multiple_of(page_size) && chunks.all(|n| n == Some(*size))
+            widest.get() == 1
+                && size.get().is_multiple_of(page_size)
+                && chunks.all(|n| n == Some(*size))
         });
         let mut policies = Vec::new();
-        for (index, rule) in region.reader_options().enumerate() {
+        for (index, (rule, width)) in region
+            .reader_options()
+            .zip(region.reader_widths(widest))
+            .enumerate()
+        {
+            let width = width.get();
             ensure!(
                 !rule.log_normalizer,
                 "the compiled replica cannot return log normalizers, use InvocationSession"
@@ -159,8 +169,11 @@ impl Policy {
             let mut attention = rule.attention;
             // Keep a shared mask independent of the visibility frontier.
             // ONNX applies each reader's lengths and window in the graph.
-            if width > 1 || !common_end {
+            // A singleton sharing its score input with a larger reader
+            // must also leave window alignment to the graph.
+            if widest.get() > 1 || !common_end {
                 policies.push(Policy {
+                    width,
                     score,
                     attention,
                     align_in_graph: true,
@@ -181,6 +194,7 @@ impl Policy {
                 }
             };
             policies.push(Policy {
+                width,
                 score,
                 attention,
                 align_in_graph: false,
@@ -204,21 +218,38 @@ impl Policy {
                 .zip(region.reader_options())
                 .enumerate()
                 .filter_map(|(index, (edge, rule))| {
-                    Some((index, edge?, rule.attention.visibility.left))
+                    // Direct masks must broadcast to every consumer. With
+                    // different query extents only one shared row can bind.
+                    // Generated grids may depend on the position of each
+                    // query, so keep them separate across widths.
+                    let grid = !matches!(
+                        rule.score,
+                        Some(KvScoreKind::Visibility { .. } | KvScoreKind::Additive { .. })
+                    );
+                    Some((index, edge?, grid, rule.attention.visibility.left))
                 })
         };
         let mut widest = std::collections::HashMap::new();
-        for (index, edge, left) in sources() {
+        for (index, edge, grid, left) in sources() {
             // An unbounded linear reader owns a constant ramp even if
             // a finite window would cover every representable key.
             let span = (left.is_none(), left);
-            let best = widest.entry(edge).or_insert((index, span));
-            if span > best.1 {
-                *best = (index, span);
+            let rows = policies[index].mask_rows;
+            let (reader, best, shared_rows) = widest
+                .entry((edge, grid.then_some(rows)))
+                .or_insert((index, span, rows));
+            if rows != *shared_rows {
+                *shared_rows = 1;
+            }
+            if span > *best {
+                *reader = index;
+                *best = span;
             }
         }
-        for (index, edge, left) in sources() {
-            let (reader, span) = widest[&edge];
+        for (index, edge, grid, left) in sources() {
+            let key = (edge, grid.then_some(policies[index].mask_rows));
+            let (reader, span, rows) = widest[&key];
+            policies[index].mask_rows = rows;
             if index == reader || matches!(policies[index].score, ScorePort::Lengths) {
                 continue;
             }

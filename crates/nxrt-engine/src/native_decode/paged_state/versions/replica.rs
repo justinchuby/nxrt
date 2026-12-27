@@ -17,9 +17,11 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-/// Exact batch and query counts. Blocks and row width are upper bounds.
-/// A compiled read-only bank groups `queries / batch` consecutive queries
-/// per history. Appending readers use one projected prefix per query.
+/// Blocks and table width are upper bounds. For a compiled read-only
+/// bank, `queries / batch` is the widest reader and the specialization
+/// of symbolic query axes. Shorter fixed readers keep their own extent.
+/// Appending readers use one projected prefix per query. A raw projection
+/// still supplies exactly `queries` slot mappings.
 #[derive(Clone, Copy)]
 pub struct ReplicaLayout {
     pub blocks: usize,
