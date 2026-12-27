@@ -82,7 +82,9 @@ impl AttentionSpec {
                 "left_window_size" | "right_window_size" => {} // validated above
                 "scale" => scale = Some(value.as_float()?),
                 "softcap" => softcap = value.as_float()?,
-                "softmax_precision" if matches!(value.as_int(), Some(0 | 1)) => {}
+                "softmax_precision" => {
+                    nxrt_ir::storage_attention::validate_f32_softmax(node).ok()?
+                }
                 "qk_matmul_output_mode" if value.as_int() == Some(0) => {}
                 _ => return None,
             }
@@ -1103,6 +1105,22 @@ MAIN_FUNCTION($0) {
         )
     }?;
     Ok(values.remove(0))
+}
+
+#[test]
+fn standard_precision_requires_float_softmax() {
+    use nxrt_ir::{Attribute, NodeId, ValueId};
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(ValueId(0)); 3],
+        vec![ValueId(1)],
+    );
+    for precision in [0, 1, 10, 11, 16] {
+        node.attributes
+            .insert("softmax_precision".into(), Attribute::Int(precision));
+        assert_eq!(AttentionSpec::parse(&node, 29).is_some(), precision == 1);
+    }
 }
 
 #[test]

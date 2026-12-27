@@ -1783,7 +1783,7 @@ pub(crate) fn unsupported_reason(
     input_dtypes: &[DataType],
     q_rank: Option<usize>,
 ) -> Option<Cow<'static, str>> {
-    if let Err(error) = validate_head_attributes(node, opset, q_rank) {
+    if let Err(error) = validate_attention_attributes(node, opset, q_rank) {
         return Some(Cow::Owned(error.to_string()));
     }
     if let Err(error) = AttentionWindow::from_node(node, opset) {
@@ -2524,7 +2524,8 @@ pub struct StandardAttentionFactory {
     pub since_version: u32,
 }
 
-fn validate_head_attributes(node: &Node, opset: u64, q_rank: Option<usize>) -> Result<()> {
+fn validate_attention_attributes(node: &Node, opset: u64, q_rank: Option<usize>) -> Result<()> {
+    nxrt_ir::storage_attention::validate_f32_softmax(node).map_err(EpError::KernelFailed)?;
     validate_attention_head_attributes(
         opset,
         q_rank,
@@ -2577,7 +2578,8 @@ pub(crate) fn validate_logical_storage_attention(
     input_dtypes: &[DataType],
 ) -> std::result::Result<(), String> {
     let opset = logical_storage_opset(node)?;
-    validate_head_attributes(node, u64::from(opset), q_rank).map_err(|error| error.to_string())?;
+    validate_attention_attributes(node, u64::from(opset), q_rank)
+        .map_err(|error| error.to_string())?;
     nxrt_ir::storage_attention::validate_input_types(node, |index| {
         input_dtypes.get(index).copied()
     })?;
@@ -2618,7 +2620,7 @@ impl StandardAttentionFactory {
         input_shapes: &[Vec<usize>],
         narrow_kv_storage: bool,
     ) -> Result<Box<dyn Kernel>> {
-        validate_head_attributes(
+        validate_attention_attributes(
             node,
             u64::from(self.since_version),
             input_shapes.first().map(Vec::len),
@@ -5899,6 +5901,21 @@ mod raw_allocation_guard {
 #[cfg(test)]
 mod claim_tests {
     use super::*;
+
+    #[test]
+    fn attention_claim_honors_explicit_softmax_precision() {
+        use nxrt_ir::{Attribute, NodeId};
+        let mut node = Node::new(NodeId(0), "Attention", vec![], vec![]);
+        for precision in [0, 1, 10, 11, 16] {
+            node.attributes
+                .insert("softmax_precision".into(), Attribute::Int(precision));
+            let reason = unsupported_reason(&node, 25, &[DataType::Float32; 3], Some(4));
+            assert_eq!(reason.is_none(), precision == 1);
+            if let Some(reason) = reason {
+                assert!(reason.contains("softmax_precision"), "{reason}");
+            }
+        }
+    }
 
     #[test]
     fn attention25_window_claim_is_opset_and_value_aware() {
