@@ -34,7 +34,7 @@ impl OpBuilder<'_> {
             .builder
             .limits
             .max_nodes
-            .saturating_sub(body.num_nodes());
+            .saturating_sub(body_nodes(&body));
         if room <= self.builder.graph.num_nodes() {
             return Err(invalid(
                 "Loop body and owner exceed max_nodes, reduce the body or increase the graph limit",
@@ -90,11 +90,7 @@ impl OpBuilder<'_> {
         } else {
             None
         };
-        // Closed scopes have no external references. Give every body value
-        // a fresh name to prevent shadowing during ONNX serialization.
-        for mut value in body.values_mut() {
-            value.set_name(Some(self.builder.fresh_name()));
-        }
+        self.builder.rename_body(&mut body, &HashMap::new());
         for (i, &id) in body.outputs()[1..].iter().enumerate() {
             let result = body.value(id);
             let mut shape: Vec<_> = result.shape().iter().copied().map(DimExpr::from).collect();

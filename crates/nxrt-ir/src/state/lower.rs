@@ -77,17 +77,13 @@ impl NativeStateGraph {
 }
 
 fn used_names(graph: &Graph) -> HashSet<String> {
-    graph
-        .values()
-        .values()
-        .chain(
-            graph
-                .subgraphs()
-                .values()
-                .flat_map(|body| body.values().values()),
-        )
-        .filter_map(|v| v.name.clone())
-        .collect()
+    let mut names = HashSet::new();
+    let mut pending = vec![graph];
+    while let Some(g) = pending.pop() {
+        names.extend(g.values().values().filter_map(|v| v.name.clone()));
+        pending.extend(g.subgraphs().values());
+    }
+    names
 }
 
 /// The projected K contains the whole history, not just the new block.
