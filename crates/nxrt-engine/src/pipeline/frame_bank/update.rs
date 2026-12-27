@@ -1,10 +1,10 @@
 use super::{
-    ExternalMaskFrame, ExternalMaskFrameInitializer, FrameBankRuntime, FrameHistory,
-    FrameMemoryEncoder, FramePropagation, FramePropagationInput, InitializedExternalMaskBatch,
-    PlannedFrameMemory, PropagatedFrame,
+    ExternalMaskFrame, ExternalMaskFrameInitializer, FrameBankRuntime, FrameBankSnapshot,
+    FrameHistory, FrameMemoryEncoder, FramePropagation, FramePropagationInput,
+    InitializedExternalMaskBatch, PlannedFrameMemory, PropagatedFrame,
 };
 use anyhow::{Context, Result};
-use nxrt_session::Tensor;
+use nxrt_session::{Tensor, state::VersionPin};
 
 /// Inputs for one track's prediction. Every track reads the same pinned version.
 pub struct FramePredictionRequest<'a> {
@@ -87,13 +87,23 @@ impl FrameUpdateRuntime {
         plan: impl FnOnce(&M, &[PropagatedFrame]) -> Result<(FrameUpdatePlan<'a, M>, O)>,
     ) -> Result<(FrameUpdateResult<M>, O)> {
         let prior = bank.pin()?;
+        self.update_pinned(bank, &prior, requests, plan)
+    }
+
+    pub(super) fn update_pinned<'a, M, O>(
+        &mut self,
+        bank: &mut FrameBankRuntime<M>,
+        prior: &VersionPin<FrameBankSnapshot<M>>,
+        requests: Vec<FramePredictionRequest<'_>>,
+        plan: impl FnOnce(&M, &[PropagatedFrame]) -> Result<(FrameUpdatePlan<'a, M>, O)>,
+    ) -> Result<(FrameUpdateResult<M>, O)> {
         let mut propagated = Vec::with_capacity(requests.len());
         let mut raw_features = Vec::with_capacity(requests.len());
         for (index, request) in requests.into_iter().enumerate() {
             raw_features.push(request.input.vision_features);
             propagated.push(
                 self.propagation
-                    .predict(bank, &prior, request.history, request.input)
+                    .predict(bank, prior, request.history, request.input)
                     .with_context(|| {
                         format!("predict continuing track at request index {index}")
                     })?,
@@ -136,7 +146,7 @@ impl FrameUpdateRuntime {
             .collect::<Vec<_>>();
         let initialized = self.initialization.commit_planned_batch(
             bank,
-            &prior,
+            prior,
             &mut self.memory,
             &entries,
             &external,

@@ -744,6 +744,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     &mut bank,
                     &preprocessor,
                     EncodedTrackingFrameRequest {
+                        expected_version: driver_prior.version(),
                         image: &png[..20],
                         prompts: &prompts,
                         histories: vec![],
@@ -765,6 +766,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 .run(
                     &mut bank,
                     TrackingFrameRequest {
+                        expected_version: driver_prior.version(),
                         pixels: &pixels,
                         prompts: &repeated,
                         histories: vec![],
@@ -782,6 +784,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     &mut bank,
                     &preprocessor,
                     EncodedTrackingFrameRequest {
+                        expected_version: driver_prior.version(),
                         image: &png,
                         prompts: &prompts,
                         histories: vec![],
@@ -870,6 +873,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 .unwrap();
             let new_prompts = [second.as_prompt()];
             let request = || TrackingFrameRequest {
+                expected_version: driver_prior.version(),
                 pixels: &pixels,
                 prompts: if frame == 4 { &new_prompts } else { &[] },
                 histories: selections
@@ -1173,6 +1177,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             assert_eq!(histories[0].1.read_slots, [0]);
             assert_eq!(histories[1].1.read_slots, [2]);
             let request = TrackingFrameRequest {
+                expected_version: version.version(),
                 pixels: &pixels,
                 prompts: &[],
                 histories: histories
@@ -1255,6 +1260,23 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             assert_eq!(current.version().epoch(), version.version().epoch() + 1);
             assert_eq!(current.get().metadata().slots.slot(0, frame), None);
             assert_eq!(current.get().metadata().slots.slot(1, frame), Some(2));
+            let stale = driver
+                .run(
+                    &mut bank,
+                    TrackingFrameRequest {
+                        expected_version: version.version(),
+                        pixels: &pixels,
+                        prompts: &[],
+                        histories: vec![],
+                    },
+                    |_, _, _| -> anyhow::Result<(_, ())> {
+                        panic!("stale history must not reach frame policy")
+                    },
+                )
+                .err()
+                .expect("an older pinned history cannot start a new frame transaction");
+            assert!(stale.to_string().contains("select histories again"));
+            assert_eq!(bank.pin().unwrap().version(), current.version());
             for (object, (slot, prediction)) in
                 slots.into_iter().zip(continuation.propagated).enumerate()
             {
