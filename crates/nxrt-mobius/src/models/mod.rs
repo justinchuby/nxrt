@@ -75,6 +75,7 @@ pub mod relative_bias_vision;
 pub mod relative_conformer;
 pub mod relative_frame_attention;
 pub mod resnet;
+pub mod rgb_crop;
 pub mod rms_lm_readout;
 pub mod rms_projection;
 pub mod rotary_cross_decoder;
