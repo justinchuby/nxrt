@@ -1,15 +1,11 @@
 use std::fs;
-use std::path::{Path, PathBuf};
 
 use nxrt_metadata::load_metadata_package;
 
-fn package_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-fixtures/lora-pr-compat")
-}
-
 #[test]
 fn phase1_peft_and_phase2_ort_artifacts_load_through_one_manifest() {
-    let root = package_root();
+    let package = tempfile::tempdir().expect("create adapter package");
+    let root = package.path();
     let peft_config = br#"{"r":2,"lora_alpha":4,"target_modules":["projection"]}"#;
     let safetensors = b"phase-1-peft-safetensors";
     let ort_adapter = b"TORT-phase-2-flatbuffer";
@@ -109,7 +105,7 @@ pipeline:
 "#;
     fs::write(root.join("inference_metadata.yaml"), metadata).expect("write metadata");
 
-    let loaded = load_metadata_package(&root).expect("load migrated Phase-1/Phase-2 package");
+    let loaded = load_metadata_package(root).expect("load migrated Phase-1/Phase-2 package");
     let service = loaded.adapters.expect("adapter service");
     assert_eq!(service.artifacts.len(), 2);
     assert_eq!(
@@ -124,6 +120,6 @@ pipeline:
 
     fs::write(root.join("adapters/ort/adapter.onnx_adapter"), b"corrupt")
         .expect("replace ORT adapter");
-    load_metadata_package(&root)
+    load_metadata_package(root)
         .expect("artifact bytes may be replaced without rewriting inference metadata");
 }

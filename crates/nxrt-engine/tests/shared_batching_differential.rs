@@ -14,11 +14,9 @@ fn shared_buffer_fixture() -> anyhow::Result<tempfile::TempDir> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/tiny-llm-sharedbuffer")
         .canonicalize()?;
-    let fixture_parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-fixtures");
-    fs::create_dir_all(&fixture_parent)?;
     let root = tempfile::Builder::new()
         .prefix("live-row-shared-")
-        .tempdir_in(fixture_parent)?;
+        .tempdir()?;
     for entry in fs::read_dir(&source)? {
         let entry = entry?;
         if entry.file_name() != "model.onnx" && entry.file_name() != "inference_metadata.yaml" {

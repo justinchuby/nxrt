@@ -1,8 +1,12 @@
 #[path = "support/canonical_token_policy_oracle.rs"]
 mod canonical_token_policy_oracle;
 
+#[path = "support/package.rs"]
+mod test_package;
+use test_package::TestPackage;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nxrt_engine::pipeline::speculative::CandidateTreeGenerationCancelled;
@@ -656,16 +660,11 @@ graph {
 opset_import { domain: "" version: 18 }
 "#;
 
-fn fixture_root(name: &str) -> anyhow::Result<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/candidate-tree-execution");
-    fs::create_dir_all(&root)?;
-    Ok(tempfile::Builder::new()
-        .prefix(&format!("{name}-"))
-        .tempdir_in(root)?
-        .keep())
+fn fixture_root(name: &str) -> anyhow::Result<TestPackage> {
+    Ok(TestPackage::new(name)?)
 }
 
-fn parent_package(parents: &[i64; 6], decisions: &[usize; 7]) -> anyhow::Result<PathBuf> {
+fn parent_package(parents: &[i64; 6], decisions: &[usize; 7]) -> anyhow::Result<TestPackage> {
     let root = fixture_root("parents")?;
     fs::write(root.join("inference_metadata.yaml"), PARENT_METADATA)?;
     let parent_values = parents
@@ -1076,7 +1075,7 @@ fn composed_parent_metadata(continue_loop: bool, reorder_components: bool) -> St
 fn composed_parent_package(
     continue_loop: bool,
     reorder_components: bool,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<TestPackage> {
     let root = parent_package(&[-1, -1, 0, 1, 2, 4], &[2, 0, 4, 0, 0, 0, 0])?;
     fs::write(
         root.join("inference_metadata.yaml"),
@@ -1095,7 +1094,7 @@ fn composed_parent_package(
     Ok(root)
 }
 
-fn retryable_composed_parent_package() -> anyhow::Result<PathBuf> {
+fn retryable_composed_parent_package() -> anyhow::Result<TestPackage> {
     let root = composed_parent_package(true, false)?;
     replace_metadata(&root, |metadata| {
         metadata
@@ -1113,7 +1112,7 @@ fn retryable_composed_parent_package() -> anyhow::Result<PathBuf> {
     Ok(root)
 }
 
-fn repeated_composed_parent_package(iterations: usize) -> anyhow::Result<PathBuf> {
+fn repeated_composed_parent_package(iterations: usize) -> anyhow::Result<TestPackage> {
     let root = retryable_composed_parent_package()?;
     replace_metadata(&root, |metadata| {
         metadata.replacen(
@@ -1831,11 +1830,11 @@ fn composed_loop_does_not_reenter_after_candidate_budget_or_eos_stop() -> anyhow
     Ok(())
 }
 
-fn ancestor_package() -> anyhow::Result<PathBuf> {
+fn ancestor_package() -> anyhow::Result<TestPackage> {
     ancestor_package_with_sources(ANCESTOR_PROPOSER, ANCESTOR_TARGET)
 }
 
-fn ancestor_package_with_sources(proposer: &str, target: &str) -> anyhow::Result<PathBuf> {
+fn ancestor_package_with_sources(proposer: &str, target: &str) -> anyhow::Result<TestPackage> {
     let root = fixture_root("ancestors")?;
     fs::write(root.join("inference_metadata.yaml"), ANCESTOR_METADATA)?;
     fs::write(root.join("branching-proposer.onnx.textproto"), proposer)?;
@@ -3090,7 +3089,7 @@ fn indentation_stops_preserve_real_specialized_prefix_state() -> anyhow::Result<
 // The existing adversarial proposer shifts its candidates with private state but
 // exports a fixed q. This fixture authors fixed candidates so the actual q stays
 // truthful across every correction/recompute block; state/effects still execute.
-fn hosted_policy_parent_package() -> anyhow::Result<PathBuf> {
+fn hosted_policy_parent_package() -> anyhow::Result<TestPackage> {
     let root = parent_package(&[-1, -1, 0, 1, 2, 4], &[0; 7])?;
     let path = root.join("proposer.onnx.textproto");
     let model = fs::read_to_string(&path)?;

@@ -1,5 +1,8 @@
+#[path = "support/package.rs"]
+mod test_package;
+use test_package::TestPackage;
+
 use std::fs;
-use std::path::{Path, PathBuf};
 
 use nxrt_engine::{
     Engine, EngineConfig, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
@@ -9,14 +12,8 @@ use nxrt_engine::{
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
 
-fn package(name: &str, metadata: &str, models: &[(&str, &str)]) -> anyhow::Result<PathBuf> {
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-fixtures/workflow-policy");
-    fs::create_dir_all(&root)?;
-    let root = tempfile::Builder::new()
-        .prefix(&format!("{name}-"))
-        .tempdir_in(root)?
-        .keep();
+fn package(name: &str, metadata: &str, models: &[(&str, &str)]) -> anyhow::Result<TestPackage> {
+    let root = TestPackage::new(name)?;
     fs::write(root.join("inference_metadata.yaml"), metadata)?;
     for (name, model) in models {
         fs::write(root.join(name), model)?;

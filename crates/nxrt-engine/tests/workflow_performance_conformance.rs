@@ -9,6 +9,10 @@
 //!   --test workflow_performance_conformance -- --ignored --nocapture
 //! ```
 
+#[path = "support/package.rs"]
+mod test_package;
+use test_package::TestPackage;
+
 use nxrt_ort::OrtValueExt as _;
 use std::fs;
 use std::hint::black_box;
@@ -291,11 +295,8 @@ fn package(
     metadata: &str,
     models: &[(&str, &str)],
     native: &str,
-) -> anyhow::Result<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/test-fixtures/workflow-performance")
-        .join(name);
-    fs::create_dir_all(&root)?;
+) -> anyhow::Result<TestPackage> {
+    let root = TestPackage::new(name)?;
     fs::write(root.join("inference_metadata.yaml"), metadata)?;
     for (name, model) in models {
         fs::write(root.join(name), model)?;
