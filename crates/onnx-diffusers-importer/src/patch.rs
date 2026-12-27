@@ -1,6 +1,8 @@
 //! Fixed-grid patch transformers with external labels or caption states.
 use super::*;
 mod joint;
+mod view;
+pub use view::{CogView, CogViewModel};
 mod ltx;
 pub use joint::{JointClip, JointVideoModel};
 mod sana;
