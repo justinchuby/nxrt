@@ -209,6 +209,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     crate::omniasr_audio::REGISTRATION,
     crate::omniasr_audio::AUDIO_REGISTRATION,
     crate::parakeet_encoder::REGISTRATION,
+    crate::parakeet_encoder::ENCODER_REGISTRATION,
     crate::vision::cohere_compass::PARENT,
     crate::vision::cohere_compass::VISION,
     crate::vision::llava_onevision15::REGISTRATION,

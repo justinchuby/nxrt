@@ -1,5 +1,5 @@
 use super::{
-    attention::{AttentionConfig, bind_attention},
+    attention::{AttentionFields, bind_attention},
     *,
 };
 use nxrt_mobius::{
@@ -11,8 +11,16 @@ use nxrt_mobius::{
 };
 
 #[derive(Deserialize)]
-struct StackConfig {
-    encoder_config: Stack,
+struct NestedStack {
+    encoder_config: EncoderStack,
+}
+
+#[derive(Deserialize)]
+struct EncoderStack {
+    #[serde(flatten)]
+    attention: AttentionFields,
+    #[serde(flatten)]
+    stack: Stack,
 }
 
 #[derive(Deserialize)]
@@ -24,7 +32,7 @@ struct Stack {
     scale_input: Option<bool>,
 }
 
-/// Import original TDT mel features to final encoder rows and their Int32 mask.
+/// Import a standalone Parakeet encoder or the encoder of the original TDT parent.
 /// Inputs are Float32 processor-padded features and a Boolean right-padding mask.
 pub fn import_parakeet_encoder_checkpoint(
     directory: &Path,
@@ -36,15 +44,36 @@ pub fn import_parakeet_encoder_checkpoint(
         "Parakeet TDT encoder does not use a text context_limit"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let cfg = Parent::parse(&bytes)?;
-    let attention = serde_json::from_slice::<AttentionConfig>(&bytes)
-        .context("read original Parakeet TDT attention geometry")?
-        .encoder_config;
-    let stack = serde_json::from_slice::<StackConfig>(&bytes)
-        .context("read original Parakeet TDT Conformer geometry")?
-        .encoder_config;
+    let (config, EncoderStack { attention, stack }, namespace) =
+        match resolver::checkpoint_identity(&bytes)?.model_type.as_str() {
+            "parakeet_tdt" => (
+                Parent::parse(&bytes)?.encoder_config,
+                serde_json::from_slice::<NestedStack>(&bytes)
+                    .context("read original Parakeet TDT Conformer geometry")?
+                    .encoder_config,
+                "encoder.",
+            ),
+            "parakeet_encoder" => {
+                let config: Encoder = serde_json::from_slice(&bytes)
+                    .context("read standalone Parakeet encoder config")?;
+                ensure!(
+                    config
+                        .architectures
+                        .as_deref()
+                        .is_none_or(|a| a == ["ParakeetEncoder"]),
+                    "standalone Parakeet encoder must declare ParakeetEncoder; restore the original config"
+                );
+                config.require_float32(None)?;
+                let fields = serde_json::from_slice(&bytes)
+                    .context("read standalone Parakeet Conformer geometry")?;
+                (config, fields, "")
+            }
+            other => anyhow::bail!(
+                "Parakeet encoder cannot read model_type {other:?}; supply a parakeet_encoder or parakeet_tdt checkpoint"
+            ),
+        };
     let depth = attention.num_hidden_layers.get();
-    let hidden = cfg.encoder_config.hidden_size.get();
+    let hidden = config.hidden_size.get();
     let inner = stack.intermediate_size.get();
     let kernel = stack.conv_kernel_size.get();
     ensure!(
@@ -61,11 +90,11 @@ pub fn import_parakeet_encoder_checkpoint(
         .checked_mul(2)
         .context("Parakeet convolution GLU width overflowed")?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let stem = bind_stem(&cfg.encoder_config, &source)?;
+    let stem = bind_stem(&config, &source, namespace)?;
     let dtype = DataType::Float32;
     let mut blocks = Vec::with_capacity(depth);
     for i in 0..depth {
-        let prefix = format!("encoder.layers.{i}.");
+        let prefix = format!("{namespace}layers.{i}.");
         let mut roles =
             Roles::in_namespace(&source, &prefix, "norm_feed_forward1.weight", Some(dtype))?;
         let norm = |r: &mut Roles<'_>, p: &str| -> Result<_> {
@@ -118,7 +147,7 @@ pub fn import_parakeet_encoder_checkpoint(
             first_ffn: ffn(&mut roles, 1)?,
             attention: (
                 norm(&mut roles, "norm_self_att")?,
-                bind_attention(&attention, hidden, &source, i)?,
+                bind_attention(&attention, hidden, &source, namespace, i)?,
             ),
             convolution: (
                 norm(&mut roles, "norm_conv")?,

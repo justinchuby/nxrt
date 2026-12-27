@@ -1519,10 +1519,10 @@ subsampled states and a Boolean mask, before encoder input scaling.
 relative-attention branch. Pass already normalized `hidden_states`
 `[batch, frames, hidden]` and its Boolean valid-key mask. It returns
 `attention_output` before residual addition.
-`import_parakeet_encoder_checkpoint` composes the Float32 TDT subsampler,
-relative attention, and Macaron Conformer blocks. It accepts the same mel
-inputs as the subsampler and returns `last_hidden_state` plus the reduced
-Int32 `output_attention_mask`.
+`import_parakeet_encoder_checkpoint` accepts a standalone `ParakeetEncoder`
+or the encoder of the original TDT parent. It composes the Float32 subsampler,
+relative attention, and Macaron Conformer blocks, returning `last_hidden_state`
+and the reduced Int32 `output_attention_mask` from the same mel inputs.
 `import_parakeet_tdt_step_checkpoint` imports the separate predictor/joint
 graph. Feed one Float32 `encoder_frame` `[batch, 1, encoder_width]` and
 one Int64 `decoder_input_ids` token per lane. Initialize `past_prediction`

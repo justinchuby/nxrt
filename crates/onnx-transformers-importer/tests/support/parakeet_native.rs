@@ -345,6 +345,39 @@ fn parakeet_tdt_subsampler_masks_after_not_before_first_convolution() {
     let out = session(graph, weights, "none")
         .run(&[("input_features", &mel), ("attention_mask", &mask)])
         .unwrap();
+    let standalone = tempfile::tempdir().unwrap();
+    let mut encoder_cfg = cfg["encoder_config"].clone();
+    encoder_cfg["architectures"] = json!(["ParakeetEncoder"]);
+    encoder_cfg["dtype"] = json!("float32");
+    let bare_tensors = tensors
+        .iter()
+        .map(|tensor| SourceTensor {
+            name: tensor.name.strip_prefix("encoder.").unwrap().into(),
+            shape: tensor.shape.clone(),
+            dtype: tensor.dtype,
+            bytes: tensor.bytes.clone(),
+        })
+        .collect::<Vec<_>>();
+    write_checkpoint(standalone.path(), &encoder_cfg, &bare_tensors, true);
+    let (graph, weights) = import_parakeet_encoder_checkpoint(
+        standalone.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for tensor in &bare_tensors[..bare_tensors.len() - 1] {
+        let weight = weights.named_initializer(&tensor.name).unwrap();
+        assert_eq!(weights.bytes(weight.weight()).unwrap(), tensor.bytes);
+    }
+    let bare = session(graph, weights, "none")
+        .run(&[("input_features", &mel), ("attention_mask", &mask)])
+        .unwrap();
+    assert_eq!(bare.len(), out.len());
+    for (actual, expected) in bare.iter().zip(&out) {
+        assert_eq!(actual.shape, expected.shape);
+        assert_eq!(actual.dtype, expected.dtype);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
     let norm = |[a, b]: [f32; 2]| {
         let mean = (a + b) * 0.5;
         let [a, b] = [a - mean, b - mean];
