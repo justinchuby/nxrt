@@ -6,7 +6,7 @@ use crate::{
     models::diffusion::patch::video::project,
     nn::{LayerNorm, read_parameter},
 };
-pub use history::PackedHistory;
+pub use history::{FrameHistory, HistoryAttention, PackedHistory};
 
 pub struct RefinerBlock {
     pub norms: [LayerNorm; 2],
@@ -341,7 +341,8 @@ impl<const N: usize> JointVideo<N> {
                 &parts.iter().map(Input::from).collect::<Vec<_>>(),
                 &[("axis", Attribute::Int(1))],
             )?;
-            pack.attention(op, self, seq, text_len)?
+            pack.frames
+                .attention(op, self.grid, self.theta, seq, text_len)?
         } else {
             self.grid
                 .attention_at(op, F, self.theta, seq, |i| {

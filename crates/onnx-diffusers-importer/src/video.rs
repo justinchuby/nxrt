@@ -5,14 +5,23 @@ use nxrt_ir::DataType;
 use nxrt_loader::ExternalMappingAdmission;
 use nxrt_mobius::{
     builder::Limits as GraphLimits,
-    models::diffusion::{TimeEmbedding, TimeFeatures, patch::video::*},
+    models::diffusion::{
+        TimeEmbedding, TimeFeatures,
+        flow::video::{FrameHistory, HistoryAttention},
+        patch::video::*,
+    },
     nn::{Activation, LayerNorm, Mlp, RmsNorm},
 };
 use std::sync::Arc;
 
 /// Fixed latent extent in frames, height, width order before patching.
 #[derive(Clone, Copy)]
-pub enum VideoDenoiser {
+pub enum VideoDenoiser<'a> {
+    Helios {
+        extent: [usize; 3],
+        /// Current, short, medium and long history frame positions.
+        indices: [&'a [i64]; 4],
+    },
     AnyFlow {
         extent: [usize; 3],
     },
@@ -60,7 +69,14 @@ struct Config {
     eps: f32,
     image_dim: Option<usize>,
     added_kv_proj_dim: Option<usize>,
-    rope_max_seq_len: usize,
+    rope_max_seq_len: Option<usize>,
+    rope_dim: Option<[usize; 3]>,
+    rope_theta: Option<f64>,
+    guidance_cross_attn: Option<bool>,
+    zero_history_timestep: Option<bool>,
+    has_multi_term_memory_patch: Option<bool>,
+    is_amplify_history: Option<bool>,
+    history_scale_mode: Option<String>,
     rope_temporal_skip_len: Option<usize>,
     pos_embed_seq_len: Option<usize>,
     inject_sample_info: Option<bool>,
@@ -83,7 +99,7 @@ impl SourceProfile for Config {
         DataType::Float32
     }
 }
-impl VideoDenoiser {
+impl VideoDenoiser<'_> {
     /// Bind an external caption and either scalar or dual per-frame timesteps.
     pub fn import(
         self,
@@ -94,9 +110,11 @@ impl VideoDenoiser {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ComponentGraph> {
+        let helios = matches!(self, Self::Helios { .. });
         let dual = matches!(self, Self::AnyFlow { .. } | Self::AnyFlowFar { .. });
         let far = matches!(self, Self::AnyFlowFar { .. });
         let (name, extent) = match self {
+            Self::Helios { extent, .. } => ("HeliosTransformer3DModel", extent),
             Self::AnyFlow { extent } => ("AnyFlowTransformer3DModel", extent),
             Self::AnyFlowFar { extent, .. } => ("AnyFlowFARTransformer3DModel", extent),
             Self::ChronoEdit { extent } => ("ChronoEditTransformer3DModel", extent),
@@ -138,12 +156,41 @@ impl VideoDenoiser {
                 && c.freq_dim.is_multiple_of(2),
             "invalid video channel or conditioning dimensions"
         );
+        let max_seq = if helios {
+            let axes = c.rope_dim.context("missing history rotary dimensions")?;
+            ensure!(
+                c.patch_size == [1, 2, 2]
+                    && c.has_multi_term_memory_patch == Some(true)
+                    && c.image_dim.is_none()
+                    && c.rope_max_seq_len.is_none()
+                    && c.rope_theta.is_some_and(|x| x.is_finite() && x > 1.)
+                    && axes.iter().all(|&x| x > 0 && x.is_multiple_of(2))
+                    && axes.into_iter().try_fold(0usize, usize::checked_add)
+                        == Some(c.attention_head_dim)
+                    && matches!(c.history_scale_mode.as_deref(), Some("per_head" | "scalar")),
+                "invalid multi-resolution history settings"
+            );
+            262144
+        } else {
+            ensure!(
+                c.rope_dim.is_none()
+                    && c.rope_theta.is_none()
+                    && c.guidance_cross_attn.is_none()
+                    && c.zero_history_timestep.is_none()
+                    && c.has_multi_term_memory_patch.is_none()
+                    && c.is_amplify_history.is_none()
+                    && c.history_scale_mode.is_none(),
+                "unexpected history settings for {name}"
+            );
+            c.rope_max_seq_len
+                .context("missing maximum rotary length")?
+        };
         ensure!(
             batch > 0
-                && extent.into_iter().zip(c.patch_size).all(|(n, p)| p > 0
-                    && n > 0
-                    && n.is_multiple_of(p)
-                    && n / p <= c.rope_max_seq_len),
+                && extent
+                    .into_iter()
+                    .zip(c.patch_size)
+                    .all(|(n, p)| p > 0 && n > 0 && n.is_multiple_of(p) && n / p <= max_seq),
             "expected complete patches within the rotary grid"
         );
         let [t, h, w] = c.patch_size;
@@ -197,10 +244,7 @@ impl VideoDenoiser {
         let temporal_stride = if matches!(self, Self::ChronoEdit { .. }) {
             // ChronoEdit selects the endpoints of a prefix of the temporal RoPE
             // table only for two-frame edits. Longer clips use consecutive rows.
-            let skip = c
-                .rope_temporal_skip_len
-                .unwrap_or(8)
-                .min(c.rope_max_seq_len);
+            let skip = c.rope_temporal_skip_len.unwrap_or(8).min(max_seq);
             ensure!(
                 skip > 0 && (c.attention_head_dim / 3).is_multiple_of(2),
                 "invalid ChronoEdit temporal span or rotary axis width"
@@ -235,7 +279,8 @@ impl VideoDenoiser {
             ),
         }
         let frame_group = match self {
-            Self::AnyFlow { .. }
+            Self::Helios { .. }
+            | Self::AnyFlow { .. }
             | Self::AnyFlowFar { .. }
             | Self::Wan { .. }
             | Self::WanVace { .. }
@@ -428,10 +473,55 @@ impl VideoDenoiser {
                 Activation::GeluTanh,
             )?,
             blocks,
-            table: b.parameter("scale_shift_table".into(), &[1, 2, d])?,
+            table: b.parameter(
+                if helios {
+                    "norm_out.scale_shift_table"
+                } else {
+                    "scale_shift_table"
+                }
+                .into(),
+                &[1, 2, d],
+            )?,
             output: linear("proj_out", d, width)?,
         };
-        let graph = if dual {
+        let graph = if let Self::Helios { indices, .. } = self {
+            let key_scales = if c
+                .is_amplify_history
+                .context("missing history amplification setting")?
+            {
+                let n = if c.history_scale_mode.as_deref() == Some("scalar") {
+                    1
+                } else {
+                    c.num_attention_heads
+                };
+                Some(
+                    (0..c.num_layers)
+                        .map(|i| b.parameter(format!("blocks.{i}.attn1.history_key_scale"), &[n]))
+                        .collect::<Result<_>>()?,
+                )
+            } else {
+                None
+            };
+            HistoryAttention {
+                frames: b.frame_history(
+                    indices,
+                    extent[0],
+                    ["patch_short", "patch_mid", "patch_long"],
+                    c.in_channels,
+                    d,
+                )?,
+                axes: c.rope_dim.context("missing rotary dimensions")?,
+                theta: c.rope_theta.context("missing rotary base")?,
+                current_only_cross: c
+                    .guidance_cross_attn
+                    .context("missing cross attention mode")?,
+                zero_history_time: c
+                    .zero_history_timestep
+                    .context("missing history time setting")?,
+                key_scales,
+            }
+            .build(&model, budget)?
+        } else if dual {
             let history = if let Self::AnyFlowFar { last_only, .. } = self {
                 let chunks = c.chunk_partition.clone().context("missing chunks")?;
                 let full_limit = c.full_chunk_limit.context("missing full chunk limit")?;
@@ -466,5 +556,37 @@ impl VideoDenoiser {
             model.build(budget)?
         };
         b.finish(graph, inspected, admission)
+    }
+}
+
+impl<C: SourceProfile> Bindings<'_, C> {
+    pub(crate) fn frame_history(
+        &self,
+        indices: [&[i64]; 4],
+        frames: usize,
+        names: [&str; 3],
+        channels: usize,
+        d: usize,
+    ) -> Result<FrameHistory> {
+        ensure!(
+            indices[0].len() == frames
+                && indices.iter().all(|ids| (1..=262144).contains(&ids.len())
+                    && ids.iter().all(|i| i.unsigned_abs() <= 1 << 24)),
+            "invalid packed frame indices"
+        );
+        let kernel = |name: &str, s| -> Result<_> {
+            Ok([
+                self.parameter(format!("{name}.weight"), &[d, channels, s, 2 * s, 2 * s])?,
+                self.parameter(format!("{name}.bias"), &[d])?,
+            ])
+        };
+        Ok(FrameHistory {
+            indices: indices.map(|x| x.to_vec()),
+            kernels: [
+                kernel(names[0], 1)?,
+                kernel(names[1], 2)?,
+                kernel(names[2], 4)?,
+            ],
+        })
     }
 }

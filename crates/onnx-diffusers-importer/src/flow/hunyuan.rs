@@ -274,10 +274,6 @@ fn bind<const N: usize>(
         ensure!(
             patch == [1, 2, 2]
                 && valid(image_tokens)
-                && indices[0].len() == extent[0]
-                && indices
-                    .iter()
-                    .all(|ids| valid(ids.len()) && ids.iter().all(|i| i.unsigned_abs() <= 1 << 24))
                 && c.has_image_proj == Some(true)
                 && c.has_clean_x_embedder == Some(true)
                 && c.image_condition_type.is_none(),
@@ -287,24 +283,24 @@ fn bind<const N: usize>(
             .image_proj_dim
             .filter(|&i| valid(i))
             .context("missing image projection width")?;
-        let kernel = |suffix: &str, s| -> Result<_> {
-            let name = format!("clean_x_embedder.proj{suffix}");
-            Ok([
-                b.parameter(
-                    format!("{name}.weight"),
-                    &[d, c.in_channels, s, 2 * s, 2 * s],
-                )?,
-                b.parameter(format!("{name}.bias"), &[d])?,
-            ])
-        };
         Some(PackedHistory {
             image_tokens,
-            indices: indices.map(|x| x.to_vec()),
+
             image: [
                 linear("image_projection.up", i, 3 * d)?,
                 linear("image_projection.down", 3 * d, d)?,
             ],
-            kernels: [kernel("", 1)?, kernel("_2x", 2)?, kernel("_4x", 4)?],
+            frames: b.frame_history(
+                indices,
+                extent[0],
+                [
+                    "clean_x_embedder.proj",
+                    "clean_x_embedder.proj_2x",
+                    "clean_x_embedder.proj_4x",
+                ],
+                c.in_channels,
+                d,
+            )?,
         })
     } else {
         None

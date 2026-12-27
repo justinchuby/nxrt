@@ -760,3 +760,23 @@ per batch row. Set the optional ByT5 token count and supply unpadded
 projection. MeanFlow uses `timestep_r` and averages the two time
 embeddings before adding optional `guidance`. The same RMS QK and 4×
 feed-forward constraints apply as for HunyuanVideo.
+
+### Helios
+
+Use `VideoDenoiser::Helios { extent, indices }` and `into_transformer()`
+with a multi-term memory checkpoint and 1×2×2 patches. The four fixed
+frame index lists correspond to the current clip and the short, medium
+and long histories. All lists must be nonempty and shared across batch
+rows. The first list must span `extent[0]` frames.
+
+Supply FP32 `sample`, `latents_history_short`, `latents_history_mid`
+and `latents_history_long` in [batch, channels, frames, height, width]
+order, using each list's frame count and the same spatial extent.
+Also supply `timestep` per batch row and `encoder_hidden_states` in
+[batch, tokens, features] order. Read `noise_pred` for the current clip.
+
+The graph honors zero or shared history time, current-only or full
+cross-attention and optional scalar or per-head history key gains. It
+replicates partial patch edges and pools rotary phases as in Framepack.
+The last block projects queries only for current frames while retaining
+all history keys and values. The caller manages history between calls.
