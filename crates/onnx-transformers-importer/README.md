@@ -1523,6 +1523,10 @@ relative-attention branch. Pass already normalized `hidden_states`
 or the encoder of the original TDT parent. It composes the Float32 subsampler,
 relative attention, and Macaron Conformer blocks, returning `last_hidden_state`
 and the reduced Int32 `output_attention_mask` from the same mel inputs.
+`import_parakeet_ctc_checkpoint` imports a Float32 `ParakeetForCTC` parent
+with its original pointwise convolutional head. It returns frame `logits`
+and the reduced mask, and reports the CTC blank ID from `pad_token_id`.
+The BF16 `nvidia/parakeet-ctc-0.6b` release is not admitted by this route.
 `import_parakeet_tdt_step_checkpoint` imports the separate predictor/joint
 graph. Feed one Float32 `encoder_frame` `[batch, 1, encoder_width]` and
 one Int64 `decoder_input_ids` token per lane. Initialize `past_prediction`
