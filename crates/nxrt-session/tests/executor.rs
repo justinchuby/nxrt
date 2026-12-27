@@ -3271,10 +3271,11 @@ fn single_graph_fast_replay_obeys_pending_failed_and_ready_specializations() {
     assert_eq!(scoped_count(&finalizations, executor), 4);
     assert_eq!(scoped_count(&terminal_outcomes, executor), 2);
     assert_eq!(scoped_count(&executions, executor), 2);
-    assert!(
+    assert_eq!(
         session
             .replay_device_graph(&mut bindings)
-            .expect("ready authority permits the installed fast replay")
+            .expect("ready authority permits the installed fast replay"),
+        nxrt_session::DeviceGraphReplayResult::Replayed
     );
     assert_eq!(fast_replays.load(Ordering::SeqCst), 1);
 
@@ -3368,7 +3369,10 @@ fn binding_preparation_cache_misses_revoke_fast_replay_until_terminal() {
                 } if actual_executor == executor.get()
                     && readiness_epoch == expected_epoch as u64
             )),
-            4 => assert!(result.expect("ready prepared specialization permits replay")),
+            4 => assert_eq!(
+                result.expect("ready prepared specialization permits replay"),
+                nxrt_session::DeviceGraphReplayResult::Replayed
+            ),
             _ => unreachable!(),
         }
         assert_eq!(scoped_count(&finalizations, executor), expected_attempt);

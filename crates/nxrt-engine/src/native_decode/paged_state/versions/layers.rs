@@ -78,6 +78,8 @@ impl PagedLayers {
     /// Run a bounded chunk under a single reservation and private fork.
     /// The caller computes the next owned carry and an inspectable output
     /// per token. No external effects or mutation of earlier carries.
+    /// Cancellation revokes publication. An admitted forward may finish
+    /// against its private candidate before the next token boundary.
     pub fn stage<C, I, R>(
         &self,
         ticket: WriteTicket<PagedBundle<C>>,
@@ -173,11 +175,12 @@ impl PagedLayers {
             token,
             steps: &self.steps,
             bytes_read,
-            active: &|| ticket.ensure_active(),
             failed: false,
         };
         let result = advance(&mut step, previous, input)
             .with_context(|| format!("advance paged stack at position {position}"))?;
+        // Check the whole forward once, including during sparse replay.
+        // A cancelled attempt must never seal even a fully written row.
         ticket.ensure_active()?;
         ensure!(
             !step.failed,
@@ -195,7 +198,6 @@ pub struct PagedLayerStep<'a> {
     token: TokenAppend<'a>,
     steps: &'a [PagedKvStep],
     bytes_read: &'a Cell<usize>,
-    active: &'a dyn Fn() -> Result<(), StateConflict>,
     failed: bool,
 }
 
@@ -211,7 +213,6 @@ impl PagedLayerStep<'_> {
             "previous layer failed, retry the entire paged step"
         );
         self.failed = true;
-        (self.active)()?;
         ensure!(
             layer == self.token.written(),
             "got KV layer {layer}, dispatch layer {} next in store order",
@@ -237,7 +238,6 @@ impl PagedLayerStep<'_> {
         let result = step
             .dispatch_layer(&rows, &mut self.token, self.bytes_read)
             .with_context(|| format!("execute KV layer {layer}"))?;
-        (self.active)()?;
         self.failed = false;
         Ok(result)
     }
