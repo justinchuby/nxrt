@@ -797,21 +797,39 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                             detected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
                             [7, 2]
                         );
-                        let detected = &detected[0].1;
-                        assert_eq!(detected.mask_logits.shape, [1, 2, 8, 8]);
                         let pixels = policy.association_pixels([8, 8]).unwrap();
-                        let detector_masks = detected.mask_logits.to_vec_f32();
-                        let detections = filter
-                            .select_for_prompt(
-                                7,
-                                &detected.class_logits.to_vec_f32(),
-                                detected.presence_logits.to_vec_f32()[0],
-                                &detector_masks,
-                                pixels,
-                            )
-                            .unwrap();
-                        assert_eq!(detections.len(), 1);
-                        assert_eq!(detections[0].query, 0);
+                        let detector_rows = detected
+                            .iter()
+                            .map(|(id, output)| {
+                                assert_eq!(output.mask_logits.shape, [1, 2, 8, 8]);
+                                (
+                                    *id,
+                                    output.class_logits.to_vec_f32(),
+                                    output.presence_logits.to_vec_f32()[0],
+                                    output.mask_logits.to_vec_f32(),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        let inputs = detector_rows
+                            .iter()
+                            .map(|(id, class, presence, masks)| {
+                                onnx_transformers_importer::Sam3VideoPromptDetections {
+                                    prompt_id: *id,
+                                    class_logits: class,
+                                    presence_logit: *presence,
+                                    mask_logits: masks,
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        let detections = filter.select_prompts(&inputs, pixels)?;
+                        assert_eq!(
+                            detections
+                                .iter()
+                                .map(|row| (row.detection.prompt_id, row.query))
+                                .collect::<Vec<_>>(),
+                            [(7, 0), (2, 0)]
+                        );
+                        // This trajectory admits the second prompt on a later frame.
                         let detections = std::slice::from_ref(&detections[0].detection);
                         assert!(predictions.is_empty());
                         assert_eq!(prior.slots.object_history(0).len(), 0);

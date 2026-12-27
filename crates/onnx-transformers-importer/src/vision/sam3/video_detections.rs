@@ -2,7 +2,7 @@ use super::{pyramid::check_config, video_association::Sam3VideoAssociationDetect
 use crate::{ImportOptions, resolver::checkpoint_identity, vision::vision_config};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::{num::NonZeroUsize, path::Path};
+use std::{collections::BTreeSet, num::NonZeroUsize, path::Path};
 
 #[derive(Deserialize)]
 struct Config {
@@ -27,6 +27,15 @@ pub struct Sam3VideoSelectedMask<'a> {
     /// Original detector query, also indexing the matching box.
     pub query: usize,
     pub detection: Sam3VideoAssociationDetection<'a>,
+}
+
+/// One prompt's detector logits on the common detector raster.
+#[derive(Clone, Copy)]
+pub struct Sam3VideoPromptDetections<'a> {
+    pub prompt_id: usize,
+    pub class_logits: &'a [f32],
+    pub presence_logit: f32,
+    pub mask_logits: &'a [f32],
 }
 
 /// Read the score and mask overlap thresholds from a SAM3 Video checkpoint.
@@ -67,6 +76,32 @@ pub(super) fn read_video_policy<T: serde::de::DeserializeOwned>(
 }
 
 impl Sam3VideoDetectionFilter {
+    /// Merge a frame's accepted queries in prompt request order, then detector
+    /// query order. Suppression never crosses prompt boundaries.
+    pub fn select_prompts<'a>(
+        &self,
+        prompts: &[Sam3VideoPromptDetections<'a>],
+        pixels: NonZeroUsize,
+    ) -> Result<Vec<Sam3VideoSelectedMask<'a>>> {
+        let mut ids = BTreeSet::new();
+        let mut selected = Vec::new();
+        for prompt in prompts {
+            ensure!(
+                ids.insert(prompt.prompt_id),
+                "duplicate SAM3 Video detector prompt {}; supply one result per prompt for this frame",
+                prompt.prompt_id
+            );
+            selected.extend(self.select_for_prompt(
+                prompt.prompt_id,
+                prompt.class_logits,
+                prompt.presence_logit,
+                prompt.mask_logits,
+                pixels,
+            )?);
+        }
+        Ok(selected)
+    }
+
     /// Select one prompt's detector outputs for frame association. Keep the
     /// detector raster for NMS. If the tracker uses a different association
     /// raster, align the accepted masks afterwards, without changing their order.
@@ -169,6 +204,44 @@ pub(super) fn mask_overlap(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sam3_video_prompt_batches_preserve_provenance_and_suppress_only_within_each_prompt() {
+        let filter = Sam3VideoDetectionFilter {
+            score_threshold: 0.5,
+            nms_threshold: 0.5,
+        };
+        let mask = [1.; 8];
+        let input = |prompt_id, logits| Sam3VideoPromptDetections {
+            prompt_id,
+            class_logits: logits,
+            presence_logit: 8.,
+            mask_logits: &mask,
+        };
+        let pixels = NonZeroUsize::new(4).unwrap();
+        let first = input(12, &[1., 2.]);
+        let second = input(4, &[2., 1.]);
+        let selected = filter.select_prompts(&[first, second], pixels).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|query| (query.detection.prompt_id, query.query))
+                .collect::<Vec<_>>(),
+            [(12, 1), (4, 0)]
+        );
+        assert!(std::ptr::eq(selected[0].detection.mask_logits, &mask[4..]));
+        assert!(std::ptr::eq(selected[1].detection.mask_logits, &mask[..4]));
+        let duplicate = filter
+            .select_prompts(&[first, first], pixels)
+            .err()
+            .unwrap();
+        assert!(
+            duplicate
+                .to_string()
+                .contains("duplicate SAM3 Video detector prompt 12")
+        );
+        assert!(filter.select_prompts(&[], pixels).unwrap().is_empty());
+    }
 
     #[test]
     fn sam3_video_filter_suppresses_by_mask_overlap_but_returns_query_order() {

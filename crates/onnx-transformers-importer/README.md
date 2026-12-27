@@ -894,8 +894,10 @@ For each frame and prompt, `import_sam3_video_detection_filter` combines
 class and presence probabilities, applies the checkpoint's strict score
 threshold, and suppresses overlapping positive-logit masks when enabled.
 `select_for_prompt` preserves accepted query indices for box lookup and
-returns prompt-tagged, borrowed mask rows for association. Apply suppression
-on the detector raster. For the published Video profile, validate both the
+returns prompt-tagged, borrowed mask rows for association. `select_prompts`
+applies suppression independently on each prompt's detector raster and merges
+the rows in request and query order without copying the masks. For the
+published Video profile, validate both the
 detector and selected low-resolution tracker masks with the planner's
 `association_pixels`. Pass that common height-width shape to `plan`;
 memory preparation reuses the validated geometry. Do not substitute
