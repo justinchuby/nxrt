@@ -1,6 +1,9 @@
 //! Transfer an explicitly declared live prefix into a larger Host tensor.
 //! Only the caller knows which rows are live and which padding is disposable.
-use super::{FeedbackSession, Program, Result, StagedFeedback, Tensor, TensorState, rejected};
+use super::{
+    FeedbackSession, Feeds, HostTensorRef, Program, Result, StagedFeedback, Tensor, TensorState,
+    rejected,
+};
 use crate::HostTensorAllocator;
 use std::sync::Arc;
 
@@ -299,6 +302,24 @@ impl FeedbackGrowth<'_> {
     pub fn stage(
         self,
         inputs: &[(&str, &Tensor)],
+        destination_byte_limit: usize,
+    ) -> Result<StagedFeedback> {
+        self.stage_inputs(Feeds::Tensors(inputs), destination_byte_limit)
+    }
+
+    /// Borrow a fresh Host input for the first call at the new capacity.
+    /// Return an owned candidate for the original writer to publish or drop.
+    pub fn stage_scoped_host_inputs(
+        self,
+        inputs: &[(&str, HostTensorRef<'_>)],
+        destination_byte_limit: usize,
+    ) -> Result<StagedFeedback> {
+        self.stage_inputs(Feeds::Scoped(inputs), destination_byte_limit)
+    }
+
+    fn stage_inputs(
+        self,
+        inputs: Feeds<'_>,
         destination_byte_limit: usize,
     ) -> Result<StagedFeedback> {
         let required = self

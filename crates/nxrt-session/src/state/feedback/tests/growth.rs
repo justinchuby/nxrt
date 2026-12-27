@@ -201,11 +201,14 @@ fn grow_stereo_recording_with_the_first_step_or_keep_the_original_bundle() {
     let next = reserve(&head);
     assert_eq!(ticket.publish(staged.state), Err(StateConflict::Cancelled));
     assert_eq!(head.version().unwrap(), *old.version());
-    let staged = large
-        .plan_growth(next.base().get(), &changes)
-        .unwrap()
-        .stage(&inputs, 80)
-        .unwrap();
+    let staged = {
+        let borrowed = frame(3);
+        large
+            .plan_growth(next.base().get(), &changes)
+            .unwrap()
+            .stage_scoped_host_inputs(&[("frame", borrowed.borrow_host().unwrap())], 80)
+            .unwrap()
+    };
     let committed = next.publish_pinned(staged.state).unwrap();
     assert_eq!(committed.version().epoch(), old.version().epoch() + 1);
     let expected = large.run(reserve(&reference), &inputs).unwrap();

@@ -4,6 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Import nonempty KV against the intersection of all graph consumers. Return independent Host copies only on explicit export.
+- Keep borrowed Host feedback inputs scoped to synchronous execution. Return owned candidates before publication.
 - Support caller-owned private slot frames. Check all graph successors before replacing any slot and leave workflow publication to the caller.
 - Recover exact invocation boundaries under one writer. Use prefix forks only across proven direct appends with an explicit store guarantee. Pin displaced values across imports and never infer recoverability from tensor shape.
 - Intersect shared input constraints and verify owner identity before initialization. Enforce each graph's read preconditions at invocation.
