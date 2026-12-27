@@ -279,6 +279,12 @@ fn ragged_start_windows_share_one_padding_limit_per_lane() -> anyhow::Result<()>
             false,
         )?;
         assert_eq!(reader.runs_per_batch(), 1);
+        let nodes = reader.graph().nodes();
+        assert!(nodes.values().all(|n| n.op_type != "Expand"));
+        if let Some(ty) = dtype {
+            let combine = if ty == DataType::Bool { "And" } else { "Where" };
+            assert_eq!(nodes.values().filter(|n| n.op_type == combine).count(), 1);
+        }
         let rows = [("q", &[0.; 12][..])];
         let feeds = KvRowInputs {
             rows: &rows,
@@ -311,6 +317,20 @@ fn ragged_start_windows_share_one_padding_limit_per_lane() -> anyhow::Result<()>
                 .host_upload_bytes;
             assert_eq!(uploaded, 8 * (run as u64 + 1));
         }
+        // A reused binding must still apply the gate lane by lane, even
+        // when both readers reuse the same padded operand.
+        let hidden = match dtype {
+            None => continue,
+            Some(DataType::Bool) => KvRowMask::Boolean([1; 4], &[0]),
+            _ => KvRowMask::Additive([1; 4], &[f32::NEG_INFINITY]),
+        };
+        let closed = KvRowInputs {
+            rows: &rows,
+            masks: &[("gate", hidden)],
+        };
+        let (result, _) = reader.read(&[(short.get(), feeds), (long.get(), closed)])?;
+        assert_eq!(result.contexts[0], [both([1.; 3]), both([1., 0., 0.])]);
+        assert_eq!(result.contexts[1], [both([0.; 3]), both([0.; 3])]);
     }
     Ok(())
 }
