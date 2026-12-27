@@ -668,6 +668,15 @@ prevents the direct claim. Each input may have its own capacity, length and quer
 geometry. Region-local version numbers apply only inside that region.
 Use source IDs to wire the results and the full plan for recovery rights.
 
+Match row counts within each observed version. For example, a graph can
+[read one row from a parent and two from its successor](../../crates/nxrt-engine/tests/state_kv_pages/invoke/borrow.rs).
+Sibling appends can also use different widths. Each causal window aligns
+to its own history. Only regions with multiple rows require chunk support
+from both the selected EP and their store. If a dynamic width exceeds
+either capability, fall back for the whole call before writing any pages.
+[Publishing an interior prefix](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs)
+still requires a common cut across participating writes.
+
 The [two-history example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/multiple.rs)
 checks that a bad mask prevents both appends. With one available page,
 the second append fails and the first private page is released. With
@@ -2640,10 +2649,11 @@ indices ─► Gather ─► RMSNormalization ─► Q/K/V ─► KVAppend + KVA
               └──► logits projection ◄── feed-forward + residual
 ```
 
-Use the bound KV plan to check that every write and query has batch
-one and the same positive length. A single write with two queries needs the wider path,
-as does a two-row write with one query. Neither the rank of an index input
-nor an unrelated scalar output selector decides the dispatch.
+For direct execution the bound KV plan requires batch one and a common
+positive row count for the write and all queries of each version. A
+two-row append followed by a single-row query of that successor needs
+the wider path. Other versions can have different counts. Index rank
+and unrelated scalar output selectors do not affect this decision.
 
 The [Native CPU fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)
 reloads three blocks with a tied table, normalization, gated feed-forward
@@ -2689,8 +2699,8 @@ from the same state after a failed lookup.
 
 #### Paged execution with tensor producers
 
-For uniform rows, a graph can keep its projections and avoid exporting
-the history. The [IR partition](../../crates/nxrt-ir/src/state/rows/wiring.rs)
+When each version has a compatible row count, a graph can run its
+projections without exporting the history. The [IR partition](../../crates/nxrt-ir/src/state/rows/wiring.rs)
 accounts for each source node and each visible output before placement.
 
 ```text
