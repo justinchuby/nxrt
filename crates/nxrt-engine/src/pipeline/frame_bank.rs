@@ -12,7 +12,7 @@ pub use external_masks::{
     InitializedExternalMaskBatch,
 };
 mod memory;
-pub use memory::{EncodedFrameMemory, FrameMemoryEncoder};
+pub use memory::{EncodedFrameMemory, FrameMemoryEncoder, PlannedFrameMemory};
 mod propagation;
 pub use propagation::{FrameHistory, FramePropagation, FramePropagationInput, PropagatedFrame};
 
@@ -445,5 +445,50 @@ mod tests {
             .unwrap();
         assert_eq!(rows.positions.to_vec_f32(), [19., 6.]);
         assert_eq!(rows.pointers.to_vec_f32(), [3., 13.]);
+
+        let prior = mixed.version;
+        let planned = |slot, raw_vision_features| PlannedFrameMemory {
+            slot,
+            raw_vision_features,
+            mask_logits: &planned_logits,
+            object_score_logits: &planned_score,
+            pointer: &pointer,
+        };
+        let error = initializer
+            .commit_planned_batch(
+                &mut bank,
+                &prior,
+                &mut propagation_encoder,
+                &[planned(0, &raw_rows), planned(1, &invalid)],
+                &[],
+                5,
+            )
+            .err()
+            .expect("second propagated encoding must discard the first entry");
+        assert!(format!("{error:#}").contains("encode propagated memory at frame-bank slot 1"));
+        assert_eq!(bank.pin().unwrap().version(), prior.version());
+        let updated = initializer
+            .commit_planned_batch(
+                &mut bank,
+                &prior,
+                &mut propagation_encoder,
+                &[planned(0, &raw_rows)],
+                &[frame(1, &a, &raw_rows)],
+                6,
+            )
+            .unwrap();
+        assert_eq!(
+            updated.version.version().epoch(),
+            prior.version().epoch() + 1
+        );
+        assert_eq!(*updated.version.get().metadata(), 6);
+        let current = bank
+            .read(&updated.version, &[0, 1], &[0, 0], &[0, 1])
+            .unwrap();
+        assert_eq!(current.positions.to_vec_f32(), [6., 16.]);
+        assert_eq!(current.pointers.to_vec_f32(), [13., 2.]);
+        let old = bank.read(&prior, &[0, 1], &[0, 0], &[0, 1]).unwrap();
+        assert_eq!(old.positions.to_vec_f32(), [19., 6.]);
+        assert_eq!(old.pointers.to_vec_f32(), [3., 13.]);
     }
 }

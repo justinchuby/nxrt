@@ -1,6 +1,6 @@
 use super::{
     EncodedFrameMemory, FrameBankEntry, FrameBankRuntime, FrameBankSnapshot, FrameMemoryEncoder,
-    clone_output, output_indices,
+    PlannedFrameMemory, clone_output, output_indices,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_session::{InferenceSession, Tensor, state::VersionPin};
@@ -72,17 +72,53 @@ impl ExternalMaskFrameInitializer {
         frames: &[ExternalMaskFrame<'_>],
         metadata: M,
     ) -> Result<InitializedExternalMaskBatch<M>> {
-        let mut slots = HashSet::new();
-        for slot in propagated
+        validate_distinct_slots(propagated.iter().map(|entry| entry.slot), frames)?;
+        self.commit_distinct_batch(bank, prior, propagated, frames, metadata)
+    }
+
+    /// Encode policy-final propagated masks and initialize new external masks
+    /// before publishing either set of entries. The propagated encoder is
+    /// separate because its mask transform can differ from initialization.
+    pub fn commit_planned_batch<M>(
+        &mut self,
+        bank: &mut FrameBankRuntime<M>,
+        prior: &VersionPin<FrameBankSnapshot<M>>,
+        encoder: &mut FrameMemoryEncoder,
+        propagated: &[PlannedFrameMemory<'_>],
+        frames: &[ExternalMaskFrame<'_>],
+        metadata: M,
+    ) -> Result<InitializedExternalMaskBatch<M>> {
+        validate_distinct_slots(propagated.iter().map(|frame| frame.slot), frames)?;
+        let encoded = propagated
             .iter()
-            .map(|entry| entry.slot)
-            .chain(frames.iter().map(|frame| frame.slot))
-        {
-            ensure!(
-                slots.insert(slot),
-                "duplicate frame-bank slot {slot}; assign each propagated or initialized entry its own slot",
-            );
-        }
+            .map(|frame| {
+                encoder
+                    .encode(
+                        frame.raw_vision_features,
+                        frame.mask_logits,
+                        frame.object_score_logits,
+                    )
+                    .with_context(|| {
+                        format!("encode propagated memory at frame-bank slot {}", frame.slot)
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let entries = encoded
+            .iter()
+            .zip(propagated)
+            .map(|(memory, frame)| memory.entry(frame.slot, frame.pointer))
+            .collect::<Vec<_>>();
+        self.commit_distinct_batch(bank, prior, &entries, frames, metadata)
+    }
+
+    fn commit_distinct_batch<M>(
+        &mut self,
+        bank: &mut FrameBankRuntime<M>,
+        prior: &VersionPin<FrameBankSnapshot<M>>,
+        propagated: &[FrameBankEntry<'_>],
+        frames: &[ExternalMaskFrame<'_>],
+        metadata: M,
+    ) -> Result<InitializedExternalMaskBatch<M>> {
         let mut predictions = Vec::with_capacity(frames.len());
         let mut fields = Vec::with_capacity(frames.len());
         for frame in frames {
@@ -92,6 +128,7 @@ impl ExternalMaskFrameInitializer {
             predictions.push(prediction);
             fields.push(memory);
         }
+
         let initialized = predictions
             .iter()
             .zip(&fields)
@@ -140,4 +177,18 @@ impl ExternalMaskFrameInitializer {
             .context("encode the external prediction with the raw frame features")?;
         Ok((prediction, memory))
     }
+}
+
+fn validate_distinct_slots(
+    propagated: impl Iterator<Item = usize>,
+    frames: &[ExternalMaskFrame<'_>],
+) -> Result<()> {
+    let mut slots = HashSet::new();
+    for slot in propagated.chain(frames.iter().map(|frame| frame.slot)) {
+        ensure!(
+            slots.insert(slot),
+            "duplicate frame-bank slot {slot}; assign each propagated or initialized entry its own slot",
+        );
+    }
+    Ok(())
 }
