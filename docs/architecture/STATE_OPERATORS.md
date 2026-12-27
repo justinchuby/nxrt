@@ -5688,8 +5688,12 @@ invalidates the whole projection. Retrying then refreshes all slots even
 if an address or page number was recycled.
 
 Optional recording follows one successful eager read. A pre-submit decline
-allows eager execution. A replay that retires its graph already produced
-the current context. A failed execution or download discards every private
+allows eager execution. On replay, only `DeviceGraphReplayResult::NotExecuted`
+permits an eager invocation. The old output bindings are stale in that case.
+`Replayed` and `ExecutedAndRetired` both produced the current context.
+The latter requires a fresh warmup on the next call. Never retry a replay
+error automatically, since a device may already have executed part of
+the graph. A failed execution or download discards every private
 fork and requires rebuilding the reader. The caller retains the original
 committed versions. Inspect `binding_transfers()`, `capture_decline()` and
 `captured_segments()` separately. A provider may still gather dense KV
