@@ -738,6 +738,18 @@ mod tests {
     }
 
     #[test]
+    fn fixed_bank_can_skip_an_oversized_score_row_set_only_with_subgroups() {
+        // One query per head, 2 * 8192 * 196608 logical scores and no
+        // lengths input. Each actual tensor fits the backend independently.
+        for subgroup in [false, true] {
+            let mut g = with_depth(1, 8192, 65536, 4);
+            Fuse { subgroup }.run(&mut g, &PassContext::new()).unwrap();
+            g.validate().unwrap();
+            assert_eq!(g.num_nodes() == 1, subgroup);
+        }
+    }
+
+    #[test]
     fn multi_row_without_lengths_remains_eligible_for_tiling() {
         let mut g = with_rows(4);
         let before = g.num_nodes();
