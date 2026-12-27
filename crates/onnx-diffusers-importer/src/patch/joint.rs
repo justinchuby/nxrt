@@ -1,5 +1,6 @@
 //! Joint video and caption transformer profiles.
 use super::*;
+mod face;
 use nxrt_mobius::{
     models::diffusion::{TimeFeatures, flow::HeadNorm, patch::joint::*},
     nn::LayerNorm,
@@ -8,6 +9,7 @@ use nxrt_mobius::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum JointVideoModel {
     CogVideoX,
+    ConsisId { vision_tokens: usize },
     EasyAnimate,
 }
 pub struct JointClip {
@@ -87,10 +89,10 @@ impl JointClip {
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ComponentGraph> {
         let easy = self.model == JointVideoModel::EasyAnimate;
-        let class = if easy {
-            "EasyAnimateTransformer3DModel"
-        } else {
-            "CogVideoXTransformer3DModel"
+        let class = match self.model {
+            JointVideoModel::CogVideoX => "CogVideoXTransformer3DModel",
+            JointVideoModel::EasyAnimate => "EasyAnimateTransformer3DModel",
+            JointVideoModel::ConsisId { .. } => "ConsisIDTransformer3DModel",
         };
         let source = Component::read(dir.into(), Role::Denoiser, class.into(), config)?;
         let mut c: Config =
@@ -126,6 +128,7 @@ impl JointClip {
             "unsupported joint video layout or normalization"
         );
         let extra = serde_json::Value::Object(std::mem::take(&mut c.extra));
+        let mut face = None;
         let (temporal, offset, bias, dual, after, positions) = if easy {
             let e: Easy = serde_json::from_value(extra)?;
             ensure!(
@@ -146,7 +149,20 @@ impl JointClip {
                 },
             )
         } else {
-            let v: Cog = serde_json::from_value(extra)?;
+            let v: Cog = if let JointVideoModel::ConsisId { vision_tokens } = self.model {
+                let mut f: face::Config = serde_json::from_value(extra)?;
+                let v: Cog = serde_json::from_value(serde_json::Value::Object(std::mem::take(
+                    &mut f.video,
+                )))?;
+                ensure!(
+                    v.patch_size_t.is_none() && v.ofs_embed_dim.is_none(),
+                    "ConsisID requires spatial patches without offsets"
+                );
+                face = Some((f, vision_tokens));
+                v
+            } else {
+                serde_json::from_value(extra)?
+            };
             ensure!(
                 v.sample_frames > 0
                     && v.temporal_compression_ratio > 0
@@ -262,6 +278,9 @@ impl JointClip {
             .collect::<Result<_>>()?;
         let prefix = if easy { "" } else { "patch_embed." };
         let graph = JointVideo {
+            identity: face
+                .map(|(f, n)| f.bind(&b, d, n, &norm).map(Box::new))
+                .transpose()?,
             batch: self.batch,
             frames: self.frames,
             extent,

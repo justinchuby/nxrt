@@ -2,6 +2,44 @@ use super::{
     refiners::{TensorWriter, linear},
     *,
 };
+fn norm(t: &mut TensorWriter<'_>, n: &str, d: usize) {
+    t(&format!("{n}.weight"), &[d]);
+    t(&format!("{n}.bias"), &[d]);
+}
+
+fn face_weights(t: &mut TensorWriter<'_>) {
+    let root = "local_facial_extractor";
+    t(&format!("{root}.latents"), &[1, 3, 8]);
+    t(&format!("{root}.proj_out"), &[8, 21]);
+    for (name, input, out) in [
+        ("id_embedding_mapping", 6, 16),
+        ("mapping_0", 8, 8),
+        ("mapping_1", 8, 8),
+    ] {
+        let n = format!("{root}.{name}");
+        linear(t, &format!("{n}.0"), input, 8);
+        norm(t, &format!("{n}.1"), 8);
+        linear(t, &format!("{n}.3"), 8, 8);
+        norm(t, &format!("{n}.4"), 8);
+        linear(t, &format!("{n}.6"), 8, out);
+    }
+    for i in 0..2 {
+        let n = format!("{root}.layers.{i}");
+        for (p, q, k) in [
+            (format!("{n}.0"), 8, 8),
+            (format!("perceiver_cross_attention.{i}"), 32, 21),
+        ] {
+            norm(t, &format!("{p}.norm1"), k);
+            norm(t, &format!("{p}.norm2"), q);
+            t(&format!("{p}.to_q.weight"), &[8, q]);
+            t(&format!("{p}.to_kv.weight"), &[16, k]);
+            t(&format!("{p}.to_out.weight"), &[q, 8]);
+        }
+        norm(t, &format!("{n}.1.0"), 8);
+        t(&format!("{n}.1.1.weight"), &[16, 8]);
+        t(&format!("{n}.1.3.weight"), &[8, 16]);
+    }
+}
 fn weights(t: &mut TensorWriter<'_>, easy: bool, temporal: bool) {
     let prefix = if easy { "" } else { "patch_embed." };
     if temporal {
@@ -20,10 +58,6 @@ fn weights(t: &mut TensorWriter<'_>, easy: bool, temporal: bool) {
         linear(t, "ofs_embedding.linear_1", 12, 12);
         linear(t, "ofs_embedding.linear_2", 12, 12);
     }
-    let norm = |t: &mut TensorWriter<'_>, n: &str, d| {
-        t(&format!("{n}.weight"), &[d]);
-        t(&format!("{n}.bias"), &[d]);
-    };
     for i in 0..2 {
         let n = format!("transformer_blocks.{i}");
         for j in [1, 2] {
@@ -105,7 +139,21 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
                 -0.3183654, 0.2057597, -0.7294807, -0.5894501, -0.7701678, -0.5999307,
             ],
         ),
+        (
+            JointVideoModel::ConsisId { vision_tokens: 4 },
+            false,
+            [
+                0.3563123, -0.2688864, 0.3254917, -0.2411846, 0.2834153, -0.2048188, -1.4063011,
+                0.8582616, -1.4077079, 0.8297917, -1.4448677, 0.7824247, 0.3782288, -0.2393549,
+                0.3551242, -0.1154598, 0.3141328, -0.0742927, -1.4238682, 0.9200821, -1.4562467,
+                0.9137549, -1.4955103, 0.8655734, 0.3543355, -0.2471243, 0.3158772, -0.1853248,
+                0.2817967, -0.0715139, -1.4191746, 0.9022822, -1.3997148, 0.8863771, -1.4489183,
+                0.8604169, 0.3874493, -0.2222928, 0.3537867, -0.1807505, 0.3098098, -0.1359943,
+                -1.4258158, 0.9546716, -1.4157392, 0.9184389, -1.4616241, 0.8682523,
+            ],
+        ),
     ] {
+        let face = matches!(model, JointVideoModel::ConsisId { .. });
         let easy = model == JointVideoModel::EasyAnimate;
         let root = tempdir()?;
         let dir = root.path().join("transformer");
@@ -118,6 +166,9 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
         cfg.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
+        if face {
+            cfg.as_object_mut().unwrap().extend(json!({"_class_name":"ConsisIDTransformer3DModel","is_train_face":true,"LFE_id_dim":6,"LFE_vit_dim":8,"LFE_depth":2,"LFE_dim_head":4,"LFE_num_heads":2,"LFE_num_id_token":2,"LFE_num_querie":3,"LFE_output_dim":21,"LFE_ff_mult":2,"LFE_num_scale":2,"cross_attn_dim_head":4,"cross_attn_num_heads":2,"cross_attn_interval":1,"local_face_scale":0.7}).as_object().unwrap().clone());
+        }
         write(&dir, "config.json", cfg.clone());
         named_weights(
             &dir.join("diffusion_pytorch_model.safetensors"),
@@ -127,13 +178,18 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
                 if key.ends_with("weight") {
                     if key.contains("norm") && !key.contains("linear") {
                         v.iter_mut().for_each(|x| *x += 1.);
-                    } else {
+                    } else if !key.starts_with("local_") && !key.starts_with("perceiver_") {
                         v.iter_mut().for_each(|x| *x *= 0.5);
                     }
                 }
                 v
             },
-            |t| weights(t, easy, temporal),
+            |t| {
+                weights(t, easy, temporal);
+                if face {
+                    face_weights(t);
+                }
+            },
         );
         let build = || {
             JointClip {
@@ -159,43 +215,73 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
                 .filter(|n| n.op_type == op)
                 .count()
         };
-        assert_eq!(count("Attention"), 2);
+        assert_eq!(count("Attention"), if face { 6 } else { 2 });
         assert_eq!(
             count("RotaryEmbedding"),
             if easy || temporal { 4 } else { 0 }
         );
         let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let mut req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            if easy {
-                Tensor::from_slice_f32(&values(48), &[1, 1, 2, 6, 4])?
-            } else {
-                Tensor::from_slice_f32(&values(96), &[1, 2, 2, 4, 6])?
-            },
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[3.51], &[1])?)
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-        );
-        if temporal {
-            req = req.with_input("ofs", Tensor::from_slice_f32(&[0.73], &[1])?);
-        }
-        let y = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("noise_pred")
-            .unwrap()
-            .to_vec_f32()?;
-        assert_eq!(y.len(), reference.len());
-        for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-            assert!(
-                (a - b).abs() < 4e-5,
-                "easy {easy}, temporal {temporal}, {i}: {a} vs {b}"
+        for change in 0..if face { 4 } else { 1 } {
+            let mut req = PipelineGenerateRequest::new(GenerateRequest {
+                prompt: GeneratePrompt::TokenIds(vec![]),
+                options: Default::default(),
+            })
+            .with_input(
+                "sample",
+                if easy {
+                    Tensor::from_slice_f32(&values(48), &[1, 1, 2, 6, 4])?
+                } else {
+                    Tensor::from_slice_f32(&values(96), &[1, 2, 2, 4, 6])?
+                },
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[3.51], &[1])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
             );
+            if temporal {
+                req = req.with_input("ofs", Tensor::from_slice_f32(&[0.73], &[1])?);
+            }
+            if face {
+                let mut id = values(6);
+                id.rotate_right(usize::from(change == 1));
+                req = req.with_input("id_cond", Tensor::from_slice_f32(&id, &[1, 6])?);
+                for k in 0..2 {
+                    let mut vision = values(32);
+                    vision.rotate_right(k + usize::from(change == k + 2));
+                    req = req.with_input(
+                        format!("id_vit_hidden_{k}"),
+                        Tensor::from_slice_f32(&vision, &[1, 4, 8])?,
+                    );
+                }
+            }
+            let y = engine
+                .run_pipeline_outputs(req)?
+                .aggregate("noise_pred")
+                .unwrap()
+                .to_vec_f32()?;
+            assert_eq!(y.len(), reference.len());
+            if change != 0 {
+                assert!(
+                    y.iter().zip(reference).any(|(a, b)| (a - b).abs() > 1e-4),
+                    "inactive identity input {change}"
+                );
+                continue;
+            }
+            for (i, (a, b)) in y.iter().zip(reference).enumerate() {
+                assert!(
+                    (a - b).abs() < 4e-5,
+                    "easy {easy}, temporal {temporal}, {i}: {a} vs {b}"
+                );
+            }
+        }
+        if face {
+            for key in ["cross_attn_interval", "LFE_num_scale", "LFE_output_dim"] {
+                let mut bad = cfg.clone();
+                bad[key] = json!(3);
+                write(&dir, "config.json", bad);
+                assert!(build().is_err(), "{key}");
+            }
         }
         for (key, v) in [
             ("patch_size", json!(0)),

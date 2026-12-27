@@ -587,3 +587,14 @@ same axis order after packaging with `into_transformer()`.
   projections followed by shared blocks, with optional post-MLP norms.
 
 These profiles predict one denoising step from external latents and captions.
+
+### ConsisID
+
+Use `JointVideoModel::ConsisId { vision_tokens }` with `JointClip` and
+the CogVideoX spatial layout. For face-enabled checkpoints supply
+`id_cond` [batch, LFE_id_dim] and one `id_vit_hidden_0`, `id_vit_hidden_1`,
+… [batch, vision_tokens, LFE_vit_dim] per scale. The graph maps these
+features to learned queries once and applies the checkpoint's cross-attention
+at its configured interval. Face detection, vision encoding and any keypoint
+preprocessing remain external. The scale count must divide extractor depth
+and the injection interval must divide video depth.

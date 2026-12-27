@@ -659,3 +659,28 @@ fn patch_time(
     };
     Ok(([shift, scale], params, t))
 }
+
+fn attention(
+    op: &mut OpBuilder<'_>,
+    [q, k, v]: [Value; 3],
+    heads: usize,
+    mask: Option<&Value>,
+) -> Result<Value> {
+    use crate::functional::{SdpaLayout, SdpaOptions, sdpa};
+    let heads = heads as i64;
+    sdpa(
+        op,
+        &q,
+        &k,
+        &v,
+        SdpaOptions {
+            layout: SdpaLayout::Packed {
+                query_heads: heads,
+                kv_heads: heads,
+            },
+            mask,
+            scale: None,
+            right_aligned_causal: None,
+        },
+    )
+}
