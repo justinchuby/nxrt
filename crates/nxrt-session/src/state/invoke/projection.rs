@@ -90,7 +90,7 @@ impl Projection {
     pub(super) fn invoke(
         &mut self,
         outputs: &[InvocationPort],
-        tensors: &[(&str, &Tensor)],
+        tensors: StateInputs<'_>,
         states: &HashMap<ValueId, &StateValue>,
         expected: &HashMap<ValueId, KvHistory>,
         selected: Option<&HashSet<ValueId>>,
@@ -106,16 +106,24 @@ impl Projection {
                 entry.insert(state.export()?);
             }
         }
-        let mut args = tensors.to_vec();
+        let mut args = tensors
+            .arguments(tensors.iter().len() + self.feeds.values().map(Vec::len).sum::<usize>());
+        for (name, value) in tensors.iter() {
+            args.push(name, value)?;
+        }
         for (&id, state) in states {
             let fields = state
                 .dense()
                 .unwrap_or_else(|| &exported[&state.snapshot_key()]);
             for (name, t) in self.feeds[&id].iter().zip(fields) {
-                args.push((name, t));
+                args.push(name, Input::Tensor(t))?;
             }
         }
-        let mut values = self.session.run_outputs(&args)?.into_iter();
+        let mut values = self
+            .session
+            .exec
+            .run_input_values(args.region())?
+            .into_iter();
         let mut next = || {
             values.next().ok_or_else(|| {
                 rejected("incomplete tensor projection, check provider output arity".into())
@@ -140,10 +148,10 @@ impl Projection {
                         .map(|_| field())
                         .collect::<Result<Vec<_>>>()?;
                     let prior = port.prior(source, |name| {
-                        tensors.iter().find_map(|&(n, t)| (n == name).then_some(t))
+                        tensors.iter().find_map(|(n, t)| (n == name).then_some(t))
                     })?;
                     if discarded || port.id == root {
-                        binding.check(fields.iter(), Some(prior))?;
+                        binding.check(fields.iter().map(Input::Tensor), Some(prior))?;
                         if !discarded {
                             result.states.insert(port.name.clone(), source.clone());
                         }

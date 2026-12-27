@@ -199,7 +199,7 @@ impl BoundInvocation {
     fn evaluate(
         &mut self,
         base: &StateSlots,
-        tensors: &[(&str, &Tensor)],
+        tensors: StateInputs<'_>,
     ) -> Result<InvocationOutputs> {
         let values = self
             .bindings
@@ -225,40 +225,40 @@ impl BoundInvocation {
     }
 
     /// A read observes the supplied pin, even while a writer is active.
-    pub fn read(
+    pub fn read<'a>(
         &mut self,
         base: &VersionPin<StateSlots>,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<SlotResults> {
         if !self.selected.is_empty() {
             return Err(rejected(
                 "this entrypoint updates state, reserve a write ticket and call run".into(),
             ));
         }
-        let result = self.evaluate(base.get(), tensors)?;
+        let result = self.evaluate(base.get(), tensors.into())?;
         Ok(SlotResults {
             outputs: result.outputs,
             state: base.clone(),
         })
     }
 
-    pub fn run(
+    pub fn run<'a>(
         &mut self,
         ticket: WriteTicket<StateSlots>,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<SlotResults> {
         self.stage(ticket, tensors)?.publish()
     }
 
     /// Evaluate against one immutable base and retain all results privately.
     /// Unselected sibling outputs are dropped. Untouched slots keep their pins.
-    pub fn stage(
+    pub fn stage<'a>(
         &mut self,
         ticket: WriteTicket<StateSlots>,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<PendingInvocation> {
         let base = ticket.base().get();
-        let mut result = self.evaluate_writer(&ticket, base, tensors)?;
+        let mut result = self.evaluate_writer(&ticket, base, tensors.into())?;
         let mut state = base.clone();
         self.replace(&mut state, &mut result);
         let point = Candidate {
@@ -272,7 +272,7 @@ impl BoundInvocation {
         &mut self,
         ticket: &WriteTicket<StateSlots>,
         base: &StateSlots,
-        tensors: &[(&str, &Tensor)],
+        tensors: StateInputs<'_>,
     ) -> Result<InvocationOutputs> {
         if self.selected.is_empty() {
             return Err(rejected(
@@ -288,12 +288,12 @@ impl BoundInvocation {
     /// Advance a private workflow frame. The caller owns publication of the
     /// complete turn. Copy the slot map only on the first write to a shared
     /// cut. A reader never changes the frame.
-    pub fn apply(
+    pub fn apply<'a>(
         &mut self,
         frame: &mut Arc<StateSlots>,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<HashMap<String, SessionOutput>> {
-        let mut result = self.evaluate(frame, tensors)?;
+        let mut result = self.evaluate(frame, tensors.into())?;
         if !self.is_read_only() {
             self.replace(Arc::make_mut(frame), &mut result);
         }

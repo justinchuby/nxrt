@@ -136,10 +136,10 @@ impl SlotTrajectory {
 
     /// A failed dispatch or budget check consumes the entire attempt. The
     /// previous bundle stays pinned until the replacement has been validated.
-    pub fn advance(
+    pub fn advance<'a>(
         mut self,
         next: &mut BoundInvocation,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<Self> {
         let through = self.steps();
         if through >= self.limit {
@@ -151,7 +151,7 @@ impl SlotTrajectory {
         self.outputs
             .try_reserve(1)
             .map_err(|e| rejected(format!("cannot retain another invocation boundary: {e}")))?;
-        let mut result = next.evaluate_writer(&self.ticket, &self.tip, tensors)?;
+        let mut result = next.evaluate_writer(&self.ticket, &self.tip, tensors.into())?;
         for binding in &next.bindings {
             let Some(name) = &binding.successor else {
                 continue;

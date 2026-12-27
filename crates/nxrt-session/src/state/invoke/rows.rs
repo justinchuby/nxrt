@@ -9,6 +9,9 @@ use smallvec::SmallVec;
 use std::num::NonZeroUsize;
 
 pub(super) struct Rows {
+    // A public Host loan used as a replacement field must be copied
+    // under the authority of the selected row provider.
+    provider: crate::Provider,
     pub(super) plan: Arc<KvPlan>,
     groups: Vec<Group>,
     replacements: HashMap<ValueId, Vec<KvRowOperand>>,
@@ -56,7 +59,7 @@ impl Group {
 
     fn prepare<'a>(
         &'a self,
-        feeds: &HashMap<&str, Option<&'a Tensor>>,
+        feeds: &Feeds<'a>,
         states: &'a HashMap<ValueId, &StateValue>,
         projected: &'a HashMap<ValueId, Tensor>,
         count: NonZeroUsize,
@@ -67,7 +70,7 @@ impl Group {
         let public = self.wiring.feeds.iter().map(|name| {
             (
                 name.as_str(),
-                feeds[name.as_str()].expect("validated tensor feed"),
+                feeds.named[name.as_str()].expect("validated tensor feed"),
             )
         });
         let mut rows = SmallVec::new();
@@ -76,21 +79,24 @@ impl Group {
             .wiring
             .projections
             .iter()
-            .map(|(name, id)| (name.as_str(), &projected[id], true));
+            .map(|(name, id)| (name.as_str(), Input::Tensor(&projected[id]), true));
         for (name, t, computed) in public
-            .chain(self.fields(states))
+            .chain(
+                self.fields(states)
+                    .map(|(name, t)| (name, Input::Tensor(t))),
+            )
             .map(|(name, t)| (name, t, false))
             .chain(projections)
         {
             if region.is_mask(name) {
-                let mask = match (t.dtype, t.shape.as_slice()) {
+                let mask = match (t.dtype(), t.shape()) {
                     (DataType::Int64, &[1]) => {
-                        KvRowMask::ValidLength(t.try_as_host_bytes()?.try_into().map_err(|_| {
+                        KvRowMask::ValidLength(t.bytes()?.try_into().map_err(|_| {
                             rejected(format!("nonpad_kv_seqlen {name:?} needs one INT64"))
                         })?)
                     }
                     (DataType::Int32, &[b, l]) => {
-                        let (data, extra) = t.try_as_host_bytes()?.as_chunks::<4>();
+                        let (data, extra) = t.bytes()?.as_chunks::<4>();
                         if !extra.is_empty() {
                             return Err(rejected(format!("incomplete INT32 coordinates {name:?}")));
                         }
@@ -101,15 +107,16 @@ impl Group {
                             "score {name:?} needs a scalar or one to four axes ending in key length, got {dims:?}"
                         )))?;
                         if dtype == DataType::Bool {
-                            KvRowMask::Boolean(axes, t.try_as_host_bytes()?)
+                            KvRowMask::Boolean(axes, t.bytes()?)
                         } else {
-                            KvRowMask::Additive(axes, fp32(name, t)?)
+                            KvRowMask::Additive(axes, t.fp32(name)?)
                         }
                     }
                     _ => {
                         return Err(rejected(format!(
                             "score {name:?} requires Boolean or FP32, INT32 [B,L] coordinates or INT64 [1] valid length, got {:?} {:?}",
-                            t.dtype, t.shape
+                            t.dtype(),
+                            t.shape()
                         )));
                     }
                 };
@@ -119,14 +126,15 @@ impl Group {
                     let shape = region
                         .operand_shape(name, history, count)
                         .expect("validated projection");
-                    if t.dtype != DataType::Float32 || t.shape != shape {
+                    if t.dtype() != DataType::Float32 || t.shape() != shape {
                         return Err(rejected(format!(
                             "projected row {name:?} requires FP32 {shape:?}, got {:?} {:?}, preserve head and feature axes",
-                            t.dtype, t.shape
+                            t.dtype(),
+                            t.shape()
                         )));
                     }
                 }
-                rows.push((name, fp32(name, t)?));
+                rows.push((name, t.fp32(name)?));
             }
         }
         Ok(Operands {
@@ -153,14 +161,6 @@ impl Group {
     }
 }
 
-pub(super) fn fp32<'a>(name: &str, tensor: &'a Tensor) -> Result<&'a [f32]> {
-    tensor.try_as_slice_f32().ok_or_else(|| {
-        rejected(format!(
-            "KV row {name:?} requires aligned Host FP32 storage"
-        ))
-    })
-}
-
 impl Rows {
     pub(super) fn select(
         graph: &InvocationGraph,
@@ -184,14 +184,14 @@ impl Rows {
         let needs_chunks = required.is_some_and(|n| n.get() > 1);
         let providers = &resources.providers;
         let mut order = std::iter::once(&providers.primary).chain(&providers.additional);
-        let Some((offer, chunks)) = order.find_map(|provider| {
+        let Some((offer, chunks, provider)) = order.find_map(|provider| {
             let ep = provider.as_ref();
             let chunks = stores_support_chunks && regions.iter().all(|r| ep.supports_kv_chunks(r));
             if needs_chunks && !chunks {
                 return None;
             }
             let offer = Offer::probe_one(&regions, ep, ep.kv_row_compiler()).ok()?;
-            Some((offer, chunks))
+            Some((offer, chunks, provider))
         }) else {
             return Ok(None);
         };
@@ -254,6 +254,7 @@ impl Rows {
             .collect::<Result<_>>()?;
         let consumers = partition.consumers.map(prepare).transpose()?;
         Ok(Some(Self {
+            provider: Arc::clone(provider),
             plan: partition.plan,
             groups,
             replacements: partition.replacements,
@@ -286,7 +287,7 @@ impl Rows {
     pub(super) fn invoke(
         &mut self,
         outputs: &[InvocationPort],
-        feeds: &HashMap<&str, Option<&Tensor>>,
+        feeds: &Feeds<'_>,
         states: &HashMap<ValueId, &StateValue>,
         expected: &HashMap<ValueId, KvHistory>,
         selected: Option<&HashSet<ValueId>>,
@@ -297,7 +298,7 @@ impl Rows {
         let direct = self.direct;
         for wave in &mut self.waves {
             if let Some(stage) = &mut wave.projections {
-                let rows = stage.run(|op| operand(op, feeds, states, &computed))?;
+                let rows = stage.run(feeds.source, |op| operand(op, feeds, states, &computed))?;
                 computed.extend(stage.outputs.iter().copied().zip(rows));
             }
             let groups = &self.groups[wave.regions.clone()];
@@ -349,7 +350,7 @@ impl Rows {
             return Ok(result);
         }
         if let Some(stage) = &mut self.consumers {
-            let values = stage.run(|op| operand(op, feeds, states, &computed))?;
+            let values = stage.run(feeds.source, |op| operand(op, feeds, states, &computed))?;
             computed.extend(stage.outputs.iter().copied().zip(values));
         }
         // Detach retained fields from public tensors, prior state and each
@@ -360,7 +361,7 @@ impl Rows {
             };
             let prior = states[&port.lineage.expect("tuple lineage").root];
             let binding = prior.bundle().expect("validated tuple");
-            let transition = port.prior(prior, |name| feeds.get(name).copied().flatten())?;
+            let transition = port.prior(prior, |name| feeds.named.get(name).copied().flatten())?;
             if selected.is_some_and(|ids| !ids.contains(&port.id)) {
                 let sources = operands
                     .iter()
@@ -375,7 +376,7 @@ impl Rows {
                         {
                             return Ok(computed.remove(id).expect("single retained field"));
                         }
-                        Ok(operand(op, feeds, states, &computed).try_clone()?)
+                        operand(op, feeds, states, &computed).detach(&self.provider)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 result
@@ -397,13 +398,15 @@ impl Rows {
 
 fn operand<'a>(
     op: &KvRowOperand,
-    feeds: &HashMap<&str, Option<&'a Tensor>>,
+    feeds: &Feeds<'a>,
     states: &HashMap<ValueId, &'a StateValue>,
     computed: &'a HashMap<ValueId, Tensor>,
-) -> &'a Tensor {
+) -> Input<'a> {
     match op {
-        KvRowOperand::Computed(id) => &computed[id],
-        KvRowOperand::Field { root, index } => &states[root].dense().expect("tuple")[*index],
-        KvRowOperand::Feed(name) => feeds[name.as_str()].expect("tensor feed"),
+        KvRowOperand::Computed(id) => Input::Tensor(&computed[id]),
+        KvRowOperand::Field { root, index } => {
+            Input::Tensor(&states[root].dense().expect("tuple")[*index])
+        }
+        KvRowOperand::Feed(name) => feeds.named[name.as_str()].expect("tensor feed"),
     }
 }

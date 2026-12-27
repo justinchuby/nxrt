@@ -1,6 +1,6 @@
 //! Use graph-local names across sessions and one publication scope.
 use super::*;
-use nxrt_session::state::{SlotBinding, StateConflict, StateSlots, WriteOutcome};
+use nxrt_session::state::{SlotBinding, StateConflict, StateInputs, StateSlots, WriteOutcome};
 
 fn binding<'a>(slot: &'a str, input: &'a str, successor: Option<&'a str>) -> SlotBinding<'a> {
     SlotBinding {

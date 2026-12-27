@@ -18,13 +18,14 @@ impl BoundInvocation {
     /// direct appends to bound inputs from row-local producers, with the same
     /// positive row count. Other inputs may be read-only. Only the caller
     /// can assert that a row denotes the same decision across all slots.
-    pub fn stage_kv_chunk(
+    pub fn stage_kv_chunk<'a>(
         &mut self,
         ticket: WriteTicket<StateSlots>,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<PendingKvChunk> {
         ticket.ensure_active()?;
-        let feeds = tensors.iter().copied().collect::<HashMap<_, _>>();
+        let tensors = tensors.into();
+        let feeds = tensors.iter().collect::<HashMap<_, _>>();
         let mut starts = BTreeMap::new();
         let mut width = None;
         {
@@ -56,7 +57,7 @@ impl BoundInvocation {
                     let name = operand.name;
                     let rows = feeds
                         .get(name)
-                        .and_then(|x| x.shape.get(operand.axis))
+                        .and_then(|x| x.shape().get(operand.axis))
                         .copied()
                         .and_then(NonZeroUsize::new)
                         .ok_or_else(|| {

@@ -1,8 +1,7 @@
 //! Transfer an explicitly declared live prefix into a larger Host tensor.
 //! Only the caller knows which rows are live and which padding is disposable.
 use super::{
-    FeedbackSession, Feeds, HostTensorRef, Program, Result, StagedFeedback, Tensor, TensorState,
-    rejected,
+    FeedbackSession, Program, Result, StagedFeedback, StateInputs, Tensor, TensorState, rejected,
 };
 use crate::HostTensorAllocator;
 use std::sync::Arc;
@@ -299,27 +298,9 @@ impl FeedbackGrowth<'_> {
     /// Run the first destination step with private inputs. Publish its
     /// successor with the same outer ticket as any other coupled work.
     /// No padded intermediate becomes visible, even on a failed first step.
-    pub fn stage(
+    pub fn stage<'a>(
         self,
-        inputs: &[(&str, &Tensor)],
-        destination_byte_limit: usize,
-    ) -> Result<StagedFeedback> {
-        self.stage_inputs(Feeds::Tensors(inputs), destination_byte_limit)
-    }
-
-    /// Borrow a fresh Host input for the first call at the new capacity.
-    /// Return an owned candidate for the original writer to publish or drop.
-    pub fn stage_scoped_host_inputs(
-        self,
-        inputs: &[(&str, HostTensorRef<'_>)],
-        destination_byte_limit: usize,
-    ) -> Result<StagedFeedback> {
-        self.stage_inputs(Feeds::Scoped(inputs), destination_byte_limit)
-    }
-
-    fn stage_inputs(
-        self,
-        inputs: Feeds<'_>,
+        inputs: impl Into<StateInputs<'a>>,
         destination_byte_limit: usize,
     ) -> Result<StagedFeedback> {
         let required = self
@@ -340,7 +321,7 @@ impl FeedbackGrowth<'_> {
             .into_iter()
             .map(|change| change.map(|p| p.materialize(&allocator)).transpose())
             .collect::<Result<Vec<_>>>()?;
-        let result = self.session.evaluate_slots(inputs, |i| {
+        let result = self.session.evaluate_slots(inputs.into(), |i| {
             grown[i].as_ref().unwrap_or(&self.base.values[i])
         })?;
         self.session.collect_feedback(result)
