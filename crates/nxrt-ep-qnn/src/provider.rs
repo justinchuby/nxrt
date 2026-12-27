@@ -267,6 +267,55 @@ fn minimum_workspace_bytes(capacity: nxrt_ep_api::CapacityRange) -> nxrt_ep_api:
     })
 }
 
+// These are the backend and API identities exposed by the live library.
+// QNN still validates the opaque binary against the physical device.
+fn context_target(runtime: &QnnRuntime) -> (String, String) {
+    let api = runtime.api_version();
+    let version = format!(
+        "core:{}.{}.{}/backend:{}.{}.{}",
+        api.coreApiVersion.major,
+        api.coreApiVersion.minor,
+        api.coreApiVersion.patch,
+        api.backendApiVersion.major,
+        api.backendApiVersion.minor,
+        api.backendApiVersion.patch,
+    );
+    let fingerprint = format!(
+        "{}:{}:{}",
+        runtime.backend(),
+        runtime.library().backend_id(),
+        runtime.build_id().unwrap_or("unknown"),
+    );
+    (version, fingerprint)
+}
+
+fn validate_context_target(runtime: &QnnRuntime, ctx: &EpContext) -> Result<()> {
+    let (version, fingerprint) = context_target(runtime);
+    // Third-party contexts can carry a QAIRT release string instead of
+    // our core/backend API pair. Leave those untagged binaries to QNN.
+    if ctx.device_fingerprint.is_empty() && !ctx.ep_version.starts_with("core:") {
+        return Ok(());
+    }
+    for (field, declared, live) in [
+        (
+            "hardware_architecture",
+            &ctx.device_fingerprint,
+            &fingerprint,
+        ),
+        ("ep_sdk_version", &ctx.ep_version, &version),
+    ] {
+        if !declared.is_empty() && declared != live {
+            return Err(QnnError::InvalidConfig {
+                field,
+                reason: format!(
+                    "compiled context declares {declared:?}, live runtime reports {live:?}; recompile the original model for this target"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl ExecutionProvider for QnnExecutionProvider {
     fn resource_domain(&self) -> Option<&nxrt_ep_api::resources::ResourceDomain> {
         self.host_fallback
@@ -725,22 +774,7 @@ impl ExecutionProvider for QnnExecutionProvider {
     fn save_context(&self) -> nxrt_ep_api::Result<EpContext> {
         let shared = self.identity.get_or_init_context()?;
         let data = shared.serialize_binary()?;
-        let api = shared.runtime().api_version();
-        let version = format!(
-            "core:{}.{}.{}/backend:{}.{}.{}",
-            api.coreApiVersion.major,
-            api.coreApiVersion.minor,
-            api.coreApiVersion.patch,
-            api.backendApiVersion.major,
-            api.backendApiVersion.minor,
-            api.backendApiVersion.patch,
-        );
-        let fingerprint = format!(
-            "{}:{}:{}",
-            self.identity.config.backend,
-            shared.runtime().library().backend_id(),
-            shared.runtime().build_id().unwrap_or("unknown"),
-        );
+        let (version, fingerprint) = context_target(shared.runtime());
         Ok(EpContext::new(
             self.name(),
             version,
@@ -765,11 +799,12 @@ impl ExecutionProvider for QnnExecutionProvider {
             }
             .into());
         };
-        let runtime = if let Some(existing) = base {
+        let runtime = if let Some(existing) = restored.as_ref().or(base.as_ref()) {
             Arc::clone(existing.runtime())
         } else {
             QnnRuntime::new(self.identity.config.clone())?
         };
+        validate_context_target(&runtime, ctx)?;
         *restored = Some(QnnSharedContext::from_binary(runtime, &ctx.data)?);
         Ok(())
     }

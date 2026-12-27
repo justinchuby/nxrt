@@ -2093,21 +2093,30 @@ fn htp_real_hardware_fp16_and_cross_session_shared_context() {
 
     // 3. Serialize BOTH graphs + ONE shared weight bank into ONE `.bin`, inspect via
     //    `QnnSystem.dll`, reload into a fresh `QnnSharedContext`, and re-execute!
-    let bin = shared
-        .serialize_binary()
-        .expect("QnnContext_getBinary on HTP");
+    use nxrt_ep_api::ExecutionProvider;
+    use nxrt_ep_qnn::QnnExecutionProvider;
+    let ep = QnnExecutionProvider::with_shared_context(Arc::clone(&shared), None);
+    let mut saved = ep.save_context().expect("QnnContext_getBinary on HTP");
     println!(
         "[HTP] serialized shared AR-64+AR-1 .bin = {} bytes",
-        bin.len()
+        saved.data.len()
     );
-    if let Ok(meta) = shared.inspect_binary(&bin) {
+    if let Ok(meta) = shared.inspect_binary(&saved.data) {
         println!("[HTP] QnnSystem metadata: {meta:?}");
         assert!(meta.graph_names.contains(&"ar64_prefill".to_string()));
         assert!(meta.graph_names.contains(&"ar1_decode".to_string()));
     }
 
-    let reloaded = QnnSharedContext::from_binary(Arc::clone(&runtime), &bin)
+    let fingerprint = std::mem::replace(&mut saved.device_fingerprint, "other-target".into());
+    let err = ep.load_context(&saved).unwrap_err();
+    assert!(err.to_string().contains("hardware_architecture"), "{err}");
+    assert!(Arc::ptr_eq(&shared, &ep.shared_context().unwrap()));
+
+    saved.device_fingerprint = fingerprint;
+    ep.load_context(&saved)
         .expect("QnnContext_createFromBinary on HTP");
+    let reloaded = ep.shared_context().unwrap();
+    assert!(!Arc::ptr_eq(&shared, &reloaded));
     let k1_rel = QnnCompiledGraphKernel::new(
         Arc::clone(&reloaded),
         "ar1_decode".into(),

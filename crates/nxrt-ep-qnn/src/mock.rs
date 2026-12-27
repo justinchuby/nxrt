@@ -7550,6 +7550,34 @@ mod tests {
         let reloaded = ep.shared_context().unwrap();
         assert!(reloaded.retrieve_graph("ctx_g").is_ok());
 
+        for field in ["hardware_architecture", "ep_sdk_version"] {
+            let mut incompatible = saved.clone();
+            if field == "hardware_architecture" {
+                incompatible.device_fingerprint.push_str("-different-build");
+            } else {
+                incompatible.ep_version.push_str("-different-api");
+            }
+            let err = ep.load_context(&incompatible).unwrap_err().to_string();
+            assert!(err.contains(field) && err.contains("recompile"), "{err}");
+            assert_eq!(telemetry.lock().unwrap().contexts_from_binary, 1);
+            assert!(Arc::ptr_eq(&ep.shared_context().unwrap(), &reloaded));
+        }
+
+        // An external QAIRT release is not a core/backend API pair.
+        let external = QnnExecutionProvider::with_shared_context(Arc::clone(&reloaded), None);
+        let mut vendor = saved.clone();
+        vendor.device_fingerprint.clear();
+        vendor.ep_version = "2.53.0".into();
+        external.load_context(&vendor).unwrap();
+        assert!(
+            external
+                .shared_context()
+                .unwrap()
+                .retrieve_graph("ctx_g")
+                .is_ok()
+        );
+        assert!(Arc::ptr_eq(&ep.shared_context().unwrap(), &reloaded));
+
         let group = nxrt_ep_api::SharedWeightGroup::new("restored-qnn");
         ep.attach_shared_weight_group(&group).unwrap();
         let sibling = QnnExecutionProvider::new(QnnConfig::htp());
@@ -7558,7 +7586,7 @@ mod tests {
 
         let err = ep.load_context(&saved).unwrap_err().to_string();
         assert!(err.contains("restore the context before joining"), "{err}");
-        assert_eq!(telemetry.lock().unwrap().contexts_from_binary, 1);
+        assert_eq!(telemetry.lock().unwrap().contexts_from_binary, 2);
         ep.shutdown().unwrap();
         assert!(Arc::ptr_eq(&ep.shared_context().unwrap(), &reloaded));
     }
