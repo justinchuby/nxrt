@@ -4940,6 +4940,20 @@ inputs upload 524,544 bias bytes. One shared input uploads 262,272 bias
 bytes and 16 length bytes. These counts exclude Q, KV, page indices and
 context downloads. The global reader still needs the full prefix.
 
+Persistent bindings reuse Host staging as a mirror of the last successful
+upload. On a new batch or a serial reader change, compare projected Boolean
+rows and FP32 bias bits, including newly hidden keys. Track one interval
+per batch member and stored mask head across its query rows. Write from
+the first changed element through the last, merge touching intervals and
+skip unchanged heads. This also covers compact key padding. The same 32K
+test hides one final key and writes four bytes per independent bias input,
+then zero bias bytes on an identical repeat.
+
+This saves binding traffic. It still scans the projected rows and can
+issue separate writes for disjoint heads. Scratch for intervals depends
+on batch and head count. A failed fill or upload forces full input
+initialization on retry. The KV pool and table have separate validity.
+
 The graph determines the budget. A singleton head axis uses one row per
 query. An explicit per-head or symbolic axis reserves all query heads.
 For a symbolic axis each token can supply either one row or one per head.

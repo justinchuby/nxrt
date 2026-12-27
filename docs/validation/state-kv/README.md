@@ -464,12 +464,16 @@ costs 144 bytes for the batch. The fixture checks the exact binding
 budget, rejects one byte less and compares both heads against the
 expected averages (1 and 3 for the first value component).
 
-With distinct holes on two heads, the same case binds 65,536 bytes of
-padding and 144 bytes of bounds per call. Explicit per-query Boolean
+With distinct holes on two heads, the same case reserves 65,536 bytes of
+padding and uploads 144 bytes of bounds per call. Explicit per-query Boolean
 rows would take 1,179,648 bytes. The first head averages 1 and 9 across
 the two chunks. The second sees an empty first chunk and only the final
 key in the last chunk, returning 0 and 17. Swapping just the padding
 swaps those answers and writes zero KV pages on the second call.
+The initial padding upload costs 65,536 bytes. Swapping the heads changes
+keys N−9 and N−6 in each head, spanning four bytes. The second
+call writes eight bytes across two intervals. An identical third call
+writes zero. The three calls upload 65,544 padding bytes in total.
 These counts describe input payloads. They exclude Q, page tables, KV
 updates, device padding and temporary buffers on unfused paths.
 
@@ -727,7 +731,7 @@ copies.
 |Batch|Live K/V|Zero fill|Q + mask + lengths uploads|Context downloads|
 |---|---:|---:|---:|---:|
 |First|720|1,200|128 + 64 + 16|192|
-|Reversed, after one branch commits|80|0|128 + 64 + 16|192|
+|Reversed, after one branch commits|80|0|128 + 17 + 16|192|
 
 The initial INT32 block table costs 16 more bytes. Subsequent writes cover
 changed words. The second batch keeps the common 16 rows in place plus
@@ -741,6 +745,12 @@ heads and page counts, and retries with
 new values on a fresh bound session. The ordinary tensor session also
 supports retry on its original executor. These tests cover synchronous
 CPU transfers.
+
+The [mask retry](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
+injects a failure after the first of two FP32 head edits reaches the
+binding. Retrying the identical input restores both heads with one full
+mask upload and zero KV page writes. Reverting both edits writes eight
+bytes, then another identical request writes zero mask bytes.
 
 #### Historical Metal control with serial reader bindings
 
