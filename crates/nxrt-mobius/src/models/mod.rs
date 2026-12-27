@@ -93,6 +93,7 @@ pub mod spatial_fold_projection;
 pub mod spatial_frame_bank;
 pub mod spatial_mask_downsampler;
 pub mod spatial_mask_override;
+pub mod spatial_mask_projection;
 pub mod spatial_memory_attention;
 pub mod spatial_memory_encoder;
 pub mod spatial_memory_pointers;
