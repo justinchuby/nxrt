@@ -16,6 +16,12 @@ struct FeatureExtractor {
     padding_side: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct Processor {
+    processor_class: String,
+    feature_extractor: FeatureExtractor,
+}
+
 fn default_preemphasis() -> Option<f64> {
     Some(0.97)
 }
@@ -34,9 +40,24 @@ pub fn import_parakeet_preprocessing(directory: &Path) -> Result<AudioPreprocess
             "Parakeet preprocessing cannot read model_type {other:?}; supply a parakeet_encoder, parakeet_tdt or parakeet_ctc checkpoint"
         ),
     };
-    let bytes = read_checkpoint_metadata(directory, "preprocessor_config.json", 1024 * 1024)?;
-    let feature: FeatureExtractor = serde_json::from_slice(&bytes)
-        .context("read original Parakeet preprocessor_config.json")?;
+    let feature: FeatureExtractor = if directory
+        .join("processor_config.json")
+        .try_exists()
+        .context("inspect Parakeet processor_config.json; check checkpoint access")?
+    {
+        let bytes = read_checkpoint_metadata(directory, "processor_config.json", 1024 * 1024)?;
+        let processor: Processor = serde_json::from_slice(&bytes)
+            .context("read original Parakeet processor_config.json feature_extractor")?;
+        ensure!(
+            processor.processor_class == "ParakeetProcessor",
+            "expected ParakeetProcessor, got {:?}; restore the original processor_config.json",
+            processor.processor_class
+        );
+        processor.feature_extractor
+    } else {
+        let bytes = read_checkpoint_metadata(directory, "preprocessor_config.json", 1024 * 1024)?;
+        serde_json::from_slice(&bytes).context("read original Parakeet preprocessor_config.json")?
+    };
     ensure!(
         feature.feature_extractor_type == "ParakeetFeatureExtractor"
             && feature
@@ -44,7 +65,7 @@ pub fn import_parakeet_preprocessing(directory: &Path) -> Result<AudioPreprocess
                 .as_deref()
                 .is_none_or(|side| side == "right")
             && feature.padding_value == 0.,
-        "Parakeet needs the original ParakeetFeatureExtractor with zero right padding; check preprocessor_config.json"
+        "Parakeet needs the original ParakeetFeatureExtractor with zero right padding; check processor or preprocessor config"
     );
     ensure!(
         feature.feature_size == encoder.num_mel_bins,
@@ -60,7 +81,7 @@ pub fn import_parakeet_preprocessing(directory: &Path) -> Result<AudioPreprocess
             && feature.preemphasis.is_none_or(
                 |coefficient| coefficient.is_finite() && (0. ..=1.).contains(&coefficient)
             ),
-        "Parakeet needs a positive sample rate, even FFT with window and hop no larger than FFT, and preemphasis in [0, 1] or null; check preprocessor_config.json"
+        "Parakeet needs a positive sample rate, even FFT with window and hop no larger than FFT, and preemphasis in [0, 1] or null; check processor or preprocessor config"
     );
     let mut transforms = vec![
         AudioTransform::new("decode"),
