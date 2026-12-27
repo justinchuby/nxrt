@@ -632,7 +632,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
         import_embedding_gemma2_vision_encoder_checkpoint,
         import_embedding_gemma2_vision_pool_checkpoint,
         import_embedding_gemma2_vision_stem_checkpoint,
-        import_embedding_gemma2_vision_tower_checkpoint,
+        import_embedding_gemma2_vision_tower_checkpoint, import_gemma4_vision_checkpoint,
     };
     let root = tempfile::tempdir().unwrap();
     let mut weights = Weights::new();
@@ -665,27 +665,32 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     for role in ["gate_proj", "up_proj", "down_proj"] {
         add(&format!("mlp.{role}.linear.weight"), &[4, 4], vec![0.; 16]);
     }
+    let vision_config = json!({
+        "model_type": "gemma4_vision", "hidden_size": 4, "intermediate_size": 4,
+        "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 4,
+        "rope_parameters":{"rope_type":"axial","rope_theta":100.}, "rms_norm_eps": 0.001,
+        "patch_size": 1, "position_embedding_size": 4, "pooling_kernel_size": 2
+    });
+    let projection = [1., 0., 0., 0., 1., 0., 0., 0., 1., 0.5, 0., 0.5];
+    let position_table = [0.125; 32];
     write_mapped_checkpoint(
         root.path(),
         &weights,
         &json!({
             "model_type": "embedding_gemma2", "dtype": "float32",
-            "vision_config": {"model_type": "gemma4_vision", "hidden_size": 4, "intermediate_size": 4,
-                "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 4,
-                "rope_parameters":{"rope_type":"axial","rope_theta":100.}, "rms_norm_eps": 0.001,
-                "patch_size": 1, "position_embedding_size": 4, "pooling_kernel_size": 2}
+            "vision_config": vision_config.clone()
         }),
         |key| Some(format!("vision_tower.encoder.{key}")),
         &[
             (
                 "vision_tower.patch_embedder.input_proj.weight",
                 &[4, 3],
-                &[1., 0., 0., 0., 1., 0., 0., 0., 1., 0.5, 0., 0.5],
+                &projection,
             ),
             (
                 "vision_tower.patch_embedder.position_embedding_table",
                 &[2, 4, 4],
-                &[0.125; 32],
+                &position_table,
             ),
             ("vision_tower.extra", &[1], &[1.]),
         ],
@@ -820,6 +825,54 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     assert_eq!(actual[0].shape, [1, 4]);
     for (actual, expected) in actual[0].to_vec_f32().iter().zip(expected[0].to_vec_f32()) {
         assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+    }
+
+    let standalone = tempfile::tempdir().unwrap();
+    let mut config = vision_config;
+    config["architectures"] = json!(["Gemma4VisionModel"]);
+    config["standardize"] = json!(true);
+    config["dtype"] = json!("float32");
+    config["rope_parameters"] = serde_json::Value::Null;
+    let bias = [1., 0., -1., 0.5];
+    let scale = [0.5, 2., 3., 1.];
+    write_mapped_checkpoint(
+        standalone.path(),
+        &weights,
+        &config,
+        |key| Some(format!("encoder.{key}")),
+        &[
+            ("patch_embedder.input_proj.weight", &[4, 3], &projection),
+            (
+                "patch_embedder.position_embedding_table",
+                &[2, 4, 4],
+                &position_table,
+            ),
+            ("std_bias", &[4], &bias),
+            ("std_scale", &[4], &scale),
+        ],
+    );
+    let model =
+        import_gemma4_vision_checkpoint(standalone.path(), Arc::new(Admission), options).unwrap();
+    assert!(model.validate_inputs([1, 4, 3], &xy, 16, 3).is_err());
+    model.validate_inputs([1, 4, 3], &xy, 16, 4).unwrap();
+    for key in [
+        "std_bias",
+        "std_scale",
+        "encoder.layers.0.self_attn.q_proj.linear.weight",
+    ] {
+        let binding = model.weights.named_initializer(key).unwrap();
+        assert!(
+            model
+                .weights
+                .external_mmap_provenance(binding.weight())
+                .is_some()
+        );
+    }
+    let standardized = run(model.graph, model.weights, "pixel_values", &pixels);
+    assert_eq!(standardized[0].shape, [1, 4]);
+    for (i, got) in standardized[0].to_vec_f32().into_iter().enumerate() {
+        let want = (expected[0].to_vec_f32()[i] - bias[i]) * scale[i];
+        assert!((got - want).abs() < 4e-6, "{got} vs {want}");
     }
 }
 

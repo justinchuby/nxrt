@@ -1,8 +1,8 @@
 //! Bidirectional vision transformer with independent rotary coordinates per axis.
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Value},
-    nn::{Activation, Linear, RmsNorm, unit_rms_norm},
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    nn::{Activation, Linear, RmsNorm, read_parameter, unit_rms_norm},
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 use std::num::NonZeroUsize;
@@ -100,6 +100,18 @@ impl AxialVisionEncoder {
         pool: &super::position_pool::PositionPool,
         limits: Limits,
     ) -> Result<Graph> {
+        self.build_tower_with_standardization(stem, pool, None, limits)
+    }
+
+    /// Optionally center and scale the pooled values in Float32 before
+    /// rounding the final tokens to checkpoint precision.
+    pub fn build_tower_with_standardization(
+        &self,
+        stem: &super::axial_patch_stem::AxialPatchStem,
+        pool: &super::position_pool::PositionPool,
+        standardization: Option<&[Parameter; 2]>,
+        limits: Limits,
+    ) -> Result<Graph> {
         if stem.dtype != self.dtype
             || pool.dtype != self.dtype
             || stem.projection.output_width() != self.hidden.get()
@@ -125,7 +137,14 @@ impl AxialVisionEncoder {
         let op = &mut graph.ops();
         let x = op.with_scope("stem", |op| stem.forward(op, pixels, &xy))?;
         let x = op.with_scope("encoder", |op| self.forward(op, x, &xy))?;
-        let x = op.with_scope("pool", |op| pool.forward(op, &x, &xy))?;
+        let mut x = op.with_scope("pool", |op| pool.forward_float(op, &x, &xy))?;
+        if let Some([bias, scale]) = standardization {
+            let bias = read_parameter(op, bias, DataType::Float32)?;
+            let scale = read_parameter(op, scale, DataType::Float32)?;
+            x = op.sub(&x, &bias)?;
+            x = op.mul(&x, &scale)?;
+        }
+        let x = op.cast(&x, self.dtype)?;
         graph.output("last_hidden_state", &x)?;
         graph.finish()
     }

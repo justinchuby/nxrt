@@ -20,11 +20,11 @@ struct Parent {
 }
 
 #[derive(Deserialize)]
-struct Vision {
+pub(crate) struct Vision {
     model_type: String,
     hidden_size: NonZeroUsize,
-    patch_size: NonZeroUsize,
-    position_embedding_size: NonZeroUsize,
+    pub(crate) patch_size: NonZeroUsize,
+    pub(crate) position_embedding_size: NonZeroUsize,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }
@@ -89,19 +89,6 @@ pub(super) fn bind_stem(
             && v.model_type == "gemma4_vision",
         "EmbeddingGemma 2 patch stem requires the original Gemma 4 vision configuration"
     );
-    let pixels = v
-        .patch_size
-        .get()
-        .checked_pow(2)
-        .and_then(|n| n.checked_mul(3))
-        .filter(|&n| i64::try_from(n).is_ok())
-        .context("EmbeddingGemma 2 RGB patch width must fit Int64")?;
-    let width = v.hidden_size.get();
-    let rows = v.position_embedding_size.get();
-    ensure!(
-        [width, rows].into_iter().all(|n| i64::try_from(n).is_ok()),
-        "EmbeddingGemma 2 position table geometry must fit Int64"
-    );
     let declared = declared_dtype(v.dtype.as_deref(), v.torch_dtype.as_deref())?.or(
         declared_dtype(parent.dtype.as_deref(), parent.torch_dtype.as_deref())?,
     );
@@ -120,27 +107,47 @@ pub(super) fn bind_stem(
             "EmbeddingGemma 2 needs one original vision patch embedder namespace; restore input_proj.weight"
         );
     };
-    let mut roles = Roles::in_namespace(source, prefix, "input_proj.weight", declared)?;
-    let dtype = roles.dtype;
-    let projection = Linear::new(
-        roles.take_parameter("input_proj.weight", &[width, pixels])?,
-        None,
-        dtype,
-    )?;
-    let positions = roles.take_parameter("position_embedding_table", &[2, rows, width])?;
-    ensure!(
-        roles.source.is_empty(),
-        "unexpected EmbeddingGemma 2 tensor under {prefix}: {:?}",
-        roles.source.keys().next()
-    );
-    Ok((
-        AxialPatchStem {
+    let stem = v.bind(source, prefix, declared)?;
+    Ok((stem, v.patch_size, v.position_embedding_size, prefix))
+}
+
+impl Vision {
+    pub(crate) fn bind(
+        &self,
+        source: &crate::AdmittedSafeTensors,
+        prefix: &str,
+        declared: Option<DataType>,
+    ) -> Result<AxialPatchStem> {
+        let pixels = self
+            .patch_size
+            .get()
+            .checked_pow(2)
+            .and_then(|n| n.checked_mul(3))
+            .filter(|&n| i64::try_from(n).is_ok())
+            .context("Gemma 4 vision RGB patch width must fit Int64")?;
+        let width = self.hidden_size.get();
+        let rows = self.position_embedding_size.get();
+        ensure!(
+            [width, rows].into_iter().all(|n| i64::try_from(n).is_ok()),
+            "Gemma 4 vision position table geometry must fit Int64"
+        );
+        let mut roles = Roles::in_namespace(source, prefix, "input_proj.weight", declared)?;
+        let dtype = roles.dtype;
+        let projection = Linear::new(
+            roles.take_parameter("input_proj.weight", &[width, pixels])?,
+            None,
+            dtype,
+        )?;
+        let positions = roles.take_parameter("position_embedding_table", &[2, rows, width])?;
+        ensure!(
+            roles.source.is_empty(),
+            "unexpected Gemma 4 vision tensor under {prefix}: {:?}",
+            roles.source.keys().next()
+        );
+        Ok(AxialPatchStem {
             projection,
             positions,
             dtype,
-        },
-        v.patch_size,
-        v.position_embedding_size,
-        prefix,
-    ))
+        })
+    }
 }

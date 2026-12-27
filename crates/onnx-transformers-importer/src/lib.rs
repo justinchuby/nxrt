@@ -270,6 +270,7 @@ pub use vision::exaone45::{
     import_exaone45_patch_stem_checkpoint, import_exaone45_text_checkpoint,
     import_exaone45_vision_checkpoint,
 };
+pub use vision::gemma4::{ImportedGemma4Vision, import_gemma4_vision_checkpoint};
 pub use vision::glm_axial_vision::{ImportedGlm5NextVision, import_glm5_next_vision_checkpoint};
 pub use vision::lfm3_vision::{ImportedLfm3Vision, import_lfm3_vision_checkpoint};
 pub use vision::lightglue_assignment::{

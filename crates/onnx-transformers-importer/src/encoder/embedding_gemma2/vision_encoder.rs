@@ -23,7 +23,7 @@ struct Parent {
 }
 
 #[derive(Deserialize)]
-struct Vision {
+pub(crate) struct Vision {
     model_type: String,
     hidden_size: NonZeroUsize,
     intermediate_size: NonZeroUsize,
@@ -33,7 +33,7 @@ struct Vision {
     head_dim: NonZeroUsize,
     hidden_activation: Option<String>,
     rms_norm_eps: Option<f32>,
-    rope_parameters: Rope,
+    rope_parameters: Option<Rope>,
     use_clipped_linears: Option<bool>,
     attention_bias: Option<bool>,
     dtype: Option<String>,
@@ -46,6 +46,8 @@ struct Rope {
     rope_type: String,
     rope_theta: f64,
 }
+
+const FIRST_NORM: &str = "layers.0.input_layernorm.weight";
 
 pub struct ImportedEmbeddingGemma2VisionEncoder {
     pub graph: Graph,
@@ -136,118 +138,138 @@ pub(super) fn bind_encoder(
     let parent: Parent = serde_json::from_slice(bytes)
         .context("read the original EmbeddingGemma 2 vision encoder config")?;
     let v = parent.vision_config;
-    let heads = v.num_attention_heads.get();
-    let kv_heads = v.num_key_value_heads.get();
-    let head = v.head_dim.get();
-    let hidden = v.hidden_size.get();
-    let inner = v.intermediate_size.get();
-    let count = v.num_hidden_layers.get();
-    let epsilon = v.rms_norm_eps.unwrap_or(1e-6);
     ensure!(
         parent
             .architectures
             .as_deref()
             .is_none_or(|a| a == ["EmbeddingGemma2Model"])
             && v.model_type == "gemma4_vision"
-            && v.use_clipped_linears != Some(true)
-            && v.attention_bias != Some(true),
-        "EmbeddingGemma 2 vision encoder supports the original unclipped biasless Gemma 4 vision profile"
+            && v.rope_parameters.is_some(),
+        "EmbeddingGemma 2 vision encoder requires an original Gemma 4 vision config with axial RoPE parameters"
     );
-    ensure!(
-        count <= 512
-            && heads.is_multiple_of(kv_heads)
-            && head.is_multiple_of(4)
-            && [hidden, inner]
-                .into_iter()
-                .all(|n| i64::try_from(n).is_ok())
-            && v.rope_parameters.rope_type == "axial"
-            && v.rope_parameters.rope_theta.is_finite()
-            && v.rope_parameters.rope_theta > 0.
-            && epsilon.is_finite()
-            && epsilon > 0.,
-        "EmbeddingGemma 2 vision encoder has invalid layer count, head geometry, axial RoPE, or RMS epsilon"
-    );
-    let q = heads
-        .checked_mul(head)
-        .filter(|&w| i64::try_from(w).is_ok())
-        .context("EmbeddingGemma 2 query projection width exceeds Int64")?;
-    let kv = kv_heads * head;
-    let activation = match v
-        .hidden_activation
-        .as_deref()
-        .unwrap_or("gelu_pytorch_tanh")
-    {
-        "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
-        "gelu" => Activation::GeluErf,
-        a => bail!(
-            "EmbeddingGemma 2 vision encoder does not support activation {a:?}; supply the original GELU config"
-        ),
-    };
     let declared = declared_dtype(v.dtype.as_deref(), v.torch_dtype.as_deref())?.or(
         declared_dtype(parent.dtype.as_deref(), parent.torch_dtype.as_deref())?,
     );
-    let first = "layers.0.input_layernorm.weight";
     let mut found = ["vision_tower.encoder.", "model.vision_tower.encoder."]
         .into_iter()
         .filter(|p| {
             source
                 .tensors()
-                .any(|(key, _)| key == format!("{p}{first}"))
+                .any(|(key, _)| key == format!("{p}{FIRST_NORM}"))
         });
     let (Some(prefix), None) = (found.next(), found.next()) else {
         bail!("EmbeddingGemma 2 needs one original vision encoder namespace");
     };
-    let mut r = Roles::in_namespace(source, prefix, first, declared)?;
-    let dtype = r.dtype;
-    let mut blocks = Vec::with_capacity(count);
-    for i in 0..count {
-        let linear = |r: &mut Roles<'_>, role, out, inp| -> Result<Linear> {
-            Ok(Linear::new(
-                r.take_parameter(&format!("layers.{i}.{role}.linear.weight"), &[out, inp])?,
-                None,
-                dtype,
-            )?)
+    Ok((v.bind(source, prefix, declared)?, prefix))
+}
+
+impl Vision {
+    pub(crate) fn bind(
+        &self,
+        source: &crate::AdmittedSafeTensors,
+        prefix: &str,
+        declared: Option<DataType>,
+    ) -> Result<AxialVisionEncoder> {
+        let v = self;
+        let heads = v.num_attention_heads.get();
+        let kv_heads = v.num_key_value_heads.get();
+        let head = v.head_dim.get();
+        let hidden = v.hidden_size.get();
+        let inner = v.intermediate_size.get();
+        let count = v.num_hidden_layers.get();
+        let epsilon = v.rms_norm_eps.unwrap_or(1e-6);
+        ensure!(
+            v.use_clipped_linears != Some(true) && v.attention_bias != Some(true),
+            "Gemma 4 vision encoder supports unclipped biasless projections; use a checkpoint with use_clipped_linears=false and attention_bias=false"
+        );
+        let theta = if let Some(rope) = &v.rope_parameters {
+            ensure!(
+                rope.rope_type == "axial",
+                "Gemma 4 vision requires axial RoPE, got {:?}",
+                rope.rope_type
+            );
+            rope.rope_theta
+        } else {
+            100.
         };
-        let norm = |r: &mut Roles<'_>, role, width| -> Result<RmsNorm> {
-            Ok(RmsNorm::new(
-                r.take_parameter(&format!("layers.{i}.{role}.weight"), &[width])?,
-                epsilon,
-                DataType::Float32,
-            )?)
+        ensure!(
+            count <= 512
+                && heads.is_multiple_of(kv_heads)
+                && head.is_multiple_of(4)
+                && [hidden, inner]
+                    .into_iter()
+                    .all(|n| i64::try_from(n).is_ok())
+                && theta.is_finite()
+                && theta > 0.
+                && epsilon.is_finite()
+                && epsilon > 0.,
+            "Gemma 4 vision encoder has invalid layer count, head geometry, axial RoPE, or RMS epsilon"
+        );
+        let q = heads
+            .checked_mul(head)
+            .filter(|&w| i64::try_from(w).is_ok())
+            .context("EmbeddingGemma 2 query projection width exceeds Int64")?;
+        let kv = kv_heads * head;
+        let activation = match v
+            .hidden_activation
+            .as_deref()
+            .unwrap_or("gelu_pytorch_tanh")
+        {
+            "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
+            "gelu" => Activation::GeluErf,
+            a => bail!(
+                "EmbeddingGemma 2 vision encoder does not support activation {a:?}; supply the original GELU config"
+            ),
         };
-        blocks.push(AxialVisionBlock {
-            attention_norm: norm(&mut r, "input_layernorm", hidden)?,
-            query: linear(&mut r, "self_attn.q_proj", q, hidden)?,
-            key: linear(&mut r, "self_attn.k_proj", kv, hidden)?,
-            value: linear(&mut r, "self_attn.v_proj", kv, hidden)?,
-            query_norm: norm(&mut r, "self_attn.q_norm", head)?,
-            key_norm: norm(&mut r, "self_attn.k_norm", head)?,
-            attention_out: linear(&mut r, "self_attn.o_proj", hidden, q)?,
-            post_attention_norm: norm(&mut r, "post_attention_layernorm", hidden)?,
-            feed_forward_norm: norm(&mut r, "pre_feedforward_layernorm", hidden)?,
-            gate: linear(&mut r, "mlp.gate_proj", inner, hidden)?,
-            up: linear(&mut r, "mlp.up_proj", inner, hidden)?,
-            down: linear(&mut r, "mlp.down_proj", hidden, inner)?,
-            post_feed_forward_norm: norm(&mut r, "post_feedforward_layernorm", hidden)?,
-        });
-    }
-    ensure!(
-        r.source.is_empty(),
-        "unexpected EmbeddingGemma 2 tensor under {prefix}: {:?}",
-        r.source.keys().next()
-    );
-    Ok((
-        AxialVisionEncoder {
+        let mut r = Roles::in_namespace(source, prefix, FIRST_NORM, declared)?;
+        let dtype = r.dtype;
+        let mut blocks = Vec::with_capacity(count);
+        for i in 0..count {
+            let linear = |r: &mut Roles<'_>, role, out, inp| -> Result<Linear> {
+                Ok(Linear::new(
+                    r.take_parameter(&format!("layers.{i}.{role}.linear.weight"), &[out, inp])?,
+                    None,
+                    dtype,
+                )?)
+            };
+            let norm = |r: &mut Roles<'_>, role, width| -> Result<RmsNorm> {
+                Ok(RmsNorm::new(
+                    r.take_parameter(&format!("layers.{i}.{role}.weight"), &[width])?,
+                    epsilon,
+                    DataType::Float32,
+                )?)
+            };
+            blocks.push(AxialVisionBlock {
+                attention_norm: norm(&mut r, "input_layernorm", hidden)?,
+                query: linear(&mut r, "self_attn.q_proj", q, hidden)?,
+                key: linear(&mut r, "self_attn.k_proj", kv, hidden)?,
+                value: linear(&mut r, "self_attn.v_proj", kv, hidden)?,
+                query_norm: norm(&mut r, "self_attn.q_norm", head)?,
+                key_norm: norm(&mut r, "self_attn.k_norm", head)?,
+                attention_out: linear(&mut r, "self_attn.o_proj", hidden, q)?,
+                post_attention_norm: norm(&mut r, "post_attention_layernorm", hidden)?,
+                feed_forward_norm: norm(&mut r, "pre_feedforward_layernorm", hidden)?,
+                gate: linear(&mut r, "mlp.gate_proj", inner, hidden)?,
+                up: linear(&mut r, "mlp.up_proj", inner, hidden)?,
+                down: linear(&mut r, "mlp.down_proj", hidden, inner)?,
+                post_feed_forward_norm: norm(&mut r, "post_feedforward_layernorm", hidden)?,
+            });
+        }
+        ensure!(
+            r.source.is_empty(),
+            "unexpected Gemma 4 vision tensor under {prefix}: {:?}",
+            r.source.keys().next()
+        );
+        Ok(AxialVisionEncoder {
             hidden: v.hidden_size,
             heads: v.num_attention_heads,
             kv_heads: v.num_key_value_heads,
             head_width: v.head_dim,
-            theta: v.rope_parameters.rope_theta,
+            theta,
             epsilon,
             dtype,
             activation,
             blocks,
-        },
-        prefix,
-    ))
+        })
+    }
 }

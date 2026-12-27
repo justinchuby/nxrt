@@ -1846,6 +1846,18 @@ audio placeholder, then pass `inputs_embeds`, explicit `position_ids`, and
 KV state to the decoder. For ordinary decode use an empty feature tensor.
 Callers own preprocessing, tokenization, token selection, and transcript parsing.
 
+## Gemma 4 standalone vision
+
+`import_gemma4_vision_checkpoint` imports a standalone `Gemma4VisionModel`
+with unclipped, biasless projections and Float32 or BFloat16 weights. Pass
+processor-patchified Float32 RGB values in `[0, 1]` as `pixel_values`, and
+Int64 XY pairs as `pixel_position_ids` (`[-1, -1]` pads). Validate inputs
+against separate attention and pooling budgets before running. The packed
+`last_hidden_state` excludes padding and uses checkpoint precision; optional
+learned standardization runs in Float32 before the final cast.
+Clipped projections, pooling kernels of one, and parent generation
+checkpoints are not accepted by this route.
+
 ## EmbeddingGemma 2 text tokens
 
 Use `import_encoder_checkpoint` for `embedding_gemma2_text` or for the
