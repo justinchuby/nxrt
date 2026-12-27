@@ -24,8 +24,7 @@ pub(super) struct Policy {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ScorePort {
     Lengths,
-    // One exclusive key end per query. Other window bounds stay on Attention.
-    RowEnds,
+    Bounds(RowBounds),
     Rows(DataType, usize),
     // The graph broadcasts one column. Live lengths and windows remain
     // Attention operands because staging has no per-key storage.
@@ -34,6 +33,22 @@ pub(super) enum ScorePort {
     // vectors can have different values and must never share storage.
     Linear { index: usize, heads: usize },
     Shared { reader: usize },
+}
+
+/// Chronological bounds, independent of the window and live length.
+#[derive(Clone, Copy, PartialEq)]
+pub(in super::super) enum RowBounds {
+    End,
+    Interval,
+}
+
+impl RowBounds {
+    pub(super) fn words(self) -> usize {
+        match self {
+            Self::End => 1,
+            Self::Interval => 2,
+        }
+    }
 }
 
 impl Policy {
@@ -178,14 +193,20 @@ impl Policy {
                     if width == 1 {
                         ScorePort::Lengths
                     } else {
-                        ScorePort::RowEnds
+                        ScorePort::Bounds(RowBounds::End)
                     }
                 }
                 Some(KvScoreKind::Indices {
                     rule: KvIndexRule::SameChunk { size },
                     masked: false,
                     ..
-                }) if Some(size) == common_chunk => ScorePort::Lengths,
+                }) => {
+                    if Some(size) == common_chunk {
+                        ScorePort::Lengths
+                    } else {
+                        ScorePort::Bounds(RowBounds::Interval)
+                    }
+                }
                 Some(
                     KvScoreKind::Visibility { shared_heads, .. }
                     | KvScoreKind::Indices { shared_heads, .. },

@@ -140,7 +140,7 @@ fn chunk_prefixes(
     };
     // KV pool, block table, lengths, Q, two outputs and optional mask.
     let columns = pages * 16;
-    let mask_bytes = if size == 16 && !global { 0 } else { columns };
+    let mask_bytes = if size == 16 && !global { 0 } else { 8 };
     let limit = columns * 16 + pages * 4 + 16 + 16 + 32 + mask_bytes;
     let mut reader = store.compile_bound_rows(layout, region, placement, limit, false)?;
     let rows = [("q", &[0.; 4][..]), ("k", &[35., 1.]), ("v", &[35., -35.])];
@@ -195,7 +195,7 @@ fn chunk_prefixes(
     }
     let uploaded: u64 = reader
         .binding_transfers()
-        .filter(|(name, _)| name.starts_with("mask"))
+        .filter(|(name, _)| name.starts_with("bounds") || name.starts_with("mask"))
         .map(|(_, stats)| stats.host_upload_bytes)
         .sum();
     assert_eq!(uploaded, (cases.len() * mask_bytes) as u64);
@@ -909,15 +909,20 @@ fn projected_pages(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resu
                     && (width > 1 || mask_count > 0)
                 {
                     assert_eq!(stats["lengths"].host_upload_bytes, 16);
-                    assert!(stats.contains_key("mask"));
-                    assert!(!stats.contains_key("mask1"));
+                    if mask_count > 0 {
+                        assert!(stats.contains_key("mask"));
+                        assert!(!stats.contains_key("mask1"));
+                    } else {
+                        assert_eq!(stats["bounds"].host_upload_bytes, 2 * 8);
+                        assert!(!stats.contains_key("bounds1"));
+                    }
                 }
                 if width == 2 && mask_count == 2 {
                     assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 32);
                     assert_eq!(stats["mask1"].host_upload_bytes, 2 * 32 * 4);
                 }
                 if width == 3 {
-                    assert_eq!(stats["mask"].host_upload_bytes, 2 * 48);
+                    assert_eq!(stats["bounds"].host_upload_bytes, 2 * 8);
                     assert_eq!(stats["lengths"].host_upload_bytes, 16);
                 }
             }

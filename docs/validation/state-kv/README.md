@@ -426,11 +426,18 @@ skips the ends. With zero right extent and only the last key marked
 valid, a single 32,768-byte padding row suffices. The first 17 outputs
 are zero and the last sees that key. The mixed-window case keeps a
 single shared grid when one reader still needs lookahead.
+
+The same bank also splits at key 32,760, halfway through the final
+16-key page. With 18 trailing queries, ten read the earlier chunk and
+eight read the last eight keys. One pair of INT32 bounds per query
+costs 144 bytes for the batch. The fixture checks the exact binding
+budget, rejects one byte less and compares both heads against the
+expected averages (1 and 3 for the first value component).
 These counts describe input payloads. They exclude Q, page tables, KV
 updates, device padding and temporary buffers on unfused paths.
 
 The [indexed tests](../../../crates/nxrt-ep-drift/src/operators/attention/indexed.rs)
-reject changed comparisons and ramps, preserve graph outputs and
+reject changed comparisons, ramps and interval columns, preserve graph outputs and
 verify a streaming plan whose logical grid exceeds the tensor limit.
 The Metal case rebinds signed bounds across two heads and two lanes,
 with 48 and 768 keys to exercise both score paths.
