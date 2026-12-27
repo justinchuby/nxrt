@@ -18,7 +18,9 @@ mod attention;
 mod encoder;
 mod tdt;
 pub use attention::import_parakeet_attention_checkpoint;
-pub use encoder::import_parakeet_encoder_checkpoint;
+pub use encoder::{
+    ImportedParakeetCtc, import_parakeet_ctc_checkpoint, import_parakeet_encoder_checkpoint,
+};
 pub use tdt::{ImportedParakeetTdtStep, import_parakeet_tdt_step_checkpoint};
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("parakeet_tdt")
@@ -26,6 +28,8 @@ pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("par
 pub(crate) const ENCODER_REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("parakeet_encoder")
         .with_explicit_component("import_parakeet_encoder_checkpoint");
+pub(crate) const CTC_REGISTRATION: FamilyRegistration = FamilyRegistration::new("parakeet_ctc")
+    .with_explicit_component("import_parakeet_ctc_checkpoint");
 
 #[derive(Deserialize)]
 struct Parent {
@@ -56,14 +60,16 @@ impl Parent {
             resolver::checkpoint_identity(bytes)?.model_type == "parakeet_tdt",
             "Parakeet TDT import requires the original parakeet_tdt parent config"
         );
+        Self::parse_layout(bytes, "ParakeetForTDT")
+    }
+
+    fn parse_layout(bytes: &[u8], class: &str) -> Result<Self> {
         let cfg: Self =
-            serde_json::from_slice(bytes).context("read original Parakeet TDT encoder config")?;
+            serde_json::from_slice(bytes).context("read original Parakeet encoder config")?;
         ensure!(
-            cfg.architectures
-                .as_deref()
-                .is_none_or(|a| a == ["ParakeetForTDT"])
+            cfg.architectures.as_deref().is_none_or(|a| a == [class])
                 && cfg.encoder_config.model_type == "parakeet_encoder",
-            "Parakeet TDT import needs a ParakeetForTDT parent with nested parakeet_encoder config"
+            "Parakeet parent must declare {class} with nested parakeet_encoder config"
         );
         cfg.encoder_config.require_float32(declared_dtype(
             cfg.dtype.as_deref(),

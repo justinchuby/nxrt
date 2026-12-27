@@ -214,7 +214,9 @@ fn parakeet_tdt_relative_attention_uses_signed_query_key_offsets() {
 
 #[test]
 fn parakeet_tdt_subsampler_masks_after_not_before_first_convolution() {
-    use onnx_transformers_importer::import_parakeet_encoder_checkpoint;
+    use onnx_transformers_importer::{
+        import_parakeet_ctc_checkpoint, import_parakeet_encoder_checkpoint,
+    };
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({
         "model_type": "parakeet_tdt", "architectures": ["ParakeetForTDT"], "dtype": "float32",
@@ -378,6 +380,64 @@ fn parakeet_tdt_subsampler_masks_after_not_before_first_convolution() {
         assert_eq!(actual.dtype, expected.dtype);
         assert_eq!(actual.as_bytes(), expected.as_bytes());
     }
+    let ctc_root = tempfile::tempdir().unwrap();
+    let mut ctc_cfg = cfg.clone();
+    ctc_cfg["model_type"] = json!("parakeet_ctc");
+    ctc_cfg["architectures"] = json!(["ParakeetForCTC"]);
+    ctc_cfg["vocab_size"] = json!(3);
+    ctc_cfg["pad_token_id"] = json!(2);
+    for (role, shape, data) in [
+        ("weight", vec![3, 2, 1], vec![1f32, 2., 0., 1., -1., 0.]),
+        ("bias", vec![3], vec![0.125, 0.25, -0.5]),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("ctc_head.{role}"),
+            shape,
+            dtype: "F32",
+            bytes: data.into_iter().flat_map(f32::to_le_bytes).collect(),
+        });
+    }
+    write_checkpoint(ctc_root.path(), &ctc_cfg, &tensors, true);
+    let ctc = import_parakeet_ctc_checkpoint(
+        ctc_root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(ctc.blank_token_id, 2);
+    for tensor in &tensors[tensors.len() - 2..] {
+        let weight = ctc.weights.named_initializer(&tensor.name).unwrap();
+        assert_eq!(ctc.weights.bytes(weight.weight()).unwrap(), tensor.bytes);
+    }
+    let ctc_output = session(ctc.graph, ctc.weights, "none")
+        .run(&[("input_features", &mel), ("attention_mask", &mask)])
+        .unwrap();
+    let expected = out[0]
+        .to_vec_f32()
+        .chunks_exact(2)
+        .flat_map(|r| [r[0] + 2. * r[1] + 0.125, r[1] + 0.25, -r[0] - 0.5])
+        .collect::<Vec<_>>();
+    assert_eq!(ctc_output[0].shape, [1, 2, 3]);
+    assert_eq!(ctc_output[1].as_bytes(), out[1].as_bytes());
+    near(
+        &ctc_output[0].to_vec_f32(),
+        &expected,
+        "Parakeet CTC readout",
+    );
+    ctc_cfg["pad_token_id"] = json!(3);
+    fs::write(ctc_root.path().join("config.json"), ctc_cfg.to_string()).unwrap();
+    let Err(error) = import_parakeet_ctc_checkpoint(
+        ctc_root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    ) else {
+        panic!("CTC import accepted an out-of-vocabulary blank token");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("blank ID 3 is outside vocabulary 3")
+    );
     let norm = |[a, b]: [f32; 2]| {
         let mean = (a + b) * 0.5;
         let [a, b] = [a - mean, b - mean];
