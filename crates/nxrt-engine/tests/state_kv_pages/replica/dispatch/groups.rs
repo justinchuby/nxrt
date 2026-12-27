@@ -205,6 +205,11 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
             left: Some(1),
             right: None,
         },
+        KvVisibility {
+            causal: false,
+            left: Some(1),
+            right: Some(1),
+        },
     ];
     let q: Vec<_> = (0..8).flat_map(|i| [(i as f32 - 4.) / 16., 0.]).collect();
     let inputs = [("q", q.as_slice())];
@@ -269,7 +274,7 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
             assert_eq!(outputs.len(), 2);
             for (i, contexts) in outputs.iter().enumerate() {
                 let n = batch[i].0.rows();
-                assert_eq!(contexts.len(), 2);
+                assert_eq!(contexts.len(), rules.len());
                 for (local, context) in contexts.iter().enumerate() {
                     assert_eq!(context.len(), 16);
                     for lane in 0..8 {
@@ -279,8 +284,13 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                         let mut total = 0.;
                         let mut weighted = 0.;
                         for (k, &visible) in keep.iter().take(n).enumerate() {
-                            if local == 1 && !(pos - 1..=pos).contains(&(k as i32)) {
-                                continue;
+                            // Both bounded readers start at the same key.
+                            // Lookahead can expose key zero even at position -1.
+                            if local != 0 {
+                                let last = pos + i32::from(local == 2);
+                                if !(pos - 1..=last).contains(&(k as i32)) {
+                                    continue;
+                                }
                             }
                             if matches!(score, Score::Prefix | Score::PaddedPrefix)
                                 && k >= 15
@@ -335,7 +345,7 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                 assert_eq!(ports["lengths"].host_upload_bytes, 16);
                 assert_eq!(ports["blocks"].host_upload_bytes, 16);
                 assert_eq!(ports["q"].host_upload_bytes, 2 * 2 * 4 * 2 * 4);
-                assert!(!ports.contains_key("mask1"));
+                assert!(!ports.contains_key("mask1") && !ports.contains_key("mask2"));
                 match score {
                     Score::Plain => assert!(!ports.contains_key("mask")),
                     Score::Prefix => {

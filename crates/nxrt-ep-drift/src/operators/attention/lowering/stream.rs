@@ -101,7 +101,8 @@ pub(super) fn emit(
         _,
         _,
         window,
-        ..,
+        lookahead,
+        _,
     ] = d;
     let mut ports = vec![
         (c"query", query),
@@ -125,12 +126,14 @@ pub(super) fn emit(
     } else {
         "0".into()
     };
+    // Subtract the invisible suffix instead of adding a potentially
+    // large distance to the frontier. The left edge stays unshifted.
     let mut end = if flags & 1 != 0 {
-        "frontier + 1"
+        let span = if lengths.is_some() { queries } else { keys };
+        format!("valid - max(0, {} - qpos)", span - 1 - lookahead)
     } else {
-        "valid"
-    }
-    .to_owned();
+        "valid".to_owned()
+    };
     if let Some((port, shape)) = limits {
         ports.push((c"limits", port));
         let read = super::read_bounds(shape, heads);

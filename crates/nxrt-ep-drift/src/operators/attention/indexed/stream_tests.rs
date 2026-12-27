@@ -10,7 +10,7 @@ fn metal_grouped_long_history() -> Result<()> {
     let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
     let backend = Arc::new(Backend::load(&path)?);
     for (keys, window) in [(32768, 0), (528, 37)] {
-        compare::<32, 64>(backend.clone(), keys, window, 16, 5, false)?;
+        compare::<32, 64>(backend.clone(), keys, window, 16, 5, false, 0)?;
     }
     Ok(())
 }
@@ -21,7 +21,7 @@ fn metal_single_query_long_history() -> Result<()> {
     let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
     let backend = Arc::new(Backend::load(&path)?);
     for (keys, window) in [(32768, 0), (8192, 0), (4112, 37)] {
-        compare::<32, 64>(backend.clone(), keys, window, 1, 5, false)?;
+        compare::<32, 64>(backend.clone(), keys, window, 1, 5, false, 0)?;
     }
     Ok(())
 }
@@ -31,7 +31,7 @@ fn metal_single_query_long_history() -> Result<()> {
 fn metal_single_query_disjoint_pages() -> Result<()> {
     let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
     let backend = Arc::new(Backend::load(&path)?);
-    compare::<128, 128>(backend, 8192, 0, 1, 1024, false)
+    compare::<128, 128>(backend, 8192, 0, 1, 1024, false, 0)
 }
 
 #[test]
@@ -41,10 +41,23 @@ fn metal_streamed_log_normalizers_match_fp64() -> Result<()> {
     let backend = Arc::new(Backend::load(&path)?);
     for queries in [1, 16] {
         for (keys, window) in [(32768, 0), (528, 37)] {
-            compare::<32, 64>(backend.clone(), keys, window, queries, 5, true)?;
+            compare::<32, 64>(backend.clone(), keys, window, queries, 5, true, 0)?;
         }
     }
-    compare::<128, 128>(backend, 8192, 0, 1, 1024, true)
+    compare::<128, 128>(backend, 8192, 0, 1, 1024, true, 0)
+}
+
+#[test]
+#[ignore = "requires a built Drift Metal backend and a Metal device"]
+fn metal_indexed_lookahead() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+    let backend = Arc::new(Backend::load(&path)?);
+    assert!(backend.builder_api.supports_subgroup());
+    // Materialized scores, streaming and streaming with log normalizers.
+    for (keys, window, log) in [(48, 4, false), (528, 4, false), (32768, 0, true)] {
+        compare::<32, 64>(backend.clone(), keys, window, 16, 5, log, 3)?;
+    }
+    Ok(())
 }
 
 fn compare<const D: usize, const V: usize>(
@@ -54,11 +67,12 @@ fn compare<const D: usize, const V: usize>(
     queries: usize,
     pages: usize,
     log_normalizer: bool,
+    lookahead: usize,
 ) -> Result<()> {
     let spec = AttentionSpec {
         q_heads: None,
         kv_heads: None,
-        causal: true,
+        right: Some(lookahead as i64),
         window,
         scale: Some(0.25),
         softcap: 3.0,
@@ -164,11 +178,14 @@ fn compare<const D: usize, const V: usize>(
         for (row, actual) in out.chunks_exact(V).enumerate() {
             let batch = row / (4 * queries);
             let head = row / queries % 4;
-            let end = (lengths[batch] + row % queries + 1).saturating_sub(queries);
+            let origin_end = lengths[batch] + row % queries + 1;
+            let end = (origin_end + lookahead)
+                .saturating_sub(queries)
+                .min(lengths[batch]);
             let start = if window == 0 {
                 0
             } else {
-                end.saturating_sub(window as usize)
+                origin_end.saturating_sub(queries + window as usize)
             };
             // Collapse repeated physical rows only in the reference.
             let mut counts = vec![0u32; 16 * pages];
@@ -301,19 +318,20 @@ fn metal_bias_and_unmasked_rows_skip_zero_weight_values() -> Result<()> {
     }
     // Repeat the same ten rows as ten independent decode heads. The
     // fixed bank has no lengths and must use the top-left causal origin.
-    for (queries, live, biased) in [
-        (5, true, false),
-        (5, true, true),
-        (1, true, false),
-        (1, true, true),
-        (1, false, false),
-        (1, false, true),
+    for (queries, live, biased, right) in [
+        (5, true, false, None),
+        (5, true, true, None),
+        (1, true, false, None),
+        (1, true, true, None),
+        (1, false, false, Some(0)),
+        (1, false, false, Some(1)),
+        (1, false, true, None),
     ] {
         let heads = 10 / queries;
         let spec = AttentionSpec {
             q_heads: None,
             kv_heads: None,
-            causal: !live && !biased,
+            right,
             window: -1,
             scale: None,
             softcap: 0.,
@@ -380,7 +398,7 @@ fn metal_bias_and_unmasked_rows_skip_zero_weight_values() -> Result<()> {
             let h = i / 5;
             let log = if biased {
                 [f32::INFINITY, f32::NAN, f32::NEG_INFINITY, 2f32.ln(), 0.][i % 5]
-            } else if live {
+            } else if live || right == Some(1) {
                 2f32.ln()
             } else {
                 0.
@@ -392,7 +410,7 @@ fn metal_bias_and_unmasked_rows_skip_zero_weight_values() -> Result<()> {
             );
             let want = if biased {
                 [[7., f32::NAN, 0., 4., 2.], [9., f32::NAN, 0., 4., 6.]][h][i % 5]
-            } else if live {
+            } else if live || right == Some(1) {
                 4.
             } else {
                 2.

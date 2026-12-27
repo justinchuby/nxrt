@@ -1394,16 +1394,27 @@ mod tests {
 
     #[test]
     fn streaming_broadcast_padding_skips_an_oversized_combined_grid() {
-        let mut g = with_bounds(65536, 4096, false, true);
-        add_padding(&mut g, 1, 3 * 65536, true);
-        Fuse { subgroup: true }
-            .run(&mut g, &PassContext::new())
-            .unwrap();
-        g.validate().unwrap();
-        assert_eq!(g.num_nodes(), 1);
-        let p = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
-        assert_eq!(p.inputs[3], [1, 2, 1, 3 * 65536]);
-        assert_eq!(p.inputs[4], [2, 2, 4096, 2]);
+        for right in [None, Some(3)] {
+            let mut g = with_bounds(65536, 4096, false, true);
+            if let Some(distance) = right {
+                let id = g.value(g.outputs()[0]).producer().unwrap();
+                g.node_mut(id).attributes_mut().insert(
+                    "right_window_size".into(),
+                    nxrt_ir::Attribute::Int(distance),
+                );
+            }
+            add_padding(&mut g, 1, 3 * 65536, true);
+            Fuse { subgroup: true }
+                .run(&mut g, &PassContext::new())
+                .unwrap();
+            g.validate().unwrap();
+            assert_eq!(g.num_nodes(), 1);
+            let p = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+            assert_eq!(p.inputs[3], [1, 2, 1, 3 * 65536]);
+            assert_eq!(p.inputs[4], [2, 2, 4096, 2]);
+            assert_eq!(p.geometry[8] & 1, i32::from(right.is_some()));
+            assert_eq!(p.geometry[14], right.unwrap_or(0) as i32);
+        }
     }
 
     #[test]

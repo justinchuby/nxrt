@@ -94,7 +94,7 @@ pub(super) fn emit(
         _,
         _,
         window,
-        _,
+        lookahead,
         _,
     ] = geometry;
     let packed = |v: &Value, shape: &[usize]| {
@@ -131,6 +131,14 @@ pub(super) fn emit(
         }
         extra = &[];
     }
+    // Both materialized presents and separate history use the same
+    // absolute right edge. Subtract the suffix hidden at each query.
+    let total = past + keys;
+    let end = if flags & 1 != 0 {
+        format!("{total} - max(0, {} - pos)", keys - 1 - lookahead)
+    } else {
+        total.to_string()
+    };
     let (key, value, keys, history_len) = match outputs.as_slice() {
         [k, v] => (k, v, past + keys, 0),
         _ => (key, value, keys, past),
@@ -167,11 +175,6 @@ pub(super) fn emit(
         format!("max(0, pos + {past} + 1 - {window})")
     } else {
         "0".into()
-    };
-    let end = if flags & 1 != 0 {
-        format!("min({keys}, pos + 1 + {past})")
-    } else {
-        keys.to_string()
     };
     let padding = if rows * vd % 2 == 1 {
         format!(
@@ -213,13 +216,12 @@ pub(super) fn emit(
     let mut bindings = vec![(c"query", query), (c"key", key), (c"value", value)];
     // Private read-only cache specialization. Only the valid prefix and
     // the newly projected rows participate in the online softmax.
-    let (history, select, end) = match extra {
+    let (history, select) = match extra {
         [] => (
             String::new(),
             format!(
                 "int index = base + i * {stride}; device const {elem}* key_data = k; device const {elem}* value_data = v;"
             ),
-            end,
         ),
         [mask, pk, pv]
             if flags & !5 == 0
@@ -246,12 +248,7 @@ pub(super) fn emit(
     device const {elem}* value_data = i < {past} ? pv : v;
 "#
             );
-            let bound = if flags & 1 != 0 {
-                format!("min({}, {past} + pos + 1)", past + keys)
-            } else {
-                (past + keys).to_string()
-            };
-            (history, select, bound)
+            (history, select)
         }
         _ => return Err(fail()),
     };
@@ -549,7 +546,7 @@ mod tests {
                     half::bf16::from_bits(x).to_f32()
                 }
             };
-            for (dims, causal, sequence_first) in [
+            for (dims, causal, right, sequence_first) in [
                 ([1, 8, 2, 8, 33, 256, 256], false),
                 // 33 keys per split, with a short final split and value stripe.
                 ([1, 4, 2, 3, 259, 128, 129], false),
@@ -561,10 +558,17 @@ mod tests {
                 ([1, 1, 1, 1, 3, 8, 259], false),
             ]
             .into_iter()
-            .flat_map(|(dims, causal)| [false, true].map(|seq| (dims, causal, seq)))
+            .map(|(dims, causal)| (dims, causal, None))
+            .chain([([1, 4, 2, 7, 11, 8, 5], false, Some(2usize))])
+            .flat_map(|(dims, causal, right)| [false, true].map(|seq| (dims, causal, right, seq)))
             {
                 let [b, h, kv, s, t, d, v] = dims;
-                let g = graph(dtype, dims, causal, sequence_first);
+                let mut g = graph(dtype, dims, causal, sequence_first);
+                if let Some(distance) = right {
+                    g.node_mut(NodeId(0))
+                        .attributes_mut()
+                        .insert("right_window_size".into(), Attribute::Int(distance as i64));
+                }
                 let kernel =
                     prepare_graph_op(backend.primitive_api.clone(), &g, g.node(NodeId(0)))?;
                 let layouts = g
@@ -628,6 +632,8 @@ mod tests {
                     };
                     let range = if causal {
                         pos.saturating_sub(1)..pos + 1
+                    } else if let Some(distance) = right {
+                        0..(pos + distance + 1).min(t)
                     } else {
                         0..t
                     };

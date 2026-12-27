@@ -1137,7 +1137,7 @@ fn compile(
                 query_heads: heads,
                 lengths: None,
                 mask: None,
-                causal: true,
+                right: Some(0),
                 causal_offset: past,
                 scale,
                 softcap,

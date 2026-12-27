@@ -3032,8 +3032,16 @@ The causal arm of the predicate already holds. A negative frontier admits
 no keys. Keep the original input checks and any explicit holes. A shared
 padding vector then needs only one row. A reader with lookahead keeps
 the original predicate for the whole group so no second mask is staged.
-Drift uses the causal shader for an explicit zero right extent. Positive
-right extents without causality still require another implementation.
+
+Drift computes the right edge inside the kernel. With live length L,
+U queries, zero-based row i and inclusive right distance R, the exclusive
+end is `L - max(0, U - 1 - R - i)`. An end at or below zero hides every
+key. Causality forces R to zero. For fixed banks and appends, substitute
+the total key count for L and the new key count for U. Clip R to the
+largest observable distance before narrowing to shader integers.
+Compute the left edge from the original position. Intersect both edges
+with any explicit bounds, padding and holes. No extra window tensor or
+change to the stored history is needed.
 
 For a group that still needs the predicate, the replica can upload
 one exclusive end per query as INT32 [B,1,U,1]. A single trailing query
@@ -4500,6 +4508,7 @@ creates independent invocations with the same alignment.
 L = 2, U = 4        query index   0   1   2   3
                     position     -2  -1   0   1
                     causal keys   ∅   ∅   0   0,1
+                    right = 1     ∅   0  0,1 0,1
                     full keys    0,1 0,1 0,1 0,1
 ```
 

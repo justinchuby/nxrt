@@ -879,11 +879,25 @@ checks the result against the selected physical rows.
 
 Run the same engine test binary with `--ignored --exact
 replica::dispatch::groups::metal_grouped_bank_keeps_one_table_and_compact_padding`
-under the lock. Enable both timing variables above with partition
-compilation on. Sum `repacked_bytes` across the `drift-metal inputs=`
-lines. The fixture reads two histories (2 and 17 tokens), four query
-positions each and two readers. It covers plain, padding, bias and chunk
-rules with dynamic and bound readers, eight calls in total.
+under the lock with partition compilation enabled. The current fixture
+uses histories of 2 and 17 tokens, four query positions each and three
+readers. The causal and bidirectional local readers share the same left
+edge. Only the latter can see key zero at position −1. The third reader
+has no window. Native CPU and exclusive Drift Metal both passed the
+dynamic and bound checks. With a padded prefix, the bound reader uploads
+64 bytes of padding and 32 bytes of ends across all three readers.
+These are Host binding counters before private packing.
+
+Run `bazel-bin/_nxrt-ep-drift-test --ignored --test-threads=1 lookahead
+metal_direct_half_attention` with the same Metal backend. This checks
+short and streaming indexed reads against FP64 through 32K keys, dense
+and flash appends against uniform-logit means, and FP16 and BF16 reads
+in both layouts. The runs above check correctness without timing.
+
+The historical measurements below used two readers and only plain,
+padding, bias and chunk rules, eight calls in total. They sum
+`repacked_bytes` across the `drift-metal inputs=` lines with both timing
+variables enabled and partition compilation on.
 
 |Debug plugin on the same Metal backend|Graph executions|Repacked input bytes|
 |---|---:|---:|
