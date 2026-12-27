@@ -11,6 +11,40 @@ pub struct ViewLayer {
     pub projection: Linear,
     pub ff: Mlp,
 }
+pub struct GlyphPrior {
+    pub glyph: Mlp,
+    pub table: Parameter,
+    pub projection: Mlp,
+}
+pub enum ViewCondition {
+    Caption(Box<Linear>),
+    Glyph(Box<GlyphPrior>),
+}
+impl ViewCondition {
+    fn width(&self) -> usize {
+        match self {
+            Self::Caption(m) => m.input_width(),
+            Self::Glyph(m) => m.glyph.input_width(),
+        }
+    }
+    fn prepare(&self, g: &mut GraphBuilder, b: usize, n: usize) -> Result<Option<Value>> {
+        let Self::Glyph(prior) = self else {
+            return Ok(None);
+        };
+        let ids = g.input("prior_token_id", DataType::Int64, vec![b.into(), n.into()])?;
+        let drop = g.input("prior_token_drop", DataType::Bool, vec![b.into(), n.into()])?;
+        let op = &mut g.ops();
+        let rows = crate::nn::read_parameter_rows(op, &prior.table, &ids, F)?;
+        let drop = unsqueeze(op, &drop, &[2])?;
+        // Drop embeddings before the biased projection, including unconditional CFG.
+        let rows = op.onnx(
+            "Where",
+            &[(&drop).into(), Input::F32(0.), (&rows).into()],
+            &[],
+        )?;
+        prior.projection.forward(op, rows).map(Some)
+    }
+}
 pub struct View {
     pub layout: ViewLayout,
     pub batch: usize,
@@ -19,7 +53,7 @@ pub struct View {
     pub patch: usize,
     pub heads: usize,
     pub sample: Linear,
-    pub caption: Linear,
+    pub conditioning: ViewCondition,
     pub time: Mlp,
     pub condition: Mlp,
     pub condition_width: usize,
@@ -68,7 +102,7 @@ impl View {
         let max_width = [
             self.sample.input_width(),
             self.output.output_width(),
-            self.caption.input_width(),
+            self.conditioning.width(),
             d,
             self.condition_width,
         ]
@@ -89,11 +123,17 @@ impl View {
         let caption = g.input(
             "encoder_hidden_states",
             F,
-            vec![b.into(), t.into(), self.caption.input_width().into()],
+            vec![b.into(), t.into(), self.conditioning.width().into()],
         )?;
         let time = g.input("timestep", F, vec![b.into()])?;
-        let sizes = ["original_size", "crop_coords", "target_size"]
-            .into_iter()
+        let prior = self.conditioning.prepare(&mut g, b, n)?;
+        let keys = if prior.is_some() {
+            &["crop_coords", "target_size"][..]
+        } else {
+            &["original_size", "crop_coords", "target_size"][..]
+        };
+        let sizes = keys
+            .iter()
             .map(|key| g.input(key, F, vec![b.into(), 2usize.into()]))
             .collect::<Result<Vec<_>>>()?;
         let mask = matches!(self.layout, ViewLayout::Rotary { masked: true, .. })
@@ -106,7 +146,7 @@ impl View {
             max_period: 10000.,
             cosine_first: true,
         };
-        let time = features(d).forward(op, time)?;
+        let time = features(self.time.input_width()).forward(op, time)?;
         let time = self.time.forward(op, time)?;
         let sizes = op.onnx(
             "Concat",
@@ -124,7 +164,13 @@ impl View {
         let x = op.transpose(&x, &[0, 2, 4, 1, 3, 5])?;
         let x = op.reshape_to(&x, &[0, n as i64, -1])?;
         let mut x = self.sample.forward(op, x)?;
-        let mut text = self.caption.forward(op, caption)?;
+        if let Some(prior) = prior {
+            x = op.add(&x, &prior)?;
+        }
+        let mut text = match &self.conditioning {
+            ViewCondition::Caption(m) => m.forward(op, caption)?,
+            ViewCondition::Glyph(m) => m.glyph.forward(op, caption)?,
+        };
         let head = d / self.heads;
         let attn = match self.layout {
             ViewLayout::Additive { side } => {

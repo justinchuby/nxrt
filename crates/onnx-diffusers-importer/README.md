@@ -615,3 +615,20 @@ pixel coordinates. For masked V4 supply `attention_mask` [batch, text
 tokens] with 1 for real tokens and 0 for padding. The graph generates
 the position and conditioning embeddings and returns one NCHW prediction
 as `noise_pred`. Text encoding and scheduler steps are external.
+
+### GLM-Image
+
+Select `CogViewModel::GlmImage { attention_mask }` in `CogView`. The
+standalone transformer shares the CogView4 raster and mask conventions.
+Supply glyph features as `encoder_hidden_states`, plus `sample`, `timestep`,
+`crop_coords` and `target_size`. Omit `original_size`. Two additional
+inputs have shape [batch, patch rows × patch columns] in raster order.
+
+* `prior_token_id` contains Int64 indices into the checkpoint codebook.
+* `prior_token_drop` contains Boolean flags. True clears the selected row
+  before projection. Pass all true for the unconditional guidance branch.
+
+The graph looks up selected rows at source precision and computes the
+glyph and prior projections. Token generation, upsampling to the patch
+grid and glyph encoding are external. This profile does not consume
+reference-image KV caches.

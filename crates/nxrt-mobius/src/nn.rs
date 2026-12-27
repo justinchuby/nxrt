@@ -710,6 +710,10 @@ pub struct Mlp {
     activation: Activation,
 }
 impl Mlp {
+    pub(crate) fn input_width(&self) -> usize {
+        self.up.input_width()
+    }
+
     pub fn new(up: Linear, down: Linear, activation: Activation) -> Result<Self> {
         if up.output_width() != down.input_width() {
             return Err(invalid(
