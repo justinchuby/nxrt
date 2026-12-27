@@ -697,8 +697,8 @@ impl AttentionSpec {
         if require_materialized_scores {
             checked_dims(&score_shape)?;
         } else {
-            // Sparse-indexed Attention never materializes the O(qh * qseq * total)
-            // score cube or O(qseq * total) mask; only validate individual axes.
+            // Streaming and sparse kernels have no dense score tensor.
+            // Their callers validate the actual mask storage separately.
             for &dim in &score_shape {
                 if dim == 0 || dim > i32::MAX as usize {
                     return None;

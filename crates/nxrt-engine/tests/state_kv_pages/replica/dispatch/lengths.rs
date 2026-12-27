@@ -232,6 +232,16 @@ fn exercise_policies(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Re
 
 #[test]
 fn two_slots_span_a_32k_boundary() -> anyhow::Result<()> {
+    boundary(None)
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement"]
+fn metal_reads_committed_32k_bank() -> anyhow::Result<()> {
+    boundary(Some(metal()?))
+}
+
+fn boundary(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
     use nxrt_engine::native_decode::PagedChunk;
     let store = PagedKvStore::new(PagedKvCache::new_with_tensor_config(
         PageTensorConfig {
@@ -364,7 +374,7 @@ fn two_slots_span_a_32k_boundary() -> anyhow::Result<()> {
         assert_eq!(mask_bytes, (input_count * 2 * (EDGE + 16) * 4) as u64);
         assert_eq!(lengths, if distinct { 0 } else { 16 });
     }
-    super::groups::long_bank(&store, accepted.get())?;
+    super::groups::long_bank(&store, accepted.get(), plugin)?;
     assert_eq!(&head.version()?, accepted.version());
     Ok(())
 }

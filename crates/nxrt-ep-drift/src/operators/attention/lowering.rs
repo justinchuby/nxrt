@@ -1,5 +1,7 @@
 //! Shared attention scores, row softmax, value reduction and cache assembly.
 
+pub(super) mod stream;
+
 use nxrt_ep_api::{EpError, Result};
 
 use crate::region::builder::{Api, Builder, Value};
@@ -620,6 +622,24 @@ impl<P> From<Option<([i32; 4], super::FlatCache)>> for CacheLayout<P> {
     }
 }
 
+// The batch selects the table row, the local KV head selects the
+// interleaved vector within each physical token.
+fn indexed_read(
+    pages: super::indexed::Pages,
+    kv_heads: i32,
+    tensor: &str,
+    position: &str,
+    head: &str,
+    slice: &str,
+) -> String {
+    let size = pages.size;
+    let cols = pages.columns;
+    let index = format!("({head} / {kv_heads} * {cols} + {position} / {size})");
+    let page = format!("args.blocks.Read(0, 0, {index} / 4, 0)[{index} % 4]");
+    let row = format!("({position} % {size}) * {kv_heads} + {head} % {kv_heads}");
+    format!("args.{tensor}.Read({row}, {page}, {slice}, 0)")
+}
+
 impl<P> CacheLayout<P> {
     fn append(prefix: P, shape: [i32; 4], heads: i32, tokens: i32, width: i32) -> Option<Self> {
         let words = heads.checked_mul(tokens)?.checked_mul(width)?;
@@ -641,15 +661,9 @@ impl<P> CacheLayout<P> {
                 kv_heads,
             } => {
                 inputs.push((c"blocks", table));
-                let size = pages.size;
                 let cols = pages.columns;
-                // The shader head already accounts for query grouping. The
-                // batch selects the table row, the local KV head selects
-                // the interleaved vector within each physical token.
-                let index = format!("({head} / {kv_heads} * {cols} + {position} / {size})");
-                let page = format!("args.blocks.Read(0, 0, {index} / 4, 0)[{index} % 4]");
-                let row = format!("({position} % {size}) * {kv_heads} + {head} % {kv_heads}");
-                let read = format!("args.{tensor}.Read({row}, {page}, {slice}, 0)");
+                let size = pages.size;
+                let read = indexed_read(pages, kv_heads, tensor, position, head, slice);
                 return ([1, batches * kv_heads, cols * size, shape[3]], Some(read));
             }
             Self::Flat(full, kind) => {
@@ -3241,6 +3255,21 @@ pub(super) fn compile_with_pages(
                 .map(|t| (p, t))
         })
         .transpose()?;
+    if let (Some((pages, blocks)), Some(lengths)) = (table, lengths)
+        && builder.supports_subgroup()
+        && stream::eligible(d)
+    {
+        let output = stream::emit(&mut builder, d, pages, [q, k, v, lengths, blocks], mask)?;
+        return builder.finish(&[output]);
+    }
+    // Recheck at preparation in case a private rewrite is presented to a
+    // backend with different capabilities. Never allocate oversized scores.
+    if pages.is_some()
+        && super::checked_dims(&[batch as usize, qh as usize, queries as usize, keys as usize])
+            .is_none()
+    {
+        return Err(EpError::KernelFailed("indexed Attention scores exceed the Drift tensor limit on this backend, reduce the query batch or use a streaming provider".into()));
+    }
     let layout = || match table {
         Some((pages, table)) => CacheLayout::Indexed {
             table,

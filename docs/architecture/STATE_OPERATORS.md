@@ -3392,7 +3392,21 @@ lane when the graph supplies `nonpad_kv_seqlen`. Without lengths the
 multi-row case stays eligible for tiled attention. Drift packs each
 Boolean row into 32-bit words for indexed reads. At 32,768 keys the
 shader input is 4,096 bytes per row. The engine binding remains byte
-addressed. The indexed path still materializes scores and probabilities.
+addressed.
+
+On a backend with 32-lane subgroups, Drift can stream an indexed FP32
+row with live lengths, multiple queries, at least 512 logical key slots
+and key and value widths up to 128 each. One subgroup owns a query and
+head. It scans 32 keys at a time to compute the row maximum and normalizer.
+A second pass recomputes weights and reads V only for nonzero probability.
+This trades a second K read for eliminating the two dense intermediate
+matrices. In particular, a NaN in V cannot poison a row after its weight
+has rounded to zero. Caller-supplied biases retain their declared shape.
+
+The [Metal comparison](../validation/state-kv/README.md#streaming-indexed-attention)
+separates provider workspace from binding bytes. Other indexed shapes keep
+the three-stage implementation. If the score matrix exceeds the individual
+tensor limit, only a proven streaming path may claim the rewrite.
 
 For a graph with an append, reserve a writer per lineage. The engine
 appends each row to a private fork before serving the readers from a

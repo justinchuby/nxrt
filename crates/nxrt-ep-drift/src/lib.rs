@@ -1231,7 +1231,9 @@ impl ExecutionProvider for DriftProvider {
         // lowering can rely on literal ONNX defaults, but Drift still uses
         // physical arity to select kernels. Keep optional ports untouched.
         if whole_partition_enabled() && self.backend.supports_whole_graph() {
-            passes.push(Box::new(attention::indexed::Fuse));
+            passes.push(Box::new(attention::indexed::Fuse {
+                subgroup: self.backend.builder_api.supports_subgroup(),
+            }));
             passes.push(Box::new(drift::graph::prefix::Fuse));
         }
         passes.push(Box::new(region_defaults()));
