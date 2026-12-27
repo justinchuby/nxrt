@@ -60,6 +60,14 @@ pub fn import_sam3_tracker_frame_selector(
 }
 
 impl Sam3TrackerFrameSelector {
+    /// Ordinary tracked frames strictly older than this cutoff can be evicted
+    /// before `next_frame`, provided the stream will only advance forward.
+    /// Conditioning frames never qualify: even old ones can supply pointers.
+    pub fn forward_stream_eviction_cutoff(&self, next_frame: usize) -> usize {
+        let retained_distance = self.recent_memory.max(self.pointer_window - 1);
+        next_frame.saturating_sub(retained_distance)
+    }
+
     /// Plan reads for one object's tracking step. Keep conditioning frames in
     /// insertion order for stable ties. Use `None` for a streaming video and
     /// `Some(total_frames)` for a finite video. The initial conditioning frame
@@ -96,6 +104,7 @@ impl Sam3TrackerFrameSelector {
                     entry.frame
                 );
             }
+
             Ok::<_, anyhow::Error>(index)
         };
         let mut unselected = index(conditioning)?;
@@ -184,5 +193,43 @@ impl Sam3TrackerFrameSelector {
                     .collect()
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_eviction_keeps_the_full_spatial_and_pointer_read_windows() {
+        let conditioning = [Sam3TrackerStoredFrame { frame: 0, slot: 0 }];
+        let tracked = (1..8)
+            .map(|frame| Sam3TrackerStoredFrame {
+                frame,
+                slot: frame as i64,
+            })
+            .collect::<Vec<_>>();
+        for (recent_memory, pointer_window, expected_cutoff) in [(2, 6, 3), (5, 2, 3), (0, 1, 8)] {
+            let selector = Sam3TrackerFrameSelector {
+                conditioning_limit: None,
+                recent_memory,
+                pointer_window,
+                temporal_pointer_positions: false,
+            };
+            let cutoff = selector.forward_stream_eviction_cutoff(8);
+            assert_eq!(cutoff, expected_cutoff);
+            assert_eq!(selector.forward_stream_eviction_cutoff(0), 0);
+            let retained = &tracked[tracked.partition_point(|entry| entry.frame < cutoff)..];
+            for current in 8..=15 {
+                let full = selector
+                    .select(current, false, None, &conditioning, &tracked)
+                    .unwrap();
+                let bounded = selector
+                    .select(current, false, None, &conditioning, retained)
+                    .unwrap();
+                assert_eq!(full, bounded, "next frame {current}");
+                assert!(bounded.read_pointer_slots.contains(&0));
+            }
+        }
     }
 }
