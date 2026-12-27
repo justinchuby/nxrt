@@ -795,6 +795,39 @@ impl PluginDeviceStream {
         Arc::ptr_eq(&self.stream.runtime, &other.stream.runtime)
     }
 
+    fn source_buffer<'t>(&self, tensor: &'t PluginDeviceTensor) -> Result<&'t Rc<DeviceBuffer>> {
+        let HostOrtValueStorage::Resident(buffer) = &tensor.0.storage else {
+            unreachable!("completed tensor has a resident owner");
+        };
+        let origin = &self.stream.runtime;
+        if !Arc::ptr_eq(&buffer.allocator.runtime, origin)
+            || buffer.info != origin.device.as_ref().expect("Device stream").info
+        {
+            return Err(kernel_error(
+                "resident handoff needs the tensor's exact source runtime. Pass its issuing stream",
+            ));
+        }
+        Ok(buffer)
+    }
+
+    pub(in crate::abi) fn check_input_source(
+        &self,
+        tensor: &PluginDeviceTensor,
+        contract: &Partition,
+        slot: usize,
+    ) -> Result<()> {
+        let spec = upload_spec(contract, slot)?;
+        let buffer = self.source_buffer(tensor)?;
+        if !matches_port(spec, &tensor.0, buffer)? {
+            let actual = bound_tensor_spec(&tensor.0, buffer.len)?;
+            return Err(kernel_error(format!(
+                "Device input {slot} requires {:?} {:?}, got {:?} {:?}. Supply a matching tensor or convert explicitly",
+                spec.dtype, spec.shape, actual.dtype, actual.shape
+            )));
+        }
+        Ok(())
+    }
+
     /// Retain a read-only allocation within a runtime, or explicitly bridge
     /// one completed tensor through a bounded Host allocation. Both copies
     /// are synchronous. Set the budget to zero to require direct sharing.
@@ -804,19 +837,9 @@ impl PluginDeviceStream {
         tensor: &PluginDeviceTensor,
         host_staging_limit: usize,
     ) -> Result<PluginDeviceTensor> {
-        let HostOrtValueStorage::Resident(buffer) = &tensor.0.storage else {
-            unreachable!("completed tensor has a resident owner");
-        };
+        let buffer = source.source_buffer(tensor)?;
         let runtime = &self.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
-        let origin = &source.stream.runtime;
-        if !Arc::ptr_eq(&buffer.allocator.runtime, origin)
-            || buffer.info != origin.device.as_ref().expect("Device stream").info
-        {
-            return Err(kernel_error(
-                "resident handoff needs the tensor's exact source runtime. Pass its issuing stream",
-            ));
-        }
         let spec = bound_tensor_spec(&tensor.0, buffer.len)?;
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;

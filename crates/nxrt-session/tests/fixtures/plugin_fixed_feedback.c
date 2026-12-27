@@ -3,6 +3,8 @@
 #include "plugin_device_profile.c"
 #include "../../../nxrt-ep-api/include/nxrt_ep_extensions.h"
 
+size_t fixture_feedback_copies(void) { return copies; }
+
 static uint8_t ordered_pair(const OrtNodeComputeInfo *info, uintptr_t stream) {
     return mode == 18 && info && stream;
 }
