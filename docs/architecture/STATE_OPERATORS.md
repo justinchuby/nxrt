@@ -633,7 +633,8 @@ interval and explicit mask.
 
 |Reader|First query|Valid keys|
 |---|---:|---:|
-|Native KVAttention|L − U|L|
+|Native KVAttention without lengths|L − U|L|
+|Native KVAttention with prefix N|N − U|N|
 |[Standard Attention](https://onnx.ai/onnx/operators/onnx__Attention.html) with P past keys and T new keys|P|P + T|
 |Standard Attention with neither past nor lengths|0|L|
 |Standard Attention with nonpad length N|N − U|N|
@@ -645,7 +646,11 @@ survive. Reading the concatenated bank with no past or length inputs gives
 let a fused reader use the native end alignment. Recheck shared symbols
 when binding. No position rule can shorten the published history.
 
-The seventh standard input can provide a frontier in two ways.
+Native input four is the optional INT64 graph input `nonpad_kv_seqlen[B]`.
+Omit slot three with an empty name when no mask is needed. Export maps
+this to standard input seven, including on noncausal reads. Both ingress
+paths record `KvAlignment::External` on that reader. The seventh standard
+input can provide a frontier in two ways.
 
 - `Expand(Shape(K, 2:3), Shape(K, 0:1))` proves the entire key is valid.
   The row proof can absorb all three nodes, including shared ones.
@@ -659,6 +664,14 @@ be negative. Intersect its window with [0, N) and any explicit mask. Keep
 the original key axis for addressing that mask. A zero prefix yields empty
 rows. The length controls visibility only. It never changes the history
 length, commit cursor, or another reader's alignment.
+
+The CPU tensor kernel validates the same interval `0..=L` for every lane
+before computing the context. It borrows an aligned, contiguous INT64
+vector directly. Only private `StorageAttention` also accepts INT32 lengths.
+For a block of queries, the longest valid prefix gives an upper bound
+on the keys needed by every lane. Shorter lanes still apply their own
+padding, causal alignment and mask. No separate per-lane offset or padding
+array is needed.
 
 Probe `KvReaderOptions::alignment` for every reader. Direct FP32 rows
 consume `KvRowMask::ValidLength` as one borrowed INT64 per lane and
@@ -2156,8 +2169,8 @@ A → B → A using the original pin on A when the epoch still matches.
 Every installation creates a fresh representation identity, so a request
 planned before the round trip cannot overwrite the result. The
 [three-runtime test](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
-also checks that replacing the head between two slots stops the next
-copy from a separate, still-readable Device pin.
+also checks that replacing the head between slots stops the next
+readback even when a separate Device pin still supplies valid bytes.
 
 For speculative work, replace `stage` and `install` above with a loop.
 The caller controls pacing and cancellation without holding a write ticket.
@@ -2166,8 +2179,8 @@ The caller controls pacing and cancellation without holding a write ticket.
 use std::ops::ControlFlow;
 let mut pending = plan.prefetch(&head, limits)?;
 loop {
-    let (slot, bytes) = pending.next_slot();
-    if !still_needed(slot, bytes) {
+    let (slot, transfer) = pending.next_transfer();
+    if !still_needed(slot, transfer) {
         drop(pending);
         break;
     }
@@ -2181,15 +2194,25 @@ loop {
 }
 ```
 
-Each advance checks the source and completes one slot synchronously. A
-caller can yield or discard partial work between slots. An in-flight copy
-runs to completion. Only a complete replica can reach the final atomic
-source check. With 4-byte and 16-byte slots a bridge needs 16 Host bytes
-and 20 Device bytes. Using a saved checkpoint instead removes both the
-20-byte source readback and the 16-byte staging requirement.
+Admit the whole route up front. Each advance checks the exact source
+before and after one synchronous operation. An in-flight copy runs to
+completion. No stream transaction spans a pause. Only a complete replica
+can reach the final atomic source check at installation.
+
+```text
+Two slots     v (4 bytes)                 x (16 bytes)
+Via Host      read 4 → upload 4       →   read 16 → upload 16
+Checkpoint             upload 4       →             upload 16
+Same runtime           share 4        →             share 16
+```
+
+Every arrow is a cancellation point. The bridge reuses the readback
+allocation for upload and needs at most 16 Host bytes plus 20 new Device
+bytes. A pinned Host checkpoint removes both staging and source readback.
+Sharing retains the payload without copying it.
 [Fixture tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
-verify that cancellation after the first slot releases its 4 bytes and
-that a superseded source stops the second copy on both routes.
+verify that a commit, revocation or same-epoch replacement stops the
+next transfer and that dropping partial work releases its allocations.
 
 [Handoff tests](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
 continue the two-slot recurrence after a direct share and after a bridge
@@ -2387,12 +2410,39 @@ including the new capacity after growth. Two plans on one runtime share
 quarantine and cannot protect each other. Separate runtimes may still
 share hardware or a process. Choose the fault boundary accordingly.
 
-The current bridge reads each slot synchronously through Host memory.
+For explicit pacing, use the same steps as `publish_with_standby`.
+The decision runs once. A veto returns `None` before any copy. The
+candidate retains its write ticket while paused. Dropping either the
+pending or fully staged backup aborts the candidate and leaves the
+previous version current.
+
+```rust
+use std::ops::ControlFlow;
+if let Some(mut pending) = ready.prefetch_standby(&standby, limits, decide)? {
+    loop {
+        let (slot, transfer) = pending.next_transfer();
+        if !still_needed(slot, transfer) {
+            break;
+        }
+        match pending.advance()? {
+            ControlFlow::Continue(next) => pending = next,
+            ControlFlow::Break(staged) => {
+                let (step, saved) = staged.publish()?;
+                assert_eq!(step.state.version(), saved.version());
+                break;
+            }
+        }
+    }
+}
+```
+
+The bridge reads each slot synchronously through Host memory.
 Budget the largest slot for staging and the full new state for Device
 inputs, in addition to any previous standby still held. Ordinary outputs
-and scratch stay on the primary. A veto skips the copy. Cancellation is
-checked between slots and at publication. A failed readback can quarantine
-the primary, so keep the previous backup until the commit succeeds.
+and scratch stay on the primary. Check cancellation before and after each
+transfer. Publication rechecks the ticket and both runtimes, even after
+the last upload. A failed readback can quarantine the primary, so keep
+the previous backup until the commit succeeds.
 
 The [failure tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
 lose completion on the second slot in either direction and verify recovery
@@ -2916,7 +2966,7 @@ Concrete shapes must agree with all declared symbols.
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
 |`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Identity edges from that version. Flat graphs omit an unused V alias.|
-|`KVAttention(Q,S,mask?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional Boolean mask or FP32 additive bias of rank zero through four. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
+|`KVAttention(Q,S,mask?,nonpad_kv_seqlen?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional Boolean mask or FP32 additive bias of rank zero through four and INT64 [B] valid lengths. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching lengths, visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
 State defines what persists. Operators define what it means. EPs decide how to execute it.
@@ -3197,8 +3247,8 @@ them individually. A hole inside a query keeps the explicit mask active.
 False and additive negative
 infinity exclude a key. A fully hidden row yields zero. A finite bias
 is added after softcap, using the original logical key index.
-All positions remain relative to the physical input sequence including
-padding. Use explicit visibility for other alignments.
+Padding masks leave the query origin unchanged. Use `nonpad_kv_seqlen`
+to align queries to the valid end of a right-padded prefix.
 
 For append-order linear bias, all visible keys satisfy j ≤ i. The
 distance term `slope[h] * (j - i)` and the key term `slope[h] * j` give
@@ -4369,11 +4419,13 @@ uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py targe
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
 Python checks the native opaque signature and adds a control graph using standard Attention's past and
-present ports directly. ONNX checks the three indexed graphs, append
-projection and direct control. ReferenceEvaluator runs five steps per graph
+present ports directly. ONNX checks the three indexed graphs, both append
+projections and the direct control. ReferenceEvaluator runs five steps per graph
 against an independent FP64 NumPy reference. Each indexed step checks both
 explicit holes and a causal two-key reader with scale, softcap and shared
-key bias. The optional vectors include 25 KV datasets across five
+key bias. The [paired readers](../validation/state-kv/onnx-feedback.md#two-readers-of-one-successor)
+check that a local read can hide rows without shortening a sibling read
+or the next call's history. The optional vectors include 30 KV datasets across six
 models plus three Philox cases covering three known blocks,
 five loop invocations and six symbolic tensor draws. Native schema validation,
 direct page execution and tensor lowering have separate Rust tests in
@@ -5026,10 +5078,9 @@ Check every consumer before uploading. A generated position or chunk
 rule can depend on the query position, so its staged grid also depends
 on U. Budget all contexts and requested reductions before allocating the bindings.
 
-For native KVAttention the last query aligns to the last key in that lane.
-For a bank of length
-`L`, query `i` uses logical position `L - U + i`. Repeating an input bank
-creates independent invocations with the same alignment.
+For native KVAttention the last query aligns to the last valid key in
+that lane. Query `i` uses logical position `N - U + i`, where N defaults
+to the bank length L. Repeated inputs can have independent valid lengths.
 
 ```text
 L = 2, U = 4        query index   0   1   2   3

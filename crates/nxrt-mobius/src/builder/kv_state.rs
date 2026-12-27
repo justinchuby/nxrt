@@ -4,6 +4,26 @@ use super::*;
 use crate::state::rank4;
 use nxrt_ir::state::{DOMAIN, KvAttentionOptions, KvScoreMode, VERSION, kv_cache_type};
 
+/// Tensor controls for a single read. A mask alone can be passed as
+/// `Some(&mask)`. Neither control changes the stored version.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvAttentionInputs<'a> {
+    /// Visibility or additive bias indexed over the complete history.
+    pub mask: Option<&'a Value>,
+    /// Public INT64 [B] prefix counts. Align each lane's last query to
+    /// the last valid key and exclude the suffix even for noncausal reads.
+    pub valid_lengths: Option<&'a Value>,
+}
+
+impl<'a> From<Option<&'a Value>> for KvAttentionInputs<'a> {
+    fn from(mask: Option<&'a Value>) -> Self {
+        Self {
+            mask,
+            valid_lengths: None,
+        }
+    }
+}
+
 /// A graph-local immutable KVCache version. Cloning the handle names the
 /// same SSA edge. Only an append defines a successor.
 #[derive(Clone, Debug)]
@@ -48,7 +68,7 @@ impl KvState {
         let v = rank4(op, value, "KVAppend value")?;
         let [edge] = op.emit_kv(
             "KVAppend",
-            &[&self.edge, key, value],
+            &[Some(&self.edge), Some(key), Some(value)],
             [None],
             HashMap::new(),
         )?;
@@ -75,7 +95,7 @@ impl KvState {
                 .collect();
             Some(TypeInfo::new(DataType::Float32, shape))
         });
-        op.emit_kv("KVRead", &[&self.edge], outputs, HashMap::new())
+        op.emit_kv("KVRead", &[Some(&self.edge)], outputs, HashMap::new())
     }
 
     /// Explicitly broadcast Boolean visibility or FP32 bias to [B,Hq,U,L].
@@ -120,28 +140,28 @@ impl KvState {
         op.onnx("Expand", &[mask.into(), (&target).into()], &[])
     }
 
-    /// Read exactly this version. An optional input restricts keys or adds a score bias.
-    pub fn attention(
+    /// Read exactly this version with optional visibility, bias and lengths.
+    pub fn attention<'a>(
         &self,
         op: &mut OpBuilder<'_>,
         query: &Value,
-        mask: Option<&Value>,
+        inputs: impl Into<KvAttentionInputs<'a>>,
     ) -> Result<Value> {
-        self.attention_with_options(op, query, KvAttentionOptions::default(), mask)
+        self.attention_with_options(op, query, KvAttentionOptions::default(), inputs)
     }
 
-    /// Compare logical positions relative to the end of this version.
+    /// Compare positions relative to the valid end of this version per lane.
     /// Scalars apply to the whole score grid. Align other masks from the
     /// right against [B,Hq,U,L] and supply the exact key length L.
     /// A Boolean mask intersects the interval. FP32 bias is added after softcap.
-    pub fn attention_with_options(
+    pub fn attention_with_options<'a>(
         &self,
         op: &mut OpBuilder<'_>,
         query: &Value,
         options: KvAttentionOptions,
-        mask: Option<&Value>,
+        inputs: impl Into<KvAttentionInputs<'a>>,
     ) -> Result<Value> {
-        let (inputs, output) = self.attention_io(op, query, mask)?;
+        let (inputs, output) = self.attention_io(op, query, inputs.into())?;
         let [y] = op.emit_kv(
             "KVAttention",
             &inputs,
@@ -153,15 +173,15 @@ impl KvState {
 
     /// Also return [B,Hq,U,L] at one ONNX score stage. Only request this
     /// when the graph consumes the matrix. It may force tensor execution.
-    pub fn attention_with_scores(
+    pub fn attention_with_scores<'a>(
         &self,
         op: &mut OpBuilder<'_>,
         query: &Value,
         options: KvAttentionOptions,
-        mask: Option<&Value>,
+        inputs: impl Into<KvAttentionInputs<'a>>,
         mode: KvScoreMode,
     ) -> Result<[Value; 2]> {
-        let (inputs, output) = self.attention_io(op, query, mask)?;
+        let (inputs, output) = self.attention_io(op, query, inputs.into())?;
         let mut scores = output.clone();
         scores.shape[3] = self.geometry[2].clone();
         let mut attrs = options.attributes().map_err(invalid)?;
@@ -173,16 +193,41 @@ impl KvState {
         &'a self,
         op: &mut OpBuilder<'_>,
         query: &'a Value,
-        mask: Option<&'a Value>,
-    ) -> Result<(Vec<&'a Value>, TypeInfo)> {
+        inputs: KvAttentionInputs<'a>,
+    ) -> Result<([Option<&'a Value>; 4], TypeInfo)> {
         let mut output = rank4(op, query, "KVAttention query")?;
         output.shape[3] = self.geometry[4].clone();
-        let mut inputs = vec![query, &self.edge];
-        if let Some(mask) = mask {
+        if let Some(mask) = inputs.mask {
             op.kv_mask_axes(mask)?;
-            inputs.push(mask);
         }
-        Ok((inputs, output))
+        if let Some(lengths) = inputs.valid_lengths {
+            let id = op.builder.check(lengths)?;
+            let Some(ty) = op.type_info(lengths)?.filter(|ty| {
+                op.builder.graph.value(id).is_graph_input()
+                    && ty.dtype == DataType::Int64
+                    && ty.rank() == 1
+            }) else {
+                return Err(invalid(
+                    "KVAttention nonpad_kv_seqlen requires an INT64 [batch] graph input, one valid prefix length per lane",
+                ));
+            };
+            if let (Some(n), Some(batch)) = (ty.shape[0].as_const(), output.shape[0].as_const())
+                && n != batch
+            {
+                return Err(invalid(format!(
+                    "KVAttention nonpad_kv_seqlen has {n} entries for batch {batch}, supply one valid prefix length per lane"
+                )));
+            }
+        }
+        Ok((
+            [
+                Some(query),
+                Some(&self.edge),
+                inputs.mask,
+                inputs.valid_lengths,
+            ],
+            output,
+        ))
     }
 }
 
@@ -244,14 +289,17 @@ impl OpBuilder<'_> {
     fn emit_kv<const N: usize>(
         &mut self,
         name: &str,
-        inputs: &[&Value],
+        inputs: &[Option<&Value>],
         outputs: [Option<TypeInfo>; N],
         attrs: HashMap<String, Attribute>,
     ) -> Result<[Value; N]> {
-        let inputs = inputs
+        let mut inputs = inputs
             .iter()
-            .map(|v| self.builder.check(v).map(Some))
+            .map(|v| v.map(|x| self.builder.check(x)).transpose())
             .collect::<Result<Vec<_>>>()?;
+        while inputs.last() == Some(&None) {
+            inputs.pop();
+        }
         self.require_kv_node(name)?;
         let ids = outputs.map(|tensor| {
             let id = self.builder.auto_value();

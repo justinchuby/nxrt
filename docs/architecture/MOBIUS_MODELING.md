@@ -512,6 +512,26 @@ projections, rotary transforms, residuals and output head. Only the attention
 step splits the projected rows into heads and issues `KVAppend` followed
 by `KVAttention` on the successor.
 
+For a right-padded bank, a reader can take one valid length per lane.
+Declare `lengths` as an INT64 graph input of shape `[B]`.
+
+```rust
+use nxrt_mobius::builder::KvAttentionInputs;
+
+let controls = KvAttentionInputs {
+    valid_lengths: Some(&lengths),
+    mask: None,
+};
+let y = history.attention_with_options(&mut op, &query, options, controls)?;
+```
+
+With four stored keys, two queries and a valid length of three, causal
+attention sees two keys then three. A Boolean mask hiding only the last
+column would instead show three keys to both queries. To also mask holes,
+set `mask` on the same controls. The mask still addresses all four columns.
+The next invocation can read all four stored keys. Valid lengths apply
+only to this read and cannot skip padding during append.
+
 For unpadded append-order chunks, pass `None` as the last argument to
 `build_with_history`. Each reader derives its own
 frontier from the observed version. After two cached rows, a two-token chunk

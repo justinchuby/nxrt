@@ -6,6 +6,8 @@ mod broadcast;
 mod chunk;
 #[path = "scores/coordinates.rs"]
 mod coordinates;
+#[path = "scores/lengths.rs"]
+mod lengths;
 #[path = "scores/normalizer.rs"]
 mod normalizer;
 

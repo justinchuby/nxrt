@@ -18,14 +18,16 @@ use std::{ops::ControlFlow, rc::Rc, sync::Arc};
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
 
+mod transfer;
+pub use transfer::ResidentTransferStep;
 mod growth;
 pub use growth::{
-    GrowthTransfer, ResidentGrowth, ResidentGrowthCost, ResidentGrowthPrefetch,
-    StagedResidentGrowth,
+    ResidentGrowth, ResidentGrowthCost, ResidentGrowthPrefetch, StagedResidentGrowth,
 };
 mod handoff;
 pub use handoff::{
-    PendingHostCheckpoint, ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentTransfer,
+    PendingHostCheckpoint, PendingResidentStandby, ResidentHandoff, ResidentPrefetch,
+    ResidentReplica, ResidentTransfer, StagedResidentStandby,
 };
 
 /// Per-transfer payload ceilings in bytes. The default permits sharing

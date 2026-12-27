@@ -9,6 +9,7 @@ import numpy as np
 import onnx
 from onnx.reference import ReferenceEvaluator
 
+
 def backend_case(directory, model, index, feeds, outputs):
     """Write ONNX backend-test TensorProtos in declared port order."""
     case = directory / f"test_data_set_{index}"
@@ -111,6 +112,24 @@ def verify_indexed(directory, vectors, mode, steps):
     print(f"{mode} portable passed {len(steps)} fixed-capacity transitions")
 
 
+def local_reader(q, k, v, valid):
+    """Right-align each query chunk to its lane, ignoring the stored suffix."""
+    count = q.shape[2]
+    local = np.zeros((*q.shape[:3], v.shape[-1]), dtype=np.float64)
+    for lane, length in enumerate(valid):
+        for i in range(count):
+            end = length - count + i + 1
+            if end <= 0:
+                continue
+            rows = slice(max(0, end - 2), end)
+            query = q[lane, 0, i].astype(np.float64)
+            scores = k[lane, 0, rows] @ query / np.sqrt(2.0)
+            local[lane, 0, i] = np.average(
+                v[lane, 0, rows], axis=0, weights=np.exp(scores - scores.max())
+            )
+    return local
+
+
 def verify(directory: Path, vectors: Path | None) -> None:
     # Each tuple holds the chunk size, write addresses, oldest positions and lengths.
     verify_indexed(
@@ -161,7 +180,13 @@ def verify(directory: Path, vectors: Path | None) -> None:
     assert [(n.domain, n.op_type) for n in native.graph.node] == [
         (domain, "KVAppend"), (domain, "KVAttention")
     ]
-    for variant in ("portable", "direct"):
+    readers = onnx.load(directory / "readers_native.onnx")
+    onnx.checker.check_model(readers)
+    assert [list(n.input) for n in readers.graph.node if n.op_type == "KVAttention"] == [
+        ["query", "next"],
+        ["query", "next", "", "valid"],
+    ]
+    for variant in ("portable", "direct", "readers"):
         if variant == "direct":
             # Independent control using the same public ABI. Do not infer
             # equivalence of arbitrary Concat graphs from this fixture.
@@ -175,6 +200,12 @@ def verify(directory: Path, vectors: Path | None) -> None:
             ))
         else:
             model = onnx.load(directory / f"{variant}.onnx")
+        paired = variant == "readers"
+        if paired:
+            # Both readers consume the very same K/V. Neither needs a dense mask.
+            full, local = [n for n in model.graph.node if n.op_type == "Attention"]
+            assert list(full.input) == ["query", "present.0.key", "present.0.value", ""]
+            assert list(local.input) == [*full.input, "", "", "valid"]
         assert {o.domain: o.version for o in model.opset_import} == {"": 29}
         assert all(not n.domain for n in model.graph.node)
         onnx.checker.check_model(model, full_check=True)
@@ -186,11 +217,14 @@ def verify(directory: Path, vectors: Path | None) -> None:
             # export-precision: synthetic KV conformance graphs for backend comparison
             onnx.save(model, target / "model.onnx")
         rng = np.random.default_rng(2026)
-        k = np.empty((1, 1, 0, 2), dtype=np.float32)
-        v = np.empty((1, 1, 0, 3), dtype=np.float32)
+        batch = 2 if paired else 1
+        k = np.empty((batch, 1, 0, 2), dtype=np.float32)
+        v = np.empty((batch, 1, 0, 3), dtype=np.float32)
+        # Hide, expose and hide rows again while the stored state keeps growing.
+        lengths = [(0, 1), (4, 3), (13, 16), (17, 0), (48, 63)]
         for index, count in enumerate((1, 3, 12, 1, 47)):
             q, dk, dv = (
-                rng.standard_normal((1, 1, count, width), dtype=np.float32)
+                rng.standard_normal((batch, 1, count, width), dtype=np.float32)
                 for width in (2, 2, 3)
             )
             feeds = {
@@ -205,13 +239,19 @@ def verify(directory: Path, vectors: Path | None) -> None:
             scores = q.astype(np.float64) @ k.swapaxes(-2, -1) / np.sqrt(2.0)
             weights = np.exp(scores - scores.max(axis=-1, keepdims=True))
             expected = (weights / weights.sum(axis=-1, keepdims=True)) @ v
-            context, key, value = runner.run(None, feeds)
+            contexts = [expected]
+            if paired:
+                feeds["valid"] = np.asarray(lengths[index], np.int64)
+                contexts.append(local_reader(q, k, v, feeds["valid"]))
+            *actual, key, value = runner.run(None, feeds)
             np.testing.assert_array_equal(key, k, strict=True)
             np.testing.assert_array_equal(value, v, strict=True)
-            np.testing.assert_allclose(context, expected, rtol=2e-5, atol=2e-5)
-            assert context.shape == expected.shape and context.dtype == np.float32
+            for got, want in zip(actual, contexts, strict=True):
+                assert got.shape == want.shape and got.dtype == np.float32
+                np.testing.assert_allclose(got, want, rtol=2e-5, atol=2e-5)
             if vectors:
-                backend_case(target, model, index, feeds, [expected.astype(np.float32), k, v])
+                outputs = [x.astype(np.float32) for x in contexts]
+                backend_case(target, model, index, feeds, [*outputs, k, v])
         print(f"{variant} passed 5 steps through length 64")
 
 

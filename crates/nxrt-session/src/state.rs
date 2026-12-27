@@ -33,11 +33,12 @@ pub use conv_chain::{ConvChain, ConvChainState, StagedConvChain};
 mod feedback;
 pub use feedback::growth::{FeedbackGrowth, GrowthCost, HostPrefixCopy, PrefixGrowth};
 pub use feedback::resident::{
-    GrowthTransfer, PendingHostCheckpoint, PendingResidentStep, PublishedResidentStep,
+    PendingHostCheckpoint, PendingResidentStandby, PendingResidentStep, PublishedResidentStep,
     ReadyResidentStep, ResidentCandidate, ResidentCycleRun, ResidentFeedbackCycle,
     ResidentFeedbackSession, ResidentGrowth, ResidentGrowthCost, ResidentGrowthPrefetch,
     ResidentHandle, ResidentHandoff, ResidentPin, ResidentPrefetch, ResidentReplica, ResidentState,
-    ResidentTicket, ResidentTransfer, ResidentTransferLimits, StagedResidentGrowth,
+    ResidentTicket, ResidentTransfer, ResidentTransferLimits, ResidentTransferStep,
+    StagedResidentGrowth, StagedResidentStandby,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,

@@ -82,6 +82,116 @@ fn standby_checks_cost_identity_and_decision_before_copying() {
 }
 
 #[test]
+fn standby_can_stop_before_either_upload_and_after_the_final_copy() {
+    use ResidentTransferStep::{Readback, Upload};
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("yield-primary", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("yield-backup", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let original = head.pin().unwrap();
+    let copies = [
+        ("v", Readback(4), 0, 0, 0),
+        ("v", Upload(4), 4, 0, 0),
+        ("x", Readback(16), 4, 4, 1),
+        ("x", Upload(16), 20, 4, 1),
+    ];
+    for stop in 0..=copies.len() {
+        let ticket = reserve(&head);
+        let cancel = ticket.cancellation();
+        let before = (a.bytes(), b.bytes());
+        let mut pending = ready(&a, ticket)
+            .prefetch_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+            .unwrap()
+            .unwrap();
+        for (i, (slot, action, read, sent, allocated)) in copies.into_iter().enumerate() {
+            assert_eq!(pending.next_transfer(), (slot, action));
+            assert_eq!((a.bytes(), b.bytes()), (before.0 + read, before.1 + sent));
+            assert_eq!(b.live_allocations(), allocated);
+            a.plan.stream().ensure_idle().unwrap();
+            b.plan.stream().ensure_idle().unwrap();
+            head.check_replica_source(&original).unwrap();
+            assert!(matches!(
+                head.reserve(original.version()),
+                Err(StateConflict::Busy)
+            ));
+            if i == stop {
+                assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+                let retry = reserve(&head);
+                assert!(matches!(
+                    pending.advance(),
+                    Err(SessionError::StateConflict(StateConflict::Cancelled))
+                ));
+                assert_eq!((a.bytes(), b.bytes()), (before.0 + read, before.1 + sent));
+                retry.ensure_active().unwrap();
+                break;
+            }
+            match pending.advance().unwrap() {
+                std::ops::ControlFlow::Continue(next) => pending = next,
+                std::ops::ControlFlow::Break(staged) => {
+                    assert_eq!((i + 1, stop), (4, 4));
+                    assert_eq!((a.bytes(), b.bytes()), (before.0 + 20, before.1 + 20));
+                    assert_eq!(b.live_allocations(), 2);
+                    head.check_replica_source(&original).unwrap();
+                    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+                    assert!(matches!(
+                        staged.publish(),
+                        Err(SessionError::StateConflict(StateConflict::Cancelled))
+                    ));
+                    break;
+                }
+            }
+        }
+        assert_eq!((a.live_allocations(), b.live_allocations()), (2, 0));
+        head.check_replica_source(&original).unwrap();
+    }
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.version(), step.state.version());
+    assert_eq!(saved.version().epoch(), 1);
+    check_values(&saved, &[3., 93., 1., 94.], 4.);
+}
+
+#[test]
+fn a_lost_standby_fence_after_copy_prevents_publication() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("staged-primary", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("staged-backup", "growth-late-failure", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let original = head.pin().unwrap();
+    let ticket = reserve(&head);
+    let receipt = ticket.receipt();
+    let mut pending = ready(&a, ticket)
+        .prefetch_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    let staged = loop {
+        match pending.advance().unwrap() {
+            std::ops::ControlFlow::Continue(next) => pending = next,
+            std::ops::ControlFlow::Break(staged) => break staged,
+        }
+    };
+    let other = start(&b.plan, &spec);
+    ready(&b, reserve(&other)).publish().unwrap();
+    let failure = b
+        .plan
+        .warmup(reserve(&other), &[], &mut b.outputs(), 65536)
+        .err()
+        .unwrap();
+    assert!(
+        failure.to_string().contains("fixture replay fence failed"),
+        "{failure}"
+    );
+    let err = staged.publish().err().unwrap();
+    assert!(err.to_string().contains("Quarantined"), "{err}");
+    head.check_replica_source(&original).unwrap();
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    let next = ready(&a, reserve(&head)).publish().unwrap();
+    assert_eq!(next.state.version().epoch(), 1);
+}
+
+#[test]
 fn failed_second_copy_never_publishes_or_exposes_a_partial_backup() {
     for read_failure in [false, true] {
         let (group, spec) = profiles();
@@ -273,9 +383,15 @@ fn host_prefetch_yields_to_a_writer_and_only_transfers_complete_versions() {
 
     let partial = || {
         let pending = plan().prefetch(&host, limits).unwrap();
-        assert_eq!(pending.next_slot(), ("v", 4));
+        assert_eq!(
+            pending.next_transfer(),
+            ("v", ResidentTransferStep::Upload(4))
+        );
         let pending = pending.advance().unwrap().continue_value().unwrap();
-        assert_eq!(pending.next_slot(), ("x", 16));
+        assert_eq!(
+            pending.next_transfer(),
+            ("x", ResidentTransferStep::Upload(16))
+        );
         assert_eq!(
             dst.last_source(),
             pin.get().get("v").unwrap().as_bytes().as_ptr() as usize

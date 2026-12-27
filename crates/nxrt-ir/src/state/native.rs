@@ -322,7 +322,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
         }
         let malformed = || {
             error(format!(
-                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use KVRead(state) with two distinct FP32 outputs or KVAppend(state,K,V) or KVAttention(Q,state,mask?) returning context and optional scores. Only KVAttention accepts visibility and score attributes",
+                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use KVRead(state) with two distinct FP32 outputs or KVAppend(state,K,V) or KVAttention(Q,state,mask?,nonpad_kv_seqlen?) returning context and optional scores. Only KVAttention accepts visibility and score attributes",
                 n.op_type
             ))
         };
@@ -376,7 +376,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
                     write: KvWrite::Append,
                 }
             }
-            ("KVAttention", [Some(q), Some(state), tail @ ..]) if tail.len() <= 1 => {
+            ("KVAttention", [Some(q), Some(state), tail @ ..]) if tail.len() <= 2 => {
                 let (options, mode) =
                     KvAttentionOptions::parse(n).map_err(|reason| format!("{id:?} {reason}"))?;
                 if scores.is_none() && n.attributes.contains_key("qk_matmul_output_mode") {
@@ -388,7 +388,11 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
                     state: read(*state)?,
                     query: *q,
                     mask: tail.first().copied().flatten(),
-                    alignment: KvAlignment::End,
+                    alignment: tail
+                        .get(1)
+                        .copied()
+                        .flatten()
+                        .map_or(KvAlignment::End, KvAlignment::External),
                     options,
                     scores: scores.map(|s| (s, mode)),
                     output,
