@@ -9,9 +9,22 @@ struct PublishedParent {
     vision_config: serde_json::Value,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+    text_config: Option<PublishedText>,
+}
+
+#[derive(Deserialize)]
+struct PublishedText {
+    hidden_size: NonZeroUsize,
 }
 
 pub(super) fn read_published_vision(bytes: &[u8]) -> Result<(StandaloneVision, Option<DataType>)> {
+    let (vision, declared, _) = read_published_parent(bytes)?;
+    Ok((vision, declared))
+}
+
+fn read_published_parent(
+    bytes: &[u8],
+) -> Result<(StandaloneVision, Option<DataType>, Option<PublishedText>)> {
     ensure!(
         checkpoint_identity(bytes)?.model_type == "ovis2_5",
         "Transformers Ovis2.5 vision requires an ovis2_5 parent with vision_config"
@@ -37,7 +50,7 @@ pub(super) fn read_published_vision(bytes: &[u8]) -> Result<(StandaloneVision, O
         parent.dtype.as_deref(),
         parent.torch_dtype.as_deref(),
     )?);
-    Ok((cfg, declared))
+    Ok((cfg, declared, parent.text_config))
 }
 
 pub struct ImportedOvis25StandaloneVision {
@@ -129,10 +142,26 @@ pub fn import_ovis25_transformers_vision_tokens_checkpoint(
     import_vision(directory, admission, options, VisionOutput::PublishedTokens)
 }
 
+/// Import published Ovis2.5 patch features, visual tokens, and language-width
+/// visual embeddings. Text weights and generation are not part of the graph.
+pub fn import_ovis25_transformers_vision_embeddings_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedOvis25StandaloneVision> {
+    import_vision(
+        directory,
+        admission,
+        options,
+        VisionOutput::PublishedEmbeddings,
+    )
+}
+
 enum VisionOutput {
     Standalone,
     Published,
     PublishedTokens,
+    PublishedEmbeddings,
 }
 
 fn import_vision(
@@ -147,13 +176,13 @@ fn import_vision(
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let parent = !matches!(output, VisionOutput::Standalone);
-    let (cfg, prefix, declared) = if parent {
-        let (cfg, declared) = read_published_vision(&bytes)?;
-        (cfg, PUBLISHED_PREFIX, declared)
+    let (cfg, prefix, declared, text) = if parent {
+        let (cfg, declared, text) = read_published_parent(&bytes)?;
+        (cfg, PUBLISHED_PREFIX, declared, text)
     } else {
         let cfg = StandaloneVision::parse(&bytes)?;
         let declared = cfg.dtype()?;
-        (cfg, "", declared)
+        (cfg, "", declared, None)
     };
     let shape = cfg.patch_shape()?;
     let mut namespaces = encoder::standalone_namespaces(&cfg, options)?;
@@ -177,12 +206,25 @@ fn import_vision(
         .map(|key| format!("{prefix}{key}"))
         .chain(names)
         .collect::<Vec<_>>();
-    let tokenizer = matches!(output, VisionOutput::PublishedTokens)
-        .then(|| tokenizer::TokenizerGeometry::published(&cfg))
-        .transpose()?;
+    let tokenizer = matches!(
+        output,
+        VisionOutput::PublishedTokens | VisionOutput::PublishedEmbeddings
+    )
+    .then(|| tokenizer::TokenizerGeometry::published(&cfg))
+    .transpose()?;
     if tokenizer.is_some() {
         weights.extend(tokenizer::KEYS.map(str::to_owned));
     }
+    let language_width = if matches!(output, VisionOutput::PublishedEmbeddings) {
+        weights.push(embedding::VISUAL_TABLE.into());
+        Some(
+            text.context("published Ovis2.5 visual embeddings require text_config.hidden_size")?
+                .hidden_size
+                .get(),
+        )
+    } else {
+        None
+    };
     let keys = weights.iter().map(String::as_str).collect::<Vec<_>>();
     let source = open_component_weights(
         directory,
@@ -208,8 +250,24 @@ fn import_vision(
     let tokenizer = tokenizer
         .map(|head| head.bind_declared(&source, declared))
         .transpose()?;
+    let table = language_width
+        .map(|width| {
+            embedding::bind_visual_rows(
+                &source,
+                declared,
+                cfg.vocab_size.map_or(65536, NonZeroUsize::get),
+                width,
+            )
+        })
+        .transpose()?;
     let graph = positions
-        .build_frame_tower(&stem, &encoder, tokenizer.as_ref(), options.graph_limits)
+        .build_frame_tower(
+            &stem,
+            &encoder,
+            tokenizer.as_ref(),
+            table.as_ref(),
+            options.graph_limits,
+        )
         .context("compose the standalone Ovis2.5 patch, position, and frame encoder stages")?;
     let (graph, weights) = bind_graph("ovis25_standalone_vision", graph, &source, admission)?;
     Ok(ImportedOvis25StandaloneVision {

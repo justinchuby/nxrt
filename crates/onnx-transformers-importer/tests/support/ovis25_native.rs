@@ -732,7 +732,7 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
     vision_config["vocab_size"] = json!(7);
     let published_config = json!({
         "model_type": "ovis2_5", "architectures": ["Ovis2_5ForConditionalGeneration"],
-        "vision_config": vision_config,
+        "vision_config": vision_config, "text_config": {"hidden_size": 2},
     });
     let mut published_tensors = bare_tensors
         .iter()
@@ -755,6 +755,13 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         shape: vec![1],
         bytes: vec![0; 2],
         dtype: "BF16",
+    });
+    let visual_table = [1., 0., 0., 1., 0., 0., 9., 9., 9., 9., 9., 9., 9., 9.];
+    published_tensors.push(SourceTensor {
+        name: "vte.weight".into(),
+        shape: vec![7, 2],
+        dtype: "BF16",
+        bytes: voxtral_bf16_bytes(&visual_table),
     });
     for (role, shape, data) in [
         (
@@ -846,6 +853,45 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
     assert_eq!(result[0].as_bytes(), parent[0].as_bytes());
     assert_eq!(result[1].shape, [4, 7]);
     assert_eq!(result[1].as_bytes(), staged[0].as_bytes());
+    let projected =
+        onnx_transformers_importer::import_ovis25_transformers_vision_embeddings_checkpoint(
+            published.path(),
+            admission.clone(),
+            options,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let bound = projected.weights.named_initializer("vte.weight").unwrap();
+    assert!(
+        projected
+            .weights
+            .external_mmap_provenance(bound.weight())
+            .is_some()
+    );
+    assert!(
+        projected
+            .weights
+            .named_initializer("llm.model.extra")
+            .is_none()
+    );
+    let projection = session(projected.graph, projected.weights, "none")
+        .run(&[
+            ("pixel_values", &pixels),
+            ("interp_indices", &indices),
+            ("interp_weights", &weights),
+            ("position_yx", &coordinates),
+            ("frame_ids", &frames),
+        ])
+        .unwrap();
+    assert_eq!(projection.len(), 3);
+    assert_eq!(projection[0].as_bytes(), result[0].as_bytes());
+    assert_eq!(projection[1].as_bytes(), result[1].as_bytes());
+    assert_eq!(projection[2].shape, [4, 2]);
+    let expected = result[1]
+        .as_bytes()
+        .chunks_exact(14)
+        .flat_map(|row| row[..4].iter().copied())
+        .collect::<Vec<_>>();
+    assert_eq!(projection[2].as_bytes(), expected);
     let windowed = tempfile::tempdir().unwrap();
     let mut window_config = bare_config.clone();
     window_config["window_size"] = json!(1);

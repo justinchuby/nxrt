@@ -1,5 +1,6 @@
 //! Resize a learned square position table and add it in packed patch order.
 
+use super::embedding::{project_probabilities, vocabulary_geometry};
 use super::grid_rotary_vision::{
     frame_encoder::AffineFrameEncoder, patch_projection::VideoPatchProjection,
 };
@@ -38,6 +39,7 @@ impl PackedBicubicPositions {
         stem: &VideoPatchProjection,
         encoder: &AffineFrameEncoder,
         tokenizer: Option<&SoftPatchTokens>,
+        visual_table: Option<&Parameter>,
         limits: Limits,
     ) -> Result<Graph> {
         let (width, dtype) = self.geometry()?;
@@ -55,6 +57,21 @@ impl PackedBicubicPositions {
             return Err(invalid(
                 "frame encoder and tokenizer must share hidden width and dtype",
             ));
+        }
+        if let Some(table) = visual_table {
+            let (vocab, _, table_dtype) = vocabulary_geometry(table)?;
+            if table_dtype != dtype
+                || !tokenizer.is_some_and(|head| {
+                    head.projection
+                        .output_width()
+                        .checked_add(head.reserved.get())
+                        == Some(vocab)
+                })
+            {
+                return Err(invalid(
+                    "visual projection requires a tokenizer and a matching vocabulary table and dtype",
+                ));
+            }
         }
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("packed_bicubic_frame_tower");
@@ -80,9 +97,16 @@ impl PackedBicubicPositions {
         let tokens = tokenizer
             .map(|head| head.forward(&mut op, &pre_norm))
             .transpose()?;
+        let embeddings = visual_table
+            .zip(tokens.as_ref())
+            .map(|(table, tokens)| project_probabilities(&mut op, table, tokens, dtype))
+            .transpose()?;
         graph.output("last_hidden_state", &normalized)?;
         if let Some(tokens) = tokens {
             graph.output("visual_tokens", &tokens)?;
+        }
+        if let Some(embeddings) = embeddings {
+            graph.output("visual_embeddings", &embeddings)?;
         }
         graph.finish()
     }

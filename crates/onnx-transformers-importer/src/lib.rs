@@ -292,6 +292,7 @@ pub use vision::ovis25::{
     import_ovis25_position_taps_checkpoint, import_ovis25_positions_checkpoint,
     import_ovis25_standalone_vision_checkpoint, import_ovis25_text_checkpoint,
     import_ovis25_transformers_vision_checkpoint,
+    import_ovis25_transformers_vision_embeddings_checkpoint,
     import_ovis25_transformers_vision_tokens_checkpoint,
     import_ovis25_transformers_visual_tokenizer_checkpoint, import_ovis25_vision_block_checkpoint,
     import_ovis25_vision_checkpoint, import_ovis25_vision_encoder_checkpoint,
