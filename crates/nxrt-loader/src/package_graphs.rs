@@ -40,19 +40,15 @@ impl PackageRoot {
 /// the sessions. Graph-specific initializer names never enter the shared set.
 pub struct PackageGraphs {
     root: PackageRoot,
-    shared: WeightStore,
+    shared: weights::PackageMappings,
     admission: Option<Arc<dyn ExternalMappingAdmission>>,
 }
 
 impl PackageGraphs {
     pub fn new(root: PackageRoot, admission: Option<Arc<dyn ExternalMappingAdmission>>) -> Self {
-        let mut shared = admission
-            .clone()
-            .map_or_else(WeightStore::new, WeightStore::with_mapping_admission);
-        shared.package_root = Some(root.clone());
         Self {
             root,
-            shared,
+            shared: Default::default(),
             admission,
         }
     }
@@ -120,22 +116,21 @@ impl PackageGraphs {
             .clone()
             .map_or_else(WeightStore::new, WeightStore::with_mapping_admission);
         store.package_root = Some(self.root.clone());
-        store.seed_shared_external_mappings_from(&self.shared);
-        let graph = build_in_store(
-            &bytes,
-            path.parent().ok_or_else(|| {
-                LoaderError::GraphBuild(format!(
-                    "missing parent for package graph {}",
-                    path.display()
-                ))
-            })?,
-            files,
-            mode,
-            &mut store,
-            limits,
-        )?;
-        // Publish newly opened mappings only after the entire graph succeeds.
-        self.shared.seed_shared_external_mappings_from(&store);
+        let graph = self.shared.build(&mut store, |store| {
+            build_in_store(
+                &bytes,
+                path.parent().ok_or_else(|| {
+                    LoaderError::GraphBuild(format!(
+                        "missing parent for package graph {}",
+                        path.display()
+                    ))
+                })?,
+                files,
+                mode,
+                store,
+                limits,
+            )
+        })?;
         Ok((graph, Arc::new(store)))
     }
 }

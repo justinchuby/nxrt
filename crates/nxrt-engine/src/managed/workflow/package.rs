@@ -241,6 +241,26 @@ impl ManagedWorkflow {
         Self::bind_package(assets, root_source, options, Driver::Explicit)
     }
 
+    /// Load related workflows together in request order. None denotes the
+    /// default workflow. The caller asserts that equal slot IDs identify the
+    /// same logical resource across these programs. They share an owner and
+    /// allocation scope, never a cursor or a mutable state value. Use
+    /// [Self::plan_handoff] to transfer a committed history explicitly.
+    ///
+    /// Keep package files immutable for the lifetime of all consumers.
+    /// External mappings are shared, EP-specific prepared weights may differ.
+    pub fn open_package_group(
+        root: &Path,
+        entrypoints: &[Option<&str>],
+        options: ManagedLoadOptions,
+    ) -> Result<Vec<Self>> {
+        let (programs, source) =
+            PipelineAssets::load_entrypoints(root, entrypoints, &options.limits).with_context(
+                || format!("load workflows {entrypoints:?} under '{}'", root.display()),
+            )?;
+        Self::bind_packages(programs, source, options, Driver::Explicit)
+    }
+
     fn prepare_package(assets: &PipelineAssets, driver: Driver) -> Result<PackagePlan> {
         let directory = &assets.directory;
         let metadata = directory
@@ -293,37 +313,79 @@ impl ManagedWorkflow {
     fn bind_package(
         assets: PipelineAssets,
         root_source: nxrt_loader::PackageRoot,
+        options: ManagedLoadOptions,
+        driver: Driver,
+    ) -> Result<Self> {
+        let mut programs = Self::bind_packages(vec![assets], root_source, options, driver)?;
+        Ok(programs.pop().expect("one bound workflow"))
+    }
+
+    fn bind_packages(
+        programs: Vec<PipelineAssets>,
+        root_source: nxrt_loader::PackageRoot,
         mut options: ManagedLoadOptions,
         driver: Driver,
+    ) -> Result<Vec<Self>> {
+        let plans = programs
+            .into_iter()
+            .map(|assets| {
+                let plan = Self::prepare_package(&assets, driver)?;
+                Ok((assets, plan))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut types = BTreeMap::new();
+        for (_, plan) in &plans {
+            for group in plan.compiled.state_plan().opaque_slots().groups().values() {
+                for (id, slot) in &group.binding.slots {
+                    let ty = &slot.value_type;
+                    if let Some(previous) = types.insert(id.as_str(), ty) {
+                        ensure!(
+                            previous == ty,
+                            "shared slot {id:?} has conflicting types {}::{} and {}::{}, use different IDs or open the workflows separately",
+                            previous.domain,
+                            previous.name,
+                            ty.domain,
+                            ty.name
+                        );
+                    }
+                }
+            }
+        }
+        let mut owners = BTreeMap::new();
+        for (id, ty) in types {
+            let owner = match options.owners.remove(id) {
+                Some(owner) => owner,
+                None => StateOwner::host(&ty.domain, &ty.name, options.capacity)
+                    .with_context(|| format!("resolve state owner for slot {id:?}"))?,
+            };
+            owners.insert(id.to_owned(), owner);
+        }
+        ensure!(
+            options.owners.is_empty(),
+            "unknown owner overrides {:?}, bind only slots in the selected workflows",
+            options.owners.keys()
+        );
+        let mut source = PackageGraphs::new(root_source, options.mapping_admission.take());
+        plans
+            .into_iter()
+            .map(|(assets, plan)| Self::bind_program(assets, plan, &owners, &mut source, &options))
+            .collect()
+    }
+
+    fn bind_program(
+        assets: PipelineAssets,
+        plan: PackagePlan,
+        owners: &BTreeMap<String, StateOwner>,
+        source: &mut PackageGraphs,
+        options: &ManagedLoadOptions,
     ) -> Result<Self> {
         let PackagePlan {
             workflow: w,
             compiled,
             weights,
-        } = Self::prepare_package(&assets, driver)?;
+        } = plan;
         let directory = &assets.directory;
         let slots = compiled.state_plan().opaque_slots();
-        let mut owners = BTreeMap::new();
-        for group in slots.groups().values() {
-            for (id, slot) in &group.binding.slots {
-                let owner = match options.owners.remove(id) {
-                    Some(owner) => owner,
-                    None => StateOwner::host(
-                        &slot.value_type.domain,
-                        &slot.value_type.name,
-                        options.capacity,
-                    )
-                    .with_context(|| format!("resolve state owner for slot {id:?}"))?,
-                };
-                owners.insert(id.as_str(), owner);
-            }
-        }
-        ensure!(
-            options.owners.is_empty(),
-            "unknown owner overrides {:?}, bind only slots in the selected workflow",
-            options.owners.keys()
-        );
-        let mut source = PackageGraphs::new(root_source, options.mapping_admission);
         let mut opaque = BTreeMap::new();
         let mut tensors = BTreeMap::new();
         for (id, path) in &directory.model_paths {
@@ -364,8 +426,8 @@ impl ManagedWorkflow {
             compiled,
             opaque,
             tensors,
-            options.allocator,
-            options.scope,
+            options.allocator.clone(),
+            options.scope.clone(),
             Some(assets),
         )
     }

@@ -558,7 +558,24 @@ impl crate::PipelineAssets {
         entrypoint: Option<&str>,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> Result<(Self, nxrt_loader::PackageRoot)> {
-        Self::select_entrypoint(root, entrypoint, limits, false)?
+        let (mut programs, source) = Self::load_entrypoints(root, &[entrypoint], limits)?;
+        Ok((programs.pop().expect("one selected workflow"), source))
+    }
+
+    /// Resolve the requested workflows in order under one metadata document
+    /// and one pinned archive (or immutable directory). Each program sees
+    /// only its own component and input dependencies.
+    pub fn load_entrypoints(
+        root: &Path,
+        entrypoints: &[Option<&str>],
+        limits: &nxrt_loader::OnnxLoadLimits,
+    ) -> Result<(Vec<Self>, nxrt_loader::PackageRoot)> {
+        if entrypoints.is_empty() {
+            return Err(ModelIoError::InvalidArgument(
+                "select at least one package workflow".into(),
+            ));
+        }
+        Self::select_entrypoints(root, entrypoints, limits, false)?
             .ok_or_else(|| ModelIoError::InvalidArgument("missing workflow declaration".into()))
     }
 
@@ -597,15 +614,16 @@ impl crate::PipelineAssets {
         if !root.is_dir() || find_metadata_path(root).is_none() {
             return Ok(None);
         }
-        Self::select_entrypoint(root, None, limits, true)
+        Ok(Self::select_entrypoints(root, &[None], limits, true)?
+            .map(|(mut programs, source)| (programs.pop().expect("one selected workflow"), source)))
     }
 
-    fn select_entrypoint(
+    fn select_entrypoints(
         root: &Path,
-        entrypoint: Option<&str>,
+        entrypoints: &[Option<&str>],
         limits: &nxrt_loader::OnnxLoadLimits,
         managed_only: bool,
-    ) -> Result<Option<(Self, nxrt_loader::PackageRoot)>> {
+    ) -> Result<Option<(Vec<Self>, nxrt_loader::PackageRoot)>> {
         use crate::package_members::Members;
         use nxrt_loader::{PackageMembers, PackageRoot};
         use std::io::Read;
@@ -704,40 +722,40 @@ impl crate::PipelineAssets {
             .pipeline
             .as_ref()
             .ok_or_else(|| invalid(format!("{name} needs a pipeline.workflow")))?;
-        let mut workflow = pipeline
-            .selected_workflow(entrypoint)
-            .map_err(invalid)?
-            .resolved_program();
-        let invoked = workflow.invoked_components();
-        workflow.components.retain(|id, _| invoked.contains(id));
-        let mut model_paths = BTreeMap::new();
-        for (id, component) in &workflow.components {
-            // Runtime bindings carry no model file. The selected executor
-            // must prove that it implements the exact declared contract.
-            if matches!(
-                component.implementation,
-                nxrt_metadata::ComponentImplementation::Binding
-            ) {
-                continue;
+        let mut inputs = crate::input_artifacts::InputArtifactScope::new(limits);
+        let mut selected = Vec::with_capacity(entrypoints.len());
+        for &entrypoint in entrypoints {
+            let mut workflow = pipeline
+                .selected_workflow(entrypoint)
+                .map_err(invalid)?
+                .resolved_program();
+            let invoked = workflow.invoked_components();
+            workflow.components.retain(|id, _| invoked.contains(id));
+            let mut model_paths = BTreeMap::new();
+            for (id, component) in &workflow.components {
+                // Runtime bindings carry no model file. The selected executor
+                // must prove that it implements the exact declared contract.
+                if matches!(
+                    component.implementation,
+                    nxrt_metadata::ComponentImplementation::Binding
+                ) {
+                    continue;
+                }
+                let nxrt_metadata::ComponentImplementation::Onnx { artifact: path } =
+                    &component.implementation
+                else {
+                    return Err(invalid(format!(
+                        "component {id} needs a packaged ONNX artifact, select a graph-only workflow"
+                    )));
+                };
+                if archive.is_some() && metadata.graph_weights.contains_key(path) {
+                    return Err(invalid(format!(
+                        "keyed graph_weights for {id:?} require directory storage, use ONNX external data for archive members"
+                    )));
+                }
+                model_paths.insert(id.clone(), artifact(path, &format!("component {id}"))?);
             }
-            let nxrt_metadata::ComponentImplementation::Onnx { artifact: path } =
-                &component.implementation
-            else {
-                return Err(invalid(format!(
-                    "component {id} needs a packaged ONNX artifact, select a graph-only workflow"
-                )));
-            };
-            if archive.is_some() && metadata.graph_weights.contains_key(path) {
-                return Err(invalid(format!(
-                    "keyed graph_weights for {id:?} require directory storage, use ONNX external data for archive members"
-                )));
-            }
-            model_paths.insert(id.clone(), artifact(path, &format!("component {id}"))?);
-        }
-        let input_artifacts = crate::input_artifacts::InputArtifacts::load(
-            &workflow,
-            limits,
-            |location, field, size| {
+            let input_artifacts = inputs.load(&workflow, |location, field, size| {
                 let path = artifact(location, field)?;
                 if let Some(source) = &archive {
                     return source
@@ -745,8 +763,9 @@ impl crate::PipelineAssets {
                         .map_err(|e| invalid(e.to_string()));
                 }
                 crate::input_artifacts::InputArtifacts::read_file(&path, size)
-            },
-        )?;
+            })?;
+            selected.push((workflow, model_paths, input_artifacts));
+        }
         let shared =
             resolve_declared_tokenizer(&metadata, |path| artifact(path, "package tokenizer"))?;
         let template = metadata
@@ -808,26 +827,44 @@ impl crate::PipelineAssets {
             template.validate_source().map_err(|e|invalid(format!("package.prompt_template {path:?}: {e}")))?;
             Ok::<_,ModelIoError>(template)
         }).transpose()?;
-        let directory = PipelineModelDirectory {
-            root,
-            metadata_path: Some(metadata_path),
-            spec: PipelineSpec {
-                workflow,
-                additional_workflows: Default::default(),
-            },
-            adapters: metadata.adapters.clone(),
-            preprocessing: metadata.preprocessing.clone(),
-            metadata: Some(metadata),
-            model_paths,
-            tokenizer_assets: PipelineTokenizerAssets {
+        // Move the common assets into the last selection. A single load
+        // never clones the parsed document or the tokenizer.
+        let common = std::iter::repeat_n(
+            (
+                root,
+                metadata_path,
+                metadata,
                 shared,
-                per_component: Default::default(),
-            },
-        };
-        let mut assets = Self::hosted(directory, *limits, tokenizer);
-        assets.input_artifacts = input_artifacts;
-        assets.prompt_template = prompt_template;
-        Ok(Some((assets, package)))
+                tokenizer,
+                prompt_template,
+            ),
+            selected.len(),
+        );
+        let mut programs = Vec::with_capacity(selected.len());
+        for ((workflow, model_paths, input_artifacts), common) in selected.into_iter().zip(common) {
+            let (root, metadata_path, metadata, shared, tokenizer, prompt_template) = common;
+            let directory = PipelineModelDirectory {
+                root,
+                metadata_path: Some(metadata_path),
+                spec: PipelineSpec {
+                    workflow,
+                    additional_workflows: Default::default(),
+                },
+                adapters: metadata.adapters.clone(),
+                preprocessing: metadata.preprocessing.clone(),
+                metadata: Some(metadata),
+                model_paths,
+                tokenizer_assets: PipelineTokenizerAssets {
+                    shared,
+                    per_component: Default::default(),
+                },
+            };
+            let mut assets = Self::hosted(directory, *limits, tokenizer);
+            assets.input_artifacts = input_artifacts;
+            assets.prompt_template = prompt_template;
+            programs.push(assets);
+        }
+        Ok(Some((programs, package)))
     }
 }
 
