@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::{
-    Barrier,
+    Barrier, Weak,
     atomic::{AtomicUsize, Ordering},
 };
 
@@ -481,6 +481,40 @@ fn batch_writers_distinguish_shared_versions_from_shared_heads_and_unwind_confli
     b.reserve(&bv).unwrap().publish(10).unwrap();
     assert_eq!(*a.pin().unwrap().get(), 9);
     assert_eq!(*b.pin().unwrap().get(), 10);
+}
+
+#[test]
+fn remote_cancel_needs_neither_the_owner_lock_nor_a_sendable_payload() {
+    let payload = std::rc::Rc::new(());
+    let owner = StateHandle::new(payload.clone());
+    let base = owner.version().unwrap();
+    let ticket = owner.reserve(&base).unwrap();
+    let cancel = ticket.cancellation();
+    let receipt = ticket.receipt();
+    let late = ticket.cancellation();
+    {
+        // The device owner cannot service requests while it drains a fence.
+        let _busy = lock(&owner.0);
+        let decision = std::thread::spawn(move || cancel.cancel()).join().unwrap();
+        assert_eq!(decision, WriteOutcome::Aborted);
+        assert_eq!(receipt.outcome(), Some(&decision));
+    }
+    assert_eq!(ticket.ensure_active(), Err(StateConflict::Cancelled));
+    let retry = owner.reserve(&base).unwrap();
+    assert_eq!(
+        ticket.publish(payload.clone()),
+        Err(StateConflict::Cancelled)
+    );
+    let winner = retry.cancellation();
+    let committed = retry.publish(payload.clone()).unwrap();
+    drop(owner);
+    assert_eq!(std::rc::Rc::strong_count(&payload), 1);
+    std::thread::spawn(move || {
+        assert_eq!(late.cancel(), WriteOutcome::Aborted);
+        assert_eq!(winner.cancel(), WriteOutcome::Published(committed));
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]

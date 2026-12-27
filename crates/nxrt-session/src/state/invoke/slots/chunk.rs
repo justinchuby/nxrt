@@ -122,7 +122,7 @@ impl PendingKvChunk {
         self.rows
     }
 
-    pub fn cancellation(&self) -> crate::state::WriteCancellation<StateSlots> {
+    pub fn cancellation(&self) -> crate::state::WriteCancellation {
         self.pending.ticket.cancellation()
     }
 

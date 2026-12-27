@@ -111,9 +111,7 @@ impl PagedKvSession {
 
 impl BoundPagedBatch<'_> {
     /// Cancellation is scoped to this attempt, even if the same version is retried.
-    pub fn cancellations(
-        &self,
-    ) -> impl Iterator<Item = (&StateVersion, WriteCancellation<PagedHistory>)> {
+    pub fn cancellations(&self) -> impl Iterator<Item = (&StateVersion, WriteCancellation)> {
         self.members
             .iter()
             .map(|m| (m.ticket.base().version(), m.ticket.cancellation()))

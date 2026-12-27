@@ -80,7 +80,7 @@ impl SlotTrajectory {
         }
     }
 
-    pub fn cancellation(&self) -> crate::state::WriteCancellation<StateSlots> {
+    pub fn cancellation(&self) -> crate::state::WriteCancellation {
         self.ticket.cancellation()
     }
 

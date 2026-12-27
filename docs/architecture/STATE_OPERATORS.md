@@ -1782,11 +1782,11 @@ let first = plan.warmup(
 let first = first.publish()?;
 let mut scratch = first.scratch;
 let ticket = head.reserve(first.state.version())?;
+// Send the attempt handles to the request thread. Keep the ticket here.
+let receipt = ticket.receipt();
 let cancel = ticket.cancellation();
+request_owner.send((receipt, cancel))?;
 let pending = plan.enqueue(ticket, &next_inputs, &mut next_outputs, &mut scratch)?;
-if stop_requested {
-    cancel.cancel();
-}
 let ready = pending.finish()?;
 let committed = ready.publish()?;
 ```
@@ -1797,7 +1797,12 @@ let committed = ready.publish()?;
   exclusive allocation for every output in graph order via `plan.stream()`.
   A bounded warmup executes a real step. Its scratch is evidence for this
   invocation only. A larger request can fail.
-- Cancellation releases the logical writer immediately. The runtime can
+- A request handler can keep a passive `WriteReceipt` or receive explicit
+  authority to call `WriteCancellation::cancel` on disconnect. Both refer
+  to one attempt and hold no device buffers. Cancellation and publication
+  resolve the same decision exactly once. A late cancellation returns
+  that attempt's outcome even after a retry or owner teardown.
+- An abort releases the logical writer immediately. The runtime can
   still be busy. Always finish to observe errors. Dropping a pending step
   cancels and may block to drain the stream. Compute failure with a successful
   fence permits retry. Failed fencing quarantines the physical loans and
