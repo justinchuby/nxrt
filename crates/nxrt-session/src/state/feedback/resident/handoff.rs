@@ -1,6 +1,7 @@
 //! Transfer immutable fixed Device feedback independently of a graph step.
 use super::{
-    PluginDeviceTensor, ResidentFeedbackSession, ResidentState, ResidentTransferLimits, Result,
+    PluginDeviceTensor, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
+    ResidentFeedbackSession, ResidentState, ResidentTransferLimits, Result, StateDecision,
     VersionPin, rejected,
 };
 use crate::{
@@ -29,6 +30,24 @@ struct Payload {
 }
 
 impl Payload {
+    fn admit_checkpoint(state: &ResidentState, host_limit: usize) -> Result<Self> {
+        let mut payload = Payload::default();
+        for value in &state.values {
+            payload.add(value)?;
+        }
+        if payload
+            .bytes
+            .checked_add(payload.peak)
+            .is_none_or(|n| n > host_limit)
+        {
+            return Err(rejected(format!(
+                "resident checkpoint needs {} retained and {} staging Host bytes, limit {host_limit}. Increase the budget or select a smaller profile",
+                payload.bytes, payload.peak
+            )));
+        }
+        Ok(payload)
+    }
+
     fn add(&mut self, value: &PluginDeviceTensor) -> Result<()> {
         let len = value.byte_len();
         self.bytes = self.bytes.checked_add(len).ok_or_else(|| {
@@ -55,20 +74,7 @@ impl ResidentCheckpoint {
         host: &HostTensorAllocator,
         host_limit: usize,
     ) -> Result<Self> {
-        let mut payload = Payload::default();
-        for value in &source.get().values {
-            payload.add(value)?;
-        }
-        if payload
-            .bytes
-            .checked_add(payload.peak)
-            .is_none_or(|n| n > host_limit)
-        {
-            return Err(rejected(format!(
-                "resident checkpoint needs {} retained and {} staging Host bytes, limit {host_limit}. Increase the budget or select a smaller profile",
-                payload.bytes, payload.peak
-            )));
-        }
+        let payload = Payload::admit_checkpoint(source.get(), host_limit)?;
         Ok(Self {
             version: source.version().clone(),
             host: source.get().download(host)?,
@@ -96,6 +102,40 @@ impl ResidentCheckpoint {
             source,
             state: target.upload(&self.host)?,
         })
+    }
+}
+
+impl ReadyResidentStep {
+    /// Require an independent Host checkpoint for this commit. Decide first
+    /// so a veto copies no state. Budget the new checkpoint independently
+    /// of any previous one the caller keeps until this method succeeds.
+    ///
+    /// Copy only fenced, private slots. Failure or cancellation releases
+    /// the attempt without advancing the head. A lost fence may still
+    /// require the previous checkpoint to repair the original device.
+    pub fn publish_with_checkpoint(
+        self,
+        host: &HostTensorAllocator,
+        host_limit: usize,
+        decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
+    ) -> Result<Option<(PublishedResidentStep, ResidentCheckpoint)>> {
+        let Some(ready) = self.accepted(decide)? else {
+            return Ok(None);
+        };
+        let payload = Payload::admit_checkpoint(&ready.state, host_limit)?;
+        let host = ready.state.download_checked(host, || {
+            ready.ticket.ensure_active()?;
+            Ok(())
+        })?;
+        // Only the successful commit supplies a version. Never predict
+        // an epoch or sample the latest head after releasing the ticket.
+        let step = ready.publish()?;
+        let checkpoint = ResidentCheckpoint {
+            version: step.state.version().clone(),
+            host,
+            payload,
+        };
+        Ok(Some((step, checkpoint)))
     }
 }
 
