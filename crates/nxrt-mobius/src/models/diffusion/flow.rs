@@ -154,6 +154,8 @@ impl<const N: usize> JointGrid<N> {
 }
 
 pub enum HeadNorm {
+    /// Normalize the complete projected feature axis before splitting heads.
+    Across(Box<[crate::nn::LayerNorm; 2]>),
     Rms([RmsNorm; 2]),
     Layer(crate::nn::LayerNorm),
 }
@@ -211,6 +213,10 @@ impl JointAttention {
         norms: Option<&HeadNorm>,
         index: Option<usize>,
     ) -> Result<Value> {
+        let y = match (norms, index) {
+            (Some(HeadNorm::Across(pair)), Some(i)) => pair[i].forward(op, y)?,
+            _ => y,
+        };
         let y = op.reshape_to(&y, &[0, 0, -1, self.width])?;
         let y = match (norms, index) {
             (Some(HeadNorm::Rms(norm)), Some(i)) => norm[i].forward(op, y)?,
