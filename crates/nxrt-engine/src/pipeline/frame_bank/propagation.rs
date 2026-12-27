@@ -11,175 +11,6 @@ pub struct FrameHistory<'a> {
     pub normalized_pointer_offsets: Option<&'a [f32]>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pipeline::frame_bank::{FrameBankEntry, tests::bank_fixture};
-    use nxrt_ir::DataType;
-    use nxrt_mobius::builder::{GraphBuilder, Limits};
-
-    #[test]
-    fn frame_bank_runtime_propagates_from_pinned_spatial_and_pointer_history() {
-        let limits = Limits {
-            max_nodes: 32,
-            max_inline_bytes: 1024,
-        };
-        let rows = || vec![1.into(); 3];
-        let map = || vec![1.into(); 4];
-        let session =
-            |graph: GraphBuilder| InferenceSession::from_graph(graph.finish().unwrap()).unwrap();
-
-        let mut packing = GraphBuilder::new(limits);
-        let pointer = packing
-            .input("frame_pointers", DataType::Float32, rows())
-            .unwrap();
-        let offset = packing
-            .input(
-                "normalized_temporal_offsets",
-                DataType::Float32,
-                vec![1.into()],
-            )
-            .unwrap();
-        let position = packing.ops().reshape_to(&offset, &[1, 1, 1]).unwrap();
-        packing.output("pointer_positions", &position).unwrap();
-        packing.output("object_pointers", &pointer).unwrap();
-
-        let attention = |with_pointers| {
-            let mut graph = GraphBuilder::new(limits);
-            let vision = graph
-                .input("vision_features", DataType::Float32, rows())
-                .unwrap();
-            let vision_pos = graph
-                .input("vision_positions", DataType::Float32, rows())
-                .unwrap();
-            let memory = graph
-                .input("memory_features", DataType::BFloat16, map())
-                .unwrap();
-            let memory_pos = graph
-                .input("memory_positions", DataType::Float32, map())
-                .unwrap();
-            let mut op = graph.ops();
-            let memory = op.cast(&memory, DataType::Float32).unwrap();
-            let memory = op.reshape_to(&memory, &[1, 1, 1]).unwrap();
-            let memory_pos = op.reshape_to(&memory_pos, &[1, 1, 1]).unwrap();
-            let vision = op.add(&vision, &vision_pos).unwrap();
-            let vision = op.add(&vision, &memory).unwrap();
-            let mut result = op.add(&vision, &memory_pos).unwrap();
-            if with_pointers {
-                let pointer = graph
-                    .input("object_pointers", DataType::Float32, rows())
-                    .unwrap();
-                let positions = graph
-                    .input("pointer_positions", DataType::Float32, rows())
-                    .unwrap();
-                let mut op = graph.ops();
-                result = op.add(&result, &pointer).unwrap();
-                result = op.add(&result, &positions).unwrap();
-            }
-            let output = graph.ops().reshape_to(&result, &[1, 1, 1, 1]).unwrap();
-            graph.output("conditioned_features", &output).unwrap();
-            session(graph)
-        };
-        let mut decoder = GraphBuilder::new(limits);
-        let conditioned = decoder
-            .input("image_embeddings", DataType::Float32, map())
-            .unwrap();
-        let fine = decoder
-            .input("high_res_features.0", DataType::Float32, map())
-            .unwrap();
-        let middle = decoder
-            .input("high_res_features.1", DataType::Float32, map())
-            .unwrap();
-        let mut op = decoder.ops();
-        let logits = op.add(&conditioned, &fine).unwrap();
-        let logits = op.add(&logits, &middle).unwrap();
-        let logits = op.reshape_to(&logits, &[1, 1, 1, 1, 1]).unwrap();
-        let score = op.reshape_to(&conditioned, &[1, 1, 1]).unwrap();
-        decoder.output("object_score_logits", &score).unwrap();
-        decoder.output("mask_tokens", &conditioned).unwrap();
-        decoder.output("iou_scores", &score).unwrap();
-        decoder.output("pred_masks", &logits).unwrap();
-        let mut readout = GraphBuilder::new(limits);
-        let mask = readout
-            .input("mask_logits", DataType::Float32, vec![1.into(); 5])
-            .unwrap();
-        readout
-            .input("iou_scores", DataType::Float32, rows())
-            .unwrap();
-        let token = readout
-            .input("mask_tokens", DataType::Float32, map())
-            .unwrap();
-        readout
-            .input("object_score_logits", DataType::Float32, rows())
-            .unwrap();
-        let mut op = readout.ops();
-        let mask = op.reshape_to(&mask, &[1, 1, 1, 1]).unwrap();
-        let pointer = op.reshape_to(&token, &[1, 1]).unwrap();
-        readout.output("object_pointer", &pointer).unwrap();
-        readout.output("high_res_mask_logits", &mask).unwrap();
-        readout.output("selected_mask_logits", &mask).unwrap();
-        let mut runtime = FramePropagation::new(
-            session(packing),
-            attention(true),
-            attention(false),
-            session(decoder),
-            session(readout),
-        )
-        .unwrap();
-        let mut bank = bank_fixture();
-        let seed = bank.pin().unwrap();
-        let memory = Tensor::zeros(DataType::BFloat16, vec![1; 3]).unwrap();
-        let spatial = Tensor::from_f32(&[1; 3], &[5.]).unwrap();
-        let pointer = Tensor::from_f32(&[1; 2], &[20.]).unwrap();
-        let prior = bank
-            .commit(
-                &seed,
-                &[FrameBankEntry {
-                    slot: 0,
-                    features: &memory,
-                    positions: &spatial,
-                    pointer: &pointer,
-                }],
-                1,
-            )
-            .unwrap();
-        let vision = Tensor::from_f32(&[1; 3], &[2.]).unwrap();
-        let skip = Tensor::from_f32(&[1; 4], &[3.]).unwrap();
-        let mut predict = |snapshot, pointer_slots, normalized_pointer_offsets| {
-            runtime.predict(
-                &mut bank,
-                snapshot,
-                FrameHistory {
-                    slots: &[0],
-                    relative_offsets: &[0],
-                    pointer_slots,
-                    normalized_pointer_offsets,
-                },
-                FramePropagationInput {
-                    vision_features: &vision,
-                    vision_positions: &vision,
-                    fine_features: &skip,
-                    middle_features: &skip,
-                },
-            )
-        };
-        let spatial = predict(&prior, &[], None).unwrap();
-        assert_eq!(spatial.high_res_mask_logits.to_vec_f32(), [15.]);
-        let temporal = predict(&prior, &[0], Some(&[0.5])).unwrap();
-        assert_eq!(temporal.high_res_mask_logits.to_vec_f32(), [35.5]);
-        assert_eq!(temporal.object_pointer.to_vec_f32(), [29.5]);
-        assert!(predict(&prior, &[0], None).is_err());
-        assert_eq!(
-            predict(&seed, &[], None)
-                .unwrap()
-                .high_res_mask_logits
-                .to_vec_f32(),
-            [10.]
-        );
-        assert_eq!(bank.pin().unwrap().version(), prior.version());
-    }
-}
-
 pub struct FramePropagationInput<'a> {
     pub vision_features: &'a Tensor,
     pub vision_positions: &'a Tensor,
@@ -366,5 +197,174 @@ impl FramePropagation {
                 "pointer packing has no temporal position input; omit normalized pointer offsets"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::frame_bank::{FrameBankEntry, tests::bank_fixture};
+    use nxrt_ir::DataType;
+    use nxrt_mobius::builder::{GraphBuilder, Limits};
+
+    #[test]
+    fn frame_bank_runtime_propagates_from_pinned_spatial_and_pointer_history() {
+        let limits = Limits {
+            max_nodes: 32,
+            max_inline_bytes: 1024,
+        };
+        let rows = || vec![1.into(); 3];
+        let map = || vec![1.into(); 4];
+        let session =
+            |graph: GraphBuilder| InferenceSession::from_graph(graph.finish().unwrap()).unwrap();
+
+        let mut packing = GraphBuilder::new(limits);
+        let pointer = packing
+            .input("frame_pointers", DataType::Float32, rows())
+            .unwrap();
+        let offset = packing
+            .input(
+                "normalized_temporal_offsets",
+                DataType::Float32,
+                vec![1.into()],
+            )
+            .unwrap();
+        let position = packing.ops().reshape_to(&offset, &[1, 1, 1]).unwrap();
+        packing.output("pointer_positions", &position).unwrap();
+        packing.output("object_pointers", &pointer).unwrap();
+
+        let attention = |with_pointers| {
+            let mut graph = GraphBuilder::new(limits);
+            let vision = graph
+                .input("vision_features", DataType::Float32, rows())
+                .unwrap();
+            let vision_pos = graph
+                .input("vision_positions", DataType::Float32, rows())
+                .unwrap();
+            let memory = graph
+                .input("memory_features", DataType::BFloat16, map())
+                .unwrap();
+            let memory_pos = graph
+                .input("memory_positions", DataType::Float32, map())
+                .unwrap();
+            let mut op = graph.ops();
+            let memory = op.cast(&memory, DataType::Float32).unwrap();
+            let memory = op.reshape_to(&memory, &[1, 1, 1]).unwrap();
+            let memory_pos = op.reshape_to(&memory_pos, &[1, 1, 1]).unwrap();
+            let vision = op.add(&vision, &vision_pos).unwrap();
+            let vision = op.add(&vision, &memory).unwrap();
+            let mut result = op.add(&vision, &memory_pos).unwrap();
+            if with_pointers {
+                let pointer = graph
+                    .input("object_pointers", DataType::Float32, rows())
+                    .unwrap();
+                let positions = graph
+                    .input("pointer_positions", DataType::Float32, rows())
+                    .unwrap();
+                let mut op = graph.ops();
+                result = op.add(&result, &pointer).unwrap();
+                result = op.add(&result, &positions).unwrap();
+            }
+            let output = graph.ops().reshape_to(&result, &[1, 1, 1, 1]).unwrap();
+            graph.output("conditioned_features", &output).unwrap();
+            session(graph)
+        };
+        let mut decoder = GraphBuilder::new(limits);
+        let conditioned = decoder
+            .input("image_embeddings", DataType::Float32, map())
+            .unwrap();
+        let fine = decoder
+            .input("high_res_features.0", DataType::Float32, map())
+            .unwrap();
+        let middle = decoder
+            .input("high_res_features.1", DataType::Float32, map())
+            .unwrap();
+        let mut op = decoder.ops();
+        let logits = op.add(&conditioned, &fine).unwrap();
+        let logits = op.add(&logits, &middle).unwrap();
+        let logits = op.reshape_to(&logits, &[1, 1, 1, 1, 1]).unwrap();
+        let score = op.reshape_to(&conditioned, &[1, 1, 1]).unwrap();
+        decoder.output("object_score_logits", &score).unwrap();
+        decoder.output("mask_tokens", &conditioned).unwrap();
+        decoder.output("iou_scores", &score).unwrap();
+        decoder.output("pred_masks", &logits).unwrap();
+        let mut readout = GraphBuilder::new(limits);
+        let mask = readout
+            .input("mask_logits", DataType::Float32, vec![1.into(); 5])
+            .unwrap();
+        readout
+            .input("iou_scores", DataType::Float32, rows())
+            .unwrap();
+        let token = readout
+            .input("mask_tokens", DataType::Float32, map())
+            .unwrap();
+        readout
+            .input("object_score_logits", DataType::Float32, rows())
+            .unwrap();
+        let mut op = readout.ops();
+        let mask = op.reshape_to(&mask, &[1, 1, 1, 1]).unwrap();
+        let pointer = op.reshape_to(&token, &[1, 1]).unwrap();
+        readout.output("object_pointer", &pointer).unwrap();
+        readout.output("high_res_mask_logits", &mask).unwrap();
+        readout.output("selected_mask_logits", &mask).unwrap();
+        let mut runtime = FramePropagation::new(
+            session(packing),
+            attention(true),
+            attention(false),
+            session(decoder),
+            session(readout),
+        )
+        .unwrap();
+        let mut bank = bank_fixture();
+        let seed = bank.pin().unwrap();
+        let memory = Tensor::zeros(DataType::BFloat16, vec![1; 3]).unwrap();
+        let spatial = Tensor::from_f32(&[1; 3], &[5.]).unwrap();
+        let pointer = Tensor::from_f32(&[1; 2], &[20.]).unwrap();
+        let prior = bank
+            .commit(
+                &seed,
+                &[FrameBankEntry {
+                    slot: 0,
+                    features: &memory,
+                    positions: &spatial,
+                    pointer: &pointer,
+                }],
+                1,
+            )
+            .unwrap();
+        let vision = Tensor::from_f32(&[1; 3], &[2.]).unwrap();
+        let skip = Tensor::from_f32(&[1; 4], &[3.]).unwrap();
+        let mut predict = |snapshot, pointer_slots, normalized_pointer_offsets| {
+            runtime.predict(
+                &mut bank,
+                snapshot,
+                FrameHistory {
+                    slots: &[0],
+                    relative_offsets: &[0],
+                    pointer_slots,
+                    normalized_pointer_offsets,
+                },
+                FramePropagationInput {
+                    vision_features: &vision,
+                    vision_positions: &vision,
+                    fine_features: &skip,
+                    middle_features: &skip,
+                },
+            )
+        };
+        let spatial = predict(&prior, &[], None).unwrap();
+        assert_eq!(spatial.high_res_mask_logits.to_vec_f32(), [15.]);
+        let temporal = predict(&prior, &[0], Some(&[0.5])).unwrap();
+        assert_eq!(temporal.high_res_mask_logits.to_vec_f32(), [35.5]);
+        assert_eq!(temporal.object_pointer.to_vec_f32(), [29.5]);
+        assert!(predict(&prior, &[0], None).is_err());
+        assert_eq!(
+            predict(&seed, &[], None)
+                .unwrap()
+                .high_res_mask_logits
+                .to_vec_f32(),
+            [10.]
+        );
+        assert_eq!(bank.pin().unwrap().version(), prior.version());
     }
 }
