@@ -31,6 +31,17 @@ pub struct JointAttention {
 impl JointGrid {
     /// Build one shared phase table for all dual and single stream blocks.
     pub fn attention(self, op: &mut OpBuilder<'_>, dtype: DataType) -> Result<JointAttention> {
+        self.attention_with_base(op, dtype, 10000.)
+    }
+    fn attention_with_base(
+        self,
+        op: &mut OpBuilder<'_>,
+        dtype: DataType,
+        base: f64,
+    ) -> Result<JointAttention> {
+        if !base.is_finite() || base <= 1. {
+            return Err(invalid("invalid rotary base"));
+        }
         let Self {
             batch,
             text,
@@ -69,7 +80,7 @@ impl JointGrid {
             let patch = token.saturating_sub(text);
             for (axis, dim) in [0, patch / columns, patch % columns].into_iter().zip(axes) {
                 for index in (0..dim).step_by(2) {
-                    let angle = (axis as f64) * 10000f64.powf(-(index as f64) / dim as f64);
+                    let angle = (axis as f64) * base.powf(-(index as f64) / dim as f64);
                     let (s, c) = angle.sin_cos();
                     cos.extend((c as f32).to_le_bytes());
                     sin.extend((s as f32).to_le_bytes());
@@ -215,6 +226,15 @@ pub struct SingleBlock {
     pub output: Linear,
 }
 
+/// Inputs that supplement the time embedding of a packed flow model.
+pub enum FlowConditioning {
+    /// Normalized sigma and optional guidance are scaled by 1000.
+    Pooled([Linear; 2]),
+    /// Raw scheduler time. Optional per-block features replace the second
+    /// half of the text channels before each attention operation.
+    RawTime { captions: Vec<Linear> },
+}
+
 /// A reference FP32 compute graph. Parameter layouts and storage types are independent.
 pub struct FlowTransformer {
     pub grid: JointGrid,
@@ -222,7 +242,8 @@ pub struct FlowTransformer {
     pub text: Linear,
     pub time: TimeEmbedding,
     pub guidance: Option<TimeEmbedding>,
-    pub pooled: [Linear; 2],
+    pub conditioning: FlowConditioning,
+    pub rotary_base: f64,
     pub dual: Vec<DualBlock>,
     pub single: Vec<SingleBlock>,
     pub final_modulation: Linear,
@@ -292,7 +313,7 @@ impl FlowTransformer {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let grid = self.grid;
-        let attention = grid.attention(&mut g.ops(), F)?;
+        let attention = grid.attention_with_base(&mut g.ops(), F, self.rotary_base)?;
         let width = attention.heads * attention.width as usize;
         if self.dual.is_empty()
             || self.single.is_empty()
@@ -314,11 +335,48 @@ impl FlowTransformer {
         };
         let image = input("sample", grid.rows * grid.columns, &self.image)?;
         let text = input("encoder_hidden_states", grid.text, &self.text)?;
-        let pooled = g.input(
-            "pooled_projections",
-            F,
-            vec![b.into(), self.pooled[0].input_width().into()],
-        )?;
+        let (pooled, captions) = match &self.conditioning {
+            FlowConditioning::Pooled(layers) => (
+                Some((
+                    layers,
+                    g.input(
+                        "pooled_projections",
+                        F,
+                        vec![b.into(), layers[0].input_width().into()],
+                    )?,
+                )),
+                None,
+            ),
+            FlowConditioning::RawTime { captions } if captions.is_empty() => (None, None),
+            FlowConditioning::RawTime { captions } => {
+                let dim = captions[0].input_width();
+                if captions.len() != self.dual.len() + self.single.len()
+                    || captions
+                        .iter()
+                        .any(|p| p.input_width() != dim || p.output_width() != width / 2)
+                {
+                    return Err(invalid(
+                        "expected one matching caption projection per block",
+                    ));
+                }
+                (
+                    None,
+                    Some((
+                        captions,
+                        g.input(
+                            "text_encoder_layers",
+                            F,
+                            vec![
+                                captions.len().into(),
+                                b.into(),
+                                grid.text.into(),
+                                dim.into(),
+                            ],
+                        )?,
+                    )),
+                )
+            }
+        };
         let time = g.input("timestep", F, vec![b.into()])?;
         let guidance = self
             .guidance
@@ -329,7 +387,11 @@ impl FlowTransformer {
         let mut image = self.image.forward(op, image)?;
         let mut text = self.text.forward(op, text)?;
         let mut embed = |layer: &TimeEmbedding, x: Value| {
-            let scaled = op.onnx("Mul", &[(&x).into(), Input::F32(1000.)], &[])?;
+            let scaled = if pooled.is_some() {
+                op.onnx("Mul", &[(&x).into(), Input::F32(1000.)], &[])?
+            } else {
+                x
+            };
             layer.forward(op, scaled)
         };
         let mut cond = embed(&self.time, time)?;
@@ -337,13 +399,38 @@ impl FlowTransformer {
             let extra = embed(layer, v)?;
             cond = op.add(&cond, &extra)?;
         }
-        let pooled = self.pooled[0].forward(op, pooled)?;
-        let pooled = Activation::Silu.forward(op, pooled)?;
-        let pooled = self.pooled[1].forward(op, pooled)?;
-        let cond = op.add(&cond, &pooled)?;
+        if let Some((layers, pooled)) = pooled {
+            let pooled = layers[0].forward(op, pooled)?;
+            let pooled = Activation::Silu.forward(op, pooled)?;
+            let pooled = layers[1].forward(op, pooled)?;
+            cond = op.add(&cond, &pooled)?;
+        }
         let cond = Activation::Silu.forward(op, cond)?;
         let split = grid.text as i64;
-        for block in &self.dual {
+        let inject = |op: &mut OpBuilder<'_>, text: Value, index: usize| -> Result<Value> {
+            let Some((layers, states)) = &captions else {
+                return Ok(text);
+            };
+            let features = op.onnx("Gather", &[states.into(), Input::I64(index as i64)], &[])?;
+            let caption = layers[index].forward(op, features)?;
+            let left = op.onnx(
+                "Slice",
+                &[
+                    (&text).into(),
+                    Input::Ints(&[0]),
+                    Input::Ints(&[(width / 2) as i64]),
+                    Input::Ints(&[2]),
+                ],
+                &[],
+            )?;
+            op.onnx(
+                "Concat",
+                &[(&left).into(), (&caption).into()],
+                &[("axis", Attribute::Int(2))],
+            )
+        };
+        for (index, block) in self.dual.iter().enumerate() {
+            text = inject(op, text, index)?;
             let t = modulate::<6>(op, &block.text.modulation, &cond, width)?;
             let i = modulate::<6>(op, &block.image.modulation, &cond, width)?;
             let a = affine(op, &text, &t[0], &t[1])?;
@@ -359,12 +446,22 @@ impl FlowTransformer {
             text = block.text.finish(op, text, left, t)?;
             image = block.image.finish(op, image, right, i)?;
         }
-        let mut x = op.onnx(
-            "Concat",
-            &[(&text).into(), (&image).into()],
-            &[("axis", Attribute::Int(1))],
-        )?;
-        for block in &self.single {
+        let join = |op: &mut OpBuilder<'_>, text: &Value, image: &Value| {
+            op.onnx(
+                "Concat",
+                &[text.into(), image.into()],
+                &[("axis", Attribute::Int(1))],
+            )
+        };
+        text = inject(op, text, self.dual.len())?;
+        let mut x = join(op, &text, &image)?;
+        for (index, block) in self.single.iter().enumerate() {
+            if captions.is_some() && index > 0 {
+                let prefix = slice(op, &x, 0, split)?;
+                let tail = slice(op, &x, split, i64::MAX)?;
+                let prefix = inject(op, prefix, self.dual.len() + index)?;
+                x = join(op, &prefix, &tail)?;
+            }
             let [shift, scale, gate] = modulate(op, &block.modulation, &cond, width)?;
             let norm = affine(op, &x, &shift, &scale)?;
             let attended = attention.forward(op, &block.attention, &norm, None)?;
