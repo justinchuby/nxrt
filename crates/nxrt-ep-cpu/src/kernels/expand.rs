@@ -2,12 +2,11 @@
 //!
 //! ONNX `Expand` uses **bidirectional** (numpy) broadcasting between the input
 //! shape and the `shape` input; the resulting shape is the broadcast of the
-//! two. The session materializes that broadcast shape as the pre-allocated
-//! output view, so this kernel only has to replicate the input's elements into
-//! it. It moves raw element bytes and is therefore dtype-agnostic.
+//! two. Use zero strides on repeated axes of a read-only view. A caller
+//! supplying independent output storage gets a dense copy instead.
 
-use nxrt_ep_api::tensor::host_broadcast::copy_expanded;
-use nxrt_ep_api::{Kernel, KernelFactory, Result, TensorMut, TensorView};
+use nxrt_ep_api::tensor::host_broadcast::{copy_expanded, expanded_strides};
+use nxrt_ep_api::{Kernel, KernelFactory, Result, TensorMut, TensorView, ViewOutput};
 use nxrt_ir::Node;
 
 use super::check_arity;
@@ -29,6 +28,42 @@ impl Kernel for ExpandKernel {
         false
     }
 
+    fn may_produce_views(&self, input_dtypes: &[nxrt_ir::DataType]) -> bool {
+        input_dtypes
+            .first()
+            .is_none_or(|dtype| dtype.byte_size() != 0 && !dtype.is_sub_byte())
+    }
+
+    fn can_materialize_bound_views(&self) -> bool {
+        true
+    }
+
+    fn view_outputs(
+        &self,
+        inputs: &[TensorView],
+        output_shapes: &[Vec<usize>],
+        num_outputs: usize,
+    ) -> Option<Vec<ViewOutput>> {
+        let ([data, _], [shape], 1) = (inputs, output_shapes, num_outputs) else {
+            return None;
+        };
+        if !data.device.is_host_accessible()
+            || !self.may_produce_views(&[data.dtype])
+            || data.validate().is_err()
+            || nxrt_ir::checked_expected_bytes(data.dtype, shape)
+                .is_none_or(|n| n > isize::MAX as usize)
+        {
+            return None;
+        }
+        let strides = expanded_strides(data.shape, data.strides, shape).ok()?;
+        Some(vec![ViewOutput {
+            input_index: 0,
+            shape: shape.clone(),
+            strides,
+            byte_offset: data.byte_offset,
+        }])
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         // data + shape tensor; the shape tensor is consumed to build the output
         // view upstream, so only the data input is read here.
@@ -47,6 +82,34 @@ impl Kernel for ExpandKernel {
 mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
+
+    #[test]
+    fn broadcast_view_preserves_source_strides_offset_and_shape_checks() {
+        let data = Owned::f32(&[4], &[0., 1., 2., 3.]);
+        let shape = Owned::i64(&[3], &[2, 4, 2]);
+        let mut view = data.view().with_byte_offset(12);
+        view.shape = &[1, 2];
+        view.strides = &[4, -2];
+        let inputs = [view, shape.view()];
+        let spec = ExpandKernel
+            .view_outputs(&inputs, &[vec![2, 4, 2]], 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(spec.strides, [0, 0, -2]);
+        assert_eq!(spec.byte_offset, 12);
+        assert!(
+            ExpandKernel
+                .view_outputs(&inputs, &[vec![2, 4, 3]], 1)
+                .is_none()
+        );
+        assert!(ExpandKernel.view_outputs(&inputs, &[vec![2]], 1).is_none());
+        assert!(
+            ExpandKernel
+                .view_outputs(&inputs, &[vec![usize::MAX, 2]], 1)
+                .is_none()
+        );
+    }
 
     #[test]
     fn expand_bf16_preserves_element_bits() {

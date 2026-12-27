@@ -23079,6 +23079,46 @@ fn a_private_view_uses_the_region_executor_without_escaping_its_binding() {
 }
 
 #[test]
+fn expand_materializes_independent_region_outputs() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+    graph.set_initializer(shape, inline_i64(&[2], &[3, 2]));
+    let expanded = graph.create_named_value("expanded", DataType::Float32, static_shape([3, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 2]));
+    graph.add_input(x);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Expand",
+        vec![Some(x), Some(shape)],
+        vec![expanded],
+    ));
+    graph.insert_node(Node::new(NodeId(1), "Relu", vec![Some(expanded)], vec![y]));
+    graph.add_output(y);
+    let providers = [accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let plan = plan(&graph, &providers, &limits).unwrap();
+    assert_eq!(plan.partitions.len(), 2);
+    assert_eq!(plan.partitions[0].outputs, [expanded]);
+    let mut executor = SessionPlan::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
+    for values in [[-1., 2.], [3., -4.]] {
+        let input = Tensor::from_f32(&[2], &values).unwrap();
+        let out = executor.run(&[("x", &input)]).unwrap();
+        assert_eq!(out[0].to_vec_f32(), values.map(|x| x.max(0.)).repeat(3));
+    }
+}
+
+#[test]
 fn view_producing_kernel_is_rejected_before_partition_execution() {
     let graph = build_chain(&["Transpose"]);
     let providers = vec![cpu_slot(0)];

@@ -551,41 +551,102 @@ fn concat_cache<'a>(past: Option<&Bhsd<'_>>, cur: Bhsd<'a>, name: &str) -> Resul
     })
 }
 
-/// A resolved attention mask, materialized to a broadcastable
-/// `[batch, q_heads, q_seq, total_seq]` bias generator.
+/// Remove only axes that address the same element at every index. A dense
+/// reader can then borrow the original storage or widen just the unique
+/// plane. Keep the declared key extent separately for short-mask padding.
+#[derive(Default)]
+struct MaskLayout {
+    shape: [usize; 4],
+    strides: [i64; 4],
+}
+
+impl MaskLayout {
+    fn compact<'a>(
+        &'a mut self,
+        mut view: TensorView<'a>,
+        outer: [usize; 3],
+    ) -> Result<(TensorView<'a>, usize)> {
+        view.validate()?;
+        let rank = view.shape.len();
+        let keys = view.shape.last().copied().unwrap_or(usize::MAX);
+        if rank > 4
+            || view
+                .shape
+                .iter()
+                .rev()
+                .skip(1)
+                .zip(outer.iter().rev())
+                .any(|(&n, &needed)| n != 1 && n < needed)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "Attention: mask shape {:?} cannot cover batch, heads and queries {outer:?}, supply a scalar or up to four trailing axes with singleton broadcasts",
+                view.shape
+            )));
+        }
+        let mut stride = 1i64;
+        for i in (0..rank).rev() {
+            let n = view.shape[i];
+            let repeated = view.strides[i] == 0 && n > 1;
+            self.shape[i] = if repeated { 1 } else { n };
+            // Singleton strides do not affect addressing. Canonicalizing
+            // them lets a compact contiguous view stay borrowed.
+            self.strides[i] = if self.shape[i] == 1 {
+                stride
+            } else {
+                view.strides[i]
+            };
+            stride = stride.saturating_mul(i64::try_from(self.shape[i]).unwrap_or(i64::MAX));
+        }
+        view.shape = &self.shape[..rank];
+        view.strides = &self.strides[..rank];
+        Ok((view, keys))
+    }
+}
+
+/// A compact mask and the number of logical keys it can address.
 enum Mask<'a> {
     None,
-    /// Float mask (added to scores). Stored dense over its own shape with the
-    /// leading dims to broadcast.
     Float {
         data: Cow<'a, [f32]>,
         shape: &'a [usize],
+        keys: usize,
     },
-    /// Boolean mask (`true` = keep). `false` positions contribute `-inf`.
     Bool {
         data: Cow<'a, [u8]>,
         shape: &'a [usize],
+        keys: usize,
     },
 }
 
-impl Mask<'_> {
-    /// The additive bias for logical index `(b, h, i, j)`; masked-out positions
-    /// (bool `false`, or `j` past a short mask's last dim) yield `-inf`. A
-    /// rank-0 (scalar) mask broadcasts to every score position.
-    fn bias(&self, b: usize, h: usize, i: usize, j: usize, total_seq: usize) -> f32 {
+impl<'a> Mask<'a> {
+    fn read((view, keys): &'a (TensorView<'_>, usize)) -> Result<Self> {
+        let shape = view.shape;
+        match view.dtype {
+            DataType::Bool => Ok(Self::Bool {
+                data: crate::dtype::borrow_dense_bool("Attention", view)?,
+                shape,
+                keys: *keys,
+            }),
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float64 => {
+                Ok(Self::Float {
+                    data: to_dense_f32_widen("Attention", view)?,
+                    shape,
+                    keys: *keys,
+                })
+            }
+            other => Err(EpError::KernelFailed(format!(
+                "Attention: attn_mask dtype {other:?} not supported (expected bool or floating-point)"
+            ))),
+        }
+    }
+
+    fn bias(&self, b: usize, h: usize, i: usize, j: usize) -> f32 {
         match self {
             Mask::None => 0.0,
-            Mask::Float { data, shape } => Self::lookup_f32(data, shape, b, h, i, j, total_seq),
-            Mask::Bool { data, shape } => {
-                // A last dim shorter than total_seq is padded with -inf; a
-                // rank-0 scalar mask has no last dim and applies everywhere.
-                if !shape.is_empty() {
-                    let last = shape[shape.len() - 1];
-                    if j >= last && last < total_seq {
-                        return f32::NEG_INFINITY;
-                    }
-                }
-                if Self::lookup_bool(data, shape, b, h, i, j) {
+            Mask::Float { keys, .. } | Mask::Bool { keys, .. } if j >= *keys => f32::NEG_INFINITY,
+            Mask::Float { data, shape, .. } => data[Self::offset(shape, b, h, i, j)],
+            Mask::Bool { data, shape, .. } => {
+                if data[Self::offset(shape, b, h, i, j)] != 0 {
                     0.0
                 } else {
                     f32::NEG_INFINITY
@@ -594,37 +655,15 @@ impl Mask<'_> {
         }
     }
 
-    fn lookup_f32(
-        data: &[f32],
-        shape: &[usize],
-        b: usize,
-        h: usize,
-        i: usize,
-        j: usize,
-        total_seq: usize,
-    ) -> f32 {
-        if !shape.is_empty() {
-            let last = shape[shape.len() - 1];
-            if j >= last && last < total_seq {
-                return f32::NEG_INFINITY;
-            }
-        }
-        data[Self::offset(shape, b, h, i, j)]
-    }
-
-    fn lookup_bool(data: &[u8], shape: &[usize], b: usize, h: usize, i: usize, j: usize) -> bool {
-        data[Self::offset(shape, b, h, i, j)] != 0
-    }
-
     /// Restrict one batch of storage bounds in place. Removed keys are
     /// provably hidden, even if a later row still needs the bias callback.
     fn tighten_boolean(
         data: &[u8],
         shape: &[usize],
         b: usize,
+        limit: usize,
         rows: &mut [(usize, usize)],
     ) -> bool {
-        let limit = shape.last().copied().unwrap_or(usize::MAX);
         if shape
             .iter()
             .rev()
@@ -667,7 +706,7 @@ impl Mask<'_> {
     }
 
     /// Resolve the broadcast axes once per row. A hole requires the full
-    /// bias hook. Only a scalar mask broadcasts over the entire key axis.
+    /// bias hook. The caller has already clipped to the logical key extent.
     fn boolean_run(
         data: &[u8],
         shape: &[usize],
@@ -676,10 +715,10 @@ impl Mask<'_> {
         lo: usize,
         hi: usize,
     ) -> Option<(usize, usize)> {
-        if shape.is_empty() {
-            return Some(if data[0] == 0 { (0, 0) } else { (lo, hi) });
-        }
         let base = Self::offset(shape, b, 0, i, 0);
+        if shape.last().is_none_or(|&n| n == 1) {
+            return Some(if data[base] == 0 { (0, 0) } else { (lo, hi) });
+        }
         boolean_span(&data[base..], lo, hi)
     }
 
@@ -751,11 +790,12 @@ impl AttnBias for AttnMaskBias<'_> {
         if self.is_causal && (j as i64) > i as i64 + self.offsets[b] {
             return f32::NEG_INFINITY;
         }
-        self.mask.bias(b, head, i, j, self.total_seq)
+        self.mask.bias(b, head, i, j)
     }
 
     fn key_prefix(&self, capacity: usize, queries: std::ops::Range<usize>) -> usize {
-        let Mask::Bool { data, shape } = self.mask else {
+        debug_assert!(capacity <= self.total_seq);
+        let Mask::Bool { data, shape, keys } = self.mask else {
             return capacity;
         };
         let Some(&width) = shape.last() else {
@@ -786,7 +826,11 @@ impl AttnBias for AttnMaskBias<'_> {
                 }
             }
         }
-        end
+        if width == 1 && end == 1 {
+            capacity.min(*keys)
+        } else {
+            end
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "ios", test))]
@@ -802,13 +846,11 @@ impl AttnBias for AttnMaskBias<'_> {
         }
         let shape = match self.mask {
             Mask::None => &[][..],
-            Mask::Float { shape, .. } | Mask::Bool { shape, .. } => *shape,
+            Mask::Float { shape, keys, .. } | Mask::Bool { shape, keys, .. } => {
+                end = end.min(*keys);
+                *shape
+            }
         };
-        // Only rank zero broadcasts across all keys. A short final axis
-        // pads the rest with negative infinity, including a length of one.
-        if let Some(&len) = shape.last() {
-            end = end.min(len);
-        }
         let (active, padded) = row.split_at_mut(end);
         for score in padded {
             *score += f32::NEG_INFINITY;
@@ -823,8 +865,8 @@ impl AttnBias for AttnMaskBias<'_> {
                     *score += 0.0;
                 }
             }
-            _ if shape.is_empty() => {
-                let offset = self.mask.bias(b, head, i, 0, self.total_seq);
+            _ if shape.last().is_none_or(|&n| n == 1) => {
+                let offset = self.mask.bias(b, head, i, 0);
                 for score in active {
                     *score += offset;
                 }
@@ -845,7 +887,6 @@ impl AttnBias for AttnMaskBias<'_> {
 
 struct WindowMaskBias<'a> {
     mask: &'a Mask<'a>,
-    total_seq: usize,
     q_seq: usize,
     bounds: &'a [(usize, usize)],
 }
@@ -855,7 +896,7 @@ impl AttnBias for WindowMaskBias<'_> {
     fn at(&self, b: usize, head: usize, i: usize, j: usize) -> f32 {
         let (start, end) = self.bounds[b * self.q_seq + i];
         if j >= start && j < end {
-            self.mask.bias(b, head, i, j, self.total_seq)
+            self.mask.bias(b, head, i, j)
         } else {
             f32::NEG_INFINITY
         }
@@ -1120,25 +1161,11 @@ impl AttentionKernel {
         // Resolve the attention mask (input 3), if present. Presence is decided
         // by input-slot binding, so a rank-0 (scalar) mask is honored rather
         // than mistaken for an omitted input.
+        let mut layout = MaskLayout::default();
+        let compact;
         let mask = if inputs.len() > 3 && !inputs[3].is_absent() {
-            let m = &inputs[3];
-            match m.dtype {
-                DataType::Bool => Mask::Bool {
-                    data: crate::dtype::borrow_dense_bool("Attention", m)?,
-                    shape: m.shape,
-                },
-                DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float64 => {
-                    Mask::Float {
-                        data: to_dense_f32_widen("Attention", m)?,
-                        shape: m.shape,
-                    }
-                }
-                other => {
-                    return Err(EpError::KernelFailed(format!(
-                        "Attention: attn_mask dtype {other:?} not supported (expected bool or floating-point)"
-                    )));
-                }
-            }
+            compact = layout.compact(inputs[3], [batch, q_heads, q_seq])?;
+            Mask::read(&compact)?
         } else {
             Mask::None
         };
@@ -1215,18 +1242,19 @@ impl AttentionKernel {
         if matches!(operands, AttentionKv::Storage { .. }) && !bounds.is_empty() {
             storage_bounds_exact = match &mask {
                 Mask::None => true,
-                Mask::Bool { data, shape } if shape.len() < 3 || shape[shape.len() - 3] == 1 => {
+                Mask::Bool { data, shape, keys }
+                    if shape.len() < 3 || shape[shape.len() - 3] == 1 =>
+                {
                     bounds
                         .chunks_exact_mut(q_seq)
                         .enumerate()
-                        .all(|(b, rows)| Mask::tighten_boolean(data, shape, b, rows))
+                        .all(|(b, rows)| Mask::tighten_boolean(data, shape, b, *keys, rows))
                 }
                 _ => false,
             };
         }
         let window_bias = WindowMaskBias {
             mask: &mask,
-            total_seq,
             q_seq,
             bounds: &bounds,
         };
@@ -1703,6 +1731,145 @@ mod tests {
     }
 
     #[test]
+    fn expanded_masks_borrow_or_convert_only_the_stored_rows() {
+        let keep = Owned::bool_(&[32769], &vec![true; 32769]);
+        let mut view = keep.view().with_byte_offset(1);
+        view.shape = &[2, 8, 128, 32768];
+        view.strides = &[0, 0, 0, 1];
+        let mut layout = MaskLayout::default();
+        let compact = layout.compact(view, [2, 8, 128]).unwrap();
+        let Mask::Bool {
+            data: Cow::Borrowed(bytes),
+            shape,
+            ..
+        } = Mask::read(&compact).unwrap()
+        else {
+            panic!("contiguous key padding must stay borrowed")
+        };
+        assert_eq!(shape, [1, 1, 1, 32768]);
+        assert_eq!(bytes.as_ptr(), view.data_ptr::<u8>());
+        assert_eq!(bytes.len(), 32768);
+
+        let half = Owned::f16(&[6], &[1., 9., 2., 9., 3., 9.]);
+        let mut view = half.view();
+        view.shape = &[2, 8, 128, 3];
+        view.strides = &[0, 0, 0, 2];
+        let compact = layout.compact(view, [2, 8, 128]).unwrap();
+        let mask = Mask::read(&compact).unwrap();
+        let Mask::Float { data, .. } = &mask else {
+            panic!("expected floating mask")
+        };
+        assert_eq!(&**data, &[1., 2., 3.]);
+        assert_eq!(mask.bias(1, 7, 127, 2), 3.);
+        assert_eq!(mask.bias(1, 7, 127, 3), f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn expanded_mask_axes_match_materialized_attention_and_padding() {
+        // Include a short key axis. Even a zero key stride cannot expose
+        // the last value, and a broadcast false must hide the entire row.
+        let q = Owned::f32(&[2, 2, 3, 1], &[1.; 12]);
+        let k = Owned::f32(&[2, 1, 5, 1], &[0.; 10]);
+        let v = Owned::f32(&[2, 1, 5, 1], &[1., 2., 4., 8., 99., 3., 5., 7., 9., 99.]);
+        let run = |mask: TensorView<'_>| {
+            let mut out = Owned::zeros_f32(&[2, 2, 3, 1]);
+            kernel(None, false, None, None, 0, 0.)
+                .execute(&[q.view(), k.view(), v.view(), mask], &mut [out.view_mut()])
+                .unwrap();
+            out.to_f32()
+        };
+        for bits in 1..16 {
+            let strides = std::array::from_fn::<_, 4, _>(|axis| {
+                if bits & (1 << axis) == 0 {
+                    [24, 12, 4, 1][axis]
+                } else {
+                    0
+                }
+            });
+            let visible: Vec<_> = (0..48).map(|i| i % 3 != 0).collect();
+            let bias: Vec<_> = (0..48).map(|i| (i % 7) as f32 - 3.).collect();
+            let offsets = (0..48).map(|n| {
+                let indices = [n / 24, n / 12 % 2, n / 4 % 3, n % 4];
+                indices
+                    .into_iter()
+                    .zip(strides)
+                    .map(|(i, s)| i * s)
+                    .sum::<i64>() as usize
+            });
+            let shape = [2, 2, 3, 4];
+            for (source, dense) in [
+                (
+                    Owned::bool_(&shape, &visible),
+                    Owned::bool_(
+                        &shape,
+                        &offsets.clone().map(|i| visible[i]).collect::<Vec<_>>(),
+                    ),
+                ),
+                (
+                    Owned::f32(&shape, &bias),
+                    Owned::f32(
+                        &shape,
+                        &offsets.clone().map(|i| bias[i]).collect::<Vec<_>>(),
+                    ),
+                ),
+            ] {
+                let mut view = source.view();
+                view.strides = &strides;
+                let actual = run(view);
+                assert_eq!(actual, run(dense.view()), "broadcast axes {bits:04b}");
+                assert!(actual.iter().all(|&v| v <= 9.001));
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_key_run_uses_the_logical_width_and_query_index() {
+        let source = Owned::bool_(&[2], &[false, true]);
+        let mut view = source.view();
+        view.shape = &[2, 7];
+        view.strides = &[1, 0];
+        let mut layout = MaskLayout::default();
+        let compact = layout.compact(view, [1, 2, 2]).unwrap();
+        let mask = Mask::read(&compact).unwrap();
+        let bias = AttnMaskBias {
+            mask: &mask,
+            is_causal: false,
+            offsets: &[0],
+            pad_limits: &[None],
+            total_seq: 10,
+        };
+        assert_eq!(bias.key_prefix(10, 0..1), 0);
+        assert_eq!(bias.key_prefix(10, 1..2), 7);
+        assert_eq!(bias.key_prefix(5, 0..2), 5);
+        let Mask::Bool { data, shape, keys } = &mask else {
+            unreachable!()
+        };
+        let mut bounds = [(1, 9), (2, 10)];
+        assert!(Mask::tighten_boolean(data, shape, 0, *keys, &mut bounds));
+        assert_eq!(bounds, [(0, 0), (2, 7)]);
+        for i in 0..2 {
+            let mut row = [0.; 10];
+            bias.add_row(0, 1, i, &mut row);
+            for (j, value) in row.into_iter().enumerate() {
+                assert_eq!(
+                    value,
+                    if i == 1 && j < 7 {
+                        0.
+                    } else {
+                        f32::NEG_INFINITY
+                    }
+                );
+            }
+        }
+        // Validate the declared dimensions before removing broadcast axes.
+        view.strides = &[0, 0];
+        assert!(layout.compact(view, [1, 2, 3]).is_err());
+        view.shape = &[1, 1, 1, 1, 1];
+        view.strides = &[0; 5];
+        assert!(layout.compact(view, [1, 1, 1]).is_err());
+    }
+
+    #[test]
     fn boolean_run_respects_windows_broadcast_padding_and_holes() {
         let mut data = [0u8; 512];
         data[257..330].fill(2);
@@ -1730,7 +1897,8 @@ mod tests {
                     let original =
                         std::array::from_fn::<_, 9, _>(|i| window.key_range(i as i64 - 2, 7, true));
                     let mut rows = original;
-                    let exact = Mask::tighten_boolean(&data, &[1, 1, 1, width], 0, &mut rows);
+                    let exact =
+                        Mask::tighten_boolean(&data, &[1, 1, 1, width], 0, width, &mut rows);
                     let mut contiguous = true;
                     for ((lo, hi), (start, end)) in original.into_iter().zip(rows) {
                         let visible = |j: usize| data.get(j) == Some(&1);
@@ -1749,14 +1917,20 @@ mod tests {
     fn padding_proofs_are_local_to_each_batch_and_preserve_late_holes() {
         let data = [0, 1, 1, 0, 1, 0, 1, 1];
         let mut rows = [(0, 3), (0, 4)];
-        assert!(Mask::tighten_boolean(&data, &[2, 1, 1, 4], 0, &mut rows));
+        assert!(Mask::tighten_boolean(&data, &[2, 1, 1, 4], 0, 4, &mut rows));
         assert_eq!(rows, [(1, 3), (1, 3)]);
         let mut rows = [(0, 3), (0, 4)];
-        assert!(!Mask::tighten_boolean(&data, &[2, 1, 1, 4], 1, &mut rows));
+        assert!(!Mask::tighten_boolean(
+            &data,
+            &[2, 1, 1, 4],
+            1,
+            4,
+            &mut rows
+        ));
         assert_eq!(rows, [(0, 3), (0, 4)]);
         // A late hole keeps the bias callback. Previously narrowed rows
         // still contain every visible key.
-        assert!(!Mask::tighten_boolean(&data, &[2, 4], 0, &mut rows));
+        assert!(!Mask::tighten_boolean(&data, &[2, 4], 0, 4, &mut rows));
         assert_eq!(rows, [(1, 3), (0, 4)]);
         let mut long = [1; 8192];
         long[7000] = 0;
@@ -1770,6 +1944,7 @@ mod tests {
             AttnMaskBias {
                 mask: &Mask::Bool {
                     shape,
+                    keys: shape.last().copied().unwrap_or(usize::MAX),
                     data: Cow::Borrowed(data),
                 },
                 is_causal: false,
@@ -1805,6 +1980,7 @@ mod tests {
             AttnMaskBias {
                 mask: &Mask::Bool {
                     shape,
+                    keys: shape.last().copied().unwrap_or(usize::MAX),
                     data: Cow::Borrowed(&data),
                 },
                 is_causal: false,
@@ -1833,10 +2009,12 @@ mod tests {
                 Mask::Bool {
                     data: Cow::Borrowed(&bytes),
                     shape,
+                    keys: shape.last().copied().unwrap_or(usize::MAX),
                 },
                 Mask::Float {
                     data: Cow::Borrowed(&floats),
                     shape,
+                    keys: shape.last().copied().unwrap_or(usize::MAX),
                 },
             ] {
                 for is_causal in [false, true] {

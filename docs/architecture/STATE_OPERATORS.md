@@ -2169,6 +2169,20 @@ The [score tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs
 compare two readers with different numerical rules against scalar evaluation.
 They check which path exported the history and how many bytes moved.
 
+#### Expanded masks on CPU
+
+In the CPU tensor path, an explicit `Expand` can repeat a smaller mask
+using a read-only view. Attention keeps the declared key length while
+collapsing zero strides before gathering or widening the data. A mask
+expanded from one key to seven covers seven keys. Supplying the original
+length-one mask covers only the first key. The remaining scores stay hidden.
+
+For example, broadcasting a 32,768-byte Boolean padding row across two
+lanes, eight heads and 128 queries would require 64 MiB of dense mask
+storage. With a contiguous source row, the CPU reader borrows those 32 KiB
+directly. This counts mask storage alone. A consumer requiring dense input
+or an independently bound output still needs a copy.
+
 #### Chunk membership
 
 For chunk size C, a causal query at chronological position p sees keys
