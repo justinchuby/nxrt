@@ -477,6 +477,22 @@ impl ImagePreprocessor {
         self.preprocess(&decoded)
     }
 
+    /// Decodes an encoded clip at a fixed uniform frame count, then applies this spatial program.
+    /// The output retains per-frame geometry.
+    pub fn preprocess_uniform_video(
+        &self,
+        decoder: &crate::video_input::FfmpegVideoDecoder,
+        encoded: &[u8],
+        count: std::num::NonZeroU32,
+    ) -> anyhow::Result<ImageTensorBundle> {
+        anyhow::ensure!(
+            count.get() as usize <= MAX_IMAGE_COUNT,
+            "requested {count} decoded video frames, exceeding the image program limit of {MAX_IMAGE_COUNT}; sample fewer frames"
+        );
+        let sampled = decoder.decode_uniform_frame_count(encoded, count)?;
+        self.preprocess_sampled_video_frames(sampled)
+    }
+
     /// Runs the spatial image program on the selected RGB24 frames in clip order.
     /// Outputs retain their per-frame geometry; this does not merge temporal patches.
     pub fn preprocess_sampled_video_frames(
