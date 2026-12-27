@@ -848,8 +848,9 @@ prompts. Both use the detector's own neck and leave tracking separate.
 For each frame and prompt, `import_sam3_video_detection_filter` combines
 class and presence probabilities, applies the checkpoint's strict score
 threshold, and suppresses overlapping positive-logit masks when enabled.
-It returns accepted query indices and scores in detector order; use those
-indices to select boxes and masks for the tracker.
+`select_for_prompt` preserves accepted query indices for box lookup and
+returns prompt-tagged, borrowed mask rows for association. Apply suppression
+on the detector raster before aligning selected masks to the association raster.
 Use `import_sam3_video_associator` to compare accepted detections with
 existing tracks on a common mask raster. It keeps prompt groups separate
 and returns new detections, unmatched and empty tracks, and candidates

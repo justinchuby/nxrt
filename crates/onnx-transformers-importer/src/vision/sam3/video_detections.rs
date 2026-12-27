@@ -1,4 +1,4 @@
-use super::pyramid::check_config;
+use super::{pyramid::check_config, video_association::Sam3VideoAssociationDetection};
 use crate::{ImportOptions, resolver::checkpoint_identity, vision::vision_config};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -20,6 +20,13 @@ pub struct Sam3VideoDetectionFilter {
 pub struct Sam3VideoDetection {
     pub query: usize,
     pub score: f32,
+}
+
+/// One accepted detector query and its borrowed input to the frame planner.
+pub struct Sam3VideoSelectedMask<'a> {
+    /// Original detector query, also indexing the matching box.
+    pub query: usize,
+    pub detection: Sam3VideoAssociationDetection<'a>,
 }
 
 /// Read the score and mask overlap thresholds from a SAM3 Video checkpoint.
@@ -60,6 +67,37 @@ pub(super) fn read_video_policy<T: serde::de::DeserializeOwned>(
 }
 
 impl Sam3VideoDetectionFilter {
+    /// Select one prompt's detector outputs for frame association. Keep the
+    /// detector raster for NMS. If the tracker uses a different association
+    /// raster, align the accepted masks afterwards, without changing their order.
+    pub fn select_for_prompt<'a>(
+        &self,
+        prompt_id: usize,
+        class_logits: &[f32],
+        presence_logit: f32,
+        mask_logits: &'a [f32],
+        pixels: NonZeroUsize,
+    ) -> Result<Vec<Sam3VideoSelectedMask<'a>>> {
+        let selected = self
+            .select(class_logits, presence_logit, mask_logits, pixels)
+            .with_context(|| format!("filter SAM3 detector outputs for prompt {prompt_id}"))?;
+        Ok(selected
+            .into_iter()
+            .map(|Sam3VideoDetection { query, score }| {
+                let width = pixels.get();
+                let raster = &mask_logits[query * width..(query + 1) * width];
+                Sam3VideoSelectedMask {
+                    query,
+                    detection: Sam3VideoAssociationDetection {
+                        prompt_id,
+                        score,
+                        mask_logits: raster,
+                    },
+                }
+            })
+            .collect())
+    }
+
     /// Return accepted queries in original detector order. `mask_logits` is
     /// flattened query-major, with `pixels` raster values per query. NMS
     /// visits greatest scores first, breaking ties by earlier query index.
@@ -91,11 +129,18 @@ impl Sam3VideoDetectionFilter {
                 (score > self.score_threshold).then_some(Sam3VideoDetection { query, score })
             })
             .collect::<Vec<_>>();
+        let mask = |query| &mask_logits[query * pixels..(query + 1) * pixels];
+        for candidate in &candidates {
+            ensure!(
+                mask(candidate.query).iter().all(|value| !value.is_nan()),
+                "SAM3 detector query {} has NaN mask logits; supply valid detector outputs before tracking",
+                candidate.query
+            );
+        }
         if self.nms_threshold <= 0. || candidates.len() < 2 {
             return Ok(candidates);
         }
         candidates.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.query.cmp(&b.query)));
-        let mask = |query| &mask_logits[query * pixels..(query + 1) * pixels];
         let mut kept: Vec<Sam3VideoDetection> = Vec::new();
         for candidate in candidates {
             let raster = mask(candidate.query);
@@ -156,6 +201,17 @@ mod tests {
                 .is_empty()
         );
         assert!(filter.select(&logits, 0., &masks[..27], pixels).is_err());
+        let mut malformed = masks;
+        malformed[0] = f32::NAN;
+        let error = filter
+            .select_for_prompt(7, &logits, 0., &malformed, pixels)
+            .err()
+            .expect("even a query that would be suppressed cannot enter NMS with a NaN mask");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("prompt 7") && error.contains("query 0"),
+            "{error}"
+        );
         let filter = Sam3VideoDetectionFilter {
             nms_threshold: 0.,
             ..filter

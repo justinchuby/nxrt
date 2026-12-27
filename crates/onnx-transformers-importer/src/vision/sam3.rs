@@ -74,7 +74,8 @@ pub use video_association::{
     Sam3VideoAssociator, import_sam3_video_associator,
 };
 pub use video_detections::{
-    Sam3VideoDetection, Sam3VideoDetectionFilter, import_sam3_video_detection_filter,
+    Sam3VideoDetection, Sam3VideoDetectionFilter, Sam3VideoSelectedMask,
+    import_sam3_video_detection_filter,
 };
 pub use video_lifecycle::{
     Sam3VideoLifecycle, Sam3VideoLifecycleState, Sam3VideoLifecycleUpdate,
