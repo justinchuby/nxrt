@@ -179,8 +179,8 @@ impl Vision {
         let count = v.num_hidden_layers.get();
         let epsilon = v.rms_norm_eps.unwrap_or(1e-6);
         ensure!(
-            v.use_clipped_linears != Some(true) && v.attention_bias != Some(true),
-            "Gemma 4 vision encoder supports unclipped biasless projections; use a checkpoint with use_clipped_linears=false and attention_bias=false"
+            v.attention_bias != Some(true),
+            "Gemma 4 vision encoder requires biasless projections; use a checkpoint with attention_bias=false"
         );
         let theta = if let Some(rope) = &v.rope_parameters {
             ensure!(
@@ -226,11 +226,22 @@ impl Vision {
         let mut blocks = Vec::with_capacity(count);
         for i in 0..count {
             let linear = |r: &mut Roles<'_>, role, out, inp| -> Result<Linear> {
-                Ok(Linear::new(
-                    r.take_parameter(&format!("layers.{i}.{role}.linear.weight"), &[out, inp])?,
+                let stem = format!("layers.{i}.{role}");
+                let linear = Linear::new(
+                    r.take_parameter(&format!("{stem}.linear.weight"), &[out, inp])?,
                     None,
                     dtype,
-                )?)
+                )?;
+                if v.use_clipped_linears == Some(true) {
+                    Ok(linear.with_bounds([
+                        r.take_parameter(&format!("{stem}.input_min"), &[])?,
+                        r.take_parameter(&format!("{stem}.input_max"), &[])?,
+                        r.take_parameter(&format!("{stem}.output_min"), &[])?,
+                        r.take_parameter(&format!("{stem}.output_max"), &[])?,
+                    ]))
+                } else {
+                    Ok(linear)
+                }
             };
             let norm = |r: &mut Roles<'_>, role, width| -> Result<RmsNorm> {
                 Ok(RmsNorm::new(

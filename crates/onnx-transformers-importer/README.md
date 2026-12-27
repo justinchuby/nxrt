@@ -1849,14 +1849,15 @@ Callers own preprocessing, tokenization, token selection, and transcript parsing
 ## Gemma 4 standalone vision
 
 `import_gemma4_vision_checkpoint` imports a standalone `Gemma4VisionModel`
-with unclipped, biasless projections and Float32 or BFloat16 weights. Pass
+with biasless projections and Float32 or BFloat16 weights. When configured,
+original scalar bounds clamp activations before and after each projection. Pass
 processor-patchified Float32 RGB values in `[0, 1]` as `pixel_values`, and
 Int64 XY pairs as `pixel_position_ids` (`[-1, -1]` pads). Validate inputs
 against separate attention and pooling budgets before running. The packed
 `last_hidden_state` excludes padding and uses checkpoint precision; optional
 learned standardization runs in Float32 before the final cast.
-Clipped projections, pooling kernels of one, and parent generation
-checkpoints are not accepted by this route.
+Pooling kernels of one and parent generation checkpoints are not accepted
+by this route.
 
 ## EmbeddingGemma 2 text tokens
 

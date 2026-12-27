@@ -73,7 +73,7 @@ impl ImportedGemma4Vision {
     }
 }
 
-/// Import a standalone unclipped Gemma4VisionModel from its original weights.
+/// Import a standalone Gemma4VisionModel from its original weights.
 /// Pass Float32 RGB patches in `[0, 1]` and Int64 XY coordinates; `[-1, -1]`
 /// indicates padding. The graph returns packed `last_hidden_state`.
 pub fn import_gemma4_vision_checkpoint(
