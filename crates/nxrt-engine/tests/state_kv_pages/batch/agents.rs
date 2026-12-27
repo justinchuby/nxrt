@@ -162,3 +162,92 @@ fn eight_agents_share_full_pages_and_split_only_partial_tails() -> anyhow::Resul
     }
     Ok(())
 }
+
+/// Both tiers use Host storage. Evict a shared tail before the first
+/// divergent append, then compare each decoder with an unshared prefix.
+#[test]
+fn cold_prefix_forks_survive_abort_rewind_and_parent_retirement() -> anyhow::Result<()> {
+    let graph = fixture_with_geometry(64, 3)?;
+    let cpu = CpuExecutionProvider::new()?;
+    let decoder = || -> anyhow::Result<_> {
+        let region = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
+        Ok(PagedKvStep::new(
+            StateProgram::select(region, &[&cpu])?.program.unwrap(),
+        ))
+    };
+    let decoders = [decoder()?, decoder()?];
+    let rows = 2 * PAGE + 3;
+    for cut in [0, PAGE - 1, PAGE, PAGE + 1, PAGE + 3, 2 * PAGE, rows] {
+        let mut pool = PagedKvCache::new_with_layer_tensor_configs(
+            PAGE,
+            KvDType::F32,
+            vec![nxrt_kv::LayerTensorConfig::with_widths(1, 2, 3)],
+            3,
+        );
+        let meter = Arc::new(KvTelemetry::default());
+        pool.page_table.attach_telemetry(meter.clone());
+        let root = seed(&mut pool, rows)?;
+        let original = pool.materialize_sequence(root)?;
+        let left = pool.fork(root, cut)?;
+        let right = pool.fork(root, rows)?;
+        pool.rewind_to(right, cut)?;
+        let shared = cut.div_ceil(PAGE);
+        assert_eq!(pool.page_table.live_page_counts(), (3, shared));
+        assert_eq!(pool.evict(nxrt_kv::EvictionPolicy::Lru, 3), 3);
+        assert_eq!(pool.page_table.sequence_hot_pages(root), 0);
+        assert_eq!(
+            meter.page_traffic().migration_bytes,
+            (3 * PAGE_BYTES) as u64
+        );
+        assert_eq!(meter.page_traffic().cow_bytes, 0);
+
+        let cancelled = feeds(&[-100., -100., -100.]);
+        drop(decoders[0].stage(&mut pool, left, KvRowInputs::unmasked(&cancelled))?);
+        assert_eq!(pool.page_table.live_page_counts(), (3, shared));
+        assert_eq!(
+            pool.materialize_sequence(root)?.layers[0].value,
+            original.layers[0].value
+        );
+        pool.remove(root)?;
+        let mut committed = Vec::new();
+        for (branch, decoder) in [right, left].into_iter().zip(&decoders) {
+            let suffix = [10. + committed.len() as f32, -3., 4.];
+            let row = feeds(&suffix);
+            let inputs = KvRowInputs::unmasked(&row);
+            let mut control = cache(PAGE, 5, 1, 3)?;
+            let own = seed(&mut control, cut)?;
+            let expected = decoder.stage(&mut control, own, inputs)?;
+            let before = meter.page_traffic();
+            let candidate = decoder.stage(&mut pool, branch, inputs)?;
+            assert_eq!(candidate.contexts(), expected.contexts(), "cut {cut}");
+            let after = meter.page_traffic();
+            let copied = u64::from(!cut.is_multiple_of(PAGE));
+            assert_eq!(after.cow_pages - before.cow_pages, copied, "cut {cut}");
+            assert_eq!(
+                after.cow_bytes - before.cow_bytes,
+                copied * PAGE_BYTES as u64,
+                "cut {cut}"
+            );
+            committed.push((candidate.commit(), suffix));
+        }
+        pool.remove(left)?;
+        pool.remove(right)?;
+        for (child, suffix) in committed {
+            pool.evict(nxrt_kv::EvictionPolicy::Lru, 3);
+            assert_eq!(pool.prefetch(child, cut, cut + 1)?, 1);
+            let actual = pool.materialize_sequence(child)?;
+            assert_eq!(actual.sequence_len, cut + 1);
+            assert_eq!(
+                &actual.layers[0].value[..cut * 3],
+                &original.layers[0].value[..cut * 3]
+            );
+            assert_eq!(actual.layers[0].value[cut * 3..], suffix);
+            assert_eq!(actual.layers[0].key, [0.25, 0.5].repeat(cut + 1));
+            pool.remove(child)?;
+        }
+        assert_eq!(pool.page_table.live_page_counts(), (0, 0));
+        drop(pool);
+        assert_eq!(meter.page_traffic().store_bytes, 0);
+    }
+    Ok(())
+}
