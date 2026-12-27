@@ -656,6 +656,22 @@ remain external.
   and false text positions from attention. Without a mask every slot
   participates, as in the upstream transformer.
 
+### Kandinsky 5
+
+Use `Kandinsky5 { batch, extent, text_tokens, scale_factor }` with
+`import` and `into_transformer()` for one regular-attention video
+prediction. Set extent to the unpatched latent duration, height and
+width. Positions start at zero on each axis. The three positive scale
+factors divide temporal, row and column positions.
+
+Supply FP32 `sample` [batch, frames, height, width, channels],
+`encoder_hidden_states` [batch, text_tokens, in_text_dim],
+`pooled_projections` [batch, in_text_dim2] and `timestep` [batch].
+For visual conditioning, supply the already concatenated sample,
+condition and mask with 2 × in_visual_dim + 1 channels. Read
+channel-last `noise_pred`. Sparse attention, text encoding, scheduling
+and latent codecs are outside this profile.
+
 ### Kandinsky 6
 
 `Kandinsky6` imports one channel-last prediction. Set `extent` to the

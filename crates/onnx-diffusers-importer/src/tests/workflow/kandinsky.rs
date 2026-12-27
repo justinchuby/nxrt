@@ -260,3 +260,4 @@ fn kandinsky_bidirectional_predictions_match_diffusers() -> Result<()> {
 }
 
 mod sr;
+mod video;

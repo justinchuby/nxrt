@@ -326,27 +326,20 @@ fn named_weights(
     data: impl Fn(&str, usize) -> Vec<f32>,
     build: impl FnOnce(&mut dyn FnMut(&str, &[usize])),
 ) {
+    use nxrt_model_io::{DataType, Value};
+    let format = match dtype {
+        "F32" => DataType::Float32,
+        "F16" => DataType::Float16,
+        "BF16" => DataType::BFloat16,
+        _ => panic!("unsupported fixture dtype {dtype}"),
+    };
     let mut header = serde_json::Map::new();
     let mut bytes = Vec::new();
     build(&mut |name, shape| {
         let start = bytes.len();
-        if dtype == "F32" {
-            bytes.extend(
-                data(name, shape.iter().product())
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes),
-            );
-        } else if dtype == "BF16" {
-            // Fixture encoding truncates the trailing mantissa. Numerical fixtures
-            // use binary fractions exactly representable in both formats.
-            bytes.extend(
-                data(name, shape.iter().product())
-                    .into_iter()
-                    .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()),
-            );
-        } else {
-            bytes.resize(start + 2 * shape.iter().product::<usize>(), 0);
-        }
+        let values = data(name, shape.iter().product());
+        let encoded = Value::from_f32_slice_as(&values, &[values.len() as i64], format).unwrap();
+        bytes.extend_from_slice(encoded.as_raw_bytes().unwrap());
         header.insert(
             name.into(),
             json!({"dtype":dtype,"shape":shape,"data_offsets":[start,bytes.len()]}),
