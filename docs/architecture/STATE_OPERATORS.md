@@ -1977,6 +1977,9 @@ runtime. When this failure must be recoverable, keep a
 at a healthy commit boundary. If this version came from Host, keep its
 original pin. Otherwise download a complete copy before losing the device.
 Neither case pins the Device allocations.
+For a replacement with a larger capacity, [grow directly from that
+checkpoint](#recover-directly-on-a-larger-profile) instead of installing
+an equal-shape replica first.
 
 ```text
 commit n ─── capture n ───────────────────── Host checkpoint n
@@ -2205,11 +2208,48 @@ the committed destination state.
   If a readback loses completion the old version stays selected, but its
   runtime can no longer be trusted. Restore an independent checkpoint.
 
+#### Recover directly on a larger profile
+
+If the old runtime is unavailable, a replacement may only support a
+larger capacity. With an exact Host checkpoint, run the next step there
+without recreating the small profile. Choose the source explicitly.
+Use `stage_repair` for an equal-shape copy that preserves the epoch.
+Use `plan_growth_from_checkpoint` when the new capacity and the next
+step must commit together.
+
+```text
+old Device n ── reserve ──────────────────────────────────────┐
+      │                                                      │
+      └─ saved Host n → grow live rows into upload buffers    │
+                       upload unchanged slots from same pin   │
+                                  ↓                          │
+                        larger Device step + fence            │
+                                  └─────────── publish once → n+1
+```
+
+```rust
+let plan = larger.plan_growth_from_checkpoint(
+    head.reserve(saved.version())?, &saved, &prefixes,
+)?;
+let inputs = plan.stage(limits)?;
+let ready = inputs.warmup(&ordinary, &mut outputs, scratch_limit)?;
+let next = ready.publish()?;
+```
+
+The plan pins the checkpoint through staging. A stale epoch or another
+lineage fails before any transfer. Every slot comes from the same cut,
+including unchanged slots that could otherwise share a Device allocation.
+No command goes to the source runtime. Keep the checkpoint until success
+to retry after a failed upload, lost fence or cancellation.
+
 [The C fixture](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
 moves a two-row FP32 buffer from width two to four plus a scalar carry
 across independent runtimes. It counts 20 bytes read back and 36 uploaded.
 The plan requires 48 bytes of Host staging. With an empty prefix only the
-4-byte carry is read back. The test reverses output order and defers the
+4-byte carry is read back. From an existing 20-byte Host checkpoint
+the same step needs zero readback, 36 uploaded bytes and 32 bytes of
+temporary Host staging. The checkpoint itself is accounted separately.
+The test reverses output order and defers the
 scalar update until Flush. It also injects failures during readback,
 upload, the first fence and an unrelated later fence.
 

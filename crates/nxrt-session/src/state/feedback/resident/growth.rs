@@ -4,12 +4,12 @@ use super::super::growth::{PrefixFill, PrefixGrowth};
 use super::{
     PendingResidentStep, PluginDeviceAllocation, PluginDeviceTensor, ReadyResidentStep,
     ResidentFeedbackSession, ResidentState, ResidentTicket, ResidentTransferLimits, Result,
-    rejected,
+    TensorState, VersionPin, rejected,
 };
 use std::sync::Arc;
 
-/// Payload bytes for migration only. Existing seeds, graph outputs, scratch
-/// and provider-private allocations are outside these counts.
+/// Payload bytes for migration only. Existing checkpoints, seeds, graph
+/// outputs, scratch and provider-private allocations are outside these counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResidentGrowthCost {
     pub shared_bytes: usize,
@@ -24,6 +24,7 @@ pub struct ResidentGrowthCost {
 pub struct ResidentGrowth<'a> {
     target: &'a ResidentFeedbackSession,
     ticket: ResidentTicket,
+    checkpoint: Option<VersionPin<TensorState>>,
     changes: Vec<Option<PrefixFill<'a>>>,
     cost: ResidentGrowthCost,
 }
@@ -48,7 +49,33 @@ impl ResidentFeedbackSession {
         ticket: ResidentTicket,
         prefixes: &[PrefixGrowth<'a>],
     ) -> Result<ResidentGrowth<'a>> {
+        self.plan_growth_from(ticket, None, prefixes)
+    }
+
+    /// Use one exact Host checkpoint for every slot, including unchanged
+    /// inputs. The old Device may have lost its fence. Its runtime need
+    /// not be accessible, and no intermediate repair is published.
+    pub fn plan_growth_from_checkpoint<'a>(
+        &'a self,
+        ticket: ResidentTicket,
+        checkpoint: &VersionPin<TensorState>,
+        prefixes: &[PrefixGrowth<'a>],
+    ) -> Result<ResidentGrowth<'a>> {
+        self.plan_growth_from(ticket, Some(checkpoint), prefixes)
+    }
+
+    fn plan_growth_from<'a>(
+        &'a self,
+        ticket: ResidentTicket,
+        checkpoint: Option<&VersionPin<TensorState>>,
+        prefixes: &[PrefixGrowth<'a>],
+    ) -> Result<ResidentGrowth<'a>> {
         ticket.ensure_active()?;
+        if let Some(saved) = checkpoint {
+            // Only verified replicas retain the version across storage
+            // types. This proves the schema, slot order and old extents.
+            saved.version().check(ticket.base().version())?;
+        }
         let base = ticket.base().get();
         let spec = &self.layout.spec;
         if !Arc::ptr_eq(&spec.0, &base.layout.spec.0) {
@@ -83,7 +110,7 @@ impl ResidentFeedbackSession {
                 prefix.live,
             )?);
         }
-        let shared = self.stream().shares_runtime_with(&base.layout.stream);
+        let shared = checkpoint.is_none() && self.stream().shares_runtime_with(&base.layout.stream);
         let mut cost = ResidentGrowthCost::default();
         for (i, (_, shape)) in self.layout.slots.iter().enumerate() {
             let source = &base.layout.slots[i].1;
@@ -97,7 +124,11 @@ impl ResidentFeedbackSession {
             let old = base.values[i].byte_len();
             let (download, upload, peak) = match &changes[i] {
                 Some(p) => {
-                    let download = if p.copied_bytes() == 0 { 0 } else { old };
+                    let download = if checkpoint.is_some() || p.copied_bytes() == 0 {
+                        0
+                    } else {
+                        old
+                    };
                     let upload = p.destination_bytes();
                     (
                         download,
@@ -105,6 +136,7 @@ impl ResidentFeedbackSession {
                         download.checked_add(upload).ok_or_else(overflow)?,
                     )
                 }
+                None if checkpoint.is_some() => (0, old, old),
                 None if shared => {
                     cost.shared_bytes = cost.shared_bytes.checked_add(old).ok_or_else(overflow)?;
                     continue;
@@ -122,6 +154,7 @@ impl ResidentFeedbackSession {
         Ok(ResidentGrowth {
             target: self,
             ticket,
+            checkpoint: checkpoint.cloned(),
             changes,
             cost,
         })
@@ -147,17 +180,25 @@ impl<'a> ResidentGrowth<'a> {
         let base = self.ticket.base().get();
         let source = &base.layout.stream;
         let target = self.target;
-        source.ensure_idle()?;
+        if self.checkpoint.is_none() {
+            source.ensure_idle()?;
+        }
         target.stream().ensure_idle()?;
         let mut values = Vec::with_capacity(base.values.len());
         for (i, (value, change)) in base.values.iter().zip(self.changes).enumerate() {
             self.ticket.ensure_active()?;
-            let transfer = match change {
-                None => target
+            let input = target.layout.slots[i].0.input;
+            let saved = self
+                .checkpoint
+                .as_ref()
+                .map(|pin| pin.get().values[i].try_as_host_bytes())
+                .transpose()?;
+            let transfer = match (change, saved) {
+                (None, Some(bytes)) => target.plan.upload_input(input, bytes, None),
+                (None, None) => target
                     .stream()
                     .import_resident(source, value, host_staging_limit),
-                Some(fill) => {
-                    let input = target.layout.slots[i].0.input;
+                (Some(fill), saved) => {
                     let seed = fill.seed().try_as_host_bytes()?;
                     let upload = |bytes: &[u8]| {
                         target.plan.upload_input_with(input, None, |out| {
@@ -165,7 +206,9 @@ impl<'a> ResidentGrowth<'a> {
                                 .map_err(|e| nxrt_ep_api::EpError::KernelFailed(e.to_string()))
                         })
                     };
-                    if fill.copied_bytes() == 0 {
+                    if let Some(bytes) = saved {
+                        upload(bytes)
+                    } else if fill.copied_bytes() == 0 {
                         upload(&[])
                     } else {
                         source
