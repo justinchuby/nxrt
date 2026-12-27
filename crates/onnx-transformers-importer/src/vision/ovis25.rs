@@ -46,7 +46,7 @@ pub use preprocessing::{
     import_ovis25_transformers_video_preprocessing,
 };
 pub use standalone::{
-    ImportedOvis25StandaloneVision, Ovis25StandaloneVisionInputs,
+    ImportedOvis25StandaloneVision, Ovis25FramewiseVideoInputs, Ovis25StandaloneVisionInputs,
     import_ovis25_standalone_vision_checkpoint, import_ovis25_transformers_vision_checkpoint,
     import_ovis25_transformers_vision_embeddings_checkpoint,
     import_ovis25_transformers_vision_tokens_checkpoint,

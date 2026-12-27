@@ -68,7 +68,48 @@ pub struct Ovis25StandaloneVisionInputs {
     pub encoder: Ovis25VisionEncoderInputs,
 }
 
+/// Metadata shared by every independent frame invocation of one sampled clip.
+pub struct Ovis25FramewiseVideoInputs {
+    /// Grid of the complete clip, for text prompt assembly.
+    pub clip_grid: [i64; 3],
+    /// Shape of one contiguous frame's patch rows.
+    pub frame_patch_shape: [usize; 2],
+    pub frame: Ovis25StandaloneVisionInputs,
+}
+
 impl ImportedOvis25StandaloneVision {
+    /// Validate a frame-major clip and prepare a reusable single-frame plan.
+    /// The budgets apply to one invocation, not the complete clip. Concatenate
+    /// projected rows in sampled frame order before binding the video prompt.
+    pub fn prepare_video_frames(
+        &self,
+        profile: &super::ImportedOvis25VideoPreprocessing,
+        pixel_shape: [usize; 2],
+        frame_grids: &[[i64; 3]],
+        max_position_elements: usize,
+        max_attention_elements: usize,
+    ) -> Result<Ovis25FramewiseVideoInputs> {
+        let clip_grid = profile.clip_grid(frame_grids)?;
+        let frames = frame_grids.len();
+        ensure!(
+            pixel_shape[0].is_multiple_of(frames),
+            "Ovis2.5 clip has {} patch rows across {frames} frames; supply the contiguous frame-major processor output",
+            pixel_shape[0]
+        );
+        let frame_patch_shape = [pixel_shape[0] / frames, pixel_shape[1]];
+        let frame = self.prepare_inputs(
+            frame_patch_shape,
+            &frame_grids[..1],
+            max_position_elements,
+            max_attention_elements,
+        )?;
+        Ok(Ovis25FramewiseVideoInputs {
+            clip_grid,
+            frame_patch_shape,
+            frame,
+        })
+    }
+
     /// Prepare block-ordered positions for packed images and videos and enforce both
     /// the dense attention and gathered position budgets.
     pub fn prepare_inputs(
