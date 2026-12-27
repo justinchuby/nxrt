@@ -1275,8 +1275,10 @@ normalized `last_hidden_state`. It does not preprocess images, apply
 `vte.weight`, or run the language model.
 
 `import_ovis25_patch_stem_checkpoint` imports the original Ovis2.5
-SigLIP2 NaViT Conv2d weight and bias. Pass Float32 flattened complete
-patches in channel/height/width order. `patch_embeddings` retains
+SigLIP2 NaViT Conv2d weight and bias, or the pinned standalone
+`Ovis2_5VisionModel` patch projection. Pass Float32 flattened complete
+patches in channel/time/height/width order (the parent has time extent one).
+`patch_embeddings` retains
 processor order and checkpoint precision. This component does not add
 learned positions or run the visual encoder or tokenizer.
 The explicit importer recognizes the released `auto_map` entries only

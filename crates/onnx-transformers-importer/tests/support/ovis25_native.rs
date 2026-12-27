@@ -916,3 +916,59 @@ fn ovis25_standalone_position_taps_round_before_reduction() {
     assert!(differs_from_wide);
     assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&expected));
 }
+
+#[test]
+fn ovis25_standalone_patch_stem_keeps_temporal_planes_in_source_order() {
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type": "ovis2_5_vision", "architectures": ["Ovis2_5VisionModel"],
+        "dtype": "float32", "hidden_size": 2, "num_channels": 2,
+        "temporal_patch_size": 2, "patch_size": 1
+    });
+    let key = "embeddings.patch_embedding.weight";
+    let tensors = [
+        SourceTensor {
+            name: key.into(),
+            shape: vec![2, 4, 1, 1],
+            dtype: "F32",
+            bytes: [1f32, 2., 4., 8., -1., 0., 1., 0.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        },
+        SourceTensor {
+            name: "embeddings.patch_embedding.bias".into(),
+            shape: vec![2],
+            dtype: "F32",
+            bytes: [0.5f32, -0.5]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        },
+    ];
+    write_checkpoint(root.path(), &config, &tensors, false);
+    let model = import_ovis25_patch_stem_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.patch_shape, [4, 1, 1]);
+    let weight = model.weights.named_initializer(key).unwrap();
+    assert!(
+        model
+            .weights
+            .external_mmap_provenance(weight.weight())
+            .is_some()
+    );
+    assert_eq!(
+        model.weights.bytes(weight.weight()).unwrap(),
+        tensors[0].bytes
+    );
+    let pixels = Tensor::from_f32(&[2, 4], &[1., 2., 3., 4., 4., 3., 2., 1.]).unwrap();
+    let out = session(model.graph, model.weights, "none")
+        .run(&[("pixel_values", &pixels)])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 2]);
+    assert_eq!(out[0].to_vec_f32(), [49.5, 1.5, 26.5, -2.5]);
+}

@@ -3,11 +3,11 @@
 use super::{merge_coordinates, open_component_weights};
 use crate::{
     CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
-    family_registry::FamilyRegistration, read_checkpoint_metadata,
+    family_registry::FamilyRegistration, read_checkpoint_metadata, resolver::checkpoint_identity,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::grid_rotary_vision::patch_projection::VideoPatchProjection;
 use serde::Deserialize;
@@ -89,15 +89,51 @@ struct Vision {
     fullatt_block_indexes: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct StandaloneVision {
+    architectures: Option<Vec<String>>,
+    hidden_size: Option<NonZeroUsize>,
+    image_size: Option<NonZeroUsize>,
+    patch_size: Option<NonZeroUsize>,
+    spatial_merge_size: Option<NonZeroUsize>,
+    num_channels: Option<NonZeroUsize>,
+    temporal_patch_size: Option<NonZeroUsize>,
+    dtype: Option<String>,
+    torch_dtype: Option<String>,
+}
+
+impl StandaloneVision {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            checkpoint_identity(bytes)?.model_type == "ovis2_5_vision",
+            "standalone Ovis2.5 vision requires model_type=ovis2_5_vision"
+        );
+        let cfg: Self = serde_json::from_slice(bytes)
+            .context("read standalone Ovis2.5 vision configuration")?;
+        ensure!(
+            cfg.architectures
+                .as_deref()
+                .is_none_or(|a| a == ["Ovis2_5VisionModel"]),
+            "standalone Ovis2.5 vision requires Ovis2_5VisionModel, got {:?}",
+            cfg.architectures
+        );
+        Ok(cfg)
+    }
+
+    fn dtype(&self) -> Result<Option<DataType>> {
+        declared_dtype(self.dtype.as_deref(), self.torch_dtype.as_deref())
+    }
+}
+
 pub struct ImportedOvis25PatchStem {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
     pub dtype: DataType,
-    /// Flattened rows use channel/height/width order.
+    /// Flattened rows use folded channel (channel × time), height, width order.
     pub patch_shape: [usize; 3],
 }
 
-/// Import the biased rank-four patch projection from the original Ovis2.5 parent.
+/// Import the biased rank-four patch projection from a standalone or original parent checkpoint.
 /// Pass prepared Float32 patch rows in processor order. Positions are not added.
 pub fn import_ovis25_patch_stem_checkpoint(
     directory: &Path,
@@ -108,9 +144,45 @@ pub fn import_ovis25_patch_stem_checkpoint(
         options.context_limit.is_none(),
         "Ovis2.5 patch projection does not use a text context_limit; omit it"
     );
-    let cfg = Parent::read(directory)?;
-    let source = open_component_weights(directory, NAMESPACE, &KEYS, admission.clone())?;
-    let (stem, patch_shape) = bind_stem(&cfg, &source)?;
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    #[derive(Deserialize)]
+    struct ModelType<'a> {
+        model_type: &'a str,
+    }
+    let model: ModelType<'_> =
+        serde_json::from_slice(&bytes).context("read Ovis2.5 patch projection model_type")?;
+    let (source, stem, patch_shape) = if model.model_type == "ovis2_5_vision" {
+        let cfg = StandaloneVision::parse(&bytes)?;
+        let channels = cfg.num_channels.map_or(3, NonZeroUsize::get)
+            .checked_mul(cfg.temporal_patch_size.map_or(1, NonZeroUsize::get))
+            .filter(|&n| i64::try_from(n).is_ok())
+            .context("Ovis2.5 folded channel count exceeds Int64; check num_channels and temporal_patch_size")?;
+        let patch = cfg.patch_size.map_or(16, NonZeroUsize::get);
+        let shape = [channels, patch, patch];
+        let namespace = "embeddings.patch_embedding.";
+        let source = open_component_weights(
+            directory,
+            namespace,
+            &[
+                "embeddings.patch_embedding.weight",
+                "embeddings.patch_embedding.bias",
+            ],
+            admission.clone(),
+        )?;
+        let stem = bind_patch_projection(
+            &source,
+            namespace,
+            cfg.dtype()?,
+            cfg.hidden_size.map_or(1152, NonZeroUsize::get),
+            shape,
+        )?;
+        (source, stem, shape)
+    } else {
+        let cfg = Parent::parse(&bytes)?;
+        let source = open_component_weights(directory, NAMESPACE, &KEYS, admission.clone())?;
+        let (stem, shape) = bind_stem(&cfg, &source)?;
+        (source, stem, shape)
+    };
     let graph = stem
         .build(options.graph_limits)
         .context("build the Ovis2.5 patch projection")?;
@@ -128,21 +200,30 @@ fn bind_stem(
     source: &nxrt_loader::AdmittedSafeTensors,
 ) -> Result<(VideoPatchProjection, [usize; 3])> {
     let v = &cfg.vit_config;
-    let mut roles = Roles::in_namespace(source, NAMESPACE, "weight", cfg.dtype()?)?;
     let patch = v.patch_size.get();
-    let channels = v.num_channels.get();
-    let width = v.hidden_size.get();
-    let weight = roles.take_parameter("weight", &[width, channels, patch, patch])?;
+    let shape = [v.num_channels.get(), patch, patch];
+    Ok((
+        bind_patch_projection(source, NAMESPACE, cfg.dtype()?, v.hidden_size.get(), shape)?,
+        shape,
+    ))
+}
+
+fn bind_patch_projection(
+    source: &AdmittedSafeTensors,
+    namespace: &str,
+    dtype: Option<DataType>,
+    width: usize,
+    [channels, height, patch_width]: [usize; 3],
+) -> Result<VideoPatchProjection> {
+    let mut roles = Roles::in_namespace(source, namespace, "weight", dtype)?;
+    let weight = roles.take_parameter("weight", &[width, channels, height, patch_width])?;
     let bias = roles.take_parameter("bias", &[width])?;
     ensure!(
         roles.source.is_empty(),
         "unexpected Ovis2.5 patch projection tensor {:?}; restore the original weight and bias",
         roles.source.keys().next()
     );
-    Ok((
-        VideoPatchProjection::spatial(weight, Some(bias))?,
-        [channels, patch, patch],
-    ))
+    Ok(VideoPatchProjection::spatial(weight, Some(bias))?)
 }
 
 fn bind_graph(
@@ -163,7 +244,11 @@ fn bind_graph(
 impl Parent {
     fn read(directory: &Path) -> Result<Self> {
         let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-        let cfg: Parent = serde_json::from_slice(&bytes).context(
+        Self::parse(&bytes)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let cfg: Parent = serde_json::from_slice(bytes).context(
             "read original Ovis2.5 vit_config for the visual tokenizer patch projection",
         )?;
         ensure!(
