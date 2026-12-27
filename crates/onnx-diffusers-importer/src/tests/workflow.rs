@@ -1278,6 +1278,7 @@ mod flux2;
 
 mod joint;
 mod joy;
+mod kandinsky;
 mod ltx;
 mod lumina;
 mod refiners;

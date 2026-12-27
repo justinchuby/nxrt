@@ -655,3 +655,28 @@ remain external.
   `encoder_hidden_states_mask` [batch, text tokens] to exclude padding
   and false text positions from attention. Without a mask every slot
   participates, as in the upstream transformer.
+
+### Kandinsky 6
+
+`Kandinsky6` imports one channel-last prediction. Set `extent` to the
+latent frame count, height and width. Use `into_transformer()` with
+FP32 `sample` [batch, frames, height, width, channels], `timestep`
+[batch], `encoder_hidden_states` [batch, text tokens, in_text_dim]
+and `pooled_projections` [batch, in_text_dim2]. A visual conditioning
+checkpoint expects the noisy latent, conditioning latent and mask
+concatenated along channels. Read `noise_pred` in the same axis order.
+
+* Set `audio_tokens` to the audio sequence length for joint prediction.
+  Supply `audio_hidden_states` [batch, audio tokens, in_audio_dim] and
+  read `audio_noise_pred` alongside video. With `None` the graph omits
+  the audio projections, encoder and cross-modal updates.
+* Enable `masked` for a Boolean `encoder_attention_mask` [batch, text
+  tokens] with true for visible keys. Enable `token_types` for Int64
+  `visual_token_type_ids` [batch, patch frames] on checkpoints with
+  a type table. Set `tail_reference` to give the final patch frame
+  temporal coordinate zero, as used for an appended reference.
+* Each video grid axis supports up to 128 patches. Audio and text
+  each support up to 2048 tokens. Cross-modal rotary attention needs
+  equal head widths. Legacy swapped modulation needs equal time widths.
+
+The caller supplies encoded inputs and runs the scheduler and codecs.

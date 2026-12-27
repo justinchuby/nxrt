@@ -2,7 +2,9 @@
 use super::*;
 mod joint;
 mod joy;
+mod kandinsky;
 pub use joy::JoyImage;
+pub use kandinsky::Kandinsky6;
 mod view;
 pub use view::{CogView, CogViewModel};
 mod ltx;
