@@ -144,6 +144,11 @@ fn grow_and_commit_with_standby_then_recover_from_a_later_lost_fence() {
         .unwrap()
         .warmup(&[], &mut b.outputs(), 65536)
         .unwrap();
+    // Cost planning observes the private, grown layout without reading it back.
+    let before = (a.bytes(), b.bytes(), c.bytes());
+    assert_eq!(old.get().checkpoint_bytes().unwrap(), 20);
+    assert_eq!(candidate.checkpoint_bytes().unwrap(), 36);
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), before);
     let (step, saved) = candidate
         .publish_with_standby(&c.plan, LIMITS, |_| {
             head.check_replica_source(&old).unwrap();
