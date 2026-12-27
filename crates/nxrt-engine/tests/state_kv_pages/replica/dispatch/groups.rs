@@ -86,7 +86,7 @@ fn build_bank(
                 DataType::Float32
             };
             let input = g.input("scalar", dtype, vec![2.into(), width, 1.into()])?;
-            Some(live_score_grid(&mut g, &source, &q, &input)?)
+            Some(source.broadcast_mask(&mut g.ops(), &q, &input)?)
         }
         Score::Padding => Some(g.input("keep", DataType::Bool, vec![n])?),
         Score::Bias => Some(g.input(

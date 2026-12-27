@@ -78,6 +78,48 @@ impl KvState {
         op.emit_kv("KVRead", &[&self.edge], outputs, HashMap::new())
     }
 
+    /// Explicitly broadcast Boolean visibility or FP32 bias to [B,Hq,U,L].
+    /// Use this to repeat a singleton key across the live history, e.g.
+    /// [U,1] gates each query. Pass complete key rows directly to attention.
+    /// Keep the result private to this query and version so a compatible
+    /// reader can borrow the source. Tensor fallback may materialize the grid.
+    pub fn broadcast_mask(
+        &self,
+        op: &mut OpBuilder<'_>,
+        query: &Value,
+        mask: &Value,
+    ) -> Result<Value> {
+        use nxrt_ir::Attribute::Int;
+        let q = rank4(op, query, "KVAttention query")?;
+        let axes = op.kv_mask_axes(mask)?;
+        // Expand can enlarge a singleton *target* too. Reject known
+        // mismatches now and leave symbolic extents to the live binding.
+        for (source, target) in axes[..3].iter().zip(&q.shape) {
+            if let (Some(n), Some(m)) = (source.as_const(), target.as_const())
+                && n != 1
+                && n != m
+            {
+                return Err(invalid(format!(
+                    "KVAttention mask {axes:?} cannot broadcast to query axes {:?}, use singleton or matching batch, head and query dimensions",
+                    &q.shape[..3]
+                )));
+            }
+        }
+        let [key, _] = self.read(op)?;
+        let query_axes = op.onnx("Shape", &[query.into()], &[("end", Int(3))])?;
+        let length = op.onnx(
+            "Shape",
+            &[(&key).into()],
+            &[("start", Int(2)), ("end", Int(3))],
+        )?;
+        let target = op.onnx(
+            "Concat",
+            &[(&query_axes).into(), (&length).into()],
+            &[("axis", Int(0))],
+        )?;
+        op.onnx("Expand", &[mask.into(), (&target).into()], &[])
+    }
+
     /// Read exactly this version. An optional input restricts keys or adds a score bias.
     pub fn attention(
         &self,
@@ -137,13 +179,7 @@ impl KvState {
         output.shape[3] = self.geometry[4].clone();
         let mut inputs = vec![query, &self.edge];
         if let Some(mask) = mask {
-            if !op.type_info(mask)?.is_some_and(|ty| {
-                ty.rank() <= 4 && matches!(ty.dtype, DataType::Bool | DataType::Float32)
-            }) {
-                return Err(invalid(
-                    "KVAttention mask requires a Boolean or FP32 scalar or tensor with one to four axes ending in key length. Use [Q,L] for query rows or [B,1,1,L] for batch padding",
-                ));
-            }
+            op.kv_mask_axes(mask)?;
             inputs.push(mask);
         }
         Ok((inputs, output))
@@ -151,6 +187,15 @@ impl KvState {
 }
 
 impl OpBuilder<'_> {
+    fn kv_mask_axes(&self, mask: &Value) -> Result<[DimExpr; 4]> {
+        self.type_info(mask)?
+            .filter(|ty| matches!(ty.dtype, DataType::Bool | DataType::Float32))
+            .and_then(|ty| nxrt_ir::state::kv_mask_axes(&ty.shape, Dim::Static(1).into()))
+            .ok_or_else(|| invalid(
+                "KVAttention mask requires a Boolean or FP32 scalar or tensor with one to four axes. Use [Q,L] for query rows, [B,1,1,L] for batch padding or broadcast_mask to repeat one column",
+            ))
+    }
+
     pub(crate) fn axis_extent(&mut self, tensor: &Value, axis: i64) -> Result<Value> {
         let shape = self.onnx(
             "Shape",

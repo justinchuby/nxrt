@@ -28,6 +28,40 @@ fn key_padding_requires_a_validity_matrix_before_emitting_any_nodes() -> Result<
 }
 
 #[test]
+fn live_mask_checks_inputs_before_emitting_a_history_read() -> Result<()> {
+    let mut g = builder();
+    let history = g.kv_state_input("past")?;
+    let q = row(&mut g, "q", 2)?;
+    let wide = g.input("wide", DataType::Bool, vec![2.into(), 1.into()])?;
+    let integer = g.input("integer", DataType::Int64, vec![1.into()])?;
+    let keep = g.input("keep", DataType::Bool, vec![1.into(), 1.into()])?;
+    for (query, operand, reason) in [
+        (&q, &wide, "cannot broadcast"),
+        (&q, &integer, "Boolean or FP32"),
+        (&integer, &keep, "rank-4"),
+    ] {
+        let err = history
+            .broadcast_mask(&mut g.ops(), query, operand)
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+    let grid = history.broadcast_mask(&mut g.ops(), &q, &keep)?;
+    let context = history.attention(&mut g.ops(), &q, Some(&grid))?;
+    g.output("context", &context)?;
+    let graph = g.finish()?;
+    assert_eq!(graph.num_nodes(), 6);
+    assert_eq!(
+        graph
+            .nodes()
+            .values()
+            .filter(|node| node.op_type == "KVRead")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn versions_are_values_without_a_management_contract() -> Result<()> {
     let mut g = builder();
     let parent = g.kv_state_input("past")?;
