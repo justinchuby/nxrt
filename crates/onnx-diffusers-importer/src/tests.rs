@@ -336,4 +336,5 @@ fn component_weights(
     )
     .unwrap();
 }
+mod flow;
 mod workflow;

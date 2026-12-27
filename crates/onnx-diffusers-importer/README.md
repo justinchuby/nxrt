@@ -97,3 +97,12 @@ hidden states. The second also supplies the projected pooled embedding.
 Original and target sizes both equal the decoded size, with zero crop.
 Guided calls require explicit negative tokens for both towers. Omitting a
 negative prompt to request zero embeddings is outside this interface.
+
+## Packed flow transformer
+
+Use `import_flow_transformer` with the batch, T5 sequence length and spatial
+patch grid. Rows and columns count 2×2 latent patches. Supply FP32 packed
+`sample`, normalized `timestep`, T5 `encoder_hidden_states` and CLIP
+`pooled_projections`. For checkpoints declaring `guidance_embeds`, provide
+one `guidance` value per batch row. This reference graph uses FP32 arithmetic
+with the original weight storage. Its `noise_pred` is the flow velocity.
