@@ -53,11 +53,11 @@ nxrt-ep-qnn
 nxrt-capi
 nxrt-mobius
 onnx-gguf-importer
-onnx-transformers-importer
 onnx-torch-importer
 nxrt-decode
 nxrt-ort
 nxrt-engine
+onnx-transformers-importer
 nxrt-serving
 nxrt
 nxrt-ane-bindings
