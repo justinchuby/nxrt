@@ -21,6 +21,8 @@ use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 pub(crate) const REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("omniasr_ctc").with_explicit_component("import_omniasr_ctc_checkpoint");
+pub(crate) const AUDIO_REGISTRATION: FamilyRegistration = FamilyRegistration::new("omniasr_audio")
+    .with_explicit_component("import_omniasr_audio_checkpoint");
 
 #[derive(Deserialize)]
 struct Parent {
@@ -35,6 +37,7 @@ struct Parent {
 
 #[derive(Deserialize)]
 struct Audio {
+    architectures: Option<Vec<String>>,
     model_type: String,
     hidden_size: NonZeroUsize,
     conv_dim: Vec<NonZeroUsize>,
@@ -75,7 +78,14 @@ struct Prepared {
     blank_token_id: usize,
 }
 
-/// Import waveform-to-hidden states without the CTC head. Feed normalized
+#[derive(PartialEq)]
+enum Target {
+    Audio,
+    Ctc,
+}
+
+/// Import waveform-to-hidden states from the standalone tower or CTC parent.
+/// Feed normalized
 /// Float32 `input_values` `[batch, 1, samples]` and, for the masked graph,
 /// a right-padded binary Int64 `padding_mask` `[batch, samples]`.
 pub fn import_omniasr_audio_checkpoint(
@@ -84,7 +94,7 @@ pub fn import_omniasr_audio_checkpoint(
     options: ImportOptions,
     masked: bool,
 ) -> Result<ImportedOmniAsrAudio> {
-    let prepared = prepare(directory, admission.clone(), options)?;
+    let prepared = prepare(directory, admission.clone(), options, Target::Audio)?;
     let graph = prepared
         .model
         .build(masked, options.graph_limits)
@@ -105,7 +115,7 @@ pub fn import_omniasr_ctc_checkpoint(
     options: ImportOptions,
     masked: bool,
 ) -> Result<ImportedOmniAsrCtc> {
-    let prepared = prepare(directory, admission.clone(), options)?;
+    let prepared = prepare(directory, admission.clone(), options, Target::Ctc)?;
     let vocab_size = prepared
         .vocab_size
         .context("OmniASR CTC requires the original nonzero vocab_size")?;
@@ -163,32 +173,58 @@ fn prepare(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
+    target: Target,
 ) -> Result<Prepared> {
     ensure!(
         options.context_limit.is_none(),
         "OmniASR audio does not use a language context_limit"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == "omniasr_ctc",
-        "OmniASR audio import requires the original omniasr_ctc parent config"
-    );
-    let parent: Parent =
-        serde_json::from_slice(&bytes).context("read original OmniASR audio config")?;
-    let c = parent.audio_config;
+    let identity = resolver::checkpoint_identity(&bytes)?;
+    let (c, parent_dtype, vocab_size, blank_token_id, prefix) = match identity.model_type.as_str() {
+        "omniasr_ctc" => {
+            let parent: Parent = serde_json::from_slice(&bytes)
+                .context("read original OmniASR CTC parent config")?;
+            ensure!(
+                parent
+                    .architectures
+                    .as_deref()
+                    .is_none_or(|a| a == ["OmniASRForCTC"])
+                    && parent.audio_config.model_type == "omniasr_audio",
+                "OmniASR CTC parent must declare OmniASRForCTC and nested omniasr_audio; restore the original config"
+            );
+            let dtype = declared_dtype(parent.dtype.as_deref(), parent.torch_dtype.as_deref())?;
+            (
+                parent.audio_config,
+                dtype,
+                parent.vocab_size,
+                parent.blank_token_id,
+                "model.audio_tower.",
+            )
+        }
+        "omniasr_audio" if target == Target::Audio => {
+            let c: Audio = serde_json::from_slice(&bytes)
+                .context("read original standalone OmniASR audio config")?;
+            ensure!(
+                c.architectures
+                    .as_deref()
+                    .is_none_or(|a| a == ["OmniASRAudioModel"]),
+                "standalone OmniASR audio must declare OmniASRAudioModel; restore the original config"
+            );
+            (c, None, None, 0, "")
+        }
+        other if target == Target::Ctc => anyhow::bail!(
+            "OmniASR CTC import requires the omniasr_ctc parent, got {other:?}; supply the checkpoint with the CTC head"
+        ),
+        other => anyhow::bail!(
+            "OmniASR audio import cannot read model_type {other:?}; supply the original omniasr_audio or omniasr_ctc config"
+        ),
+    };
     let stages = c.conv_dim.len();
     let depth = c.num_hidden_layers.get();
     let hidden = c.hidden_size.get();
     let groups = c.num_conv_pos_embedding_groups.get();
     let kernel = c.num_conv_pos_embeddings.get();
-    ensure!(
-        parent
-            .architectures
-            .as_deref()
-            .is_none_or(|a| a == ["OmniASRForCTC"])
-            && c.model_type == "omniasr_audio",
-        "OmniASR audio import needs the original OmniASRForCTC parent with nested omniasr_audio config"
-    );
     ensure!(
         stages > 0
             && c.conv_kernel.len() == stages
@@ -212,10 +248,7 @@ fn prepare(
             "unsupported OmniASR audio activation {other:?}; use the original GELU config"
         ),
     };
-    let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?.or(declared_dtype(
-        parent.dtype.as_deref(),
-        parent.torch_dtype.as_deref(),
-    )?);
+    let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?.or(parent_dtype);
     ensure!(
         dtype == Some(DataType::Float32),
         "OmniASR audio requires the released Float32 profile; restore its original declared dtype and weights"
@@ -223,7 +256,7 @@ fn prepare(
     let source = open_checkpoint_weights(directory, admission)?;
     let mut roles = Roles::in_namespace(
         &source,
-        "model.audio_tower.",
+        prefix,
         "subsampling.conv_layers.0.conv.weight",
         dtype,
     )?;
@@ -318,7 +351,7 @@ fn prepare(
         model,
         source,
         minimum_samples,
-        vocab_size: parent.vocab_size,
-        blank_token_id: parent.blank_token_id,
+        vocab_size,
+        blank_token_id,
     })
 }

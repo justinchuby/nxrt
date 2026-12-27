@@ -1535,8 +1535,9 @@ lanes before configured duration lanes. The caller owns token selection
 and frame advancement. Use [tensor export](../../docs/architecture/STATE_OPERATORS.md#forward-recurrent-state)
 for consumers requiring ordinary ONNX ports.
 
-`import_omniasr_audio_checkpoint` imports the Float32 waveform tower from the
-original OmniASR CTC parent. Pass normalized mono `input_values` shaped
+`import_omniasr_audio_checkpoint` imports the Float32 waveform tower from a
+standalone `OmniASRAudioModel` or the original OmniASR CTC parent. Pass
+normalized mono `input_values` shaped
 `[batch, 1, samples]` with at least `minimum_samples` valid samples per item.
 The masked variant also takes right-padded binary Int64 `padding_mask` and
 returns the reduced Int32 `attention_mask` alongside `last_hidden_state`.
