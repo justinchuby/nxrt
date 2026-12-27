@@ -1212,6 +1212,99 @@ fn checkpoint_repairs_a_lost_fence_without_replaying_the_committed_step() {
 }
 
 #[test]
+fn standby_can_grow_after_fence_loss_without_installing_an_intermediate_bank() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("grow-failed", "growth-late-failure", &group, &spec, 2);
+    let (_b, b) = fixture("grow-standby", "growth-target", &group, &spec, 2);
+    let (_c, c) = fixture("grow-larger", "growth-target", &group, &spec, 4);
+    let head = start(&a.plan, &spec);
+    let initial = head.pin().unwrap();
+    let run = || a.plan.warmup(reserve(&head), &[], &mut a.outputs(), 65536);
+    let first = run().unwrap().publish().unwrap().state;
+    let saved = b
+        .plan
+        .plan_handoff(&first)
+        .unwrap()
+        .stage(&head, LIMITS)
+        .unwrap()
+        .into_pin()
+        .unwrap();
+    assert!(
+        run()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("fixture replay fence failed")
+    );
+    let failed_bytes = a.bytes();
+    let seed = initializer();
+    let changes = [change(&seed)];
+    let grow =
+        |ticket, source: &ResidentPin| c.plan.plan_growth_from_replica(ticket, source, &changes);
+    assert!(matches!(
+        grow(reserve(&head), &initial),
+        Err(SessionError::StateConflict(StateConflict::Stale {
+            expected: 0,
+            actual: 1
+        }))
+    ));
+    assert!(matches!(
+        grow(reserve(&first.fork()), &saved),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    assert!(
+        grow(reserve(&head), &saved)
+            .unwrap()
+            .stage(ResidentTransferLimits {
+                host_staging: 31,
+                ..LIMITS
+            })
+            .is_err()
+    );
+    assert_eq!((b.bytes(), c.bytes()), (20, 0));
+
+    let writer = reserve(&head);
+    let cancel = writer.cancellation();
+    let staged = grow(writer, &saved).unwrap().stage(LIMITS).unwrap();
+    let pending = staged.enqueue(&[], &mut c.outputs(), &mut vec![]).unwrap();
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    let writer = reserve(&head);
+    let receipt = writer.receipt();
+    let retry = grow(writer, &saved).unwrap();
+    drop(saved);
+    assert!(matches!(
+        pending.finish(),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    assert_eq!(c.live_allocations(), 0);
+    head.check_replica_source(&first).unwrap();
+    assert_eq!(
+        retry.cost(),
+        ResidentGrowthCost {
+            shared_bytes: 0,
+            readback_bytes: 20,
+            upload_bytes: 36,
+            peak_staging_bytes: 32,
+        }
+    );
+    let step = retry
+        .stage(LIMITS)
+        .unwrap()
+        .warmup(&[], &mut c.outputs(), 65536)
+        .unwrap();
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (failed_bytes, 60, 72));
+    assert_eq!(b.live_allocations(), 0);
+    head.check_replica_source(&first).unwrap();
+    let next = step.publish().unwrap().state;
+    assert_eq!(next.version().epoch(), 2);
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(next.version().clone()))
+    );
+    check_values(&next, &[7., 15., 16., 17., 5., 25., 26., 27.], 8.);
+}
+
+#[test]
 fn checkpoint_grows_directly_after_a_lost_fence_and_only_commits_the_next_step() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("recover-grow-a", "growth-late-failure", &group, &spec, 2);
