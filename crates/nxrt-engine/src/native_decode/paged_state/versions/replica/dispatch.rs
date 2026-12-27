@@ -36,7 +36,14 @@ pub struct ReplicaRowSession {
     region: KvRowRegion,
     has_normalizers: bool,
     reader: RowReader,
+    projection: Projection,
+}
+
+#[derive(Default)]
+struct Projection {
+    windows_per_lane: usize,
     ranges: Vec<Range<usize>>,
+    windows: Vec<Range<usize>>,
 }
 
 struct RowReader {
@@ -433,10 +440,17 @@ impl PagedKvStore {
             .context("compile the paged KV reader with the requested session placement")?;
         let host = session.host_tensor_allocator()?;
         let has_normalizers = region.reader_options().any(|rule| rule.log_normalizer);
+        let sparse = layout.blocks_per_sequence > 2
+            && region.readers() > 1
+            && !score::shared_frontier(&region);
+        let projection = Projection {
+            windows_per_lane: if sparse { region.readers() } else { 0 },
+            ..Projection::default()
+        };
         Ok(ReplicaRowSession {
             region,
             has_normalizers,
-            ranges: Vec::new(),
+            projection,
             reader: RowReader {
                 storage: storage(&session, layout, &ports)?,
                 store: Arc::downgrade(&self.0),
@@ -528,7 +542,7 @@ impl ReplicaRowSession {
         );
         let store = PagedKvStore(self.reader.store.upgrade().ok_or(StateConflict::Foreign)?);
         let mut rows = Vec::with_capacity(total);
-        self.ranges.clear();
+        self.projection.clear();
         // Geometry was fixed at compilation. The only cache loan needed
         // is the one that validates and projects all pages together.
         let layer = self.reader.layer;
@@ -551,7 +565,7 @@ impl ReplicaRowSession {
                 )
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("bind paged read {index} at length {}", history.rows()))?;
-            self.ranges.push(self.reader.project(&row, index)?);
+            self.projection.push(&self.reader, &row, index)?;
             rows.push(row);
         }
         let mut reads = Borrowed {
@@ -560,7 +574,7 @@ impl ReplicaRowSession {
         };
         let writes = self
             .reader
-            .dispatch(&store, &rows, &self.ranges, &mut reads)?;
+            .dispatch(&store, &rows, &self.projection, &mut reads)?;
         Ok((reads.outputs, writes))
     }
 
@@ -604,7 +618,7 @@ impl ReplicaRowSession {
         let mut loan = store.write()?;
         let cache = loan.cache();
         let mut rows = Vec::new();
-        self.ranges.clear();
+        self.projection.clear();
         let mut members = Vec::new();
         // Validate the entire workload before the first fork. Every accepted
         // member consumes at least one of the compiled query rows.
@@ -619,7 +633,7 @@ impl ReplicaRowSession {
             let start = rows.len();
             store.bind_chunk_rows(cache, &self.region, index, base, chunk, &mut rows)?;
             for (offset, row) in rows[start..].iter().enumerate() {
-                self.ranges.push(self.reader.project(row, start + offset)?);
+                self.projection.push(&self.reader, row, start + offset)?;
             }
             // Dense fallback can multiply a hidden future value by zero.
             // A nonfinite suffix would then corrupt an earlier context.
@@ -666,9 +680,9 @@ impl ReplicaRowSession {
             });
         }
         drop(loan);
-        let writes = self
-            .reader
-            .dispatch(&store, &rows, &self.ranges, pending.as_mut_slice())?;
+        let writes =
+            self.reader
+                .dispatch(&store, &rows, &self.projection, pending.as_mut_slice())?;
         Ok((pending, writes))
     }
 
@@ -737,20 +751,33 @@ impl QueryBatch for [PendingPagedChunk] {
     }
 }
 
-impl RowReader {
-    // Project a contiguous span covering every nonempty reader. Its first
-    // page determines the local origin. Masks retain their physical strides.
-    fn project(&self, row: &BoundKvRows<'_>, index: usize) -> Result<Range<usize>> {
-        let page = self.page_size;
-        let capacity = page * self.layout.blocks_per_sequence;
+impl Projection {
+    fn clear(&mut self) {
+        self.ranges.clear();
+        self.windows.clear();
+    }
+
+    // Project a common coordinate span. Keep the individual page intervals
+    // only when there can be a gap between the first and last page.
+    fn push(&mut self, reader: &RowReader, row: &BoundKvRows<'_>, index: usize) -> Result<()> {
+        let page = reader.page_size;
+        let capacity = page * reader.layout.blocks_per_sequence;
         let mut first = row.read_len();
         let mut end = 0;
-        for query in row.queries().iter().filter(|q| q.valid_keys > 0) {
+        let offset = self.windows.len();
+        for query in row.queries() {
             let (start, _) = AttentionWindow::reader_range(query, row.read_len(), query.count);
             // Both window endpoints and intrinsic index bounds are monotone.
             // A leading window can stop far before the physical tail. A
             // trailing chunk may sit entirely beyond the valid prefix.
             let (_, limit) = AttentionWindow::reader_range(query, row.read_len(), 1);
+            if self.windows_per_lane != 0 {
+                self.windows.push(if start < limit {
+                    start / page..limit.div_ceil(page)
+                } else {
+                    0..0
+                });
+            }
             if start < limit {
                 first = first.min(start);
                 end = end.max(limit);
@@ -763,25 +790,39 @@ impl RowReader {
             range.len() <= capacity,
             "paged query {index} needs rows {range:?} in {capacity} replica slots, increase blocks_per_sequence"
         );
-        Ok(range)
+        let origin = range.start / page;
+        let windows = &mut self.windows[offset..];
+        for window in windows.iter_mut().filter(|w| w.start < w.end) {
+            window.start -= origin;
+            window.end -= origin;
+        }
+        windows.sort_unstable_by_key(|w| w.start);
+        self.ranges.push(range);
+        Ok(())
     }
+}
 
+impl RowReader {
     // No cache loan or mutable page access survives into reader execution.
     fn dispatch(
         &mut self,
         store: &PagedKvStore,
         rows: &[BoundKvRows<'_>],
-        ranges: &[Range<usize>],
+        projection: &Projection,
         batch: &mut (impl QueryBatch + ?Sized),
     ) -> Result<ReplicaWrites> {
         let session = &mut self.session;
         // Each query projects its own range of the frozen history. Placement
         // deduplicates shared pages across queries and independent lineages.
         // The read graph never consumes write slots or sequence cursors.
+        let ranges = &projection.ranges;
+        let stride = projection.windows_per_lane;
         let inputs = batch
             .inputs()
             .zip(ranges)
-            .map(|(input, range)| ReplicaInput {
+            .enumerate()
+            .map(|(i, (input, range))| ReplicaInput {
+                windows: &projection.windows[i * stride..(i + 1) * stride],
                 start: range.start,
                 end: range.end,
                 ..input

@@ -14,6 +14,7 @@ use nxrt_session::{HostTensorAllocator, Tensor, state::StateConflict};
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
+    ops::Range,
     sync::{Arc, Mutex, Weak},
 };
 
@@ -67,6 +68,27 @@ pub struct ReplicaInput<'a> {
     queries: NonZeroUsize,
     start: usize,
     end: usize,
+    // Sorted local page intervals for a multi-reader projection. An
+    // empty slice requests every page, including on raw update views.
+    windows: &'a [Range<usize>],
+}
+
+impl ReplicaInput<'_> {
+    // Keep the table in logical order. Both placement and table emission
+    // use this same sweep so a gap stays padding even if another lane
+    // needs the corresponding source page.
+    fn projected(self, pages: &[PageId]) -> impl Iterator<Item = Option<PageId>> {
+        let mut windows = self.windows;
+        pages.iter().enumerate().map(move |(i, &page)| {
+            if self.windows.is_empty() {
+                return Some(page);
+            }
+            while windows.first().is_some_and(|w| w.end <= i) {
+                windows = &windows[1..];
+            }
+            windows.first().filter(|w| w.start <= i).map(|_| page)
+        })
+    }
 }
 
 impl PagedHistory {
@@ -78,6 +100,7 @@ impl PagedHistory {
             queries,
             start: 0,
             end: self.rows(),
+            windows: &[],
         }
     }
 }
@@ -279,7 +302,10 @@ impl PagedReplica {
             writes.pages += usize::from(update.source.is_some());
         }
         let [table, mapping, past, cumulative] = &mut self.indices;
-        writes.index_bytes += update(table, placement.table(&rows, layout.blocks_per_sequence))?;
+        writes.index_bytes += update(
+            table,
+            placement.table(&rows, inputs, layout.blocks_per_sequence),
+        )?;
         if matches!(indices, Indices::Full) {
             let slots = rows.iter().flat_map(|row| row.slots()).map(|slot| {
                 let slot = slot as usize;
@@ -548,13 +574,14 @@ impl Placement {
     fn table<'a>(
         &'a self,
         rows: &'a [PagedIndexRow<'_>],
+        inputs: &'a [ReplicaInput<'_>],
         width: usize,
     ) -> impl Iterator<Item = i32> + 'a {
-        rows.iter().flat_map(move |row| {
+        rows.iter().zip(inputs).flat_map(move |(row, input)| {
             let pages = row.pages();
-            pages
-                .iter()
-                .map(|&page| self.local(page) as i32)
+            input
+                .projected(pages)
+                .map(|page| page.map_or(PAGED_BLOCK_TABLE_PAD, |id| self.local(id) as i32))
                 .chain(std::iter::repeat_n(
                     PAGED_BLOCK_TABLE_PAD,
                     width - pages.len(),
@@ -607,7 +634,8 @@ impl Placement {
                     .or_insert(copy.child);
                 tails.next.insert(copy.child, copy.parent);
             }
-            for (block, &page) in blocks.iter().enumerate() {
+            for (block, page) in input.projected(blocks).enumerate() {
+                let Some(page) = page else { continue };
                 let rows = size.min(length - block * size);
                 match required.entry(page) {
                     std::collections::hash_map::Entry::Occupied(mut entry) => {

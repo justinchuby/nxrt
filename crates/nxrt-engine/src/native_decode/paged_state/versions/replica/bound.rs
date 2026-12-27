@@ -133,7 +133,7 @@ impl BoundPools {
         let bytes = self.table.unique_host_bytes_mut()?;
         let mut start = None;
         for (i, value) in placement
-            .table(&rows, layout.blocks_per_sequence)
+            .table(&rows, inputs, layout.blocks_per_sequence)
             .enumerate()
         {
             let offset = i * 4;

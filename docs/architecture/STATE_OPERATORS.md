@@ -4998,10 +4998,30 @@ uses the write cut, independently of the chosen read lengths.
 
 For each lane, intersect each reader's earliest query window with its logical
 chunk, if any. Round the earliest nonempty start down to a page boundary.
-Project a contiguous span to the greatest valid end. Gaps between distant
-windows and explicit mask holes remain in this span. An all-empty lane
-needs no pages. Table-only reads have no write slots. Public update views
-still validate and return their slot mappings.
+Keep the table continuous to the greatest visible end. This preserves
+absolute distances, query alignment and mask offsets. Only place pages
+that overlap at least one reader interval. A gap uses the ordinary
+in-range padding index. The reader windows already exclude it. The same
+test selects uploads and emits indices, independently for each lane.
+An all-empty lane needs no pages. Explicit mask holes alone never prove
+a page can be omitted. Public update views still map every requested page
+and return their slot mappings.
+
+```text
+16 keys per page     0..15      16..31     32..47
+reader A              0..1
+reader B                                    44..46
+table                slot 0     padding    slot 1
+```
+
+The [distant-window test](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+also places two readers at opposite ends of 32,767 keys. With two queries
+each and left distance one, each window can straddle at most two pages.
+Four 256-byte slots suffice. The 42,096-byte binding budget includes the
+2,048-entry INT32 table, a shared Boolean mask of 32,768 keys, two INT64
+lengths, Q and both contexts. The first read writes two live pages and
+swapping the ends copies no KV. A provider executing dense Gather may
+still use workspace proportional to the full table width.
 
 Each distinct ONNX `nonpad_kv_seqlen` input uses one INT64 per lane,
 relative to the first projected page. A reader of the physical end uses
@@ -5112,7 +5132,8 @@ For page size P and chunk size S, a chunk can start at most
 `P - gcd(P, S)` rows into a page. Allow S rows from that start plus one
 row per additional query. For example, a single query over 8-row chunks
 fits in one 16-row page, while 15-row chunks can straddle two pages.
-Cap the pool at the total table entries. This bounds the pools, table,
+Cap the pool at the smaller of the total table entries and the sum of
+per-reader page bounds across the batch. Only the table width bounds
 explicit mask bindings and any dense fallback. A preallocated tensor
 replica keeps its original shapes. If a query exceeds the available
 width, staging fails before any fork. Use `InvocationSession` for
