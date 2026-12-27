@@ -1972,18 +1972,19 @@ also have matching concrete dimensions, even for bounded specs. The two
 programs may have different local port names or orders.
 
 ```text
-pin version n on A ───► B.plan_handoff(pin)
-                               │
-                 same compiled runtime?
-                    /                  \
-       share immutable buffers       copy one slot at a time
-       no Host staging               A → Host staging → B
-                    \                  /
-                   private complete replica
-                               │
-                 recheck B and exact source
-                    /                  \
-            install at n          discard replica
+pin version n on A ──► B.plan_handoff(pin)
+                            │
+                 caller supplies checkpoint n?
+                     / no                \ yes
+           same runtime?                 saved Host slots
+           / yes      \ no                     │
+     share buffers    A → Host → B       direct upload to B
+           \              │                   /
+               private complete replica
+                            │
+               recheck B and exact source
+                 /                    \
+           install at n          discard replica
 ```
 
 ```rust
@@ -2013,6 +2014,12 @@ assert_eq!(old.version(), current.version());
   ceilings exclude allocator overhead and plugin internals. They reserve
   no global capacity. Default limits permit sharing only.
   This API does not negotiate peer DMA, change precision or resize state.
+- `Checkpoint` requires an explicit `plan.with_checkpoint(&saved)?`.
+  The saved Host pin supplies every slot, even when the source is
+  quarantined. This route checks the same lineage, epoch, spec and
+  concrete shapes before any upload. It needs `upload_bytes` of new
+  Device inputs and zero extra Host staging. The caller has already
+  paid for the checkpoint. There is no automatic readback on a miss.
 - A failed copy with uncertain completion quarantines the affected runtime
   and its outstanding loans. Earlier successful slots remain unpublished.
   A failed readback may make the original runtime unusable. Recover from a
@@ -2051,9 +2058,11 @@ Each advance checks the source and completes one slot synchronously. A
 caller can yield or discard partial work between slots. An in-flight copy
 runs to completion. Only a complete replica can reach the final atomic
 source check. With 4-byte and 16-byte slots a bridge needs 16 Host bytes
-and 20 Device bytes. [Fixture tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+and 20 Device bytes. Using a saved checkpoint instead removes both the
+20-byte source readback and the 16-byte staging requirement.
+[Fixture tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
 verify that cancellation after the first slot releases its 4 bytes and
-that a superseded source stops the second copy.
+that a superseded source stops the second copy on both routes.
 
 [Handoff tests](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
 continue the two-slot recurrence after a direct share and after a bridge
@@ -2095,6 +2104,18 @@ let limits = ResidentTransferLimits { host_staging: 0, device_inputs: 20 };
 let repair = replacement_plan.stage_repair(&head, &saved, limits)?;
 repair.install(&head)?;
 assert_eq!(&head.version()?, saved.version());
+```
+
+For an interruptible repair, use the same prefetch loop as an ordinary
+handoff. The current Device pin identifies the representation to replace.
+The saved pin supplies the data. Only the destination receives Device
+calls. A same-epoch move during a yield invalidates this plan. Start a
+fresh plan with the new Device pin and reuse the exact Host checkpoint.
+
+```rust
+let source = head.pin()?;
+let plan = replacement_plan.plan_handoff(&source)?.with_checkpoint(&saved)?;
+let pending = plan.prefetch(&head, limits)?;
 ```
 
 For 4-byte and 16-byte slots, capture admits 20 Host payload bytes before
