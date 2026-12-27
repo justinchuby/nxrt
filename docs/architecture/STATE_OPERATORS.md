@@ -5000,6 +5000,18 @@ let next = pending.publish()?;
 let rows = next.state.get().rows(); // no tensor export
 ```
 
+To resume an existing dense prefix, import one complete layer and lane.
+Supply contiguous Host FP32 K and V in `[1, heads, length, width]` order.
+The store copies the rows once and releases a partial import on failure.
+The caller must establish model and prefix compatibility. A snapshot
+restores values only. It carries no authority to publish into the old lineage.
+
+```rust
+let restored = StateHandle::new(store.import_history(history, &[key, value])?);
+let prefix = restored.pin()?;
+let branch = prefix.fork();
+```
+
 A pin or a full fork shares the same immutable sequence until a write.
 Use `pin.get().fork_at(rows)` to start an independent shorter branch or
 `PagedHistory::rewind(ticket, rows)` to publish a shorter prefix at a fresh
