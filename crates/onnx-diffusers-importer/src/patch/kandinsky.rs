@@ -1,4 +1,4 @@
-//! Kandinsky 6 patch projections, text-conditioned video and optional joint audio.
+//! Kandinsky 5 and 6 patch projections, text-conditioned video and optional joint audio.
 use super::*;
 use nxrt_mobius::{
     models::diffusion::flow::{
@@ -33,13 +33,13 @@ struct Common {
     ff_dim: usize,
     num_visual_blocks: usize,
     axes_dims: [usize; 3],
-    scale_factor: [f64; 3],
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     #[serde(flatten)]
     common: Common,
+    scale_factor: [f64; 3],
     in_text_dim: usize,
     in_text_dim2: usize,
     num_text_blocks: usize,
@@ -109,6 +109,10 @@ struct Width {
     ff: usize,
     head: usize,
 }
+enum BlockProfile {
+    V5,
+    V6,
+}
 impl Width {
     fn new(d: usize, time: usize, ff: usize, axes: [usize; 3]) -> Result<Self> {
         ensure!(
@@ -137,6 +141,7 @@ impl Width {
             )?)
         };
         Ok(Attention {
+            rotary_dtype: DataType::Float32,
             stream: AttentionStream {
                 query: b.linear(&format!("{n}.to_query"), d, d, true)?,
                 key: b.linear(&format!("{n}.to_key"), kv, d, true)?,
@@ -152,12 +157,22 @@ impl Width {
         n: &str,
         text: bool,
         count: usize,
+        profile: BlockProfile,
     ) -> Result<Block> {
         let d = self.d;
-        let (prefix, attn) = if text {
-            ("text", "attn")
+        let prefix = if text { "text" } else { "visual" };
+        let attn = if text && matches!(profile, BlockProfile::V6) {
+            "attn"
         } else {
-            ("visual", "self_attention")
+            "self_attention"
+        };
+        let mut attention = self.attention(b, &format!("{n}.{attn}"), d)?;
+        let (up, down) = match profile {
+            BlockProfile::V6 => ("net.0.proj", "net.2"),
+            BlockProfile::V5 => {
+                attention.rotary_dtype = DataType::BFloat16;
+                ("in_layer", "out_layer")
+            }
         };
         Ok(Block {
             modulation: b.linear(
@@ -166,10 +181,10 @@ impl Width {
                 count * d,
                 true,
             )?,
-            attention: self.attention(b, &format!("{n}.{attn}"), d)?,
+            attention,
             ff: Mlp::new(
-                b.linear(&format!("{n}.feed_forward.net.0.proj"), d, self.ff, false)?,
-                b.linear(&format!("{n}.feed_forward.net.2"), self.ff, d, false)?,
+                b.linear(&format!("{n}.feed_forward.{up}"), d, self.ff, false)?,
+                b.linear(&format!("{n}.feed_forward.{down}"), self.ff, d, false)?,
                 Activation::GeluErf,
             )?,
         })
@@ -208,15 +223,31 @@ impl Width {
                 self.d,
             )?,
             layers: (0..c.num_text_blocks)
-                .map(|i| self.block(b, &format!("{prefix}_text_transformer_blocks.{i}"), true, 6))
+                .map(|i| {
+                    self.block(
+                        b,
+                        &format!("{prefix}_text_transformer_blocks.{i}"),
+                        true,
+                        6,
+                        BlockProfile::V6,
+                    )
+                })
                 .collect::<Result<_>>()?,
             head: self.head,
         })
     }
     fn decoder(self, b: &Bindings<'_, Config>, i: usize, prefix: &str) -> Result<Decoder> {
         let n = format!("visual_transformer_blocks.{i}.{prefix}_dec_block");
+        self.decoder_at(b, &n, BlockProfile::V6)
+    }
+    fn decoder_at<C: SourceProfile>(
+        self,
+        b: &Bindings<'_, C>,
+        n: &str,
+        profile: BlockProfile,
+    ) -> Result<Decoder> {
         Ok(Decoder {
-            block: self.block(b, &n, false, 9)?,
+            block: self.block(b, n, false, 9, profile)?,
             text: self.attention(b, &format!("{n}.cross_attention"), self.d)?,
         })
     }
@@ -240,7 +271,12 @@ impl Width {
         })
     }
 }
-fn embedding(b: &Bindings<'_, Config>, n: &str, input: usize, d: usize) -> Result<Embedding> {
+fn embedding<C: SourceProfile>(
+    b: &Bindings<'_, C>,
+    n: &str,
+    input: usize,
+    d: usize,
+) -> Result<Embedding> {
     Ok(Embedding {
         projection: b.linear(&format!("{n}.in_layer"), input, d, true)?,
         norm: LayerNorm::new(
@@ -268,6 +304,7 @@ impl Common {
         batch: usize,
         extent: [usize; 3],
         cond: bool,
+        scales: [f64; 3],
     ) -> Result<Raster> {
         let input = if cond {
             self.in_visual_dim
@@ -288,7 +325,7 @@ impl Common {
             extent,
             patch: self.patch_size,
             axes: self.axes_dims,
-            scales: self.scale_factor,
+            scales,
             input: b.linear(
                 "visual_embeddings.in_layer",
                 width(input)?,
@@ -371,7 +408,7 @@ impl Kandinsky6 {
             })
             .transpose()?;
         let graph = Fused {
-            raster: base.raster(&b, self.batch, self.extent, c.visual_cond)?,
+            raster: base.raster(&b, self.batch, self.extent, c.visual_cond, c.scale_factor)?,
             video: v.branch(&b, "video")?,
             layers: (0..base.num_visual_blocks)
                 .map(|i| v.decoder(&b, i, "video"))
@@ -405,6 +442,7 @@ pub struct Kandinsky6Sr {
 struct SrConfig {
     #[serde(flatten)]
     common: Common,
+    scale_factor: [f64; 3],
     nabla_threshold: f32,
     nabla_window: [usize; 3],
     // Pipeline tiling policy, independent of the latent tensor extent.
@@ -439,7 +477,7 @@ impl Kandinsky6Sr {
         let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
         let b = Bindings::new(&c, &inspected)?;
         let graph = TileRefiner {
-            raster: base.raster(&b, self.batch, self.extent, true)?,
+            raster: base.raster(&b, self.batch, self.extent, true, c.scale_factor)?,
             time: embedding_projection(
                 &b,
                 "time_embeddings.timestep_embedder",
@@ -449,7 +487,15 @@ impl Kandinsky6Sr {
             )?,
             bias: b.parameter("pooled_bias".into(), &[width.time])?,
             layers: (0..base.num_visual_blocks)
-                .map(|i| width.block(&b, &format!("visual_transformer_blocks.{i}"), false, 6))
+                .map(|i| {
+                    width.block(
+                        &b,
+                        &format!("visual_transformer_blocks.{i}"),
+                        false,
+                        6,
+                        BlockProfile::V6,
+                    )
+                })
                 .collect::<Result<_>>()?,
             threshold: c.nabla_threshold,
             window: c.nabla_window,
@@ -458,3 +504,6 @@ impl Kandinsky6Sr {
         b.finish(graph, inspected, admission)
     }
 }
+
+mod video;
+pub use video::Kandinsky5;

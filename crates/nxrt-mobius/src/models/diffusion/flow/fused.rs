@@ -149,6 +149,8 @@ impl Embedding {
     }
 }
 pub struct Attention {
+    /// Precision of the rotated Q and K before returning to FP32 attention.
+    pub rotary_dtype: DataType,
     pub stream: AttentionStream,
     pub output: Linear,
 }
@@ -164,6 +166,18 @@ impl Attention {
         let [q, k, v] = attn.project_from(op, &self.stream, x, context)?;
         let q = attn.rotate(op, &q)?;
         let k = key_positions.unwrap_or(attn).rotate(op, &k)?;
+        let mut round = |x: Value| -> Result<Value> {
+            if self.rotary_dtype == F {
+                return Ok(x);
+            }
+            if !matches!(self.rotary_dtype, DataType::BFloat16 | DataType::Float16) {
+                return Err(bad());
+            }
+            let y = op.cast(&x, self.rotary_dtype)?;
+            op.cast(&y, F)
+        };
+        let q = round(q)?;
+        let k = round(k)?;
         let y = attn.attend(op, &q, &k, &v, None)?;
         self.output.forward(op, y)
     }
