@@ -307,6 +307,22 @@ impl OptimizationPass for Fuse {
     }
 }
 
+// One independent bitset per logical mask row. Clear the unused high bits
+// so a short mask excludes the rest of the last word, even before lengths.
+pub(super) fn pack_visibility(values: &[u8], keys: usize) -> Vec<i32> {
+    let mut words = Vec::with_capacity(values.len() / keys * keys.div_ceil(32));
+    for row in values.chunks_exact(keys) {
+        for chunk in row.chunks(32) {
+            let mut word = 0;
+            for (bit, &visible) in chunk.iter().enumerate() {
+                word |= i32::from(visible != 0) << bit;
+            }
+            words.push(word);
+        }
+    }
+    words
+}
+
 impl Pages {
     // Borrow the usual nonnegative INT32 table, including shared Metal
     // allocations. Only ONNX negative indices need a translated buffer.
@@ -365,6 +381,11 @@ mod tests {
     }
 
     fn with_heads(heads: usize, queries: usize) -> Graph {
+        with_pages(heads, queries, 2)
+    }
+
+    fn with_pages(heads: usize, queries: usize, size: usize) -> Graph {
+        let keys = 3 * size;
         let mut g = Graph::new();
         g.set_opset_import("", 29);
         let q = g.create_value(DataType::Float32, static_shape([2, queries, 1, 4]));
@@ -372,9 +393,9 @@ mod tests {
         g.add_input(q);
         g.add_input(table);
         let [k, v] = [4, 3].map(|width| {
-            let pool = g.create_value(DataType::Float32, static_shape([3, 2, heads, width]));
+            let pool = g.create_value(DataType::Float32, static_shape([3, size, heads, width]));
             g.add_input(pool);
-            let x = g.create_value(DataType::Float32, static_shape([2, 3, 2, heads, width]));
+            let x = g.create_value(DataType::Float32, static_shape([2, 3, size, heads, width]));
             g.insert_node(Node::new(
                 NodeId(0),
                 "Gather",
@@ -383,9 +404,9 @@ mod tests {
             ));
             let dims = g.create_value(DataType::Int64, static_shape([4]));
             let shape = if heads == 1 {
-                [2, 1, 6, width]
+                [2, 1, keys, width]
             } else {
-                [2, 6, heads, width]
+                [2, keys, heads, width]
             };
             g.set_initializer(dims, dimensions(shape.map(|n| n as i64)));
             let y = g.create_value(DataType::Float32, static_shape(shape));
@@ -398,7 +419,7 @@ mod tests {
             if heads == 1 {
                 return y;
             }
-            let z = g.create_value(DataType::Float32, static_shape([2, heads, 6, width]));
+            let z = g.create_value(DataType::Float32, static_shape([2, heads, keys, width]));
             let mut t = Node::new(NodeId(0), "Transpose", vec![Some(y)], vec![z]);
             t.attributes
                 .insert("perm".into(), nxrt_ir::Attribute::Ints(vec![0, 2, 1, 3]));
@@ -517,6 +538,109 @@ mod tests {
             rewrite(&mut g);
             assert_eq!(g.num_nodes(), before);
         }
+    }
+
+    #[test]
+    fn packed_masks_keep_rows_independent_and_zero_extend() {
+        assert_eq!(pack_visibility(&[255], 1), [1]);
+        let mut mask = [0; 66];
+        for i in [0, 31, 32, 34, 64] {
+            mask[i] = 2;
+        }
+        assert_eq!(
+            pack_visibility(&mask, 33),
+            [i32::MIN + 1, 1, i32::MIN + 2, 0]
+        );
+        let words = pack_visibility(&[1; 32768], 32768);
+        assert_eq!(words.len() * size_of::<i32>(), 4096);
+        assert!(words.iter().all(|&word| word == -1));
+    }
+
+    #[test]
+    #[ignore = "requires a built Drift Metal backend and a Metal device"]
+    fn metal_packed_visibility_crosses_word_and_vector_boundaries() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+        let backend = Arc::new(Backend::load(&path)?);
+        let host = DeviceId::cpu();
+        let q = [1_f32; 16];
+        let k = [1_f32; 192 * 4];
+        let v: Vec<_> = (1..=192).flat_map(|i| [i as f32; 3]).collect();
+        let indices = [0, 1, 2, 0, 1, 2];
+        let mut bits = [0u8; 4 * 129];
+        for (row, key) in [31, 32, 127, 128].into_iter().enumerate() {
+            bits[row * 129 + key] = 255;
+        }
+        // A scalar, a short vector and a per-head mask have different tails.
+        for (shape, strides, data, expected) in [
+            (&[][..], &[][..], &[1u8][..], [96.5; 4]),
+            (&[1], &[1], &[1], [1.; 4]),
+            (
+                &[2, 2, 1, 129],
+                &[258, 129, 129, 1],
+                &bits,
+                [32., 33., 128., 129.],
+            ),
+        ] {
+            let mut g = with_pages(1, 2, 64);
+            let mask = g.create_value(DataType::Bool, static_shape(shape.iter().copied()));
+            g.add_input(mask);
+            let id = g.value(g.outputs()[0]).producer().unwrap();
+            let mut inputs = g.node(id).inputs().to_vec();
+            inputs.push(Some(mask));
+            g.set_node_inputs(id, inputs);
+            rewrite(&mut g);
+            let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+            let kernel = plan.prepare(backend.clone())?;
+            let fp = DataType::Float32;
+            let mut out = [f32::NAN; 12];
+            kernel.execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(q.as_ptr().cast()),
+                        fp,
+                        &[2, 2, 1, 4],
+                        &[8, 4, 4, 1],
+                        host,
+                    ),
+                    TensorView::new(
+                        DevicePtr(k.as_ptr().cast()),
+                        fp,
+                        &[3, 64, 1, 4],
+                        &[256, 4, 4, 1],
+                        host,
+                    ),
+                    TensorView::new(
+                        DevicePtr(v.as_ptr().cast()),
+                        fp,
+                        &[3, 64, 1, 3],
+                        &[192, 3, 3, 1],
+                        host,
+                    ),
+                    TensorView::new(
+                        DevicePtr(data.as_ptr().cast()),
+                        DataType::Bool,
+                        shape,
+                        strides,
+                        host,
+                    ),
+                    table(&indices),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(out.as_mut_ptr().cast()),
+                    fp,
+                    &[2, 2, 1, 3],
+                    &[6, 3, 3, 1],
+                    host,
+                )],
+            )?;
+            for (row, want) in out.chunks_exact(3).zip(expected) {
+                assert!(
+                    row.iter().all(|&x| (x - want).abs() < 1e-4),
+                    "{shape:?} {out:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
