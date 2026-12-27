@@ -2007,6 +2007,32 @@ Installation also checks that the representation seen when staging began
 is still current. Concurrent replacement, a new commit or revocation
 discards a late repair. Existing pins retain their original backing.
 
+### Require a checkpoint before publication
+
+If a commit must be recoverable even when the next readback fails, keep
+the previous checkpoint and request a copy of the fenced candidate before
+advancing the head.
+
+```rust
+use nxrt_session::state::StateDecision;
+
+let result = ready.publish_with_checkpoint(&host, 36, |candidate| {
+    // Inspect ordinary outputs here if the caller needs to veto the step.
+    Ok(StateDecision::Publish)
+})?;
+if let Some((step, saved)) = result {
+    assert_eq!(step.state.version(), saved.version());
+    // Retain saved before discarding the previous checkpoint.
+}
+```
+
+A veto skips the state copy. On acceptance the caller pays for the new
+checkpoint plus one temporary slot while the old checkpoint is still live.
+Check cancellation between slots. Only the successful publication supplies
+the version for the completed copy. A failed copy returns no output handles
+and leaves the old epoch current. A lost fence on the original runtime can
+still require its previous checkpoint. Ordinary publication adds no copy.
+
 This is opt-in, in-process recovery. An older checkpoint cannot roll back
 a newer head. A caller that needs every committed version recoverable must
 capture at each such boundary or retain a separate replay path. Recovering
