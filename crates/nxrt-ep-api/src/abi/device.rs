@@ -2110,7 +2110,7 @@ pub(super) fn upload_filled_input(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     slot: usize,
-    initial: Option<(&PluginDeviceStream, &PluginDeviceTensor)>,
+    initial: Option<(&PluginDeviceStream, &PluginDeviceTensor, usize)>,
     fill: impl FnOnce(&mut [u8]) -> Result<()>,
 ) -> Result<PluginDeviceTensor> {
     let spec = upload_spec(contract, slot)?;
@@ -2119,9 +2119,9 @@ pub(super) fn upload_filled_input(
             "cannot fill empty input {slot}, use upload_input with an empty slice"
         )));
     }
-    let staging = if let Some((stream, tensor)) = initial {
+    let staging = if let Some((stream, tensor, bytes)) = initial {
         let target = UploadReadback(spec);
-        target.finish(stream.readback_staging(&tensor.0, target)?)
+        target.finish(stream.readback_region(&tensor.0, Some(bytes), target)?)
     } else {
         HostStaging::new(spec)?
     };
@@ -4058,13 +4058,31 @@ mod tests {
             let stream = invocation.open_device_stream().unwrap();
             let staging = STAGING_ALLOCS.with(Cell::get);
             let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            for bytes in [0, 3, 8, usize::MAX] {
+                let error = invocation
+                    .upload_input_with(
+                        0,
+                        None,
+                        Some((&stream, &prepared, bytes)),
+                        |_| unreachable!(),
+                    )
+                    .err()
+                    .unwrap();
+                assert!(error.to_string().contains("prefix"), "{error}");
+            }
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
             let seeded = invocation
-                .upload_input_with(0, None, Some((&stream, &prepared)), |out| {
-                    stream.ensure_idle()?;
-                    assert_eq!(out, seed);
-                    out.copy_from_slice(&42_u32.to_ne_bytes());
-                    Ok(())
-                })
+                .upload_input_with(
+                    0,
+                    None,
+                    Some((&stream, &prepared, prepared.byte_len())),
+                    |out| {
+                        stream.ensure_idle()?;
+                        assert_eq!(out, seed);
+                        out.copy_from_slice(&42_u32.to_ne_bytes());
+                        Ok(())
+                    },
+                )
                 .unwrap();
             assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 2);
@@ -4073,9 +4091,12 @@ mod tests {
             let copies = SYNCHRONOUS_COPIES.load(Relaxed);
             assert!(
                 invocation
-                    .upload_input_with(0, None, Some((&stream, &prepared)), |_| {
-                        Err(kernel_error("injected fill failure after readback"))
-                    })
+                    .upload_input_with(
+                        0,
+                        None,
+                        Some((&stream, &prepared, prepared.byte_len())),
+                        |_| { Err(kernel_error("injected fill failure after readback")) }
+                    )
                     .is_err()
             );
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);

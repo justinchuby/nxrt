@@ -1046,9 +1046,10 @@ impl PreparedDeviceInvocation {
     }
 
     /// Fill one input-sized Host range and upload it synchronously. An
-    /// optional completed tensor and its issuing stream seed the start of
-    /// the range by synchronous readback. It must be nonempty, fit and
-    /// have the same dtype. All other bytes start at zero.
+    /// optional (issuing stream, completed tensor, prefix bytes) seeds the
+    /// range by synchronous readback. The prefix must be nonempty, cover
+    /// whole elements of the same dtype and fit both tensors. All other
+    /// bytes start at zero.
     ///
     /// The callback runs outside both transactions and may reshape the
     /// contents in place. Failure skips upload. An ambiguous copy retains
@@ -1057,7 +1058,11 @@ impl PreparedDeviceInvocation {
         &self,
         slot: usize,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
-        initial: Option<(&super::PluginDeviceStream, &super::PluginDeviceTensor)>,
+        initial: Option<(
+            &super::PluginDeviceStream,
+            &super::PluginDeviceTensor,
+            usize,
+        )>,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<super::PluginDeviceTensor> {
         let shared = &self.kernel.shared;

@@ -2596,8 +2596,9 @@ on the old addresses stays with that profile. Prepare any new cycle using
 the committed destination state.
 
 - Stage one slot at a time. Read a changed slot into the start of its
-  destination-sized Host buffer. Only the old extent is visible during
-  synchronous readback. After completion, move live spans from last to
+  destination-sized Host buffer. Stop at the last live element. A single
+  contiguous copy includes gaps between rows and skips the final padding.
+  After completion, move live spans from last to
   first and fill each suffix from the destination seed. Upload the same
   allocation with the new shape. Skip readback for an empty live prefix.
   An unchanged slot follows the same rules as an equal-shape handoff.
@@ -2614,14 +2615,18 @@ For example, grow two rows from width two to four with one live element
 each. Writing the first row's suffix too early would overwrite B.
 
 ```text
-read back    A  ·  B  ·  0  0  0  0
-move row 1   A  ·  B  ·  B  b  c  d
+read back    A  ·  B  0  0  0  0  0
+move row 1   A  ·  B  0  B  b  c  d
 move row 0   A  x  y  z  B  b  c  d   → upload
 ```
 
 Uppercase values are live. Lowercase values come from the new seed.
-The plugin API's `upload_input_with` accepts an optional issuing stream
-and resident tensor for the initial readback. Pass `None` for an entirely
+For N outer rows with stride S bytes and L live bytes per row, one
+readback needs `(N − 1) × S + L` bytes when N and L are positive.
+For a single row the transfer costs exactly L bytes. The Device token
+stays at offset zero and the entire allocation survives through completion.
+The plugin API's `upload_input_with` accepts an optional issuing stream,
+resident tensor and prefix length in bytes. Pass `None` for an entirely
 zeroed buffer. The fill runs outside both transactions. A fill error
 skips upload. An ambiguous copy quarantines the allocation with the
 runtime responsible for that copy.
@@ -2669,17 +2674,17 @@ failed upload, lost fence or cancellation.
 
 [The C fixture](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
 moves a two-row FP32 buffer from width two to four plus a scalar carry
-across independent runtimes. It counts 20 bytes read back and 36 uploaded.
-The fixture compares the two Host addresses and checks that readback
-exposes 16 bytes and upload uses 32 bytes for the growing slot. Reusing
-that allocation reduces peak staging from 48 to 32 bytes without changing
-transfer volume. With an empty prefix only the
+across independent runtimes. Preserving one element per row reads back
+16 bytes total (12 for the growing slot and 4 for the carry), down from
+20 for the complete source. Upload still costs 36 bytes.
+The fixture checks that the 12-byte readback and 32-byte upload use the
+same Host address. Peak staging remains 32 bytes. With an empty prefix only the
 4-byte carry is read back. From an existing 20-byte Host checkpoint
 the same step needs zero readback, 36 uploaded bytes and 32 bytes of
 temporary Host staging. The checkpoint itself is accounted separately.
 The standby test loses the primary fence, cancels the first larger
 dispatch and retries from the retained Device copy. Each attempt reads
-20 bytes from the standby and uploads 36 bytes. The original head stays
+16 bytes from the standby and uploads 36 bytes. The original head stays
 on the failed runtime through both attempts until the retry publishes.
 The test reverses output order and defers the
 scalar update until Flush. It also injects failures during readback,

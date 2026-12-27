@@ -316,9 +316,22 @@ fn physical_copy_matches_each_slice_including_empty_prefixes() {
                     PrefixFill::plan("slice", source.dtype, &old, bytes.len(), &seed, axis, live)
                         .unwrap();
                 let mut staged = vec![0x55; fill.destination_bytes()];
-                staged[..bytes.len()].copy_from_slice(bytes);
+                let read = fill.readback_bytes();
+                let suffix = (capacity - live) * old[axis + 1..].iter().product::<usize>() * 4;
+                assert_eq!(read, if live == 0 { 0 } else { bytes.len() - suffix });
+                staged[..read].copy_from_slice(&bytes[..read]);
+                if read != 0 {
+                    assert!(
+                        fill.write(
+                            PrefixSource::Staged(read - 1),
+                            seed.try_as_host_bytes().unwrap(),
+                            &mut staged,
+                        )
+                        .is_err()
+                    );
+                }
                 fill.write(
-                    PrefixSource::Staged(bytes.len()),
+                    PrefixSource::Staged(read),
                     seed.try_as_host_bytes().unwrap(),
                     &mut staged,
                 )
