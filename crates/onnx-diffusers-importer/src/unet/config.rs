@@ -12,7 +12,8 @@ pub(super) struct Config {
     pub groups: usize,
     pub eps: f32,
     pub affine: bool,
-    pub cross: usize,
+    pub cross: Option<usize>,
+    pub mid_attention: bool,
     pub channels: usize,
     pub extra: Option<(usize, usize)>,
     pub time: usize,
@@ -40,6 +41,13 @@ impl Config {
             .get(&Role::Denoiser)
             .context("missing denoiser")?
             .config;
+        Self::read(c, Some(i), xl)
+    }
+    pub(super) fn pixel(c: &Value) -> Result<Self> {
+        Self::read(c, None, false)
+    }
+    fn read(c: &Value, inventory: Option<&Inventory>, xl: bool) -> Result<Self> {
+        let pixel = inventory.is_none();
         let mut fields = c.as_object().context("expected config object")?.clone();
         for key in [
             "_diffusers_version",
@@ -49,8 +57,38 @@ impl Config {
         ] {
             fields.remove(key);
         }
+        let mid_attention = if pixel {
+            for (key, expected) in [
+                ("downsample_type", json!("conv")),
+                ("upsample_type", json!("conv")),
+                ("dropout", json!(0.0)),
+                ("attn_norm_num_groups", Value::Null),
+                ("num_train_timesteps", Value::Null),
+            ] {
+                if let Some(v) = fields.remove(key) {
+                    ensure!(v == expected, "unsupported UNet2DModel {key}={v}");
+                }
+            }
+            for key in [
+                "transformer_layers_per_block",
+                "use_linear_projection",
+                "cross_attention_dim",
+            ] {
+                ensure!(!fields.contains_key(key), "unexpected {key} on UNet2DModel");
+            }
+            serde_json::from_value(fields.remove("add_attention").unwrap_or(json!(true)))?
+        } else {
+            true
+        };
         for (key, expected) in [
-            ("_class_name", json!("UNet2DConditionModel")),
+            (
+                "_class_name",
+                json!(if pixel {
+                    "UNet2DModel"
+                } else {
+                    "UNet2DConditionModel"
+                }),
+            ),
             ("act_fn", json!("silu")),
             ("center_input_sample", json!(false)),
             ("flip_sin_to_cos", json!(true)),
@@ -60,7 +98,14 @@ impl Config {
             ("downsample_padding", json!(1)),
             ("mid_block_scale_factor", json!(1)),
             ("resnet_out_scale_factor", json!(1)),
-            ("mid_block_type", json!("UNetMidBlock2DCrossAttn")),
+            (
+                "mid_block_type",
+                json!(if pixel {
+                    "UNetMidBlock2D"
+                } else {
+                    "UNetMidBlock2DCrossAttn"
+                }),
+            ),
             ("time_embedding_type", json!("positional")),
             ("resnet_time_scale_shift", json!("default")),
             ("attention_type", json!("default")),
@@ -99,7 +144,7 @@ impl Config {
         let widths: Vec<usize> = serde_json::from_value(take("block_out_channels"))?;
         let n = widths.len();
         ensure!((1..=16).contains(&n), "expected 1 to 16 resolutions");
-        let heads = per_stage(&take("attention_head_dim"), n).context("attention_head_dim")?;
+        let mut heads = per_stage(&take("attention_head_dim"), n).context("attention_head_dim")?;
         let depth = take("transformer_layers_per_block");
         let depths = if depth.is_null() {
             vec![1; n]
@@ -123,13 +168,20 @@ impl Config {
                 "invalid channel, group, head or depth at block {j}"
             );
         }
+        // The unconditional model stores width per head. SD historically stores the head count.
+        if pixel {
+            for (head, width) in heads.iter_mut().zip(&widths) {
+                *head = width / *head;
+            }
+        }
+        let prefix = if pixel { "Attn" } else { "CrossAttn" };
         let blocks = |v: Value, kind: &str| -> Result<Vec<bool>> {
             let names: Vec<String> = serde_json::from_value(v)?;
             ensure!(names.len() == n, "expected {n} {kind} blocks");
             names
                 .into_iter()
                 .map(|s| {
-                    if s == format!("CrossAttn{kind}Block2D") {
+                    if s == format!("{prefix}{kind}Block2D") {
                         Ok(true)
                     } else {
                         ensure!(s == format!("{kind}Block2D"), "unsupported block {s}");
@@ -144,14 +196,23 @@ impl Config {
             Value::Null => false,
             v => serde_json::from_value(v)?,
         };
-        let channels = usize::try_from(i.latent_channels)?;
-        let cross = usize::try_from(i.conditioning_width)?;
+        let channels: usize = serde_json::from_value(take("in_channels"))?;
         ensure!(
-            take("in_channels") == channels
-                && take("out_channels") == channels
-                && take("cross_attention_dim") == cross,
+            channels > 0 && take("out_channels") == channels,
             "check latent and text widths"
         );
+        let cross = if let Some(i) = inventory {
+            let cross = usize::try_from(i.conditioning_width)?;
+            ensure!(
+                channels == usize::try_from(i.latent_channels)?
+                    && take("cross_attention_dim") == cross,
+                "check latent and text widths"
+            );
+            Some(cross)
+        } else {
+            ensure!(channels == 3, "DDIM image generation requires RGB channels");
+            None
+        };
         let addition = take("addition_embed_type");
         let dim = take("addition_time_embed_dim");
         let projection = take("projection_class_embeddings_input_dim");
@@ -167,7 +228,9 @@ impl Config {
             );
             let pooled = p - 6 * d;
             ensure!(
-                i.components
+                inventory
+                    .context("missing SDXL inventory")?
+                    .components
                     .get(&Role::SecondTextEncoder)
                     .context("missing projected text encoder")?
                     .config["projection_dim"]
@@ -190,6 +253,7 @@ impl Config {
         let time = widths[0] * 4;
         Ok(Self {
             frame_layout: None,
+            mid_attention,
             widths,
             heads,
             depths,

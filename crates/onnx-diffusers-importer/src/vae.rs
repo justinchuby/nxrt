@@ -260,21 +260,7 @@ impl Bindings<'_, Config> {
         let cfg = self.config;
         let attention = if cfg.mid_block_add_attention {
             let n = format!("{side}.mid_block.attentions.0");
-            let [q, k, v, out] = if self.tensors.contains_key(&format!("{n}.query.weight")) {
-                ["query", "key", "value", "proj_attn"]
-            } else {
-                ["to_q", "to_k", "to_v", "to_out.0"]
-            };
-            let project = |key: &str| self.linear(&format!("{n}.{key}"), c, c, true);
-            Some((
-                self.norm(&format!("{n}.group_norm"), cfg.epsilon()),
-                PromptAttention {
-                    query: project(q)?,
-                    key: project(k)?,
-                    value: project(v)?,
-                    output: project(out)?,
-                },
-            ))
+            Some(self.raster_attention(&n, c, cfg.epsilon())?)
         } else {
             None
         };

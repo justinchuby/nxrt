@@ -15,15 +15,6 @@ use nxrt_mobius::{
 use spatial::{Bindings, SourceProfile};
 use std::sync::Arc;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Index {
-    _class_name: String,
-    _diffusers_version: Option<String>,
-    scheduler: Declaration,
-    unet: Declaration,
-}
-
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -60,21 +51,12 @@ pub struct DanceDiffusion {
 }
 
 pub fn inspect_dance_diffusion(root: &Path, limits: Limits) -> Result<DanceDiffusion> {
-    let index: Index = read_json(&root.join("model_index.json"), limits)?;
-    let declares = |d: &Declaration, name: &str| {
-        d.0.as_deref() == Some("diffusers") && d.1.as_deref() == Some(name)
-    };
-    ensure!(
-        index._class_name == "DanceDiffusionPipeline"
-            && declares(&index.scheduler, "IPNDMScheduler")
-            && declares(&index.unet, "UNet1DModel"),
-        "model_index.json must declare DanceDiffusionPipeline, UNet1DModel and IPNDMScheduler"
-    );
-    let scheduler = Component::read(
-        root.join("scheduler"),
-        Role::Scheduler,
-        "IPNDMScheduler".into(),
+    let (unet, scheduler) = read_unet_pair(
+        root,
         limits,
+        "DanceDiffusionPipeline",
+        "UNet1DModel",
+        "IPNDMScheduler",
     )?;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -90,12 +72,6 @@ pub fn inspect_dance_diffusion(root: &Path, limits: Limits) -> Result<DanceDiffu
         solver.num_train_timesteps > 0 && solver.trained_betas.is_none(),
         "IPNDM requires positive training length and analytic betas"
     );
-    let unet = Component::read(
-        root.join("unet"),
-        Role::Denoiser,
-        "UNet1DModel".into(),
-        limits,
-    )?;
     let c: Config = serde_json::from_value(unet.config.clone()).context("unet/config.json")?;
     let n = c.block_out_channels.len();
     ensure!(

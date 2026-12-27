@@ -196,3 +196,16 @@ clipped FP32 `audio` in [-1, 1], both [1,channels,samples]. Each invocation
 starts fresh. The model generates an unconditional clip at the checkpoint
 length. There is no text encoder. Use original FP32 SafeTensors weights.
 PyTorch pickle files, custom betas and variable-length cropping are unsupported.
+
+## Unconditional pixel diffusion
+
+Use `import_ddim(root, admission, PixelOptions { .. })` for a local
+`DDIMPipeline` with `UNet2DModel` and an unclipped leading epsilon
+`DDIMScheduler`. Supply standard normal FP32 `noise` in [batch,3,size,size].
+Read FP32 `image` in [0,1] with the same shape. The scalar `sample_size`
+must divide evenly across the downsampling stages. Set `max_pixels` for
+the entire batch. The model uses positional time embeddings, convolutional
+resolution changes, optional raster attention and no class labels.
+Sampling is deterministic with eta zero. This workflow needs no tokenizer
+or autoencoder. The importer interprets the unconditional attention field
+as width per head and the SD field as number of heads.
