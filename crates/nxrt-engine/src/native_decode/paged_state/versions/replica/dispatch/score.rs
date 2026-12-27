@@ -24,6 +24,8 @@ pub(super) struct Policy {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ScorePort {
     Lengths,
+    // One exclusive key end per query. Other window bounds stay on Attention.
+    RowEnds,
     Rows(DataType, usize),
     // The graph broadcasts one column. Live lengths and windows remain
     // Attention operands because staging has no per-key storage.
@@ -172,7 +174,13 @@ impl Policy {
                     rule: KvIndexRule::BidirectionalPrefix { .. },
                     masked: false,
                     ..
-                }) if width == 1 => ScorePort::Lengths,
+                }) => {
+                    if width == 1 {
+                        ScorePort::Lengths
+                    } else {
+                        ScorePort::RowEnds
+                    }
+                }
                 Some(KvScoreKind::Indices {
                     rule: KvIndexRule::SameChunk { size },
                     masked: false,

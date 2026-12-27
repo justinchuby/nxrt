@@ -2840,10 +2840,24 @@ complete prompt before computing representations that need it.
 The [32K case](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/chunk.rs)
 gives 32 queries a single 32 KiB padding row and bounds calling-thread
 allocations during the read below the 1 MiB Boolean grid alone. A tensor
-fallback may construct that grid. The compiled replica stages per-query
-rows for grouped reads. For a single trailing query without padding,
-all present keys satisfy the predicate, so the replica binds lengths
-without uploading a mask. Neither path shortens the underlying history.
+fallback may construct that grid. Neither path shortens the history.
+
+For an unpadded group the replica uploads one exclusive end per query
+as INT32 [B,1,U,1]. A single trailing query needs only the ordinary live
+length. A separate Boolean operand may contain holes and still uses rows.
+
+```text
+observed version → max(P, q + 1) → clip and rebase to projected pages → ends
+Range(0, capacity, 1) ──────────────────────────────────────────────── Less
+                                                                       ↓
+live lengths + window ────────────────────────────────────────── Attention
+```
+
+Lengths keep the original query alignment. Two readers can share the
+same end limits while applying different windows. The private graph
+uses standard ONNX operations. Drift indexed Attention can consume
+[the ends directly](../validation/state-kv/README.md#reading-pages-inside-attention).
+Other plans can materialize the comparison.
 
 #### Explicit position history
 
