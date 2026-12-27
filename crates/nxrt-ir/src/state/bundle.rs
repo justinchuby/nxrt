@@ -299,6 +299,44 @@ pub struct BundleAppend {
     pub step: ValueId,
 }
 
+impl NativeStateGraph {
+    /// Every result is a proven direct append. No tensor consumer, other
+    /// effect or unobserved computation can be skipped by a storage-only run.
+    pub fn only_bundle_appends(&self) -> bool {
+        let graph = self.graph();
+        let schema = self.plan().schema();
+        if graph.outputs().is_empty() || self.plan().kv().is_some() {
+            return false;
+        }
+        let mut covered = HashSet::new();
+        let mut inputs = HashSet::new();
+        for &output in graph.outputs() {
+            let Some(append) = schema.bundle_append(output) else {
+                return false;
+            };
+            let root = schema.version(output).expect("proven append").root;
+            // One growing axis across all compatible readers and writers.
+            let field = &schema.bundle_spec(root).expect("proven bundle").fields[0];
+            if field
+                .shape
+                .iter()
+                .enumerate()
+                .any(|(i, dim)| i != append.axis && !dim.is_static())
+            {
+                return false;
+            }
+            inputs.extend([root, append.step]);
+            let replace = graph.value(output).producer().expect("StateReplace");
+            let joined = graph.node(replace).inputs()[1].expect("append field");
+            let concat = graph.value(joined).producer().expect("proven Concat");
+            let old = graph.node(concat).inputs()[0].expect("prior field");
+            let read = graph.value(old).producer().expect("proven StateRead");
+            covered.extend([read, concat, replace]);
+        }
+        covered.len() == graph.nodes().len() && inputs.len() == graph.inputs().len()
+    }
+}
+
 // Admission is structural. A symbol change alone never authorizes growth.
 // A single direct append is enough for a whole batch of new observations.
 fn prove_append(

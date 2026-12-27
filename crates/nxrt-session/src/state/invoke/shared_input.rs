@@ -64,6 +64,9 @@ impl StateMigration<'_> {
         match &self.target.0 {
             Input::Kv(owner, _) => owner.migrate(&self.source, allocator),
             Input::Bundle(binding, _) => {
+                if let Some(field) = self.source.join_segments(allocator)? {
+                    return binding.retain(vec![field], None);
+                }
                 let fields = self
                     .source
                     .dense()

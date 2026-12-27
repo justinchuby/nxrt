@@ -109,6 +109,7 @@ impl InvocationOutputs {
 }
 
 enum Execution {
+    Appends(crate::HostTensorAllocator),
     Replacements {
         plan: Arc<KvPlan>,
         writes: Vec<state::KvReplacement>,
@@ -145,6 +146,7 @@ impl KvOwner {
 impl InvocationSession {
     fn kv_plan(&self) -> Option<&KvPlan> {
         match &self.execution {
+            Execution::Appends(_) => None,
             Execution::Replacements { plan, .. } => Some(plan),
             Execution::Rows { rows, .. } => Some(&rows.plan),
             Execution::Tensor(p) => p.kv_plan.as_deref(),
@@ -161,13 +163,14 @@ impl InvocationSession {
         match &self.execution {
             Execution::Rows { rows, .. } => Some(rows.provider()),
             Execution::Replacements { readers, .. } => readers.as_ref().map(|r| r.rows.provider()),
-            Execution::Tensor(_) => None,
+            Execution::Tensor(_) | Execution::Appends(_) => None,
         }
     }
     /// Whether full-history tensor execution has been prepared.
     /// Ordinary tensor producers before a row kernel do not export history.
     pub fn has_tensor_projection(&self) -> bool {
         match &self.execution {
+            Execution::Appends(_) => false,
             Execution::Rows { wider, .. } => wider.as_ref().is_some_and(Wider::ready),
             Execution::Replacements { readers, .. } => {
                 readers.as_ref().is_some_and(|r| r.wider.ready())
@@ -260,6 +263,7 @@ impl InvocationSession {
             t.bytes()?;
         }
         let mut symbols = HashMap::new();
+        let mut segmented = Vec::new();
         for &(name, value) in states {
             if feeds.named.insert(name, None).is_some() {
                 return Err(rejected(format!(
@@ -271,7 +275,10 @@ impl InvocationSession {
                 .validate(value)
                 .map_err(|e| rejected(format!("input {name:?}: {e}")))?;
             if let Some(spec) = binding.bundle_spec() {
-                bundle::bind_symbols(spec, value.dense().expect("validated bundle"), &mut symbols)?;
+                value.bind_fields(spec, &mut symbols)?;
+                if value.dense().is_none() && !matches!(self.execution, Execution::Appends(_)) {
+                    segmented.push((port.id, value));
+                }
             }
             values.insert(port.id, value);
         }
@@ -319,6 +326,22 @@ impl InvocationSession {
                 missing.name, missing.kind
             )));
         }
+        // Only a tensor consumer needs a contiguous field. Keep this
+        // projection private to the call and leave every retained pin intact.
+        let mut projected;
+        if !segmented.is_empty() {
+            projected = HashMap::with_capacity(segmented.len());
+            for &(_, source) in &segmented {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    projected.entry(source.snapshot_key())
+                {
+                    entry.insert(source.projected_bundle()?);
+                }
+            }
+            for (id, source) in segmented {
+                values.insert(id, &projected[&source.snapshot_key()]);
+            }
+        }
         let tensor = |name: &str| {
             let t = feeds.named.get(name).copied().flatten()?;
             Some(Binding {
@@ -357,6 +380,21 @@ impl InvocationSession {
             state::BoundKvTransitions::default()
         };
         match &mut self.execution {
+            Execution::Appends(allocator) => {
+                let mut result = InvocationOutputs::default();
+                for port in &self.outputs {
+                    let root = port.lineage.expect("proven bundle output").root;
+                    let (axis, name) = port.append.as_ref().expect("proven append");
+                    let step = feeds.named[name.as_str()].expect("public append step");
+                    let retain = selected.is_none_or(|ids| ids.contains(&port.id));
+                    if let Some(value) =
+                        values[&root].append_field(*axis, step, allocator, retain)?
+                    {
+                        result.states.insert(port.name.clone(), value);
+                    }
+                }
+                Ok(result)
+            }
             Execution::Replacements {
                 writes, readers, ..
             } => {
