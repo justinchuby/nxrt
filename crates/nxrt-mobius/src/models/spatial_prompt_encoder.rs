@@ -42,6 +42,16 @@ impl PromptAttention {
         let v = self.value.forward(op, v.clone())?;
         let q = position(op, q)?;
         let k = position(op, k)?;
+        self.attend_projected(op, [q, k, v], heads, mask)
+    }
+
+    pub(super) fn attend_projected(
+        &self,
+        op: &mut OpBuilder<'_>,
+        [q, k, v]: [Value; 3],
+        heads: i64,
+        mask: Option<&Value>,
+    ) -> Result<Value> {
         let y = sdpa(
             op,
             &q,

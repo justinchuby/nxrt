@@ -224,22 +224,14 @@ impl VideoTransformer {
             self.heads,
             d / self.heads,
         )?;
-        let [pt, ph, pw] = self.patch.map(|n| n as i64);
-        let project =
-            |op: &mut OpBuilder<'_>, x: Value, projection: &[Parameter; 2]| -> Result<Value> {
-                let weight = read_parameter(op, &projection[0], F)?;
-                let bias = read_parameter(op, &projection[1], F)?;
-                let y = op.onnx(
-                    "Conv",
-                    &[(&x).into(), (&weight).into(), (&bias).into()],
-                    &[("strides", Attribute::Ints(vec![pt, ph, pw]))],
-                )?;
-                let y = op.reshape_to(&y, &[0, 0, -1])?;
-                op.transpose(&y, &[0, 2, 1])
-            };
-        let mut x = project(op, x, &self.projection)?;
+        let mut x = project(
+            op,
+            x,
+            [&self.projection[0], &self.projection[1]],
+            self.patch,
+        )?;
         let mut control = if let Some((c, z, scales)) = inputs {
-            let mut z = project(op, z, &c.projection)?;
+            let mut z = project(op, z, [&c.projection[0], &c.projection[1]], self.patch)?;
             // Short clips are padded after the biased patch projection.
             let pad = (f - c.frames / self.patch[0]) * h * w;
             if pad > 0 {
@@ -346,11 +338,42 @@ impl VideoTransformer {
         let [shift, scale] = table(op, &self.table, &time, d, false)?;
         let y = affine(op, &x, &shift, &scale, self.epsilon)?;
         let y = self.output.forward(op, y)?;
-        let c = self.output_channels as i64;
-        let y = op.reshape_to(&y, &[0, f as i64, h as i64, w as i64, pt, ph, pw, c])?;
-        let y = op.transpose(&y, &[0, 7, 1, 4, 2, 5, 3, 6])?;
-        let y = op.reshape_to(&y, &[0, c, frames as i64, height as i64, width as i64])?;
+        let y = restore(op, y, self.extent, self.patch, self.output_channels)?;
         g.output("noise_pred", &y)?;
         g.finish()
     }
+}
+
+pub(super) fn project(
+    op: &mut OpBuilder<'_>,
+    x: Value,
+    projection: [&Parameter; 2],
+    patch: [usize; 3],
+) -> Result<Value> {
+    let [pt, ph, pw] = patch.map(|n| n as i64);
+    let weight = read_parameter(op, projection[0], F)?;
+    let bias = read_parameter(op, projection[1], F)?;
+    let y = op.onnx(
+        "Conv",
+        &[(&x).into(), (&weight).into(), (&bias).into()],
+        &[("strides", Attribute::Ints(vec![pt, ph, pw]))],
+    )?;
+    let y = op.reshape_to(&y, &[0, 0, -1])?;
+    op.transpose(&y, &[0, 2, 1])
+}
+pub(super) fn restore(
+    op: &mut OpBuilder<'_>,
+    y: Value,
+    extent: [usize; 3],
+    patch: [usize; 3],
+    channels: usize,
+) -> Result<Value> {
+    let c = channels as i64;
+    let [frames, height, width] = extent;
+    let [pt, ph, pw] = patch.map(|n| n as i64);
+    let [f, h, w] = std::array::from_fn(|i| extent[i] / patch[i]);
+    let y = op.reshape_to(&y, &[0, f as i64, h as i64, w as i64, pt, ph, pw, c])?;
+    let y = op.transpose(&y, &[0, 7, 1, 4, 2, 5, 3, 6])?;
+    let y = op.reshape_to(&y, &[0, c, frames as i64, height as i64, width as i64])?;
+    Ok(y)
 }

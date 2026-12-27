@@ -500,5 +500,18 @@ a binary `encoder_attention_mask` (one keeps a token), and one `timestep`
 per sample. Guidance-embedded models also take one `guidance` value per
 sample. Apply pipeline scaling before the call. The output is one NCHW
 `noise_pred`. This profile accepts optional sinusoidal patch positions,
-non-affine layer norms and unnormalized queries and keys. Both attention
+non-affine layer norms and optional across-head RMS normalization of queries and keys. Both attention
 projections span the model width and may use different head counts.
+
+### Sana video predictions
+
+Use `SanaVideo { batch, text_tokens, extent, patch_timesteps }.import(...)`
+for `SanaVideoTransformer3DModel`. Set `extent` to the latent frame count,
+height and width. The sample and prediction use NCTHW. All three axes must
+align to the patch strides, with equal spatial strides. Supply captions and
+a keep mask as for Sana images. Set `patch_timesteps` to false for one
+timestep per clip, or true for a matrix of shape `[batch, patch_count]` in
+time, row, column order. For image conditioning, set the reference patch
+times to zero and provide the conditioned latents in the sample. Optional
+guidance uses the same shape as time. This component predicts a single
+step with external conditioning and does not encode or decode video.
