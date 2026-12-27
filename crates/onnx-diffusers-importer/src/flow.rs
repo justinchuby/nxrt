@@ -378,7 +378,7 @@ impl<C: SourceProfile> Bindings<'_, C> {
             dtype: self.dtype,
         })
     }
-    fn flow_stream(
+    pub(crate) fn flow_stream(
         &self,
         stem: &str,
         text: bool,

@@ -104,6 +104,17 @@ impl<const N: usize> JointGrid<N> {
         sequence: usize,
         coords: impl Fn(usize) -> [i64; 4],
     ) -> Result<JointAttention> {
+        self.continuous_attention(op, dtype, base, sequence, |i| coords(i).map(|x| x as f64))
+    }
+
+    pub(super) fn continuous_attention(
+        self,
+        op: &mut OpBuilder<'_>,
+        dtype: DataType,
+        base: f64,
+        sequence: usize,
+        coords: impl Fn(usize) -> [f64; 4],
+    ) -> Result<JointAttention> {
         if !base.is_finite() || base <= 1. {
             return Err(invalid("invalid rotary base"));
         }
@@ -136,7 +147,7 @@ impl<const N: usize> JointGrid<N> {
         for token in 0..sequence {
             for (axis, dim) in coords(token).into_iter().zip(axes) {
                 for index in (0..dim).step_by(2) {
-                    let angle = (axis as f64) * base.powf(-(index as f64) / dim as f64);
+                    let angle = axis * base.powf(-(index as f64) / dim as f64);
                     let (s, c) = angle.sin_cos();
                     cos.extend((c as f32).to_le_bytes());
                     sin.extend((s as f32).to_le_bytes());
@@ -158,6 +169,7 @@ pub enum HeadNorm {
     Across(Box<[crate::nn::LayerNorm; 2]>),
     Rms([RmsNorm; 2]),
     Layer(crate::nn::LayerNorm),
+    PerHead(Box<[crate::nn::LayerNorm; 2]>),
 }
 pub struct AttentionStream {
     pub query: Linear,
@@ -167,6 +179,14 @@ pub struct AttentionStream {
 }
 
 impl JointAttention {
+    pub(super) fn without_positions(heads: usize, width: usize) -> Self {
+        Self {
+            phases: None,
+            mask: None,
+            heads,
+            width: width as i64,
+        }
+    }
     fn project(
         &self,
         op: &mut OpBuilder<'_>,
@@ -220,6 +240,7 @@ impl JointAttention {
         let y = op.reshape_to(&y, &[0, 0, -1, self.width])?;
         let y = match (norms, index) {
             (Some(HeadNorm::Rms(norm)), Some(i)) => norm[i].forward(op, y)?,
+            (Some(HeadNorm::PerHead(pair)), Some(i)) => pair[i].forward(op, y)?,
             (Some(HeadNorm::Layer(norm)), Some(_)) => norm.forward(op, y)?,
             _ => y,
         };

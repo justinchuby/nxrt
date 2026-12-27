@@ -1,6 +1,8 @@
 //! Fixed-grid patch transformers with external labels or caption states.
 use super::*;
+mod joint;
 mod ltx;
+pub use joint::{JointClip, JointVideoModel};
 mod sana;
 mod world;
 use crate::spatial::{Bindings, SourceProfile};
