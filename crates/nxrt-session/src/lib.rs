@@ -1692,7 +1692,10 @@ impl SessionBuilder {
                 None
             };
 
-        let placement_plan = if let Some(control) = self.placement_control.take() {
+        // Do not store transient residency pins on the public plan. Keep
+        // them through provider preparation, including every early error.
+        let (placement_plan, _placement_pins) = if let Some(control) = self.placement_control.take()
+        {
             let candidates = placement_candidates(&providers);
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
             if let Some(guard) = &shared_weight_guard {
@@ -1709,14 +1712,15 @@ impl SessionBuilder {
                 compare_unpinned_covers,
                 preparation,
             };
-            Some(planner.plan_for_session(
+            let (plan, pins) = planner.plan_for_build(
                 &graph,
                 Some(weights.as_ref()),
                 &self.load_limits,
                 can_plan_controlled_regions.then_some(region_planning),
-            )?)
+            )?;
+            (Some(plan), pins)
         } else {
-            None
+            (None, Default::default())
         };
 
         let mut pending_manifest_profile: Option<(PathBuf, String, EpContextProfileEntry)> = None;

@@ -712,6 +712,8 @@ pub struct PlacementPlanner {
     control: PlacementControl,
 }
 
+type PlacementPins = HashMap<EpId, nxrt_ep_api::SharedWeightResidency>;
+
 pub(crate) struct SessionRegionPlanning<'a> {
     pub(crate) model_path: Option<&'a std::path::Path>,
     pub(crate) preparation: crate::PreparationOptions,
@@ -1190,22 +1192,14 @@ impl PlacementPlanner {
     // Use the same per-initializer ceiling when scoring individual
     // nodes, admitting a whole device footprint and reporting partitions.
     fn shared_credit<'a>(
-        &self,
-        cand: &EpCandidate,
+        held: &PlacementPins,
+        ep: EpId,
         weights: &HashMap<ValueId, (WeightId, u64)>,
         values: impl IntoIterator<Item = &'a ValueId>,
     ) -> u64 {
-        let Some(group) = &self.shared_weight_group else {
-            return 0;
-        };
-        let candidates = values
-            .into_iter()
-            .filter_map(|v| weights.get(v).copied())
-            .collect::<Vec<_>>();
-        if candidates.is_empty() {
-            return 0;
-        }
-        group.resident_weight_credit(&cand.provider.shared_weight_namespace(), &candidates)
+        held.get(&ep).map_or(0, |resident| {
+            resident.credit(values.into_iter().filter_map(|v| weights.get(v).copied()))
+        })
     }
 
     /// Supply a calibrated [`PlacementCostModel`] (device-wide default rates +
@@ -2631,6 +2625,19 @@ impl PlacementPlanner {
         limits: &OnnxLoadLimits,
         region_planning: Option<SessionRegionPlanning<'_>>,
     ) -> Result<PlacementPlan> {
+        self.plan_for_build(graph, weights, limits, region_planning)
+            .map(|(plan, _)| plan)
+    }
+
+    // A report describes an estimate. A session build must additionally
+    // hold every credited artifact until provider preparation has finished.
+    pub(crate) fn plan_for_build(
+        &self,
+        graph: &Graph,
+        weights: Option<&WeightStore>,
+        limits: &OnnxLoadLimits,
+        region_planning: Option<SessionRegionPlanning<'_>>,
+    ) -> Result<(PlacementPlan, PlacementPins)> {
         if self.candidates.is_empty() {
             return Err(SessionError::Internal(
                 "PlacementPlanner requires at least one EpCandidate; supply one or more execution providers".into(),
@@ -3057,14 +3064,35 @@ impl PlacementPlanner {
             }
         }
 
+        let mut held = PlacementPins::new();
+        if let Some(group) = &self.shared_weight_group
+            && !shared_weights.is_empty()
+        {
+            let ids = shared_weights.values().map(|&(id, _)| id).collect();
+            for candidate in &self.candidates {
+                if !hard.allows_provider(candidate.ep) {
+                    continue;
+                }
+                let namespace = candidate.provider.shared_weight_namespace();
+                held.insert(
+                    candidate.ep,
+                    group.reserve_resident_weights(&namespace, &ids),
+                );
+            }
+        }
+
         // Helper: incremental weight bytes of `nid` on `cand`, crediting any
         // weights already resident in `SharedWeightGroup` for `cand`'s namespace.
         let node_incremental_bytes =
             |cand: &EpCandidate, analysis: &NodeWorkloadAnalysis| -> (u64, u64) {
                 let raw = analysis.structure.weight_bytes;
-                let saved = self
-                    .shared_credit(cand, &shared_weights, &analysis.initializer_values)
-                    .min(raw);
+                let saved = Self::shared_credit(
+                    &held,
+                    cand.ep,
+                    &shared_weights,
+                    &analysis.initializer_values,
+                )
+                .min(raw);
                 (
                     (raw - saved).saturating_add(analysis.structure.activation_bytes),
                     saved,
@@ -3587,7 +3615,6 @@ impl PlacementPlanner {
                                     decisions: &HashMap<NodeId, NodeDecision>,
                                     trial_add: Option<NodeId>|
          -> (u64, u64, u64) {
-            let cand = self.candidates.iter().find(|c| c.ep == ep).unwrap();
             let mut footprint = ModeledFootprint::default();
             for (&nid, dec) in decisions {
                 if dec.ep == ep {
@@ -3599,7 +3626,8 @@ impl PlacementPlanner {
             {
                 footprint.include(&analyses[&extra_nid], &init_byte_sizes);
             }
-            let shared_saved = self.shared_credit(cand, &shared_weights, &footprint.initializers);
+            let shared_saved =
+                Self::shared_credit(&held, ep, &shared_weights, &footprint.initializers);
             (
                 footprint.total_bytes(shared_saved),
                 footprint.weight_bytes.saturating_sub(shared_saved),
@@ -3831,7 +3859,8 @@ impl PlacementPlanner {
                 .iter()
                 .map(|v| init_byte_sizes.get(v).copied().unwrap_or(0))
                 .sum();
-            let part_shared_saved = self.shared_credit(cand, &shared_weights, &part_inits);
+            let part_shared_saved =
+                Self::shared_credit(&held, cand.ep, &shared_weights, &part_inits);
 
             let estimated_compute_cost = if let Some(cost) = &lowered_cost {
                 cost.regions[p_idx]
@@ -3969,17 +3998,26 @@ impl PlacementPlanner {
         has_lower_bound |= public_device_copies
             .iter()
             .any(|copy| copy.cost.is_some_and(|cost| cost.is_lower_bound));
-        Ok(PlacementPlan {
-            heterogeneous,
-            partitions: partition_records,
-            ep_summaries,
-            public_device_copies,
-            total_estimated_time,
-            has_lower_bound_estimates: has_lower_bound,
-            selected_by_region_cost: cover_selection.by_cost,
-            phase,
-            kv_placement: kv_pref,
-        })
+        // Release candidates absent from the chosen plan before compilation.
+        held.retain(|ep, _| {
+            partition_records
+                .iter()
+                .any(|p| p.ep == *ep && p.shared_weight_bytes_saved > 0)
+        });
+        Ok((
+            PlacementPlan {
+                heterogeneous,
+                partitions: partition_records,
+                ep_summaries,
+                public_device_copies,
+                total_estimated_time,
+                has_lower_bound_estimates: has_lower_bound,
+                selected_by_region_cost: cover_selection.by_cost,
+                phase,
+                kv_placement: kv_pref,
+            },
+            held,
+        ))
     }
 
     fn evaluate_node_costs(
@@ -4847,6 +4885,13 @@ mod tests {
             64 * 64 * 2
         );
         assert_eq!(plan.ep_summaries[0].spilled_partition_count, 0);
+        drop(guard);
+        assert_eq!(
+            group.stats().ep_weight_artifacts,
+            0,
+            "a report must not keep the pack alive"
+        );
+        drop(plan);
     }
 
     #[test]
