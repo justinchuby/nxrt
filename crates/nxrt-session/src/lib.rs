@@ -828,6 +828,18 @@ impl ExecutionProviderOrder {
     }
 }
 
+/// An ONNX wrapper authorized by the host for one concrete tensor stage.
+/// Authenticate any plugin compatibility claim together with the bytes.
+pub struct EmbeddedEpContext {
+    pub wrapper: Vec<u8>,
+    pub compatibility: Option<String>,
+}
+
+type ContextResolution =
+    std::result::Result<Option<EmbeddedEpContext>, Box<dyn std::error::Error + Send + Sync>>;
+type ResolveContext =
+    dyn Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> ContextResolution + Send + Sync;
+
 /// Reusable execution choices for sibling graphs and their tensor stages.
 /// A provider order alone selects independent sessions. Opting into a weight
 /// group shares immutable resources only, never a mutable state binding.
@@ -835,6 +847,7 @@ impl ExecutionProviderOrder {
 pub struct SessionResources {
     providers: ExecutionProviderOrder,
     weights: Option<SharedWeightGroup>,
+    resolve_context: Option<std::sync::Arc<ResolveContext>>,
 }
 
 impl From<ExecutionProviderOrder> for SessionResources {
@@ -842,6 +855,7 @@ impl From<ExecutionProviderOrder> for SessionResources {
         Self {
             providers,
             weights: None,
+            resolve_context: None,
         }
     }
 }
@@ -854,9 +868,29 @@ impl SessionResources {
         self
     }
 
+    /// Resolve a trusted artifact once per tensor stage preparation. Includes
+    /// lazy projections and sibling components. Native row dispatch never
+    /// needs to lower a graph just to attempt a lookup.
+    ///
+    /// Match the exact graph and weights plus the host's semantics, target
+    /// and execution options. Return None to plan normally. Approval, read
+    /// and restore errors must propagate. No mutable state travels with a hit.
+    #[must_use]
+    pub fn ep_context_resolver(
+        mut self,
+        resolve: impl Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> ContextResolution
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.resolve_context = Some(std::sync::Arc::new(resolve));
+        self
+    }
+
     /// Start a fresh builder. Only building a session attaches it to the group.
     pub fn builder(&self) -> SessionBuilder {
-        let builder = InferenceSession::builder().execution_providers(self.providers.clone());
+        let mut builder = InferenceSession::builder().execution_providers(self.providers.clone());
+        builder.resolve_context = self.resolve_context.clone();
         match &self.weights {
             Some(group) => builder.weight_sharing_group(group),
             None => builder,
@@ -993,6 +1027,7 @@ pub struct SessionBuilder {
     warmup_shapes: Vec<WarmupShape>,
     decode_precision: DecodePrecision,
     ep_context_cache_dir: Option<PathBuf>,
+    resolve_context: Option<std::sync::Arc<ResolveContext>>,
     weight_sharing_group: Option<SharedWeightGroup>,
     weight_sharing_profile_name: Option<String>,
     placement_control: Option<PlacementControl>,
@@ -1579,14 +1614,12 @@ impl SessionBuilder {
         Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
     )> {
         let ep_context_config = Self::parse_options(&self.options)?;
-        if matches!(context, ContextBuild::Embedded { .. })
-            && (self.compiled_host_placement.is_some()
-                || ep_context_config.enable
-                || self.ep_context_cache_dir.is_some())
-        {
+        if self.resolve_context.is_some() && !matches!(context, ContextBuild::Source) {
             return Err(nxrt_loader::LoaderError::EpContext(
-                "embedded restore requires a single source, disable compiled Host covers, context export and disk caching".into()
-            ).into());
+                "two context sources configured, choose either a resolver or an explicit wrapper"
+                    .into(),
+            )
+            .into());
         }
         if self.compiled_host_placement.is_some() {
             let unsupported = [
@@ -1654,13 +1687,6 @@ impl SessionBuilder {
         } else {
             PreparationOptions::Provider
         };
-        let can_plan_controlled_regions = allows_compiled_placement
-            && self.cpu_fallback_provider.is_none()
-            && self.execution_resources.is_none()
-            && self.varying_boundary_extents.is_empty()
-            && self.ep_context_cache_dir.is_none()
-            && !matches!(context, ContextBuild::Embedded { .. });
-
         let target_is_gpu = match &self.execution_policy {
             ExecutionPolicy::Auto(device) => device_preference_is_gpu(device),
             ExecutionPolicy::Explicit(order) => !order.primary.device_type().is_host_accessible(),
@@ -1724,6 +1750,37 @@ impl SessionBuilder {
                 );
             }
         }
+
+        // Select only after the effective tensor signature is known. The
+        // inner wrapper builder never inherits the resolver. A miss leaves
+        // the original placement and disk-cache choices intact.
+        let selected = match self.resolve_context.take() {
+            Some(resolve) => resolve(&graph, &weights).map_err(SessionError::ExecutionPolicy)?,
+            None => None,
+        };
+        let context = match &selected {
+            Some(artifact) => ContextBuild::Embedded {
+                wrapper: &artifact.wrapper,
+                compatibility: artifact.compatibility.as_deref(),
+            },
+            None => context,
+        };
+        if matches!(context, ContextBuild::Embedded { .. })
+            && (!parameter_inputs.is_empty()
+                || self.compiled_host_placement.is_some()
+                || ep_context_config.enable
+                || self.ep_context_cache_dir.is_some())
+        {
+            return Err(nxrt_loader::LoaderError::EpContext(
+                "embedded restore requires a single source, disable parameter overlays, compiled Host covers, context export and disk caching".into()
+            ).into());
+        }
+        let can_plan_controlled_regions = allows_compiled_placement
+            && self.cpu_fallback_provider.is_none()
+            && self.execution_resources.is_none()
+            && self.varying_boundary_extents.is_empty()
+            && self.ep_context_cache_dir.is_none()
+            && !matches!(context, ContextBuild::Embedded { .. });
 
         if let Some(admit_resources) = self.compiled_host_placement.take() {
             let mut session = self.build_compiled_host_cover(

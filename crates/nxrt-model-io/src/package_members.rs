@@ -27,25 +27,22 @@ pub fn open_package_graph(
     limits: &OnnxLoadLimits,
     admission: Option<Arc<dyn ExternalMappingAdmission>>,
 ) -> Result<(Graph, Arc<WeightStore>)> {
-    with_package_graph(
-        path,
-        component,
-        request,
-        limits,
-        admission,
-        |graph, weights, _| Ok((graph, weights)),
-    )
+    let (graph, weights, _) =
+        open_package_graph_with_artifacts(path, component, request, limits, admission)?;
+    Ok((graph, weights))
 }
 
 /// Optional prepared artifacts from the exact variant that supplied a graph.
-pub struct GraphArtifacts<'a>(Source<'a>);
+/// Retains the admitted index and, for ZIPs, the same open archive. The host
+/// can defer member access until a particular tensor stage needs preparation.
+pub struct GraphArtifacts(Source);
 
-enum Source<'a> {
-    Directory(&'a SelectedVariantIndex<'a>),
-    Archive(&'a ArchiveGraphIndex, &'a Members),
+enum Source {
+    Directory(Box<SelectedVariantIndex>),
+    Archive(Box<ArchiveGraphIndex>, Arc<Members>),
 }
 
-impl GraphArtifacts<'_> {
+impl GraphArtifacts {
     /// Derive the target independently from the graph, weights and live
     /// configuration. The host must authorize the exact bytes for this target.
     pub fn load_prepared(
@@ -54,7 +51,7 @@ impl GraphArtifacts<'_> {
         byte_limit: u64,
         approve: impl FnOnce(&PreparedTarget, &[u8]) -> bool,
     ) -> Result<PreparedSelection> {
-        match self.0 {
+        match &self.0 {
             Source::Directory(index) => index.load_prepared(target, byte_limit, approve),
             Source::Archive(index, source) => index.load_prepared(
                 target,
@@ -72,17 +69,16 @@ impl GraphArtifacts<'_> {
     }
 }
 
-/// Bind the selected source first. The callback can inspect the graph and
-/// weights before opting into any prepared artifact. No archive lock spans
-/// the callback or host approval. Keep mapped sources immutable.
-pub fn with_package_graph<T>(
+/// Bind the selected source and keep its artifact index for later use.
+/// No archive lock spans host approval. Keep the selected files immutable
+/// until all consumers, including lazy stage builders, have finished.
+pub fn open_package_graph_with_artifacts(
     path: &Path,
     component: Option<&str>,
     request: &SelectionRequest,
     limits: &OnnxLoadLimits,
     admission: Option<Arc<dyn ExternalMappingAdmission>>,
-    bind: impl FnOnce(Graph, Arc<WeightStore>, GraphArtifacts<'_>) -> Result<T>,
-) -> Result<T> {
+) -> Result<(Graph, Arc<WeightStore>, GraphArtifacts)> {
     let root = path.canonicalize()?;
     let limit = limits.text_bytes.get() as u64;
     let invalid = |e: onnx_model_package::PackageError| {
@@ -104,7 +100,11 @@ pub fn with_package_graph<T>(
             PackageRoot::Directory(root.into()),
             &selected.model_path().map_err(invalid)?,
         )?;
-        bind(graph, weights, GraphArtifacts(Source::Directory(&selected)))
+        Ok((
+            graph,
+            weights,
+            GraphArtifacts(Source::Directory(Box::new(selected))),
+        ))
     } else if root.is_file() {
         let members = Arc::new(Members::open(File::open(&root)?)?);
         let selected = members
@@ -120,11 +120,11 @@ pub fn with_package_graph<T>(
             },
             &model,
         )?;
-        bind(
+        Ok((
             graph,
             weights,
-            GraphArtifacts(Source::Archive(&selected, &members)),
-        )
+            GraphArtifacts(Source::Archive(Box::new(selected), members)),
+        ))
     } else {
         Err(ModelIoError::InvalidArgument(format!(
             "expected a package directory or regular archive file at {}",

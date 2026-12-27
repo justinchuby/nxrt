@@ -141,8 +141,10 @@ fn old_version_read_and_read_only_export_preserve_source() -> anyhow::Result<()>
         assert!(plan.bind_with_states(feeds, |_| Some(h)).is_err());
     }
     plan.bind_with_states(feeds, |_| Some(history)).unwrap();
+    let reserved = g.intern_symbol("kv_dim_0");
     let projected = lower_kv(g.clone(), &[binding]).unwrap();
     let input = projected.ports[&past];
+    assert_ne!(projected.graph.value(input[0]).shape()[2], reserved.into());
     assert_eq!(projected.graph.node(reader).inputs()[1], Some(input[0]));
     assert_eq!(
         projected.graph.value(input[0]).tensor_shape().unwrap()[3].as_static(),
@@ -151,6 +153,12 @@ fn old_version_read_and_read_only_export_preserve_source() -> anyhow::Result<()>
     let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&projected.graph))?;
     let portable = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
     assert_eq!(portable.inputs().len(), 6);
+    let length = |id| portable.value(id).shape()[2];
+    let past_length = length(portable.inputs()[0]);
+    let next_length = length(portable.outputs()[2]);
+    assert_eq!(past_length, length(portable.inputs()[1]));
+    assert_eq!(next_length, length(portable.outputs()[3]));
+    assert_ne!(past_length, next_length);
     assert!(portable.opset_import(DOMAIN).is_none());
     assert!(
         portable
@@ -214,13 +222,43 @@ fn incompatible_sibling_appends_fail_before_binding() -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(super) fn write_package(
+    original: &[u8],
+    prepared: &[u8],
+    target: &onnx_model_package::PreparedTarget,
+) -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
+    use onnx_model_package::archive::PackageWriter;
+    use std::fs;
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schema_version":"1.0", "components":{"model":{"component_name":"model","variants":{
+            "cpu":{"variant_directory":"v","executor_info":{"nxrt":{
+                "model_file":"source.onnx",
+                "prepared_v1":[{"target":target,"file":"tensor.onnx"}]
+            }}}
+        }}}
+    }))?;
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("state.nxrtpackage");
+    let mut writer = PackageWriter::new(fs::File::create(&archive)?);
+    for (member, bytes) in [
+        ("manifest.json", manifest.as_slice()),
+        ("v/source.onnx", original),
+        ("v/tensor.onnx", prepared),
+    ] {
+        fs::create_dir_all(dir.path().join(member).parent().unwrap())?;
+        fs::write(dir.path().join(member), bytes)?;
+        writer = writer.add_file(member, bytes.len() as u64, bytes)?;
+    }
+    drop(writer.finish()?);
+    Ok((dir, archive))
+}
+
 #[test]
 fn prepared_kv_and_runtime_lowering_share_history_from_one_archive() -> anyhow::Result<()> {
     use nxrt_ir::state::{lower_kv, uses_state_domain};
     use nxrt_loader::{Model, encode_model, load_model_ir_bytes};
-    use onnx_model_package::{
-        PreparedSelection, PreparedTarget, SelectionRequest, archive::PackageWriter,
-    };
+    use onnx_model_package::{PreparedSelection, PreparedTarget, SelectionRequest};
+    #[cfg(unix)]
     use std::fs;
 
     let (source, binding) = reload()?;
@@ -240,64 +278,34 @@ fn prepared_kv_and_runtime_lowering_share_history_from_one_archive() -> anyhow::
         capacity: binding.capacity.to_string(),
         options: "default".into(),
     };
-    let manifest = serde_json::to_vec(&serde_json::json!({
-        "schema_version":"1.0", "components":{"model":{"component_name":"model","variants":{
-            "cpu":{"variant_directory":"v","executor_info":{"nxrt":{
-                "model_file":"source.onnx",
-                "prepared_v1":[{"target":target,"file":"tensor.onnx"}]
-            }}}
-        }}}
-    }))?;
-    let dir = tempfile::tempdir()?;
-    let archive = dir.path().join("state.nxrtpackage");
-    let mut writer = PackageWriter::new(fs::File::create(&archive)?);
-    for (member, bytes) in [
-        ("manifest.json", &manifest),
-        ("v/source.onnx", &original),
-        ("v/tensor.onnx", &prepared),
-    ] {
-        fs::create_dir_all(dir.path().join(member).parent().unwrap())?;
-        fs::write(dir.path().join(member), bytes)?;
-        writer = writer.add_file(member, bytes.len() as u64, bytes.as_slice())?;
-    }
-    drop(writer.finish()?);
+    let (dir, archive) = write_package(&original, &prepared, &target)?;
     let limits = nxrt_loader::OnnxLoadLimits::default();
     let request = SelectionRequest::named("cpu");
     for path in [dir.path(), archive.as_path()] {
         let empty = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2])?;
         let mut history = [empty.clone(), empty];
         for (step, capacity) in [16, 32].into_iter().enumerate() {
-            let (graph, weights, selection) = nxrt_model_io::with_package_graph(
-                path,
-                None,
-                &request,
-                &limits,
-                None,
-                |graph, weights, artifacts| {
-                    assert!(uses_state_domain(&graph));
-                    assert!(graph.initializers().is_empty());
-                    assert_eq!(encode_model(&Model::new(&graph)).unwrap(), original);
-                    let profile = PreparedTarget {
-                        capacity: capacity.to_string(),
-                        ..target.clone()
-                    };
-                    // Keep the opened archive but replace its pathname before reading the plan.
-                    #[cfg(unix)]
-                    if path == archive && step == 0 {
-                        fs::rename(path, dir.path().join("pinned"))?;
-                        fs::write(path, b"replacement")?;
-                    }
-                    let selected = artifacts.load_prepared(
-                        &profile,
-                        prepared.len() as u64,
-                        |candidate, bytes| {
-                            assert_eq!(step, 0);
-                            candidate == &target && bytes == prepared
-                        },
-                    )?;
-                    Ok((graph, weights, selected))
-                },
+            let (graph, weights, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
+                path, None, &request, &limits, None,
             )?;
+            assert!(uses_state_domain(&graph));
+            assert!(graph.initializers().is_empty());
+            assert_eq!(encode_model(&Model::new(&graph)).unwrap(), original);
+            let profile = PreparedTarget {
+                capacity: capacity.to_string(),
+                ..target.clone()
+            };
+            // Keep the opened archive but replace its pathname before reading the plan.
+            #[cfg(unix)]
+            if path == archive && step == 0 {
+                fs::rename(path, dir.path().join("pinned"))?;
+                fs::write(path, b"replacement")?;
+            }
+            let selection =
+                artifacts.load_prepared(&profile, prepared.len() as u64, |candidate, bytes| {
+                    assert_eq!(step, 0);
+                    candidate == &target && bytes == prepared
+                })?;
             #[cfg(unix)]
             if path == archive && step == 0 {
                 fs::rename(dir.path().join("pinned"), path)?;

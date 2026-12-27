@@ -208,7 +208,7 @@ impl ModelDirectory {
         Self::from_selected_index(&index)
     }
 
-    fn from_selected_index(index: &onnx_model_package::SelectedVariantIndex<'_>) -> Result<Self> {
+    fn from_selected_index(index: &onnx_model_package::SelectedVariantIndex) -> Result<Self> {
         let selected = index
             .resolve()
             .map_err(|error| ModelIoError::InvalidArgument(error.to_string()))?;
@@ -278,7 +278,7 @@ fn resolve_declared_tokenizer(
 }
 
 fn selected_native_metadata(
-    index: &onnx_model_package::SelectedVariantIndex<'_>,
+    index: &onnx_model_package::SelectedVariantIndex,
 ) -> Result<Option<PathBuf>> {
     if let Some(path) = index
         .inference_metadata_path()

@@ -729,24 +729,18 @@ this path. Keep the directory or ZIP immutable while mapped views are live.
 ZIP weights must use STORE and pass CRC verification before mapping.
 
 For optional [prepared artifacts](../architecture/MOBIUS_MODELING.md),
-use the same arguments and a callback. Build the target from trusted
+retain the index alongside the source graph. Build the target from trusted
 configuration and the bound graph. Approve the exact bytes for that
 target before passing them to the relevant provider.
 
 ```rust,ignore
-let (graph, weights, selection) = nxrt_model_io::with_package_graph(
+let (graph, weights, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
     path, None, &request, &limits, admission,
-    |graph, weights, artifacts| {
-        let target = host.target_for(&graph, &weights)?;
-        let selection = artifacts.load_prepared(&target, max_bytes,
-            |profile, bytes| host.approves(profile, bytes))?;
-        Ok((graph, weights, selection))
-    },
 )?;
 ```
 
-The callback runs after source loading. The ZIP reader uses the same open
-archive for the selected graph, external weights and matched member. It
+Keep directory contents immutable while the index is live. ZIPs use the same open
+archive for the selected graph, external weights and matched member. The reader
 checks size and CRC before releasing the read lock and calling the host.
 The variant may use a relative member or a shared asset. A missing index
 or incompatible target leaves runtime planning available without reading
@@ -760,6 +754,9 @@ together with the bytes. A matching interface alone cannot prove equivalence.
 
 ```rust,ignore
 use onnx_model_package::PreparedSelection;
+let target = host.target_for(&graph, &weights)?;
+let selection = artifacts.load_prepared(&target, max_bytes,
+    |profile, bytes| host.approves(profile, bytes))?;
 let builder = InferenceSession::builder()
     .model_graph(graph, weights)
     .execution_provider(provider)
@@ -777,6 +774,32 @@ Omit it for a native EP that validates its own binary. The session rejects
 external tensor data, external context blobs and incompatible ports. Keep
 disk caching, context export and compiled Host covers disabled for this call.
 Surface errors on the selected artifact to the host.
+
+An opaque invocation can prepare several tensor stages, sometimes only
+when a later call has a width the native provider declines. Defer artifact
+selection to each actual stage. Bind the host policy to the original
+program, live provider options and state capacity before constructing the
+resources. Decline unrelated stages. Lazy preparation can outlive the
+original loading call.
+
+```rust,ignore
+let resources = SessionResources::from(providers).ep_context_resolver(move |stage, weights| {
+    let target = host.target_for(stage, weights)?;
+    let selected = artifacts.load_prepared(&target, max_bytes,
+        |profile, bytes| host.approves(profile, bytes))?;
+    Ok(match selected {
+        PreparedSelection::Absent | PreparedSelection::Incompatible => None,
+        PreparedSelection::Admitted(wrapper) => Some(EmbeddedEpContext {
+            wrapper, compatibility: host.plugin_claim(&target),
+        }),
+    })
+});
+let session = InvocationSession::new(graph, weights, resources, &owners)?;
+```
+
+A resolver and a direct wrapper are mutually exclusive. A miss keeps
+runtime planning available. Neither a cache hit nor an approval failure
+changes the source graph's state effects.
 
 The following higher-level session builder integration remains a proposal.
 

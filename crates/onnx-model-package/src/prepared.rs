@@ -122,7 +122,7 @@ impl ExecutorInfo {
     }
 }
 
-impl SelectedVariantIndex<'_> {
+impl SelectedVariantIndex {
     /// Resolve at most one exact candidate under the package path policy.
     /// The embedding host must approve the bytes *for this target* using its
     /// independent trust policy. A match alone conveys no trust. Selected file
