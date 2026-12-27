@@ -874,6 +874,80 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
         let want = (expected[0].to_vec_f32()[i] - bias[i]) * scale[i];
         assert!((got - want).abs() < 4e-6, "{got} vs {want}");
     }
+
+    let clipped = tempfile::tempdir().unwrap();
+    config["standardize"] = json!(false);
+    config["use_clipped_linears"] = json!(true);
+    for role in [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "mlp.gate_proj",
+        "mlp.up_proj",
+        "mlp.down_proj",
+    ] {
+        let bounds = if role == "self_attn.o_proj" {
+            [0.25, 0.25, -0.2, 0.2]
+        } else {
+            [
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+            ]
+        };
+        for (name, value) in ["input_min", "input_max", "output_min", "output_max"]
+            .into_iter()
+            .zip(bounds)
+        {
+            weights.insert(
+                format!("layers.0.{role}.{name}"),
+                SourceTensor {
+                    shape: vec![],
+                    values: vec![value],
+                },
+            );
+        }
+    }
+    write_mapped_checkpoint(
+        clipped.path(),
+        &weights,
+        &config,
+        |key| Some(format!("encoder.{key}")),
+        &[
+            ("patch_embedder.input_proj.weight", &[4, 3], &projection),
+            (
+                "patch_embedder.position_embedding_table",
+                &[2, 4, 4],
+                &position_table,
+            ),
+        ],
+    );
+    let model = import_gemma4_vision_checkpoint(clipped.path(), Arc::new(Admission), options)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    for name in ["input_min", "input_max", "output_min", "output_max"] {
+        let binding = model
+            .weights
+            .named_initializer(&format!("encoder.layers.0.self_attn.o_proj.{name}"))
+            .unwrap();
+        assert!(
+            model
+                .weights
+                .external_mmap_provenance(binding.weight())
+                .is_some()
+        );
+    }
+    let clipped = run(model.graph, model.weights, "pixel_values", &pixels);
+    let patches = patches[0].to_vec_f32();
+    for (i, actual) in clipped[0].to_vec_f32().into_iter().enumerate() {
+        let residual = norm([0.2; 4])[i];
+        let expected = (0..3)
+            .map(|row| patches[row * 4 + i] + residual)
+            .sum::<f32>()
+            * 0.5;
+        assert!((actual - expected).abs() < 4e-6, "{actual} vs {expected}");
+    }
 }
 
 #[test]

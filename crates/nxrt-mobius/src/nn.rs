@@ -241,7 +241,8 @@ impl Linear {
         Ok(self)
     }
     /// Apply scalar bounds before and after a projection in compute dtype.
-    pub(crate) fn with_bounds(mut self, bounds: [Parameter; 4]) -> Self {
+    /// Bounds are input minimum/maximum followed by output minimum/maximum.
+    pub fn with_bounds(mut self, bounds: [Parameter; 4]) -> Self {
         self.bounds = Some(Box::new(bounds));
         self
     }
@@ -252,9 +253,16 @@ impl Linear {
         low: &Parameter,
         high: &Parameter,
     ) -> Result<Value> {
-        let mut scalar = |p| {
+        let mut scalar = |p: &Parameter| {
             let v = read_parameter(op, p, self.dtype)?;
-            op.onnx("Squeeze", &[(&v).into(), Input::Ints(&[0])], &[])
+            match p.binding().logical_shape.as_slice() {
+                [] => Ok(v),
+                [1] => op.onnx("Squeeze", &[(&v).into(), Input::Ints(&[0])], &[]),
+                shape => Err(invalid(format!(
+                    "linear bound {:?} has shape {shape:?}; supply a scalar or singleton bound",
+                    p.binding().name
+                ))),
+            }
         };
         let lo = scalar(low)?;
         let hi = scalar(high)?;
