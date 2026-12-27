@@ -6,9 +6,15 @@ use crate::{
 use nxrt_ir::{Attribute, DataType, Graph};
 use std::num::NonZeroUsize;
 
+pub enum PositionPooling {
+    Average(NonZeroUsize),
+    /// Bypass coordinate pooling and select only the zeroed padding rows.
+    KeepZeroedPadding,
+}
+
 pub struct PositionPool {
     pub hidden: NonZeroUsize,
-    pub kernel: NonZeroUsize,
+    pub pooling: PositionPooling,
     pub dtype: DataType,
 }
 
@@ -58,18 +64,6 @@ impl PositionPool {
         }
         let hidden = i64::try_from(self.hidden.get())
             .map_err(|_| MobiusError::InvalidArgument("spatial pool width exceeds Int64".into()))?;
-        let area = self
-            .kernel
-            .get()
-            .checked_pow(2)
-            .and_then(|n| i64::try_from(n).ok())
-            .filter(|&n| n > 1)
-            .ok_or_else(|| {
-                MobiusError::InvalidArgument(
-                    "spatial pool requires a kernel of at least two with area fitting Int64".into(),
-                )
-            })?;
-        let kernel = self.kernel.get() as i64;
         let gather = |op: &mut crate::builder::OpBuilder<'_>, x: &Value, axis, index| {
             op.onnx(
                 "Gather",
@@ -82,13 +76,26 @@ impl PositionPool {
         let x_negative = op.onnx("Equal", &[(&x).into(), Input::I64(-1)], &[])?;
         let y_negative = op.onnx("Equal", &[(&y).into(), Input::I64(-1)], &[])?;
         let padding = op.onnx("And", &[(&x_negative).into(), (&y_negative).into()], &[])?;
-        let padding = op.onnx("Unsqueeze", &[(&padding).into(), Input::Ints(&[-1])], &[])?;
+        let padding_rows = op.onnx("Unsqueeze", &[(&padding).into(), Input::Ints(&[-1])], &[])?;
         let states = op.cast(states, DataType::Float32)?;
         let states = op.onnx(
             "Where",
-            &[(&padding).into(), Input::F32(0.), (&states).into()],
+            &[(&padding_rows).into(), Input::F32(0.), (&states).into()],
             &[],
         )?;
+        let PositionPooling::Average(kernel) = self.pooling else {
+            return scaled_packed_rows(op, &states, &padding, hidden);
+        };
+        let area = kernel
+            .get()
+            .checked_pow(2)
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or_else(|| {
+                MobiusError::InvalidArgument(
+                    "spatial pool requires a kernel area fitting Int64".into(),
+                )
+            })?;
+        let kernel = kernel.get() as i64;
         let x = op.onnx("Max", &[(&x).into(), Input::I64(0)], &[])?;
         let y = op.onnx("Max", &[(&y).into(), Input::I64(0)], &[])?;
         let extent = op.onnx("ReduceMax", &[(&x).into(), Input::Ints(&[1])], &[])?;
@@ -118,12 +125,6 @@ impl PositionPool {
         let pooled = op.matmul(&weights, &states)?;
         let pooled = op.cast(&pooled, self.dtype)?;
         let pooled = op.cast(&pooled, DataType::Float32)?;
-        let pooled = op.onnx(
-            "Mul",
-            &[(&pooled).into(), Input::F32((hidden as f64).sqrt() as f32)],
-            &[],
-        )?;
-        let rows = op.reshape_to(&pooled, &[-1, hidden])?;
         let membership = op.cast(&membership, DataType::Int64)?;
         let occupied = op.onnx(
             "ReduceMax",
@@ -131,11 +132,26 @@ impl PositionPool {
             &[("keepdims", Attribute::Int(0))],
         )?;
         let occupied = op.cast(&occupied, DataType::Bool)?;
-        let occupied = op.reshape_to(&occupied, &[-1])?;
-        op.onnx(
-            "Compress",
-            &[(&rows).into(), (&occupied).into()],
-            &[("axis", Attribute::Int(0))],
-        )
+        scaled_packed_rows(op, &pooled, &occupied, hidden)
     }
+}
+
+fn scaled_packed_rows(
+    op: &mut OpBuilder<'_>,
+    rows: &Value,
+    selected: &Value,
+    hidden: i64,
+) -> Result<Value> {
+    let rows = op.onnx(
+        "Mul",
+        &[rows.into(), Input::F32((hidden as f64).sqrt() as f32)],
+        &[],
+    )?;
+    let rows = op.reshape_to(&rows, &[-1, hidden])?;
+    let selected = op.reshape_to(selected, &[-1])?;
+    op.onnx(
+        "Compress",
+        &[(&rows).into(), (&selected).into()],
+        &[("axis", Attribute::Int(0))],
+    )
 }

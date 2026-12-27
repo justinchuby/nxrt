@@ -1854,10 +1854,11 @@ original scalar bounds clamp activations before and after each projection. Pass
 processor-patchified Float32 RGB values in `[0, 1]` as `pixel_values`, and
 Int64 XY pairs as `pixel_position_ids` (`[-1, -1]` pads). Validate inputs
 against separate attention and pooling budgets before running. The packed
-`last_hidden_state` excludes padding and uses checkpoint precision; optional
-learned standardization runs in Float32 before the final cast.
-Pooling kernels of one and parent generation checkpoints are not accepted
-by this route.
+`last_hidden_state` uses checkpoint precision; optional learned standardization
+runs in Float32 before the final cast. Kernels larger than one return pooled
+rows. Kernel one matches the pinned Transformers behavior: it selects only
+zeroed padding rows (then standardizes them if configured), yielding no rows
+for an unpadded image. Parent generation checkpoints are not accepted by this route.
 
 ## EmbeddingGemma 2 text tokens
 
