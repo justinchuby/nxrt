@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::position_pool::PositionPool;
+use nxrt_mobius::models::position_pool::{PositionPool, PositionPooling};
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
@@ -58,6 +58,20 @@ impl ImportedEmbeddingGemma2VisionPool {
 }
 
 impl PoolGeometry {
+    pub(crate) fn pool(&self, dtype: DataType) -> PositionPool {
+        PositionPool {
+            hidden: self.width,
+            // With no averaging, Transformers passes the padding mask
+            // through unchanged to the outer row selection.
+            pooling: if self.kernel == NonZeroUsize::MIN {
+                PositionPooling::KeepZeroedPadding
+            } else {
+                PositionPooling::Average(self.kernel)
+            },
+            dtype,
+        }
+    }
+
     pub(crate) fn validate_inputs(
         &self,
         shape: [usize; 3],
@@ -66,9 +80,9 @@ impl PoolGeometry {
     ) -> Result<()> {
         let [batch, patches, hidden] = shape;
         let k = self.kernel.get();
-        let area = k.checked_mul(k).filter(|&area| area > 1).context(
-            "vision pooling requires a kernel of at least two with a representable area",
-        )?;
+        let area = k
+            .checked_mul(k)
+            .context("vision pooling kernel area overflows")?;
         ensure!(
             batch != 0
                 && patches != 0
@@ -80,10 +94,11 @@ impl PoolGeometry {
         );
         let slots = patches / area;
         ensure!(
-            positions
-                .len()
-                .checked_mul(slots)
-                .is_some_and(|n| n <= max_pool_elements),
+            k == 1
+                || positions
+                    .len()
+                    .checked_mul(slots)
+                    .is_some_and(|n| n <= max_pool_elements),
             "vision pooling exceeds the {max_pool_elements}-element budget; split the feature batch"
         );
         for (lane, xy) in positions.chunks_exact(patches).enumerate() {
@@ -103,6 +118,9 @@ impl PoolGeometry {
                 extent > 0 && extent.is_multiple_of(k),
                 "vision image {lane} must contain a nonempty patch width divisible by pooling kernel {k}; got {extent}"
             );
+            if k == 1 {
+                continue;
+            }
             for &[x, y] in xy.iter().filter(|p| **p != [-1, -1]) {
                 let index = (y as usize / k)
                     .checked_mul(extent / k)
@@ -164,18 +182,12 @@ fn pool_config(bytes: &[u8]) -> Result<(PositionPool, PoolGeometry)> {
             parent.torch_dtype.as_deref(),
         )?)
         .context("EmbeddingGemma 2 spatial pooling needs the original vision dtype declaration")?;
-    Ok((
-        PositionPool {
-            hidden: vision.hidden_size,
-            kernel: vision.pooling_kernel_size,
-            dtype,
-        },
-        PoolGeometry {
-            width: vision.hidden_size,
-            kernel: vision.pooling_kernel_size,
-            position_count: vision.position_embedding_size,
-        },
-    ))
+    let geometry = PoolGeometry {
+        width: vision.hidden_size,
+        kernel: vision.pooling_kernel_size,
+        position_count: vision.position_embedding_size,
+    };
+    Ok((geometry.pool(dtype), geometry))
 }
 
 pub struct ImportedEmbeddingGemma2VisionTower {
