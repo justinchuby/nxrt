@@ -376,6 +376,53 @@ fn replay_archive(
 }
 
 #[test]
+fn migrate_fixed_feedback_and_history_across_independent_loads() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    fs::write(root.path().join("step.onnx"), bytes()?)?;
+    let mut doc = manifest()?;
+    save(root.path(), &doc)?;
+    let mut producer = ManagedWorkflow::open_package(root.path(), None, options(Arc::default())?)?;
+    let seed = producer.initial_fields("carry", initial()?)?;
+    let mut state = producer.start(&[("carry", seed)])?;
+    producer.run_tensors(&mut state, feeds([1., 2.])?)?;
+    doc["pipeline"]["workflow"]["slot_groups"]["coupled"]["binding"]["slots"]["history"]["initializer"] =
+        json!("required");
+    save(root.path(), &doc)?;
+    let mut opts = options(Arc::default())?;
+    let counts = Arc::new(StoreCounts::default());
+    opts.owners.insert(
+        "history".into(),
+        KvOwner::with_store(16.try_into()?, counts.observe(pool(8)?)).into(),
+    );
+    let unproven = ManagedWorkflow::open_package(root.path(), None, opts)?;
+    let err = unproven
+        .plan_migration(&mut state, 32)
+        .err()
+        .expect("unproven store");
+    assert!(format!("{err:#}").contains("exact KV import"), "{err:#}");
+    assert_eq!(counts.calls(), (0, 0, 0));
+
+    let mut consumer = ManagedWorkflow::open_package(root.path(), None, options(Arc::default())?)?;
+    assert!(consumer.plan_handoff(&mut state).is_err());
+    let plan = consumer.plan_migration(&mut state, 32)?;
+    assert_eq!(
+        plan.migrated_slots().collect::<Vec<_>>(),
+        [("carry", 16), ("history", 16)]
+    );
+    plan.install()?;
+    drop(producer);
+    let x = [3., 4.];
+    let result = consumer.run_tensors(&mut state, feeds(x)?)?;
+    close(&result["result"].to_vec_f32()?, second(x));
+    close(&state.export_fields("carry")?[0].1.to_vec_f32(), second(x));
+    assert_eq!(
+        state.export_kv("history")?[1].to_vec_f32(),
+        [1., 2., 3., 4.]
+    );
+    Ok(())
+}
+
+#[test]
 fn handoff_moves_one_complete_cut_without_moving_payloads() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let archives = tempfile::tempdir()?;
@@ -443,6 +490,7 @@ fn handoff_moves_one_complete_cut_without_moving_payloads() -> anyhow::Result<()
     let restricted = open("c", "required", "denied", &owner)?;
     restricted.plan_handoff(&mut state)?.install()?;
     assert!(consumer.plan_handoff(&mut state).is_err());
+    assert!(consumer.plan_migration(&mut state, u64::MAX).is_err());
     assert!(restricted.fork(&state).is_err());
     let next = open("d", "required", "denied", &owner)?;
     next.plan_handoff(&mut state)?.install()?;

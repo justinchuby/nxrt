@@ -8,7 +8,8 @@ pub use invoke::{
     BoundInvocation, BundleOwner, ExactKvPrefixes, InvocationOutputs, InvocationPort,
     InvocationSession, InvocationType, KvOwner, KvRowStore, PendingInvocation, PendingKvChunk,
     RowAppend, RowRead, SharedStateInput, SlotBinding, SlotRecovery, SlotResults, SlotTrajectory,
-    StateOwner, StateRequirements, StateSlots, StateValue, StoredKv, TensorKvBinding,
+    StateMigration, StateOwner, StateRequirements, StateSlots, StateValue, StoredKv,
+    TensorKvBinding,
 };
 mod conv_chain;
 pub use conv_chain::{ConvChain, ConvChainState, StagedConvChain};

@@ -153,6 +153,125 @@ fn package_group_shares_mappings_but_transfers_history_only_on_install() -> anyh
 }
 
 #[test]
+fn migration_charges_foreign_slots_and_carries_before_reading_pages() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("stages");
+    with_consumer(&root)?;
+    let shared = KvOwner::dense(16.try_into()?);
+    let counts = Arc::new(StoreCounts::default());
+    let pages = pool(8)?;
+    let open = |entry, left: KvOwner, right: KvOwner| -> anyhow::Result<_> {
+        let mut opts = options(Arc::default())?;
+        opts.owners.insert("left".into(), left.into());
+        opts.owners.insert("right".into(), right.into());
+        ManagedWorkflow::open_package(&root, entry, opts)
+    };
+    let mut producer = open(
+        None,
+        KvOwner::with_store(16.try_into()?, counts.observe(pages.clone())),
+        shared.clone(),
+    )?;
+    let mut state = producer.start(&[])?;
+    producer.run_tensors(&mut state, inputs(1.)?)?;
+    let mut sibling = producer.fork(&state)?;
+    let mut consumer = open(Some("next"), KvOwner::dense(16.try_into()?), shared)?;
+    let before = counts.exported_bytes();
+    assert!(consumer.plan_handoff(&mut state).is_err());
+    let err = consumer
+        .plan_migration(&mut state, 39)
+        .err()
+        .expect("budget");
+    assert!(
+        format!("{err:#}").contains("40 Host payload bytes"),
+        "{err:#}"
+    );
+    let too_small = open(
+        Some("next"),
+        KvOwner::dense(16.try_into()?),
+        KvOwner::dense(1.try_into()?),
+    )?;
+    let err = too_small
+        .plan_migration(&mut state, 72)
+        .err()
+        .expect("capacity");
+    assert!(format!("{err:#}").contains("capacity 1"), "{err:#}");
+    let plan = consumer.plan_migration(&mut state, 40)?;
+    assert_eq!(plan.migrated_slots().collect::<Vec<_>>(), [("left", 32)]);
+    assert_eq!(plan.host_copy_bytes(), 40);
+    drop(plan);
+    assert_eq!(state.turn(), 1);
+    assert_eq!(counts.exported_bytes(), before);
+    consumer.plan_migration(&mut state, 40)?.install()?;
+    assert_eq!(counts.exported_bytes() - before, 32);
+    assert_eq!(state.turn(), 0);
+    assert!(producer.run_tensors(&mut state, inputs(2.)?).is_err());
+    let expected = producer.run_tensors(&mut sibling, inputs(2.)?)?;
+    drop((sibling, producer));
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    let actual = consumer.run_tensors(&mut state, inputs(2.)?)?;
+    assert_eq!(
+        actual["average"].to_vec_f32()?,
+        expected["average"].to_vec_f32()?
+    );
+    for slot in ["left", "right"] {
+        assert_eq!(
+            state.export_kv(slot)?[1].to_vec_f32(),
+            [5., 7., 6.5, 9., 9., 12., 11.5, 15.]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_second_page_import_releases_the_first_and_preserves_the_source() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("stages");
+    with_consumer(&root)?;
+    let mut producer = ManagedWorkflow::open_package(&root, None, options(Arc::default())?)?;
+    let mut state = producer.start(&[])?;
+    producer.run_tensors(&mut state, inputs(1.)?)?;
+    let mut sibling = producer.fork(&state)?;
+    let open = |pages: &PagedKvStore| -> anyhow::Result<_> {
+        let mut opts = options(Arc::default())?;
+        for name in ["left", "right"] {
+            opts.owners.insert(
+                name.into(),
+                KvOwner::with_store(16.try_into()?, Arc::new(pages.clone())).into(),
+            );
+        }
+        ManagedWorkflow::open_package(&root, Some("next"), opts)
+    };
+    let small = one_page()?;
+    let limited = open(&small)?;
+    let err = limited
+        .plan_migration(&mut state, 72)?
+        .install()
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("slot \"right\""), "{err:#}");
+    assert_eq!(small.live_page_counts()?, (0, 0));
+    assert_eq!(state.turn(), 1);
+    let expected = producer.run_tensors(&mut state, inputs(2.)?)?;
+    let pages = pool(8)?;
+    let mut consumer = open(&pages)?;
+    consumer.plan_migration(&mut sibling, 72)?.install()?;
+    assert_eq!(pages.live_page_counts()?, (2, 0));
+    let actual = consumer.run_tensors(&mut sibling, inputs(2.)?)?;
+    assert_eq!(
+        actual["average"].to_vec_f32()?,
+        expected["average"].to_vec_f32()?
+    );
+    for slot in ["left", "right"] {
+        assert_eq!(
+            state.export_kv(slot)?[1].to_vec_f32(),
+            sibling.export_kv(slot)?[1].to_vec_f32()
+        );
+    }
+    drop(sibling);
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn package_group_releases_all_mappings_if_later_binding_fails() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("group");
