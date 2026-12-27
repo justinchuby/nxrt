@@ -635,9 +635,17 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         options,
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
-    assert!(tower.prepare_inputs([4, 4], [2, 1, 2], 255, 16).is_err());
-    assert!(tower.prepare_inputs([4, 4], [2, 1, 2], 256, 15).is_err());
-    let meta = tower.prepare_inputs([4, 4], [2, 1, 2], 256, 16).unwrap();
+    let grids = [[1, 1, 2], [1, 2, 1]];
+    assert!(tower.prepare_inputs([4, 4], &grids, 255, 16).is_err());
+    assert!(tower.prepare_inputs([4, 4], &grids, 256, 15).is_err());
+    assert!(
+        tower
+            .prepare_inputs([4, 4], &[[1, 1, 2], [1, 0, 1]], 256, 16)
+            .is_err()
+    );
+    let meta = tower.prepare_inputs([4, 4], &grids, 256, 16).unwrap();
+    assert_eq!(meta.encoder.position_yx, [[0, 0], [0, 1], [0, 0], [1, 0]]);
+    assert_eq!(meta.encoder.frame_ids, [0, 0, 1, 1]);
     let pixels = Tensor::from_f32(
         &[4, 4],
         &[
@@ -660,6 +668,11 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         options,
     )
     .unwrap();
+    for (i, grid) in [[1, 1, 2], [1, 2, 1]].into_iter().enumerate() {
+        let isolated = taps.prepare_inputs([2, 4], grid, 128).unwrap();
+        assert_eq!(&meta.taps.indices[i * 2..i * 2 + 2], isolated.indices);
+        assert_eq!(&meta.taps.weights[i * 2..i * 2 + 2], isolated.weights);
+    }
     let positioned = session(taps.graph, taps.weights, "none")
         .run(&[
             ("patch_hidden_states", &patches[0]),
@@ -697,7 +710,7 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         options,
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
-    let meta = tower.prepare_inputs([4, 4], [2, 1, 2], 256, 16).unwrap();
+    let meta = tower.prepare_inputs([4, 4], &grids, 256, 16).unwrap();
     assert_eq!(meta.encoder.window_ids.as_deref(), Some(&[0, 1, 0, 1][..]));
     let window_ids = Tensor::from_i64(&[4], meta.encoder.window_ids.as_deref().unwrap()).unwrap();
     let enc = import_ovis25_vision_encoder_checkpoint(windowed.path(), admission.clone(), options)

@@ -1264,7 +1264,8 @@ biased GELU projection.
 standalone `Ovis2_5VisionModel` from prepared Float32 patches through
 `last_hidden_state`, with one row per patch. Pass the interpolation taps,
 `position_yx`, `frame_ids`, and `window_ids` (when returned) from
-`prepare_inputs`. Windowed blocks use frame-local windows without
+`prepare_inputs`, which accepts one `grid_thw` row per packed image or video.
+Windowed blocks use frame-local windows without
 changing processor row order. The visual tokenizer
 and language model are not part of this graph.
 

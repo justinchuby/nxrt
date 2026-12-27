@@ -17,12 +17,12 @@ pub struct Ovis25StandaloneVisionInputs {
 }
 
 impl ImportedOvis25StandaloneVision {
-    /// Prepare block-ordered positions for one image or video and enforce both
+    /// Prepare block-ordered positions for packed images and videos and enforce both
     /// the dense attention and gathered position budgets.
     pub fn prepare_inputs(
         &self,
         pixel_shape: [usize; 2],
-        grid_thw: [usize; 3],
+        grid_thw: &[[i64; 3]],
         max_position_elements: usize,
         max_attention_elements: usize,
     ) -> Result<Ovis25StandaloneVisionInputs> {
@@ -32,11 +32,8 @@ impl ImportedOvis25StandaloneVision {
             self.layout.patch_width,
             pixel_shape[1]
         );
-        let grid = grid_thw.map(i64::try_from);
-        let [Ok(t), Ok(h), Ok(w)] = grid else {
-            anyhow::bail!("standalone Ovis2.5 grid extents must fit Int64; split the input");
-        };
         let hidden_shape = [pixel_shape[0], self.layout.hidden_width];
+        positions::check_tap_budget(hidden_shape[0], hidden_shape[1], max_position_elements)?;
         let encoder_layout = GridRotaryLayout {
             patch_width: self.layout.hidden_width,
             ..self.layout
@@ -44,23 +41,26 @@ impl ImportedOvis25StandaloneVision {
         let encoder = encoder::prepare_inputs(
             encoder_layout,
             hidden_shape,
-            &[[t, h, w]],
+            grid_thw,
             max_attention_elements,
             self.window_blocks,
         )?;
-        let taps = positions::prepare_taps(
-            self.position_side,
-            self.layout.hidden_width,
-            self.layout.spatial_merge,
-            hidden_shape,
-            grid_thw,
-            max_position_elements,
-        )?;
+        let mut taps = Ovis25PositionTaps::with_capacity(pixel_shape[0]);
+        let mut offset = 0;
+        // The encoder planner already validated grid volumes against the row count.
+        for &[t, h, w] in grid_thw {
+            let (t, h, w) = (t as usize, h as usize, w as usize);
+            let end = offset + t * h * w;
+            for &[y, x] in &encoder.position_yx[offset..end] {
+                taps.push(self.position_side, [h, w], [y as usize, x as usize]);
+            }
+            offset = end;
+        }
         Ok(Ovis25StandaloneVisionInputs { taps, encoder })
     }
 }
 
-/// Import a standalone full-attention Ovis2_5VisionModel from prepared
+/// Import a standalone Ovis2_5VisionModel from prepared
 /// patches through post-normalized features, with one row per source patch.
 pub fn import_ovis25_standalone_vision_checkpoint(
     directory: &Path,
