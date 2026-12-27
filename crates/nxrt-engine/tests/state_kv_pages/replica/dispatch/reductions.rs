@@ -19,7 +19,7 @@ fn mixed_outputs_survive_a_partial_cut_and_single_step_retry() -> anyhow::Result
 }
 
 #[test]
-#[ignore = "requires the exclusive Drift Metal plugin with Host I/O"]
+#[ignore = "requires Drift Metal whole-partition compilation for the score reduction"]
 fn metal_mixed_outputs_survive_a_partial_cut_and_single_step_retry() -> anyhow::Result<()> {
     mixed(Some(metal()?))
 }
@@ -143,7 +143,7 @@ fn grouped_reductions_follow_head_order_and_binding_budget() -> anyhow::Result<(
 }
 
 #[test]
-#[ignore = "requires the exclusive Drift Metal plugin with Host I/O"]
+#[ignore = "requires Drift Metal whole-partition compilation for the score reduction"]
 fn metal_grouped_reductions_follow_head_order_and_binding_budget() -> anyhow::Result<()> {
     grouped(Some(metal()?))
 }

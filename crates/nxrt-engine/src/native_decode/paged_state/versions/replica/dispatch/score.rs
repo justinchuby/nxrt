@@ -482,7 +482,7 @@ pub(super) fn fill_mask(
     range: super::ProjectedKeys<'_>,
     length: usize,
     query: KvQueryRow<'_>,
-    changes: &mut [Range<usize>],
+    mut changes: Option<(usize, &mut Vec<Range<usize>>)>,
 ) -> Result<()> {
     for (index, out) in dst
         .chunks_exact_mut(dst.len() / heads / mask_rows)
@@ -502,9 +502,7 @@ pub(super) fn fill_mask(
         let valid = |visible: Option<([usize; 4], &[u8])>, k: usize| {
             visible.is_none_or(|([_, h, u, _], data)| data[offset(h, u, length) + k] != 0)
         };
-        // A persistent binding has one interval per head across its
-        // query rows. A fresh binding and ordinary tensors just fill.
-        let track = !changes.is_empty();
+        let track = changes.is_some();
         let row_bytes = out.len();
         let touched = match query.score {
             KvScore::Indices { visible: None, .. } => write_row(out, span, 0, track, |_| 1),
@@ -567,12 +565,20 @@ pub(super) fn fill_mask(
             }
             _ => anyhow::bail!("expected a supported score operand, rebuild the paged reader"),
         };
-        if track && !touched.is_empty() {
-            let dirty = &mut changes[head];
-            if dirty.start == dirty.end {
-                dirty.start = row * row_bytes + touched.start;
+        // Rows arrive in binding order. Keep at most one span per changed
+        // row, coalescing adjacent writes even across heads and lanes.
+        if let Some((lane_offset, spans)) = &mut changes
+            && !touched.is_empty()
+        {
+            let base = *lane_offset + index * row_bytes;
+            let dirty = base + touched.start..base + touched.end;
+            if let Some(last) = spans.last_mut()
+                && last.end == dirty.start
+            {
+                last.end = dirty.end;
+            } else {
+                spans.push(dirty);
             }
-            dirty.end = row * row_bytes + touched.end;
         }
     }
     Ok(())
