@@ -537,9 +537,11 @@ by the plugin.
 Two histories have 16 common rows and distinct tails, one KV head of
 width two, FP32 K and V, three physical slots of 16 rows each. The four
 INT32 index tensors occupy 44 bytes. The shared payload is 812 bytes
-including 768 bytes of KV. The allocation test refuses a budget of 811
-bytes, admits a smaller configuration immediately afterwards, and
-checks that dropping the full replica returns its credits.
+including 768 bytes of KV. With an 811-byte budget the allocation test
+requires a refusal for all 812 bytes before the plugin allocates a slab.
+It checks that all 811 bytes remain available, exercises explicit Host
+fallback and retries a smaller layout under the same limit. At exactly
+812 bytes the shared reader succeeds. Dropping it returns the full grant.
 
 |Bind operation|Live KV bytes written|Other writes checked|
 |---|---:|---|

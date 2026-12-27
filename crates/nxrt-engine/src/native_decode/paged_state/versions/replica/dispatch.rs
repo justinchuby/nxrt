@@ -425,13 +425,20 @@ impl ReplicaRowGroup {
                 (batch != replica.layout.batch).then(|| replica.allocator.clone()),
             )
         };
+        // Reserve before compiling. A declined plan drops its grant without
+        // allocating a table, and an unfunded reader never reaches the EP.
+        let allocate_table = table_allocator
+            .as_ref()
+            .map(|a| a.admit_table(batch, layout.blocks_per_sequence))
+            .transpose()
+            .context("reserve the sibling page table, check the replica budget")?;
         store.compile_reader(layout, region, builder, None, |_, _, _| {
             // A shared buffer can require the exact compiled port size.
             // Never pass a shorter logical view of the original table.
-            let table = table_allocator
-                .map(|a| a.zeros(DataType::Int32, vec![batch, layout.blocks_per_sequence]))
+            let table = allocate_table
+                .map(|allocate| allocate())
                 .transpose()
-                .context("allocate the sibling page table, check the replica budget")?;
+                .context("allocate the sibling page table, check the allocator capacity")?;
             Ok(Storage::Shared(self.clone(), table.map(Box::new)))
         })
     }

@@ -5088,7 +5088,9 @@ FP32 histories for synchronous tensor readers, with a fixed physical shape.
 let layout = ReplicaLayout {
     blocks: 3, batch: 2, blocks_per_sequence: 2, queries: 2,
 };
+let bytes = store.replica_payload_bytes(layout)?;
 let mut replica = store.shared_replica(layout, &host, &allocator, &scope)?;
+assert_eq!(replica.payload_bytes(), bytes);
 let view = replica.bind(&[
     a.get().replica_input(NonZeroUsize::MIN),
     b.get().replica_input(NonZeroUsize::MIN),
@@ -5104,6 +5106,14 @@ committed rows to read. Respect each sequence's length, including when
 another member sees a longer span of the same block. The table contains
 replica-local indices. Never write to the slots or interpret table padding
 as a live block. The source page size must be a power of two of at least 16.
+
+The price covers every FP32 key and value pool at its own width and the
+four INT32 index tensors. It excludes workspace, allocator overhead and
+later sibling tables. Querying the price reserves nothing. A shared
+replica reserves the entire payload before its first plugin allocation.
+Each tensor takes its share of that reservation. If construction fails,
+the partial tensors and unused credit drop together. The caller can retry
+with a smaller layout or explicitly select ordinary Host storage.
 
 The [index row](../../crates/nxrt-kv/src/paged_index.rs) borrows a
 page-aligned range under the store's read loan. The same checks guard
@@ -5684,8 +5694,10 @@ drop(group); // Both sessions retain the projection.
 
 The counts are batch rows and total queries. Appending a chunk uses one
 table row per query. Smaller batches need an exact INT32 table allocated
-under the original budget. Reserve an additional
-`batch * blocks_per_sequence * 4` bytes per smaller session. An allocator
+under the original budget. Each smaller session reserves an additional
+`batch * blocks_per_sequence * 4` bytes before compilation on shared
+storage. A failed plan returns the reservation. The actual table is
+allocated only after successful compilation. An allocator
 may require a buffer matching the full compiled port. Equal batch sizes
 reuse the original table. Every dispatch updates its table against the
 current placement, including after another session moved or evicted pages.

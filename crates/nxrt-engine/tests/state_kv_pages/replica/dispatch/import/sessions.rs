@@ -198,11 +198,29 @@ fn metal_sibling_table_budget_released_on_drop() -> anyhow::Result<()> {
             InferenceSession::builder().execution_provider(ep.clone()),
         )
     };
+    // Invalid append geometry declines after reserving the small table.
+    // Its credit must be available to the next compatible reader.
+    let invalid = group
+        .compile_rows(
+            1,
+            2,
+            region(2 * PAGE)?,
+            InferenceSession::builder().execution_provider(ep.clone()),
+        )
+        .err()
+        .expect("an appending reader needs one table row per query");
+    assert!(
+        invalid.to_string().contains("one table row per query"),
+        "{invalid:#}"
+    );
     let first = compile(1)?;
     let busy = compile(1)
         .err()
         .expect("two additional tables exceed the scope");
-    assert!(busy.to_string().contains("sibling page table"), "{busy:#}");
+    assert!(
+        busy.to_string().contains("reserve the sibling page table"),
+        "{busy:#}"
+    );
     // Another reader with the original width needs no extra table.
     let full = compile(2)?;
     drop(first);
