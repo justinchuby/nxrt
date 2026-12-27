@@ -52,8 +52,8 @@ pub use page_table::{
 pub use paged_cache::{LayerKv, MaterializedKv, MaterializedLayerKv, PagedKvCache};
 pub use paged_index::{
     LatentCacheGeometry, MIN_PAGED_BLOCK_SIZE, PAGED_BLOCK_TABLE_PAD, PAGED_SLOT_EMPTY,
-    PagedIndexPlan, PagedKvLayout, PagedRequest, is_valid_paged_block_size, latent_element_offset,
-    token_major_element_offset,
+    PagedIndexPlan, PagedIndexRow, PagedKvLayout, PagedRequest, is_valid_paged_block_size,
+    latent_element_offset, token_major_element_offset,
 };
 pub use prefix_cache::PrefixCache;
 pub use telemetry::{

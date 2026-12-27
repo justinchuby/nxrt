@@ -9,7 +9,7 @@ use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
 use anyhow::{Context, Result, ensure};
 use nxrt_ep_api::{ExternalDeviceAllocation, abi::shared_tensor::PluginSharedTensorAllocator};
 use nxrt_ir::DataType;
-use nxrt_kv::{PageId, PagedIndexPlan, PagedKvCache, PagedRequest};
+use nxrt_kv::{PAGED_BLOCK_TABLE_PAD, PageId, PagedIndexRow, PagedKvCache, PagedRequest};
 use nxrt_session::{HostTensorAllocator, Tensor, state::StateConflict};
 use std::{
     collections::HashMap,
@@ -127,6 +127,7 @@ pub struct PagedReplica {
     indices: [Tensor; 4],
     // None after a partial failure. The next bind rewrites or clears every slot.
     resident: Option<Vec<Option<Source>>>,
+    placement: Placement,
     payload_bytes: usize,
 }
 
@@ -223,6 +224,7 @@ impl PagedKvStore {
             layers: buffers,
             indices,
             // Both tensor allocators zero the entire pool before the first bind.
+            placement: Placement::default(),
             resident: Some(vec![None; blocks]),
             payload_bytes,
         })
@@ -259,11 +261,13 @@ impl PagedReplica {
         let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
         let loan = store.read()?;
         let cache = loan.cache();
-        let plan = index_plan(&store, cache, layout, inputs, indices)?;
-        let placement = Placement::build(cache, &plan, inputs, layout, self.resident.as_deref())?;
+        let size = cache.page_table.page_size;
+        let rows = index_rows(&store, cache, layout, inputs, indices)?;
+        let placement = &mut self.placement;
+        placement.build(cache, &rows, inputs, layout, self.resident.as_deref())?;
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
-        for (slot, update) in placement.updates(old.as_deref(), plan.block_size()) {
+        for (slot, update) in placement.updates(old.as_deref(), size) {
             for (i, pair) in self.layers.iter_mut().enumerate() {
                 for (kv, tensor) in pair.iter_mut().enumerate() {
                     let bytes = tensor.unique_host_bytes_mut()?;
@@ -274,35 +278,35 @@ impl PagedReplica {
             }
             writes.pages += usize::from(update.source.is_some());
         }
-        drop(loan);
         let [table, mapping, past, cumulative] = &mut self.indices;
-        writes.index_bytes += update(table, placement.table.into_iter())?;
+        writes.index_bytes += update(table, placement.table(&rows, layout.blocks_per_sequence))?;
         if matches!(indices, Indices::Full) {
-            let size = plan.block_size();
-            let slots = plan.slot_mapping().iter().map(|&slot| {
+            let slots = rows.iter().flat_map(|row| row.slots()).map(|slot| {
                 let slot = slot as usize;
                 let page = (slot / size) as PageId;
-                (placement.local[&page] * size + slot % size) as i32
+                (placement.local(page) * size + slot % size) as i32
             });
             writes.index_bytes += update(mapping, slots)?;
-            writes.index_bytes += update(past, plan.past_seqlens().iter().copied())?;
-            writes.index_bytes += update(
-                cumulative,
-                plan.cumulative_sequence_length().iter().copied(),
-            )?;
+            writes.index_bytes += update(past, rows.iter().map(|row| row.past_len()))?;
+            // Layout validation bounds the total query count by INT32_MAX.
+            let ends = rows.iter().scan(0i32, |sum, row| {
+                *sum += row.context_len() - row.past_len();
+                Some(*sum)
+            });
+            writes.index_bytes += update(cumulative, std::iter::once(0).chain(ends))?;
         }
-        self.resident = Some(placement.slots);
+        self.resident = Some(placement.finish(old));
         Ok(writes)
     }
 }
 
-fn index_plan(
+fn index_rows<'a>(
     store: &PagedKvStore,
-    cache: &PagedKvCache,
+    cache: &'a PagedKvCache,
     layout: ReplicaLayout,
     inputs: &[ReplicaInput<'_>],
     indices: Indices,
-) -> Result<PagedIndexPlan> {
+) -> Result<Vec<PagedIndexRow<'a>>> {
     ensure!(
         inputs.len() == layout.batch,
         "replica expects {} sequences, got {}, select a matching layout",
@@ -310,7 +314,7 @@ fn index_plan(
         inputs.len()
     );
     let size = cache.page_table.page_size;
-    let mut requests = Vec::with_capacity(inputs.len());
+    let mut rows = Vec::with_capacity(inputs.len());
     let mut total = 0usize;
     for (i, input) in inputs.iter().enumerate() {
         let history = input.history;
@@ -328,7 +332,8 @@ fn index_plan(
         total = total
             .checked_add(query_len)
             .context("replica query count overflow, reduce the batch")?;
-        requests.push((
+        rows.push(PagedIndexRow::bind(
+            &cache.page_table,
             PagedRequest {
                 seq: history.sequence,
                 // A read-only table has no write slots. In particular a
@@ -338,31 +343,30 @@ fn index_plan(
                     Indices::Full => query_len,
                 },
             },
-            input.start..input.end,
-        ));
+            Some(input.start..input.end),
+        )?);
     }
     ensure!(
         total == layout.queries,
         "replica expects {} query rows, got {total}, select a matching layout",
         layout.queries
     );
-    Ok(PagedIndexPlan::build_ranges(&cache.page_table, &requests)?)
+    Ok(rows)
 }
 
-fn update(target: &mut Tensor, data: impl ExactSizeIterator<Item = i32>) -> Result<usize> {
+fn update(target: &mut Tensor, mut data: impl Iterator<Item = i32>) -> Result<usize> {
     let buffer = target.unique_host_bytes_mut()?;
-    ensure!(
-        buffer.len() / 4 == data.len(),
-        "replica index shape changed, rebuild the binding"
-    );
+    let mismatch = "replica index shape changed, rebuild the binding";
     let mut written = 0;
-    for (word, value) in buffer.chunks_exact_mut(4).zip(data) {
+    for word in buffer.chunks_exact_mut(4) {
+        let value = data.next().context(mismatch)?;
         let bytes = value.to_ne_bytes();
         if word != bytes {
             word.copy_from_slice(&bytes);
             written += 4;
         }
     }
+    ensure!(data.next().is_none(), mismatch);
     Ok(written)
 }
 
@@ -462,7 +466,7 @@ struct TailCopy {
 }
 
 impl TailCopy {
-    fn visible(cache: &PagedKvCache, input: &ReplicaInput<'_>, blocks: &[i32]) -> Option<Self> {
+    fn visible(cache: &PagedKvCache, input: &ReplicaInput<'_>, blocks: &[PageId]) -> Option<Self> {
         let base = input.append_base?;
         let table = &cache.page_table;
         let size = table.page_size;
@@ -471,10 +475,10 @@ impl TailCopy {
         if rows == 0 || !(input.start..input.end).contains(&start) {
             return None;
         }
-        // build_ranges proved a contiguous, page-aligned projection.
+        // PagedIndexRow proved a contiguous, page-aligned projection.
         let page = *table.get_sequence(base.sequence)?.get(start / size)?;
         let generation = table.pages.get(&page)?.allocation_generation()?;
-        let child = blocks[(start - input.start) / size] as PageId;
+        let child = blocks[(start - input.start) / size];
         Some(Self {
             parent: Source {
                 page,
@@ -486,14 +490,53 @@ impl TailCopy {
     }
 }
 
+struct RequiredPage {
+    source: Source,
+    slot: Option<usize>,
+}
+
+// Only plain indices and allocation identities live here. Reuse the
+// planning storage without keeping any loan or pending append alive.
+#[derive(Default)]
 struct Placement {
+    required: HashMap<PageId, RequiredPage>,
+    order: Vec<PageId>,
     slots: Vec<Option<Source>>,
-    table: Vec<i32>,
-    local: HashMap<PageId, usize>,
     tails: HashMap<PageId, TailCopy>,
 }
 
 impl Placement {
+    fn local(&self, page: PageId) -> usize {
+        self.required[&page]
+            .slot
+            .expect("all requested pages placed")
+    }
+
+    // Install the new residency only after all writes have succeeded.
+    // The old slot map becomes scratch for the following bind.
+    fn finish(&mut self, old: Option<Vec<Option<Source>>>) -> Vec<Option<Source>> {
+        self.tails.clear();
+        std::mem::replace(&mut self.slots, old.unwrap_or_default())
+    }
+
+    // Emit the padded local table directly into the stable destination.
+    fn table<'a>(
+        &'a self,
+        rows: &'a [PagedIndexRow<'_>],
+        width: usize,
+    ) -> impl Iterator<Item = i32> + 'a {
+        rows.iter().flat_map(move |row| {
+            let pages = row.pages();
+            pages
+                .iter()
+                .map(|&page| self.local(page) as i32)
+                .chain(std::iter::repeat_n(
+                    PAGED_BLOCK_TABLE_PAD,
+                    width - pages.len(),
+                ))
+        })
+    }
+
     fn updates<'a>(
         &'a self,
         old: Option<&'a [Option<Source>]>,
@@ -509,63 +552,82 @@ impl Placement {
     }
 
     fn build(
+        &mut self,
         cache: &PagedKvCache,
-        plan: &PagedIndexPlan,
+        rows: &[PagedIndexRow<'_>],
         inputs: &[ReplicaInput<'_>],
         layout: ReplicaLayout,
         old: Option<&[Option<Source>]>,
-    ) -> Result<Self> {
-        let size = plan.block_size();
-        let mut required = HashMap::<PageId, Source>::new();
-        let mut order = Vec::new();
-        let mut tails = HashMap::new();
-        for (row, &length) in plan.context_lens().iter().enumerate() {
-            // Padding may equal a real page number. Walk only the visible prefix.
-            let length = length as usize;
-            let blocks = &plan.block_table_row(row)[..length.div_ceil(size)];
+    ) -> Result<()> {
+        let size = cache.page_table.page_size;
+        let Self {
+            slots,
+            tails,
+            required,
+            order,
+        } = self;
+        slots.clear();
+        tails.clear();
+        required.clear();
+        order.clear();
+        for (row, input) in rows.iter().zip(inputs) {
+            let length = row.context_len() as usize;
+            let blocks = row.pages();
             if old.is_some()
-                && let Some(copy) = TailCopy::visible(cache, &inputs[row], blocks)
+                && let Some(copy) = TailCopy::visible(cache, input, blocks)
             {
                 // Only one sibling can inherit the resident slot.
                 tails.entry(copy.parent.page).or_insert(copy);
             }
-            for (block, &id) in blocks.iter().enumerate() {
-                let page = id as PageId;
+            for (block, &page) in blocks.iter().enumerate() {
                 let rows = size.min(length - block * size);
-                let physical = cache.page_table.pages.get(&page).with_context(|| {
-                    format!("missing page {page}, rebuild the replica from a live version")
-                })?;
-                ensure!(
-                    rows <= physical.filled,
-                    "page {page} needs {rows} rows but only {} are initialized, restore a complete version",
-                    physical.filled
-                );
-                let source = required.entry(page).or_insert_with(|| {
-                    order.push(page);
-                    Source {
-                        page,
-                        generation: physical.allocation_generation(),
-                        rows,
+                match required.entry(page) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        let source = &mut entry.get_mut().source;
+                        source.rows = source.rows.max(rows);
                     }
-                });
-                source.rows = source.rows.max(rows);
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        ensure!(
+                            order.len() < layout.blocks,
+                            "batch needs at least {} distinct pages, increase replica capacity from {} or split the batch",
+                            order.len() + 1,
+                            layout.blocks
+                        );
+                        order.push(page);
+                        entry.insert(RequiredPage {
+                            source: Source {
+                                page,
+                                generation: None,
+                                rows,
+                            },
+                            slot: None,
+                        });
+                    }
+                }
             }
         }
-        ensure!(
-            order.len() <= layout.blocks,
-            "batch needs {} distinct pages, increase replica capacity from {} or split the batch",
-            order.len(),
-            layout.blocks
-        );
-        let mut slots = vec![None; layout.blocks];
-        let mut local = HashMap::new();
+        // Check the maximum requested extent once per distinct page.
+        for &page in order.iter() {
+            let source = &mut required.get_mut(&page).expect("requested page").source;
+            let physical = cache.page_table.pages.get(&page).with_context(|| {
+                format!("missing page {page}, rebuild the replica from a live version")
+            })?;
+            ensure!(
+                source.rows <= physical.filled,
+                "page {page} needs {} rows but only {} are initialized, restore a complete version",
+                source.rows,
+                physical.filled
+            );
+            source.generation = physical.allocation_generation();
+        }
+        slots.resize(layout.blocks, None);
         // Reserve all hits before assigning misses. A new first request must
         // not evict a shared page required by a later member.
         for (i, previous) in old.into_iter().flatten().enumerate() {
             let Some(old) = previous else { continue };
             let hit = required
                 .get(&old.page)
-                .filter(|next| old.same_allocation(**next));
+                .filter(|next| old.same_allocation(next.source));
             // The detached child is freshly allocated. A recycled numeric
             // ID in another slot cannot claim it ahead of its parent.
             let inherited = || {
@@ -574,37 +636,23 @@ impl Placement {
                     .filter(|copy| copy.parent.same_allocation(*old))
                     .and_then(|copy| required.get(&copy.child))
             };
-            if let Some(&next) = hit.or_else(inherited) {
-                slots[i] = Some(next);
-                local.insert(next.page, i);
+            if let Some(next) = hit.or_else(inherited) {
+                let source = next.source;
+                slots[i] = Some(source);
+                required.get_mut(&source.page).expect("requested page").slot = Some(i);
             }
         }
         let mut free = slots.iter_mut().enumerate().filter(|(_, s)| s.is_none());
-        for page in order {
-            if let std::collections::hash_map::Entry::Vacant(entry) = local.entry(page) {
+        for &page in order.iter() {
+            let entry = required.get_mut(&page).expect("requested page");
+            if entry.slot.is_none() {
                 let (i, slot) = free
                     .next()
                     .context("no free replica slot, increase the page capacity")?;
-                *slot = Some(required[&page]);
-                entry.insert(i);
+                *slot = Some(entry.source);
+                entry.slot = Some(i);
             }
         }
-        let width = layout.blocks_per_sequence;
-        let mut table = vec![0; layout.batch * width];
-        for (i, &length) in plan.context_lens().iter().enumerate() {
-            let n = (length as usize).div_ceil(size);
-            for (dst, &id) in table[i * width..i * width + n]
-                .iter_mut()
-                .zip(plan.block_table_row(i))
-            {
-                *dst = local[&(id as PageId)] as i32;
-            }
-        }
-        Ok(Self {
-            slots,
-            table,
-            local,
-            tails,
-        })
+        Ok(())
     }
 }

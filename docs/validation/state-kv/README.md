@@ -686,6 +686,15 @@ at 16 and 19 committed rows.
 
 ### Persistent reader bindings
 
+The [32K boundary test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+also binds 256 queries to the same 32,767-row Host history. The replica
+has 2,048 blocks of 16 rows and one 2 MiB INT32 block table. On a second
+identical bind it keeps the table address, writes zero KV and index bytes,
+and requests less than 32 KiB from the calling thread's Rust allocator.
+The test excludes initial allocation, first placement, execution and any
+provider storage. Before borrowing the rows this case requested 4,771,772
+bytes on macOS arm64, including two temporary tables.
+
 The [window test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
 varies two query lengths over an immutable 48-row bank. Each row holds
 two FP32 keys and two FP32 values. The test compares reader results with
