@@ -296,6 +296,22 @@ impl JointAttention {
         };
         op.transpose(&y, &[0, 2, 1, 3])
     }
+    /// Reuse the phase table for queries covering just the trailing raster.
+    fn suffix(&self, op: &mut OpBuilder<'_>, start: i64) -> Result<Self> {
+        let [cos, sin] = self
+            .phases
+            .as_ref()
+            .ok_or_else(|| invalid("missing raster phases"))?;
+        Ok(Self {
+            phases: Some([
+                slice(op, cos, start, i64::MAX)?,
+                slice(op, sin, start, i64::MAX)?,
+            ]),
+            mask: None,
+            heads: self.heads,
+            width: self.width,
+        })
+    }
     fn rotate(&self, op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
         self.rotate_layout(op, x, RotaryLayout::AdjacentPairs)
     }
@@ -521,12 +537,22 @@ impl<M> DualStream<M> {
         activation: &FlowActivation,
         parallel: Option<(Value, Value)>,
     ) -> Result<Value> {
-        let [_, _, gate, shift, scale, ff_gate] = params;
+        let gate = &params[2];
         let y = self.output.forward(op, attention)?;
-        let mut x = residual(op, &x, &gate, y)?;
+        let mut x = residual(op, &x, gate, y)?;
         if let Some((gate, y)) = parallel {
             x = residual(op, &x, &gate, y)?;
         }
+        self.feed_forward(op, x, params, activation)
+    }
+    fn feed_forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        params: [Value; 6],
+        activation: &FlowActivation,
+    ) -> Result<Value> {
+        let [_, _, _, shift, scale, ff_gate] = params;
         let norm = affine(op, &x, &shift, &scale, 1e-6)?;
         let y = self.up.forward(op, norm)?;
         let y = activation.apply(op, y, self.down.input_width())?;
@@ -545,6 +571,24 @@ impl<M> DualBlock<M> {
         split: i64,
         activation: &FlowActivation,
     ) -> Result<[Value; 2]> {
+        self.conditioned(
+            op,
+            attention,
+            [text, image],
+            [t, i],
+            (split, None),
+            activation,
+        )
+    }
+    fn conditioned(
+        &self,
+        op: &mut OpBuilder<'_>,
+        attention: &JointAttention,
+        [text, image]: [Value; 2],
+        [t, i]: [[Value; 6]; 2],
+        (split, cross): (i64, Option<caption::CaptionQuery<'_>>),
+        activation: &FlowActivation,
+    ) -> Result<[Value; 2]> {
         let a = affine(op, &text, &t[0], &t[1], 1e-6)?;
         let z = affine(op, &image, &i[0], &i[1], 1e-6)?;
         let joined = attention.forward(
@@ -556,7 +600,15 @@ impl<M> DualBlock<M> {
         let left = slice(op, &joined, 0, split)?;
         let right = slice(op, &joined, split, i64::MAX)?;
         let text = self.text.finish(op, text, left, t, activation, None)?;
-        let image = self.image.finish(op, image, right, i, activation, None)?;
+        let image = if let Some(cross) = cross {
+            let y = self.image.output.forward(op, right)?;
+            let x = residual(op, &image, &i[2], y.clone())?;
+            let extra = cross.forward(op, &y, &a)?;
+            let x = op.add(&x, &extra)?;
+            self.image.feed_forward(op, x, i, activation)?
+        } else {
+            self.image.finish(op, image, right, i, activation, None)?
+        };
         Ok([text, image])
     }
 }
@@ -570,8 +622,24 @@ impl<M> SingleBlock<M> {
         [shift, scale, gate]: [Value; 3],
         activation: &FlowActivation,
     ) -> Result<Value> {
+        self.conditioned(op, attention, x, [shift, scale, gate], activation, None)
+    }
+    fn conditioned(
+        &self,
+        op: &mut OpBuilder<'_>,
+        attention: &JointAttention,
+        x: Value,
+        [shift, scale, gate]: [Value; 3],
+        activation: &FlowActivation,
+        cross: Option<caption::CaptionQuery<'_>>,
+    ) -> Result<Value> {
         let norm = affine(op, &x, &shift, &scale, 1e-6)?;
         let attended = attention.forward(op, &self.attention, &norm, None)?;
+        let attended = if let Some(cross) = cross {
+            cross.add_to_raster(op, &attended, &norm)?
+        } else {
+            attended
+        };
         let up = self.up.forward(op, norm)?;
         let up = activation.apply(op, up, self.up.input_width() * 4)?;
         let joined = op.onnx(
@@ -881,5 +949,7 @@ pub mod shared;
 
 pub mod distilled;
 
+mod caption;
 pub mod refined;
 pub mod video;
+pub use caption::CaptionAttention;

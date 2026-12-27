@@ -234,14 +234,7 @@ impl HistoryAttention {
             let mut prepare = |x| attention.prepare(op, x, None, None);
             let [q, k, v] = [prepare(q)?, prepare(k)?, prepare(v)?];
             let y = if last {
-                let [cos, sin] = attention.phases.as_ref().ok_or_else(bad)?;
-                let suffix = JointAttention {
-                    phases: Some([
-                        slice(op, cos, layout.prefix, i64::MAX)?,
-                        slice(op, sin, layout.prefix, i64::MAX)?,
-                    ]),
-                    ..JointAttention::without_positions(m.heads, d / m.heads)
-                };
+                let suffix = attention.suffix(op, layout.prefix)?;
                 let q = suffix.rotate(op, &q)?;
                 let k = attention.rotate(op, &k)?;
                 attention.attend(op, &q, &k, &v, None)?

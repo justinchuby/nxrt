@@ -9,9 +9,16 @@ enum Fixture {
     V15,
     Spatial,
     Volume,
+    Motif {
+        vision: bool,
+        dual: bool,
+        single: bool,
+        decoder: usize,
+    },
 }
 fn weights(dir: &Path, kind: Fixture) {
     use Fixture::*;
+    let motif = matches!(kind, Motif { .. });
     let v15 = matches!(kind, V15);
     let packed = matches!(kind, Framepack);
 
@@ -40,72 +47,27 @@ fn weights(dir: &Path, kind: Fixture) {
                 _ => &[16, 2, 1, 2, 2],
             };
             layer("x_embedder.proj", kernel, true);
-            layer(
-                "context_embedder.time_text_embed.timestep_embedder.linear_1",
-                &[16, 256],
-                true,
-            );
-            layer(
-                "context_embedder.time_text_embed.timestep_embedder.linear_2",
-                &[16, 16],
-                true,
-            );
-            layer(
-                "context_embedder.time_text_embed.text_embedder.linear_1",
-                &[16, 10],
-                true,
-            );
-            layer(
-                "context_embedder.time_text_embed.text_embedder.linear_2",
-                &[16, 16],
-                true,
-            );
-            layer("context_embedder.proj_in", &[16, 10], true);
-            layer(
-                "context_embedder.token_refiner.refiner_blocks.0.norm1",
-                &[16],
-                true,
-            );
-            layer(
-                "context_embedder.token_refiner.refiner_blocks.0.attn.to_q",
-                &[16, 16],
-                true,
-            );
-            layer(
-                "context_embedder.token_refiner.refiner_blocks.0.attn.to_k",
-                &[16, 16],
-                true,
-            );
-            layer(
-                "context_embedder.token_refiner.refiner_blocks.0.attn.to_v",
-                &[16, 16],
-                true,
-            );
-            layer(
-                "context_embedder.token_refiner.refiner_blocks.0.attn.to_out.0",
-                &[16, 16],
-                true,
-            );
-            layer(
-                "context_embedder.token_refiner.refiner_blocks.0.norm2",
-                &[16],
-                true,
-            );
-            layer(
-                "context_embedder.token_refiner.refiner_blocks.0.ff.net.0.proj",
-                &[64, 16],
-                true,
-            );
-            layer(
-                "context_embedder.token_refiner.refiner_blocks.0.ff.net.2",
-                &[16, 64],
-                true,
-            );
-            layer(
-                "context_embedder.token_refiner.refiner_blocks.0.norm_out.linear",
-                &[32, 16],
-                true,
-            );
+            if motif {
+                layer("context_embedder.linear_1", &[16, 10], true);
+                layer("context_embedder.linear_2", &[16, 16], true);
+            } else {
+                for (key, width) in [("timestep", 256), ("text", 10)] {
+                    let name = format!("context_embedder.time_text_embed.{key}_embedder");
+                    layer(&format!("{name}.linear_1"), &[16, width], true);
+                    layer(&format!("{name}.linear_2"), &[16, 16], true);
+                }
+                layer("context_embedder.proj_in", &[16, 10], true);
+                let n = "context_embedder.token_refiner.refiner_blocks.0";
+                for norm in ["norm1", "norm2"] {
+                    layer(&format!("{n}.{norm}"), &[16], true);
+                }
+                for proj in ["to_q", "to_k", "to_v", "to_out.0"] {
+                    layer(&format!("{n}.attn.{proj}"), &[16, 16], true);
+                }
+                layer(&format!("{n}.ff.net.0.proj"), &[64, 16], true);
+                layer(&format!("{n}.ff.net.2"), &[16, 64], true);
+                layer(&format!("{n}.norm_out.linear"), &[32, 16], true);
+            }
             layer("transformer_blocks.0.norm1.linear", &[96, 16], true);
             layer("transformer_blocks.0.norm1_context.linear", &[96, 16], true);
             layer("transformer_blocks.0.attn.norm_q", &[8], false);
@@ -137,11 +99,13 @@ fn weights(dir: &Path, kind: Fixture) {
                 layer("clean_x_embedder.proj_2x", &[16, 2, 2, 4, 4], true);
                 layer("clean_x_embedder.proj_4x", &[16, 2, 4, 8, 8], true);
             }
-            if v15 {
+            if v15 || matches!(kind, Motif { vision: true, .. }) {
                 layer("image_embedder.norm_in", &[6], true);
                 layer("image_embedder.linear_1", &[6, 6], true);
                 layer("image_embedder.linear_2", &[16, 6], true);
                 layer("image_embedder.norm_out", &[16], true);
+            }
+            if v15 {
                 layer("cond_type_embed", &[3, 16], false);
             }
             if matches!(kind, V15 | Volume) {
@@ -153,14 +117,14 @@ fn weights(dir: &Path, kind: Fixture) {
             let stem = match kind {
                 V15 => "time_embed",
                 Spatial | Volume => "time_guidance_embed",
-                Video | Framepack => "time_text_embed",
+                Video | Framepack | Motif { .. } => "time_text_embed",
             };
             let mut time = |name: &str| {
                 layer(&format!("{stem}.{name}.linear_1"), &[16, 256], true);
                 layer(&format!("{stem}.{name}.linear_2"), &[16, 16], true);
             };
             time("timestep_embedder");
-            if !v15 {
+            if !v15 && !motif {
                 time("guidance_embedder");
             }
             if matches!(kind, V15 | Volume) {
@@ -170,15 +134,48 @@ fn weights(dir: &Path, kind: Fixture) {
                 layer("time_text_embed.text_embedder.linear_1", &[16, 8], true);
                 layer("time_text_embed.text_embedder.linear_2", &[16, 16], true);
             }
-            if !v15 {
-                layer("single_transformer_blocks.0.attn.norm_q", &[8], false);
-                layer("single_transformer_blocks.0.attn.norm_k", &[8], false);
-                layer("single_transformer_blocks.0.attn.to_q", &[16, 16], true);
-                layer("single_transformer_blocks.0.attn.to_k", &[16, 16], true);
-                layer("single_transformer_blocks.0.attn.to_v", &[16, 16], true);
-                layer("single_transformer_blocks.0.norm.linear", &[48, 16], true);
-                layer("single_transformer_blocks.0.proj_mlp", &[64, 16], true);
-                layer("single_transformer_blocks.0.proj_out", &[16, 80], true);
+            let depth = if v15 {
+                0
+            } else if motif {
+                2
+            } else {
+                1
+            };
+            for i in 0..depth {
+                let n = format!("single_transformer_blocks.{i}");
+                for key in ["norm_q", "norm_k"] {
+                    layer(&format!("{n}.attn.{key}"), &[8], false);
+                }
+                for key in ["to_q", "to_k", "to_v"] {
+                    layer(&format!("{n}.attn.{key}"), &[16, 16], true);
+                }
+                layer(&format!("{n}.norm.linear"), &[48, 16], true);
+                layer(&format!("{n}.proj_mlp"), &[64, 16], true);
+                layer(&format!("{n}.proj_out"), &[16, 80], true);
+            }
+            if let Motif {
+                dual,
+                single,
+                decoder,
+                ..
+            } = kind
+            {
+                let mut cross = |n: &str| {
+                    for key in ["norm_q", "norm_k"] {
+                        layer(&format!("{n}.cross_attn.{key}"), &[8], false);
+                    }
+                    for key in ["to_q", "to_k", "to_v", "to_out.0"] {
+                        layer(&format!("{n}.cross_attn.{key}"), &[16, 16], true);
+                    }
+                };
+                if dual {
+                    cross("transformer_blocks.0");
+                }
+                if single {
+                    for i in 0..depth - decoder {
+                        cross(&format!("single_transformer_blocks.{i}"));
+                    }
+                }
             }
         },
     );
@@ -470,6 +467,206 @@ fn hunyuan_image_spatial_and_volumetric_predictions() -> Result<()> {
         };
         write(root.path(), "transformer/config.json", cfg);
         assert!(build(extent, tokens).is_err());
+    }
+    Ok(())
+}
+
+// Diffusers 0fe91f03 CPU. Test both cross-attention switches independently,
+// including a decoder restart from the original patches.
+#[test]
+fn motif_video_text_attention_and_decoder() -> Result<()> {
+    for (vision, dual, single, decoder, reference) in [
+        (
+            false,
+            false,
+            false,
+            0,
+            [
+                -0.475113, -0.92462, -0.323856, -1.205751, -0.566489, -0.430931, -0.472892,
+                -0.399564, -0.311004, -1.311147, -0.358957, -1.265492, -0.372462, -0.493126,
+                -0.287007, -0.541032, -0.48351, -1.196035, -0.499907, -1.068928, -0.207811,
+                -0.500379, -0.344391, -0.484977, -0.345521, -1.304629, -0.284067, -1.341405,
+                -0.317697, -0.397026, -0.40856, -0.467066, 0.75415, 0.691175, 0.591038, 0.902197,
+                -0.796076, -1.229901, -0.663469, -1.305323, 0.624649, 0.802137, 0.603931, 0.818308,
+                -0.614826, -1.236838, -0.666904, -1.328423, 0.577464, 0.687304, 0.66718, 0.71286,
+                -0.78479, -1.333686, -0.824266, -1.32503, 0.618829, 0.851244, 0.629027, 0.783141,
+                -0.665716, -1.341365, -0.579291, -1.192683,
+            ],
+        ),
+        (
+            true,
+            true,
+            true,
+            0,
+            [
+                -0.411313, -0.437091, -0.310864, -0.606007, -0.474908, 0.166807, -0.547177,
+                0.10461, -0.301525, -0.698915, -0.322688, -0.668102, -0.497989, 0.080476,
+                -0.444711, 0.030378, -0.410881, -0.658686, -0.415835, -0.538701, -0.357117,
+                0.027102, -0.412011, 0.088592, -0.323083, -0.676843, -0.290347, -0.714283,
+                -0.444225, 0.124239, -0.524117, 0.106371, 0.261954, -0.280921, 0.180935, -0.127954,
+                -0.342346, -0.254993, -0.19329, -0.173313, 0.269671, -0.153905, 0.240336,
+                -0.128281, -0.136922, -0.258382, -0.166767, -0.316025, 0.256512, -0.156919,
+                0.256383, -0.213072, -0.290828, -0.432046, -0.322377, -0.35271, 0.226088,
+                -0.144531, 0.28282, -0.167601, -0.177177, -0.252203, -0.122145, -0.228371,
+            ],
+        ),
+        (
+            true,
+            true,
+            true,
+            1,
+            [
+                -0.208638, -0.767024, -0.092409, -0.995821, -1.227757, 0.433623, -0.809884,
+                0.354712, 0.026945, -0.982812, -0.039959, -0.946625, -0.745275, 0.281759,
+                -0.703011, 0.22299, -0.221181, -0.980553, -0.224206, -0.856031, -0.718557,
+                0.235215, -0.963726, 0.325273, -0.061842, -1.070772, 0.065362, -1.019082,
+                -0.650254, 0.355443, -0.774624, 0.30649, 0.711909, 0.8681, 0.330174, 0.778715,
+                -0.217037, -1.603874, -0.000488, -1.277685, 0.142611, 0.747604, 0.165423, 0.810888,
+                0.126552, -1.312164, 0.085838, -1.446995, 0.353469, 0.865449, 0.5065, 0.905845,
+                -0.144229, -1.797481, -0.173748, -1.760951, 0.243978, 0.779181, 0.153075, 0.723197,
+                0.05655, -1.36865, 0.152333, -1.244647,
+            ],
+        ),
+        (
+            true,
+            true,
+            false,
+            0,
+            [
+                -0.334524, -0.434013, -0.224199, -0.599641, -0.493728, 0.075801, -0.563779,
+                0.003244, -0.21267, -0.692362, -0.235315, -0.661599, -0.518984, -0.023353,
+                -0.46538, -0.071183, -0.328537, -0.65342, -0.336155, -0.534379, -0.378757,
+                -0.069377, -0.431988, -0.005164, -0.235678, -0.669777, -0.200962, -0.707858,
+                -0.463576, 0.021953, -0.545351, 0.001721, 0.215997, -0.232725, 0.125743, -0.076191,
+                -0.25811, -0.184455, -0.100243, -0.09503, 0.213545, -0.099532, 0.185825, -0.075192,
+                -0.041424, -0.175751, -0.07267, -0.234844, 0.207424, -0.105712, 0.208615,
+                -0.163581, -0.200542, -0.355286, -0.235122, -0.278911, 0.170389, -0.091489,
+                0.226135, -0.112644, -0.083527, -0.172372, -0.026115, -0.145255,
+            ],
+        ),
+        (
+            true,
+            false,
+            true,
+            0,
+            [
+                -0.594045, -0.921121, -0.420473, -1.189328, -0.564189, -0.233892, -0.479601,
+                -0.261411, -0.404235, -1.292471, -0.451977, -1.250555, -0.373806, -0.351783,
+                -0.286534, -0.398429, -0.568459, -1.183085, -0.598622, -1.06007, -0.204898,
+                -0.358925, -0.345019, -0.315454, -0.441563, -1.291001, -0.377624, -1.320497,
+                -0.322397, -0.257107, -0.41004, -0.326368, 0.826557, 0.55624, 0.654505, 0.801127,
+                -0.952372, -1.273137, -0.804489, -1.334584, 0.680404, 0.690341, 0.657979, 0.70563,
+                -0.7431, -1.254042, -0.794519, -1.349278, 0.621608, 0.574469, 0.722277, 0.591678,
+                -0.897035, -1.352732, -0.956935, -1.351032, 0.680116, 0.745519, 0.685139, 0.67143,
+                -0.802406, -1.365454, -0.708009, -1.208658,
+            ],
+        ),
+        (
+            true,
+            false,
+            false,
+            2,
+            [
+                -0.382044, -1.451014, -0.329614, -1.676268, -0.111311, -0.492479, 0.002126,
+                -0.288045, -0.384571, -1.558181, -0.374955, -1.560209, 0.121122, -0.211379,
+                0.161755, -0.315658, -0.383931, -1.430094, -0.387506, -1.427851, 0.180947,
+                -0.522589, 0.112757, -0.557465, -0.385045, -1.676036, -0.38517, -1.562794,
+                0.166169, -0.22448, 0.087303, -0.162007, 0.384547, 0.283016, 0.264074, 0.26636,
+                -0.460633, -1.134189, -0.332129, -1.108878, 0.328812, 0.01706, 0.304843, 0.072041,
+                -0.358599, -1.119239, -0.353841, -1.168566, 0.23972, 0.106183, 0.273137, 0.1626,
+                -0.416316, -1.136825, -0.449213, -1.133757, 0.314858, 0.124858, 0.35017, 0.006465,
+                -0.372277, -1.172448, -0.353954, -1.100454,
+            ],
+        ),
+    ] {
+        let root = tempdir()?;
+        let dir = root.path().join("transformer");
+        let mut cfg = json!({
+            "_class_name":"MotifVideoTransformer3DModel","in_channels":2,"out_channels":2,
+            "num_attention_heads":2,"attention_head_dim":8,"num_layers":1,"num_single_layers":2,
+            "num_decoder_layers":decoder,"mlp_ratio":4.0,"patch_size":2,"patch_size_t":1,
+            "qk_norm":"rms_norm","norm_type":"layer_norm","text_embed_dim":10,
+            "image_embed_dim":vision.then_some(6),"rope_theta":256.0,"rope_axes_dim":[4,2,2],
+            "enable_text_cross_attention_dual":dual,"enable_text_cross_attention_single":single
+        });
+        write(root.path(), "transformer/config.json", cfg.clone());
+        weights(
+            &dir,
+            Fixture::Motif {
+                vision,
+                dual,
+                single,
+                decoder,
+            },
+        );
+        let build = |tokens| {
+            import_motif_video(
+                &dir,
+                VideoGeometry {
+                    batch: 1,
+                    text_tokens: 3,
+                    extent: [2, 4, 4],
+                },
+                tokens,
+                Limits::default(),
+                WeightLimits::default(),
+                dance::limits(),
+                Arc::new(Admission),
+            )
+        };
+        assert!(build((!vision).then_some(2)).is_err());
+        let graph = build(vision.then_some(2))?;
+        let cross = usize::from(dual) + usize::from(single) * (2 - decoder);
+        let attentions = graph
+            .graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "Attention")
+            .collect::<Vec<_>>();
+        assert_eq!(attentions.len(), 3 + cross);
+        // Vision tokens never enter the extra text K/V stream.
+        assert_eq!(
+            attentions
+                .iter()
+                .filter(|node| {
+                    let id = node.inputs()[1].unwrap();
+                    graph.graph.value(id).shape()[2].as_static() == Some(3)
+                })
+                .count(),
+            cross
+        );
+        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&values(64), &[1, 2, 2, 4, 4])?,
+        )
+        .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+        );
+        if vision {
+            req = req.with_input(
+                "image_embeds",
+                Tensor::from_slice_f32(&values(12), &[1, 2, 6])?,
+            );
+        }
+        let result = engine.run_pipeline_outputs(req)?;
+        let y = result.aggregate("noise_pred").unwrap();
+        assert_eq!(y.shape(), [1, 2, 2, 4, 4]);
+        for (i, (a, b)) in y.to_vec_f32()?.iter().zip(reference).enumerate() {
+            assert!(
+                (a - b).abs() < 5e-5,
+                "{dual} {single} {decoder} at {i}: {a} vs {b}"
+            );
+        }
+        cfg["num_decoder_layers"] = json!(3);
+        write(root.path(), "transformer/config.json", cfg);
+        assert!(build(vision.then_some(2)).is_err());
     }
     Ok(())
 }

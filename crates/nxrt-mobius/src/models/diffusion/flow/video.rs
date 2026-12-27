@@ -1,4 +1,4 @@
-//! Joint image/video and prompt streams with a time-conditioned text refiner.
+//! Joint image/video and prompt streams with projected or time-refined text.
 use super::*;
 mod history;
 use crate::{
@@ -87,9 +87,45 @@ impl TextProjection {
 pub struct ExtraContext {
     pub types: Parameter,
     pub text: TextProjection,
-    pub image_tokens: usize,
-    pub image_norms: [LayerNorm; 2],
-    pub image: [Linear; 2],
+    pub vision: VisionProjection,
+}
+pub struct VisionProjection {
+    pub tokens: usize,
+    pub norms: [LayerNorm; 2],
+    pub layers: [Linear; 2],
+}
+impl VisionProjection {
+    fn input(&self, g: &mut GraphBuilder, b: usize) -> Result<Value> {
+        g.input(
+            "image_embeds",
+            F,
+            vec![
+                b.into(),
+                self.tokens.into(),
+                self.layers[0].input_width().into(),
+            ],
+        )
+    }
+    fn project(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
+        let x = self.norms[0].forward(op, x)?;
+        let x = mlp(op, &self.layers, x, Activation::GeluErf)?;
+        self.norms[1].forward(op, x)
+    }
+}
+pub enum VideoPrompt {
+    Refined {
+        refiner: Box<TokenRefiner>,
+        context: VideoContext,
+    },
+    Projected(Box<ProjectedPrompt>),
+}
+pub struct ProjectedPrompt {
+    pub text: [Linear; 2],
+    pub vision: Option<VisionProjection>,
+    pub dual_cross: Vec<CaptionAttention>,
+    pub single_cross: Vec<CaptionAttention>,
+    /// Trailing single-stream blocks that restart from the input patches.
+    pub decoder_layers: usize,
 }
 pub enum VideoContext {
     Text(Option<Box<TextProjection>>),
@@ -112,8 +148,7 @@ pub struct JointVideo<const N: usize = 3> {
     pub time: TimeEmbedding,
     pub guidance: Option<TimeEmbedding>,
     pub reference_time: Option<ReferenceTime>,
-    pub refiner: TokenRefiner,
-    pub context: VideoContext,
+    pub prompt: VideoPrompt,
     pub history: Option<PackedHistory>,
     pub dual: Vec<DualBlock>,
     pub single: Vec<SingleBlock>,
@@ -147,7 +182,7 @@ impl ExtraContext {
             "Expand",
             &[
                 (&bias).into(),
-                Input::Ints(&[1, 1, 1, self.image_tokens as i64]),
+                Input::Ints(&[1, 1, 1, self.vision.tokens as i64]),
             ],
             &[],
         )?;
@@ -155,15 +190,13 @@ impl ExtraContext {
             "Pad",
             &[
                 (&bias).into(),
-                Input::Ints(&[0, (sequence - self.image_tokens) as i64]),
+                Input::Ints(&[0, (sequence - self.vision.tokens) as i64]),
                 Input::F32(0.),
                 Input::Ints(&[3]),
             ],
             &[],
         )?;
-        let image = self.image_norms[0].forward(op, image)?;
-        let image = mlp(op, &self.image, image, Activation::GeluErf)?;
-        let image = self.image_norms[1].forward(op, image)?;
+        let image = self.vision.project(op, image)?;
         let types = read_parameter(op, &self.types, F)?;
         let mut tag = |x: Value, i| {
             let row = op.onnx("Gather", &[(&types).into(), Input::I64(i)], &[])?;
@@ -201,18 +234,34 @@ impl<const N: usize> JointVideo<N> {
             return Err(bad());
         }
         let d = self.output.input_width();
-        let mut text_len = n;
-        if let VideoContext::Multimodal(c) = &self.context {
+        let (input_width, context, projected) = match &self.prompt {
+            VideoPrompt::Refined { refiner, context } => {
+                (refiner.input.input_width(), Some(context), None)
+            }
+            VideoPrompt::Projected(p) => (p.text[0].input_width(), None, Some(p.as_ref())),
+        };
+        let decoder = projected.map_or(0, |p| p.decoder_layers);
+        let encoder = self.single.len().checked_sub(decoder).ok_or_else(bad)?;
+        if projected.is_some_and(|p| {
+            (!p.dual_cross.is_empty() && p.dual_cross.len() != self.dual.len())
+                || (!p.single_cross.is_empty() && p.single_cross.len() != encoder)
+        }) {
+            return Err(bad());
+        }
+        let vision = projected.and_then(|p| p.vision.as_ref());
+        let vision_len = vision.map_or(0, |v| v.tokens);
+        let mut text_len = n.checked_add(vision_len).ok_or_else(bad)?;
+        if let Some(VideoContext::Multimodal(c)) = context {
             text_len = n
                 .checked_add(c.text.tokens)
-                .and_then(|v| v.checked_add(c.image_tokens))
+                .and_then(|v| v.checked_add(c.vision.tokens))
                 .ok_or_else(bad)?;
         }
-        if let VideoContext::Text(Some(c)) = &self.context {
+        if let Some(VideoContext::Text(Some(c))) = context {
             text_len = n.checked_add(c.tokens).ok_or_else(bad)?;
         }
         let history_len = if let Some(pack) = &self.history {
-            if !matches!(self.context, VideoContext::Pooled(_)) {
+            if !matches!(context, Some(VideoContext::Pooled(_))) {
                 return Err(bad());
             }
             text_len = text_len.checked_add(pack.image_tokens).ok_or_else(bad)?;
@@ -258,12 +307,24 @@ impl<const N: usize> JointVideo<N> {
         let text = g.input(
             "encoder_hidden_states",
             F,
-            vec![b.into(), n.into(), self.refiner.input.input_width().into()],
+            vec![b.into(), n.into(), input_width.into()],
         )?;
         let t = g.input("timestep", F, vec![b.into()])?;
-        let mut text = self
-            .refiner
-            .forward(&mut g.ops(), text, t.clone(), heads, d)?;
+        let mut text = match &self.prompt {
+            VideoPrompt::Refined { refiner, .. } => {
+                refiner.forward(&mut g.ops(), text, t.clone(), heads, d)?
+            }
+            VideoPrompt::Projected(p) => mlp(&mut g.ops(), &p.text, text, Activation::GeluTanh)?,
+        };
+        if let Some(vision) = vision {
+            let x = vision.input(&mut g, b)?;
+            let y = vision.project(&mut g.ops(), x)?;
+            text = g.ops().onnx(
+                "Concat",
+                &[(&y).into(), (&text).into()],
+                &[("axis", Attribute::Int(1))],
+            )?;
+        }
         let mut cond = self.time.forward(&mut g.ops(), t)?;
         if let Some(reference) = &self.reference_time {
             let (ReferenceTime::Sum(layer) | ReferenceTime::Mean(layer)) = reference;
@@ -281,8 +342,9 @@ impl<const N: usize> JointVideo<N> {
             let y = layer.forward(&mut g.ops(), x)?;
             cond = g.ops().add(&cond, &y)?;
         }
-        let mask = match &self.context {
-            VideoContext::Text(projection) => {
+        let mask = match context {
+            None => None,
+            Some(VideoContext::Text(projection)) => {
                 if let Some(layer) = projection {
                     let x = layer.input(&mut g, b)?;
                     text = g.ops().onnx(
@@ -293,7 +355,7 @@ impl<const N: usize> JointVideo<N> {
                 }
                 None
             }
-            VideoContext::Pooled(layers) => {
+            Some(VideoContext::Pooled(layers)) => {
                 let x = g.input(
                     "pooled_projections",
                     F,
@@ -303,17 +365,9 @@ impl<const N: usize> JointVideo<N> {
                 cond = g.ops().add(&cond, &y)?;
                 None
             }
-            VideoContext::Multimodal(c) => {
+            Some(VideoContext::Multimodal(c)) => {
                 let x = c.text.input(&mut g, b)?;
-                let z = g.input(
-                    "image_embeds",
-                    F,
-                    vec![
-                        b.into(),
-                        c.image_tokens.into(),
-                        c.image[0].input_width().into(),
-                    ],
-                )?;
+                let z = c.vision.input(&mut g, b)?;
                 let (y, mask) = c.combine(&mut g.ops(), text, x, z, seq)?;
                 text = y;
                 Some(mask)
@@ -359,23 +413,77 @@ impl<const N: usize> JointVideo<N> {
         };
         let split = text_len as i64;
         let activation = FlowActivation::GeluTanh;
-        for block in &self.dual {
+        let original = image.clone();
+        let rotary = projected
+            .filter(|p| decoder > 0 || !p.dual_cross.is_empty() || !p.single_cross.is_empty())
+            .map(|_| attention.suffix(op, split))
+            .transpose()?;
+        let cross = |layer| {
+            rotary
+                .as_ref()
+                .zip(layer)
+                .map(|(rotary, layer)| caption::CaptionQuery {
+                    layer,
+                    rotary,
+                    start: vision_len as i64,
+                    split,
+                })
+        };
+        for (i, block) in self.dual.iter().enumerate() {
             let a = modulate(op, &block.text.modulation, &cond, d)?;
             let b = modulate(op, &block.image.modulation, &cond, d)?;
-            [text, image] =
-                block.forward(op, &attention, [text, image], [a, b], split, &activation)?;
-        }
-        if !self.single.is_empty() {
-            let mut x = op.onnx(
-                "Concat",
-                &[(&text).into(), (&image).into()],
-                &[("axis", Attribute::Int(1))],
+            let caption = cross(projected.and_then(|p| p.dual_cross.get(i)));
+            [text, image] = block.conditioned(
+                op,
+                &attention,
+                [text, image],
+                [a, b],
+                (split, caption),
+                &activation,
             )?;
-            for block in &self.single {
+        }
+        let join = |op: &mut OpBuilder<'_>, left: &Value, right: &Value| {
+            op.onnx(
+                "Concat",
+                &[left.into(), right.into()],
+                &[("axis", Attribute::Int(1))],
+            )
+        };
+        if encoder > 0 {
+            let mut x = join(op, &text, &image)?;
+            for (i, block) in self.single[..encoder].iter().enumerate() {
                 let params = modulate(op, &block.modulation, &cond, d)?;
-                x = block.forward(op, &attention, x, params, &activation)?;
+                let caption = cross(projected.and_then(|p| p.single_cross.get(i)));
+                x = block.conditioned(op, &attention, x, params, &activation, caption)?;
             }
             image = slice(op, &x, split, i64::MAX)?;
+        }
+        if decoder > 0 {
+            // The encoder's video rows become stationary context. Original
+            // patches restart at the same video coordinates.
+            let count = seq - text_len;
+            // Reuse the raster table. Identity phases for the encoder
+            // states avoid serializing a second grid of trigonometric data.
+            let mut local = rotary.ok_or_else(bad)?;
+            let [cos, sin] = local.phases.as_mut().ok_or_else(bad)?;
+            for (phase, value) in [(cos, 1.), (sin, 0.)] {
+                *phase = op.onnx(
+                    "Pad",
+                    &[
+                        (&*phase).into(),
+                        Input::Ints(&[count as i64, 0]),
+                        Input::F32(value),
+                        Input::Ints(&[1]),
+                    ],
+                    &[],
+                )?;
+            }
+            let mut x = join(op, &image, &original)?;
+            for block in &self.single[encoder..] {
+                let params = modulate(op, &block.modulation, &cond, d)?;
+                x = block.forward(op, &local, x, params, &activation)?;
+            }
+            image = slice(op, &x, count as i64, i64::MAX)?;
         }
         if history_len > 0 {
             image = slice(op, &image, history_len as i64, i64::MAX)?;
