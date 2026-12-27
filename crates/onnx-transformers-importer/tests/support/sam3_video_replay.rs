@@ -1,4 +1,9 @@
 use super::*;
+use nxrt_engine::pipeline::frame_bank::{
+    ExternalMaskFrame, ExternalMaskFrameInitializer, FrameBankRuntime, FrameHistory,
+    FrameMemoryEncoder, FramePredictionRequest, FramePropagation, FramePropagationInput,
+    FrameUpdatePlan, FrameUpdateRuntime, PropagatedFrameUpdate,
+};
 use nxrt_session::{
     ExecutionProviderOrder,
     state::{BundleOwner, InvocationSession, StateHandle, StateValue},
@@ -245,26 +250,63 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         )
         .unwrap_or_else(|e| panic!("{e:#}"))
     };
+    let seed_fields = || {
+        vec![
+            (
+                "features",
+                Tensor::zeros(DataType::BFloat16, vec![3, 4, 1, 4]).unwrap(),
+            ),
+            (
+                "positions",
+                Tensor::zeros(DataType::Float32, vec![3, 4, 1, 4]).unwrap(),
+            ),
+            (
+                "pointers",
+                Tensor::zeros(DataType::Float32, vec![3, 1, 8]).unwrap(),
+            ),
+        ]
+    };
+    #[derive(Clone, Default)]
+    struct History {
+        conditioning: Vec<Sam3TrackerStoredFrame>,
+        tracked: Vec<Sam3TrackerStoredFrame>,
+    }
+    let mut bank = FrameBankRuntime::new(
+        native(reader.graph.clone(), reader.weights.clone()),
+        native(writer.graph.clone(), writer.weights.clone()),
+        seed_fields(),
+        History::default(),
+    )
+    .unwrap();
+    let mut driver = FrameUpdateRuntime::new(
+        FramePropagation::new(
+            session(packing.graph.clone(), packing.weights.clone(), "none"),
+            session(attention.graph.clone(), attention.weights.clone(), "none"),
+            session(
+                attention_without_pointers.graph.clone(),
+                attention_without_pointers.weights.clone(),
+                "none",
+            ),
+            session(masks.graph.clone(), masks.weights.clone(), "none"),
+            session(readout.graph.clone(), readout.weights.clone(), "none"),
+        )
+        .unwrap(),
+        FrameMemoryEncoder::new(session(entry.graph.clone(), entry.weights.clone(), "none"))
+            .unwrap(),
+        ExternalMaskFrameInitializer::new(
+            session(
+                composed_external.graph.clone(),
+                composed_external.weights.clone(),
+                "none",
+            ),
+            session(entry.graph.clone(), entry.weights.clone(), "none"),
+        )
+        .unwrap(),
+    );
     let mut writer = native(writer.graph, writer.weights);
     let mut reader = native(reader.graph, reader.weights);
     let seed = writer
-        .initial_fields(
-            "prior_frames",
-            vec![
-                (
-                    "features",
-                    Tensor::zeros(DataType::BFloat16, vec![3, 4, 1, 4]).unwrap(),
-                ),
-                (
-                    "positions",
-                    Tensor::zeros(DataType::Float32, vec![3, 4, 1, 4]).unwrap(),
-                ),
-                (
-                    "pointers",
-                    Tensor::zeros(DataType::Float32, vec![3, 1, 8]).unwrap(),
-                ),
-            ],
-        )
+        .initial_fields("prior_frames", seed_fields())
         .unwrap();
     let mut initial_masks = session(initial.graph, initial.weights, "none");
     let mut vision_session = session(vision.graph, vision.weights, "none");
@@ -475,6 +517,117 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             .unwrap();
         assert_eq!(encoded[0].shape, [4, 1, 4]);
         assert!(decoded[3].to_vec_f32()[0] > 0.);
+        let driver_prior = bank.pin().unwrap();
+        let stored = Sam3TrackerStoredFrame {
+            frame,
+            slot: frame as i64,
+        };
+        let result = if frame == 0 {
+            let external = [ExternalMaskFrame {
+                slot: 0,
+                mask: &Tensor::from_f32(&[1, 1, 4, 4], &[1.; 16]).unwrap(),
+                image_embeddings: coarse,
+                vision_features: vision,
+                fine_features: fine,
+                middle_features: middle,
+            }];
+            driver
+                .update(&mut bank, vec![], |prior, predictions| {
+                    assert!(predictions.is_empty());
+                    assert!(prior.conditioning.is_empty());
+                    Ok(FrameUpdatePlan {
+                        propagated: vec![],
+                        external_masks: &external,
+                        metadata: History {
+                            conditioning: vec![stored],
+                            tracked: vec![],
+                        },
+                    })
+                })
+                .unwrap()
+        } else {
+            let history = driver_prior.get().metadata();
+            let selection = selector
+                .select(frame, false, None, &history.conditioning, &history.tracked)
+                .unwrap();
+            let request = || {
+                vec![FramePredictionRequest {
+                    history: FrameHistory {
+                        slots: &selection.read_slots,
+                        relative_offsets: &selection.relative_offsets,
+                        pointer_slots: &selection.read_pointer_slots,
+                        normalized_pointer_offsets: None,
+                    },
+                    input: FramePropagationInput {
+                        vision_features: vision,
+                        vision_positions: vision_pos,
+                        fine_features: fine,
+                        middle_features: middle,
+                    },
+                }]
+            };
+            let plan = |slot, metadata: &History, predictions: &[nxrt_engine::pipeline::frame_bank::PropagatedFrame]| {
+                let mut next = metadata.clone();
+                next.tracked.push(stored);
+                Ok(FrameUpdatePlan {
+                    propagated: vec![PropagatedFrameUpdate {
+                        prediction_index: 0,
+                        slot,
+                        mask_logits: predictions[0].high_res_mask_logits.clone(),
+                        object_score_logits: predictions[0].object_score_logits.clone(),
+                    }],
+                    external_masks: &[],
+                    metadata: next,
+                })
+            };
+            if frame == 1 {
+                let error = driver
+                    .update(&mut bank, request(), |metadata, predictions| {
+                        plan(3, metadata, predictions)
+                    })
+                    .err()
+                    .expect("an out-of-range write must fail");
+                assert!(format!("{error:#}").contains("slot 3"));
+                let unchanged = bank.pin().unwrap();
+                assert_eq!(unchanged.version(), driver_prior.version());
+                assert!(unchanged.get().metadata().tracked.is_empty());
+            }
+            driver
+                .update(&mut bank, request(), |metadata, predictions| {
+                    plan(frame as usize, metadata, predictions)
+                })
+                .unwrap()
+        };
+        let version = result.initialized.version;
+        assert_eq!(
+            version.version().epoch(),
+            driver_prior.version().epoch() + 1
+        );
+        assert_eq!(version.get().metadata().conditioning.len(), 1);
+        assert_eq!(version.get().metadata().tracked.len(), frame as usize);
+        let (mask, object_pointer) = if frame == 0 {
+            let prediction = &result.initialized.predictions[0];
+            (&prediction.high_res_mask_logits, &prediction.object_pointer)
+        } else {
+            let prediction = &result.propagated[0];
+            (&prediction.high_res_mask_logits, &prediction.object_pointer)
+        };
+        assert_eq!(mask.as_bytes(), selected[1].as_bytes());
+        assert_eq!(object_pointer.as_bytes(), selected[2].as_bytes());
+        let actual_memory = bank
+            .read(&version, &[frame as i64], &[0], &[frame as i64])
+            .unwrap();
+        assert_eq!(actual_memory.features.as_bytes(), encoded[0].as_bytes());
+        // The reader applies the learned temporal position when gathering.
+        for (actual, expected) in actual_memory
+            .positions
+            .to_vec_f32()
+            .iter()
+            .zip(encoded[1].to_vec_f32())
+        {
+            assert_eq!(*actual, expected + 0.125);
+        }
+        assert_eq!(actual_memory.pointers.as_bytes(), selected[2].as_bytes());
         let write = |writer: &mut InvocationSession, slot, bank: &StateValue| {
             writer
                 .invoke(
@@ -494,10 +647,6 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             bank: update.state("next_frames").unwrap().clone(),
             conditioning: committed.conditioning.clone(),
             tracked: committed.tracked.clone(),
-        };
-        let stored = Sam3TrackerStoredFrame {
-            frame,
-            slot: frame as i64,
         };
         if frame == 0 {
             first_memory = Some(encoded[0].clone());
