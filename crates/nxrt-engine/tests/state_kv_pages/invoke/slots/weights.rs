@@ -118,7 +118,7 @@ fn bare_external_weights_branch_before_or_after_explicit_binding() -> anyhow::Re
         let bound = managed.run(branch.reserve(&branch.version()?)?, &feeds)?;
         assert_eq!(
             explicit.tensor("z")?.to_vec_f32(),
-            bound.outputs["z"].to_vec_f32()
+            bound.outputs["z"].as_tensor().unwrap().to_vec_f32()
         );
         for (output, slot) in [("a_out", "first"), ("b_out", "second")] {
             let manual = explicit.state(output)?.export()?;

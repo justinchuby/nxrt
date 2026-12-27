@@ -119,9 +119,9 @@ pub(super) fn invoke(
                 versions.insert(write.next, &result.states[&port.name]);
             }
         }
-        result.tensors = rows
+        result.outputs = rows
             .invoke(outputs, feeds, &versions, expected, selected, count)?
-            .tensors;
+            .outputs;
         if let Some(ids) = selected {
             for port in banks().filter(|p| !ids.contains(&p.id)) {
                 result.states.remove(&port.name);

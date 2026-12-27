@@ -48,7 +48,11 @@ fn loop_cancellation_rolls_back_both_fields_and_the_next_draw() -> Check {
     let ticket = head.reserve(cold.version())?;
     let cancel = ticket.cancellation();
     let attempt = step.stage(ticket, &feeds)?;
-    let draws = attempt.inspect()?["draws"].as_bytes().to_vec();
+    let draws = attempt.inspect()?["draws"]
+        .as_tensor()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
     assert_eq!(draws.len(), 32);
     assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
     assert!(attempt.publish().is_err());
@@ -57,8 +61,8 @@ fn loop_cancellation_rolls_back_both_fields_and_the_next_draw() -> Check {
 
     let mut retry = open(&model, &owner)?.bind_slots(&ports)?;
     let done = retry.run(head.reserve(cold.version())?, &feeds)?;
-    assert_eq!(done.outputs["draws"].shape, [2, 4]);
-    assert_eq!(done.outputs["draws"].as_bytes(), draws);
+    assert_eq!(done.outputs["draws"].as_tensor().unwrap().shape, [2, 4]);
+    assert_eq!(done.outputs["draws"].as_tensor().unwrap().as_bytes(), draws);
     let check = |slots: &StateSlots| -> Check {
         let fields = slots.get("solver")?.export_fields()?;
         assert_eq!(fields[0].1.to_vec_f32(), [-0.5, 2., 1.5, 2.]);
@@ -74,14 +78,14 @@ fn loop_cancellation_rolls_back_both_fields_and_the_next_draw() -> Check {
             head.reserve(&head.version()?)?,
             &[("trips", &int(&[], &[bound])), ("start", &boolean(start))],
         )?;
-        assert_eq!(empty.outputs["draws"].shape, [0, 4]);
+        assert_eq!(empty.outputs["draws"].as_tensor().unwrap().shape, [0, 4]);
         check(empty.state.get())?;
     }
     let once = int(&[], &[1]);
     let one = [("trips", &once), ("start", &yes)];
     for chunk in draws.chunks_exact(16) {
         let out = retry.run(sibling.reserve(&sibling.version()?)?, &one)?;
-        assert_eq!(out.outputs["draws"].as_bytes(), chunk);
+        assert_eq!(out.outputs["draws"].as_tensor().unwrap().as_bytes(), chunk);
     }
     check(sibling.pin()?.get())?;
     let expected = retry.run(sibling.reserve(&sibling.version()?)?, &one)?;
@@ -90,8 +94,8 @@ fn loop_cancellation_rolls_back_both_fields_and_the_next_draw() -> Check {
     let replay = retry.run(head.reserve(&restored)?, &one)?;
     for actual in [next, replay] {
         assert_eq!(
-            actual.outputs["draws"].as_bytes(),
-            expected.outputs["draws"].as_bytes()
+            actual.outputs["draws"].as_tensor().unwrap().as_bytes(),
+            expected.outputs["draws"].as_tensor().unwrap().as_bytes()
         );
         for ((_, a), (_, b)) in actual
             .state

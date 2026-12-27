@@ -247,7 +247,7 @@ impl ManagedWorkflow {
                             InvocationType::Tensor { dtype, shape } => {
                                 Some((port.name.as_str(), *dtype, shape.as_deref()))
                             }
-                            InvocationType::State { .. } => None,
+                            InvocationType::State { .. } | InvocationType::Collection(_) => None,
                         }),
                     )
                 };
@@ -694,7 +694,7 @@ impl WorkflowNodeHost for Host<'_> {
                 .outputs()
                 .iter()
                 .map(|p| p.name.clone())
-                .zip(results)
+                .zip(results.into_iter().map(SessionOutput::Tensor))
                 .collect()
         };
         for (port, name) in request.outputs {
@@ -703,7 +703,13 @@ impl WorkflowNodeHost for Host<'_> {
                 .with_context(|| format!("component {component} did not produce {port}"))?;
             request.values.insert(
                 name.clone(),
-                pipeline::native_tensor_to_value(component, port, result)?,
+                pipeline::native_tensor_to_value(
+                    component,
+                    port,
+                    result.into_tensor().with_context(|| {
+                        format!("component {component} output {port} requires a tensor")
+                    })?,
+                )?,
             );
         }
         Ok(true)

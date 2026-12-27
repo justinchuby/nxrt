@@ -204,7 +204,7 @@ fn verify(
 ) -> anyhow::Result<()> {
     let mut actual = HashMap::new();
     for (name, tensor) in result.outputs {
-        actual.insert(outputs[&name][0].clone(), tensor);
+        actual.insert(outputs[&name][0].clone(), tensor.into_tensor().unwrap());
     }
     for (b, (_, owner)) in bindings.iter().zip(owners) {
         let value = result.state.get().get(b.slot)?;

@@ -133,7 +133,10 @@ fn partial_import_and_cancel_cannot_publish_any_slot() -> anyhow::Result<()> {
             drop(pending);
             assert_eq!(store.live_page_counts()?, (0, 0));
             let output = p.run(head.reserve(base.version())?, &[("x", &x)])?;
-            assert_eq!(output.outputs["z"].to_vec_f32(), [4., 6.]);
+            assert_eq!(
+                output.outputs["z"].as_tensor().unwrap().to_vec_f32(),
+                [4., 6.]
+            );
             assert_eq!(output.state.version().epoch(), 1);
             assert!(matches!(
                 head.reserve(base.version()),
@@ -183,14 +186,26 @@ fn renamed_ports_handoff_read_and_fork_at_one_committed_cut() -> anyhow::Result<
     let mut reader = reader_session(owner)?.bind_slots(&[binding("first", "bank", None)])?;
     let read = reader.read(&head.pin()?, &[("query", &q)])?;
     assert_eq!(read.state.version(), old.version());
-    assert_eq!(read.outputs["result"].to_vec_f32(), [1., 2., 1., 2.]);
+    assert_eq!(
+        read.outputs["result"].as_tensor().unwrap().to_vec_f32(),
+        [1., 2., 1., 2.]
+    );
     let committed = pending.publish()?;
-    assert_eq!(committed.outputs["context"].to_vec_f32(), [2., 3., 2., 3.]);
+    assert_eq!(
+        committed.outputs["context"]
+            .as_tensor()
+            .unwrap()
+            .to_vec_f32(),
+        [2., 3., 2., 3.]
+    );
     let current = &committed.state;
     assert_eq!(current.get().get("first")?.history()?.length, 2);
     assert_eq!(current.get().get("second")?.history()?.length, 1);
     let read = reader.read(current, &[("query", &q)])?;
-    assert_eq!(read.outputs["result"].to_vec_f32(), [2., 3., 2., 3.]);
+    assert_eq!(
+        read.outputs["result"].as_tensor().unwrap().to_vec_f32(),
+        [2., 3., 2., 3.]
+    );
     assert!(
         reader
             .run(head.reserve(current.version())?, &[("query", &q)])
@@ -205,7 +220,10 @@ fn renamed_ports_handoff_read_and_fork_at_one_committed_cut() -> anyhow::Result<
         fork.reserve(&fork.version()?)?,
         &[("q", &q), ("q2", &q), ("k", &x), ("v", &x)],
     )?;
-    assert_eq!(other.outputs["context"].to_vec_f32(), [1., 2., 1., 2.]);
+    assert_eq!(
+        other.outputs["context"].as_tensor().unwrap().to_vec_f32(),
+        [1., 2., 1., 2.]
+    );
     assert_eq!(old.get().get("first")?.history()?.length, 1);
     assert_eq!(
         current.get().get("first")?.export()?[1].to_vec_f32(),
@@ -359,11 +377,17 @@ fn managed_components_share_only_authorized_cuts() -> anyhow::Result<()> {
     let inputs = [("q", &q), ("q2", &q), ("k", &row), ("v", &row)];
     components.run("advance", &fork, &inputs)?;
     assert_eq!(
-        components.run("inspect", &fork, &query)?["result"].to_vec_f32(),
+        components.run("inspect", &fork, &query)?["result"]
+            .as_tensor()
+            .unwrap()
+            .to_vec_f32(),
         [2., 3., 2., 3.]
     );
     assert_eq!(
-        components.run("inspect", &state, &query)?["result"].to_vec_f32(),
+        components.run("inspect", &state, &query)?["result"]
+            .as_tensor()
+            .unwrap()
+            .to_vec_f32(),
         [1., 2., 1., 2.]
     );
     assert_eq!(state.version()?, cut);
@@ -429,6 +453,9 @@ fn managed_admission_checks_actual_graph_type_lineage_and_owner() -> anyhow::Res
     assert!(format!("{error:#}").contains("descended"), "{error:#}");
     Ok(())
 }
+
+#[path = "slots/collections.rs"]
+mod collections;
 
 #[path = "slots/recovery.rs"]
 mod recovery;

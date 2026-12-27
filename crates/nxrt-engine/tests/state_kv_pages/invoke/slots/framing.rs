@@ -109,17 +109,29 @@ fn frame_phase_survives_handoff_and_cancelled_or_rejected_calls_spend_no_epoch()
     let ticket = head.reserve(&base)?;
     let cancel = ticket.cancellation();
     let attempt = step.stage(ticket, &feeds)?;
-    assert_eq!(attempt.inspect()?["accepted"].as_bytes(), [1]);
+    assert_eq!(
+        attempt.inspect()?["accepted"]
+            .as_tensor()
+            .unwrap()
+            .as_bytes(),
+        [1]
+    );
     assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
     assert!(attempt.inspect().is_err());
     assert!(attempt.publish().is_err());
     assert_eq!(head.version()?, base);
     let retry = step.stage(head.reserve(&base)?, &feeds)?;
-    assert_eq!(retry.inspect()?["accepted"].as_bytes(), [1]);
-    let done = retry.publish()?;
-    assert_eq!(done.outputs["origins"].to_vec_i64(), [2, 4, 6]);
     assert_eq!(
-        done.outputs["frames"].to_vec_f32(),
+        retry.inspect()?["accepted"].as_tensor().unwrap().as_bytes(),
+        [1]
+    );
+    let done = retry.publish()?;
+    assert_eq!(
+        done.outputs["origins"].as_tensor().unwrap().to_vec_i64(),
+        [2, 4, 6]
+    );
+    assert_eq!(
+        done.outputs["frames"].as_tensor().unwrap().to_vec_f32(),
         [3., 4., 5., 6., 5., 6., 7., 8., 7., 8., 9., 0.]
     );
     assert_eq!(
@@ -132,7 +144,13 @@ fn frame_phase_survives_handoff_and_cancelled_or_rejected_calls_spend_no_epoch()
     assert_eq!(fields[3].1.as_bytes(), [1]);
     let version = head.version()?;
     let rejected = step.stage(head.reserve(&version)?, &feeds)?;
-    assert_eq!(rejected.inspect()?["accepted"].as_bytes(), [0]);
+    assert_eq!(
+        rejected.inspect()?["accepted"]
+            .as_tensor()
+            .unwrap()
+            .as_bytes(),
+        [0]
+    );
     drop(rejected);
     assert_eq!(head.version()?, version);
     let empty = Tensor::zeros(DataType::Float32, vec![0])?;
@@ -140,8 +158,14 @@ fn frame_phase_survives_handoff_and_cancelled_or_rejected_calls_spend_no_epoch()
         head.reserve(&version)?,
         &[("samples", &empty), ("end", &end)],
     )?;
-    assert_eq!(flush.inspect()?["accepted"].as_bytes(), [1]);
-    assert_eq!(flush.inspect()?["frames"].shape, [0, 4]);
+    assert_eq!(
+        flush.inspect()?["accepted"].as_tensor().unwrap().as_bytes(),
+        [1]
+    );
+    assert_eq!(
+        flush.inspect()?["frames"].as_tensor().unwrap().shape,
+        [0, 4]
+    );
     drop(flush);
     assert_eq!(head.version()?, version);
     assert_eq!(cut.export_fields()?[0].1.to_vec_f32(), [3., 4., 5.]);

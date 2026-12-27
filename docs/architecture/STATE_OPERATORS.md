@@ -135,6 +135,25 @@ cannot restore it. A snapshot limit failure aborts the entire attempt.
 The [Native tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 cover mixed rollback, a moved archive, branch isolation and owner rejection.
 
+### Returning model predictions with state
+
+A classifier can accumulate observations in a bundle and return scores,
+a sequence of tensors, or ONNX-ML label maps. Only the bundle successor
+feeds the next call. Use `result.output("predictions")?.as_map_sequence()`
+for typed map rows and `result.tensor("scores")?` for a tensor. The
+[streaming classifier test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/collections.rs)
+round-trips string labels and scalar scores through Native CPU. It cancels
+one candidate and publishes the first of two retained steps.
+
+Raw results, slot inspection, direct component calls and published slot
+outputs use the same `SessionOutput` variants as ordinary inference.
+Collection outputs require declared types and the complete projected
+graph. Verify element and key types before accepting a candidate.
+Inputs remain tensors and opaque states. The executor returns `ZipMap`
+as a terminal sequence of maps. Select a row with `maps.at(index)?` after
+the call. Tensor workflows can leave collections unbound. Use direct
+invocation to read them.
+
 ## Appending a tensor field
 
 Some state grows with each observation. Position histories and time-major
@@ -779,7 +798,7 @@ keep more than one successor of an input. A read-only binding uses
 When all bindings are read-only, call `read(&pin, &inputs)` even while
 a writer is active. No epoch advances. A managed writer uses `run` or
 `stage` and `publish`. Keep the ticket's cancellation handle or receipt
-before moving it into the call. State and tensor results become visible
+before moving it into the call. State and ordinary results become visible
 together on success.
 
 See the [multi-slot tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
@@ -816,7 +835,7 @@ let (accepted, outputs) = proposal.publish(2.try_into()?)?;
 let restored_version = state.restore(accepted.version(), &base)?;
 ```
 
-`publish` returns the selected invocation's tensor outputs and a pin on the
+`publish` returns the selected invocation's ordinary outputs and a pin on the
 complete committed bundle. Dropping the proposal rejects all invocations
 and preserves the base epoch. `restore` checks the expected head and the
 snapshot lineage, then publishes the retained data at a fresh epoch.
@@ -2023,7 +2042,10 @@ For KV, state inputs, intermediate versions and returned successors have type
 `opaque(pkg.nxrt.state, KVCache)`. The caller supplies live values. The graph
 stores no pages, owners, capacities or initializers for these ports.
 Only KVAttention accepts visibility and score attributes. Reject v1, unknown state
-operators, local functions, extra domains and state overloads. The only
+operators, local functions, custom domains and state overloads. Native
+graphs may also import standard `ai.onnx.ml` opsets 1 through 5.
+Those operators cannot consume opaque values. Structural recognition
+of tensor state retains its original domain restrictions. The only
 supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop).
 Concrete shapes must agree with all declared symbols.
 
@@ -2995,9 +3017,9 @@ Cancellation can still win between inspection and publication.
 
 ```rust,ignore
 let pending = step.stage(head.reserve(&head.version()?)?, &feeds)?;
-if pending.inspect()?["accepted"].try_as_host_bytes()? == [1] {
+if pending.inspect()?["accepted"].as_tensor().ok_or("expected a tensor flag")?.try_as_host_bytes()? == [1] {
     let committed = pending.publish()?;
-    consume(&committed.outputs["frames"])?;
+    consume(committed.outputs["frames"].as_tensor().ok_or("expected tensor frames")?)?;
 }
 ```
 
