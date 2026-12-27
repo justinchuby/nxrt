@@ -213,6 +213,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     crate::vision::ovis25::REGISTRATION,
     crate::vision::step3p7_projector::REGISTRATION,
     crate::vision::exaone45::REGISTRATION,
+    crate::vision::exaone45::VISION_REGISTRATION,
     crate::vision::qianfan_projector::REGISTRATION,
     crate::vision::lightglue_assignment::REGISTRATION,
     crate::mistral_large4_projector::MISTRAL3,

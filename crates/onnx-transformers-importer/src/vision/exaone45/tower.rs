@@ -1,8 +1,11 @@
 use super::{
-    Config, affine, bind_merger, bind_stem, merger_keys, open_vision_weights, patch_key,
-    patch_shape,
+    Config, PARENT_VISION, Vision, affine, bind_merger, bind_stem, merger_keys,
+    open_vision_weights, patch_key, patch_shape,
 };
-use crate::{ComponentArtifact, ImportOptions, Roles, bind_component};
+use crate::{
+    CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
+    read_checkpoint_metadata, resolver::checkpoint_identity,
+};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
@@ -17,7 +20,6 @@ use nxrt_mobius::{
 use serde::Deserialize;
 use std::{collections::BTreeSet, num::NonZeroUsize, path::Path, sync::Arc};
 
-const PREFIX: &str = "model.visual.blocks.";
 const ROLES: [&str; 12] = [
     "norm1.weight",
     "norm2.weight",
@@ -54,6 +56,13 @@ pub(super) struct TowerConfig {
 struct Rope {
     rope_theta: Option<f64>,
     rope_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StandaloneConfig {
+    architectures: Option<Vec<String>>,
+    #[serde(flatten)]
+    vision: Vision,
 }
 
 pub struct ImportedExaone45Vision {
@@ -154,7 +163,7 @@ fn prepare_inputs(
     Ok(inputs)
 }
 
-/// Import the complete vision tower from EXAONE 4.5's original parent checkpoint.
+/// Import a standalone EXAONE 4.5 vision tower or the tower in its original parent checkpoint.
 /// Pass finite Float32 `pixel_values` in original processor order and metadata
 /// from `prepare_inputs`. `last_hidden_state` is window ordered, while
 /// `pooler_output` follows original processor block order.
@@ -167,9 +176,30 @@ pub fn import_exaone45_vision_checkpoint(
         options.context_limit.is_none(),
         "EXAONE 4.5 vision does not take a text context_limit; omit it"
     );
-    let config = Config::read(directory)?;
-    let dtype = config.dtype()?;
-    let v = &config.vision_config;
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let (v, dtype, prefix) = match checkpoint_identity(&bytes)?.model_type.as_str() {
+        "exaone4_5_vision" => {
+            let config: StandaloneConfig = serde_json::from_slice(&bytes)
+                .context("read standalone EXAONE 4.5 vision configuration")?;
+            ensure!(
+                config
+                    .architectures
+                    .as_deref()
+                    .is_none_or(|a| a == ["Exaone4_5_VisionModel"]),
+                "standalone EXAONE 4.5 vision requires Exaone4_5_VisionModel, got {:?}",
+                config.architectures
+            );
+            let v = config.vision;
+            let dtype = declared_dtype(v.dtype.as_deref(), v.torch_dtype.as_deref())?;
+            (v, dtype, "")
+        }
+        _ => {
+            let config = Config::read(directory)?;
+            let dtype = config.dtype()?;
+            (config.vision_config, dtype, PARENT_VISION)
+        }
+    };
+    let v = &v;
     let t = &v.tower;
     let shape = patch_shape(v)?;
     let hidden = v.hidden_size.get();
@@ -231,16 +261,17 @@ pub fn import_exaone45_vision_checkpoint(
             "unsupported EXAONE 4.5 vision activation {a:?}; supply the original activation config"
         ),
     };
-    let keys: Vec<_> = [patch_key()]
+    let blocks_prefix = format!("{prefix}blocks.");
+    let keys: Vec<_> = [patch_key(prefix)]
         .into_iter()
-        .chain(merger_keys())
-        .chain((0..depth).flat_map(|i| ROLES.map(|role| format!("{PREFIX}{i}.{role}"))))
+        .chain(merger_keys(prefix))
+        .chain((0..depth).flat_map(|i| ROLES.map(|role| format!("{blocks_prefix}{i}.{role}"))))
         .collect();
     let source = open_vision_weights(directory, &keys, admission.clone())?;
-    let stem = bind_stem(v, shape, &source, dtype)?;
+    let stem = bind_stem(v, shape, &source, dtype, prefix)?;
     let dtype = stem.dtype();
-    let merger = bind_merger(v, &source, Some(dtype))?;
-    let mut roles = Roles::in_namespace(&source, PREFIX, "0.norm1.weight", Some(dtype))?;
+    let merger = bind_merger(v, &source, Some(dtype), prefix)?;
+    let mut roles = Roles::in_namespace(&source, &blocks_prefix, "0.norm1.weight", Some(dtype))?;
     let blocks = (0..depth)
         .map(|i| {
             let key = |r| format!("{i}.{r}");

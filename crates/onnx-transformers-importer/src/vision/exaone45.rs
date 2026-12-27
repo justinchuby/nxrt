@@ -27,8 +27,10 @@ use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("exaone4_5")
     .with_explicit_component("import_exaone45_vision_checkpoint");
-const PREFIX: &str = "model.visual.merger.";
-const PATCH_PREFIX: &str = "model.visual.patch_embed.proj.";
+pub(crate) const VISION_REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("exaone4_5_vision")
+        .with_explicit_component("import_exaone45_vision_checkpoint");
+const PARENT_VISION: &str = "model.visual.";
 const REQUIRED: [&str; 5] = [
     "ln_q.weight",
     "mlp.0.weight",
@@ -141,8 +143,8 @@ pub fn import_exaone45_merger_checkpoint(
     let config = Config::read(directory)?;
     let dtype = config.dtype()?;
     let v = config.vision_config;
-    let source = open_vision_weights(directory, &merger_keys(), admission.clone())?;
-    let merger = bind_merger(&v, &source, dtype)?;
+    let source = open_vision_weights(directory, &merger_keys(PARENT_VISION), admission.clone())?;
+    let merger = bind_merger(&v, &source, dtype, PARENT_VISION)?;
     let graph = merger
         .build(options.graph_limits)
         .context("build the EXAONE 4.5 vision merger with standard ONNX opset 29")?;
@@ -160,8 +162,8 @@ pub fn import_exaone45_merger_checkpoint(
     })
 }
 
-fn merger_keys() -> [String; REQUIRED.len()] {
-    REQUIRED.map(|key| format!("{PREFIX}{key}"))
+fn merger_keys(prefix: &str) -> [String; REQUIRED.len()] {
+    REQUIRED.map(|key| format!("{prefix}merger.{key}"))
 }
 
 fn affine(roles: &mut Roles<'_>, stem: &str, out: usize, inp: usize) -> Result<Linear> {
@@ -176,6 +178,7 @@ fn bind_merger(
     v: &Vision,
     source: &AdmittedSafeTensors,
     dtype: Option<DataType>,
+    prefix: &str,
 ) -> Result<AxialPatchMerger> {
     let hidden = v.hidden_size.get();
     let output = v.out_hidden_size.get();
@@ -191,7 +194,8 @@ fn bind_merger(
         i64::try_from(output).is_ok(),
         "EXAONE 4.5 vision out_hidden_size must fit Int64"
     );
-    let mut roles = Roles::in_namespace(source, PREFIX, "ln_q.weight", dtype)?;
+    let namespace = format!("{prefix}merger.");
+    let mut roles = Roles::in_namespace(source, &namespace, "ln_q.weight", dtype)?;
     let dtype = roles.dtype;
     ensure!(
         matches!(dtype, DataType::Float32 | DataType::BFloat16),
@@ -240,8 +244,8 @@ pub fn import_exaone45_patch_stem_checkpoint(
     let dtype = config.dtype()?;
     let v = config.vision_config;
     let patch_shape = patch_shape(&v)?;
-    let source = open_vision_weights(directory, &[patch_key()], admission.clone())?;
-    let stem = bind_stem(&v, patch_shape, &source, dtype)?;
+    let source = open_vision_weights(directory, &[patch_key(PARENT_VISION)], admission.clone())?;
+    let stem = bind_stem(&v, patch_shape, &source, dtype, PARENT_VISION)?;
     let graph = stem
         .build(options.graph_limits)
         .context("build the EXAONE 4.5 patch stem with standard ONNX opset 29")?;
@@ -259,8 +263,8 @@ pub fn import_exaone45_patch_stem_checkpoint(
     })
 }
 
-fn patch_key() -> String {
-    format!("{PATCH_PREFIX}weight")
+fn patch_key(prefix: &str) -> String {
+    format!("{prefix}patch_embed.proj.weight")
 }
 
 fn patch_shape(v: &Vision) -> Result<[usize; 4]> {
@@ -284,8 +288,10 @@ fn bind_stem(
     [channels, time, height, width]: [usize; 4],
     source: &AdmittedSafeTensors,
     dtype: Option<DataType>,
+    prefix: &str,
 ) -> Result<VideoPatchProjection> {
-    let mut roles = Roles::in_namespace(source, PATCH_PREFIX, "weight", dtype)?;
+    let namespace = format!("{prefix}patch_embed.proj.");
+    let mut roles = Roles::in_namespace(source, &namespace, "weight", dtype)?;
     let weight = roles.take_parameter(
         "weight",
         &[v.hidden_size.get(), channels, time, height, width],
