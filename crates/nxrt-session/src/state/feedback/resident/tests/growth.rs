@@ -417,6 +417,7 @@ fn cancellation_drains_the_destination_without_losing_the_source_or_a_new_writer
         Err(SessionError::StateConflict(StateConflict::Cancelled))
     ));
     assert_eq!((a.bytes(), b.bytes()), (20, 0));
+    let baseline = b.live_allocations();
     let ticket = reserve(&head);
     let cancel = ticket.cancellation();
     let pending = b
@@ -427,7 +428,13 @@ fn cancellation_drains_the_destination_without_losing_the_source_or_a_new_writer
         .unwrap()
         .enqueue(&[], &mut b.outputs(), &mut vec![])
         .unwrap();
-    cancel.cancel();
+    let pending_allocations = b.live_allocations();
+    assert!(pending_allocations > baseline);
+    assert_eq!(
+        std::thread::spawn(move || cancel.cancel()).join().unwrap(),
+        WriteOutcome::Aborted
+    );
+    assert_eq!(b.live_allocations(), pending_allocations);
     assert!(b.plan.stream().ensure_idle().is_err());
     // Overlap the original source dispatch with the cancelled destination.
     let replacement = a
@@ -440,6 +447,7 @@ fn cancellation_drains_the_destination_without_losing_the_source_or_a_new_writer
         Err(SessionError::StateConflict(StateConflict::Cancelled))
     ));
     b.plan.stream().ensure_idle().unwrap();
+    assert_eq!(b.live_allocations(), baseline);
     assert_eq!(head.version().unwrap(), *next.version());
     check_values(&next, &[3., 93., 1., 94.], 4.);
     check_values(&pin, &[1., 91., -1., 92.], 2.);

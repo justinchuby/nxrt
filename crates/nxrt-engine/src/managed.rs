@@ -168,7 +168,7 @@ impl ManagedKvChunk {
         self.staged.rows()
     }
 
-    pub fn cancellation(&self) -> WriteCancellation<StateSlots> {
+    pub fn cancellation(&self) -> WriteCancellation {
         self.staged.cancellation()
     }
 
@@ -215,7 +215,7 @@ impl ManagedTrajectory {
         Ok(self.staged.recovery(step, slot)?)
     }
 
-    pub fn cancellation(&self) -> WriteCancellation<StateSlots> {
+    pub fn cancellation(&self) -> WriteCancellation {
         self.staged.cancellation()
     }
 
