@@ -425,3 +425,24 @@ heads and computes all layer modulations from time and slot indices.
 The output is one packed `noise_pred`. Prompt encoding, scheduler updates,
 latent unpacking and decoding remain external. ControlNet residuals and
 IP-Adapter inputs are outside this profile.
+
+### Bria FIBO 2.0
+
+Use `import_fibo2` on a transformer directory with `FlowGeometry` in patch
+units and an ordered slice of [rows, columns] context patch grids. Use an
+empty slice for generation. Call `into_transformer()` to package one
+velocity prediction. Supply these FP32 inputs.
+
+- `sample` is the target NCHW latent. Optional `context_latents_0`,
+  `context_latents_1`, etc. are clean NCHW latents of the configured sizes.
+- `encoder_hidden_states` has shape [batch, bundles, text_tokens, cap_feat_dim].
+  Supply the Perceiver bundle first, then one per injection layer in
+  `injection_layer_ids` order.
+- `encoder_attention_mask` has shape [batch, text_tokens]. Use 1 for real
+  tokens and 0 for padding. Each prompt needs at least one real token.
+- `timestep` contains one normalized noise level per batch row.
+
+The graph uses the configured text capacity to size the learned query bank
+and masks unused queries according to each prompt's valid length. Only the
+target plane is returned as NCHW `noise_pred`. Text and latent encoding,
+scheduler steps and decoding remain external.

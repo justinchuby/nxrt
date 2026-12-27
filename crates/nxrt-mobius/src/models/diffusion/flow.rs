@@ -53,45 +53,20 @@ impl<const N: usize> JointGrid<N> {
         base: f64,
         positions: JointPositions,
     ) -> Result<JointAttention> {
-        if !base.is_finite() || base <= 1. {
-            return Err(invalid("invalid rotary base"));
-        }
         let Self {
-            batch,
             text,
             rows,
             columns,
-            heads,
-            axes,
+            ..
         } = self;
-        let bad = || {
-            invalid(
-                "expected positive joint grid extents and even rotary axis widths fitting the graph budget",
-            )
-        };
-        if !matches!(N, 3 | 4)
-            || [batch, text, rows, columns, heads].contains(&0)
-            || axes.iter().any(|&d| d == 0 || !d.is_multiple_of(2))
-        {
-            return Err(bad());
+        if [text, rows, columns].contains(&0) {
+            return Err(invalid("empty joint grid"));
         }
-        let width = axes
-            .iter()
-            .try_fold(0usize, |n, &x| n.checked_add(x))
-            .ok_or_else(bad)?;
         let sequence = rows
             .checked_mul(columns)
             .and_then(|n| n.checked_add(text))
-            .ok_or_else(bad)?;
-        [batch, sequence, heads, width, 4]
-            .into_iter()
-            .try_fold(1usize, |n, d| n.checked_mul(d))
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or_else(bad)?;
-        op.check_inline_budget(sequence * width * 4)?;
-        let mut cos = Vec::with_capacity(sequence * width * 2);
-        let mut sin = Vec::with_capacity(sequence * width * 2);
-        for token in 0..sequence {
+            .ok_or_else(|| invalid("grid size overflow"))?;
+        self.attention_at(op, dtype, base, sequence, |token| {
             let patch = token.saturating_sub(text);
             let coords = match positions {
                 JointPositions::CenteredImage | JointPositions::CenteredAfterText => {
@@ -117,7 +92,49 @@ impl<const N: usize> JointGrid<N> {
                 _ => [0, (patch / columns) as i64, (patch % columns) as i64],
             };
             let text_index = if token < text { token as i64 } else { 0 };
-            for (axis, dim) in coords.into_iter().chain([text_index]).zip(axes) {
+            [coords[0], coords[1], coords[2], text_index]
+        })
+    }
+
+    fn attention_at(
+        self,
+        op: &mut OpBuilder<'_>,
+        dtype: DataType,
+        base: f64,
+        sequence: usize,
+        coords: impl Fn(usize) -> [i64; 4],
+    ) -> Result<JointAttention> {
+        if !base.is_finite() || base <= 1. {
+            return Err(invalid("invalid rotary base"));
+        }
+        let Self {
+            batch, heads, axes, ..
+        } = self;
+        let bad = || {
+            invalid(
+                "expected positive joint grid extents and even rotary axis widths fitting the graph budget",
+            )
+        };
+        if !matches!(N, 3 | 4)
+            || [batch, sequence, heads].contains(&0)
+            || axes.iter().any(|&d| d == 0 || !d.is_multiple_of(2))
+        {
+            return Err(bad());
+        }
+        let width = axes
+            .iter()
+            .try_fold(0usize, |n, &x| n.checked_add(x))
+            .ok_or_else(bad)?;
+        [batch, sequence, heads, width, 4]
+            .into_iter()
+            .try_fold(1usize, |n, d| n.checked_mul(d))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(bad)?;
+        op.check_inline_budget(sequence * width * 4)?;
+        let mut cos = Vec::with_capacity(sequence * width * 2);
+        let mut sin = Vec::with_capacity(sequence * width * 2);
+        for token in 0..sequence {
+            for (axis, dim) in coords(token).into_iter().zip(axes) {
                 for index in (0..dim).step_by(2) {
                     let angle = (axis as f64) * base.powf(-(index as f64) / dim as f64);
                     let (s, c) = angle.sin_cos();
@@ -154,19 +171,28 @@ impl JointAttention {
         stream: &AttentionStream,
         x: &Value,
     ) -> Result<[Value; 3]> {
-        let mut project = |linear: &Linear, index: Option<usize>| -> Result<Value> {
+        self.project_from(op, stream, x, x)
+    }
+    fn project_from(
+        &self,
+        op: &mut OpBuilder<'_>,
+        stream: &AttentionStream,
+        x: &Value,
+        memory: &Value,
+    ) -> Result<[Value; 3]> {
+        let mut project = |linear: &Linear, input: &Value, index: Option<usize>| -> Result<Value> {
             if linear.output_width() != self.heads * self.width as usize {
                 return Err(invalid(
                     "joint projection width must equal heads times rotary width",
                 ));
             }
-            let y = linear.forward(op, x.clone())?;
+            let y = linear.forward(op, input.clone())?;
             self.prepare(op, y, stream.norms.as_ref(), index)
         };
         Ok([
-            project(&stream.query, Some(0))?,
-            project(&stream.key, Some(1))?,
-            project(&stream.value, None)?,
+            project(&stream.query, x, Some(0))?,
+            project(&stream.key, memory, Some(1))?,
+            project(&stream.value, memory, None)?,
         ])
     }
 
@@ -698,3 +724,5 @@ pub mod registers;
 pub mod shared;
 
 pub mod distilled;
+
+pub mod refined;

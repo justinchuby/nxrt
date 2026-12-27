@@ -416,6 +416,7 @@ pub mod sd3;
 
 pub mod aura;
 pub mod chroma;
+pub mod fibo2;
 pub mod flux2;
 
 use nxrt_mobius::models::diffusion::patch::{PatchGrid, PatchPositions};
