@@ -3,6 +3,11 @@
 use super::*;
 use state::{KvReplacement, KvWrite};
 
+pub(super) struct Readers {
+    pub rows: Rows,
+    pub wider: Wider,
+}
+
 /// A checked write into an immutable full bank. Borrowed data is valid
 /// only for this call. No materialized index grids or history tensors.
 pub struct RowReplacement<'a> {
@@ -61,9 +66,10 @@ pub(super) fn invoke(
     writes: &[KvReplacement],
     outputs: &[InvocationPort],
     feeds: &HashMap<&str, Option<&Tensor>>,
-    states: &HashMap<ValueId, &StateValue>,
+    states: HashMap<ValueId, &StateValue>,
     expected: &HashMap<ValueId, KvHistory>,
     selected: Option<&HashSet<ValueId>>,
+    read: Option<(&mut Rows, NonZeroUsize)>,
 ) -> Result<InvocationOutputs> {
     let mut result = InvocationOutputs::default();
     let tensor = |name: &str| {
@@ -73,10 +79,11 @@ pub(super) fn invoke(
             .flatten()
             .ok_or_else(|| rejected(format!("missing KV replacement input {name:?}")))
     };
-    debug_assert_eq!(writes.len(), outputs.len());
-    for (write, port) in writes.iter().zip(outputs) {
+    let banks = || outputs.iter().filter(|p| p.lineage.is_some());
+    debug_assert_eq!(writes.len(), banks().count());
+    for (write, port) in writes.iter().zip(banks()) {
         debug_assert_eq!(write.next, port.id);
-        if selected.is_some_and(|ids| !ids.contains(&write.next)) {
+        if !write.observed && selected.is_some_and(|ids| !ids.contains(&write.next)) {
             continue;
         }
         let base = states[&write.past];
@@ -102,6 +109,24 @@ pub(super) fn invoke(
         result
             .states
             .insert(port.name.clone(), base.replace_rows(request)?);
+    }
+    if let Some((rows, count)) = read {
+        // The same dispatch can read old and new versions. A context may
+        // require a successor even if the caller will discard that bank.
+        let mut versions = states;
+        for (write, port) in writes.iter().zip(banks()) {
+            if write.observed {
+                versions.insert(write.next, &result.states[&port.name]);
+            }
+        }
+        result.tensors = rows
+            .invoke(outputs, feeds, &versions, expected, selected, count)?
+            .tensors;
+        if let Some(ids) = selected {
+            for port in banks().filter(|p| !ids.contains(&p.id)) {
+                result.states.remove(&port.name);
+            }
+        }
     }
     Ok(result)
 }
