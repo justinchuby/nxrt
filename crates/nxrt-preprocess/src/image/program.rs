@@ -477,6 +477,44 @@ impl ImagePreprocessor {
         self.preprocess(&decoded)
     }
 
+    /// Runs the spatial image program on the selected RGB24 frames in clip order.
+    /// Outputs retain their per-frame geometry; this does not merge temporal patches.
+    pub fn preprocess_sampled_video_frames(
+        &self,
+        video: crate::video_input::SampledVideo,
+    ) -> anyhow::Result<ImageTensorBundle> {
+        let count = video.frames.len();
+        anyhow::ensure!(
+            (1..=MAX_IMAGE_COUNT).contains(&count)
+                && count == video.indices.len()
+                && video.indices.windows(2).all(|pair| pair[0] < pair[1])
+                && video
+                    .indices
+                    .last()
+                    .is_some_and(|&i| i < video.info.frame_count),
+            "sampled video has {count} RGB frames and {} indices; supply 1..={MAX_IMAGE_COUNT} frames with matching strictly increasing source indices below {}",
+            video.indices.len(),
+            video.info.frame_count
+        );
+        let (width, height) = (video.info.width, video.info.height);
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .filter(|&n| n != 0)
+            .with_context(|| format!("sampled video RGB24 dimensions {width}x{height} are empty or exceed the platform byte limit; downscale or correct the clip geometry"))?;
+        let images = video.frames.into_iter().zip(video.indices).map(|(frame, index)| {
+            anyhow::ensure!(
+                frame.len() == expected,
+                "sampled video frame {index} has {} bytes, expected {expected} for {width}x{height} RGB24; supply complete decoded frames",
+                frame.len()
+            );
+            let image = image::RgbImage::from_raw(width, height, frame)
+                .with_context(|| format!("construct sampled video frame {index} from {width}x{height} RGB24"))?;
+            Ok(DynamicImage::ImageRgb8(image))
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        self.preprocess(&images)
+    }
+
     /// Preprocesses decoded images into a named typed tensor bundle.
     pub fn preprocess(&self, images: &[DynamicImage]) -> anyhow::Result<ImageTensorBundle> {
         if images.is_empty() {

@@ -1,15 +1,32 @@
 use super::*;
 use nxrt_metadata::{VisionOutputBinding, VisionPreprocessingProgram, VisionTransform};
+use std::num::NonZeroU32;
 
 #[derive(Deserialize)]
-struct Processor {
+struct Processor<T> {
     processor_class: String,
-    image_processor: ImageProcessor,
+    #[serde(flatten)]
+    processor: T,
 }
 
 #[derive(Deserialize)]
 struct ImageProcessor {
     image_processor_type: String,
+    #[serde(flatten)]
+    spatial: SpatialProcessor,
+}
+
+#[derive(Deserialize)]
+struct VideoProcessor {
+    video_processor_type: String,
+    do_sample_frames: bool,
+    num_frames: NonZeroU32,
+    #[serde(flatten)]
+    spatial: SpatialProcessor,
+}
+
+#[derive(Deserialize)]
+struct SpatialProcessor {
     do_convert_rgb: bool,
     do_resize: bool,
     do_rescale: bool,
@@ -41,25 +58,95 @@ pub fn import_ovis25_transformers_image_program(
 }
 
 fn image_program(model: &[u8], processor: &[u8]) -> Result<VisionPreprocessingProgram> {
-    let (vision, _) = standalone::read_published_vision(model)?;
-    let Processor {
-        processor_class,
-        image_processor: cfg,
-    } = serde_json::from_slice(processor)
+    #[derive(Deserialize)]
+    struct Image {
+        image_processor: ImageProcessor,
+    }
+    let processor: Processor<Image> = serde_json::from_slice(processor)
         .context("read the Ovis2.5 image declaration in processor_config.json")?;
+    let cfg = processor.processor.image_processor;
     ensure!(
-        processor_class == "Ovis2_5Processor"
+        processor.processor_class == "Ovis2_5Processor"
             && cfg.image_processor_type == "Ovis2_5ImageProcessor",
-        "Ovis2.5 image import requires Ovis2_5Processor/Ovis2_5ImageProcessor, got {processor_class:?}/{:?}; select the published Transformers processor_config.json",
+        "Ovis2.5 image import requires Ovis2_5Processor/Ovis2_5ImageProcessor, got {:?}/{:?}; select the published Transformers processor_config.json",
+        processor.processor_class,
         cfg.image_processor_type
     );
+    spatial_program(
+        model,
+        cfg.spatial,
+        "image",
+        "pixel_values",
+        "image_grid_thw",
+    )
+}
+
+/// The fixed-count sampler and per-frame spatial program of a published Ovis2.5 video processor.
+pub struct ImportedOvis25VideoPreprocessing {
+    /// Number of frames to select at the starts of equal intervals over the clip.
+    pub frame_count: NonZeroU32,
+    /// Emits frame-major `pixel_values_videos` and per-frame `frame_grid_thw`.
+    /// The caller combines equal spatial grids into one clip grid.
+    pub frame_program: VisionPreprocessingProgram,
+}
+
+/// Read the published Ovis2.5 single-frame temporal-patch video profile without loading weights.
+pub fn import_ovis25_transformers_video_preprocessing(
+    directory: &Path,
+) -> Result<ImportedOvis25VideoPreprocessing> {
+    let model = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let processor = read_checkpoint_metadata(directory, "processor_config.json", 1024 * 1024)?;
+    video_preprocessing(&model, &processor)
+}
+
+fn video_preprocessing(model: &[u8], processor: &[u8]) -> Result<ImportedOvis25VideoPreprocessing> {
+    #[derive(Deserialize)]
+    struct Video {
+        video_processor: VideoProcessor,
+    }
+    let processor: Processor<Video> = serde_json::from_slice(processor)
+        .context("read the Ovis2.5 video declaration in processor_config.json")?;
+    let cfg = processor.processor.video_processor;
+    ensure!(
+        processor.processor_class == "Ovis2_5Processor"
+            && cfg.video_processor_type == "Ovis2_5VideoProcessor",
+        "Ovis2.5 video import requires Ovis2_5Processor/Ovis2_5VideoProcessor, got {:?}/{:?}; select the published Transformers processor_config.json",
+        processor.processor_class,
+        cfg.video_processor_type
+    );
+    ensure!(
+        cfg.do_sample_frames && cfg.spatial.temporal_patch_size.get() == 1,
+        "Ovis2.5 video import requires fixed-count sampling and temporal_patch_size=1, got do_sample_frames={} and temporal_patch_size={}; use the matching single-frame processor profile",
+        cfg.do_sample_frames,
+        cfg.spatial.temporal_patch_size
+    );
+    Ok(ImportedOvis25VideoPreprocessing {
+        frame_count: cfg.num_frames,
+        frame_program: spatial_program(
+            model,
+            cfg.spatial,
+            "video",
+            "pixel_values_videos",
+            "frame_grid_thw",
+        )?,
+    })
+}
+
+fn spatial_program(
+    model: &[u8],
+    cfg: SpatialProcessor,
+    modality: &str,
+    pixels: &str,
+    grid: &str,
+) -> Result<VisionPreprocessingProgram> {
+    let (vision, _) = standalone::read_published_vision(model)?;
     ensure!(
         cfg.do_convert_rgb
             && cfg.do_resize
             && cfg.do_rescale
             && cfg.do_normalize
             && cfg.resample == 2,
-        "Ovis2.5 image import supports RGB conversion, bilinear resize (resample=2), rescale, and normalize enabled; check processor_config.json"
+        "Ovis2.5 {modality} import supports RGB conversion, bilinear resize (resample=2), rescale, and normalize enabled; check processor_config.json"
     );
     let patch = cfg.patch_size.get();
     let temporal = cfg.temporal_patch_size.get();
@@ -71,12 +158,12 @@ fn image_program(model: &[u8], processor: &[u8]) -> Result<VisionPreprocessingPr
             && temporal.checked_mul(3) == Some(vision_shape[0])
             && patch == vision_shape[1]
             && merge == vision.merge(),
-        "Ovis2.5 image processor patch_size={patch}, temporal_patch_size={temporal}, merge_size={merge} with RGB do not match vision patch shape {vision_shape:?}, temporal_patch_size={vision_temporal}, spatial_merge_size={}; use processor_config.json and config.json from the same model revision",
+        "Ovis2.5 {modality} processor patch_size={patch}, temporal_patch_size={temporal}, merge_size={merge} with RGB do not match vision patch shape {vision_shape:?}, temporal_patch_size={vision_temporal}, spatial_merge_size={}; use processor_config.json and config.json from the same model revision",
         vision.merge()
     );
-    let multiple = patch.checked_mul(merge).context(
-        "Ovis2.5 image processor patch_size * merge_size exceeds usize; check processor_config.json",
-    )?;
+    let multiple = patch.checked_mul(merge).with_context(|| format!(
+        "Ovis2.5 {modality} processor patch_size * merge_size exceeds usize; check processor_config.json",
+    ))?;
     let min = cfg.size.shortest_edge.get();
     let max = cfg.size.longest_edge.get();
     ensure!(
@@ -84,14 +171,14 @@ fn image_program(model: &[u8], processor: &[u8]) -> Result<VisionPreprocessingPr
             && multiple
                 .checked_mul(multiple)
                 .is_some_and(|area| area <= max),
-        "Ovis2.5 image processor pixel area {min}..={max} cannot fit the resize multiple {multiple}; check processor_config.json image_processor.size"
+        "Ovis2.5 {modality} processor pixel area {min}..={max} cannot fit the resize multiple {multiple}; check processor_config.json"
     );
     ensure!(
         cfg.rescale_factor.is_finite()
             && cfg.rescale_factor > 0.
             && cfg.image_mean.iter().all(|v| v.is_finite())
             && cfg.image_std.iter().all(|v| v.is_finite() && *v > 0.),
-        "Ovis2.5 image processor requires finite image_mean and positive finite rescale_factor and image_std; check processor_config.json"
+        "Ovis2.5 {modality} processor requires finite image_mean and positive finite rescale_factor and image_std; check processor_config.json"
     );
     let output = |name: &str, source: &str, content: &str, dtype: &str| VisionOutputBinding {
         name: name.into(),
@@ -149,8 +236,8 @@ fn image_program(model: &[u8], processor: &[u8]) -> Result<VisionPreprocessingPr
             },
         ],
         outputs: vec![
-            output("pixel_values", "patches", "pixels", "fp32"),
-            output("image_grid_thw", "grid", "grid_dimensions", "int64"),
+            output(pixels, "patches", "pixels", "fp32"),
+            output(grid, "grid", "grid_dimensions", "int64"),
         ],
     })
 }
@@ -159,6 +246,7 @@ fn image_program(model: &[u8], processor: &[u8]) -> Result<VisionPreprocessingPr
 mod tests {
     use super::*;
     use nxrt_preprocess::image::{ImagePreprocessor, ImageTensorData};
+    use nxrt_preprocess::video_input::{SampledVideo, VideoStreamInfo};
     use serde_json::json;
 
     fn model() -> serde_json::Value {
@@ -189,6 +277,83 @@ mod tests {
         })
     }
 
+    #[test]
+    fn ovis25_video_frames_match_pinned_processor_spatial_patches() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(CONFIG), model().to_string()).unwrap();
+        let mut declaration = processor();
+        declaration["video_processor"] = declaration["image_processor"].clone();
+        declaration["video_processor"]["video_processor_type"] = json!("Ovis2_5VideoProcessor");
+        declaration["video_processor"]["do_sample_frames"] = json!(true);
+        declaration["video_processor"]["num_frames"] = json!(3);
+        std::fs::write(
+            directory.path().join("processor_config.json"),
+            declaration.to_string(),
+        )
+        .unwrap();
+        let imported = import_ovis25_transformers_video_preprocessing(directory.path()).unwrap();
+        assert_eq!(imported.frame_count.get(), 3);
+        let preprocessor =
+            ImagePreprocessor::from_input_and_program(&[-1, 12], &imported.frame_program).unwrap();
+        let frames = SampledVideo {
+            info: VideoStreamInfo {
+                width: 7,
+                height: 5,
+                fps: 24.,
+                frame_count: 5,
+            },
+            indices: vec![0, 1, 3],
+            frames: (0..3)
+                .map(|frame| {
+                    (frame * 105..(frame + 1) * 105)
+                        .map(|i| (31 * i + 17) as u8)
+                        .collect()
+                })
+                .collect(),
+        };
+        let mut truncated = frames.clone();
+        truncated.frames[1].pop();
+        let error = preprocessor
+            .preprocess_sampled_video_frames(truncated)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("frame 1 has 104 bytes, expected 105"),
+            "{error}"
+        );
+        let result = preprocessor
+            .preprocess_sampled_video_frames(frames)
+            .unwrap();
+        let grid = result.tensor("frame_grid_thw").unwrap();
+        assert_eq!(grid.shape, [3, 3]);
+        assert_eq!(grid.data, ImageTensorData::Int64([1, 2, 4].repeat(3)));
+        let patches = result.tensor("pixel_values_videos").unwrap();
+        assert_eq!(patches.shape, [24, 12]);
+        let ImageTensorData::Fp32(rows) = &patches.data else {
+            panic!("expected Float32 patch rows");
+        };
+        let reference: [[u8; 12]; 6] = [
+            [52, 128, 107, 183, 83, 107, 138, 93, 114, 138, 169, 124],
+            [177, 166, 60, 136, 121, 197, 91, 167, 124, 79, 110, 134],
+            [171, 91, 141, 130, 202, 122, 172, 161, 41, 117, 96, 172],
+            [104, 93, 143, 63, 135, 124, 174, 94, 166, 155, 49, 125],
+            [98, 174, 68, 144, 129, 205, 99, 88, 160, 80, 130, 119],
+            [172, 127, 158, 182, 82, 158, 137, 213, 93, 82, 132, 52],
+        ];
+        for (index, row) in [0, 7, 8, 15, 16, 23].into_iter().zip(reference) {
+            for (lane, (&actual, code)) in rows[index * 12..index * 12 + 12]
+                .iter()
+                .zip(row)
+                .enumerate()
+            {
+                let expected = (f32::from(code) - 127.5) * (1. / 127.5);
+                assert!(
+                    (actual - expected).abs() <= f32::EPSILON,
+                    "patch {index} lane {lane}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
     #[test]
     fn ovis25_image_program_imports_without_weights_and_emits_patch_rows() {
         let directory = tempfile::tempdir().unwrap();
