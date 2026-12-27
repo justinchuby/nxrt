@@ -632,3 +632,26 @@ The graph looks up selected rows at source precision and computes the
 glyph and prior projections. Token generation, upsampling to the patch
 grid and glyph encoding are external. This profile does not consume
 reference-image KV caches.
+
+### JoyImage Edit and Edit Plus
+
+Import a fixed layout with `JoyImage::import` and package the component
+with `into_transformer()`. Both profiles take FP32 `sample`, `timestep`
+[batch] and `encoder_hidden_states` [batch, text tokens, text width].
+The single-step `noise_pred` retains the input layout with the configured
+output channel count. Text encoding, latent preparation and scheduling
+remain external.
+
+* `JoyImage::Edit` takes a latent `extent` [frames, height, width] and
+  NCTHW inputs for `items: None`. With an item count, insert the item
+  axis after batch and place the target last, after equal-sized references.
+  Multiple items require temporal patch size one. The graph assigns the
+  target the first rotary coordinates without moving the latent buffers.
+* `JoyImage::Plus` takes [batch, capacity, channels, pt, ph, pw].
+  Supply one list of [frames, rows, columns] **in patches** per batch
+  entry in `grids`. Pack the target first, then each reference in raster
+  order, and pad the tail to capacity. For example, grids [1, 2, 2] and
+  [1, 1, 2] occupy six slots. Use `masked: true` with Boolean
+  `encoder_hidden_states_mask` [batch, text tokens] to exclude padding
+  and false text positions from attention. Without a mask every slot
+  participates, as in the upstream transformer.
