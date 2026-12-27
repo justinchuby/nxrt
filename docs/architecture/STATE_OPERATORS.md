@@ -3240,6 +3240,20 @@ tensor key or its identity projection. GQA uses the query head count.
 Check the declared grid against the live shapes even if a dimension
 was assigned a new symbol on reload.
 
+In Mobius, use [`KvState::broadcast_mask`](../../crates/nxrt-mobius/src/builder/kv_state.rs)
+when the operand intentionally repeats along the key axis. For example,
+a Boolean `[U,1]` gate can disable entire queries for every head and lane.
+
+```rust
+let mask = history.broadcast_mask(&mut op, &query, &gate)?;
+let context = history.attention(&mut op, &query, Some(&mask))?;
+```
+
+This emits the shape computation and expansion above. A compatible
+reader consumes the U flags. A tensor fallback can materialize the grid.
+Pass a scalar or a complete key row directly to `attention` to avoid
+adding these nodes. Use `kv_padding` for per-lane validity.
+
 The expanded operand always covers the full key axis. A target ending
 in one only preserves the supplied key length. A target supplying the
 full length can also repeat one source key across the whole axis. For
