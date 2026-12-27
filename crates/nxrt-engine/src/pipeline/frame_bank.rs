@@ -8,6 +8,8 @@ use nxrt_session::{
 
 mod detector;
 pub use detector::{DetectedFrame, FrameDetector, FrameDetectorPrompt, PyramidFrameDetector};
+mod prompt;
+pub use prompt::{EncodedFramePrompt, FramePromptEncoder};
 mod external_masks;
 pub use external_masks::{
     ExternalMaskFrame, ExternalMaskFrameInitializer, ExternalMaskPrediction,

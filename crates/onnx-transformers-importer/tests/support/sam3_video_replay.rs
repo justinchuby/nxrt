@@ -1,9 +1,9 @@
 use super::*;
 use nxrt_engine::pipeline::frame_bank::{
     ExternalFrameUpdate, ExternalMaskFrameInitializer, FrameBankRuntime, FrameDetector,
-    FrameDetectorPrompt, FrameHistory, FrameMemoryEncoder, FramePredictionRequest,
-    FramePropagation, FramePropagationInput, FrameUpdatePlan, FrameUpdateRuntime,
-    PropagatedFrameUpdate, PyramidFrameDetector,
+    FrameHistory, FrameMemoryEncoder, FramePredictionRequest, FramePromptEncoder, FramePropagation,
+    FramePropagationInput, FrameUpdatePlan, FrameUpdateRuntime, PropagatedFrameUpdate,
+    PyramidFrameDetector,
 };
 use nxrt_session::{
     ExecutionProviderOrder,
@@ -12,8 +12,8 @@ use nxrt_session::{
 use onnx_transformers_importer::{
     ImportedSam3TrackerVideoComponents, ImportedSam3TrackerVideoExternalMaskComponents,
     Sam3VideoAssociationTrack, Sam3VideoFrame, Sam3VideoFrameState,
-    import_sam3_image_head_checkpoint, import_sam3_tracker_video_components,
-    import_sam3_tracker_video_external_mask_checkpoint,
+    import_sam3_image_head_checkpoint, import_sam3_prompt_checkpoint,
+    import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_checkpoint,
     import_sam3_tracker_video_external_mask_components, import_sam3_video_detection_filter,
     import_sam3_video_detector_vision_checkpoint, import_sam3_video_frame_planner,
 };
@@ -187,6 +187,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             .collect::<Vec<_>>(),
     );
     let (mut detector_config, mut detector_tensors) = detector_head_fixture();
+    add_sam3_detector_text(&mut detector_config, &mut detector_tensors);
     detector_config["vision_config"] = config["vision_config"].clone();
     detector_config["mask_decoder_config"]["num_upsampling_stages"] = json!(2);
     for stage in 0..2 {
@@ -241,6 +242,21 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         skip_levels,
     )
     .unwrap();
+    let prompt = import_sam3_prompt_checkpoint(&path, admission.clone(), options).unwrap();
+    let mut prompt_encoder = FramePromptEncoder::new(
+        session(prompt.graph, prompt.weights, "none"),
+        "pooler_output",
+    )
+    .unwrap();
+    let error = prompt_encoder
+        .encode(7, &[1, 2], &[true])
+        .err()
+        .expect("misaligned token keep mask must be rejected");
+    assert!(error.to_string().contains("2 token IDs and 1 keep flags"));
+    let prompt = prompt_encoder.encode(7, &[1, 2], &[true, false]).unwrap();
+    let second = prompt_encoder.encode(2, &[0, 2], &[true, true]).unwrap();
+    assert_eq!(prompt.as_prompt().mask.as_bytes(), [1, 0]);
+    assert_eq!(second.as_prompt().mask.as_bytes(), [1, 1]);
     let ImportedSam3TrackerVideoComponents {
         vision: parent_vision,
         initial_masks: initial,
@@ -582,20 +598,13 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             slot: frame as i64,
         };
         let (result, visible) = if frame == 0 {
-            let prompt = Tensor::zeros(DataType::Float32, vec![1, 2, 8]).unwrap();
-            let prompt_mask = Tensor::from_raw(DataType::Bool, vec![1, 2], &[1, 0]).unwrap();
-            let request = |id| FrameDetectorPrompt {
-                id,
-                features: &prompt,
-                mask: &prompt_mask,
-            };
             let error = detector
-                .detect_frame(&pixels, &[request(7), request(7)])
+                .detect_frame(&pixels, &[prompt.as_prompt(), prompt.as_prompt()])
                 .err()
                 .expect("duplicate prompt IDs must fail before execution");
             assert!(error.to_string().contains("duplicate detector prompt ID 7"));
             let detected = detector
-                .detect_frame(&pixels, &[request(7), request(2)])
+                .detect_frame(&pixels, &[prompt.as_prompt(), second.as_prompt()])
                 .unwrap();
             assert_eq!(
                 detected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
