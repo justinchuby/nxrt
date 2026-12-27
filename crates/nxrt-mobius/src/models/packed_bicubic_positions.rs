@@ -61,10 +61,15 @@ impl PackedBicubicPositions {
         let weights = graph.input("interp_weights", DataType::Float32, vec![rows, 16.into()])?;
         let positions = graph.input("position_yx", DataType::Int64, vec![rows, 2.into()])?;
         let frames = graph.input("frame_ids", DataType::Int64, vec![rows])?;
+        let windows = encoder
+            .has_windows()
+            .then(|| graph.input("window_ids", DataType::Int64, vec![rows]))
+            .transpose()?;
         let mut op = graph.ops();
         let patches = stem.forward(&mut op, pixels)?;
         let patches = self.forward_taps(&mut op, &patches, &indices, &weights)?;
-        let (normalized, _) = encoder.forward(&mut op, &patches, &positions, &frames)?;
+        let (normalized, _) =
+            encoder.forward(&mut op, &patches, &positions, &frames, windows.as_ref())?;
         graph.output("last_hidden_state", &normalized)?;
         graph.finish()
     }

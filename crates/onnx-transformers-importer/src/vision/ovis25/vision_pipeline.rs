@@ -42,6 +42,7 @@ impl ImportedOvis25Vision {
             hidden_shape,
             &[[t, h, w]],
             max_attention_elements,
+            None,
         )?;
         let positions = positions::prepare_inputs(
             hidden_shape,

@@ -1260,10 +1260,12 @@ flattening, or `DeepStack(slot)` to normalize the flattened group from a
 configured DeepStack tap. Both return `pooler_output` through the original
 biased GELU projection.
 
-`import_ovis25_standalone_vision_checkpoint` composes the full-attention
+`import_ovis25_standalone_vision_checkpoint` composes the
 standalone `Ovis2_5VisionModel` from prepared Float32 patches through
 `last_hidden_state`, with one row per patch. Pass the interpolation taps,
-`position_yx`, and `frame_ids` from `prepare_inputs`. The visual tokenizer
+`position_yx`, `frame_ids`, and `window_ids` (when returned) from
+`prepare_inputs`. Windowed blocks use frame-local windows without
+changing processor row order. The visual tokenizer
 and language model are not part of this graph.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
@@ -1299,10 +1301,9 @@ vision block, preserving separate Q, K and V tensors. Pass positioned
 `hidden_states`, Float32 half-head `rotary_cos` and `rotary_sin`, and
 Int64 `frame_ids` identifying attention segments for that layer.
 `import_ovis25_vision_encoder_checkpoint` also accepts the pinned standalone
-full-attention vision profile. The standalone path rounds attention scores
+vision profile. The standalone path rounds attention scores
 and probabilities to the source dtype and uses the original root-level
-`layers.*` tensors. Window attention and optional diagnostic outputs are
-not admitted by this path.
+`layers.*` tensors. Optional diagnostic outputs are not admitted.
 
 The encoder composes all original blocks
 for the released full-attention profile. Supply positioned patch rows

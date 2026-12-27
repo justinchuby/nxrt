@@ -8,6 +8,7 @@ pub struct ImportedOvis25StandaloneVision {
     pub patch_shape: [usize; 3],
     layout: GridRotaryLayout,
     position_side: usize,
+    window_blocks: Option<NonZeroUsize>,
 }
 
 pub struct Ovis25StandaloneVisionInputs {
@@ -45,6 +46,7 @@ impl ImportedOvis25StandaloneVision {
             hidden_shape,
             &[[t, h, w]],
             max_attention_elements,
+            self.window_blocks,
         )?;
         let taps = positions::prepare_taps(
             self.position_side,
@@ -102,5 +104,6 @@ pub fn import_ovis25_standalone_vision_checkpoint(
         patch_shape: shape,
         layout,
         position_side: positions.side,
+        window_blocks: encoder::standalone_window_blocks(&cfg)?,
     })
 }
