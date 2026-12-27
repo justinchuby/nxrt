@@ -3,7 +3,10 @@ use super::{
     PluginDeviceTensor, ResidentFeedbackSession, ResidentState, ResidentTransferLimits, Result,
     VersionPin, rejected,
 };
-use crate::state::StateHandle;
+use crate::{
+    HostTensorAllocator,
+    state::{StateHandle, StateVersion, TensorState},
+};
 use std::{ops::ControlFlow, sync::Arc};
 
 /// Payloads for a complete, lossless transfer in schema order. Host bridges
@@ -17,6 +20,83 @@ pub enum ResidentTransfer {
         bytes_per_direction: usize,
         peak_staging_bytes: usize,
     },
+}
+
+#[derive(Default)]
+struct Payload {
+    bytes: usize,
+    peak: usize,
+}
+
+impl Payload {
+    fn add(&mut self, value: &PluginDeviceTensor) -> Result<()> {
+        let len = value.byte_len();
+        self.bytes = self.bytes.checked_add(len).ok_or_else(|| {
+            rejected("resident transfer exceeds addressable bytes. Select a smaller profile".into())
+        })?;
+        self.peak = self.peak.max(len);
+        Ok(())
+    }
+}
+
+/// A complete independent Host copy paired with its original logical
+/// version. Contains no pin or Device plan. Capture before losing the device.
+pub struct ResidentCheckpoint {
+    version: StateVersion,
+    host: TensorState,
+    payload: Payload,
+}
+
+impl ResidentCheckpoint {
+    /// Admit retained payload plus one slot of temporary readback before
+    /// starting any transfer. The allocator funds the retained Host tensors.
+    pub fn capture(
+        source: &VersionPin<ResidentState>,
+        host: &HostTensorAllocator,
+        host_limit: usize,
+    ) -> Result<Self> {
+        let mut payload = Payload::default();
+        for value in &source.get().values {
+            payload.add(value)?;
+        }
+        if payload
+            .bytes
+            .checked_add(payload.peak)
+            .is_none_or(|n| n > host_limit)
+        {
+            return Err(rejected(format!(
+                "resident checkpoint needs {} retained and {} staging Host bytes, limit {host_limit}. Increase the budget or select a smaller profile",
+                payload.bytes, payload.peak
+            )));
+        }
+        Ok(Self {
+            version: source.version().clone(),
+            host: source.get().download(host)?,
+            payload,
+        })
+    }
+
+    pub fn version(&self) -> &StateVersion {
+        &self.version
+    }
+
+    /// Repair the current version on a compatible destination without
+    /// touching the original runtime. Pin the current representation now
+    /// so a racing handoff or commit invalidates installation.
+    pub fn stage(
+        &self,
+        head: &StateHandle<ResidentState>,
+        target: &ResidentFeedbackSession,
+        limits: ResidentTransferLimits,
+    ) -> Result<ResidentReplica> {
+        let source = head.pin()?;
+        self.version.check(source.version())?;
+        limits.check("checkpoint upload", self.payload.peak, self.payload.bytes)?;
+        Ok(ResidentReplica {
+            source,
+            state: target.upload(&self.host)?,
+        })
+    }
 }
 
 /// Preflight tied to an immutable source and an exact destination plan.
@@ -46,8 +126,7 @@ impl ResidentFeedbackSession {
         if !Arc::ptr_eq(&base.layout.spec.0, &self.layout.spec.0) {
             return Err(rejected("foreign resident handoff spec. Bind both plans with the same TensorStateSpec and weight group".into()));
         }
-        let mut bytes = 0usize;
-        let mut peak = 0;
+        let mut payload = Payload::default();
         for (i, (_, dims)) in self.layout.slots.iter().enumerate() {
             let actual = &base.layout.slots[i].1;
             if actual != dims {
@@ -56,15 +135,9 @@ impl ResidentFeedbackSession {
                     self.layout.spec.0.slots[i].name
                 )));
             }
-            let len = base.values[i].byte_len();
-            bytes = bytes.checked_add(len).ok_or_else(|| {
-                rejected(
-                    "resident handoff payload exceeds addressable bytes. Select a smaller profile"
-                        .into(),
-                )
-            })?;
-            peak = peak.max(len);
+            payload.add(&base.values[i])?;
         }
+        let Payload { bytes, peak } = payload;
         let transfer = if self.stream().shares_runtime_with(&base.layout.stream) {
             ResidentTransfer::Shared { bytes }
         } else {

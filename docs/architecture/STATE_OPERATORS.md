@@ -1969,6 +1969,49 @@ counts and injects failures on the second upload and second readback. The option
 the preceding section. Local fixture results do not establish hardware
 latency or overlap.
 
+### Repair a lost Device runtime from Host
+
+A lost fence can make even a committed input unreadable on its original
+runtime. When this failure must be recoverable, take a
+[`ResidentCheckpoint`](../../crates/nxrt-session/src/state/feedback/resident/handoff.rs)
+at a healthy commit boundary. It owns a complete Host copy and the logical
+version, without pinning the source allocations.
+
+```text
+commit n ─── capture n ───────────────────── Host checkpoint n
+   │                                               │
+attempt n+1 loses its fence                       │
+   │                                               ▼
+head n on quarantined A                      upload to fresh B
+   └──────── check current pin at installation ─────┘
+                           │
+                   same head n on B
+```
+
+```rust
+use nxrt_session::state::{ResidentCheckpoint, ResidentTransferLimits};
+
+let saved = ResidentCheckpoint::capture(&head.pin()?, &host, 36)?;
+// Later, after settling the failed submission and opening a compatible plan.
+let limits = ResidentTransferLimits { host_staging: 16, device_inputs: 20 };
+let repair = saved.stage(&head, &replacement_plan, limits)?;
+repair.install(&head)?;
+assert_eq!(&head.version()?, saved.version());
+```
+
+For 4-byte and 16-byte slots, capture admits 20 retained bytes plus
+16 bytes for the largest staging allocation before reading either slot.
+Repair needs a matching spec and concrete profile. Only the destination
+runtime receives transfers. Staging checks the current lineage and epoch.
+Installation also checks that the representation seen when staging began
+is still current. Concurrent replacement, a new commit or revocation
+discards a late repair. Existing pins retain their original backing.
+
+This is opt-in, in-process recovery. An older checkpoint cannot roll back
+a newer head. A caller that needs every committed version recoverable must
+capture at each such boundary or retain a separate replay path. Recovering
+state does not replay a response or decide whether to retry an operation.
+
 ### Change Device capacity with the next step
 
 A larger fixed input has different observable contents. Keep those inputs
