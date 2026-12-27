@@ -1313,10 +1313,10 @@ single-frame temporal-patch video profile. Pass its frame count to
 `FfmpegVideoDecoder::decode_uniform_frame_count` and run its spatial program
 with `ImagePreprocessor::preprocess_sampled_video_frames`. The published 2B
 profile selects eight frames and applies its pixel budget separately to each.
-The resulting `pixel_values_videos` are in frame order; combine equal
-`frame_grid_thw` rows `[1, H, W]` into one clip grid `[frames, H, W]` for
-the vision input planner. This path does not stack multiple frames into one
-temporal patch.
+The resulting `pixel_values_videos` are in frame order. Call `clip_grid`
+with the `frame_grid_thw` rows to validate and combine them into one
+`[frames, H, W]` grid for the vision input planner. This path does not stack
+multiple frames into one temporal patch.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from

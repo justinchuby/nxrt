@@ -9,15 +9,17 @@ use onnx_transformers_importer::{
     import_ovis25_vision_encoder_checkpoint,
 };
 
-fn verify_ovis25_rgb_generation(
+fn verify_ovis25_mixed_media_generation(
     config: &mut serde_json::Value,
     tensors: &mut Vec<SourceTensor>,
     admission: Arc<Admission>,
     options: ImportOptions,
 ) {
     use nxrt_preprocess::image::{ImagePreprocessor, ImageTensorData};
+    use nxrt_preprocess::video_input::{SampledVideo, VideoStreamInfo};
     use onnx_transformers_importer::{
-        import_ovis25_transformers_image_program, import_ovis25_transformers_text_checkpoint,
+        Ovis25StandaloneVisionInputs, import_ovis25_transformers_image_program,
+        import_ovis25_transformers_text_checkpoint, import_ovis25_transformers_video_preprocessing,
         import_ovis25_transformers_vision_embeddings_checkpoint,
     };
 
@@ -52,6 +54,8 @@ fn verify_ovis25_rgb_generation(
     visual[width + 1] = 1.;
     visual[3 * width..4 * width].fill(0.5);
     visual[4 * width..5 * width].fill(-0.5);
+    visual[5 * width..6 * width].fill(0.25);
+    visual[6 * width..7 * width].fill(-0.25);
     let vte = tensors
         .iter_mut()
         .find(|tensor| tensor.name == "vte.weight")
@@ -71,9 +75,7 @@ fn verify_ovis25_rgb_generation(
     tensors.retain(|tensor| tensor.name != "llm.model.extra");
     tensors.extend(language);
     write_checkpoint(root.path(), config, tensors, false);
-    std::fs::write(
-        root.path().join("processor_config.json"),
-        json!({
+    let mut processor = json!({
             "processor_class": "Ovis2_5Processor",
             "image_processor": {
                 "image_processor_type": "Ovis2_5ImageProcessor",
@@ -84,8 +86,19 @@ fn verify_ovis25_rgb_generation(
                 "rescale_factor": 1. / 255.,
                 "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]
             }
-        })
-        .to_string(),
+    });
+    let mut video = processor["image_processor"].clone();
+    video
+        .as_object_mut()
+        .unwrap()
+        .remove("image_processor_type");
+    video["video_processor_type"] = json!("Ovis2_5VideoProcessor");
+    video["do_sample_frames"] = json!(true);
+    video["num_frames"] = json!(2);
+    processor["video_processor"] = video;
+    std::fs::write(
+        root.path().join("processor_config.json"),
+        processor.to_string(),
     )
     .unwrap();
     let program = import_ovis25_transformers_image_program(root.path()).unwrap();
@@ -110,6 +123,35 @@ fn verify_ovis25_rgb_generation(
     assert_eq!(grid, [1, 2, 2]);
     assert_eq!(patches.shape, [4, 3]);
     let shape = [4, 3];
+    let video = import_ovis25_transformers_video_preprocessing(root.path()).unwrap();
+    let frames = SampledVideo {
+        info: VideoStreamInfo {
+            width: 4,
+            height: 4,
+            fps: 24.,
+            frame_count: 4,
+        },
+        indices: vec![0, 2],
+        frames: vec![[255, 0, 128].repeat(16), [128, 255, 0].repeat(16)],
+    };
+    let video_input = ImagePreprocessor::from_input_and_program(&[-1, 3], &video.frame_program)
+        .unwrap()
+        .preprocess_sampled_video_frames(frames)
+        .unwrap();
+    let frame_grid = video_input.tensor("frame_grid_thw").unwrap();
+    let ImageTensorData::Int64(grid_data) = &frame_grid.data else {
+        panic!("expected Int64 frame grids");
+    };
+    let (grids, tail) = grid_data.as_chunks::<3>();
+    assert!(tail.is_empty());
+    let clip_grid = video.clip_grid(grids).unwrap();
+    assert_eq!(clip_grid, [2, 2, 2]);
+    let video_pixels = video_input.tensor("pixel_values_videos").unwrap();
+    let ImageTensorData::Fp32(video_pixels_data) = &video_pixels.data else {
+        panic!("expected Float32 video patches");
+    };
+    assert_eq!(video_pixels.shape, [8, 3]);
+    let video_shape = [8, 3];
     let model = import_ovis25_transformers_vision_embeddings_checkpoint(
         root.path(),
         admission.clone(),
@@ -117,15 +159,21 @@ fn verify_ovis25_rgb_generation(
     )
     .unwrap();
     let plan = model.prepare_inputs(shape, &[grid], 256, 16).unwrap();
-    let indices = Tensor::from_i64(&[4, 16], plan.taps.indices.as_flattened()).unwrap();
-    let weights = Tensor::from_f32(&[4, 16], plan.taps.weights.as_flattened()).unwrap();
-    let pos = Tensor::from_i64(&[4, 2], plan.encoder.position_yx.as_flattened()).unwrap();
-    let frames = Tensor::from_i64(&[4], &plan.encoder.frame_ids).unwrap();
+    let video_plan = model
+        .prepare_inputs(video_shape, &[clip_grid], 512, 64)
+        .unwrap();
+    assert_eq!(video_plan.encoder.frame_ids, [0, 0, 0, 0, 1, 1, 1, 1]);
     let mut vision = session(model.graph, model.weights, "none");
-    let mut run = |pixel: &Tensor| {
+    let mut run = |shape: [usize; 2], pixel: &[f32], plan: &Ovis25StandaloneVisionInputs| {
+        let rows = shape[0];
+        let pixel = Tensor::from_f32(&shape, pixel).unwrap();
+        let indices = Tensor::from_i64(&[rows, 16], plan.taps.indices.as_flattened()).unwrap();
+        let weights = Tensor::from_f32(&[rows, 16], plan.taps.weights.as_flattened()).unwrap();
+        let pos = Tensor::from_i64(&[rows, 2], plan.encoder.position_yx.as_flattened()).unwrap();
+        let frames = Tensor::from_i64(&[rows], &plan.encoder.frame_ids).unwrap();
         vision
             .run(&[
-                ("pixel_values", pixel),
+                ("pixel_values", &pixel),
                 ("interp_indices", &indices),
                 ("interp_weights", &weights),
                 ("position_yx", &pos),
@@ -133,13 +181,27 @@ fn verify_ovis25_rgb_generation(
             ])
             .unwrap()
     };
-    let actual = run(&Tensor::from_f32(&shape, pixels).unwrap());
+    let actual = run(shape, pixels, &plan);
     let middle = (128. * (1. / 255.) - 0.5) * 2.;
     let expected_pixels = [-1., middle, 1.].repeat(4);
     assert_eq!(*pixels, expected_pixels);
-    let expected = run(&Tensor::from_f32(&shape, &expected_pixels).unwrap());
+    let expected = run(shape, &expected_pixels, &plan);
     assert_eq!(actual[2].shape, [4, width]);
     assert_eq!(actual[2].as_bytes(), expected[2].as_bytes());
+    let video_features = run(video_shape, video_pixels_data, &video_plan);
+    assert_eq!(video_features[2].shape, [8, width]);
+    let video_rows = bf16_rows(video_features[2].as_bytes());
+    for (frame, expected) in [[1., -1., middle], [middle, 1., -1.]]
+        .into_iter()
+        .enumerate()
+    {
+        let isolated = run(shape, &expected.repeat(4), &plan);
+        assert_eq!(
+            &video_rows[frame * 4 * width..(frame + 1) * 4 * width],
+            bf16_rows(isolated[2].as_bytes())
+        );
+    }
+    assert_ne!(video_rows[..4 * width], video_rows[4 * width..]);
 
     let model =
         import_ovis25_transformers_text_checkpoint(root.path(), admission, options).unwrap();
@@ -152,10 +214,18 @@ fn verify_ovis25_rgb_generation(
         .collect::<Vec<_>>();
     let count = prepared.images[0].image_token_count().unwrap().unwrap();
     assert_eq!(count, 4);
+    let video_count: usize = video_input
+        .images
+        .iter()
+        .map(|frame| frame.image_token_count().unwrap().unwrap())
+        .sum();
+    assert_eq!(video_count, 8);
     let ids = [0, 3]
         .into_iter()
         .chain(std::iter::repeat_n(1, count))
-        .chain([4])
+        .chain([4, 5])
+        .chain(std::iter::repeat_n(2, video_count))
+        .chain([6])
         .collect::<Vec<_>>();
     let sequence = ids.len();
     let ids = Tensor::from_i64(&[1, sequence], &ids).unwrap();
@@ -164,7 +234,7 @@ fn verify_ovis25_rgb_generation(
         .run(&[
             ("input_ids", &ids),
             ("image_features", &actual[2]),
-            ("video_features", &empty),
+            ("video_features", &video_features[2]),
         ])
         .unwrap();
     assert_eq!(embeds[0].shape, [1, sequence, width]);
@@ -173,14 +243,26 @@ fn verify_ovis25_rgb_generation(
     let rows = embeds[0].to_vec_f32();
     assert_eq!(&rows[..width], &text_rows[..width]);
     assert_eq!(&rows[width..2 * width], &visual[3 * width..4 * width]);
+    let image_end = 2 + count;
+    let video_start = image_end + 1;
+    let video_end = video_start + 1 + video_count;
     assert_eq!(
-        &rows[2 * width..(sequence - 1) * width],
+        &rows[2 * width..image_end * width],
         bf16_rows(actual[2].as_bytes())
     );
     assert_eq!(
-        &rows[(sequence - 1) * width..],
+        &rows[image_end * width..video_start * width],
         &visual[4 * width..5 * width]
     );
+    assert_eq!(
+        &rows[video_start * width..(video_start + 1) * width],
+        &visual[5 * width..6 * width]
+    );
+    assert_eq!(
+        &rows[(video_start + 1) * width..video_end * width],
+        video_rows
+    );
+    assert_eq!(&rows[video_end * width..], &visual[6 * width..7 * width]);
 
     let empty_cache: BTreeMap<_, _> = fixture
         .head_dims
@@ -1142,7 +1224,7 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         .flat_map(|row| row[..4].iter().copied())
         .collect::<Vec<_>>();
     assert_eq!(projection[2].as_bytes(), expected);
-    verify_ovis25_rgb_generation(
+    verify_ovis25_mixed_media_generation(
         &mut published_config,
         &mut published_tensors,
         admission.clone(),
