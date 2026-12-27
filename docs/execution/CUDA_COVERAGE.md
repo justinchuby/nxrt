@@ -464,6 +464,10 @@ record what each wave landed and are not a statement about today.
   `com.microsoft::FusedAttention`.
 - Deliberate `com.microsoft` non-gaps: `com.microsoft::Inverse`,
   `com.microsoft::MoE`, and `com.microsoft::PackedMultiHeadAttention`.
+- The CPU rewrite `pkg.nxrt._private::AttentionWithLogNormalizer` produces
+  both attention output and row log Z without storing the full score matrix.
+  CUDA must preserve the original computation unless it can produce both
+  results with the same masking semantics.
 - Standalone-only CUDA rewrite targets (registered in
   `register_standalone_kernels` on the standalone provider rather than the base
   `build_cuda_registry` / ORT plugin projection, so it appears in the

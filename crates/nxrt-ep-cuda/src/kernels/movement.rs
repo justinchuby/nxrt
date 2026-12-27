@@ -802,7 +802,7 @@ fn copy_reshape(
             // that wrote `input` and every downstream consumer of `output` are
             // enqueued on the same stream, so the copy is implicitly ordered with
             // both without a host-blocking `synchronize()`. This keeps Reshape/
-            // Squeeze off the default-stream `cuMemcpyDtoD` sync path (which drains
+            // Squeeze off the synchronous D2D path (which drains
             // the stream on every call and is illegal during CUDA-graph capture),
             // while preserving the same-stream ordering that guarantees correctness.
             unsafe {
