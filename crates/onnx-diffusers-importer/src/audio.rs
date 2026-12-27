@@ -166,3 +166,4 @@ pub fn import_stable_audio(
     .build(budget)?;
     b.finish(graph, inspected, admission)
 }
+pub mod adaptive;

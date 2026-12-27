@@ -195,4 +195,5 @@ pub type BriaModel = PackedImageModel;
 mod patch;
 pub use patch::PatchImageModel;
 mod audio;
+pub use audio::adaptive::StableAudio3;
 pub use audio::import_stable_audio;
