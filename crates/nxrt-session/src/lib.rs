@@ -1222,7 +1222,8 @@ impl SessionBuilder {
     /// compatibility validation (`ValidateCompiledModelCompatibilityInfo`) and
     /// binary serialization (`ep.context_enable=1` + `ep.context_file_path`)
     /// to the plugin EP, and reloads cached `*_ctx.onnx` files on subsequent
-    /// runs.
+    /// runs. Reload checks the ordered source ports and restores varying axes
+    /// before provider preparation. A mismatched interface triggers recompilation.
     pub fn ep_context_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.ep_context_cache_dir = Some(dir.into());
         self
@@ -1353,7 +1354,7 @@ impl SessionBuilder {
     /// explicitly requested in a CUDA-enabled build. "Compile" resolves a
     /// kernel per node into the shape-keyed cache.
     pub fn build(self) -> Result<InferenceSession> {
-        self.build_prepared(None).map(|(session, _)| session)
+        self.build_prepared(None, None).map(|(session, _)| session)
     }
 
     /// Lower proven ordinary matrix updates before optimization and compilation.
@@ -1366,7 +1367,7 @@ impl SessionBuilder {
         InferenceSession,
         Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
     )> {
-        self.build_prepared(Some(sources))
+        self.build_prepared(Some(sources), None)
     }
 
     fn resolve_providers(&mut self) -> Result<ExecutionProviderOrder> {
@@ -1513,6 +1514,7 @@ impl SessionBuilder {
     fn build_prepared(
         mut self,
         sources: Option<&[nxrt_ir::parameter_overlay::ParameterSource]>,
+        cached_source: Option<&nxrt_ir::Graph>,
     ) -> Result<(
         InferenceSession,
         Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
@@ -1607,7 +1609,14 @@ impl SessionBuilder {
         state::require_portable(&graph)?;
         executor::prepare_execution(&mut graph)?;
         apply_dimension_overrides(&mut graph, &self.dimension_overrides)?;
-        shape_specialization::declare_varying_extents(&mut graph, &self.varying_boundary_extents)?;
+        if let Some(source) = cached_source {
+            epcontext_cache::restore_boundary(source, &mut graph)?;
+        } else {
+            shape_specialization::declare_varying_extents(
+                &mut graph,
+                &self.varying_boundary_extents,
+            )?;
+        }
 
         let parameter_inputs = if let Some(sources) = sources.filter(|sources| !sources.is_empty())
         {
@@ -1781,10 +1790,7 @@ impl SessionBuilder {
         if let Some(cache_dir) = self.ep_context_cache_dir.as_deref()
             && plan_allows_primary_plugin_cache
             && parameter_inputs.is_empty()
-            && !graph
-                .nodes()
-                .values()
-                .any(|n| n.op_type == "EPContext" && n.domain() == "com.microsoft")
+            && !epcontext_cache::has_context(&graph)
             && let Some(plugin) = providers
                 .primary
                 .as_any()
@@ -1863,7 +1869,13 @@ impl SessionBuilder {
                                 reload_builder.weight_sharing_profile_name(profile_name.clone());
                         }
                         reload_builder.execution_resources = self.execution_resources.clone();
-                        if let Ok(mut cached_session) = reload_builder.build() {
+                        reload_builder.external_mapping_admission =
+                            self.external_mapping_admission.clone();
+                        if let Ok((mut cached_session, _)) =
+                            reload_builder.build_prepared(None, Some(&graph))
+                        {
+                            // The wrapper describes the compiled graph, not the caller's model.
+                            cached_session.model_metadata = model_metadata;
                             cached_session.placement_plan = placement_plan;
                             if let Some((dir, group_id, profile_entry)) =
                                 make_manifest_profile(&ctx_path)?
