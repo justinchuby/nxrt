@@ -2169,8 +2169,8 @@ A → B → A using the original pin on A when the epoch still matches.
 Every installation creates a fresh representation identity, so a request
 planned before the round trip cannot overwrite the result. The
 [three-runtime test](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
-also checks that replacing the head between two slots stops the next
-copy from a separate, still-readable Device pin.
+also checks that replacing the head between slots stops the next
+readback even when a separate Device pin still supplies valid bytes.
 
 For speculative work, replace `stage` and `install` above with a loop.
 The caller controls pacing and cancellation without holding a write ticket.
@@ -2179,8 +2179,8 @@ The caller controls pacing and cancellation without holding a write ticket.
 use std::ops::ControlFlow;
 let mut pending = plan.prefetch(&head, limits)?;
 loop {
-    let (slot, bytes) = pending.next_slot();
-    if !still_needed(slot, bytes) {
+    let (slot, transfer) = pending.next_transfer();
+    if !still_needed(slot, transfer) {
         drop(pending);
         break;
     }
@@ -2194,15 +2194,25 @@ loop {
 }
 ```
 
-Each advance checks the source and completes one slot synchronously. A
-caller can yield or discard partial work between slots. An in-flight copy
-runs to completion. Only a complete replica can reach the final atomic
-source check. With 4-byte and 16-byte slots a bridge needs 16 Host bytes
-and 20 Device bytes. Using a saved checkpoint instead removes both the
-20-byte source readback and the 16-byte staging requirement.
+Admit the whole route up front. Each advance checks the exact source
+before and after one synchronous operation. An in-flight copy runs to
+completion. No stream transaction spans a pause. Only a complete replica
+can reach the final atomic source check at installation.
+
+```text
+Two slots     v (4 bytes)                 x (16 bytes)
+Via Host      read 4 → upload 4       →   read 16 → upload 16
+Checkpoint             upload 4       →             upload 16
+Same runtime           share 4        →             share 16
+```
+
+Every arrow is a cancellation point. The bridge reuses the readback
+allocation for upload and needs at most 16 Host bytes plus 20 new Device
+bytes. A pinned Host checkpoint removes both staging and source readback.
+Sharing retains the payload without copying it.
 [Fixture tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
-verify that cancellation after the first slot releases its 4 bytes and
-that a superseded source stops the second copy on both routes.
+verify that a commit, revocation or same-epoch replacement stops the
+next transfer and that dropping partial work releases its allocations.
 
 [Handoff tests](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
 continue the two-slot recurrence after a direct share and after a bridge
@@ -2400,12 +2410,39 @@ including the new capacity after growth. Two plans on one runtime share
 quarantine and cannot protect each other. Separate runtimes may still
 share hardware or a process. Choose the fault boundary accordingly.
 
-The current bridge reads each slot synchronously through Host memory.
+For explicit pacing, use the same steps as `publish_with_standby`.
+The decision runs once. A veto returns `None` before any copy. The
+candidate retains its write ticket while paused. Dropping either the
+pending or fully staged backup aborts the candidate and leaves the
+previous version current.
+
+```rust
+use std::ops::ControlFlow;
+if let Some(mut pending) = ready.prefetch_standby(&standby, limits, decide)? {
+    loop {
+        let (slot, transfer) = pending.next_transfer();
+        if !still_needed(slot, transfer) {
+            break;
+        }
+        match pending.advance()? {
+            ControlFlow::Continue(next) => pending = next,
+            ControlFlow::Break(staged) => {
+                let (step, saved) = staged.publish()?;
+                assert_eq!(step.state.version(), saved.version());
+                break;
+            }
+        }
+    }
+}
+```
+
+The bridge reads each slot synchronously through Host memory.
 Budget the largest slot for staging and the full new state for Device
 inputs, in addition to any previous standby still held. Ordinary outputs
-and scratch stay on the primary. A veto skips the copy. Cancellation is
-checked between slots and at publication. A failed readback can quarantine
-the primary, so keep the previous backup until the commit succeeds.
+and scratch stay on the primary. Check cancellation before and after each
+transfer. Publication rechecks the ticket and both runtimes, even after
+the last upload. A failed readback can quarantine the primary, so keep
+the previous backup until the commit succeeds.
 
 The [failure tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
 lose completion on the second slot in either direction and verify recovery

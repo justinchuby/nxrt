@@ -273,7 +273,22 @@ fn return_to_pinned_device_reuses_both_slots_without_reviving_a_stale_transfer()
     );
     let back = back.with_replica(&old).unwrap();
     assert_eq!(back.transfer(), ResidentTransfer::Shared { bytes: 20 });
-    back.stage(&head, ResidentTransferLimits::default())
+    let pending = back
+        .prefetch(&head, ResidentTransferLimits::default())
+        .unwrap();
+    assert_eq!(
+        pending.next_transfer(),
+        ("v", ResidentTransferStep::Share(4))
+    );
+    let pending = pending.advance().unwrap().continue_value().unwrap();
+    assert_eq!(
+        pending.next_transfer(),
+        ("x", ResidentTransferStep::Share(16))
+    );
+    pending
+        .advance()
+        .unwrap()
+        .break_value()
         .unwrap()
         .install(&head)
         .unwrap();
@@ -349,7 +364,16 @@ fn retained_replica_can_supply_a_third_runtime_until_the_head_changes() {
         .unwrap()
         .continue_value()
         .unwrap();
-    assert_eq!(partial.next_slot(), ("x", 16));
+    assert_eq!(
+        partial.next_transfer(),
+        ("v", ResidentTransferStep::Upload(4))
+    );
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (40, 24, 0));
+    let partial = partial.advance().unwrap().continue_value().unwrap();
+    assert_eq!(
+        partial.next_transfer(),
+        ("x", ResidentTransferStep::Readback(16))
+    );
     assert_eq!((a.bytes(), b.bytes(), c.bytes()), (40, 24, 4));
     // Replace A with B at the same epoch. Despite B still being a valid
     // source of bytes, the old plan may no longer move this head.
@@ -431,37 +455,45 @@ fn prefetch_budgets_the_full_destination_and_reclaims_cancelled_slots() {
         (20, 0, baseline)
     );
 
-    let first = plan().prefetch(&head, limits).unwrap();
-    assert_eq!(first.next_slot(), ("v", 4));
-    let pending = first.advance().unwrap().continue_value().unwrap();
-    assert_eq!(pending.next_slot(), ("x", 16));
-    assert_eq!(
-        (a.bytes(), b.bytes(), b.live_allocations()),
-        (24, 4, baseline + 1)
-    );
-    drop(pending);
+    use ResidentTransferStep::{Readback, Upload};
+    let bridge = || {
+        let first = plan().prefetch(&head, limits).unwrap();
+        let before = (a.bytes(), b.bytes(), b.live_allocations());
+        assert_eq!(first.next_transfer(), ("v", Readback(4)));
+        let pending = first.advance().unwrap().continue_value().unwrap();
+        assert_eq!(pending.next_transfer(), ("v", Upload(4)));
+        assert_eq!(
+            (a.bytes(), b.bytes(), b.live_allocations()),
+            (before.0 + 4, before.1, before.2)
+        );
+        let host = a.last_destination();
+        let pending = pending.advance().unwrap().continue_value().unwrap();
+        assert_eq!(b.last_source(), host);
+        assert_eq!(pending.next_transfer(), ("x", Readback(16)));
+        assert_eq!(
+            (a.bytes(), b.bytes(), b.live_allocations()),
+            (before.0 + 4, before.1 + 4, before.2 + 1)
+        );
+        pending
+    };
+    drop(bridge());
     assert_eq!(
         (a.bytes(), b.bytes(), b.live_allocations()),
         (24, 4, baseline)
     );
     assert_eq!(head.version().unwrap(), *pin.version());
 
-    // A competing migration can change the physical source at the same epoch.
-    let other = plan()
-        .prefetch(&head, limits)
-        .unwrap()
-        .advance()
-        .unwrap()
-        .continue_value()
-        .unwrap();
-    let pending = plan()
-        .prefetch(&head, limits)
-        .unwrap()
-        .advance()
-        .unwrap()
-        .continue_value()
-        .unwrap();
+    // Pause immediately before the large upload. Another transfer can use
+    // both streams and change the physical source without changing the epoch.
+    let other = bridge().advance().unwrap().continue_value().unwrap();
+    assert_eq!(other.next_transfer(), ("x", Upload(16)));
+    a.plan.stream().ensure_idle().unwrap();
+    b.plan.stream().ensure_idle().unwrap();
+    let pending = bridge().advance().unwrap().continue_value().unwrap();
+    assert_eq!(pending.next_transfer(), ("x", Upload(16)));
+    let host = a.last_destination();
     let ready = pending.advance().unwrap().break_value().unwrap();
+    assert_eq!(b.last_source(), host);
     assert_eq!(b.live_allocations(), baseline + 3);
     ready.install(&head).unwrap();
     assert_eq!(head.version().unwrap(), *pin.version());
@@ -471,7 +503,7 @@ fn prefetch_budgets_the_full_destination_and_reclaims_cancelled_slots() {
     ));
     assert_eq!(
         (a.bytes(), b.bytes(), b.live_allocations()),
-        (48, 28, baseline + 2)
+        (64, 28, baseline + 2)
     );
     drop(a);
     check_values(&head.pin().unwrap(), &[1., 91., -1., 92.], 2.);
@@ -525,9 +557,15 @@ fn checkpoint_prefetch_yields_without_readback_and_stops_on_replacement() {
 
     let partial = || {
         let pending = route().prefetch(&head, limits).unwrap();
-        assert_eq!(pending.next_slot(), ("v", 4));
+        assert_eq!(
+            pending.next_transfer(),
+            ("v", ResidentTransferStep::Upload(4))
+        );
         let pending = pending.advance().unwrap().continue_value().unwrap();
-        assert_eq!(pending.next_slot(), ("x", 16));
+        assert_eq!(
+            pending.next_transfer(),
+            ("x", ResidentTransferStep::Upload(16))
+        );
         assert_eq!(
             b.last_source(),
             saved.get().get("v").unwrap().as_bytes().as_ptr() as usize
@@ -619,7 +657,7 @@ fn yielding_prefetch_never_blocks_a_writer_or_copies_after_commit_or_revoke() {
     ));
     assert_eq!(
         (a.bytes(), b.bytes(), b.live_allocations()),
-        (24, 4, baseline)
+        (24, 0, baseline)
     );
     let pending = b
         .plan
@@ -638,7 +676,7 @@ fn yielding_prefetch_never_blocks_a_writer_or_copies_after_commit_or_revoke() {
     ));
     assert_eq!(
         (a.bytes(), b.bytes(), b.live_allocations()),
-        (28, 8, baseline)
+        (28, 0, baseline)
     );
     check_values(&next, &[3., 93., 1., 94.], 4.);
     check_values(&pin, &[1., 91., -1., 92.], 2.);
@@ -646,7 +684,7 @@ fn yielding_prefetch_never_blocks_a_writer_or_copies_after_commit_or_revoke() {
 
 #[test]
 fn growth_yields_between_each_readback_and_upload_under_one_writer() {
-    use GrowthTransfer::{Readback, Upload};
+    use ResidentTransferStep::{Readback, Upload};
     let (group, spec) = profiles();
     let (_a, a) = fixture("yield-grow-a", "growth-source", &group, &spec, 2);
     let (_b, b) = fixture("yield-grow-b", "growth-target", &group, &spec, 4);
@@ -725,9 +763,15 @@ fn checkpoint_growth_skips_readback_and_drop_releases_the_writer() {
         .prefetch(LIMITS)
         .unwrap();
     drop(checkpoint);
-    assert_eq!(pending.next_transfer(), ("v", GrowthTransfer::Upload(4)));
+    assert_eq!(
+        pending.next_transfer(),
+        ("v", ResidentTransferStep::Upload(4))
+    );
     let pending = pending.advance().unwrap().continue_value().unwrap();
-    assert_eq!(pending.next_transfer(), ("x", GrowthTransfer::Upload(32)));
+    assert_eq!(
+        pending.next_transfer(),
+        ("x", ResidentTransferStep::Upload(32))
+    );
     assert_eq!(b.live_allocations(), 1);
     drop(pending);
     assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
@@ -994,9 +1038,15 @@ fn upload_pair(plan: &ResidentFeedbackSession, spec: &TensorStateSpec) -> Reside
             },
         )
         .unwrap();
-    assert_eq!(pending.next_slot(), ("v", 4));
+    assert_eq!(
+        pending.next_transfer(),
+        ("v", ResidentTransferStep::Upload(4))
+    );
     let next = pending.advance().unwrap().continue_value().unwrap();
-    assert_eq!(next.next_slot(), ("x", 16));
+    assert_eq!(
+        next.next_transfer(),
+        ("x", ResidentTransferStep::Upload(16))
+    );
     let active = next
         .advance()
         .unwrap()

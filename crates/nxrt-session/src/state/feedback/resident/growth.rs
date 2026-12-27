@@ -1,13 +1,13 @@
 //! Change a static profile and run its first step in one transaction.
 //! The intermediate inputs never become a published representation.
-use super::super::growth::{PrefixFill, PrefixGrowth, PrefixSource};
+use super::super::growth::{PrefixFill, PrefixGrowth};
 use super::handoff::HandoffInput;
+use super::transfer::{ResidentTransferStep, Transfers};
 use super::{
     PendingResidentStep, PluginDeviceAllocation, PluginDeviceTensor, ReadyResidentStep,
     ResidentFeedbackSession, ResidentPin, ResidentState, ResidentTicket, ResidentTransferLimits,
     Result, TensorState, VersionPin, rejected,
 };
-use nxrt_ep_api::abi::StagedDeviceInput;
 use std::{ops::ControlFlow, sync::Arc};
 
 /// Payload bytes for migration only. Existing checkpoints, seeds, graph
@@ -159,7 +159,7 @@ impl ResidentFeedbackSession {
                     spec.0.slots[i].name
                 )));
             }
-            let slot = input.growth_cost(self, i, changes[i].as_ref());
+            let slot = input.slot_cost(self, i, changes[i].as_ref());
             cost.shared_bytes = cost
                 .shared_bytes
                 .checked_add(slot.shared_bytes)
@@ -184,54 +184,12 @@ impl ResidentFeedbackSession {
     }
 }
 
-impl HandoffInput<'_> {
-    // Schedule and admission derive from the same immutable source and fill.
-    fn growth_cost(
-        self,
-        target: &ResidentFeedbackSession,
-        i: usize,
-        fill: Option<&PrefixFill<'_>>,
-    ) -> ResidentGrowthCost {
-        let mut cost = ResidentGrowthCost::default();
-        if let Some(fill) = fill {
-            if matches!(self, Self::Device(_)) {
-                cost.readback_bytes = fill.readback_bytes();
-            }
-            cost.upload_bytes = fill.destination_bytes();
-            cost.peak_staging_bytes = cost.upload_bytes;
-        } else {
-            match self {
-                Self::Host(pin) => cost.upload_bytes = pin.get().values[i].as_bytes().len(),
-                Self::Device(state) if self.shares_with(target) => {
-                    cost.shared_bytes = state.values[i].byte_len()
-                }
-                Self::Device(state) => {
-                    let bytes = state.values[i].byte_len();
-                    cost.readback_bytes = bytes;
-                    cost.upload_bytes = bytes;
-                    cost.peak_staging_bytes = bytes;
-                }
-            }
-        }
-        cost
-    }
-}
-
-/// Next operation and payload bytes. Sharing does not transfer the payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GrowthTransfer {
-    Share(usize),
-    Readback(usize),
-    Upload(usize),
-}
-
 /// A single writer owns all private inputs and at most one Host range.
 /// Dropping this cursor discards the growth without publishing a version.
 #[must_use = "advance the transfer or drop it to abort growth"]
 pub struct ResidentGrowthPrefetch<'a> {
     plan: ResidentGrowth<'a>,
-    values: Vec<PluginDeviceTensor>,
-    staged: Option<StagedDeviceInput<'a>>,
+    copies: Transfers<'a>,
 }
 
 impl<'a> ResidentGrowth<'a> {
@@ -266,97 +224,38 @@ impl<'a> ResidentGrowth<'a> {
         }
         target.stream().ensure_idle()?;
         Ok(ResidentGrowthPrefetch {
-            values: Vec::with_capacity(self.changes.len()),
+            copies: Transfers::new(target),
             plan: self,
-            staged: None,
         })
     }
 }
 
 impl<'a> ResidentGrowthPrefetch<'a> {
-    pub fn next_transfer(&self) -> (&str, GrowthTransfer) {
-        let i = self.values.len();
-        let plan = &self.plan;
-        let source = plan.source.input(&plan.ticket);
-        let cost = source.growth_cost(plan.target, i, plan.changes[i].as_ref());
-        let action = if cost.shared_bytes != 0 {
-            GrowthTransfer::Share(cost.shared_bytes)
-        } else if cost.readback_bytes != 0 && self.staged.is_none() {
-            GrowthTransfer::Readback(cost.readback_bytes)
-        } else {
-            GrowthTransfer::Upload(cost.upload_bytes)
-        };
-        (&plan.target.layout.spec.0.slots[i].name, action)
+    pub fn next_transfer(&self) -> (&str, ResidentTransferStep) {
+        self.copies.next(
+            self.plan.source.input(&self.plan.ticket),
+            self.plan.changes[self.copies.slot()].as_ref(),
+        )
     }
 
-    /// Complete a single synchronous copy or share. No transaction remains
+    /// Complete a single synchronous copy or share. No stream transaction remains
     /// active between calls. Only a complete bundle can run the larger graph.
-    pub fn advance(mut self) -> Result<ControlFlow<StagedResidentGrowth<'a>, Self>> {
-        let plan = &self.plan;
-        plan.ticket.ensure_active()?;
+    pub fn advance(self) -> Result<ControlFlow<StagedResidentGrowth<'a>, Self>> {
+        let Self { plan, copies } = self;
         let source = plan.source.input(&plan.ticket);
-        let target = plan.target;
-        let i = self.values.len();
-        let input = target.layout.slots[i].0.input;
-        let failure = |source| crate::SessionError::ResidentHandoff {
-            slot: target.layout.spec.0.slots[i].name.clone(),
-            source,
-        };
-        // A different call could have lost a fence while this cursor was
-        // paused. Do not read another source slot for a failed destination.
-        target.stream().ensure_not_quarantined().map_err(failure)?;
-        let (_, action) = self.next_transfer();
-        if let GrowthTransfer::Readback(bytes) = action {
-            let HandoffInput::Device(state) = source else {
-                unreachable!("only Device slots need readback")
-            };
-            let initial = (&state.layout.stream, &state.values[i], bytes);
-            self.staged = Some(
-                target
-                    .plan
-                    .stage_input(input, None, Some(initial))
-                    .map_err(failure)?,
-            );
+        let fill = plan.changes[copies.slot()].as_ref();
+        let next = copies.advance(source, fill, || {
             plan.ticket.ensure_active()?;
-            return Ok(ControlFlow::Continue(self));
-        }
-        let transfer = if let Some(fill) = &plan.changes[i] {
-            let mut prepared = match self.staged.take() {
-                Some(staged) => staged,
-                None => target
-                    .plan
-                    .stage_input(input, None, None)
-                    .map_err(failure)?,
-            };
-            let data = match source {
-                HandoffInput::Host(pin) => {
-                    PrefixSource::Borrowed(pin.get().values[i].try_as_host_bytes()?)
-                }
-                HandoffInput::Device(_) => PrefixSource::Staged(fill.readback_bytes()),
-            };
-            fill.write(data, fill.seed().try_as_host_bytes()?, prepared.bytes_mut())
-                .map_err(|e| failure(nxrt_ep_api::EpError::KernelFailed(e.to_string())))?;
-            plan.ticket.ensure_active()?;
-            prepared.upload(Some(target.stream()))
-        } else if let Some(staged) = self.staged.take() {
-            staged.upload(Some(target.stream()))
-        } else {
-            // A zero staging limit permits only sharing or direct pinned upload.
-            source.import(target, i, 0)
-        };
-        self.values.push(transfer.map_err(failure)?);
-        plan.ticket.ensure_active()?;
-        if self.values.len() < plan.changes.len() {
-            return Ok(ControlFlow::Continue(self));
-        }
-        Ok(ControlFlow::Break(StagedResidentGrowth {
-            target,
-            ticket: self.plan.ticket,
-            inputs: ResidentState {
-                layout: target.layout.clone(),
-                values: self.values,
-            },
-        }))
+            Ok(())
+        })?;
+        Ok(match next {
+            ControlFlow::Continue(copies) => ControlFlow::Continue(Self { plan, copies }),
+            ControlFlow::Break(inputs) => ControlFlow::Break(StagedResidentGrowth {
+                target: plan.target,
+                ticket: plan.ticket,
+                inputs,
+            }),
+        })
     }
 }
 
