@@ -873,6 +873,8 @@ selected tracker logits. It derives prompt IDs from committed state and
 returns memory rows, external-mask seeds and visible masks from one plan.
 Use `select_histories` on the committed SAM3 state to derive propagation
 requests in object order, using frame-bank placements from the same pin.
+Pass that pin's version as `expected_version`; a stale request is rejected
+before decoding or running any frame graph.
 For one encoded image frame, `run_encoded` executes the portable frame
 preprocessor first and passes the original height and width to the callback.
 Keep a `FrameBankSlots` map in committed metadata to assign distinct slots

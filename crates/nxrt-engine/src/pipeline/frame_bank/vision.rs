@@ -1,11 +1,15 @@
 use super::{
-    DetectedFrame, ExternalFrameUpdate, FrameBankRuntime, FrameDetectorPrompt, FrameHistory,
-    FramePredictionRequest, FramePropagationInput, FrameUpdatePlan, FrameUpdateResult,
-    FrameUpdateRuntime, PropagatedFrame, PyramidFrameDetector, clone_output, output_indices,
+    DetectedFrame, ExternalFrameUpdate, FrameBankRuntime, FrameBankSnapshot, FrameDetectorPrompt,
+    FrameHistory, FramePredictionRequest, FramePropagationInput, FrameUpdatePlan,
+    FrameUpdateResult, FrameUpdateRuntime, PropagatedFrame, PyramidFrameDetector, clone_output,
+    output_indices,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_preprocess::image::{ImagePreprocessor, ImageTensorData};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::{
+    InferenceSession, Tensor,
+    state::{StateVersion, VersionPin},
+};
 use std::num::NonZeroUsize;
 
 /// One frame's tracker features and unfiltered detector results.
@@ -78,6 +82,8 @@ impl TrackingFrameVision {
 /// Prepared inputs for one normalized frame. Histories select continuing tracks
 /// in caller order; an empty prompt list skips detection.
 pub struct TrackingFrameRequest<'a> {
+    /// Version whose placements were used to select `histories`.
+    pub expected_version: &'a StateVersion,
     pub pixels: &'a Tensor,
     pub prompts: &'a [FrameDetectorPrompt<'a>],
     pub histories: Vec<FrameHistory<'a>>,
@@ -85,6 +91,8 @@ pub struct TrackingFrameRequest<'a> {
 
 /// One encoded image frame and its selected detector prompts and track histories.
 pub struct EncodedTrackingFrameRequest<'a> {
+    /// Version whose placements were used to select `histories`.
+    pub expected_version: &'a StateVersion,
     pub image: &'a [u8],
     pub prompts: &'a [FrameDetectorPrompt<'a>],
     pub histories: Vec<FrameHistory<'a>>,
@@ -117,6 +125,7 @@ impl TrackingFrameRuntime {
             [NonZeroUsize; 2],
         ) -> Result<(FrameUpdatePlan<'frame, M>, O)>,
     ) -> Result<(FrameUpdateResult<M>, O)> {
+        let prior = pin_history_version(bank, request.expected_version)?;
         let bundle = preprocessor
             .preprocess_encoded([request.image])
             .context("preprocess the encoded tracking frame")?;
@@ -156,9 +165,11 @@ impl TrackingFrameRuntime {
         let h = dimension(h).context("tracking frame pixel_values height must be positive")?;
         let w = dimension(w).context("tracking frame pixel_values width must be positive")?;
         let pixels = Tensor::from_f32(&[1, 3, h.get(), w.get()], data)?;
-        self.run(
+        self.run_pinned(
             bank,
+            &prior,
             TrackingFrameRequest {
+                expected_version: request.expected_version,
                 pixels: &pixels,
                 prompts: request.prompts,
                 histories: request.histories,
@@ -179,6 +190,21 @@ impl TrackingFrameRuntime {
             &[PropagatedFrame],
         ) -> Result<(FrameUpdatePlan<'frame, M>, O)>,
     ) -> Result<(FrameUpdateResult<M>, O)> {
+        let prior = pin_history_version(bank, request.expected_version)?;
+        self.run_pinned(bank, &prior, request, plan)
+    }
+
+    fn run_pinned<M, O>(
+        &mut self,
+        bank: &mut FrameBankRuntime<M>,
+        prior: &VersionPin<FrameBankSnapshot<M>>,
+        request: TrackingFrameRequest<'_>,
+        plan: impl for<'frame> FnOnce(
+            &M,
+            &'frame PreparedTrackingFrame,
+            &[PropagatedFrame],
+        ) -> Result<(FrameUpdatePlan<'frame, M>, O)>,
+    ) -> Result<(FrameUpdateResult<M>, O)> {
         let frame = self.vision.prepare(request.pixels, request.prompts)?;
         let requests = request
             .histories
@@ -189,10 +215,24 @@ impl TrackingFrameRuntime {
             })
             .collect();
         self.update
-            .update_with_output(bank, requests, |metadata, predictions| {
+            .update_pinned(bank, prior, requests, |metadata, predictions| {
                 plan(metadata, &frame, predictions)
             })
     }
+}
+
+fn pin_history_version<M>(
+    bank: &FrameBankRuntime<M>,
+    expected: &StateVersion,
+) -> Result<VersionPin<FrameBankSnapshot<M>>> {
+    let prior = bank.pin()?;
+    ensure!(
+        prior.version() == expected,
+        "tracking request history was selected at epoch {}, but the target frame bank is at epoch {} or belongs to a different trajectory; select histories again from this bank's current pin",
+        expected.epoch(),
+        prior.version().epoch()
+    );
+    Ok(prior)
 }
 
 impl TrackingFrameVision {
