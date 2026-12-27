@@ -673,6 +673,26 @@ mod tests {
     }
 
     #[test]
+    fn uniform_video_preprocessing_rejects_frame_counts_above_spatial_limit() {
+        let decoder = FfmpegVideoDecoder {
+            ffmpeg: PathBuf::new(),
+            ffprobe: PathBuf::new(),
+            limits: VideoDecodeLimits::default(),
+        };
+        let preprocessor = crate::image::ImagePreprocessor::from_input(&[1, 3, 2, 2]).unwrap();
+        let limit = crate::image::MAX_IMAGE_COUNT;
+        let count = NonZeroU32::new(u32::try_from(limit + 1).unwrap()).unwrap();
+        let error = preprocessor
+            .preprocess_uniform_video(&decoder, &[], count)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("image program limit of {limit}")),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn even_linspace_matches_oracle_sampling() {
         // 4 frames at 4 fps: 2 fps target gives exactly the endpoints.
         assert_eq!(MUSE.indices(4, 4.).unwrap(), [0, 3]);

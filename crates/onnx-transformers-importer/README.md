@@ -1309,9 +1309,10 @@ and grids to the vision import's `prepare_inputs`; the patch count divided
 by `merge_size²` is the number of image placeholders for each image.
 
 `import_ovis25_transformers_video_preprocessing` reads the published
-single-frame temporal-patch video profile. Pass its frame count to
-`FfmpegVideoDecoder::decode_uniform_frame_count` and run its spatial program
-with `ImagePreprocessor::preprocess_sampled_video_frames`. The published 2B
+single-frame temporal-patch video profile. Compile its spatial program and pass
+its frame count, encoded clip, and configured FFmpeg decoder to
+`ImagePreprocessor::preprocess_uniform_video`. For already sampled RGB24
+frames, use `ImagePreprocessor::preprocess_sampled_video_frames`. The published 2B
 profile selects eight frames and applies its pixel budget separately to each.
 The resulting `pixel_values_videos` are in frame order. Call `clip_grid`
 with the `frame_grid_thw` rows to validate and combine them into one
