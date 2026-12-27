@@ -828,6 +828,42 @@ impl ExecutionProviderOrder {
     }
 }
 
+/// Reusable execution choices for sibling graphs and their tensor stages.
+/// A provider order alone selects independent sessions. Opting into a weight
+/// group shares immutable resources only, never a mutable state binding.
+#[derive(Clone)]
+pub struct SessionResources {
+    providers: ExecutionProviderOrder,
+    weights: Option<SharedWeightGroup>,
+}
+
+impl From<ExecutionProviderOrder> for SessionResources {
+    fn from(providers: ExecutionProviderOrder) -> Self {
+        Self {
+            providers,
+            weights: None,
+        }
+    }
+}
+
+impl SessionResources {
+    /// Use the same group for every tensor session built from this configuration.
+    #[must_use]
+    pub fn weight_sharing_group(mut self, group: &SharedWeightGroup) -> Self {
+        self.weights = Some(group.clone());
+        self
+    }
+
+    /// Start a fresh builder. Only building a session attaches it to the group.
+    pub fn builder(&self) -> SessionBuilder {
+        let builder = InferenceSession::builder().execution_providers(self.providers.clone());
+        match &self.weights {
+            Some(group) => builder.weight_sharing_group(group),
+            None => builder,
+        }
+    }
+}
+
 /// Explicit runtime execution policies supplied to [`SessionBuilder`].
 ///
 /// `nxrt-session` does not read process-global GenAI configuration;
@@ -1045,10 +1081,20 @@ impl SessionBuilder {
         graph: nxrt_ir::Graph,
         weights: std::sync::Arc<nxrt_loader::WeightStore>,
     ) -> Self {
+        self.model_graph_in(graph, weights, Path::new("."))
+    }
+
+    /// Supply a bound graph and preserve its base directory for relative assets.
+    pub fn model_graph_in(
+        self,
+        graph: nxrt_ir::Graph,
+        weights: std::sync::Arc<nxrt_loader::WeightStore>,
+        model_dir: &Path,
+    ) -> Self {
         self.prepared_model(PreparedSessionModel {
             graph,
             weights,
-            model_dir: PathBuf::from("."),
+            model_dir: model_dir.to_owned(),
             model_path: None,
             metadata: ModelMetadata::default(),
         })

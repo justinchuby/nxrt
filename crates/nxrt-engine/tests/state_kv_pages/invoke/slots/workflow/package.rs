@@ -30,7 +30,7 @@ impl ExternalMappingAdmission for Mappings {
 
 fn options(grants: Arc<Mappings>) -> anyhow::Result<ManagedLoadOptions> {
     Ok(ManagedLoadOptions {
-        providers: cpu()?,
+        resources: cpu()?.into(),
         scope: ProcessorAllocationScope::standalone(4 * 1024 * 1024),
         allocator: HostTensorAllocator::standalone(),
         owners: Default::default(),
@@ -112,6 +112,8 @@ fn package_group_shares_mappings_but_transfers_history_only_on_install() -> anyh
         };
         let grants = Arc::new(Mappings::default());
         let mut opts = options(grants.clone())?;
+        let group = nxrt_session::SharedWeightGroup::new("package");
+        opts.resources = opts.resources.weight_sharing_group(&group);
         let pages = pool(32)?;
         opts.owners.insert(
             "left".into(),
@@ -123,6 +125,17 @@ fn package_group_shares_mappings_but_transfers_history_only_on_install() -> anyh
                 .ok()
                 .expect("two requested programs");
         assert_eq!(grants.0.load(Ordering::Relaxed), 1);
+        // Both ordinary sum graphs and both opaque writers reference bias.bin.
+        let bias =
+            nxrt_session::WeightId::from_digest(nxrt_loader::WeightStore::compute_content_digest(
+                DataType::Float32,
+                &[2],
+                &[0.5f32, 1.]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            ));
+        assert_eq!(group.weight_record(bias).unwrap().ref_count, 4);
         let mut state = producer.start(&[])?;
         producer.run_tensors(&mut state, inputs(1.)?)?;
         let mut branch = producer.fork(&state)?;
@@ -134,6 +147,7 @@ fn package_group_shares_mappings_but_transfers_history_only_on_install() -> anyh
         let expected = producer.run_tensors(&mut branch, inputs(2.)?)?;
         assert_eq!(state.export_bytes("left")?, 32);
         drop(producer);
+        assert_eq!(group.weight_record(bias).unwrap().ref_count, 2);
         let actual = consumer.run_tensors(&mut state, inputs(2.)?)?;
         assert_eq!(
             actual["average"].to_vec_f32()?,
@@ -146,6 +160,8 @@ fn package_group_shares_mappings_but_transfers_history_only_on_install() -> anyh
             );
         }
         drop((consumer, state, branch, expected, actual));
+        assert_eq!(group.stats().active_sessions, 0);
+        assert_eq!(group.stats().unique_weights, 0);
         assert_eq!(pages.live_page_counts()?, (0, 0));
         assert_eq!(Arc::strong_count(&grants.1), 1);
     }
@@ -277,8 +293,11 @@ fn package_group_releases_all_mappings_if_later_binding_fails() -> anyhow::Resul
     let root = temp.path().join("group");
     let doc = with_consumer(&root)?;
     let grants = Arc::new(Mappings::default());
+    let group = nxrt_session::SharedWeightGroup::new("rollback");
     let load = |keys: &[Option<&str>]| {
-        ManagedWorkflow::open_package_group(&root, keys, options(grants.clone())?)
+        let mut opts = options(grants.clone())?;
+        opts.resources = opts.resources.weight_sharing_group(&group);
+        ManagedWorkflow::open_package_group(&root, keys, opts)
     };
     assert!(load(&[]).is_err());
     assert!(load(&[None, Some("missing")]).is_err());
@@ -310,6 +329,9 @@ fn package_group_releases_all_mappings_if_later_binding_fails() -> anyhow::Resul
     assert!(format!("{err:#}").contains("next.onnx"), "{err:#}");
     assert_eq!(grants.0.load(Ordering::Relaxed), 1);
     assert_eq!(Arc::strong_count(&grants.1), 1);
+    assert!(group.stats().total_registrations > 0);
+    assert_eq!(group.stats().active_sessions, 0);
+    assert_eq!(group.stats().unique_weights, 0);
     let programs = load(&[None])?;
     assert_eq!(programs.len(), 1);
     Ok(())

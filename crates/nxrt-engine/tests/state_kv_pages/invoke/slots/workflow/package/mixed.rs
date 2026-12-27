@@ -351,7 +351,7 @@ fn replay_archive(
     opts.capacity = 2.try_into()?;
     let counts = Arc::new(StoreCounts::default());
     if let Some(order) = providers {
-        opts.providers = order;
+        opts.resources = order.into();
         let owner = KvOwner::with_store(opts.capacity, counts.observe(pool(12)?));
         opts.owners.insert("history".into(), owner.into());
     }

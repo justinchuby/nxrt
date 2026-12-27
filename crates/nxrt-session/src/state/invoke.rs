@@ -3,7 +3,7 @@
 use super::{
     Binding, DataType, Graph, InferenceSession, Result, StateProgram, Tensor, WeightStore, rejected,
 };
-use crate::ExecutionProviderOrder;
+use crate::SessionResources;
 use nxrt_ir::{
     Shape, ValueId,
     state::{
