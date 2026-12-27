@@ -1,12 +1,14 @@
 use super::*;
 use nxrt_mobius::models::grid_rotary_vision::frame_prelude::PackedFramePrelude;
 
-pub(super) const KEYS: [&str; 4] = [
-    "visual.class_embedding",
-    "visual.class_pos_emb",
-    "visual.pre_layernorm.weight",
-    "visual.pre_layernorm.bias",
-];
+pub(super) fn keys(cfg: &Parent) -> [String; 4] {
+    [
+        cfg.key(&format!("{}class_embedding", cfg.class_prefix())),
+        cfg.key(&format!("{}class_pos_emb", cfg.class_prefix())),
+        cfg.key("pre_layernorm.weight"),
+        cfg.key("pre_layernorm.bias"),
+    ]
+}
 
 /// Import Rice-ViT's per-frame class token, learned rotary angles and pre-LayerNorm.
 /// Pass checkpoint-dtype patches, Float32 half-head factors, and an Int64
@@ -21,7 +23,13 @@ pub fn import_llava_onevision15_frame_prelude_checkpoint(
         "LLaVA OneVision 1.5 frame prelude does not use a text context_limit"
     );
     let cfg = Parent::read(directory)?;
-    let source = open_component(directory, "visual.pre_layernorm.", &KEYS, admission.clone())?;
+    let keys = keys(&cfg);
+    let source = open_component(
+        directory,
+        &cfg.key("pre_layernorm."),
+        &keys.each_ref().map(String::as_str),
+        admission.clone(),
+    )?;
     let model = bind_prelude(&cfg, &source)?;
     let graph = model
         .build(options.graph_limits)
@@ -46,10 +54,12 @@ pub(super) fn bind_prelude(
         "Rice-ViT hidden_size {width} and num_heads {heads} must give a head width divisible by four; restore the original axial rotary geometry"
     );
     let half_head = width / heads / 2;
-    let mut roles = Roles::in_namespace(source, "visual.", "class_embedding", cfg.dtype()?)?;
+    let class = |name| format!("{}{name}", cfg.class_prefix());
+    let mut roles =
+        Roles::in_namespace(source, cfg.prefix, &class("class_embedding"), cfg.dtype()?)?;
     let model = PackedFramePrelude {
-        class_token: roles.take_parameter("class_embedding", &[width])?,
-        class_angles: roles.take_parameter("class_pos_emb", &[1, half_head])?,
+        class_token: roles.take_parameter(&class("class_embedding"), &[width])?,
+        class_angles: roles.take_parameter(&class("class_pos_emb"), &[1, half_head])?,
         scale: roles.take_parameter("pre_layernorm.weight", &[width])?,
         bias: roles.take_parameter("pre_layernorm.bias", &[width])?,
         width,

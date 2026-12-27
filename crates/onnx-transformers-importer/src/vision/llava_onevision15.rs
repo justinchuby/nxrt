@@ -12,8 +12,8 @@ use nxrt_mobius::models::grid_rotary_vision::patch_projection::VideoPatchProject
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
-const NAMESPACE: &str = "visual.patch_embed.proj.";
-const WEIGHT: &str = "visual.patch_embed.proj.weight";
+const NAMESPACE: &str = "patch_embed.proj.";
+const WEIGHT: &str = "patch_embed.proj.weight";
 
 mod block;
 mod merger;
@@ -29,6 +29,9 @@ pub use tower::{
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("llava_onevision1_5")
     .with_explicit_component("import_llava_onevision15_vision_checkpoint");
+pub(crate) const VISION_REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("llava_onevision1_5_vision")
+        .with_explicit_component("import_llava_onevision15_vision_checkpoint");
 
 #[derive(Deserialize)]
 struct Parent {
@@ -36,6 +39,15 @@ struct Parent {
     vision_config: Vision,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+    #[serde(skip)]
+    prefix: &'static str,
+}
+
+#[derive(Deserialize)]
+struct Standalone {
+    architectures: Option<Vec<String>>,
+    #[serde(flatten)]
+    vision: Vision,
 }
 
 #[derive(Deserialize)]
@@ -82,7 +94,8 @@ pub fn import_llava_onevision15_patch_stem_checkpoint(
         "LLaVA OneVision 1.5 patch projection does not use a text context_limit"
     );
     let cfg = Parent::read(directory)?;
-    let source = open_component(directory, NAMESPACE, &[WEIGHT], admission.clone())?;
+    let key = cfg.key(WEIGHT);
+    let source = open_component(directory, &cfg.key(NAMESPACE), &[&key], admission.clone())?;
     let (stem, patch_shape) = bind_stem(&cfg, &source)?;
     let graph = stem
         .build(options.graph_limits)
@@ -101,7 +114,8 @@ fn bind_stem(
     source: &AdmittedSafeTensors,
 ) -> Result<(VideoPatchProjection, [usize; 3])> {
     let v = &cfg.vision_config;
-    let mut roles = Roles::in_namespace(source, NAMESPACE, "weight", cfg.dtype()?)?;
+    let namespace = cfg.key(NAMESPACE);
+    let mut roles = Roles::in_namespace(source, &namespace, "weight", cfg.dtype()?)?;
     let patch = v.patch_size.get();
     let patch_shape = [v.in_channels.get(), patch, patch];
     let weight = roles.take_parameter(
@@ -119,11 +133,33 @@ fn bind_stem(
 impl Parent {
     fn read(directory: &Path) -> Result<Self> {
         let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+        let identity = resolver::checkpoint_identity(&bytes)?;
+        if identity.model_type == "llava_onevision1_5_vision" {
+            let cfg: Standalone = serde_json::from_slice(&bytes)
+                .context("read standalone LLaVA OneVision 1.5 vision configuration")?;
+            ensure!(
+                cfg.architectures
+                    .as_deref()
+                    .is_none_or(|a| a == ["LlavaOnevision15VisionModel"])
+                    && cfg
+                        .vision
+                        .temporal_patch_size
+                        .is_none_or(|n| n == NonZeroUsize::MIN),
+                "standalone LLaVA OneVision 1.5 vision requires LlavaOnevision15VisionModel with one frame per patch"
+            );
+            return Ok(Self {
+                architectures: cfg.architectures,
+                vision_config: cfg.vision,
+                dtype: None,
+                torch_dtype: None,
+                prefix: "",
+            });
+        }
         ensure!(
-            resolver::checkpoint_identity(&bytes)?.model_type == "llava_onevision1_5",
-            "LLaVA OneVision 1.5 vision import requires the llava_onevision1_5 Transformers parent config"
+            identity.model_type == "llava_onevision1_5",
+            "LLaVA OneVision 1.5 vision import requires a standalone vision or Transformers parent config"
         );
-        let cfg: Parent = serde_json::from_slice(&bytes)
+        let mut cfg: Parent = serde_json::from_slice(&bytes)
             .context("read LLaVA OneVision 1.5 Rice-ViT patch geometry")?;
         let v = &cfg.vision_config;
         ensure!(
@@ -137,7 +173,20 @@ impl Parent {
                 && v.temporal_patch_size.is_none_or(|n| n == NonZeroUsize::MIN),
             "LLaVA OneVision 1.5 vision import needs a Rice-ViT config with one frame per patch"
         );
+        cfg.prefix = "visual.";
         Ok(cfg)
+    }
+
+    fn key(&self, relative: &str) -> String {
+        format!("{}{relative}", self.prefix)
+    }
+
+    fn class_prefix(&self) -> &'static str {
+        if self.prefix.is_empty() {
+            "cls_embeddings."
+        } else {
+            ""
+        }
     }
 
     fn dtype(&self) -> Result<Option<DataType>> {

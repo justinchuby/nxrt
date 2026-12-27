@@ -24,8 +24,8 @@ pub fn import_llava_onevision15_frame_block_checkpoint(
         layer < depth,
         "Rice-ViT layer index {layer} is outside configured depth {depth}; select a layer below {depth}"
     );
-    let namespace = format!("visual.blocks.{layer}.");
-    let keys = block_keys(layer);
+    let namespace = cfg.key(&format!("blocks.{layer}."));
+    let keys = block_keys(&cfg, layer);
     let keys = keys.each_ref().map(String::as_str);
     let source = open_component(directory, &namespace, &keys, admission.clone())?;
     let block = bind_block(&cfg, &source, layer)?;
@@ -41,8 +41,8 @@ pub(super) fn depth(v: &Vision) -> Result<usize> {
         .get())
 }
 
-pub(super) fn block_keys(layer: usize) -> [String; 12] {
-    FusedFrameBlockSpec::roles(MLP, &format!("visual.blocks.{layer}."))
+pub(super) fn block_keys(cfg: &Parent, layer: usize) -> [String; 12] {
+    FusedFrameBlockSpec::roles(MLP, &cfg.key(&format!("blocks.{layer}.")))
 }
 
 pub(super) fn bind_block(
@@ -73,5 +73,5 @@ pub(super) fn bind_block(
         activation: Activation::GeluErf,
         mlp: MLP,
     }
-    .bind(source, &format!("visual.blocks.{layer}."), cfg.dtype()?)
+    .bind(source, &cfg.key(&format!("blocks.{layer}.")), cfg.dtype()?)
 }

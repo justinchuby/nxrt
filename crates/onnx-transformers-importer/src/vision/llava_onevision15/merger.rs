@@ -4,14 +4,14 @@ use nxrt_mobius::{
     nn::Linear,
 };
 
-const NAMESPACE: &str = "visual.merger.";
+const NAMESPACE: &str = "merger.";
 pub(super) const KEYS: [&str; 6] = [
-    "visual.merger.ln_q.weight",
-    "visual.merger.ln_q.bias",
-    "visual.merger.mlp.0.weight",
-    "visual.merger.mlp.0.bias",
-    "visual.merger.mlp.2.weight",
-    "visual.merger.mlp.2.bias",
+    "merger.ln_q.weight",
+    "merger.ln_q.bias",
+    "merger.mlp.0.weight",
+    "merger.mlp.0.bias",
+    "merger.mlp.2.weight",
+    "merger.mlp.2.bias",
 ];
 
 /// Import Rice-ViT's pre-shuffle LayerNorm and grouped projector.
@@ -27,7 +27,13 @@ pub fn import_llava_onevision15_merger_checkpoint(
     );
     let cfg = Parent::read(directory)?;
     let geometry = MergerGeometry::read(&cfg.vision_config)?;
-    let source = open_component(directory, NAMESPACE, &KEYS, admission.clone())?;
+    let keys = KEYS.map(|key| cfg.key(key));
+    let source = open_component(
+        directory,
+        &cfg.key(NAMESPACE),
+        &keys.each_ref().map(String::as_str),
+        admission.clone(),
+    )?;
     let merger = geometry.bind(&cfg, &source)?;
     let graph = merger
         .build(options.graph_limits)
@@ -76,7 +82,8 @@ impl MergerGeometry {
         let Self {
             out, wide, group, ..
         } = *self;
-        let mut roles = Roles::in_namespace(source, NAMESPACE, "ln_q.weight", cfg.dtype()?)?;
+        let namespace = cfg.key(NAMESPACE);
+        let mut roles = Roles::in_namespace(source, &namespace, "ln_q.weight", cfg.dtype()?)?;
         let dtype = roles.dtype;
         let norm = PatchNorm::Layer {
             scale: roles.take_parameter("ln_q.weight", &[hidden])?,

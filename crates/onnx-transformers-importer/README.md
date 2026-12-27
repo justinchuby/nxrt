@@ -1312,7 +1312,8 @@ KV feedback. Text-only continuation uses zero projected rows. This route
 does not perform image preprocessing, prompt formatting, or sampling.
 
 `import_llava_onevision15_vision_checkpoint` composes the full Rice-ViT
-vision tower from its Transformers parent. Feed Float32 flattened
+vision tower from either `LlavaOnevision15VisionModel` or its Transformers
+parent. The component imports accept both layouts as well. Feed Float32 flattened
 `pixel_values` in processor merge order with `position_yx`, `frame_pack`,
 `frame_ids`, and `patch_rows` from `prepare_inputs`. The planner validates
 `grid_thw` and checks the dense attention budget including CLS rows. The
@@ -1321,7 +1322,7 @@ original merger to produce `pooler_output`. This route takes prepared
 patches, not images, and does not run the language model.
 
 `import_llava_onevision15_patch_stem_checkpoint` imports the biasless
-Rice-ViT patch projection from a LLaVA OneVision 1.5 Transformers parent.
+Rice-ViT patch projection.
 Pass Float32 `pixel_values` rows flattened in channel/height/width order
 and arranged in processor order. `patch_embeddings` retains row order
 and checkpoint precision. CLS insertion and rotary attention are separate.
