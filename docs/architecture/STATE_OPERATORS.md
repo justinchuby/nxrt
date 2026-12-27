@@ -1972,10 +1972,11 @@ latency or overlap.
 ### Repair a lost Device runtime from Host
 
 A lost fence can make even a committed input unreadable on its original
-runtime. When this failure must be recoverable, take a
-[`ResidentCheckpoint`](../../crates/nxrt-session/src/state/feedback/resident/handoff.rs)
-at a healthy commit boundary. It owns a complete Host copy and the logical
-version, without pinning the source allocations.
+runtime. When this failure must be recoverable, keep a
+[`VersionPin<TensorState>`](../../crates/nxrt-session/src/state/feedback/resident/handoff.rs)
+at a healthy commit boundary. If this version came from Host, keep its
+original pin. Otherwise download a complete copy before losing the device.
+Neither case pins the Device allocations.
 
 ```text
 commit n ─── capture n ───────────────────── Host checkpoint n
@@ -1989,12 +1990,12 @@ head n on quarantined A                      upload to fresh B
 ```
 
 ```rust
-use nxrt_session::state::{ResidentCheckpoint, ResidentTransferLimits};
+use nxrt_session::state::ResidentTransferLimits;
 
-let saved = ResidentCheckpoint::capture(&head.pin()?, &host, 36)?;
+let saved = head.pin()?.host_checkpoint(&host, 36)?;
 // Later, after settling the failed submission and opening a compatible plan.
 let limits = ResidentTransferLimits { host_staging: 16, device_inputs: 20 };
-let repair = saved.stage(&head, &replacement_plan, limits)?;
+let repair = replacement_plan.stage_repair(&head, &saved, limits)?;
 repair.install(&head)?;
 assert_eq!(&head.version()?, saved.version());
 ```
@@ -2033,8 +2034,9 @@ the version for the completed copy. A failed copy returns no output handles
 and leaves the old epoch current. A lost fence on the original runtime can
 still require its previous checkpoint. Ordinary publication adds no copy.
 
-This is opt-in, in-process recovery. An older checkpoint cannot roll back
-a newer head. A caller that needs every committed version recoverable must
+This is opt-in, in-process recovery. Repair and takeover reject an older
+checkpoint. Explicitly restoring older data through a write ticket commits
+a fresh epoch. A caller that needs every committed version recoverable must
 capture at each such boundary or retain a separate replay path. Recovering
 state does not replay a response or decide whether to retry an operation.
 
@@ -2061,6 +2063,9 @@ let cpu_head = cpu.take_over_checkpoint(&device_head, &saved)?;
 let next = cpu.run(cpu_head.reserve(saved.version())?, inputs)?;
 let device_head = replacement.take_over_host(&cpu_head, &next.state, limits)?;
 assert_eq!(&device_head.version()?, next.state.version());
+// Keep next.state until a later Device commit has its own recovery path.
+// If the first attempt loses its fence, settle it before resuming on Host.
+let recovered = cpu.take_over_checkpoint(&device_head, &next.state)?;
 ```
 
 Host takeover shares the immutable checkpoint without reading the source
@@ -2082,6 +2087,38 @@ continue a two-slot recurrence after a lost fence, run the next step on
 Native CPU, reject a partial upload and return to a fresh Device plan.
 The [coordinator tests](../../crates/nxrt-session/src/state/publication/tests.rs)
 race two transfers and reject replaced or stale sources.
+
+### Run a branch on another device
+
+A checkpoint preserves both the lineage and the epoch. Its owner can read
+or fork it without moving the original writer. This lets a Host session
+evaluate a branch while the Device plan keeps the parent available.
+
+```text
+Device parent n ── download ──► Host pin n
+      │                              └── fork ──► child 0 ── run ──► child 1
+      │                                                                  │
+      └── reserve n ── promote ◄──── Device pin of child 1 ◄── upload ────┘
+                         │
+                   Device parent n+1
+```
+
+```rust
+let saved = parent.pin()?.host_checkpoint(&host, 36)?;
+let (branch, point) = saved.fork_for_promotion();
+let next = cpu.run(branch.reserve(&branch.version()?)?, inputs)?;
+let selected = device.upload_checkpoint(&next.state, limits)?;
+let committed = parent.reserve(point.parent())?.promote(&point, &selected)?;
+```
+
+Only the final promotion writes the parent. The upload checks the bound
+spec, concrete dimensions, staging space and destination budget. Reserve
+the parent after uploading to keep its writer available during the copy.
+If another writer advanced it, discard the uploaded candidate. Promotion
+also rejects a snapshot from a different child. For the reverse route,
+fork a Device pin and promote the Host pin from `publish_with_checkpoint`
+into the Host parent. The [two-way test](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+keeps the old readers live throughout.
 
 ### Change Device capacity with the next step
 

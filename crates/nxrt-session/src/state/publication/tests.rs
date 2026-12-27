@@ -363,28 +363,39 @@ fn typed_transfer_rechecks_the_pin_and_moves_write_admission_once() {
     head.check_transfer(&old).unwrap();
     head.install_replica(&old, 5).unwrap();
     assert!(matches!(
-        head.transfer_verified::<u64>(&old, 5u64),
+        head.transfer_to(&old, old.verified_replica::<u64>(5u64)),
         Err(StateConflict::Replaced)
     ));
     let current = head.pin().unwrap();
     head.check_transfer(&current).unwrap();
     let writer = head.reserve(current.version()).unwrap();
     assert!(matches!(
-        head.transfer_verified::<u64>(&current, 5u64),
+        head.transfer_to(&current, current.verified_replica::<u64>(5u64)),
         Err(StateConflict::Busy)
     ));
     writer.publish(7).unwrap();
     assert!(matches!(
-        head.transfer_verified::<u64>(&current, 5u64),
+        head.transfer_to(&current, current.verified_replica::<u64>(5u64)),
         Err(StateConflict::Stale { .. })
     ));
 
     let source = head.pin().unwrap();
+    assert!(matches!(
+        head.transfer_to(&source, current.verified_replica::<u64>(5u64)),
+        Err(StateConflict::Stale { .. })
+    ));
+    assert!(matches!(
+        head.transfer_to(&source, source.fork().pin().unwrap()),
+        Err(StateConflict::Foreign)
+    ));
     let both = Barrier::new(2);
     let take = || {
         head.check_transfer(&source).unwrap();
         both.wait();
-        head.transfer_verified::<u64>(&source, u64::from(*source.get()))
+        head.transfer_to(
+            &source,
+            source.verified_replica::<u64>(u64::from(*source.get())),
+        )
     };
     let attempts = std::thread::scope(|s| {
         let other = s.spawn(take);
