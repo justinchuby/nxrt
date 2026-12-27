@@ -5737,13 +5737,19 @@ drop(group); // Both sessions retain the projection.
 
 The counts are batch rows and total queries. Appending a chunk uses one
 table row per query. Smaller batches need an exact INT32 table allocated
-under the original budget. Each smaller session reserves an additional
+under the original budget. In one group the allocator and column count
+are fixed. The first reader of each smaller batch size reserves
 `batch * blocks_per_sequence * 4` bytes before compilation on shared
-storage. A failed plan returns the reservation. The actual table is
-allocated only after successful compilation. An allocator
-may require a buffer matching the full compiled port. Equal batch sizes
-reuse the original table. Every dispatch updates its table against the
-current placement, including after another session moved or evicted pages.
+storage. It allocates the table after successful compilation. A concurrent
+request for the same size during construction gets `PagedStoreBusy` and
+can retry. A failed plan returns its reservation.
+
+Readers of that size share the exact buffer until the last one drops.
+For example, two single-row sessions can overlap in lifetime while taking
+turns with the same table. A shorter view of the widest table would violate
+allocators that require an exact port size. The widest batch keeps using
+the original table. Every dispatch compares the table with the current
+placement, including after another reader moved or evicted pages.
 
 Keep the source store and history alive separately. Feed each session the
 appropriate pin or ticket. The projection confers no publication rights.

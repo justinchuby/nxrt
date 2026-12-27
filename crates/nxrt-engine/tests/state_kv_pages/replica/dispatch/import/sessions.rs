@@ -3,10 +3,16 @@ use super::*;
 use nxrt_engine::{ProcessorAllocationRole, ProcessorAllocationScope};
 use std::time::Instant;
 
+enum Readers {
+    Private,
+    Shared,
+    ReplaceDecoder,
+}
+
 #[test]
 fn sibling_sessions_reuse_the_pool_across_batch_changes() -> anyhow::Result<()> {
-    for shared in [false, true] {
-        alternate(None, 4 * PAGE, shared)?;
+    for readers in [Readers::Private, Readers::Shared] {
+        alternate(None, 4 * PAGE, readers)?;
     }
     Ok(())
 }
@@ -14,20 +20,33 @@ fn sibling_sessions_reuse_the_pool_across_batch_changes() -> anyhow::Result<()> 
 #[test]
 #[ignore = "requires exclusive Drift Metal placement with shared FP32 and INT32 storage"]
 fn metal_private_replicas() -> anyhow::Result<()> {
-    alternate(Some(metal()?), EDGE, false)
+    alternate(Some(metal()?), EDGE, Readers::Private)
 }
 
 #[test]
 #[ignore = "requires exclusive Drift Metal placement with shared FP32 and INT32 storage"]
 fn metal_one_replica() -> anyhow::Result<()> {
-    alternate(Some(metal()?), EDGE, true)
+    alternate(Some(metal()?), EDGE, Readers::Shared)
+}
+
+#[test]
+fn replacement_decoder_inherits_the_live_table() -> anyhow::Result<()> {
+    alternate(None, 4 * PAGE, Readers::ReplaceDecoder)
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement with shared FP32 and INT32 storage"]
+fn metal_replacement_decoder_inherits_the_live_table() -> anyhow::Result<()> {
+    alternate(Some(metal()?), EDGE, Readers::ReplaceDecoder)
 }
 
 fn alternate(
     ep: Option<Arc<PluginExecutionProvider>>,
     edge: usize,
-    shared: bool,
+    readers: Readers,
 ) -> anyhow::Result<()> {
+    let shared = !matches!(readers, Readers::Private);
+    let replace = matches!(readers, Readers::ReplaceDecoder);
     let blocks = edge / PAGE + 1;
     let store = PagedKvStore::new(leased(LayerTensorConfig::new(1, WIDTH), blocks + 1)?)?;
     let rows = edge - LANES;
@@ -87,11 +106,14 @@ fn alternate(
         allocate(1)?
     };
     let mut single = other.compile_rows(1, 1, region(capacity)?, builder())?;
+    let replacement = replace
+        .then(|| other.compile_rows(1, 1, region(capacity)?, builder()))
+        .transpose()?;
     drop(other);
     let role = ProcessorAllocationRole::SemanticState;
     if ep.is_some() {
         assert!(scope.reserve_external(1, role).is_err());
-        for reader in [&wide, &single] {
+        for reader in [&wide, &single].into_iter().chain(&replacement) {
             assert!(
                 reader.graph().num_nodes() > 0
                     && reader.graph().nodes().values().all(is_plugin_fused_node)
@@ -125,6 +147,10 @@ fn alternate(
         let (mut steps, writes) = reader.stage_chunks([(reserve(&head), feeds)])?;
         let elapsed = start.elapsed();
         assert_eq!(writes.kv_bytes, copied * ROW_BYTES);
+        if replace && length > edge && count == 1 {
+            // The first decoder already installed the same page map.
+            assert_eq!(writes.index_bytes, 0);
+        }
         let chunk = steps.pop().unwrap();
         assert_eq!(chunk.contexts().len(), count);
         for (contexts, value) in chunk.contexts().iter().zip(values) {
@@ -157,6 +183,9 @@ fn alternate(
     };
     run(&mut wide, LANES, edge)?;
     run(&mut single, 1, if shared { 1 } else { edge + 1 })?;
+    if let Some(next) = replacement {
+        single = next;
+    }
     run(&mut wide, LANES, if shared { LANES } else { LANES + 1 })?;
     drop(wide);
     run(&mut single, 1, if shared { 1 } else { LANES + 2 })?;
@@ -177,11 +206,11 @@ fn metal_sibling_table_budget_released_on_drop() -> anyhow::Result<()> {
     let layout = ReplicaLayout {
         blocks: 2,
         blocks_per_sequence: 2,
-        batch: 2,
-        queries: 2,
+        batch: 3,
+        queries: 3,
     };
-    let bytes = 2 * PAGE * ROW_BYTES + (4 + 2 + 2 + 3) * 4;
-    let scope = ProcessorAllocationScope::standalone((bytes + 8) as u64);
+    let bytes = 2 * PAGE * ROW_BYTES + (6 + 3 + 3 + 4) * 4;
+    let scope = ProcessorAllocationScope::standalone((bytes + 16) as u64);
     let group = store
         .shared_replica(
             layout,
@@ -214,7 +243,9 @@ fn metal_sibling_table_budget_released_on_drop() -> anyhow::Result<()> {
         "{invalid:#}"
     );
     let first = compile(1)?;
-    let busy = compile(1)
+    let same = compile(1)?;
+    drop(first);
+    let busy = compile(2)
         .err()
         .expect("two additional tables exceed the scope");
     assert!(
@@ -222,10 +253,10 @@ fn metal_sibling_table_budget_released_on_drop() -> anyhow::Result<()> {
         "{busy:#}"
     );
     // Another reader with the original width needs no extra table.
-    let full = compile(2)?;
-    drop(first);
-    let retry = compile(1)?;
+    let full = compile(3)?;
+    drop(same);
+    let retry = compile(2)?;
     drop((group, full, retry));
-    scope.reserve_external((bytes + 8) as u64, ProcessorAllocationRole::SemanticState)?;
+    scope.reserve_external((bytes + 16) as u64, ProcessorAllocationRole::SemanticState)?;
     Ok(())
 }

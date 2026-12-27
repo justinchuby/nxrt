@@ -284,7 +284,7 @@ checks the new length. Drop the wide session before the last call.
 |Process peak footprint, bytes|1,227,442,000–1,231,177,528|1,218,955,064–1,222,264,656|
 
 The shared group retains the wide table until the last session drops.
-The smaller session needs its own 8,196-byte table. Both arms wrote
+The smaller batch needs an 8,196-byte table. Both arms wrote
 65,504 / 8,192 / 32 / 0 index bytes. The budget test checks denial,
 release and retry. Both arms can reserve the full grant again after drop.
 Metal samples exclude within-call peaks. Process peaks include compilation
@@ -319,3 +319,23 @@ for arm in sibling_table_budget_released_on_drop "$p" "$s" "$s" "$p" "$s" "$p" "
     --ignored --test-threads=1 --nocapture || exit 1
 done
 ```
+
+### Replacing a decoder at 32K
+
+Keep the same shared grant of 8,466,568 bytes. Compile two single-row
+sessions before dropping either. Run the first after the wide append,
+drop it, run the wide session again, then finish on the replacement.
+Use the same plugin, environment and Darwin lock as above.
+
+```sh
+bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --test-threads=1 --nocapture \
+  replica::dispatch::import::sessions::metal_
+```
+
+Check four passes. On M5 Ultra the previous implementation requested
+another 8,196 bytes and failed admission. Sharing the exact single-row
+table let the replacement append at length 32,777 with 256 K/V bytes
+written and zero index bytes changed. Every context matched the running
+mean. The separate budget test admits a different table size only after
+both readers of the old size drop. These are replica payloads and Host
+writes. Each compiled graph can still allocate its own device resources.
