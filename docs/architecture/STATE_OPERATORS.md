@@ -618,10 +618,26 @@ four outputs. Never compact holes or rewrite the source graph. Validate
 case the mode has no effect and the reader needs no score tensor. Native
 `KVAttention` still requires a score output when the mode is specified.
 
-For past/present Attention, the query count must equal the step key count.
-Standalone Attention with a causal or window rule needs equal query and
-key counts or an explicit alignment. The seventh input can provide it in
-two ways.
+Query position belongs to the reader. For U queries over L stored keys,
+the first query position and valid key count are independent. Intersect
+the causal or sliding window at position `first + i` with the valid
+interval and explicit mask.
+
+|Reader|First query|Valid keys|
+|---|---:|---:|
+|Native KVAttention|L − U|L|
+|[Standard Attention](https://onnx.ai/onnx/operators/onnx__Attention.html) with P past keys and T new keys|P|P + T|
+|Standard Attention with neither past nor lengths|0|L|
+|Standard Attention with nonpad length N|N − U|N|
+
+For example, one past value 2 and two new values 4 and 12 give a
+single causal query with uniform scores a context of 3. All three values
+survive. Reading the concatenated bank with no past or length inputs gives
+2, while an end-aligned native read gives 6. Equal query and step widths
+let a fused reader use the native end alignment. Recheck shared symbols
+when binding. No position rule can shorten the published history.
+
+The seventh standard input can provide a frontier in two ways.
 
 - `Expand(Shape(K, 2:3), Shape(K, 0:1))` proves the entire key is valid.
   The row proof can absorb all three nodes, including shared ones.
@@ -636,11 +652,16 @@ the original key axis for addressing that mask. A zero prefix yields empty
 rows. The length controls visibility only. It never changes the history
 length, commit cursor, or another reader's alignment.
 
-Probe `KvReaderOptions::external_lengths` for every reader. Direct FP32
-rows consume `KvRowMask::ValidLength` as one borrowed INT64 per lane and
-expose the checked `KvQueryRow::valid_keys` to the kernel. Compiled replicas
-share projected pages across readers and rebase each distinct length
-control to the first projected page. See the
+Probe `KvReaderOptions::alignment` for every reader. Direct FP32 rows
+consume `KvRowMask::ValidLength` as one borrowed INT64 per lane and
+expose signed `KvQueryRow::query_start` and checked `valid_keys` to
+the kernel. `AttentionWindow::reader_range` intersects these with the
+reader's window without allocating a grid. Compiled replicas share
+projected pages across readers and rebase each distinct length control
+to the first projected page. For a non-tail window the host supplies
+one or two INT32 endpoints per query. The private graph intersects those
+bounds with the original mask or bias. A provider executing that graph
+literally can still materialize the predicate. See the
 [replica tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs).
 
 An EP may consume a row or a chunk from a closed append and its readers
@@ -2674,7 +2695,7 @@ a provider permission to mutate or publish any of these results.
   pair is checked against its own capacity. Other tensor computation remains
   intact. Use `nxrt_ir::state::recognize_kv` to probe without consuming the graph.
   This recognizes chains of paired Concats, with or without a full Attention
-  reader, and aligned Attention with both past inputs and both present outputs.
+  reader, and Attention with both past inputs and both present outputs.
   The latter keeps the fused source node while describing the same two logical
   operations. Fixed-bank updates can use [contiguous writes](#linear-and-circular-kv-snapshots)
   or [whole-row assignments](#noncontiguous-kv-rows). See the [alignment

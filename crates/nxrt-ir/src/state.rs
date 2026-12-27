@@ -126,6 +126,33 @@ impl KvWrite {
     }
 }
 
+/// Query positions for one Attention reader. Only an external frontier
+/// can shorten the valid prefix. No rule changes the stored history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvAlignment {
+    /// Last query at the last key of the observed version (native KVAttention).
+    End,
+    /// Last query at the end of a caller-supplied nonpad_kv_seqlen.
+    External(ValueId),
+    /// First query at key zero (standard Attention without a cache).
+    Start,
+    /// First query at the first appended key (standard Attention with past).
+    AfterPast,
+}
+
+impl KvAlignment {
+    fn lengths(self) -> Option<ValueId> {
+        match self {
+            Self::External(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn end_aligned(self) -> bool {
+        matches!(self, Self::End | Self::External(_))
+    }
+}
+
 /// KV edges use the source representation during proof and plan-local
 /// StateValueId after resolution. Ordinary operands always reference the graph.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -149,9 +176,7 @@ pub enum KvOp<S> {
         state: S,
         query: ValueId,
         mask: Option<ValueId>,
-        /// External ONNX nonpad_kv_seqlen. Bounds this read and anchors
-        /// its window without resizing the observed state or score axes.
-        valid_lengths: Option<ValueId>,
+        alignment: KvAlignment,
         options: KvAttentionOptions,
         scores: Option<(ValueId, KvScoreMode)>,
         output: ValueId,

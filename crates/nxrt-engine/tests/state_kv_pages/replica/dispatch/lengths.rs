@@ -41,9 +41,99 @@ fn staged_append_keeps_the_write_cut_independent_of_reader_lengths() -> anyhow::
     Ok(())
 }
 
+#[test]
+fn start_aligned_readers_project_only_the_visible_leading_keys() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=48 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = head.pin()?;
+    let mut keep = [1; 48];
+    keep[1] = 0;
+    let mut bias = [0.; 48];
+    bias[1] = f32::NEG_INFINITY;
+    let rows = [("q", &[0.; 8][..])];
+    for dtype in [None, Some(DataType::Bool), Some(DataType::Float32)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [k, v] = ["k", "v"]
+            .map(|name| g.create_named_value(name, DataType::Float32, static_shape([1, 1, 48, 2])));
+        let [q, y] = ["q", "y"]
+            .map(|name| g.create_named_value(name, DataType::Float32, static_shape([1, 2, 2, 2])));
+        g.set_inputs(vec![q, k, v]);
+        let mask = dtype.map(|ty| {
+            let id = g.create_named_value("mask", ty, static_shape([48]));
+            g.add_input(id);
+            id
+        });
+        let mut read = Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v), mask],
+            vec![y],
+        );
+        if mask.is_none() {
+            read.attributes
+                .insert("is_causal".into(), Attribute::Int(1));
+        } else {
+            read.attributes
+                .insert("left_window_size".into(), Attribute::Int(0));
+            read.attributes
+                .insert("right_window_size".into(), Attribute::Int(1));
+        }
+        g.insert_node(read);
+        g.add_output(y);
+        let binding = nxrt_ir::state::KvBinding {
+            past: [k, v],
+            present: None,
+            capacity: 48.try_into()?,
+        };
+        let graph =
+            nxrt_ir::state::RecognizedKvGraph::new(g, &[binding]).map_err(anyhow::Error::msg)?;
+        let region = graph.partition_kv_rows().unwrap().regions.pop().unwrap().0;
+        let layout = ReplicaLayout {
+            batch: 1,
+            queries: 2,
+            blocks: 3,
+            blocks_per_sequence: 3,
+        };
+        // One 16-key page, table, Q, Y, two bounds and at most one FP32 bias row.
+        let mut reader = store.compile_bound_rows(
+            layout,
+            region,
+            InferenceSession::builder(),
+            256 + 4 + 32 + 32 + 16 + 64,
+            false,
+        )?;
+        let masks = match dtype {
+            None => vec![],
+            Some(DataType::Bool) => vec![("mask", KvRowMask::padding(&keep))],
+            _ => vec![("mask", KvRowMask::Additive([1, 1, 1, 48], &bias))],
+        };
+        let (result, writes) = reader.read(&[(
+            pin.get(),
+            KvRowInputs {
+                rows: &rows,
+                masks: &masks,
+            },
+        )])?;
+        let second = if mask.is_none() { 1.5 } else { 3. };
+        assert_eq!(result.contexts[0][0], [1., -1., second, -second].repeat(2));
+        assert_eq!(writes.pages, 1);
+        assert_eq!(writes.kv_bytes, if mask.is_none() { 32 } else { 48 });
+        assert_eq!(pin.get().rows(), 48);
+    }
+    Ok(())
+}
+
 // Both readers use identical Q, scores and windows. Only the provenance of
 // nonpad_kv_seqlen distinguishes a repeat from two independent computations.
 fn prefixes(shared: bool) -> KvRowRegion {
+    paired_readers(shared, |_, _| {})
+}
+
+fn paired_readers(shared: bool, mut customize: impl FnMut(&str, &mut Node)) -> KvRowRegion {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let mut input = |name, dtype, shape| {
@@ -72,6 +162,7 @@ fn prefixes(shared: bool) -> KvRowRegion {
             .insert("is_causal".into(), Attribute::Int(1));
         read.attributes
             .insert("left_window_size".into(), Attribute::Int(1));
+        customize(name, &mut read);
         g.insert_node(read);
         g.add_output(out);
     }
@@ -87,6 +178,51 @@ fn prefixes(shared: bool) -> KvRowRegion {
     let mut partition = graph.partition_kv_rows().expect("bounded paired readers");
     assert_eq!(partition.regions.len(), 1);
     partition.regions.pop().unwrap().0
+}
+
+#[test]
+fn mixed_origins_preserve_independent_windows_over_the_same_query_and_mask() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=48 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = head.pin()?;
+    let region = paired_readers(true, |name, read| {
+        if name == "first" {
+            read.set_inputs(read.inputs()[..4].to_vec());
+        }
+    });
+    let layout = ReplicaLayout {
+        batch: 1,
+        queries: 2,
+        blocks: 3,
+        blocks_per_sequence: 3,
+    };
+    let mut reader =
+        store.compile_bound_rows(layout, region, InferenceSession::builder(), 2048, false)?;
+    let mut keep = [1; 48];
+    keep[0] = 0;
+    let rows = [("q", &[0.; 8][..])];
+    // Only the second reader follows the changing frontier, including a
+    // negative first query. It can require pages distant from the first.
+    for (n, a, b) in [(48_i64, 46.5, 47.5), (1, 0., 0.), (17, 15.5, 16.5)] {
+        let length = n.to_le_bytes();
+        let masks = [
+            ("keep", KvRowMask::padding(&keep)),
+            ("a", KvRowMask::ValidLength(&length)),
+        ];
+        let (result, _) = reader.read(&[(
+            pin.get(),
+            KvRowInputs {
+                rows: &rows,
+                masks: &masks,
+            },
+        )])?;
+        assert_eq!(result.contexts[0][0], [0., 0., 2., -2.].repeat(2));
+        assert_eq!(result.contexts[0][1], [a, -a, b, -b].repeat(2));
+    }
+    Ok(())
 }
 
 #[test]

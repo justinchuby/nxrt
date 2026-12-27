@@ -2014,9 +2014,9 @@ pub trait ExecutionProvider: Send + Sync {
     /// Optional synchronous FP32 KV row compiler. Probe the declared access
     /// and every reader option before compilation. A region with no readers
     /// must acquire the append once and return no outputs. Decline it if
-    /// the kernel requires attention. Decline external_lengths
-    /// unless the kernel clips each reader to its own valid_keys and anchors
-    /// windows there while addressing masks with the original physical strides.
+    /// the kernel requires attention. Claim only supported reader alignments.
+    /// Clip to valid_keys independently of query_start, preserving physical
+    /// mask strides. AttentionWindow::reader_range handles these rules.
     /// Tensor kernels and legacy plugin capabilities imply no such support.
     fn kv_row_compiler(
         &self,

@@ -380,6 +380,54 @@ fn a_read_only_bank_can_borrow_the_result_of_another_graph() -> anyhow::Result<(
 }
 
 #[test]
+fn standard_causal_origin_follows_the_past_not_the_query_width() -> anyhow::Result<()> {
+    let counts = StoreCounts::chunks();
+    let capacity = 8.try_into()?;
+    let owner = KvOwner::with_store(capacity, counts.observe(pool(8)?));
+    let (mut g, b) = fused(owner, false);
+    let id = g.value(g.outputs()[1]).producer().unwrap();
+    let mut shape = static_shape([1, 1, 1, 2]);
+    shape[2] = Dim::Symbolic(g.intern_symbol("queries"));
+    for port in [g.inputs()[1], g.outputs()[1]] {
+        g.value_mut(port).set_shape(shape.clone());
+    }
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
+    let mut dense = b.clone();
+    dense.owner = KvOwner::dense(capacity);
+    let mut reference = open(g.clone(), dense)?;
+    let mut paged = open(g, b)?;
+    assert!(paged.row_provider().is_some());
+    let zeros = |n| Tensor::zeros(DataType::Float32, vec![1, 1, n, 2]);
+    let keys = zeros(2)?;
+    let values = Tensor::from_f32(&keys.shape, &[4., 1., 12., 1.])?;
+    for session in [&mut reference, &mut paged] {
+        let prior = session.initial(
+            "bank",
+            [zeros(1)?, Tensor::from_f32(&[1, 1, 1, 2], &[2., 1.])?],
+        )?;
+        for n in [1, 3] {
+            let q = zeros(n)?;
+            let result = session.invoke(
+                &[("q", &q), ("k", &keys), ("v", &values)],
+                &[("bank", &prior)],
+            )?;
+            // At position 1, query zero sees only the prior and first new value.
+            assert_eq!(
+                result.tensor("y")?.to_vec_f32(),
+                &[3., 1., 6., 1., 6., 1.][..2 * n]
+            );
+            assert_eq!(result.state("updated")?.history()?.length, 3);
+            assert_eq!(prior.history()?.length, 1);
+        }
+    }
+    assert!(!paged.has_tensor_projection());
+    assert_eq!(counts.calls(), (1, 0, 2));
+    Ok(())
+}
+
+#[test]
 fn causal_fused_chunk_uses_step_alignment_and_keeps_its_parent() -> anyhow::Result<()> {
     let counts = StoreCounts::chunks();
     let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(6)?));
