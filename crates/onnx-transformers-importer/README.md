@@ -1776,8 +1776,16 @@ The text prefix is BOS followed by the planned number of streaming-pad IDs.
 Pass the prefix with the same number of leading projected audio rows and the
 tokenizer's `delay_tokens` as `num_delay_tokens`. On each continuation step,
 feed the generated token with the next projected audio row at its absolute
-text position and carry the decoder's returned KV history. Live chunk
-scheduling and transcription execution are separate.
+text position and carry the decoder's returned KV history.
+
+For live input, `profile.streaming_plan()` gives the real PCM prefill length,
+left silence, and overlapping continuation ranges. Do not apply the offline
+PCM16 round trip. Analyze prefill with the centered recipe above. For each
+continuation range, drop its final hop of input, then use uncentered
+`CompleteWindows` analysis. This omits the reference's discarded final STFT
+frame before log normalization. Advance by one audio token, not by the full
+overlapping window length. Live request scheduling and transcription
+execution are separate.
 
 Released offline check: Native CPU and Transformers 5.27.1 (PyTorch 2.9.1
 CPU, eager attention, `mistral-common` 1.11.7) used the same original BF16
