@@ -164,7 +164,9 @@ fn grow_and_commit_with_standby_then_recover_from_a_later_lost_fence() {
     );
     assert_eq!(step.state.version(), saved.version());
     assert_eq!(saved.version().epoch(), 1);
-    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (40, 72, 36));
+    // A uploads 20 bytes at startup. Growth reads only the 4-byte carry
+    // and the 12 bytes ending at the second row's live element.
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (36, 72, 36));
     let err = b
         .plan
         .warmup(reserve(&head), &[], &mut b.outputs(), 65536)

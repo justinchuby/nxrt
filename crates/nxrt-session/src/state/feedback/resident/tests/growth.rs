@@ -645,6 +645,98 @@ fn yielding_prefetch_never_blocks_a_writer_or_copies_after_commit_or_revoke() {
 }
 
 #[test]
+fn growth_yields_between_each_readback_and_upload_under_one_writer() {
+    use GrowthTransfer::{Readback, Upload};
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("yield-grow-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("yield-grow-b", "growth-target", &group, &spec, 4);
+    let head = start(&a.plan, &spec);
+    let old = head.pin().unwrap();
+    let seed = initializer();
+    let transfers = [
+        ("v", Readback(4), 0, 0, 0),
+        ("v", Upload(4), 4, 0, 0),
+        ("x", Readback(12), 4, 4, 1),
+        ("x", Upload(32), 16, 4, 1),
+    ];
+    let plan = |ticket| b.plan.plan_growth(ticket, &[change(&seed)]).unwrap();
+    for stop in 0..transfers.len() {
+        let before = (a.bytes(), b.bytes());
+        let writer = reserve(&head);
+        let cancel = writer.cancellation();
+        let mut pending = plan(writer).prefetch(LIMITS).unwrap();
+        for (index, (slot, action, read, sent, allocated)) in transfers.into_iter().enumerate() {
+            assert_eq!(pending.next_transfer(), (slot, action));
+            assert_eq!((a.bytes(), b.bytes()), (before.0 + read, before.1 + sent));
+            assert_eq!(b.live_allocations(), allocated);
+            assert!(matches!(
+                head.reserve(old.version()),
+                Err(StateConflict::Busy)
+            ));
+            a.plan.stream().ensure_idle().unwrap();
+            b.plan.stream().ensure_idle().unwrap();
+            if index == stop {
+                assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+                let replacement = reserve(&head);
+                assert!(matches!(
+                    pending.advance(),
+                    Err(SessionError::StateConflict(StateConflict::Cancelled))
+                ));
+                assert_eq!((a.bytes(), b.bytes()), (before.0 + read, before.1 + sent));
+                assert_eq!(b.live_allocations(), 0);
+                replacement.ensure_active().unwrap();
+                break;
+            }
+            pending = pending.advance().unwrap().continue_value().unwrap();
+        }
+        head.check_replica_source(&old).unwrap();
+    }
+    // A retry runs the same transfers to completion without publishing the inputs.
+    let inputs = plan(reserve(&head)).stage(LIMITS).unwrap();
+    head.check_replica_source(&old).unwrap();
+    let step = inputs
+        .warmup(&[], &mut b.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert_eq!(step.state.version().epoch(), 1);
+    check_values(&step.state, &[3., 13., 14., 15., 1., 23., 24., 25.], 4.);
+    check_values(&old, &[1., 91., -1., 92.], 2.);
+}
+
+#[test]
+fn checkpoint_growth_skips_readback_and_drop_releases_the_writer() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("yield-checkpoint-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("yield-checkpoint-b", "growth-target", &group, &spec, 4);
+    let head = start(&a.plan, &spec);
+    let old = head.pin().unwrap();
+    let checkpoint = old
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
+        .unwrap();
+    let seed = initializer();
+    let before = a.bytes();
+    let writer = reserve(&head);
+    let receipt = writer.receipt();
+    let pending = b
+        .plan
+        .plan_growth_from_checkpoint(writer, &checkpoint, &[change(&seed)])
+        .unwrap()
+        .prefetch(LIMITS)
+        .unwrap();
+    drop(checkpoint);
+    assert_eq!(pending.next_transfer(), ("v", GrowthTransfer::Upload(4)));
+    let pending = pending.advance().unwrap().continue_value().unwrap();
+    assert_eq!(pending.next_transfer(), ("x", GrowthTransfer::Upload(32)));
+    assert_eq!(b.live_allocations(), 1);
+    drop(pending);
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert_eq!((a.bytes(), b.bytes(), b.live_allocations()), (before, 4, 0));
+    head.check_replica_source(&old).unwrap();
+    drop(reserve(&head));
+}
+
+#[test]
 fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("growth-ready-a", "growth-source", &group, &spec, 2);
@@ -660,7 +752,7 @@ fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
         plan().cost(),
         ResidentGrowthCost {
             shared_bytes: 0,
-            readback_bytes: 20,
+            readback_bytes: 16,
             upload_bytes: 36,
             peak_staging_bytes: 32,
         }
@@ -680,7 +772,7 @@ fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
     }
     assert_eq!((a.bytes(), b.bytes()), (20, 0));
     let ready = plan().stage(LIMITS).unwrap();
-    assert_eq!((a.bytes(), b.bytes()), (40, 36));
+    assert_eq!((a.bytes(), b.bytes()), (36, 36));
     // The growing slot is last in schema order. The two independent
     // runtimes see the same Host address with different payload lengths.
     assert_ne!(a.last_destination(), 0);
@@ -993,12 +1085,24 @@ fn a_later_lost_fence_cannot_replace_a_healthy_head_with_quarantined_storage() {
             .unwrap()
             .warmup(&[], &mut b.outputs(), 65536)
     };
+    let waiting = pin.fork();
+    let pending = b
+        .plan
+        .plan_growth(reserve(&waiting), &[change(&seed)])
+        .unwrap()
+        .prefetch(LIMITS)
+        .unwrap();
     let ready = run(&head).unwrap();
     let error = run(&branch).err().unwrap();
     assert!(
         error.to_string().contains("fixture replay fence failed"),
         "{error}"
     );
+    let before = a.bytes();
+    let error = pending.advance().err().unwrap();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    assert_eq!(a.bytes(), before);
+    drop(reserve(&waiting));
     let error = ready.publish().err().unwrap();
     assert!(error.to_string().contains("Quarantined"), "{error}");
     assert_eq!(head.version().unwrap(), *pin.version());
@@ -1454,7 +1558,7 @@ fn standby_can_grow_after_fence_loss_without_installing_an_intermediate_bank() {
         retry.cost(),
         ResidentGrowthCost {
             shared_bytes: 0,
-            readback_bytes: 20,
+            readback_bytes: 16,
             upload_bytes: 36,
             peak_staging_bytes: 32,
         }
@@ -1464,7 +1568,7 @@ fn standby_can_grow_after_fence_loss_without_installing_an_intermediate_bank() {
         .unwrap()
         .warmup(&[], &mut c.outputs(), 65536)
         .unwrap();
-    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (failed_bytes, 60, 72));
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (failed_bytes, 52, 72));
     assert_eq!(b.live_allocations(), 0);
     head.check_replica_source(&first).unwrap();
     let next = step.publish().unwrap().state;

@@ -1046,9 +1046,10 @@ impl PreparedDeviceInvocation {
     }
 
     /// Fill one input-sized Host range and upload it synchronously. An
-    /// optional completed tensor and its issuing stream seed the start of
-    /// the range by synchronous readback. It must be nonempty, fit and
-    /// have the same dtype. All other bytes start at zero.
+    /// optional (issuing stream, completed tensor, prefix bytes) seeds the
+    /// range by synchronous readback. The prefix must be nonempty, cover
+    /// whole elements of the same dtype and fit both tensors. All other
+    /// bytes start at zero.
     ///
     /// The callback runs outside both transactions and may reshape the
     /// contents in place. Failure skips upload. An ambiguous copy retains
@@ -1057,12 +1058,32 @@ impl PreparedDeviceInvocation {
         &self,
         slot: usize,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
-        initial: Option<(&super::PluginDeviceStream, &super::PluginDeviceTensor)>,
+        initial: Option<(
+            &super::PluginDeviceStream,
+            &super::PluginDeviceTensor,
+            usize,
+        )>,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<super::PluginDeviceTensor> {
-        let shared = &self.kernel.shared;
+        let mut staged = self.stage_input(slot, extents, initial)?;
+        fill(staged.bytes_mut())?;
+        staged.upload(None)
+    }
+
+    /// Prepare the same bytes as [Self::upload_input_with] but allow a
+    /// scheduling or cancellation decision between readback and upload.
+    pub fn stage_input(
+        &self,
+        slot: usize,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        initial: Option<(
+            &super::PluginDeviceStream,
+            &super::PluginDeviceTensor,
+            usize,
+        )>,
+    ) -> Result<super::StagedDeviceInput<'_>> {
         let contract = self.geometry().invocation_partition(extents)?;
-        super::device::upload_filled_input(shared, &contract, slot, initial, fill)
+        super::StagedDeviceInput::new(&self.kernel.shared, contract, slot, initial)
     }
 
     /// Synchronously upload an input into exact caller-owned Device
