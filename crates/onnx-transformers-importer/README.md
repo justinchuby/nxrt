@@ -1526,7 +1526,13 @@ and the reduced Int32 `output_attention_mask` from the same mel inputs.
 `import_parakeet_ctc_checkpoint` imports a Float32 `ParakeetForCTC` parent
 with its original pointwise convolutional head. It returns frame `logits`
 and the reduced mask, and reports the CTC blank ID from `pad_token_id`.
-The BF16 `nvidia/parakeet-ctc-0.6b` release is not admitted by this route.
+The `nvidia/parakeet-ctc-0.6b` release declares BF16 in its config but stores
+Float32 weights. This route executes those original weights in Float32
+without retyping them. Actual BF16 tensor storage is not supported.
+On revision `ad09ba1cc62743fbc9814de5d2016fca9096485a`, Native CPU and
+Transformers 5.27.1 forced to Float32 agreed on the argmax of all three
+valid frames of a masked synthetic mel input. Relative L2 error over those
+logits was `2.14e-7`. This is not a waveform transcription comparison.
 `import_parakeet_tdt_step_checkpoint` imports the separate predictor/joint
 graph. Feed one Float32 `encoder_frame` `[batch, 1, encoder_width]` and
 one Int64 `decoder_input_ids` token per lane. Initialize `past_prediction`

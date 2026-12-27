@@ -100,7 +100,13 @@ fn import_encoder(
         match resolver::checkpoint_identity(bytes)?.model_type.as_str() {
             model_type @ ("parakeet_tdt" | "parakeet_ctc") => (
                 if model_type == "parakeet_ctc" {
-                    Parent::parse_layout(bytes, "ParakeetForCTC")?
+                    let parent = Parent::parse_layout(bytes, "ParakeetForCTC")?;
+                    let dtype = parent.encoder_dtype()?;
+                    ensure!(
+                        matches!(dtype, Some(DataType::Float32 | DataType::BFloat16)),
+                        "Parakeet CTC needs a Float32 or BF16 inference declaration and original Float32 tensor storage; got config dtype {dtype:?}"
+                    );
+                    parent
                 } else {
                     Parent::parse(bytes)?
                 }
@@ -120,7 +126,7 @@ fn import_encoder(
                         .is_none_or(|a| a == ["ParakeetEncoder"]),
                     "standalone Parakeet encoder must declare ParakeetEncoder; restore the original config"
                 );
-                config.require_float32(None)?;
+                require_float32(config.declared_dtype(None)?)?;
                 let fields = serde_json::from_slice(bytes)
                     .context("read standalone Parakeet Conformer geometry")?;
                 (config, fields, "")
@@ -147,6 +153,7 @@ fn import_encoder(
         .checked_mul(2)
         .context("Parakeet convolution GLU width overflowed")?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
+    // The CTC release's BF16 inference declaration does not change its Float32 storage.
     let stem = bind_stem(&config, &source, namespace)?;
     let dtype = DataType::Float32;
     let mut blocks = Vec::with_capacity(depth);

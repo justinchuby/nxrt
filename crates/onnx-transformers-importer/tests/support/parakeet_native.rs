@@ -384,6 +384,7 @@ fn parakeet_tdt_subsampler_masks_after_not_before_first_convolution() {
     let mut ctc_cfg = cfg.clone();
     ctc_cfg["model_type"] = json!("parakeet_ctc");
     ctc_cfg["architectures"] = json!(["ParakeetForCTC"]);
+    ctc_cfg["dtype"] = json!("bfloat16");
     ctc_cfg["vocab_size"] = json!(3);
     ctc_cfg["pad_token_id"] = json!(2);
     for (role, shape, data) in [

@@ -60,7 +60,9 @@ impl Parent {
             resolver::checkpoint_identity(bytes)?.model_type == "parakeet_tdt",
             "Parakeet TDT import requires the original parakeet_tdt parent config"
         );
-        Self::parse_layout(bytes, "ParakeetForTDT")
+        let cfg = Self::parse_layout(bytes, "ParakeetForTDT")?;
+        require_float32(cfg.encoder_dtype()?)?;
+        Ok(cfg)
     }
 
     fn parse_layout(bytes: &[u8], class: &str) -> Result<Self> {
@@ -71,23 +73,29 @@ impl Parent {
                 && cfg.encoder_config.model_type == "parakeet_encoder",
             "Parakeet parent must declare {class} with nested parakeet_encoder config"
         );
-        cfg.encoder_config.require_float32(declared_dtype(
-            cfg.dtype.as_deref(),
-            cfg.torch_dtype.as_deref(),
-        )?)?;
         Ok(cfg)
+    }
+
+    fn encoder_dtype(&self) -> Result<Option<DataType>> {
+        self.encoder_config.declared_dtype(declared_dtype(
+            self.dtype.as_deref(),
+            self.torch_dtype.as_deref(),
+        )?)
     }
 }
 
 impl Encoder {
-    fn require_float32(&self, parent: Option<DataType>) -> Result<()> {
-        let dtype = declared_dtype(self.dtype.as_deref(), self.torch_dtype.as_deref())?.or(parent);
-        ensure!(
-            dtype == Some(DataType::Float32),
-            "Parakeet import requires the original Float32 checkpoint, got {dtype:?}"
-        );
-        Ok(())
+    fn declared_dtype(&self, parent: Option<DataType>) -> Result<Option<DataType>> {
+        Ok(declared_dtype(self.dtype.as_deref(), self.torch_dtype.as_deref())?.or(parent))
     }
+}
+
+fn require_float32(dtype: Option<DataType>) -> Result<()> {
+    ensure!(
+        dtype == Some(DataType::Float32),
+        "Parakeet import requires the original Float32 checkpoint, got {dtype:?}"
+    );
+    Ok(())
 }
 
 /// Import the original Float32 TDT mel subsampler, before encoder input scaling.
