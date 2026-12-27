@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 pub mod affine_gather;
+mod compact_expand;
 mod constant_folding;
 mod dead_node;
 pub mod dequantize_packed_gather;
@@ -49,6 +50,7 @@ pub mod routed_moe;
 pub mod standard_fusion;
 pub mod transpose_matmul;
 
+pub use compact_expand::CompactExpand;
 pub use constant_folding::{ConstantFolding, ConvFilterFolding};
 pub use dead_node::DeadNodeElimination;
 pub use fusion::{CONTRIB_DOMAIN, FusionPattern, OpFusion, PatternMatch, default_fusion_patterns};

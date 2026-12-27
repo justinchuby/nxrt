@@ -2746,6 +2746,84 @@ fn attention_reuses_expanded_padding_without_a_dense_mask_buffer() {
 }
 
 #[test]
+fn attention_converts_only_stored_padding_before_expand() {
+    for select in [false, true] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 24);
+        let q = graph.create_named_value("q", DataType::Float32, static_shape([1, 2, 3, 1]));
+        let k = graph.create_named_value("k", DataType::Float32, static_shape([1, 1, 4, 1]));
+        let v = graph.create_named_value("v", DataType::Float32, static_shape([1, 1, 4, 1]));
+        let dtype = if select {
+            DataType::Bool
+        } else {
+            DataType::Int64
+        };
+        let row = graph.create_named_value("row", dtype, static_shape([4]));
+        for input in [q, k, v, row] {
+            graph.add_input(input);
+        }
+        let shape = int64_initializer(&mut graph, "shape", vec![4], &[1, 2, 3, 4]);
+        let expanded = graph.create_named_value("expanded", dtype, static_shape([1, 2, 3, 4]));
+        let mask = graph.create_named_value("bias", DataType::Float32, static_shape([1, 2, 3, 4]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2, 3, 1]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(row), Some(shape)],
+            vec![expanded],
+        ));
+        if select {
+            let yes = graph.create_named_value("yes", DataType::Float32, static_shape([]));
+            let no = graph.create_named_value("no", DataType::Float32, static_shape([]));
+            graph.add_input(yes);
+            graph.add_input(no);
+            graph.insert_node(Node::new(
+                NodeId(1),
+                "Where",
+                vec![Some(expanded), Some(yes), Some(no)],
+                vec![mask],
+            ));
+        } else {
+            let mut cast = Node::new(NodeId(1), "Cast", vec![Some(expanded)], vec![mask]);
+            cast.attributes.insert(
+                "to".into(),
+                nxrt_ir::Attribute::Int(DataType::Float32 as i64),
+            );
+            graph.insert_node(cast);
+        }
+        graph.insert_node(Node::new(
+            NodeId(2),
+            "Attention",
+            vec![Some(q), Some(k), Some(v), Some(mask)],
+            vec![y],
+        ));
+        graph.add_output(y);
+        let mut exec = build_main_exec(graph);
+        exec.set_release_dead_values(false);
+        let q = Tensor::from_f32(&[1, 2, 3, 1], &[0.; 6]).unwrap();
+        let k = Tensor::from_f32(&[1, 1, 4, 1], &[1.; 4]).unwrap();
+        let v = Tensor::from_f32(&[1, 1, 4, 1], &[1., 3., 7., 9.]).unwrap();
+        let yes = Tensor::from_f32(&[], &[0.]).unwrap();
+        let no = Tensor::from_f32(&[], &[-1000.]).unwrap();
+        for (keep, expected) in [([1, 0, 1, 0], 4.), ([0, 0, 0, 1], 9.)] {
+            let padding = if select {
+                Tensor::from_raw(DataType::Bool, vec![4], &keep).unwrap()
+            } else {
+                Tensor::from_i64(&[4], &keep.map(|v| if v == 1 { 0 } else { -1000 })).unwrap()
+            };
+            let mut feeds = vec![("q", &q), ("k", &k), ("v", &v), ("row", &padding)];
+            if select {
+                feeds.extend([("yes", &yes), ("no", &no)]);
+            }
+            let out = exec.run(&feeds).unwrap();
+            assert_eq!(out[0].to_vec_f32(), [expected; 6]);
+            assert_eq!(exec.views[&mask].strides, [0, 0, 0, 1]);
+            assert!(!exec.buffers.contains_key(&mask));
+        }
+    }
+}
+
+#[test]
 fn compute_in_place_requires_the_last_full_streaming_view() {
     for (streaming, expose_root, sibling, expected) in [
         (true, false, false, 1),
