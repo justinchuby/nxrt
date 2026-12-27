@@ -859,11 +859,13 @@ create sessions, tokenize prompts, or select storage slots.
 
 The Cargo example runs this composition on Native CPU over ordered PNG or
 JPEG frames and prints each frame's visible objects, scores, and pixel boxes.
-Pass token IDs from the checkpoint's tokenizer (without padding). The example
+Pass `--text "prompt"` to use the checkpoint's `tokenizer.json`, including
+its special tokens and attention mask, or supply comma-separated token IDs
+directly (without padding). The example
 uses one fixed prompt and forward-only history; it does not open video containers.
 
 ```text
-cargo run -p onnx-transformers-importer --example sam3_video -- CHECKPOINT MAPPING_BYTES BANK_SLOTS SEED_BYTES OUTPUT_PIXELS TOKEN_IDS FRAME...
+cargo run -p onnx-transformers-importer --example sam3_video -- CHECKPOINT MAPPING_BYTES BANK_SLOTS SEED_BYTES OUTPUT_PIXELS --text "prompt" FRAME...
 ```
 
 The limits bound retained checkpoint mappings, frame-bank slots and seed bytes,

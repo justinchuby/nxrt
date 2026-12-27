@@ -21,6 +21,7 @@ serde_json = { workspace = true }
 [dev-dependencies]
 half = { workspace = true }
 nxrt-engine = { workspace = true }
+nxrt-model-io = { workspace = true }
 nxrt-preprocess = { workspace = true }
 nxrt-session = { workspace = true }
 onnx-gguf-importer = { workspace = true }
