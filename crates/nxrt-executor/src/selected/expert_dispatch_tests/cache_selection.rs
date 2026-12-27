@@ -334,7 +334,17 @@ fn configured_impl(
     if hardware {
         return hardware_session(graph, bytes, share, max_rows);
     }
-    let host = provider(Arc::new(WeightStore::new()));
+    reference_session(graph, Arc::new(WeightStore::new()), bytes, share, max_rows)
+}
+
+fn reference_session(
+    graph: Graph,
+    weights: Arc<WeightStore>,
+    bytes: u64,
+    share: f64,
+    max_rows: usize,
+) -> (crate::InferenceSession, Arc<Observation>) {
+    let host = provider(weights.clone());
     let observation = Arc::new(Observation::default());
     let target = Arc::new(Target {
         reference: true,
@@ -348,7 +358,7 @@ fn configured_impl(
         )
         .unwrap();
     let session = crate::InferenceSession::builder()
-        .model_graph(graph, Arc::new(WeightStore::new()))
+        .model_graph(graph, weights)
         .execution_provider(cpu)
         .build()
         .unwrap();
@@ -610,24 +620,13 @@ fn hybrid_cache_uses_current_mutable_operands_without_retaining_programs() {
     assert_eq!(observation.calls.load(Ordering::Relaxed), 0);
 }
 
-// Exercise the real loader/catalog path: allocator copies of inline tensors
-// deliberately cannot certify the identity of their original immutable owner.
-fn hardware_session(
-    graph: Graph,
-    bytes: u64,
-    share: f64,
-    max_rows: usize,
-) -> (crate::InferenceSession, Arc<Observation>) {
-    use nxrt_ep_api::resources::{ExecutionResources, ResourceClass};
-    use nxrt_ep_api::sources::ResourceMappingAdmission;
-    use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+fn mapped_model(graph: &Graph) -> CacheModelFiles {
     use prost::Message;
     let files = CacheModelFiles(std::env::temp_dir().join(format!(
         "nxrt-hybrid-experts-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())));
     std::fs::create_dir(&files.0).unwrap();
-    let mut model = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph)).unwrap();
+    let mut model = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(graph)).unwrap();
     let mut encoded = Vec::new();
     for tensor in &mut model.graph.as_mut().unwrap().initializer {
         if tensor.raw_data.is_empty() {
@@ -656,6 +655,22 @@ fn hardware_session(
     std::fs::write(files.0.join("banks.bin"), encoded).unwrap();
     let model_path = files.0.join("model.onnx");
     std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+    files
+}
+
+// Exercise the real loader/catalog path: allocator copies of inline tensors
+// deliberately cannot certify the identity of their original immutable owner.
+fn hardware_session(
+    graph: Graph,
+    bytes: u64,
+    share: f64,
+    max_rows: usize,
+) -> (crate::InferenceSession, Arc<Observation>) {
+    use nxrt_ep_api::resources::{ExecutionResources, ResourceClass};
+    use nxrt_ep_api::sources::ResourceMappingAdmission;
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    let files = mapped_model(&graph);
     let manager = ProcessMemoryManager::new().unwrap();
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
@@ -722,7 +737,7 @@ fn hardware_session(
         )
         .unwrap();
     let session = crate::InferenceSession::builder()
-        .model(&model_path)
+        .model(files.0.join("model.onnx"))
         .execution_provider(cpu)
         .execution_resources(resources)
         .external_weight_mapping_admission(Arc::new(
