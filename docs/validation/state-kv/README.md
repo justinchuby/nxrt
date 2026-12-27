@@ -912,12 +912,23 @@ use 512 bytes, two table entries use 8, lengths use 16, Q uses 32 and
 the two outputs use 64. There is no mask port. The test also covers
 three-row chunks, per-head holes and a windowed FP32 bias.
 
-The CPU test `two_slots_span_a_32k_boundary` repeats the aligned case
-with 32,767 committed rows. It checks the same 632-byte binding budget
+The CPU test `two_slots_span_a_32k_boundary` and the exclusive Metal test
+`metal_reads_committed_32k_bank` repeat the aligned case with 32,767
+committed rows. Both check the same 632-byte binding budget
 and 272 live bytes copied. Both rows are scored before accepting just
 the first. The original pin and the new 32,768-row version share 2,047
 complete pages. Each has its own tail. These counts exclude the source
 store, page metadata and workspace.
+
+At 32,768 committed rows the [grouped bias check](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
+binds two heads with three FP32 query rows each (786,432 bytes). Hiding
+the final key in rows zero and two and revealing the first key in row
+three used to upload 262,152 bytes. Row-level tracking uploads 12 bytes
+in two writes. The last two edits touch across the head boundary.
+Repeating the input uploads zero mask bytes. Both rebinds leave KV pages
+and indices untouched. These are Host binding counters, excluding the
+Host scan, provider packing and workspace. The test checks the contexts
+on CPU and Metal with partition compilation both enabled and disabled.
 
 The [position tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/positions.rs)
 reuse one compiled reader for prefixes of 31 and 5 rows. Both two-query
@@ -931,7 +942,9 @@ fit 1,288 or 1,672 binding bytes respectively. One byte less fails.
 These are binding counters, excluding provider packing and workspace.
 
 Use the Metal environment and lock above, with timing disabled. Repeat the
-first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control.
+first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control,
+adding `--skip metal_reduced_logit_preserves_the_original_column` because
+that score reduction requires whole-partition compilation.
 
 ```sh
 cargo test --locked -p nxrt-engine --test state_kv_pages -- \

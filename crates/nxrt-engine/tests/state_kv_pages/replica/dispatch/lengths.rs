@@ -1396,18 +1396,8 @@ fn check_distant_windows(
     // Each window can straddle at most two pages. The projected table and
     // shared Boolean mask only need four pages even at opposite ends.
     let budget = 4 * 256 + 4 * 4 + 4 * 16 + 32 + 64 + 16;
-    let builder = match plugin {
-        Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
-        None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
-    };
-    let mut reader = store.compile_bound_rows(layout, region, builder, budget, false)?;
+    let mut reader = boundary_reader(store, plugin, layout, region, budget)?;
     assert_eq!(reader.runs_per_batch(), 1);
-    if plugin.is_some() {
-        assert!(
-            reader.graph().num_nodes() > 0
-                && reader.graph().nodes().values().all(is_plugin_fused_node)
-        );
-    }
     let mut keep = vec![1; length];
     keep[0] = 0;
     keep[length - 2..].fill(0);
@@ -1498,16 +1488,16 @@ fn boundary(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
             holes: false,
         },
     )?;
-    let mut reader = store.compile_bound_rows(
+    let mut reader = boundary_reader(
+        &store,
+        plugin.as_ref(),
         ReplicaLayout {
             blocks: EDGE / 16 + 2,
             blocks_per_sequence: EDGE / 16 + 1,
             ..LAYOUT
         },
         region,
-        InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
         632,
-        false,
     )?;
     let values = [[17., -17.], [7., -7.]];
     let rows = values.each_ref().map(|v| [row[0], row[1], ("v", &v[..])]);
@@ -1558,16 +1548,16 @@ fn boundary(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                 distinct,
             },
         )?;
-        let mut reader = store.compile_bound_rows(
+        let mut reader = boundary_reader(
+            &store,
+            plugin.as_ref(),
             ReplicaLayout {
                 blocks: EDGE / 16 + 1,
                 blocks_per_sequence: EDGE / 16 + 1,
                 ..LAYOUT
             },
             region,
-            InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
             2 * 1024 * 1024,
-            false,
         )?;
         let (pending, _) = reader.stage_chunks([(reserve(&head), feeds)])?;
         assert_eq!(
@@ -1614,7 +1604,7 @@ fn boundary(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
             assert_eq!(total, mask_bytes + input_count as u64 * 4);
         }
     }
-    super::groups::long_bank(&store, accepted.get(), plugin)?;
+    super::groups::long_bank(&store, accepted.get(), plugin.as_ref())?;
     assert_eq!(&head.version()?, accepted.version());
     Ok(())
 }

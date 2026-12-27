@@ -11,6 +11,27 @@ mod positions;
 use super::*;
 use nxrt_session::state::WriteTicket;
 
+fn boundary_reader(
+    store: &PagedKvStore,
+    plugin: Option<&Arc<PluginExecutionProvider>>,
+    layout: ReplicaLayout,
+    region: KvRowRegion,
+    budget: usize,
+) -> anyhow::Result<nxrt_engine::native_decode::ReplicaRowSession> {
+    let builder = match plugin {
+        Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+        None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+    };
+    let reader = store.compile_bound_rows(layout, region, builder, budget, false)?;
+    if plugin.is_some() {
+        assert!(
+            reader.graph().num_nodes() > 0
+                && reader.graph().nodes().values().all(is_plugin_fused_node)
+        );
+    }
+    Ok(reader)
+}
+
 fn reserve(head: &StateHandle<PagedHistory>) -> WriteTicket<PagedHistory> {
     head.reserve(&head.version().unwrap()).unwrap()
 }

@@ -157,9 +157,9 @@ pub(super) struct Staged {
     pub(super) source: Operand,
     pub(super) name: String,
     pub(super) tensor: Tensor,
-    // Empty for full uploads. Otherwise one local byte span per
-    // batch member and mask head, including empty spans for clean heads.
-    pub(super) changes: Vec<Range<usize>>,
+    // None requests a full upload. Some(empty) means the mirror is clean.
+    // Dirty spans use absolute byte offsets in this binding.
+    pub(super) changes: Option<Vec<Range<usize>>>,
 }
 
 impl Staged {
@@ -171,7 +171,6 @@ impl Staged {
         compare_masks: bool,
     ) -> Result<()> {
         let ranges = projection.keys();
-        self.changes.clear();
         let bytes = self.tensor.unique_host_bytes_mut()?;
         match self.source {
             Operand::Prefix => {
@@ -272,13 +271,18 @@ impl Staged {
                 rows: mask_rows,
                 ..
             } => {
-                let row_bytes = bytes.len() / rows.len();
-                let tracked = compare_masks && !matches!(stage, MaskStage::Repeated);
-                if tracked {
-                    self.changes.resize(rows.len() * heads, 0..0);
+                let lane_bytes = bytes.len() / rows.len();
+                if compare_masks && !matches!(stage, MaskStage::Repeated) {
+                    self.changes.get_or_insert_default().clear();
+                } else {
+                    self.changes = None;
                 }
-                let mut changes = self.changes.chunks_exact_mut(heads);
-                for ((dst, row), range) in bytes.chunks_exact_mut(row_bytes).zip(rows).zip(ranges) {
+                for (lane, ((dst, row), range)) in bytes
+                    .chunks_exact_mut(lane_bytes)
+                    .zip(rows)
+                    .zip(ranges)
+                    .enumerate()
+                {
                     let mut query = row.queries()[base + index];
                     let align_in_graph = match stage {
                         MaskStage::Repeated => {
@@ -313,7 +317,9 @@ impl Staged {
                         range,
                         row.read_len(),
                         query,
-                        changes.next().unwrap_or_default(),
+                        self.changes
+                            .as_mut()
+                            .map(|spans| (lane * lane_bytes, spans)),
                     )?;
                 }
             }
@@ -478,7 +484,7 @@ impl PagedKvStore {
                     .zip(&ports.shapes[POOL_PORTS..])
                     .map(|(&source, (name, dtype, shape))| {
                         Ok(Staged {
-                            changes: Vec::new(),
+                            changes: None,
                             source,
                             name: name.clone(),
                             tensor: host.zeros(*dtype, shape.clone())?,
