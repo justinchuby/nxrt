@@ -66,6 +66,7 @@ impl Field {
 }
 
 struct Slot {
+    input: String,
     name: String,
     binding: SharedStateInput,
 }
@@ -77,8 +78,20 @@ pub(super) struct Slots {
 }
 
 impl Slots {
-    pub(super) fn bind(
-        source: &NativeStateGraph,
+    pub(super) fn schema(&self) -> Vec<(String, BundleSpec)> {
+        self.slots
+            .iter()
+            .map(|s| {
+                (
+                    s.input.clone(),
+                    s.binding.bundle_spec().expect("fixed bundle").clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn bind<'a>(
+        schema: impl Iterator<Item = (&'a str, &'a BundleSpec)>,
         bindings: &[FixedBundleBinding<'_>],
     ) -> Result<Option<Self>> {
         if bindings.is_empty() {
@@ -100,16 +113,7 @@ impl Slots {
         let mut fields = Vec::new();
         let mut slots = Vec::new();
         let mut bytes = 0usize;
-        for &id in source.graph().inputs() {
-            let Some(spec) = source.plan().schema().bundle_spec(id) else {
-                continue;
-            };
-            let input = source
-                .graph()
-                .value(id)
-                .name
-                .as_deref()
-                .expect("validated graph input");
+        for (input, spec) in schema {
             let Some(binding) = by_input.remove(input) else {
                 return Err(rejected(format!(
                     "missing fixed feedback binding for {input:?}. Bind every bundle or omit all bindings for local execution"
@@ -140,6 +144,7 @@ impl Slots {
                 });
             }
             slots.push(Slot {
+                input: input.to_owned(),
                 name: binding.slot.to_owned(),
                 binding: SharedStateInput::fixed_bundle(binding.owner.clone(), spec.clone()),
             });

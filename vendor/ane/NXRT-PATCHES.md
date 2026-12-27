@@ -22,6 +22,11 @@ asynchronous submission through completion. A caller draining it after
 cache eviction or executable destruction can then release surface grants
 without racing deferred request cleanup.
 
+Keep `Executable::with_private_requests` for externally bound state. Share
+the loaded program and procedure, reject graph-owned variables and give
+each execution instance an empty request cache. Normal clones intentionally
+share the cache.
+
 Preserve `TensorData::read_bytes_into` for direct readback into uninitialized
 Host storage. Both copy directions use the contiguous suffix of a validated
 layout and skip padding. Keep the independent address and lease tests in

@@ -228,12 +228,25 @@ pub struct AneFeedback {
     program: ane::Executable,
     layout: Arc<Layout>,
     banks: Vec<Arc<Bank>>,
-    feeds: Vec<Feed>,
+    prepared: Arc<PreparedFeedback>,
+    lanes: Vec<Arc<Lane>>,
+    storage: FeedbackStorage,
+}
+
+// The executable here is never dispatched. Each instance gets a private
+// request cache, bank identity and funding grants, even for identical sizes.
+struct PreparedFeedback {
+    program: ane::Executable,
+    provider: AneExecutionProvider,
+    feeds: Vec<FeedSpec>,
     inputs: Vec<Port>,
     input_count: usize,
     outputs: Vec<Port>,
-    lanes: Vec<Arc<Lane>>,
-    storage: FeedbackStorage,
+    output_shapes: Vec<Vec<usize>>,
+    restore_nan: Vec<bool>,
+    links: Vec<(usize, usize)>,
+    layout: Layout,
+    state_bytes: usize,
 }
 
 impl AneExecutionProvider {
@@ -276,11 +289,6 @@ impl AneExecutionProvider {
         links: &[(usize, usize)],
         capacity: FeedbackCapacity,
     ) -> Result<AneFeedback> {
-        let FeedbackCapacity {
-            banks,
-            lanes,
-            max_buffer_bytes,
-        } = capacity;
         capacity.validate()?;
         if links.is_empty() {
             return Err(error("feedback needs at least one input/output link"));
@@ -294,13 +302,13 @@ impl AneExecutionProvider {
             ports(graph.inputs().len(), links.iter().map(|p| p.0), "input")?;
         let (outputs, _) = ports(graph.outputs().len(), links.iter().map(|p| p.1), "output")?;
         let (shapes, state_bytes) = state_layout(graph, links)?;
-        let mut budget = Budget {
-            limit: max_buffer_bytes,
+        let budget = Budget {
+            limit: capacity.max_buffer_bytes,
             used: 0,
         };
         budget.check(
             state_bytes
-                .checked_mul(banks)
+                .checked_mul(capacity.banks)
                 .ok_or_else(|| error("feedback bank size overflow, reduce bank count"))?,
         )?;
         probe()?;
@@ -312,9 +320,48 @@ impl AneExecutionProvider {
         }
         let (plan, dtype) = self.partition_plan(g, &Default::default(), true)?;
         let program = compile_program(g, &plan, dtype, self.require_cached_model)?;
-        let feeds = partition_feeds(g, &plan, dtype, &program, InputStorage::Deferred)?;
-        let specs = plan
-            .outputs
+        let feeds = partition_feeds(g, &plan, dtype, &program)?;
+        Arc::new(PreparedFeedback {
+            program,
+            provider: self.clone(),
+            feeds,
+            inputs,
+            input_count,
+            outputs,
+            output_shapes: plan.output_shapes,
+            restore_nan: (0..g.outputs().len()).map(|o| restore_nan(g, o)).collect(),
+            links: links.to_vec(),
+            layout: Layout { dtype, shapes },
+            state_bytes,
+        })
+        .instantiate(capacity)
+    }
+}
+
+impl PreparedFeedback {
+    fn instantiate(self: Arc<Self>, capacity: FeedbackCapacity) -> Result<AneFeedback> {
+        capacity.validate()?;
+        let FeedbackCapacity {
+            banks,
+            lanes,
+            max_buffer_bytes,
+        } = capacity;
+        let mut budget = Budget {
+            limit: max_buffer_bytes,
+            used: 0,
+        };
+        let Self {
+            feeds,
+            inputs,
+            outputs,
+            links,
+            ..
+        } = &*self;
+        let dtype = self.layout.dtype;
+        let shapes = &self.layout.shapes;
+        let program = self.program.with_private_requests().map_err(error)?;
+        let specs = program
+            .target_tensors()
             .iter()
             .map(|&t| program.output(t).map_err(error))
             .collect::<Result<Vec<_>>>()?;
@@ -324,7 +371,7 @@ impl AneExecutionProvider {
             limit: max_buffer_bytes,
             used: 0,
         };
-        for feed in &feeds {
+        for feed in feeds {
             if matches!(inputs[feed.index], Port::Host(_)) {
                 requested.charge(&feed.spec, lanes)?;
             }
@@ -343,7 +390,7 @@ impl AneExecutionProvider {
         }
         let bank_bytes = (requested.used - staging_capacity) / banks;
         let mut state_inputs = vec![None; links.len()];
-        for feed in &feeds {
+        for feed in feeds {
             if let Port::State(slot) = inputs[feed.index]
                 && (feed.fourier.is_some()
                     || feed.dtype != dtype
@@ -358,9 +405,9 @@ impl AneExecutionProvider {
         }
         let mut staging = Vec::new();
         for _ in 0..lanes {
-            let grant = self.reserve_feedback(lane_bytes)?;
+            let grant = self.provider.reserve_feedback(lane_bytes)?;
             let mut stage_inputs = Vec::new();
-            for feed in &feeds {
+            for feed in feeds {
                 stage_inputs.push(match inputs[feed.index] {
                     Port::State(_) => None,
                     Port::Host(_) => Some(budget.allocate(&feed.spec, grant.is_some())?),
@@ -368,9 +415,9 @@ impl AneExecutionProvider {
             }
             let mut host_outputs = Vec::new();
             for (o, spec) in specs.iter().enumerate() {
-                let restore_nan = restore_nan(g, o);
+                let restore_nan = self.restore_nan[o];
                 match outputs[o] {
-                    Port::State(slot) if restore_nan || shapes[slot] != plan.output_shapes[o] => {
+                    Port::State(slot) if restore_nan || shapes[slot] != self.output_shapes[o] => {
                         return Err(error(format!(
                             "output {o} requires host restoration, use host feedback"
                         )));
@@ -378,7 +425,7 @@ impl AneExecutionProvider {
                     Port::State(_) => (),
                     Port::Host(_) => host_outputs.push(HostOutput {
                         data: budget.allocate(spec, grant.is_some())?,
-                        shape: plan.output_shapes[o].clone(),
+                        shape: self.output_shapes[o].clone(),
                         restore_nan,
                     }),
                 }
@@ -392,7 +439,7 @@ impl AneExecutionProvider {
         let staging_bytes = budget.used;
         let mut pool = Vec::new();
         for _ in 0..banks {
-            let grant = self.reserve_feedback(bank_bytes)?;
+            let grant = self.provider.reserve_feedback(bank_bytes)?;
             let mut bank = Vec::new();
             for (slot, &(i, o)) in links.iter().enumerate() {
                 let spec = state_inputs[slot].ok_or_else(|| {
@@ -413,17 +460,17 @@ impl AneExecutionProvider {
         }
         Ok(AneFeedback {
             program,
-            layout: Arc::new(Layout { dtype, shapes }),
+            layout: Arc::new(Layout {
+                dtype,
+                shapes: shapes.clone(),
+            }),
             banks: pool,
-            feeds,
-            inputs,
-            input_count,
-            outputs,
+            prepared: self.clone(),
             lanes: staging,
             storage: FeedbackStorage {
                 lanes,
                 banks,
-                state_bytes,
+                state_bytes: self.state_bytes,
                 bank_bytes: budget.used - staging_bytes,
                 staging_bytes,
             },
@@ -467,8 +514,8 @@ impl AneFeedback {
             )));
         }
         let bank = available(&mut self.banks)?;
-        for feed in &self.feeds {
-            if let Port::State(i) = self.inputs[feed.index] {
+        for feed in &self.prepared.feeds {
+            if let Port::State(i) = self.prepared.inputs[feed.index] {
                 let value = &values[i];
                 feed.validate(!value.is_absent(), value.dtype, value.shape)?;
                 feed.write(value, &bank.fields[i])?;
@@ -512,10 +559,10 @@ impl AneFeedback {
                 "foreign ANE feedback state, read it back and seed the destination plan explicitly",
             ));
         }
-        if inputs.len() != self.input_count {
+        if inputs.len() != self.prepared.input_count {
             return Err(error(format!(
                 "expected {} ordinary inputs in graph order, got {}",
-                self.input_count,
+                self.prepared.input_count,
                 inputs.len()
             )));
         }
@@ -523,9 +570,9 @@ impl AneFeedback {
             error("all ANE feedback lanes are busy. Finish or discard an outstanding submission")
         })?;
         let bank = available(&mut self.banks)?;
-        let mut feeds = Vec::with_capacity(self.feeds.len());
-        for (feed, staging) in self.feeds.iter().zip(&lane.inputs) {
-            feeds.push(match self.inputs[feed.index] {
+        let mut feeds = Vec::with_capacity(self.prepared.feeds.len());
+        for (feed, staging) in self.prepared.feeds.iter().zip(&lane.inputs) {
+            feeds.push(match self.prepared.inputs[feed.index] {
                 Port::State(slot) => &base.bank.fields[slot],
                 Port::Host(i) => {
                     let v = &inputs[i];
@@ -537,6 +584,7 @@ impl AneFeedback {
             });
         }
         let results = self
+            .prepared
             .outputs
             .iter()
             .map(|port| match *port {

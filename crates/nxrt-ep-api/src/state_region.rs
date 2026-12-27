@@ -4,7 +4,7 @@
 mod feedback;
 pub use feedback::{
     FeedbackCapacity, FeedbackDrain, FeedbackSnapshot, FeedbackStorage, FeedbackSubmission,
-    FixedBundleCompiler, FixedBundleKernel,
+    FixedBundleCompiler, FixedBundleFactory, FixedBundleKernel,
 };
 mod chain;
 mod conv;

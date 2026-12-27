@@ -1,8 +1,8 @@
 //! Adapt private IOSurface leases to the optional in-process EP profile.
 use super::*;
 use nxrt_ep_api::state_region::{
-    FeedbackDrain, FeedbackSnapshot, FeedbackSubmission, FixedBundleCompiler, FixedBundleKernel,
-    StateSupport,
+    FeedbackDrain, FeedbackSnapshot, FeedbackSubmission, FixedBundleCompiler, FixedBundleFactory,
+    FixedBundleKernel, StateSupport,
 };
 use nxrt_ir::state::FixedBundleFeedback;
 use std::{any::Any, time::Duration};
@@ -116,7 +116,16 @@ fn local(base: &dyn FeedbackSnapshot) -> Result<&AneFeedbackState> {
     })
 }
 
+impl FixedBundleFactory for PreparedFeedback {
+    fn bind(self: Arc<Self>, capacity: FeedbackCapacity) -> Result<Box<dyn FixedBundleKernel>> {
+        Ok(Box::new(self.instantiate(capacity)?))
+    }
+}
+
 impl FixedBundleKernel for AneFeedback {
+    fn factory(&self) -> Option<Arc<dyn FixedBundleFactory>> {
+        Some(self.prepared.clone())
+    }
     fn storage(&self) -> FeedbackStorage {
         self.storage()
     }

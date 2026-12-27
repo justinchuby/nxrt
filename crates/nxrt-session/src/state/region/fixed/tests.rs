@@ -107,6 +107,13 @@ impl FixedBundleCompiler for Offer {
 }
 
 struct Driver(FeedbackStorage, Option<Box<dyn FnOnce() -> EpResult<()>>>);
+struct Repeat(FeedbackStorage);
+impl FixedBundleFactory for Repeat {
+    fn bind(self: Arc<Self>, _: FeedbackCapacity) -> EpResult<Box<dyn FixedBundleKernel>> {
+        // Deliberately return the old sizes even for a changed capacity.
+        Ok(Box::new(Driver(self.0, None)))
+    }
+}
 struct Snapshot(Vec<Vec<u8>>);
 impl FeedbackSnapshot for Snapshot {
     fn read(&self, out: &mut [TensorMut]) -> EpResult<()> {
@@ -121,6 +128,9 @@ impl FeedbackSnapshot for Snapshot {
     }
 }
 impl FixedBundleKernel for Driver {
+    fn factory(&self) -> Option<Arc<dyn FixedBundleFactory>> {
+        Some(Arc::new(Repeat(self.0)))
+    }
     fn storage(&self) -> FeedbackStorage {
         self.0
     }
@@ -362,6 +372,85 @@ fn output(data: &mut [u32; 4]) -> TensorMut<'_> {
         &[1],
         DeviceId::cpu(),
     )
+}
+
+#[test]
+fn prepared_code_rechecks_capacity_and_never_inherits_slot_authority() -> Result<()> {
+    let host = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new().unwrap()))?;
+    let owner = BundleOwner::new();
+    let binding = FixedBundleBinding {
+        input: "a",
+        slot: "left",
+        owner: &owner,
+    };
+    let mut original = bound(&["a"], &[binding])?;
+    let prepared = original.prepared().unwrap();
+    let mut invalid = original.prepared().unwrap();
+    invalid.factory = Arc::new(Repeat(FeedbackStorage {
+        state_bytes: 8,
+        ..STORAGE
+    }));
+    let err = invalid.bind(LIMIT, &[]).err().unwrap();
+    assert!(err.to_string().contains("expected 16"), "{err}");
+    let head = StateHandle::new(original.seed(&[view(&[42; 4])])?);
+    let old = head.pin()?;
+    let cut = old.host_checkpoint(&host, 16)?;
+    drop(original);
+
+    for capacity in [
+        FeedbackCapacity { lanes: 0, ..LIMIT },
+        FeedbackCapacity {
+            banks: 3,
+            max_buffer_bytes: 48,
+            ..LIMIT
+        },
+        FeedbackCapacity {
+            max_buffer_bytes: 31,
+            ..LIMIT
+        },
+    ] {
+        assert!(prepared.bind(capacity, &[binding]).is_err());
+    }
+    assert!(
+        prepared
+            .bind(
+                LIMIT,
+                &[FixedBundleBinding {
+                    input: "other",
+                    ..binding
+                }]
+            )
+            .is_err()
+    );
+    let upload = FixedBundleUpload::DeviceOnly { max_bytes: 16 };
+    let other = BundleOwner::new();
+    let mut isolated = prepared.bind(
+        LIMIT,
+        &[FixedBundleBinding {
+            owner: &other,
+            ..binding
+        }],
+    )?;
+    assert!(isolated.replicate(&cut, upload).is_err());
+    let mut renamed = prepared.bind(
+        LIMIT,
+        &[FixedBundleBinding {
+            slot: "right",
+            ..binding
+        }],
+    )?;
+    assert!(renamed.replicate(&cut, upload).is_err());
+    let mut local = prepared.bind(LIMIT, &[])?;
+    assert!(local.replicate(&cut, upload).is_err());
+    assert!(local.prepared().unwrap().bind(LIMIT, &[binding]).is_err());
+    let mut authorized = prepared.bind(LIMIT, &[binding])?;
+    assert!(authorized.submit(old.get(), &[]).is_err());
+    let restored = authorized.replicate(&cut, upload)?;
+    let mut values = [0; 4];
+    restored.get().read(&mut [output(&mut values)])?;
+    assert_eq!(values, [42; 4]);
+    assert_eq!(head.version()?, *cut.version());
+    Ok(())
 }
 
 #[test]

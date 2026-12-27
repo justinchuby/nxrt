@@ -8,10 +8,10 @@ use nxrt_ep_api::{
     EpError, TensorMut, TensorView,
     state_region::{
         FeedbackCapacity, FeedbackDrain, FeedbackSnapshot, FeedbackStorage, FeedbackSubmission,
-        FixedBundleCompiler, FixedBundleKernel,
+        FixedBundleCompiler, FixedBundleFactory, FixedBundleKernel,
     },
 };
-use nxrt_ir::state::NativeStateGraph;
+use nxrt_ir::state::{BundleSpec, NativeStateGraph};
 use std::time::Duration;
 
 const PROFILE: &str = "fixed-bundle-feedback";
@@ -56,6 +56,48 @@ impl FixedBundleVersion {
     }
 }
 
+/// A process-local compiled projection. Share it across requests without
+/// retaining any writer, checkpoint owner, state bank or mapped request.
+/// The provider, device and compilation policy are fixed.
+pub struct PreparedFixedBundle {
+    provider: String,
+    device: DeviceId,
+    state_bytes: usize,
+    schema: Vec<(String, BundleSpec)>,
+    factory: Arc<dyn FixedBundleFactory>,
+}
+
+impl PreparedFixedBundle {
+    /// Provision a fresh execution instance. Reauthorize slots for this
+    /// caller or pass no bindings for local execution. A local-only
+    /// preparation cannot be upgraded to exact Host transfer.
+    pub fn bind(
+        &self,
+        capacity: FeedbackCapacity,
+        bindings: &[FixedBundleBinding<'_>],
+    ) -> Result<FixedBundleProgram> {
+        capacity.validate().map_err(|e| rejected(e.to_string()))?;
+        if self.schema.is_empty() && !bindings.is_empty() {
+            return Err(rejected("fixed program prepared for local execution. Select with named bindings to enable exact Host transfer".into()));
+        }
+        let slots = checkpoint::Slots::bind(
+            self.schema.iter().map(|(name, spec)| (name.as_str(), spec)),
+            bindings,
+        )?;
+        let origin = Arc::new(Origin {
+            provider: self.provider.clone(),
+            device: self.device,
+            slots,
+        });
+        let kernel = self
+            .factory
+            .clone()
+            .bind(capacity)
+            .map_err(|e| origin.error("bind", e))?;
+        FixedBundleProgram::checked(origin, kernel, capacity, Some(self.state_bytes))
+    }
+}
+
 /// Caller-local program with private staging and no implicit current version.
 pub struct FixedBundleProgram {
     origin: Arc<Origin>,
@@ -94,7 +136,17 @@ impl FixedBundleProgram {
         bindings: &[FixedBundleBinding<'_>],
     ) -> Result<StateSelection<Self>> {
         capacity.validate().map_err(|e| rejected(e.to_string()))?;
-        let slots = checkpoint::Slots::bind(source, bindings)?;
+        let schema = source.graph().inputs().iter().filter_map(|&id| {
+            let spec = source.plan().schema().bundle_spec(id)?;
+            let input = source
+                .graph()
+                .value(id)
+                .name
+                .as_deref()
+                .expect("validated graph input");
+            Some((input, spec))
+        });
+        let slots = checkpoint::Slots::bind(schema, bindings)?;
         let mut declines = Vec::new();
         let mut projected = None;
         for (ep, compiler) in offers {
@@ -122,6 +174,7 @@ impl FixedBundleProgram {
                 declines.push(decline(reason));
                 continue;
             }
+            let state_bytes = slots.as_ref().map(|s| s.bytes);
             let origin = Arc::new(Origin {
                 provider: ep.name().to_owned(),
                 device: ep.device_id(),
@@ -130,35 +183,65 @@ impl FixedBundleProgram {
             let kernel = compiler
                 .compile(graph, capacity)
                 .map_err(|e| origin.error("compile", e))?;
-            let storage = kernel.storage();
-            if origin
-                .slots
-                .as_ref()
-                .is_some_and(|s| s.bytes != storage.state_bytes)
-                || storage.banks != capacity.banks
-                || storage.lanes != capacity.lanes
-                || storage
-                    .bank_bytes
-                    .checked_add(storage.staging_bytes)
-                    .is_none_or(|n| n > capacity.max_buffer_bytes)
-            {
-                return Err(rejected(format!(
-                    "{} returned {storage:?} for {capacity:?}. Check the provider's fixed feedback allocation and buffer limit",
-                    origin.provider
-                )));
-            }
             return Ok(StateSelection {
                 declines,
-                program: Some(Self {
-                    origin,
-                    kernel,
-                    storage,
-                }),
+                program: Some(Self::checked(origin, kernel, capacity, state_bytes)?),
             });
         }
         Ok(StateSelection {
             declines,
             program: None,
+        })
+    }
+
+    fn checked(
+        origin: Arc<Origin>,
+        kernel: Box<dyn FixedBundleKernel>,
+        capacity: FeedbackCapacity,
+        state_bytes: Option<usize>,
+    ) -> Result<Self> {
+        let storage = kernel.storage();
+        if let Some(expected) = state_bytes
+            && expected != storage.state_bytes
+        {
+            return Err(rejected(format!(
+                "{} reported {} state bytes, expected {expected}. Recompile with the original fixed bundle schema",
+                origin.provider, storage.state_bytes
+            )));
+        }
+        if storage.banks != capacity.banks
+            || storage.lanes != capacity.lanes
+            || storage
+                .bank_bytes
+                .checked_add(storage.staging_bytes)
+                .is_none_or(|n| n > capacity.max_buffer_bytes)
+        {
+            return Err(rejected(format!(
+                "{} returned {storage:?} for {capacity:?}. Check the provider's fixed feedback allocation and buffer limit",
+                origin.provider
+            )));
+        }
+        Ok(Self {
+            origin,
+            kernel,
+            storage,
+        })
+    }
+
+    /// Capture only reusable code and field schemas when the EP supports it.
+    pub fn prepared(&self) -> Option<PreparedFixedBundle> {
+        let factory = self.kernel.factory()?;
+        Some(PreparedFixedBundle {
+            provider: self.origin.provider.clone(),
+            device: self.origin.device,
+            state_bytes: self.storage.state_bytes,
+            schema: self
+                .origin
+                .slots
+                .as_ref()
+                .map(checkpoint::Slots::schema)
+                .unwrap_or_default(),
+            factory,
         })
     }
 

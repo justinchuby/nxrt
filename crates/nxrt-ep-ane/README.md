@@ -164,6 +164,12 @@ retirement to a caller-owned worker after cancellation. The drain holds
 the same leases and exposes only polling and waiting. A timeout never
 releases the banks. See [fixed bundle cancellation](../../docs/architecture/STATE_OPERATORS.md#cancelling-a-fixed-bundle-without-blocking-the-caller).
 
+For [repeated requests](../../docs/architecture/STATE_OPERATORS.md#reusing-a-compiled-fixed-bundle),
+cache the session program's `prepared()` value and bind fresh instances.
+The loaded executable and original funding domain stay live. Each binding
+gets a fresh request cache and reserves its own banks and staging lanes.
+Changing bank and lane counts does not recompile the static projection.
+
 `storage()` separates logical state bytes from allocated bank and staging
 bytes. The limit covers these IOSurfaces. Model, driver and caller memory
 need their own budgets. To transfer a version to a different plan, check
