@@ -586,7 +586,11 @@ all contexts with direct CPU row dispatch to absolute tolerance 0.00003
 for standard ONNX with feedback. Check exported tail
 rows per head after all sessions and handles have gone away.
 
-On the M5 Ultra setup above there were eight reads per setting across
+The current second batch writes 80 live bytes. A retains the committed
+row in its replica slot across a private page copy and B starts again
+from a page boundary.
+
+In the earlier M5 Ultra control before tail reuse, there were eight reads per setting across
 both source encodings. Each default or strict Metal read ran one
 five-input graph with three shader nodes and 320 repacked bytes. The
 disabled-partition control ran three graphs with 2,912 repacked bytes
@@ -621,7 +625,15 @@ the rejected suffix and verifies two tokens per branch in reverse order.
 |Batch|Physical pages refreshed|Live K/V bytes written into the replica|
 |---|---:|---:|
 |A × 3, B × 1|3|800|
-|B × 2, A × 2|2|240|
+|B × 2, A × 2|2|160|
+
+The second batch reuses A's two committed rows, replacing its rejected
+third row even though the replica still contains that value. A second
+case accepts just the first row of each two-row proposal for 15 rounds.
+Each round writes 80 live bytes. Two siblings then append independently
+to the same 15-row prefix. One inherits its slot and writes one row,
+the other writes all 16, for 680 bytes total. Both readers check their
+contexts against the expected means before either branch can publish.
 
 The assertions cover both Host tensors and persistent bindings on Native
 CPU. Counts describe one projection shared by both readers. They exclude
@@ -674,6 +686,23 @@ at 16 and 19 committed rows.
 
 ### Persistent reader bindings
 
+The [window test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+varies two query lengths over an immutable 48-row bank. Each row holds
+two FP32 keys and two FP32 values. The test compares reader results with
+the visible keys and checks the sum of the actual K and V binding uploads
+against the replica's live and cleared bytes on every call.
+
+|Visible end|Live bytes written|Bytes cleared|Reason|
+|---|---:|---:|---|
+|35 → 36|16|0|Expose one more row of the same page.|
+|38 → 37|0|16|Hide one row while retaining the visible prefix.|
+|37 → 34|256|48|The first query can see key 31 again. Reload its 16-row page and clear three rows in the last page.|
+
+These counts cover binding writes. A provider can still pack data internally.
+The [grouped test](../../../crates/nxrt-engine/tests/state_kv_pages/replica.rs)
+cuts a 19-row branch back to 17 and restores it using shared or Host storage
+with two KV heads and unequal K and V widths.
+
 Run `cargo test --locked -p nxrt-engine --test state_kv_pages replica::dispatch`.
 The same two-reader fixture above exercises Native CPU persistent I/O with
 each source encoding. The two distinct queries and contexts, one explicit
@@ -686,11 +715,11 @@ copies.
 |Batch|Live K/V|Zero fill|Q + mask + lengths uploads|Context downloads|
 |---|---:|---:|---:|---:|
 |First|720|1,200|128 + 64 + 16|192|
-|Reversed, after one branch commits|120|0|128 + 64 + 16|192|
+|Reversed, after one branch commits|80|0|128 + 64 + 16|192|
 
 The initial INT32 block table costs 16 more bytes. Subsequent writes cover
-changed words. The second batch keeps the common 16 rows in place. It
-rewrites one row for the cancelled branch and two for the extended branch.
+changed words. The second batch keeps the common 16 rows in place plus
+the committed branch's first tail row. It writes one new row per branch.
 Both readers share each update.
 
 The mock provider fails after a ranged write has modified its destination.

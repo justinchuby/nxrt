@@ -62,6 +62,8 @@ impl ReplicaLayout {
 #[derive(Clone, Copy)]
 pub struct ReplicaInput<'a> {
     history: &'a PagedHistory,
+    // Only the pure append path has a pinned, unchanged parent prefix.
+    append_base: Option<&'a PagedHistory>,
     queries: NonZeroUsize,
     start: usize,
     end: usize,
@@ -72,6 +74,7 @@ impl PagedHistory {
     pub fn replica_input(&self, queries: NonZeroUsize) -> ReplicaInput<'_> {
         ReplicaInput {
             history: self,
+            append_base: None,
             queries,
             start: 0,
             end: self.rows(),
@@ -83,6 +86,7 @@ impl PagedHistory {
 /// subsequent EP transfers. Count clearing separately from live payload.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicaWrites {
+    /// Nonempty slots refreshed, including those with only a suffix cleared.
     pub pages: usize,
     pub kv_bytes: usize,
     pub cleared_bytes: usize,
@@ -107,6 +111,12 @@ struct Source {
     page: PageId,
     generation: Option<u64>,
     rows: usize,
+}
+
+impl Source {
+    fn same_allocation(self, other: Self) -> bool {
+        self.page == other.page && self.generation.is_some() && self.generation == other.generation
+    }
 }
 
 pub struct PagedReplica {
@@ -250,23 +260,19 @@ impl PagedReplica {
         let loan = store.read()?;
         let cache = loan.cache();
         let plan = index_plan(&store, cache, layout, inputs, indices)?;
-        let placement = Placement::build(cache, &plan, layout, self.resident.as_deref())?;
+        let placement = Placement::build(cache, &plan, inputs, layout, self.resident.as_deref())?;
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
-        for (slot, &source) in placement.slots.iter().enumerate() {
-            let previous = old.as_ref().map(|slots| slots[slot]);
-            if unchanged(previous, source) {
-                continue;
-            }
+        for (slot, update) in placement.updates(old.as_deref(), plan.block_size()) {
             for (i, pair) in self.layers.iter_mut().enumerate() {
                 for (kv, tensor) in pair.iter_mut().enumerate() {
                     let bytes = tensor.unique_host_bytes_mut()?;
                     let stride = bytes.len() / layout.blocks;
                     let block = &mut bytes[slot * stride..(slot + 1) * stride];
-                    writes.refresh(block, cache, previous, source, i * 2 + kv)?;
+                    update.apply(block, cache, i * 2 + kv, &mut writes)?;
                 }
             }
-            writes.pages += usize::from(source.is_some());
+            writes.pages += usize::from(update.source.is_some());
         }
         drop(loan);
         let [table, mapping, past, cumulative] = &mut self.indices;
@@ -343,10 +349,6 @@ fn index_plan(
     Ok(PagedIndexPlan::build_ranges(&cache.page_table, &requests)?)
 }
 
-fn unchanged(old: Option<Option<Source>>, next: Option<Source>) -> bool {
-    old == Some(next) && next.is_none_or(|s| s.generation.is_some())
-}
-
 fn update(target: &mut Tensor, data: impl ExactSizeIterator<Item = i32>) -> Result<usize> {
     let buffer = target.unique_host_bytes_mut()?;
     ensure!(
@@ -364,29 +366,53 @@ fn update(target: &mut Tensor, data: impl ExactSizeIterator<Item = i32>) -> Resu
     Ok(written)
 }
 
-impl ReplicaWrites {
-    // Every successful bind leaves the part after the live rows zeroed.
-    // A missing map (fresh binding or failed refresh) proves nothing.
-    // Return exactly the span that a separate binding must upload.
-    fn refresh(
-        &mut self,
-        block: &mut [u8],
-        cache: &PagedKvCache,
+struct PageUpdate {
+    source: Option<Source>,
+    keep: usize,
+    end: usize,
+}
+
+impl PageUpdate {
+    fn plan(
         previous: Option<Option<Source>>,
         source: Option<Source>,
-        component: usize,
-    ) -> Result<usize> {
-        let prior = match previous {
-            None => block.len(),
-            Some(None) => 0,
-            Some(Some(s)) => s.rows * (block.len() / cache.page_table.page_size),
+        page_size: usize,
+        tails: &HashMap<PageId, TailCopy>,
+    ) -> Option<Self> {
+        // Store writers detach before mutating a frozen page. Different
+        // readers of the same allocation can expose different prefix lengths.
+        let keep = match (previous, source) {
+            (Some(Some(old)), Some(new)) if old.same_allocation(new) => old.rows.min(new.rows),
+            (Some(Some(old)), Some(new)) => tails
+                .get(&old.page)
+                .filter(|copy| copy.parent.same_allocation(old) && copy.child == new.page)
+                .map_or(0, |copy| old.rows.min(copy.parent.rows).min(new.rows)),
+            _ => 0,
         };
-        let copied = pack(block, cache, source, component)?;
-        let end = copied.max(prior);
-        block[copied..end].fill(0);
-        self.kv_bytes += copied;
-        self.cleared_bytes += end - copied;
-        Ok(end)
+        // Padding is zero after a successful bind. With no residency map
+        // (first binding or partial failure) refresh even the padding.
+        let prior = previous.map_or(page_size, |slot| slot.map_or(0, |s| s.rows));
+        let end = prior.max(source.map_or(0, |s| s.rows));
+        (keep < end).then_some(Self { source, keep, end })
+    }
+
+    // The same row interval applies to every layer and both components.
+    // Only this byte range is initialized when block is reusable scratch.
+    fn apply(
+        &self,
+        block: &mut [u8],
+        cache: &PagedKvCache,
+        component: usize,
+        writes: &mut ReplicaWrites,
+    ) -> Result<std::ops::Range<usize>> {
+        let stride = block.len() / cache.page_table.page_size;
+        let span = self.keep * stride..self.end * stride;
+        let dst = &mut block[span.clone()];
+        let copied = pack(dst, cache, self.source, self.keep, component)?;
+        dst[copied..].fill(0);
+        writes.kv_bytes += copied;
+        writes.cleared_bytes += dst.len() - copied;
+        Ok(span)
     }
 }
 
@@ -394,13 +420,14 @@ fn pack(
     block: &mut [u8],
     cache: &PagedKvCache,
     source: Option<Source>,
+    first: usize,
     component: usize,
 ) -> Result<usize> {
     let Some(source) = source else { return Ok(0) };
     let geom = cache.page_table.layer_configs[component / 2];
     let page = &cache.page_table.pages[&source.page];
     let mut offset = 0;
-    for row in 0..source.rows {
+    for row in first..source.rows {
         for head in 0..geom.num_kv_heads {
             let values = page
                 .head_token_f32(cache.page_table.page_size, component, head, row)
@@ -426,29 +453,83 @@ enum Indices {
     Table,
 }
 
+// One append can detach only its parent's partial last page. A private
+// proposal may previously have exposed more rows than were committed.
+// Keep the proof local to this bind and cap it at the ticket's live cut.
+struct TailCopy {
+    parent: Source,
+    child: PageId,
+}
+
+impl TailCopy {
+    fn visible(cache: &PagedKvCache, input: &ReplicaInput<'_>, blocks: &[i32]) -> Option<Self> {
+        let base = input.append_base?;
+        let table = &cache.page_table;
+        let size = table.page_size;
+        let rows = base.rows() % size;
+        let start = base.rows() - rows;
+        if rows == 0 || !(input.start..input.end).contains(&start) {
+            return None;
+        }
+        // build_ranges proved a contiguous, page-aligned projection.
+        let page = *table.get_sequence(base.sequence)?.get(start / size)?;
+        let generation = table.pages.get(&page)?.allocation_generation()?;
+        let child = blocks[(start - input.start) / size] as PageId;
+        Some(Self {
+            parent: Source {
+                page,
+                generation: Some(generation),
+                rows,
+            },
+            child,
+        })
+    }
+}
+
 struct Placement {
     slots: Vec<Option<Source>>,
     table: Vec<i32>,
     local: HashMap<PageId, usize>,
+    tails: HashMap<PageId, TailCopy>,
 }
 
 impl Placement {
+    fn updates<'a>(
+        &'a self,
+        old: Option<&'a [Option<Source>]>,
+        size: usize,
+    ) -> impl Iterator<Item = (usize, PageUpdate)> + 'a {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(move |(slot, &source)| {
+                PageUpdate::plan(old.map(|slots| slots[slot]), source, size, &self.tails)
+                    .map(|update| (slot, update))
+            })
+    }
+
     fn build(
         cache: &PagedKvCache,
         plan: &PagedIndexPlan,
+        inputs: &[ReplicaInput<'_>],
         layout: ReplicaLayout,
         old: Option<&[Option<Source>]>,
     ) -> Result<Self> {
         let size = plan.block_size();
         let mut required = HashMap::<PageId, Source>::new();
         let mut order = Vec::new();
+        let mut tails = HashMap::new();
         for (row, &length) in plan.context_lens().iter().enumerate() {
             // Padding may equal a real page number. Walk only the visible prefix.
             let length = length as usize;
-            for (block, &id) in plan.block_table_row(row)[..length.div_ceil(size)]
-                .iter()
-                .enumerate()
+            let blocks = &plan.block_table_row(row)[..length.div_ceil(size)];
+            if old.is_some()
+                && let Some(copy) = TailCopy::visible(cache, &inputs[row], blocks)
             {
+                // Only one sibling can inherit the resident slot.
+                tails.entry(copy.parent.page).or_insert(copy);
+            }
+            for (block, &id) in blocks.iter().enumerate() {
                 let page = id as PageId;
                 let rows = size.min(length - block * size);
                 let physical = cache.page_table.pages.get(&page).with_context(|| {
@@ -481,9 +562,19 @@ impl Placement {
         // Reserve all hits before assigning misses. A new first request must
         // not evict a shared page required by a later member.
         for (i, previous) in old.into_iter().flatten().enumerate() {
-            if let Some(old) = previous
-                && let Some(&next) = required.get(&old.page)
-            {
+            let Some(old) = previous else { continue };
+            let hit = required
+                .get(&old.page)
+                .filter(|next| old.same_allocation(**next));
+            // The detached child is freshly allocated. A recycled numeric
+            // ID in another slot cannot claim it ahead of its parent.
+            let inherited = || {
+                tails
+                    .get(&old.page)
+                    .filter(|copy| copy.parent.same_allocation(*old))
+                    .and_then(|copy| required.get(&copy.child))
+            };
+            if let Some(&next) = hit.or_else(inherited) {
                 slots[i] = Some(next);
                 local.insert(next.page, i);
             }
@@ -513,6 +604,7 @@ impl Placement {
             slots,
             table,
             local,
+            tails,
         })
     }
 }

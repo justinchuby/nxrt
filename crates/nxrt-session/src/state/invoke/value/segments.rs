@@ -29,6 +29,61 @@ pub(super) struct Segments {
 }
 
 impl Segments {
+    // Only a link to this exact parent proves a recoverable boundary.
+    // Siblings may have the same shape and owner but different contents.
+    pub(super) fn parent_rows(&self, previous: &StateValue) -> Option<usize> {
+        match (&self.tail.previous, previous.0.as_ref()) {
+            (None, Snapshot::Bundle(_, fields)) if Arc::ptr_eq(&self.base.0, &previous.0) => {
+                Some(fields[0].shape[self.axis])
+            }
+            (Some(tail), Snapshot::Segments(parent))
+                if self.axis == parent.axis
+                    && Arc::ptr_eq(&self.base.0, &parent.base.0)
+                    && Arc::ptr_eq(tail, &parent.tail) =>
+            {
+                Some(parent.shape[self.axis])
+            }
+            _ => None,
+        }
+    }
+
+    // Walk only the discarded suffix. A trajectory selects complete steps,
+    // so a cut inside a chunk would be a broken recovery plan.
+    pub(super) fn fork_prefix(&self, rows: usize) -> Result<StateValue> {
+        let total = self.shape[self.axis];
+        let unavailable = || {
+            rejected(format!(
+                "cannot recover {rows} of {total} rows on axis {} at a segment boundary, retain the original version",
+                self.axis
+            ))
+        };
+        if rows >= total {
+            return Err(unavailable());
+        }
+        if rows == self.base.field_rows(self.axis)? {
+            return Ok(self.base.clone());
+        }
+        let mut tail = &self.tail;
+        let mut length = total;
+        while length > rows {
+            length -= tail.step.shape[self.axis];
+            tail = tail.previous.as_ref().ok_or_else(unavailable)?;
+        }
+        if length != rows {
+            return Err(unavailable());
+        }
+        let mut shape = self.shape.clone();
+        shape[self.axis] = rows;
+        let prefix = Self {
+            base: self.base.clone(),
+            bytes: self.bytes / total * rows,
+            shape,
+            axis: self.axis,
+            tail: tail.clone(),
+        };
+        Ok(StateValue(Arc::new(Snapshot::Segments(Box::new(prefix)))))
+    }
+
     // Concat interleaves the segments once per outer lane. Walk newest
     // first, writing backwards within each lane, without a staging Vec.
     pub(super) fn materialize(&self, allocator: Option<&HostTensorAllocator>) -> Result<Tensor> {

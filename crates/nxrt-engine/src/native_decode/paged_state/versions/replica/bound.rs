@@ -3,7 +3,6 @@
 use super::dispatch::{POOL_PORTS, ReaderPorts, Refresh, Staged};
 use super::{
     PagedKvStore, Placement, ReplicaInput, ReplicaLayout, ReplicaWrites, Source, index_plan,
-    unchanged,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -109,26 +108,24 @@ impl BoundPools {
         let loan = store.read()?;
         let cache = loan.cache();
         let plan = index_plan(store, cache, layout, inputs, super::Indices::Table)?;
-        let placement = Placement::build(cache, &plan, layout, self.resident.as_deref())?;
+        let placement = Placement::build(cache, &plan, inputs, layout, self.resident.as_deref())?;
         // A ranged write may fail after changing memory. Trust no cached bytes
         // again until a complete refresh (including all padding) succeeds.
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
-        for (slot, &source) in placement.slots.iter().enumerate() {
-            let previous = old.as_ref().map(|s| s[slot]);
-            if unchanged(previous, source) {
-                continue;
-            }
+        for (slot, update) in placement.updates(old.as_deref(), plan.block_size()) {
             for (i, port) in self.ports[1..POOL_PORTS].iter_mut().enumerate() {
                 let stride = port.allocation_bytes() / layout.blocks;
                 let scratch = &mut self.page.unique_host_bytes_mut()?[..stride];
-                let upload = writes.refresh(scratch, cache, previous, source, i)?;
-                if upload > 0 {
-                    port.write_bytes(slot*stride,&scratch[..upload])
-                        .with_context(||format!("upload paged KV component {i} at slot {slot}, retry the entire batch"))?;
-                }
+                let span = update.apply(scratch, cache, i, &mut writes)?;
+                port.write_bytes(slot * stride + span.start, &scratch[span])
+                    .with_context(|| {
+                        format!(
+                            "upload paged KV component {i} at slot {slot}, retry the entire batch"
+                        )
+                    })?;
             }
-            writes.pages += usize::from(source.is_some());
+            writes.pages += usize::from(update.source.is_some());
         }
         drop(loan);
         let bytes = self.table.unique_host_bytes_mut()?;

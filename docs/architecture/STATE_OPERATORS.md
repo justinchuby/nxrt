@@ -953,8 +953,11 @@ One invocation can advance multiple slots, each with its own history length.
 
 | Live evidence | How the runtime recovers the displaced slot |
 |---|---|
+| Identical immutable snapshot before and after the call | Record the invocation and its outputs without a slot change. |
+| Displaced version is the reservation's base for that slot | Reuse the base pin, even if other slots advanced earlier. |
 | Direct row append and a store that guarantees exact prefix forks | Record the previous row count. Fork the selected prefix once from the nearest retained descendant. |
-| Tensor import, dense value or store without that guarantee | Keep the original immutable version. A later import ends any preceding chain of exact appends. |
+| Host field append links to the exact dense base or previous segment | Record the previous extent on the append axis. Follow links back to that boundary and share the retained chunks. |
+| Other replacement, including tensor import or a store without exact forks | Keep the original immutable version. A later import ends any preceding chain of exact appends. |
 | No later writer for the slot | Use the current pinned value. |
 
 For example, suppose a direct append takes A from 3 to 4 rows. A tensor
@@ -978,6 +981,9 @@ The [mixed recovery tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 compare every choice against serial execution on native pages and tensor
 lowering. The [prefix tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery/prefix.rs)
 resume at and between page boundaries and check the next write. The
+[segment tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/segments.rs)
+resume through a sibling session, check empty steps and bound allocations
+when recovering a prefix across a tensor projection. The
 [eviction test](../../crates/nxrt-engine/src/native_decode/paged_state/versions/invoke.rs)
 removes a required page in the second slot after planning and checks that
 both private histories are released.
@@ -4590,10 +4596,15 @@ another member sees a longer span of the same block. The table contains
 replica-local indices. Never write to the slots or interpret table padding
 as a live block. The source page size must be a power of two of at least 16.
 
-The store checks identity, allocation generation and visible row count
-before skipping a copy. Host and shared tensors start fully zeroed. When
-a slot changes, write its live rows and clear only previously live rows
-past the new end. A lost residency map requires a full refresh. Updating
+Host and shared tensors start fully zeroed. Each replica slot tracks a
+page ID, allocation generation and visible row count. Writers detach
+before changing a frozen page. With the same ID and a matching known
+generation, keep the overlap and write only newly visible rows or clear
+the newly hidden suffix. Use the longest visible prefix across readers
+of that page. A different allocation needs a full rewrite of live rows
+unless a [direct append](#independent-paged-chunks) proves inheritance.
+An unknown previous generation prevents reuse. Clear any stale tail.
+A lost residency map requires a full refresh including padding. Updating
 the replica never publishes model state. The view borrows the replica
 exclusively until its last use. The source may retire after binding because
 the projection owns its backing. No raw buffer may escape for asynchronous
@@ -5093,9 +5104,10 @@ private forks → one placement for the batch
                          return pending steps
 ```
 
-A matching allocation generation and live row count allow reuse. On first
-use, initialize every slot and the full block table. Later, clear only the
-stale suffix when replacing a longer page. Losing a page or table write
+A first bind initializes every slot and the full block table. Later binds
+upload the changed range of each page at the corresponding K or V byte
+offset. See the [window example](../validation/state-kv/README.md#persistent-reader-bindings).
+Losing a page or table write
 invalidates the whole projection. Retrying then refreshes all slots even
 if an address or page number was recycled.
 
@@ -5111,6 +5123,25 @@ read. When the provider accepts a shared pool directly, consider
 counters. See the [binding checks](../validation/state-kv/README.md#persistent-reader-bindings).
 
 ### Independent paged chunks
+
+An append to a partial page creates a private copy. The reader can keep
+the parent's rows in place even though the child has a new page ID.
+The pending chunk lends its pinned parent to placement for this call.
+The old replica slot must match the parent's page ID and known allocation
+generation. Reuse at most the minimum of the resident extent, the committed
+parent extent and the requested child extent on that page.
+
+```text
+last proposal in replica     [ a b X ]     X was rejected
+ticket's committed parent    [ a b   ]
+next private append          [ a b c d ]
+binding writes                   [ c d ]
+```
+
+One child can inherit the slot. Other siblings receive separate storage.
+Ordinary reads and arbitrary replacements supply no append proof.
+The replica retains no parent pin after dispatch. The source store still
+performs its own copy on write. See the [ragged test](../validation/state-kv/README.md#ragged-prefix-decisions).
 
 The scheduler may reorder requests and choose different proposal counts.
 A batch position is temporary. The expected version identifies the lineage
