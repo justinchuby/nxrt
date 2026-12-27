@@ -148,7 +148,7 @@ impl Group {
     }
 }
 
-fn fp32<'a>(name: &str, tensor: &'a Tensor) -> Result<&'a [f32]> {
+pub(super) fn fp32<'a>(name: &str, tensor: &'a Tensor) -> Result<&'a [f32]> {
     tensor.try_as_slice_f32().ok_or_else(|| {
         rejected(format!(
             "KV row {name:?} requires aligned Host FP32 storage"

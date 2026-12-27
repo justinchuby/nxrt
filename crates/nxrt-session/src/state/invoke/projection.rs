@@ -82,7 +82,7 @@ impl Projection {
                 feeds.insert(id, projection_names(&graph, fields));
             }
         }
-        let kv_plan = projected.plan.into_kv_guards();
+        let kv_plan = projected.plan.kv_guards();
         let session = crate::state::prepare_tensor(
             InferenceSession::builder().execution_providers(providers),
             graph,

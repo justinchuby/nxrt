@@ -31,6 +31,8 @@ pub use slots::{
     BoundInvocation, PendingInvocation, PendingKvChunk, SlotBinding, SlotRecovery, SlotResults,
     SlotTrajectory, StateSlots,
 };
+mod replacement;
+pub use replacement::RowReplacement;
 mod value;
 pub use value::{ExactKvPrefixes, KvOwner, KvRowStore, RowAppend, RowRead, StateValue, StoredKv};
 
@@ -92,6 +94,10 @@ impl InvocationOutputs {
 }
 
 enum Execution {
+    Replacements {
+        plan: Arc<KvPlan>,
+        writes: Vec<state::KvReplacement>,
+    },
     Rows {
         rows: Box<Rows>,
         wider: Option<Wider>,
@@ -123,6 +129,7 @@ impl KvOwner {
 impl InvocationSession {
     fn kv_plan(&self) -> Option<&KvPlan> {
         match &self.execution {
+            Execution::Replacements { plan, .. } => Some(plan),
             Execution::Rows { rows, .. } => Some(&rows.plan),
             Execution::Tensor(p) => p.kv_plan.as_deref(),
         }
@@ -133,11 +140,11 @@ impl InvocationSession {
     pub fn outputs(&self) -> &[InvocationPort] {
         &self.outputs
     }
-    /// A direct synchronous row claim, or None for the tensor projection.
+    /// A direct synchronous EP row claim. Pure store writes need no EP.
     pub fn row_provider(&self) -> Option<&str> {
         match &self.execution {
             Execution::Rows { rows, .. } => Some(rows.provider()),
-            Execution::Tensor(_) => None,
+            Execution::Tensor(_) | Execution::Replacements { .. } => None,
         }
     }
     /// Whether full-history tensor execution has been prepared.
@@ -145,6 +152,7 @@ impl InvocationSession {
     pub fn has_tensor_projection(&self) -> bool {
         match &self.execution {
             Execution::Rows { wider, .. } => wider.as_ref().is_some_and(Wider::ready),
+            Execution::Replacements { .. } => false,
             Execution::Tensor(_) => true,
         }
     }
@@ -318,6 +326,9 @@ impl InvocationSession {
             state::BoundKvTransitions::default()
         };
         match &mut self.execution {
+            Execution::Replacements { writes, .. } => {
+                replacement::invoke(writes, &self.outputs, &feeds, &values, &expected, selected)
+            }
             Execution::Rows { rows, wider } => {
                 if let Some(count) = rows.direct_count(uniform_rows) {
                     rows.invoke(&self.outputs, &feeds, &values, &expected, selected, count)
