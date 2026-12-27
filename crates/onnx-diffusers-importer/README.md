@@ -567,3 +567,23 @@ layers with Wan rotary phases, key-only temporal filters and post-attention
 Plücker projections. All frames must be valid. It uses precomputed Plücker
 features without the separate raw-camera ray transform branch. The two
 scans are unrolled at import time, so graph size grows with clip length.
+
+### CogVideoX and EasyAnimate predictions
+
+Import with `JointClip { model, batch, frames, text_tokens }.import(...)`.
+Use the latent frame count and the spatial dimensions from the source
+configuration. Supply `encoder_hidden_states` [batch, text tokens, text
+width], one `timestep` per clip and `sample`. Read `noise_pred` in the
+same axis order after packaging with `into_transformer()`.
+
+* `JointVideoModel::CogVideoX` uses [batch, frames, channels, height,
+  width]. Fixed sinusoidal positions require the configured maximum caption
+  length. Rotary checkpoints use the native patch grid. Temporal patch
+  strides must divide the clip length. Supply one `ofs` value per clip if
+  the checkpoint has an offset embedding. Learned positions are excluded.
+* `JointVideoModel::EasyAnimate` uses [batch, channels, frames, height,
+  width] with a single projected text encoder. The graph computes the
+  aspect-preserving rotary crop and supports a prefix of separate text
+  projections followed by shared blocks, with optional post-MLP norms.
+
+These profiles predict one denoising step from external latents and captions.

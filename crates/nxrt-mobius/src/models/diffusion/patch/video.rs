@@ -352,6 +352,17 @@ pub(super) fn project(
 ) -> Result<Value> {
     let [pt, ph, pw] = patch.map(|n| n as i64);
     let weight = read_parameter(op, projection[0], F)?;
+    // OIHW spatial kernels and flattened OI(T,H,W) projections use the
+    // same channel-major order. Reshape the weight instead of the patches.
+    let weight = match projection[0].binding().logical_shape.len() {
+        2 | 4 => op.reshape_to(&weight, &[0, -1, pt, ph, pw])?,
+        5 => weight,
+        _ => {
+            return Err(invalid(
+                "expected flattened, spatial or volumetric patch weights",
+            ));
+        }
+    };
     let bias = read_parameter(op, projection[1], F)?;
     let y = op.onnx(
         "Conv",

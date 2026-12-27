@@ -47,6 +47,7 @@ pub(super) fn residual(op: &mut OpBuilder<'_>, x: &Value, gate: &Value, y: Value
     op.add(x, &delta)
 }
 
+pub mod joint;
 pub mod linear;
 pub mod packed;
 mod rotary;
