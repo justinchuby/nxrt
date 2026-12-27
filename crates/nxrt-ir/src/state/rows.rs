@@ -42,9 +42,20 @@ struct Reader {
     valid_lengths: Option<String>,
     score_source: Option<ValueId>,
     score: ScoreSource,
-    shared_score_rows: bool,
+    score_rows: KvScoreRows,
     log_normalizer: bool,
     options: KvAttentionOptions,
+}
+
+/// A symbolic query extent never proves that two rows can share storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvScoreRows {
+    /// The entire operand broadcasts over queries, or is absent.
+    Shared,
+    /// A coordinate or index rule varies, but its key validity row broadcasts.
+    SharedVisibility,
+    /// The complete operand may vary by query.
+    PerQuery,
 }
 
 /// Requirements of one reader, including observable reductions.
@@ -54,9 +65,8 @@ pub struct KvReaderOptions {
     /// The caller supplies this reader's key limit and alignment at dispatch.
     pub external_lengths: bool,
     pub score: Option<KvScoreKind>,
-    /// The score operand broadcasts across query positions before
-    /// applying attention windows. A symbolic query extent is not proof.
-    pub shared_score_rows: bool,
+    /// Broadcast proof before applying the reader window.
+    pub score_rows: KvScoreRows,
     /// Emit [1,Hq,U,1] logsumexp over masked scores after this context.
     pub log_normalizer: bool,
 }
@@ -320,10 +330,12 @@ impl KvRowRegion {
                     None => None,
                 },
                 score_source: mask,
-                shared_score_rows: mask.is_none_or(|id| {
-                    // Coordinate and index predicates depend on the query
-                    // even when the key validity input is shared.
-                    let visible = match plan.score_rule(id) {
+                score_rows: mask.map_or(KvScoreRows::Shared, |id| {
+                    let shared = |v| {
+                        plan.operand_axes(v)
+                            .is_some_and(|shape| shape[2].as_static() == Some(1))
+                    };
+                    let operand = match plan.score_rule(id) {
                         Some(rule)
                             if matches!(
                                 rule.term,
@@ -333,13 +345,20 @@ impl KvRowRegion {
                         {
                             rule.operand()
                         }
-                        Some(_) => return false,
+                        Some(rule) => {
+                            return if rule.visible.is_some_and(shared) {
+                                KvScoreRows::SharedVisibility
+                            } else {
+                                KvScoreRows::PerQuery
+                            };
+                        }
                         None => Some(id),
                     };
-                    visible.is_none_or(|id| {
-                        plan.operand_axes(id)
-                            .is_some_and(|shape| shape[2].as_static() == Some(1))
-                    })
+                    if operand.is_none_or(shared) {
+                        KvScoreRows::Shared
+                    } else {
+                        KvScoreRows::PerQuery
+                    }
                 }),
                 log_normalizer,
                 options,
@@ -492,7 +511,7 @@ impl KvRowRegion {
             attention: q.options,
             external_lengths: q.valid_lengths.is_some(),
             score: q.score.kind(),
-            shared_score_rows: q.shared_score_rows,
+            score_rows: q.score_rows,
             log_normalizer: q.log_normalizer,
         })
     }

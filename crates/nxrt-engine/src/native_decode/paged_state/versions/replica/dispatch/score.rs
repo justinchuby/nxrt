@@ -7,7 +7,7 @@ use nxrt_ir::{
     DataType,
     state::{
         KvAttentionOptions, KvIndexRule, KvMaskKeys, KvPositionRule, KvQueryRow, KvRowMask,
-        KvRowRegion, KvScore, KvScoreKind, KvVisibility,
+        KvRowRegion, KvScore, KvScoreKind, KvScoreRows, KvVisibility,
     },
 };
 use std::{num::NonZeroUsize, ops::Range};
@@ -24,7 +24,7 @@ pub(super) struct Policy {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ScorePort {
     Lengths,
-    Bounds(RowBounds),
+    Bounds(RowBounds, Option<usize>),
     Rows(DataType, usize),
     // The graph broadcasts one column. Live lengths and windows remain
     // Attention operands because staging has no per-key storage.
@@ -183,34 +183,38 @@ impl Policy {
                     shared_heads,
                     keys: KvMaskKeys::Singleton,
                 }) => ScorePort::Repeated(DataType::Float32, heads(shared_heads)),
-                // A single trailing query is already at the last key.
-                // Its prefix-or-causal predicate cannot remove anything.
                 Some(KvScoreKind::Indices {
-                    rule: KvIndexRule::BidirectionalPrefix { .. },
-                    masked: false,
-                    ..
+                    rule: predicate,
+                    masked,
+                    shared_heads,
                 }) => {
-                    if width == 1 {
-                        ScorePort::Lengths
-                    } else {
-                        ScorePort::Bounds(RowBounds::End)
+                    let bounds = match predicate {
+                        // A single trailing query is already at the last key.
+                        KvIndexRule::BidirectionalPrefix { .. } => {
+                            (width > 1).then_some(RowBounds::End)
+                        }
+                        KvIndexRule::SameChunk { size } => {
+                            (Some(size) != common_chunk).then_some(RowBounds::Interval)
+                        }
+                    };
+                    match bounds {
+                        None if !masked => ScorePort::Lengths,
+                        Some(kind) if !masked => ScorePort::Bounds(kind, None),
+                        // Two rows save at least one page of mask bytes,
+                        // enough to pay for both pairs of INT32 endpoints.
+                        Some(kind)
+                            if width > 1
+                                && page_size >= 2 * kind.words() * 4
+                                && rule.score_rows == KvScoreRows::SharedVisibility =>
+                        {
+                            ScorePort::Bounds(kind, Some(heads(shared_heads)))
+                        }
+                        _ => ScorePort::Rows(DataType::Bool, heads(shared_heads)),
                     }
                 }
-                Some(KvScoreKind::Indices {
-                    rule: KvIndexRule::SameChunk { size },
-                    masked: false,
-                    ..
-                }) => {
-                    if Some(size) == common_chunk {
-                        ScorePort::Lengths
-                    } else {
-                        ScorePort::Bounds(RowBounds::Interval)
-                    }
+                Some(KvScoreKind::Visibility { shared_heads, .. }) => {
+                    ScorePort::Rows(DataType::Bool, heads(shared_heads))
                 }
-                Some(
-                    KvScoreKind::Visibility { shared_heads, .. }
-                    | KvScoreKind::Indices { shared_heads, .. },
-                ) => ScorePort::Rows(DataType::Bool, heads(shared_heads)),
                 // An unbounded reader with a common end needs no sibling
                 // proof and retains its own ramp even in a tight budget.
                 Some(KvScoreKind::Linear {
@@ -248,7 +252,11 @@ impl Policy {
                     score,
                     attention,
                     align_in_graph: true,
-                    mask_rows: if rule.shared_score_rows { 1 } else { width },
+                    mask_rows: if rule.score_rows == KvScoreRows::Shared {
+                        1
+                    } else {
+                        width
+                    },
                 });
                 continue;
             }
