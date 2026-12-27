@@ -2012,7 +2012,9 @@ pub type WeightFolder<'a> = dyn FnMut(WeightFoldScope<'_>) + 'a;
 /// The core EP interface. Every backend crate implements this.
 pub trait ExecutionProvider: Send + Sync {
     /// Optional synchronous FP32 KV row compiler. Probe the declared access
-    /// and decline unsupported borrows or appends before compilation.
+    /// and every reader option before compilation. Decline external_lengths
+    /// unless the kernel clips each reader to its own valid_keys and anchors
+    /// windows there while addressing masks with the original physical strides.
     /// Tensor kernels and legacy plugin capabilities imply no such support.
     fn kv_row_compiler(
         &self,

@@ -88,7 +88,11 @@ impl AttentionWindow {
         end: usize,
         remaining: usize,
     ) -> (usize, usize) {
-        let (lo, hi) = Self::kv_range(reader.options.visibility, end, remaining);
+        let (lo, hi) = Self::kv_range(
+            reader.options.visibility,
+            reader.valid_keys.min(end),
+            remaining,
+        );
         if let nxrt_ir::state::KvScore::SameChunk { size, .. } = reader.score {
             // Integer ONNX Div truncates toward zero. A query just
             // before key zero still lies in chunk zero. Earlier

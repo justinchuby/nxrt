@@ -214,6 +214,7 @@ fn project_kv(
                 state: KvSource::Native(state),
                 query,
                 mask,
+                valid_lengths: None,
                 options,
                 scores,
                 output,

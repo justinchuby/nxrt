@@ -494,19 +494,31 @@ fn unsupported_read_width_falls_back_before_writes_then_resumes_rows() -> anyhow
     Ok(())
 }
 
-#[test]
-fn caller_supplied_prefix_is_not_a_full_physical_read() -> anyhow::Result<()> {
-    let (_, owner) = pages(8)?;
+fn with_length(owner: KvOwner, causal: bool) -> anyhow::Result<InvocationSession> {
     let (mut g, b) = reader_graph(Some(IndexedMode::Linear), owner, false)?;
     let end = g.create_named_value("valid", DataType::Int64, static_shape([1]));
     g.add_input(end);
     let new = g.value(g.outputs()[0]).producer().unwrap();
     let mut reader = g.node(new).clone();
     reader.extend_inputs([None, None, Some(end)]);
+    if causal {
+        reader
+            .attributes
+            .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
+        reader
+            .attributes
+            .insert("left_window_size".into(), nxrt_ir::Attribute::Int(2));
+    }
     g.replace_node(new, reader);
-    let mut session = open(g, b)?;
-    assert!(session.row_provider().is_none());
-    assert!(session.has_tensor_projection());
+    open(g, b)
+}
+
+#[test]
+fn caller_supplied_prefix_is_not_a_full_physical_read() -> anyhow::Result<()> {
+    let (_, owner) = pages(8)?;
+    let mut session = with_length(owner, false)?;
+    assert!(session.row_provider().is_some());
+    assert!(!session.has_tensor_projection());
     let old = session.initial("bank", data(8, 0)?)?;
     let [k, v] = data(2, 100)?;
     let q = Tensor::zeros(DataType::Float32, vec![1, 4, 1, 1])?;
@@ -527,5 +539,50 @@ fn caller_supplied_prefix_is_not_a_full_physical_read() -> anyhow::Result<()> {
     // Only the new reader excludes slot 7, even though it was just written.
     assert_eq!(outputs.tensor("new")?.to_vec_f32()[0], 0.);
     assert_eq!(outputs.tensor("old")?.to_vec_f32()[0], 7.);
+    Ok(())
+}
+
+#[test]
+fn prefix_windows_intersect_physical_holes_without_export_or_truncation() -> anyhow::Result<()> {
+    let (pool, _) = pages(8)?;
+    let counts = StoreCounts::chunks();
+    let mut paged = with_length(
+        KvOwner::with_store(8.try_into()?, counts.observe(pool.clone())),
+        true,
+    )?;
+    let mut dense = with_length(KvOwner::dense(8.try_into()?), true)?;
+    assert!(paged.row_provider().is_some());
+    assert!(dense.has_tensor_projection());
+    let old = paged.initial("bank", data(8, 0)?)?;
+    let reference = dense.initial("bank", data(8, 0)?)?;
+    let [k, v] = data(2, 100)?;
+    let keep = Tensor::from_raw(DataType::Bool, vec![8], &[1, 0, 1, 1, 0, 1, 1, 1])?;
+    let start = Tensor::from_i64(&[1], &[6])?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 4, 3, 1])?;
+    for n in [0, 1, 3, 7, 8, 4] {
+        let valid = Tensor::from_i64(&[1], &[n])?;
+        let feeds = [
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("slots", &start),
+            ("keep", &keep),
+            ("valid", &valid),
+        ];
+        let actual = paged.invoke(&feeds, &[("bank", &old)])?;
+        let expected = dense.invoke(&feeds, &[("bank", &reference)])?;
+        for name in ["new", "old"] {
+            assert_eq!(
+                actual.tensor(name)?.to_vec_f32(),
+                expected.tensor(name)?.to_vec_f32(),
+                "{name} length {n}"
+            );
+        }
+        assert_eq!(actual.state("next")?.history()?, old.history()?);
+        assert!(!paged.has_tensor_projection());
+    }
+    assert_eq!(counts.reads(), 12);
+    assert_eq!(counts.calls(), (1, 0, 0));
+    assert_eq!(pool.live_page_counts()?, (4, 0));
     Ok(())
 }
