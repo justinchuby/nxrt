@@ -86,15 +86,10 @@ fn values(tensor: &Tensor) -> Vec<f32> {
         dtype => panic!("unsupported output dtype: {dtype:?}"),
     }
 }
-fn near(actual: &[f32], expected: &[f32], name: &str) {
-    assert_eq!(actual.len(), expected.len(), "{name}");
-    for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
-        assert!(
-            a.is_finite() && (a - e).abs() <= 0.0001 * (1.0 + e.abs()),
-            "{name}[{i}]: actual={a}, scalar={e}"
-        );
-    }
-}
+#[path = "support/gguf_cache_oracle.rs"]
+mod gguf_cache_oracle;
+use gguf_cache_oracle::near;
+
 fn assert_fixture(fixture: Fixture, factors: bool, cache_dtype: DataType) {
     let (gguf, model) = fixture.model(factors);
     let root = tempfile::tempdir().unwrap();
@@ -156,7 +151,7 @@ fn assert_fixture(fixture: Fixture, factors: bool, cache_dtype: DataType) {
             },
             "{name} must preserve its declared storage type"
         );
-        near(&self::values(&full[name]), values, name);
+        gguf_cache_oracle::compare(&self::values(&full[name]), values, name, full[name].dtype);
     }
     let prefix = execute(
         &mut session,
