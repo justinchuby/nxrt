@@ -1608,6 +1608,15 @@ Reusing the same application slot for another handle creates a fresh
 identity. A write ticket reserves one attempt. Its cancellation observer
 can only abort that attempt, and returns its original result if publication
 won the race. An aborted write releases its reservation immediately.
+
+**Cancellation revokes the right to publish. Execution may finish.**
+An admitted forward can finish in private, including a fused or captured
+graph. The runtime checks cancellation at invocation boundaries and
+arbitrates cancellation against publication atomically. For example,
+a paged chunk checks between tokens, even during sparse replay. It needs
+no layer boundaries or provider interrupts. A provider can stop early
+when safe. Releasing a reservation never makes in-flight storage reusable.
+
 An exact replica install checks the logical version and the precise
 source backing again after comparison. Existing pins keep their original
 allocation. Restore and reset advance the epoch even for identical data.
