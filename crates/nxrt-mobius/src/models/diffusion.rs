@@ -258,6 +258,7 @@ mod tests {
     }
 }
 
+pub mod flow;
 pub mod policy;
 #[cfg(test)]
 mod spatial_tests;
