@@ -127,7 +127,7 @@ fn writes_positions(graph: &Graph, scatter: &Node, positions: ValueId) -> Result
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Prefix {
     Lengths(ValueId),
     Mask(ValueId),
@@ -258,8 +258,15 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
             && !captured.contains(&id)
             && graph.num_uses(id) == readers
     };
+    enum Scores {
+        Operand,
+        Implicit,
+        Comparison,
+    }
     let mut verified = Vec::new();
+    let mut controls = std::collections::BTreeMap::new();
     let mut shared = None;
+    let mut length = None;
     for id in attention {
         let node = graph.node(id);
         let prefix = match (node.inputs(), node.attr("is_causal")) {
@@ -299,13 +306,21 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
                 "logical prefix requires one standard Attention context at {id:?}. Keep full reads for additional outputs"
             ));
         }
+        // The identity that matters is the write sequence. Different
+        // layers can build their own comparisons or compute its length.
+        let readers = controls.entry(prefix).or_insert(0);
+        *readers += 1;
         let positions = match shared {
-            Some((previous, positions)) if previous == prefix => positions,
-            Some(_) => return Err("fixed Attention layers disagree on their causal prefix. Use one shared control for fixed prefix reads".into()),
-            None => {
-                let positions = prefix.positions(graph, capacity)?;
-                shared = Some((prefix, positions));
-                positions
+            Some(previous) if *readers > 1 => previous,
+            _ => {
+                let source = prefix.positions(graph, capacity)?;
+                let previous = *shared.get_or_insert(source);
+                if previous != source {
+                    return Err(format!(
+                        "fixed Attention {id:?} derives its prefix from {source:?}, expected {previous:?}. Use the same position tensor for all fixed reads and writes"
+                    ));
+                }
+                source
             }
         };
         let verify_read = |slot| {
@@ -336,10 +351,17 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
             }
             Ok((cast.map(Node::id), present, output))
         };
-        let implicit = matches!(prefix, Prefix::Mask(_)) && can_use_lengths(graph, node, positions);
-        verified.push((id, verify_read(1)?, verify_read(2)?, implicit));
+        let scores = match prefix {
+            Prefix::Lengths(end) => {
+                length.get_or_insert(end);
+                Scores::Operand
+            }
+            Prefix::Mask(_) if can_use_lengths(graph, node, positions) => Scores::Implicit,
+            Prefix::Mask(_) => Scores::Comparison,
+        };
+        verified.push((id, verify_read(1)?, verify_read(2)?, scores));
     }
-    let (prefix, positions) = shared.ok_or("logical prefix has no shared control")?;
+    let positions = shared.ok_or("logical prefix has no shared control")?;
     if graph.value(positions).tensor_dtype() != Some(DataType::Int64)
         || !matches!(
             graph.value(positions).tensor_shape().map(Vec::as_slice),
@@ -348,28 +370,19 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
     {
         return Err("logical prefix requires INT64 positions shaped [1, tokens]".into());
     }
-    // A private comparison can shrink at its source. Observable values
-    // retain their original shape even if every Attention drops the mask.
-    let private = match prefix {
-        Prefix::Mask(mask) if private_to(mask, verified.len()) => {
-            let comparison = graph.value(mask).producer().expect("verified causal mask");
-            // Only the proved Range and Unsqueeze can become dead here.
-            let producers = graph
-                .node(comparison)
-                .input_values()
-                .filter(|&id| private_to(id, 1))
-                .filter_map(|id| graph.value(id).producer())
-                .collect::<Vec<_>>();
-            Some((mask, comparison, producers))
-        }
-        _ => None,
-    };
+    // All comparisons have the same slots and positions. Share one
+    // bounded comparison among readers that cannot use implicit causality.
+    // Never change the shape of a captured or otherwise observable mask.
+    let private: Vec<_> = controls
+        .into_iter()
+        .filter_map(|(control, readers)| match control {
+            Prefix::Mask(mask) if private_to(mask, readers) => Some(mask),
+            _ => None,
+        })
+        .collect();
     let zero = i64_vector(graph, &[0]);
     let kv_axis = i64_vector(graph, &[2]);
-    let end = match prefix {
-        Prefix::Lengths(end) => end,
-        Prefix::Mask(_) => mask_end(graph, positions, zero),
-    };
+    let end = length.unwrap_or_else(|| mask_end(graph, positions, zero));
     let active = Dim::Symbolic(graph.create_symbol(None));
     // Multiple readers of one version share the same projections, even
     // when their windows and score operands differ.
@@ -385,16 +398,17 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
         })
     };
     let mut score_axis = None;
-    let mut explicit = false;
-    for (id, key, value, implicit) in verified {
+    for (id, key, value, scores) in verified {
         let mut node = graph.node(id).clone();
-        if implicit {
+        if matches!(scores, Scores::Implicit) {
             node.attributes
                 .insert("is_causal".into(), Attribute::Int(1));
             node.set_input(3, None);
             node.extend_inputs([None, None, Some(end)]);
-        } else if private.is_some() {
-            explicit = true;
+        } else if matches!(scores, Scores::Comparison)
+            && let Some(&mask) = private.first()
+        {
+            node.set_input(3, Some(mask));
         } else if let Some(operand) = node.inputs()[3]
             && let Some(key_axis) = graph.value(operand).shape().len().checked_sub(1)
         {
@@ -417,8 +431,9 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
         }
         graph.replace_node(id, node);
     }
-    if let Some((mask, comparison, producers)) = private {
-        if explicit {
+    for mask in private {
+        let comparison = graph.value(mask).producer().expect("verified causal mask");
+        if graph.has_uses(mask) {
             // Older schemas and unaligned queries still need explicit
             // scores. Limit the slot vector before comparing it to rows.
             let slots = graph.node(comparison).inputs()[0].expect("verified slots");
@@ -431,8 +446,20 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
                 .value_mut(mask)
                 .set_tensor_facts(DataType::Bool, shape);
         } else {
+            // Several comparisons may share a Range or Unsqueeze. Only
+            // retire the producer when its last consumer has gone away.
+            let sources = graph.node(comparison).inputs().to_vec();
             graph.remove_node(comparison);
-            graph.remove_nodes(&producers);
+            for source in sources.into_iter().flatten() {
+                let value = graph.value(source);
+                if !graph.has_uses(source)
+                    && !value.is_graph_output()
+                    && !captured.contains(&source)
+                    && let Some(producer) = value.producer()
+                {
+                    graph.remove_node(producer);
+                }
+            }
         }
     }
     Ok(())

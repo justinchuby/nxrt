@@ -3,8 +3,23 @@ use super::*;
 use nxrt_ir::state::lower_fixed_attention_prefix;
 
 fn causal(tap: bool, independent: bool) -> Result<Graph> {
+    with_peer(tap, independent, Peer::Shared, 8)
+}
+
+enum Peer {
+    Shared,
+    Separate,
+    OtherPositions,
+    Length,
+}
+
+fn with_peer(tap: bool, independent: bool, peer: Peer, capacity: usize) -> Result<Graph> {
     let mut g = builder();
-    let cache = g.indexed_kv_input("kv", 0, spec(), StateAliasing::Forbidden)?;
+    let bank = KvSpec {
+        capacity: nz(capacity),
+        ..spec()
+    };
+    let cache = g.indexed_kv_input("kv", 0, bank, StateAliasing::Forbidden)?;
     let t = g.symbol("tokens")?;
     let u = if independent {
         g.symbol("other_queries")?
@@ -17,6 +32,9 @@ fn causal(tap: bool, independent: bool) -> Result<Graph> {
     let k = g.input("k", DataType::Float32, rows(t))?;
     let v = g.input("v", DataType::Float32, rows(t))?;
     let pos = g.input("pos", DataType::Int64, vec![1.into(), t])?;
+    let alternate = matches!(peer, Peer::OtherPositions)
+        .then(|| g.input("alternate", DataType::Int64, vec![1.into(), t]))
+        .transpose()?;
     let mut op = g.ops();
     let start = op.onnx(
         "Gather",
@@ -24,19 +42,64 @@ fn causal(tap: bool, independent: bool) -> Result<Graph> {
         &[("axis", Attribute::Int(1))],
     )?;
     let next = op.kv_indexed_update(&cache, &k, &v, &start)?;
-    let slots = op.onnx("Range", &[Input::I64(0), Input::I64(8), Input::I64(1)], &[])?;
+    let slots = op.onnx(
+        "Range",
+        &[Input::I64(0), Input::I64(capacity as i64), Input::I64(1)],
+        &[],
+    )?;
     let positions = op.onnx("Unsqueeze", &[(&pos).into(), Input::Ints(&[1, 3])], &[])?;
     let mask = op.onnx("LessOrEqual", &[(&slots).into(), (&positions).into()], &[])?;
     let [keys, values] = next.operands();
-    let mut read = |query: &Value, scale| {
-        op.onnx(
-            "Attention",
-            &[query.into(), keys.into(), values.into(), (&mask).into()],
-            &[("scale", Attribute::Float(scale))],
-        )
+    let a = op.onnx(
+        "Attention",
+        &[(&q).into(), keys.into(), values.into(), (&mask).into()],
+        &[("scale", Attribute::Float(0.5))],
+    )?;
+    let b = match peer {
+        Peer::Length => {
+            let count = op.onnx(
+                "Shape",
+                &[(&pos).into()],
+                &[("start", Attribute::Int(1)), ("end", Attribute::Int(2))],
+            )?;
+            let end = op.add(&start, &count)?;
+            op.onnx(
+                "Attention",
+                &[
+                    (&other).into(),
+                    keys.into(),
+                    values.into(),
+                    Input::Missing,
+                    Input::Missing,
+                    Input::Missing,
+                    (&end).into(),
+                ],
+                &[("is_causal", Attribute::Int(1))],
+            )?
+        }
+        Peer::Shared | Peer::Separate | Peer::OtherPositions => {
+            let second = if matches!(peer, Peer::Shared) {
+                mask.clone()
+            } else {
+                let rows = if let Some(alt) = alternate {
+                    op.onnx("Unsqueeze", &[(&alt).into(), Input::Ints(&[1, 3])], &[])?
+                } else {
+                    positions
+                };
+                op.onnx("LessOrEqual", &[(&slots).into(), (&rows).into()], &[])?
+            };
+            op.onnx(
+                "Attention",
+                &[
+                    (&other).into(),
+                    keys.into(),
+                    values.into(),
+                    (&second).into(),
+                ],
+                &[("scale", Attribute::Float(1.))],
+            )?
+        }
     };
-    let a = read(&q, 0.5)?;
-    let b = read(&other, 1.)?;
     g.output("first", &a)?;
     g.output("second", &b)?;
     g.kv_output(&cache, &next)?;
@@ -47,15 +110,17 @@ fn causal(tap: bool, independent: bool) -> Result<Graph> {
 }
 
 fn run(graph: Graph, positions: &[i64], other: usize) -> Vec<Tensor> {
-    let bank = [1, 1, 8, 1];
+    let capacity = graph.value(graph.outputs()[2]).shape()[2]
+        .as_static()
+        .unwrap();
+    let bank = [1, 1, capacity, 1];
+    let mut values = vec![99.; capacity];
+    values[0] = 2.;
     let rows = [1, 1, positions.len(), 1];
     session(graph)
         .run(&[
-            ("past_state.0.key", &float(&bank, &[0.; 8])),
-            (
-                "past_state.0.value",
-                &float(&bank, &[2., 99., 99., 99., 99., 99., 99., 99.]),
-            ),
+            ("past_state.0.key", &float(&bank, &vec![0.; capacity])),
+            ("past_state.0.value", &float(&bank, &values)),
             ("q", &float(&rows, &vec![0.; positions.len()])),
             ("other", &float(&[1, 1, other, 1], &vec![0.; other])),
             ("k", &float(&rows, &vec![1.; positions.len()])),
@@ -218,5 +283,85 @@ fn nested_consumer_retains_the_full_comparison() -> Result<()> {
         g.node(g.value(mask).producer().unwrap()).op_type,
         "LessOrEqual"
     );
+    Ok(())
+}
+
+#[test]
+fn per_layer_comparisons_and_lengths_reuse_one_proven_frontier() -> Result<()> {
+    const CAPACITY: usize = 32_768;
+    for peer in [Peer::Separate, Peer::Length] {
+        let full = with_peer(false, false, peer, CAPACITY)?;
+        let mut bounded = full.clone();
+        let second = bounded.value(bounded.outputs()[1]).producer().unwrap();
+        let existing = bounded.node(second).inputs().get(6).copied().flatten();
+        lower_fixed_attention_prefix(&mut bounded, CAPACITY).unwrap();
+        let end = bounded.node(second).inputs()[6].unwrap();
+        if let Some(existing) = existing {
+            assert_eq!(end, existing);
+        }
+        for node in bounded.nodes().values() {
+            match node.op_type.as_str() {
+                "Attention" => {
+                    assert_eq!(node.inputs()[3], None);
+                    assert_eq!(node.inputs()[6], Some(end));
+                }
+                "Slice" => assert_eq!(node.inputs()[2], Some(end)),
+                "LessOrEqual" | "Range" | "Unsqueeze" => panic!("unneeded mask producer: {node:?}"),
+                "ReduceMax" => assert!(existing.is_none()),
+                _ => {}
+            }
+        }
+        compare(full.clone(), bounded.clone(), &[1, 2], 2);
+        let last = CAPACITY as i64 - 1;
+        compare(full, bounded, &[last - 1, last], 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_readers_share_only_private_bounded_comparisons() -> Result<()> {
+    for tap in [false, true] {
+        let mut full = with_peer(tap, false, Peer::Separate, 8)?;
+        let readers = [0, 1].map(|i| full.value(full.outputs()[i]).producer().unwrap());
+        for reader in readers {
+            full.node_mut(reader)
+                .attributes_mut()
+                .insert("left_window_size".into(), Attribute::Int(1));
+        }
+        let mut bounded = full.clone();
+        lower_fixed_attention_prefix(&mut bounded, 8).unwrap();
+        let [a, b] = readers.map(|id| bounded.node(id).inputs()[3].unwrap());
+        assert_eq!(a, b);
+        assert!(matches!(bounded.value(a).shape()[3], Dim::Symbolic(_)));
+        assert_eq!(
+            bounded
+                .nodes()
+                .values()
+                .filter(|n| n.op_type == "LessOrEqual")
+                .count(),
+            1 + usize::from(tap)
+        );
+        if tap {
+            assert_eq!(
+                bounded.value(bounded.outputs()[4]).shape()[3],
+                Dim::Static(8)
+            );
+        }
+        compare(full, bounded, &[1, 2], 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn equal_shapes_do_not_prove_a_shared_position_source() -> Result<()> {
+    let mut graph = with_peer(false, false, Peer::OtherPositions, 8)?;
+    let first = graph.value(graph.outputs()[0]).producer().unwrap();
+    let mask = graph.node(first).inputs()[3].unwrap();
+    let count = graph.num_nodes();
+    let error = lower_fixed_attention_prefix(&mut graph, 8).unwrap_err();
+    assert!(error.contains("same position tensor"), "{error}");
+    assert_eq!(graph.num_nodes(), count);
+    assert_eq!(graph.node(first).inputs()[3], Some(mask));
+    graph.validate().unwrap();
     Ok(())
 }

@@ -2940,7 +2940,12 @@ Readers of the same value share its slice. A key mask stays [1,1,1,L] for
 written length L even when several queries read the bank.
 
 The same opt-in pass accepts a canonical slot comparison in place of
-lengths. Supply consecutive, increasing in-bank positions in query order.
+lengths. Different readers can compute separate comparisons or mix them
+with lengths. Verify each control against the same position value used by
+the writes. Equal shapes alone cannot establish that two timelines agree.
+Reuse an existing proven length for the shared slices when available.
+
+Supply consecutive, increasing in-bank positions in query order.
 For U writes and exclusive end L, position i equals L − U + i. With
 one position per query and no pre-existing window, Attention from opset
 24 onward can express this comparison with `is_causal` and the shared
@@ -2948,8 +2953,8 @@ length L. No [U,C] comparison or [U,L] mask slice is needed.
 
 A single position broadcast to several queries has different semantics.
 Such readers, older schemas and independently anchored windows keep
-explicit visibility. For a private comparison, slice the slot vector
-before the comparison so only [U,L] is computed. Preserve the original
+explicit visibility. If a private comparison is available, slice its slot
+vector first and share one [U,L] result across those readers. Preserve the original
 capacity when another consumer, graph output or nested graph observes
 the comparison. Check all readers before modifying the graph.
 
