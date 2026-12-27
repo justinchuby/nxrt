@@ -256,5 +256,6 @@ mod tests {
     }
 }
 
+pub mod policy;
 #[cfg(test)]
 mod residual_tests;
