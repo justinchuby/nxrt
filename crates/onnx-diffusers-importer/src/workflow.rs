@@ -22,6 +22,8 @@ use std::sync::Arc;
 pub enum NoiseInput {
     /// Explicit FP32 NCHW latents before scheduler scaling.
     Supplied,
+    /// One video clip. Batch is the frame count. Interpolate independent noise endpoints.
+    FrameWalk,
     /// Supplied noise and a clean, scaled NCHW source_latent in scheduler space.
     Edit { strength: f64 },
     /// A request-local UINT32[6] Philox stream. One normal draw covers the batch.
@@ -262,6 +264,12 @@ fn assemble(
     } else {
         (spatial, latent.to_vec(), None)
     };
+    if matches!(o.noise, NoiseInput::FrameWalk) {
+        ensure!(
+            (2..=4096).contains(&b),
+            "FrameWalk batch must contain 2 to 4096 frames"
+        );
+    }
     let assets = with_assets.then(|| i.tokenizers(&o)).transpose()?;
     let mut schedule = i.schedule(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
     let edit = match o.noise {
@@ -444,6 +452,36 @@ fn assemble(
         NoiseInput::Supplied | NoiseInput::Edit { .. } => {
             workflow.application_input("noise", "noise", contract("float32", &latent)?)
         }
+        NoiseInput::FrameWalk => {
+            let endpoint = [1, c, h, w];
+            let angles = (0..b)
+                .map(|frame| {
+                    let t = frame as f64 / (b - 1) as f64;
+                    let (sin, cos) = (t * std::f64::consts::FRAC_PI_2).sin_cos();
+                    if frame == b - 1 {
+                        [0., 1.]
+                    } else {
+                        [cos as f32, sin as f32]
+                    }
+                })
+                .collect::<Vec<_>>();
+            stages.push(Stage::policy(
+                "walk",
+                mix_latents(limits, endpoint, &angles)?,
+            ));
+            workflow
+                .application_input(
+                    "start_noise",
+                    "start_noise",
+                    contract("float32", &endpoint)?,
+                )
+                .application_input("end_noise", "end_noise", contract("float32", &endpoint)?)
+                .step(invoke(
+                    "walk",
+                    [("source", "start_noise"), ("noise", "end_noise")],
+                    [("mixed", "noise")],
+                ))
+        }
         NoiseInput::Philox => {
             let mut g = GraphBuilder::new(limits);
             let stream = g.input("stream", DataType::Uint32, vec![6.into()])?;
@@ -464,20 +502,10 @@ fn assemble(
         }
     };
     if let Some(gains) = edit {
-        let mut g = GraphBuilder::new(limits);
-        let dims = || latent.iter().copied().map(Into::into).collect();
-        let source = g.input("source", f, dims())?;
-        let noise = g.input("noise", f, dims())?;
-        let mut op = g.ops();
-        let mut scale = |x: &_, v: f32| {
-            let k = op.constant(&TensorData::from_raw(f, vec![], v.to_le_bytes().to_vec()))?;
-            op.mul(x, &k)
-        };
-        let x = scale(&source, gains[0])?;
-        let z = scale(&noise, gains[1])?;
-        let mixed = op.add(&x, &z)?;
-        g.output("mixed", &mixed)?;
-        stages.push(Stage::policy("add_noise", g.finish()?));
+        stages.push(Stage::policy(
+            "add_noise",
+            mix_latents(limits, latent, &[gains])?,
+        ));
         workflow = workflow
             .application_input(
                 "source_latent",
@@ -801,4 +829,26 @@ fn conditioning(
         state_groups: Default::default(),
     };
     Ok((workflow, clip, prediction))
+}
+
+fn mix_latents(limits: GraphLimits, latent: [usize; 4], gains: &[[f32; 2]]) -> Result<Graph> {
+    let f = DataType::Float32;
+    let mut g = GraphBuilder::new(limits);
+    let dims = || latent.iter().copied().map(Into::into).collect();
+    let source = g.input("source", f, dims())?;
+    let noise = g.input("noise", f, dims())?;
+    let mut op = g.ops();
+    let mut scale = |x: &_, column: usize| {
+        let k = op.constant(&TensorData::from_raw(
+            f,
+            vec![gains.len(), 1, 1, 1],
+            gains.iter().flat_map(|v| v[column].to_le_bytes()).collect(),
+        ))?;
+        op.mul(x, &k)
+    };
+    let x = scale(&source, 0)?;
+    let z = scale(&noise, 1)?;
+    let mixed = op.add(&x, &z)?;
+    g.output("mixed", &mixed)?;
+    Ok(g.finish()?)
 }
