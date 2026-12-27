@@ -16,6 +16,7 @@ mod detr_encoder;
 pub use detr_decoder::{ImportedSam3DetrDecoder, import_sam3_detr_decoder_checkpoint};
 mod geometry;
 mod image_head;
+pub(crate) use image_head::detector_config;
 pub use image_head::{
     ImportedSam3ImageHead, ImportedSam3TextPromptedImage, import_sam3_image_head_checkpoint,
     import_sam3_text_and_box_prompted_image_checkpoint, import_sam3_text_prompted_image_checkpoint,

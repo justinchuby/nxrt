@@ -367,6 +367,66 @@ fn sam3_prompt_projects_all_causal_clip_rows_at_detector_width() {
     assert_eq!(native.outputs()[1].name, "pooler_output");
     assert_eq!(out[0].shape, [1, 5, HIDDEN]);
     assert_eq!(out[1].shape, [1, 5, 2]);
+    let wrapped = tempfile::tempdir().unwrap();
+    let parent = json!({
+        "model_type": "sam3_video",
+        "architectures": ["Sam3VideoModel"],
+        "detector_config": cfg
+    });
+    write_mapped_checkpoint_with_positions(
+        wrapped.path(),
+        &weights,
+        &parent,
+        |name| {
+            Some(if name == OUT {
+                format!("detector_model.text_encoder.{name}")
+            } else {
+                format!("detector_model.text_encoder.text_model.{name}")
+            })
+        },
+        &[
+            (
+                "detector_model.text_projection.weight",
+                &[2, HIDDEN],
+                &matrix,
+            ),
+            ("detector_model.text_projection.bias", &[2], &bias),
+            ("tracker_neck.unused.weight", &[1], &[1.]),
+        ],
+        None,
+    );
+    let imported = import_sam3_prompt_checkpoint(
+        wrapped.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(imported.projection_width, 2);
+    assert!(
+        imported
+            .weights
+            .named_initializer("detector_model.text_projection.weight")
+            .is_some()
+    );
+    assert!(
+        imported
+            .weights
+            .named_initializer("tracker_neck.unused.weight")
+            .is_none()
+    );
+    let mut video = InferenceSession::builder()
+        .model_graph(imported.graph, imported.weights)
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
+        .build()
+        .unwrap();
+    let video = video
+        .run(&[("input_ids", &ids), ("attention_mask", &keep)])
+        .unwrap();
+    assert_eq!(video.len(), out.len());
+    for (actual, expected) in video.iter().zip(&out) {
+        assert_eq!(actual.shape, expected.shape);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
     for (tensor, want) in out.iter().zip([
         expected.into_iter().flatten().collect::<Vec<_>>(),
         expected_prompt,
