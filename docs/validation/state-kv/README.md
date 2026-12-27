@@ -240,19 +240,59 @@ case where bindings and existing operators cannot express the required result.
 
 ## State workload checks
 
-Run the [state architecture](../../architecture/STATE_OPERATORS.md)
-checks from the repository root with Native CPU and local plugin fixtures.
-Each row covers a small workload from [#4186](https://github.com/justinchuby/nxrt/issues/4186).
+Run the [#4186](https://github.com/justinchuby/nxrt/issues/4186)
+acceptance cases on macOS or Linux from the repository root with Python 3
+and Bazelisk. The resident plugin fixtures require one of these hosts.
 
 ```sh
-bazelisk test --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
-  //:nxrt-executor-test //:nxrt-session-test //:nxrt-mobius-test \
-  //:nxrt-engine-test-state_kv_pages //:nxrt-engine-test-ace_music_v1_flash_e2e
+python3 docs/validation/state-kv/workloads.py
 ```
 
-For the coding-agent workload also run the [versioned returns, wait and edit
-traces](delta.md) and [continuous backfill traces](fair-prefill.md). Those
-use the Engine unit test target and the scheduler outside this list.
+The [runner](workloads.py) passes exact Rust test names to Bazel and checks
+each target's log for every expected pass. A renamed or ignored case fails
+the run even if libtest exits successfully. Keep the default
+`bazel-testlogs` link. Set `BAZEL` to select an executable. Extra arguments
+such as `--jobs=4` go to Bazel. The suite uses Native CPU and local plugin
+fixtures with ORT disabled. No weights, live tools or accelerator are required.
+
+The three [agent traces](delta.md) cover a 32K prompt with 100 tool returns,
+a simulated wait with peer traffic and a middle edit. The eight-way fork
+runs against the paged cache. Run [scheduler fairness](fair-prefill.md)
+separately. External tool journaling, compaction policy and end-to-end agent
+latency belong to separate application experiments.
+
+### Execution paths
+
+|Path|What establishes the result|
+|---|---|
+|Native|CPU programs read page rows directly. Classifier admission, ordinary collection outputs and indexed updates exercise independent capabilities.|
+|Converted|Compare managed slots with explicit tensor feedback for attention, convolution, gated delta, RNN, GRU, LSTM, windows and stochastic steps. Unsupported row widths can use tensor lowering before a write.|
+|Device fixture|Check feedback bank ownership, replay eviction, recovery, cross-session staging and a local copy decline followed by explicit Host transfer. Check EPContext port order and plugin table compatibility.|
+|Rejected|Implicit draws in a closed loop, incompatible slot extents and incomplete API tables fail admission. A failed device copy or uncertain submission cannot be retried as a decline.|
+
+### Publication failures
+
+The [architecture](../../architecture/STATE_OPERATORS.md) separates a
+completed invocation from the caller's decision to publish it.
+
+|Interruption|Observable check|
+|---|---|
+|Memory wait|A peer commits first. The original version cannot acquire a new writer.|
+|Cancel at layer 20 of 32|Pin and fork during the partial append. Cancel from another thread, admit a new writer before cleanup, then compare all K/V layers with an uninterrupted branch. Late cancellation observes the published version.|
+|Pinned destination|Hold a reader through fixed-bank reuse. Diverge using private storage and leave the pinned version intact.|
+|Lost response|Recover the committed result from an in-memory receipt after another commit and teardown. This provides no process-crash durability.|
+|Delayed tool result|Reject the old version even after slot reuse.|
+|Cancel after sampling|Accept two of four candidates. Retry and compare with uninterrupted generation.|
+|Sibling failure or veto|Retain the published output and state together. A lost transfer quarantines both endpoints.|
+|Random loop|Cancel, replay and compare draws and carried fields. Untaken branches consume no draws.|
+
+The suite also checks 19 rows across a 16-row page boundary, misaligned
+recovery cuts, cancelled prefetch, import cleanup, migration racing a
+writer, growth with a standby and
+[serial and overlapping scratch](scratch.md). Physical device peaks, real
+driver faults and independent runtimes need separate runs.
+
+### Workload evidence
 
 |Workload|What the test checks|Limit of the evidence|
 |---|---|---|
