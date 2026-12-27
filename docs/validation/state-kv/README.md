@@ -674,6 +674,23 @@ at 16 and 19 committed rows.
 
 ### Persistent reader bindings
 
+The [window test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+varies two query lengths over an immutable 48-row bank. Each row holds
+two FP32 keys and two FP32 values. The test compares reader results with
+the visible keys and checks the sum of the actual K and V binding uploads
+against the replica's live and cleared bytes on every call.
+
+|Visible end|Live bytes written|Bytes cleared|Reason|
+|---|---:|---:|---|
+|35 → 36|16|0|Expose one more row of the same page.|
+|38 → 37|0|16|Hide one row while retaining the visible prefix.|
+|37 → 34|256|48|The first query can see key 31 again. Reload its 16-row page and clear three rows in the last page.|
+
+These counts cover binding writes. A provider can still pack data internally.
+The [grouped test](../../../crates/nxrt-engine/tests/state_kv_pages/replica.rs)
+cuts a 19-row branch back to 17 and restores it using shared or Host storage
+with two KV heads and unequal K and V widths.
+
 Run `cargo test --locked -p nxrt-engine --test state_kv_pages replica::dispatch`.
 The same two-reader fixture above exercises Native CPU persistent I/O with
 each source encoding. The two distinct queries and contexts, one explicit

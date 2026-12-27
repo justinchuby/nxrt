@@ -2,8 +2,8 @@
 //! read cache. The page store alone owns the committed versions.
 use super::dispatch::{POOL_PORTS, ReaderPorts, Refresh, Staged};
 use super::{
-    PagedKvStore, Placement, ReplicaInput, ReplicaLayout, ReplicaWrites, Source, index_plan,
-    unchanged,
+    PageUpdate, PagedKvStore, Placement, ReplicaInput, ReplicaLayout, ReplicaWrites, Source,
+    index_plan,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -116,17 +116,19 @@ impl BoundPools {
         let mut writes = ReplicaWrites::default();
         for (slot, &source) in placement.slots.iter().enumerate() {
             let previous = old.as_ref().map(|s| s[slot]);
-            if unchanged(previous, source) {
+            let Some(update) = PageUpdate::plan(previous, source, plan.block_size()) else {
                 continue;
-            }
+            };
             for (i, port) in self.ports[1..POOL_PORTS].iter_mut().enumerate() {
                 let stride = port.allocation_bytes() / layout.blocks;
                 let scratch = &mut self.page.unique_host_bytes_mut()?[..stride];
-                let upload = writes.refresh(scratch, cache, previous, source, i)?;
-                if upload > 0 {
-                    port.write_bytes(slot*stride,&scratch[..upload])
-                        .with_context(||format!("upload paged KV component {i} at slot {slot}, retry the entire batch"))?;
-                }
+                let span = update.apply(scratch, cache, i, &mut writes)?;
+                port.write_bytes(slot * stride + span.start, &scratch[span])
+                    .with_context(|| {
+                        format!(
+                            "upload paged KV component {i} at slot {slot}, retry the entire batch"
+                        )
+                    })?;
             }
             writes.pages += usize::from(source.is_some());
         }

@@ -243,15 +243,21 @@ fn check_prefixes(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resul
         };
         let serial = budget == Some(900) && !shared;
         assert_eq!(reader.runs_per_batch(), if serial { 2 } else { 1 });
-        for [a, b] in [
+        let mut transferred = 0;
+        let cases = [
             [0i64, 0],
             [0, 35],
             [2, 47],
             [47, 2],
             [35, 35],
+            [36, 36],
+            [38, 38],
+            [37, 37],
+            [34, 34],
             [17, 18],
             [1, 0],
-        ] {
+        ];
+        for [a, b] in cases {
             let b = if shared { a } else { b };
             let raw = [a, b].map(i64::to_le_bytes);
             let masks = [
@@ -270,6 +276,30 @@ fn check_prefixes(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resul
             }
             if a == 0 && b == 35 {
                 assert_eq!((writes.pages, writes.kv_bytes), (1, 3 * 4 * 4));
+            }
+            // 35 → 36 exposes one row and 38 → 37 clears one.
+            if a == 36 {
+                assert_eq!((writes.kv_bytes, writes.cleared_bytes), (16, 0));
+            }
+            if a == 37 {
+                assert_eq!((writes.kv_bytes, writes.cleared_bytes), (0, 16));
+            }
+            // 37 → 34 also brings key 31 back into the window, so
+            // refresh its block while trimming three rows from the last.
+            if a == 34 {
+                assert_eq!((writes.kv_bytes, writes.cleared_bytes), (16 * 16, 3 * 16));
+            }
+            if budget.is_some() {
+                let bytes = reader
+                    .binding_transfers()
+                    .filter(|(name, _)| matches!(*name, "keys" | "values"))
+                    .map(|(_, stats)| stats.host_upload_bytes)
+                    .sum::<u64>();
+                assert_eq!(
+                    bytes - transferred,
+                    (writes.kv_bytes + writes.cleared_bytes) as u64
+                );
+                transferred = bytes;
             }
             assert_eq!(out[0].len(), 2);
             for (values, n) in out[0].iter().zip([a, b]) {
@@ -293,17 +323,18 @@ fn check_prefixes(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resul
             let stats = reader
                 .binding_transfers()
                 .collect::<std::collections::HashMap<_, _>>();
-            // All seven rebindings, including equal values, keep both
+            // All rebindings, including equal values, keep both
             // controls live unless they have the same graph source.
+            let count = cases.len() as u64;
             let uploads = stats
                 .iter()
                 .filter(|(name, _)| name.starts_with("lengths"))
                 .map(|(_, stats)| stats.host_upload_bytes)
                 .sum::<u64>();
-            assert_eq!(uploads, 7 * 8 * if shared { 1 } else { 2 });
+            assert_eq!(uploads, count * 8 * if shared { 1 } else { 2 });
             assert_eq!(
                 stats["mask"].host_upload_bytes,
-                7 * if shared { 32 } else { 48 }
+                count * if shared { 32 } else { 48 }
             );
             assert_eq!(stats.contains_key("lengths1"), !serial && !shared);
             assert!(!stats.contains_key("mask1"));
