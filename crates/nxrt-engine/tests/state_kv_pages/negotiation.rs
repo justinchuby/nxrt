@@ -27,7 +27,7 @@ struct Mock {
     inner: CpuExecutionProvider,
     fault: Fault,
     pause: Option<Pause>,
-    fail_upload: Option<Arc<std::sync::atomic::AtomicBool>>,
+    fail_upload: Option<(Arc<std::sync::atomic::AtomicBool>, Option<usize>)>,
 }
 
 impl ExecutionProvider for Mock {
@@ -132,11 +132,10 @@ impl ExecutionProvider for Mock {
     }
     fn copy_from_host_at(&self, src: &[u8], dst: &mut DeviceBuffer, offset: usize) -> EpResult<()> {
         self.inner.copy_from_host_at(src, dst, offset)?;
-        if self
-            .fail_upload
-            .as_ref()
-            .is_some_and(|armed| armed.swap(false, std::sync::atomic::Ordering::Relaxed))
-        {
+        if self.fail_upload.as_ref().is_some_and(|(armed, at)| {
+            at.is_none_or(|n| n == offset)
+                && armed.swap(false, std::sync::atomic::Ordering::Relaxed)
+        }) {
             return Err(EpError::KernelFailed(
                 "injected failure after ranged upload".into(),
             ));
@@ -734,11 +733,12 @@ pub(super) fn fail_second_tensor_read(
 
 pub(super) fn fail_upload_after_copy(
     armed: Arc<std::sync::atomic::AtomicBool>,
+    at: Option<usize>,
 ) -> anyhow::Result<Arc<dyn ExecutionProvider>> {
     Ok(Arc::new(Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::Decline,
-        fail_upload: Some(armed),
+        fail_upload: Some((armed, at)),
         pause: None,
     }))
 }

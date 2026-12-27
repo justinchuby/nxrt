@@ -386,6 +386,7 @@ pub(super) fn fill_mask(
     range: &Range<usize>,
     length: usize,
     query: KvQueryRow<'_>,
+    changes: &mut [Range<usize>],
 ) -> Result<()> {
     for (index, out) in dst
         .chunks_exact_mut(dst.len() / heads / mask_rows)
@@ -407,39 +408,42 @@ pub(super) fn fill_mask(
         let valid = |visible: Option<([usize; 4], &[u8])>, k: usize| {
             visible.is_none_or(|([_, h, u, _], data)| data[offset(h, u, length) + k] != 0)
         };
-        match query.score {
-            KvScore::Indices { visible: None, .. } => {
-                out[..span.start].fill(0);
-                out[span.clone()].fill(1);
-                out[span.end..].fill(0);
-            }
+        // A persistent binding has one interval per head across its
+        // query rows. A fresh binding and ordinary tensors just fill.
+        let track = !changes.is_empty();
+        let row_bytes = out.len();
+        let touched = match query.score {
+            KvScore::Indices { visible: None, .. } => write_row(out, span, 0, track, |_| 1),
             KvScore::Mask(KvRowMask::Boolean([_, h, u, l], data))
             | KvScore::Indices {
                 visible: Some(([_, h, u, l], data)),
                 ..
             } => {
                 let base = offset(h, u, l);
-                out[..span.start].fill(0);
                 if l == 1 {
-                    out[span.clone()].fill(data[base]);
+                    write_row(out, span, 0, track, |_| data[base])
                 } else {
-                    out[span.clone()].copy_from_slice(&data[base + start..base + end]);
+                    let visible = &data[base + start..base + end];
+                    if !track {
+                        out[..span.start].fill(0);
+                        out[span.clone()].copy_from_slice(visible);
+                        out[span.end..].fill(0);
+                        continue;
+                    }
+                    write_row(out, span, 0, true, |k| visible[k])
                 }
-                out[span.end..].fill(0);
             }
-            KvScore::Mask(KvRowMask::Additive([_, h, u, l], bias)) => {
+            KvScore::Mask(KvRowMask::Additive([_, h, u, l], values)) => {
                 let base = offset(h, u, l);
-                if l == 1 {
-                    bias_row(out, span.clone(), start, |_| Some(bias[base]));
-                } else {
-                    bias_row(out, span.clone(), start, |k| Some(bias[base + k]));
-                }
+                bias_row(out, span, start, track, |k| {
+                    Some(values[base + if l == 1 { 0 } else { k }])
+                })
             }
             KvScore::Linear { slopes, visible } => {
                 let m = slope(slopes);
-                bias_row(out, span.clone(), start, |k| {
+                bias_row(out, span, start, track, |k| {
                     valid(visible, k).then_some(m * k as f32)
-                });
+                })
             }
             KvScore::Positions {
                 keys,
@@ -450,45 +454,122 @@ pub(super) fn fill_mask(
                 let q = coord(length - remaining);
                 if let KvPositionRule::Distance(slopes) = rule {
                     let m = slope(slopes);
-                    bias_row(out, span.clone(), start, |k| {
+                    bias_row(out, span, start, track, |k| {
                         let key = coord(k);
                         (valid(visible, k) && rule.allows(q, key))
                             .then(|| -(q.abs_diff(key) as f32) * m)
-                    });
+                    })
                 } else {
-                    out[..span.start].fill(0);
-                    for (word, k) in out[span.clone()].iter_mut().zip(start..end) {
-                        *word = u8::from(valid(visible, k) && rule.allows(q, coord(k)));
-                    }
-                    out[span.end..].fill(0);
+                    write_row(out, span, 0, track, |i| {
+                        let k = start + i;
+                        u8::from(valid(visible, k) && rule.allows(q, coord(k)))
+                    })
                 }
             }
             _ => anyhow::bail!("expected a supported score operand, rebuild the paged reader"),
+        };
+        if track && !touched.is_empty() {
+            let dirty = &mut changes[head];
+            if dirty.start == dirty.end {
+                dirty.start = row * row_bytes + touched.start;
+            }
+            dirty.end = row * row_bytes + touched.end;
         }
     }
     Ok(())
 }
 
-// Zero is a neutral bias. Only negative infinity excludes padding,
-// future tokens and keys hidden by the reader's own visibility rule.
 fn bias_row(
     out: &mut [u8],
     span: Range<usize>,
     start: usize,
+    track: bool,
     value: impl Fn(usize) -> Option<f32>,
-) {
-    let (words, _) = out.as_chunks_mut::<4>();
-    let hidden = f32::NEG_INFINITY.to_le_bytes();
-    words[..span.start].fill(hidden);
-    words[span.end..].fill(hidden);
-    for (word, k) in words[span].iter_mut().zip(start..) {
-        *word = value(k).unwrap_or(f32::NEG_INFINITY).to_le_bytes();
+) -> Range<usize> {
+    write_row(
+        out.as_chunks_mut::<4>().0,
+        span,
+        f32::NEG_INFINITY.to_le_bytes(),
+        track,
+        |k| value(start + k).unwrap_or(f32::NEG_INFINITY).to_le_bytes(),
+    )
+}
+
+// Compare whole elements, including the exact bits of floating point
+// biases. The returned interval is in bytes relative to this row.
+fn write_row<T: Copy + Eq>(
+    out: &mut [T],
+    span: Range<usize>,
+    hidden: T,
+    track: bool,
+    value: impl Fn(usize) -> T,
+) -> Range<usize> {
+    let mut changed = 0..out.len();
+    if track {
+        let differs = |i: usize| {
+            let next = if span.contains(&i) {
+                value(i - span.start)
+            } else {
+                hidden
+            };
+            out[i] != next
+        };
+        let Some(first) = changed.clone().find(|&i| differs(i)) else {
+            return 0..0;
+        };
+        let last = (first + 1..out.len())
+            .rfind(|&i| differs(i))
+            .unwrap_or(first);
+        changed = first..last + 1;
     }
+    let start = span.start.clamp(changed.start, changed.end);
+    let end = span.end.clamp(start, changed.end);
+    out[changed.start..start].fill(hidden);
+    for (dst, i) in out[start..end]
+        .iter_mut()
+        .zip(start.saturating_sub(span.start)..)
+    {
+        *dst = value(i);
+    }
+    out[end..changed.end].fill(hidden);
+    changed.start * size_of::<T>()..changed.end * size_of::<T>()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_interval_matches_replacing_the_whole_row() {
+        for bits in 0..32 {
+            let previous: [u8; 5] = std::array::from_fn(|i| (bits >> i) & 1);
+            for start in 0..=5 {
+                for end in start..=5 {
+                    let mut expected = [0; 5];
+                    expected[start..end].copy_from_slice(&[1, 0, 1, 0, 1][..end - start]);
+                    let mut actual = previous;
+                    let span = write_row(&mut actual, start..end, 0, true, |i| 1 - i as u8 % 2);
+                    assert_eq!(actual, expected);
+                    let mut edits = (0..5).filter(|&i| previous[i] != expected[i]);
+                    let first = edits.next();
+                    assert_eq!(
+                        span,
+                        first.map_or(0..0, |i| i..edits.next_back().unwrap_or(i) + 1)
+                    );
+                }
+            }
+        }
+        let mut bytes = [0; 12];
+        assert_eq!(
+            bias_row(&mut bytes, 0..3, 0, true, |i| Some(if i == 1 {
+                -0.
+            } else {
+                0.
+            })),
+            4..8
+        );
+        assert_eq!(bytes[4..8], (-0.0f32).to_le_bytes());
+    }
 
     #[test]
     fn chunk_page_bound_matches_every_start_alignment() {

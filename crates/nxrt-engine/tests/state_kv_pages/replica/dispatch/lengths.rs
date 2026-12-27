@@ -332,9 +332,17 @@ fn check_prefixes(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resul
                 .map(|(_, stats)| stats.host_upload_bytes)
                 .sum::<u64>();
             assert_eq!(uploads, count * 8 * if shared { 1 } else { 2 });
+            // Initial fill followed by the first-to-last changed byte
+            // of each projected prefix, including the hole at key 33.
+            let spans = if shared {
+                [32, 0, 2, 14, 12, 1, 2, 1, 16, 0, 16]
+            } else {
+                [48, 3, 46, 0, 46, 1, 2, 1, 16, 1, 17]
+            };
+            assert_eq!(stats["mask"].host_upload_bytes, spans.iter().sum::<u64>());
             assert_eq!(
-                stats["mask"].host_upload_bytes,
-                count * if shared { 32 } else { 48 }
+                stats["mask"].host_upload_calls,
+                spans.iter().filter(|&&n| n > 0).count() as u64
             );
             assert_eq!(stats.contains_key("lengths1"), !serial && !shared);
             assert!(!stats.contains_key("mask1"));
@@ -801,6 +809,34 @@ fn boundary(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
         }
         assert_eq!(mask_bytes, (input_count * 2 * (EDGE + 16) * 4) as u64);
         assert_eq!(lengths, if distinct { 0 } else { 16 });
+        drop(pending);
+
+        // Hide only the final key in the second row. The local reader
+        // sees no keys, while the global reader still sees key zero.
+        let mut edited = biases[1].clone();
+        edited[EDGE + 1] = f32::NEG_INFINITY;
+        let mask = KvRowMask::Additive([1, 1, 1, edited.len()], &edited);
+        let changed = [("a", mask), ("b", mask)];
+        let next = [
+            feeds[0],
+            KvRowInputs {
+                rows: &rows[1],
+                masks: &changed[..input_count],
+            },
+        ];
+        for _ in 0..2 {
+            let (pending, _) = reader.stage_chunks([(reserve(&head), next)])?;
+            assert_eq!(
+                pending[0].contexts(),
+                &[vec![both(17.), both(9.)], vec![both(0.), both(1.)]]
+            );
+            let total: u64 = reader
+                .binding_transfers()
+                .filter(|(name, _)| name.starts_with("mask"))
+                .map(|(_, stats)| stats.host_upload_bytes)
+                .sum();
+            assert_eq!(total, mask_bytes + input_count as u64 * 4);
+        }
     }
     super::groups::long_bank(&store, accepted.get(), plugin)?;
     assert_eq!(&head.version()?, accepted.version());
@@ -1148,10 +1184,20 @@ fn exercise_shared(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resu
                         .filter(|(k, _)| k.starts_with("mask"))
                         .collect();
                     assert_eq!(masks.len(), ports);
-                    let transfers = 1 + usize::from(distinct || shared_windows && !combined);
+                    // Five live elements change when the input flips.
+                    // Separate masks flip twice, even on a serial binding.
+                    // Serial windows also switch between local and global.
+                    let edits = if distinct {
+                        10
+                    } else if shared_windows && !combined {
+                        if dtype == DataType::Bool { 8 } else { 10 }
+                    } else {
+                        5
+                    };
                     assert_eq!(
                         masks.iter().map(|(_, v)| v.host_upload_bytes).sum::<u64>(),
-                        (2 * transfers * row_bytes) as u64
+                        (ports * row_bytes + edits * dtype.byte_size()) as u64,
+                        "{dtype:?} {left:?} serial={serial} distinct={distinct} combined={combined}"
                     );
                 }
             }
@@ -1270,10 +1316,10 @@ fn exercise_scores(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Resu
                     .binding_transfers()
                     .collect::<std::collections::HashMap<_, _>>();
                 assert!(!stats.contains_key("lengths"));
-                assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 32 * 2);
+                assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 32 + 2 + 3);
                 assert_eq!(
                     stats["mask1"].host_upload_bytes,
-                    2 * 2 * 32 * 4 * bias_heads as u64
+                    (2 * 32 * 4 * bias_heads + if shared_bias { 0 } else { 2 * 4 }) as u64
                 );
             }
         }

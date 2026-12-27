@@ -235,7 +235,8 @@ fn exercise_dispatch(
         for name in ["q", "q1"] {
             assert_eq!(stats[name].host_upload_bytes, 2 * 64);
         }
-        assert_eq!(stats["mask"].host_upload_bytes, 2 * 64);
+        // Only the first member changes, from the last key to its prefix.
+        assert_eq!(stats["mask"].host_upload_bytes, 64 + 17);
         assert_eq!(stats["lengths"].host_upload_bytes, 2 * 16);
         for name in ["context", "context1"] {
             assert_eq!(stats[name].host_download_bytes, 2 * 96);
@@ -682,7 +683,7 @@ fn partial_upload_discards_candidates_and_forces_a_full_refresh() -> anyhow::Res
     let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
     let armed = Arc::new(AtomicBool::new(false));
     let builder = InferenceSession::builder().execution_provider(
-        super::super::negotiation::fail_upload_after_copy(armed.clone())?,
+        super::super::negotiation::fail_upload_after_copy(armed.clone(), None)?,
     );
     let mut session = store.compile_bound_rows(LAYOUT, proof, builder, 1024, false)?;
     let rows = [

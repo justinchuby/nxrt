@@ -126,7 +126,7 @@ fn borrow(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
                 assert_eq!(ports.contains_key("mask"), masked);
                 assert!(!ports.contains_key("mask1"));
                 if masked {
-                    assert_eq!(ports["mask"].host_upload_bytes, 2 * 2 * 32);
+                    assert_eq!(ports["mask"].host_upload_bytes, 2 * 32 + 1);
                 }
                 assert_eq!(reader.runs_per_batch(), 1);
                 assert_eq!(ports["lengths"].host_upload_bytes, 2 * 2 * 8);
