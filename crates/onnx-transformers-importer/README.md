@@ -1407,6 +1407,13 @@ visual tokenizer and embedding table, and replayed the Qwen3 KV state.
 This short generation check does not establish vision-feature parity or
 general image-understanding accuracy.
 
+Run the same local CPU path with
+`cargo run -p onnx-transformers-importer --example ovis25_image -- CHECKPOINT_DIRECTORY IMAGE RENDERED_PROMPT_FILE STEPS`.
+Supply a rendered UTF-8 chat prompt containing one unexpanded image
+placeholder. The example applies the original tokenizer and processor,
+then prints a JSON array of up to 32 greedy continuation IDs. It does not
+render the chat template or serve requests.
+
 For the published image processor's resize geometry, use the
 program returned by `import_ovis25_transformers_image_program`, which reads
 `config.json` and `processor_config.json` without loading weights. For manual
