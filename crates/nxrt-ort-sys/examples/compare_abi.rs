@@ -36,7 +36,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("// NXRT plugin ABI. Derived from Microsoft ONNX Runtime (see LICENSE-ONNXRUNTIME).");
     println!("use super::{{NxrtPathChar, NxrtUnsignedEnum}};");
-    for line in raw.lines() {
+    let mut lines = raw.lines();
+    while let Some(line) = lines.next() {
+        // bindgen 0.73 stopped deriving Copy and Clone for forward declarations.
+        // Preserve the published Rust traits only for empty Ort handle markers.
+        // A real definition must still appear in the ABI diff.
+        if line == "#[derive(Debug)]" && is_opaque_handle(lines.clone()) {
+            println!("#[derive(Debug, Copy, Clone)]");
+            continue;
+        }
         if line.starts_with("pub type ") && line.ends_with(" = ::std::os::raw::c_uint;") {
             println!(
                 "{}",
@@ -51,4 +59,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn is_opaque_handle(mut lines: std::str::Lines<'_>) -> bool {
+    lines
+        .next()
+        .is_some_and(|line| line.starts_with("pub struct Ort") && line.ends_with(" {"))
+        && lines.next() == Some("    _unused: [u8; 0],")
+        && lines.next() == Some("}")
+}
+
+#[test]
+fn only_forward_declarations_keep_the_handle_derives() {
+    assert!(is_opaque_handle(
+        "pub struct OrtEnv {\n    _unused: [u8; 0],\n}".lines()
+    ));
+    assert!(!is_opaque_handle(
+        "pub struct OrtEnv {\n    _unused: [u8; 0],\n    pub field: u32,\n}".lines()
+    ));
+    assert!(!is_opaque_handle(
+        "pub struct OrtApi {\n    pub field: u32,\n}".lines()
+    ));
 }
