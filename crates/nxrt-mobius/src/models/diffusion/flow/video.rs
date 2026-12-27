@@ -1,10 +1,12 @@
 //! Joint video and prompt streams with a time-conditioned text refiner.
 use super::*;
+mod history;
 use crate::{
     builder::Parameter,
     models::diffusion::patch::video::project,
     nn::{LayerNorm, read_parameter},
 };
+pub use history::PackedHistory;
 
 pub struct RefinerBlock {
     pub norms: [LayerNorm; 2],
@@ -82,6 +84,7 @@ pub struct JointVideo {
     pub extra_time: Option<TimeEmbedding>,
     pub refiner: TokenRefiner,
     pub context: VideoContext,
+    pub history: Option<PackedHistory>,
     pub dual: Vec<DualBlock>,
     pub single: Vec<SingleBlock>,
     pub final_modulation: Linear,
@@ -178,10 +181,20 @@ impl JointVideo {
                 .and_then(|v| v.checked_add(c.image_tokens))
                 .ok_or_else(bad)?;
         }
+        let history_len = if let Some(pack) = &self.history {
+            if !matches!(self.context, VideoContext::Pooled(_)) {
+                return Err(bad());
+            }
+            text_len = text_len.checked_add(pack.image_tokens).ok_or_else(bad)?;
+            pack.count(self)?
+        } else {
+            0
+        };
         let seq = f
             .checked_mul(h)
             .and_then(|v| v.checked_mul(w))
             .and_then(|v| v.checked_add(text_len))
+            .and_then(|v| v.checked_add(history_len))
             .ok_or_else(bad)?;
         if self.channels == 0
             || self.out == 0
@@ -277,6 +290,11 @@ impl JointVideo {
                 Some(mask)
             }
         };
+        let history = self
+            .history
+            .as_ref()
+            .map(|pack| pack.inputs(&mut g, self, &mut text))
+            .transpose()?;
         let op = &mut g.ops();
         let cond = Activation::Silu.forward(op, cond)?;
         let mut image = project(
@@ -287,13 +305,22 @@ impl JointVideo {
         )?;
         // A joint permutation puts stationary text first, preserving all
         // attention pairs and letting both stages reuse the image flow blocks.
-        let attention = self
-            .grid
-            .attention_at(op, F, self.theta, seq, |i| {
-                let j = i.saturating_sub(text_len);
-                [(j / (h * w)) as i64, (j / w % h) as i64, (j % w) as i64, 0]
-            })?
-            .with_mask(mask);
+        let attention = if let (Some(pack), Some(mut parts)) = (&self.history, history) {
+            parts.push(image);
+            image = op.onnx(
+                "Concat",
+                &parts.iter().map(Input::from).collect::<Vec<_>>(),
+                &[("axis", Attribute::Int(1))],
+            )?;
+            pack.attention(op, self, seq, text_len)?
+        } else {
+            self.grid
+                .attention_at(op, F, self.theta, seq, |i| {
+                    let j = i.saturating_sub(text_len);
+                    [(j / (h * w)) as i64, (j / w % h) as i64, (j % w) as i64, 0]
+                })?
+                .with_mask(mask)
+        };
         let split = text_len as i64;
         let activation = FlowActivation::GeluTanh;
         for block in &self.dual {
@@ -313,6 +340,9 @@ impl JointVideo {
                 x = block.forward(op, &attention, x, params, &activation)?;
             }
             image = slice(op, &x, split, i64::MAX)?;
+        }
+        if history_len > 0 {
+            image = slice(op, &image, history_len as i64, i64::MAX)?;
         }
         let [scale, shift] = modulate(op, &self.final_modulation, &cond, d)?;
         let y = affine(op, &image, &shift, &scale, 1e-6)?;

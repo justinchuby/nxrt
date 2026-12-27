@@ -145,6 +145,19 @@ impl<const N: usize> JointGrid<N> {
         sequence: usize,
         coords: impl Fn(usize) -> [f64; 4],
     ) -> Result<JointAttention> {
+        self.phase_attention(op, dtype, base, sequence, coords, |point, i, freq| {
+            (point[i] * freq).sin_cos()
+        })
+    }
+    fn phase_attention<T>(
+        self,
+        op: &mut OpBuilder<'_>,
+        dtype: DataType,
+        base: f64,
+        sequence: usize,
+        coords: impl Fn(usize) -> T,
+        phase: impl Fn(&T, usize, f64) -> (f64, f64),
+    ) -> Result<JointAttention> {
         if !base.is_finite() || base <= 1. {
             return Err(invalid("invalid rotary base"));
         }
@@ -174,11 +187,18 @@ impl<const N: usize> JointGrid<N> {
         op.check_inline_budget(sequence * width * 4)?;
         let mut cos = Vec::with_capacity(sequence * width * 2);
         let mut sin = Vec::with_capacity(sequence * width * 2);
+        // Frequencies depend only on the head layout, even for pooled phases.
+        let frequencies = axes.map(|dim| {
+            (0..dim)
+                .step_by(2)
+                .map(|index| base.powf(-(index as f64) / dim as f64))
+                .collect::<Vec<_>>()
+        });
         for token in 0..sequence {
-            for (axis, dim) in coords(token).into_iter().zip(axes) {
-                for index in (0..dim).step_by(2) {
-                    let angle = axis * base.powf(-(index as f64) / dim as f64);
-                    let (s, c) = angle.sin_cos();
+            let point = coords(token);
+            for (axis, bank) in frequencies.iter().enumerate() {
+                for &freq in bank {
+                    let (s, c) = phase(&point, axis, freq);
                     cos.extend((c as f32).to_le_bytes());
                     sin.extend((s as f32).to_le_bytes());
                 }

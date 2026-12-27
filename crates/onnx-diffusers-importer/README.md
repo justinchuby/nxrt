@@ -734,3 +734,14 @@ embeddings of the specified lengths. Read `noise_pred` in sample order.
 
 These profiles use RMS query/key normalization and 4× feed-forward
 expansion. Prompt encoding, sampling and video decoding remain external.
+
+For `HunyuanVideo::Framepack`, supply four fixed lists of frame indices
+in current, clean, 2× history and 4× history order. Each list must be
+nonempty. All batch rows share these positions. The checkpoint needs
+both the vision projection and the history embedder with 1×2×2 base
+patches. Add `image_embeds` and three sample-layout inputs
+`latents_clean`, `latents_history_2x` and `latents_history_4x` to the
+base inputs. Each history input uses the sample's spatial extent and
+the frame count of its own list. The graph replicates partial patch
+edges, averages rotary phases at import time, and returns predictions
+for current frames only.

@@ -2,7 +2,7 @@ use super::*;
 
 // Shapes and CPU predictions from Diffusers 0fe91f03. Distinguish every
 // projection and scale the fixed-width ByT5 network to bound activations.
-fn weights(dir: &Path, v15: bool) {
+fn weights(dir: &Path, v15: bool, packed: bool) {
     named_weights(
         &dir.join("diffusion_pytorch_model.safetensors"),
         "F32",
@@ -113,6 +113,13 @@ fn weights(dir: &Path, v15: bool) {
             layer("transformer_blocks.0.ff_context.net.2", &[16, 64], true);
             layer("norm_out.linear", &[32, 16], true);
             layer("proj_out", &[8, 16], true);
+            if packed {
+                layer("image_projection.up", &[48, 6], true);
+                layer("image_projection.down", &[16, 48], true);
+                layer("clean_x_embedder.proj", &[16, 2, 1, 2, 2], true);
+                layer("clean_x_embedder.proj_2x", &[16, 2, 2, 4, 4], true);
+                layer("clean_x_embedder.proj_4x", &[16, 2, 4, 8, 8], true);
+            }
             if v15 {
                 layer("image_embedder.norm_in", &[6], true);
                 layer("image_embedder.linear_1", &[6, 6], true);
@@ -163,7 +170,7 @@ fn weights(dir: &Path, v15: bool) {
     );
 }
 #[test]
-fn hunyuan_joint_video_and_zero_image_mask() -> Result<()> {
+fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
     let references = [
         [
             -0.207058, -0.583094, -0.14605, -1.039039, -0.643467, -0.414307, -0.552617, -0.531213,
@@ -195,8 +202,18 @@ fn hunyuan_joint_video_and_zero_image_mask() -> Result<()> {
             0.658113, 0.554834, 0.666112, 0.455174, -1.163169, -0.842035, -1.138139, -0.637933,
             0.646995, 0.665403, 0.658703, 0.660138, -0.987821, -0.774976, -1.010126, -0.755907,
         ],
+        [
+            -0.260293, -0.479464, -0.186321, -1.01881, -0.718401, -0.232432, -0.616169, -0.418544,
+            -0.262749, -1.15677, -0.275581, -1.120685, -0.57086, -0.427412, -0.515694, -0.469361,
+            -0.37913, -1.007703, -0.338954, -0.773174, -0.433049, -0.377177, -0.543975, -0.3232,
+            -0.247053, -1.14836, -0.247192, -1.17264, -0.48911, -0.380033, -0.59579, -0.419563,
+            0.638794, 0.43775, 0.543325, 0.86014, -0.998715, -0.382871, -0.86872, -0.647557,
+            0.658783, 0.783635, 0.643126, 0.811325, -0.863774, -0.693241, -0.897773, -0.748481,
+            0.591912, 0.656392, 0.616423, 0.585804, -1.062255, -0.793929, -1.084356, -0.625123,
+            0.620745, 0.821062, 0.659316, 0.764815, -0.890816, -0.728861, -0.828253, -0.667202,
+        ],
     ];
-    for v15 in [false, true] {
+    for (v15, packed) in [(false, false), (true, false), (false, true)] {
         let root = tempdir()?;
         let dir = root.path().join("transformer");
         let mut cfg = json!({
@@ -218,10 +235,21 @@ fn hunyuan_joint_video_and_zero_image_mask() -> Result<()> {
             cfg["num_single_layers"] = json!(1);
             cfg["pooled_projection_dim"] = json!(8);
             cfg["guidance_embeds"] = json!(true);
-            HunyuanVideo::Base
+            if packed {
+                cfg["_class_name"] = json!("HunyuanVideoFramepackTransformer3DModel");
+                cfg["image_proj_dim"] = json!(6);
+                cfg["has_image_proj"] = json!(true);
+                cfg["has_clean_x_embedder"] = json!(true);
+                HunyuanVideo::Framepack {
+                    image_tokens: 2,
+                    indices: [&[8, 9], &[0], &[6, 7], &[2, 3, 5]],
+                }
+            } else {
+                HunyuanVideo::Base
+            }
         };
         write(root.path(), "transformer/config.json", cfg.clone());
-        weights(&dir, v15);
+        weights(&dir, v15, packed);
         let build = |extent| {
             import_hunyuan_video(
                 &dir,
@@ -238,9 +266,18 @@ fn hunyuan_joint_video_and_zero_image_mask() -> Result<()> {
             )
         };
         assert!(build([2, 3, 4]).is_err());
+        if packed {
+            assert!(build([3, 4, 4]).is_err());
+        }
         let graph = build([2, 4, 4])?;
         let mut engine = package(root.path(), graph.into_transformer()?)?;
-        for case in if v15 { 1..3 } else { 0..1 } {
+        for case in if v15 {
+            1..3
+        } else if packed {
+            3..4
+        } else {
+            0..1
+        } {
             let mut req = PipelineGenerateRequest::new(GenerateRequest {
                 prompt: GeneratePrompt::TokenIds(vec![]),
                 options: Default::default(),
@@ -270,6 +307,22 @@ fn hunyuan_joint_video_and_zero_image_mask() -> Result<()> {
                         Tensor::from_slice_f32(&values(8), &[1, 8])?,
                     )
                     .with_input("guidance", Tensor::from_slice_f32(&[2.5], &[1])?);
+            }
+            if packed {
+                req = req.with_input(
+                    "image_embeds",
+                    Tensor::from_slice_f32(&values(12), &[1, 2, 6])?,
+                );
+                for (name, frames) in [
+                    ("latents_clean", 1),
+                    ("latents_history_2x", 2),
+                    ("latents_history_4x", 3),
+                ] {
+                    req = req.with_input(
+                        name,
+                        Tensor::from_slice_f32(&values(frames * 32), &[1, 2, frames as i64, 4, 4])?,
+                    );
+                }
             }
             let result = engine.run_pipeline_outputs(req)?;
             let y = result.aggregate("noise_pred").unwrap();
