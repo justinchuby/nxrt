@@ -304,6 +304,25 @@ to 1 and returns `v = 3` and `x = 4` from seeds 2 and 1. This C fixture
 exercises Native discovery, cache reload, compilation and state ownership.
 It does not measure a physical GPU or an external compiler.
 
+The same fixture checks explicit in-memory restore. A bad target, missing
+validator for a supplied claim, external context or swapped output fails
+before dispatch. Retry with the right device, drop the wrapper bytes and
+verify both slots publish together. The loader also rejects nested external
+tensor references before file resolution.
+
+The [QNN mock](../../../crates/nxrt-ep-qnn/src/mock.rs) binds both a direct
+wrapper and authorized bytes to one group. Check one binary restore, two
+retrieved graphs, no extra graph compilation and independent fork, cancel
+and retry results. To exercise the FP16 variant on a configured Qualcomm
+HTP host with QAIRT installed, run
+
+```sh
+cargo test -p nxrt-ep-qnn --test qnn_hardware -- --ignored --exact htp_real_hardware_fp16_and_cross_session_shared_context
+```
+
+Require one passing test. An ignored test on another host proves only that
+the harness built.
+
 #### Embedded Metal state kernels
 
 The [MLX build](../../../crates/nxrt-ep-mlx/build_metal.rs) embeds

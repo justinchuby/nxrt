@@ -597,6 +597,123 @@ fn paired_history_uses_one_ticket_across_reversed_ports() {
     paired_feedback(plugin);
 }
 
+fn paired_wrapper() -> Graph {
+    // The fixture implements the two additions for both source and
+    // cached execution. Replace the first with an embedded partition.
+    let mut cached = paired_graph();
+    cached.set_opset_import("com.microsoft", 1);
+    let first = cached.topological_order().unwrap()[0];
+    {
+        let mut node = cached.node_mut(first);
+        node.set_op_type("EPContext");
+        node.set_domain("com.microsoft");
+        node.attributes_mut()
+            .insert("embed_mode".into(), Attribute::Int(1));
+        node.attributes_mut()
+            .insert("source".into(), Attribute::String(b"fixture".to_vec()));
+        node.attributes_mut().insert(
+            "ep_cache_context".into(),
+            Attribute::String(b"add".to_vec()),
+        );
+    }
+    cached
+}
+
+fn check_paired_publication(
+    provider: &PluginExecutionProvider,
+    session: &InferenceSession,
+    spec: &TensorStateSpec,
+) {
+    let plan = bind_pair(provider, session, spec, false);
+    let seed = spec
+        .initial(vec![
+            ("x", Tensor::from_f32(&[1], &[1.]).unwrap()),
+            ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
+        ])
+        .unwrap();
+    let head = plan.start(&seed).unwrap();
+    let step = plan
+        .warmup(reserve(&head), &[], &mut loans(&plan), 65536)
+        .unwrap();
+    assert_eq!(head.version().unwrap().epoch(), 0);
+    step.publish().unwrap();
+    let state = head.pin().unwrap();
+    assert_eq!(state.version().epoch(), 1);
+    let host = state
+        .get()
+        .download(&HostTensorAllocator::standalone())
+        .unwrap();
+    assert_eq!(host.get("v").unwrap().to_vec_f32(), [3.]);
+    assert_eq!(host.get("x").unwrap().to_vec_f32(), [4.]);
+}
+
+#[test]
+fn embedded_feedback_requires_the_exact_target_and_source_before_publication() {
+    let (_dir, plugin) = pair_fixture("embedded-pair", "validate-pair");
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            plugin,
+            Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+        )
+        .unwrap(),
+    );
+    let (group, spec) = paired_schema(false);
+    let build = || {
+        InferenceSession::builder()
+            .model_graph(paired_graph(), Default::default())
+            .execution_provider(provider.clone())
+            .weight_sharing_group(&group)
+    };
+    let encode = |g: &Graph| nxrt_loader::encode_model(&nxrt_loader::Model::new(g)).unwrap();
+    let bytes = encode(&paired_wrapper());
+    let reject = |wrapper: &[u8], info, reason: &str| {
+        let error = build()
+            .build_with_embedded_ep_context(wrapper, info)
+            .err()
+            .expect("rejected artifact must not run the source");
+        assert!(error.to_string().contains(reason), "{error}");
+    };
+    for info in ["gpu:8", "callback-error", "future-result"] {
+        reject(&bytes, Some(info), "unsupported target");
+    }
+    reject(&bytes, Some("defer"), "validator unavailable");
+    reject(&bytes, Some(" "), "nonempty");
+    reject(&bytes, Some("bad\0data"), "without NUL");
+    let mut reordered = paired_wrapper();
+    reordered.set_outputs(reordered.outputs().iter().copied().rev().collect());
+    reject(&encode(&reordered), None, "input/output contract");
+    reject(&encode(&paired_graph()), None, "EPContext");
+    let mut external = paired_wrapper();
+    let first = external.topological_order().unwrap()[0];
+    external
+        .node_mut(first)
+        .attributes_mut()
+        .insert("embed_mode".into(), Attribute::Int(0));
+    reject(&encode(&external), None, "embed_mode=1");
+    external
+        .node_mut(first)
+        .attributes_mut()
+        .insert("embed_mode".into(), Attribute::Int(2));
+    reject(&encode(&external), None, "embed_mode=1");
+    let mut nested = paired_wrapper();
+    let parent = nested.topological_order().unwrap()[1];
+    nested.set_subgraph(parent, "branch", external);
+    assert!(crate::epcontext::require_embedded(&nested).is_err());
+    let error = build()
+        .ep_context_cache_dir(".")
+        .build_with_embedded_ep_context(&bytes, None)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("disk caching"), "{error}");
+    // This validator rejects validation after any CreateEp call. The
+    // preceding errors must leave the same plugin available for the retry.
+    let session = build()
+        .build_with_embedded_ep_context(&bytes, Some(" gpu:7 "))
+        .unwrap();
+    drop(bytes);
+    check_paired_publication(&provider, &session, &spec);
+}
+
 #[test]
 fn cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch() {
     use crate::epcontext_cache::{EpContextDiskCache, publish_context};
@@ -618,22 +735,7 @@ fn cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch() {
             )
             .unwrap();
         let entry = cache.entry(&key);
-        // The fixture implements the two additions for both source and
-        // cached execution. Replace the first with an embedded partition.
-        let mut cached = graph.clone();
-        cached.set_opset_import("com.microsoft", 1);
-        let first = cached.topological_order().unwrap()[0];
-        let mut node = cached.node_mut(first);
-        node.set_op_type("EPContext");
-        node.set_domain("com.microsoft");
-        node.attributes_mut()
-            .insert("embed_mode".into(), Attribute::Int(1));
-        node.attributes_mut()
-            .insert("source".into(), Attribute::String(b"fixture".to_vec()));
-        node.attributes_mut().insert(
-            "ep_cache_context".into(),
-            Attribute::String(b"add".to_vec()),
-        );
+        let cached = paired_wrapper();
         let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&cached)).unwrap();
         let writer = entry.try_read().unwrap().try_replace().unwrap();
         publish_context(&entry.ctx_onnx_path, &bytes, Some(info)).unwrap();
@@ -663,27 +765,7 @@ fn cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch() {
                 .is_some(),
             hit
         );
-        let plan = bind_pair(&provider, &session, &spec, false);
-        let seed = spec
-            .initial(vec![
-                ("x", Tensor::from_f32(&[1], &[1.]).unwrap()),
-                ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
-            ])
-            .unwrap();
-        let head = plan.start(&seed).unwrap();
-        let step = plan
-            .warmup(reserve(&head), &[], &mut loans(&plan), 65536)
-            .unwrap();
-        assert_eq!(head.version().unwrap().epoch(), 0);
-        step.publish().unwrap();
-        let state = head.pin().unwrap();
-        assert_eq!(state.version().epoch(), 1);
-        let host = state
-            .get()
-            .download(&HostTensorAllocator::standalone())
-            .unwrap();
-        assert_eq!(host.get("v").unwrap().to_vec_f32(), [3.]);
-        assert_eq!(host.get("x").unwrap().to_vec_f32(), [4.]);
+        check_paired_publication(&provider, &session, &spec);
     }
 }
 

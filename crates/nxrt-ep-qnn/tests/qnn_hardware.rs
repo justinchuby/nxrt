@@ -2168,11 +2168,12 @@ fn htp_real_hardware_fp16_and_cross_session_shared_context() {
         (&g_ar64, "ar64_prefill", 64, &x64_bytes, &y64_bytes),
     ] {
         let model = context_replay::wrapper(graph, name, &saved);
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&model)).unwrap();
         let mut replay = nxrt_session::InferenceSession::builder()
-            .model_graph(model, Default::default())
+            .model_graph(graph.clone(), Default::default())
             .execution_provider(owner.clone())
             .weight_sharing_group(&group)
-            .build()
+            .build_with_embedded_ep_context(&bytes, None)
             .unwrap();
         let input =
             nxrt_session::Tensor::from_raw(DataType::Float16, vec![1, rows, hidden], x).unwrap();

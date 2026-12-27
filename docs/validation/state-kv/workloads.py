@@ -8,6 +8,13 @@ from pathlib import Path
 # Exact libtest names keep a physical-device variant from entering the default
 # run. Each target must report its own successes, even on a Bazel cache hit.
 CASES = {
+    "nxrt-loader-test": [
+        "limits::tests::inline_loading_rejects_external_tensors_before_file_resolution",
+    ],
+    "nxrt-ep-qnn-test": [
+        "mock::tests::shared_binary_feedback_keeps_publication_and_weights_separate",
+        "mock::tests::shared_binary_feedback_requires_matching_owner_target_and_static_tensors",
+    ],
     "nxrt-executor-test": [
         "selected::native_graph_tests::expert_dispatch_fixture::cache_selection::cold_execution_failure_does_not_publish_a_cached_expert",
         "selected::native_graph_tests::expert_dispatch_fixture::cache_selection::selected_cached_programs_survive_token_rebinding_and_large_batch_bypass",
@@ -20,6 +27,7 @@ CASES = {
         "epcontext_cache::tests::reload_restores_varying_axes_and_requires_the_ordered_feedback_interface",
         "plugin_interop::cuda::tests::runtime_api_table_validation_rejects_incomplete_or_mismatched_tables",
         "state::feedback::resident::tests::cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch",
+        "state::feedback::resident::tests::embedded_feedback_requires_the_exact_target_and_source_before_publication",
         "state::feedback::resident::tests::captured_banks_follow_actual_base_and_wait_for_readers",
         "state::feedback::resident::tests::declined_and_disabled_capture_keep_fixed_feedback",
         "state::feedback::resident::tests::growth::candidate_checkpoint_keeps_every_read_private_and_refunds_on_abort",

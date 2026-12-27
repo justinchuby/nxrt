@@ -24,6 +24,18 @@ pub fn load_ep_context_nodes(
     )?)
 }
 
+/// The authorized bytes cannot grant access to a second file via a
+/// residual control-flow branch or a secondary context.
+pub(super) fn require_embedded(graph: &Graph) -> Result<()> {
+    for node in ep_context_nodes(graph) {
+        node.require_embedded()?;
+    }
+    for subgraph in graph.subgraphs().values() {
+        require_embedded(subgraph)?;
+    }
+    Ok(())
+}
+
 /// Pre-validate `com.microsoft::EPContext` nodes recursively across the root
 /// graph and all nested subgraphs before handing them to an ORT plugin EP's
 /// `GetCapability`/`Compile` callbacks: every `main_context=1` external sidecar

@@ -302,6 +302,32 @@ fn valid_compatibility(info: &str) -> bool {
     !info.trim().is_empty() && !info.contains('\0')
 }
 
+/// A distributed artifact with an explicit validation requirement cannot
+/// rely on the best-effort policy used by a local disk cache.
+pub(super) fn require_compatible_plugin(
+    plugin: Option<&crate::PluginExecutionProvider>,
+    info: &str,
+) -> Result<()> {
+    let reject = |reason: &str| {
+        nxrt_loader::LoaderError::EpContext(format!(
+            "embedded context compatibility check failed ({reason}), select the matching plugin and device or rebuild from source"
+        ))
+    };
+    if !valid_compatibility(info) {
+        return Err(reject("expected nonempty plugin data without NUL").into());
+    }
+    let plugin = plugin.ok_or_else(|| reject("no primary plugin"))?;
+    match plugin.library()?.validate_compiled_model_compatibility(
+        plugin.spec().registration(),
+        plugin.spec().device_type(),
+        info,
+    )? {
+        PluginModelCompatibility::Optimal | PluginModelCompatibility::PreferRecompilation => Ok(()),
+        PluginModelCompatibility::Unsupported => Err(reject("unsupported target").into()),
+        PluginModelCompatibility::Unavailable => Err(reject("validator unavailable").into()),
+    }
+}
+
 /// Unlock at the end of this lease. Closing one descriptor can leave
 /// the lock live while a subprocess still holds a duplicate.
 pub(super) struct CacheLock(std::fs::File);
@@ -802,7 +828,9 @@ pub(super) fn restore_boundary(source: &Graph, cached: &mut Graph) -> Result<()>
         .into_iter()
         .all(matches)
     {
-        return Err(SessionError::Internal("cached EPContext is missing or has a different input/output contract; recompile from the source graph".into()));
+        return Err(nxrt_loader::LoaderError::EpContext(
+            "compiled wrapper is missing EPContext or has a different input/output contract, recompile from the source graph".into()
+        ).into());
     }
     for (port, axis) in source.varying_boundary_extents() {
         cached.declare_varying_boundary_extent(port, axis);
@@ -1192,8 +1220,8 @@ mod tests {
         let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
         let result = crate::SessionBuilder::new()
             .model_bytes(bytes)
-            .build_prepared(None, Some(&graph));
-        let Err(SessionError::Internal(reason)) = result else {
+            .build_prepared(None, crate::ContextBuild::Restore(&graph));
+        let Err(SessionError::Load(nxrt_loader::LoaderError::EpContext(reason))) = result else {
             panic!("ordinary graph was accepted as a cached EPContext");
         };
         assert!(reason.contains("recompile from the source graph"));

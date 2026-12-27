@@ -965,6 +965,15 @@ impl Default for ExecutionPolicy {
 
 type HostCoverAdmission = Box<dyn FnMut(&hetero::HeterogeneousPlan) -> Result<bool> + Send + Sync>;
 
+enum ContextBuild<'a> {
+    Source,
+    Embedded {
+        wrapper: &'a [u8],
+        compatibility: Option<&'a str>,
+    },
+    Restore(&'a nxrt_ir::Graph),
+}
+
 /// Builder for advanced session configuration.
 #[derive(Default)]
 pub struct SessionBuilder {
@@ -1354,7 +1363,29 @@ impl SessionBuilder {
     /// explicitly requested in a CUDA-enabled build. "Compile" resolves a
     /// kernel per node into the shape-keyed cache.
     pub fn build(self) -> Result<InferenceSession> {
-        self.build_prepared(None, None).map(|(session, _)| session)
+        self.build_prepared(None, ContextBuild::Source)
+            .map(|(session, _)| session)
+    }
+
+    /// Restore a host-authorized ONNX wrapper against the configured source.
+    /// The caller must independently match graph, weights, semantics and target
+    /// and authenticate the wrapper and any plugin compatibility string together.
+    /// This checks the source boundary and provider admission, not equivalence.
+    /// An explicit compatibility string requires a positive plugin verdict.
+    /// A rejected wrapper returns an error without silently compiling the source.
+    pub fn build_with_embedded_ep_context(
+        self,
+        wrapper: &[u8],
+        compatibility: Option<&str>,
+    ) -> Result<InferenceSession> {
+        self.build_prepared(
+            None,
+            ContextBuild::Embedded {
+                wrapper,
+                compatibility,
+            },
+        )
+        .map(|(session, _)| session)
     }
 
     /// Lower proven ordinary matrix updates before optimization and compilation.
@@ -1367,7 +1398,7 @@ impl SessionBuilder {
         InferenceSession,
         Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
     )> {
-        self.build_prepared(Some(sources), None)
+        self.build_prepared(Some(sources), ContextBuild::Source)
     }
 
     fn resolve_providers(&mut self) -> Result<ExecutionProviderOrder> {
@@ -1511,15 +1542,52 @@ impl SessionBuilder {
         })
     }
 
+    // Both disk cache hits and explicitly supplied artifacts must retain
+    // the caller's execution policy, funding and sibling resource ownership.
+    fn context_builder(&self, providers: ExecutionProviderOrder) -> Self {
+        let mut builder = Self::new()
+            .execution_providers(providers)
+            .load_limits(self.load_limits)
+            .runtime_policy(self.runtime_policy)
+            .warmup(self.warmup_shapes.clone());
+        for (port, axis, extent) in &self.dimension_overrides {
+            builder = builder.dimension_override(port.clone(), *axis, *extent);
+        }
+        if let Some(storage) = self.sibling_storage.clone() {
+            builder = builder.sibling_executor_storage(storage);
+        }
+        if let Some(cpu) = self.cpu_fallback_provider.clone() {
+            builder = builder.cpu_fallback_provider(cpu);
+        }
+        if let Some(group) = &self.weight_sharing_group {
+            builder = builder.weight_sharing_group(group);
+        }
+        if let Some(profile_name) = &self.weight_sharing_profile_name {
+            builder = builder.weight_sharing_profile_name(profile_name.clone());
+        }
+        builder.execution_resources = self.execution_resources.clone();
+        builder.external_mapping_admission = self.external_mapping_admission.clone();
+        builder
+    }
+
     fn build_prepared(
         mut self,
         sources: Option<&[nxrt_ir::parameter_overlay::ParameterSource]>,
-        cached_source: Option<&nxrt_ir::Graph>,
+        context: ContextBuild<'_>,
     ) -> Result<(
         InferenceSession,
         Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
     )> {
         let ep_context_config = Self::parse_options(&self.options)?;
+        if matches!(context, ContextBuild::Embedded { .. })
+            && (self.compiled_host_placement.is_some()
+                || ep_context_config.enable
+                || self.ep_context_cache_dir.is_some())
+        {
+            return Err(nxrt_loader::LoaderError::EpContext(
+                "embedded restore requires a single source, disable compiled Host covers, context export and disk caching".into()
+            ).into());
+        }
         if self.compiled_host_placement.is_some() {
             let unsupported = [
                 (
@@ -1590,7 +1658,8 @@ impl SessionBuilder {
             && self.cpu_fallback_provider.is_none()
             && self.execution_resources.is_none()
             && self.varying_boundary_extents.is_empty()
-            && self.ep_context_cache_dir.is_none();
+            && self.ep_context_cache_dir.is_none()
+            && !matches!(context, ContextBuild::Embedded { .. });
 
         let target_is_gpu = match &self.execution_policy {
             ExecutionPolicy::Auto(device) => device_preference_is_gpu(device),
@@ -1609,7 +1678,7 @@ impl SessionBuilder {
         state::require_portable(&graph)?;
         executor::prepare_execution(&mut graph)?;
         apply_dimension_overrides(&mut graph, &self.dimension_overrides)?;
-        if let Some(source) = cached_source {
+        if let ContextBuild::Restore(source) = context {
             epcontext_cache::restore_boundary(source, &mut graph)?;
         } else {
             shape_specialization::declare_varying_extents(
@@ -1788,6 +1857,38 @@ impl SessionBuilder {
                 .all(|&ep| ep == nxrt_ep_api::EpId(0))
         });
 
+        if let ContextBuild::Embedded {
+            wrapper,
+            compatibility,
+        } = context
+        {
+            if !plan_allows_primary_plugin_cache || epcontext_cache::has_context(&graph) {
+                return Err(nxrt_loader::LoaderError::EpContext(
+                    "embedded restore requires an ordinary source on the primary provider, supply the original tensor graph and compatible placement".into()
+                ).into());
+            }
+            let (compiled, owner) =
+                nxrt_loader::load_inline_model_bytes(wrapper, &self.load_limits)?;
+            epcontext::require_embedded(&compiled)?;
+            let primary = providers
+                .primary
+                .as_any()
+                .and_then(|any| any.downcast_ref::<PluginExecutionProvider>());
+            if let Some(info) = compatibility {
+                epcontext_cache::require_compatible_plugin(primary, info)?;
+            }
+            if let Some(plugin) = primary {
+                providers.primary = std::sync::Arc::new(plugin.without_ep_context_dump()?);
+            }
+            let (mut restored, _) = self
+                .context_builder(providers)
+                .model_graph(compiled, owner)
+                .build_prepared(None, ContextBuild::Restore(&graph))?;
+            restored.model_metadata = model_metadata;
+            restored.placement_plan = placement_plan;
+            return Ok((restored, parameter_inputs));
+        }
+
         if let Some(cache_dir) = self.ep_context_cache_dir.as_deref()
             && plan_allows_primary_plugin_cache
             && parameter_inputs.is_empty()
@@ -1849,33 +1950,9 @@ impl SessionBuilder {
             {
                 let mut reload_providers = providers.clone();
                 reload_providers.primary = std::sync::Arc::new(reload_ep);
-                let mut reload_builder = SessionBuilder::new()
-                    .model(&ctx_path)
-                    .execution_providers(reload_providers)
-                    .load_limits(self.load_limits)
-                    .runtime_policy(self.runtime_policy)
-                    .warmup(self.warmup_shapes.clone());
-                for (port, axis, extent) in &self.dimension_overrides {
-                    reload_builder =
-                        reload_builder.dimension_override(port.clone(), *axis, *extent);
-                }
-                if let Some(storage) = self.sibling_storage.clone() {
-                    reload_builder = reload_builder.sibling_executor_storage(storage);
-                }
-                if let Some(cpu) = self.cpu_fallback_provider.clone() {
-                    reload_builder = reload_builder.cpu_fallback_provider(cpu);
-                }
-                if let Some(group) = &self.weight_sharing_group {
-                    reload_builder = reload_builder.weight_sharing_group(group);
-                }
-                if let Some(profile_name) = &self.weight_sharing_profile_name {
-                    reload_builder =
-                        reload_builder.weight_sharing_profile_name(profile_name.clone());
-                }
-                reload_builder.execution_resources = self.execution_resources.clone();
-                reload_builder.external_mapping_admission = self.external_mapping_admission.clone();
+                let reload_builder = self.context_builder(reload_providers).model(&ctx_path);
                 if let Ok((mut cached_session, _)) =
-                    reload_builder.build_prepared(None, Some(&graph))
+                    reload_builder.build_prepared(None, ContextBuild::Restore(&graph))
                 {
                     // The wrapper describes the compiled graph, not the caller's model.
                     cached_session.model_metadata = model_metadata;

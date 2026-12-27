@@ -175,6 +175,21 @@ impl<'g> EpContextNode<'g> {
         Ok(())
     }
 
+    /// Check a self-contained wrapper strictly, including ill-typed modes
+    /// that the permissive interchange reader otherwise treats as absent.
+    pub fn require_embedded(&self) -> Result<(), LoaderError> {
+        self.validate_target()?;
+        if let Some(mode) = self.inner.attributes.get(attr::EMBED_MODE)
+            && mode.as_int() != Some(1)
+        {
+            return Err(LoaderError::EpContext(format!(
+                "EPContext node {:?} is not self-contained, re-export with embed_mode=1",
+                self.node
+            )));
+        }
+        Ok(())
+    }
+
     /// The node's variadic input value slots (partition boundary inputs, in
     /// order). `None` slots preserve positional arity for skipped optionals.
     pub fn inputs(&self) -> &'g [Option<ValueId>] {

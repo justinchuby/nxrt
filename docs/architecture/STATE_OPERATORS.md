@@ -351,6 +351,13 @@ static dimensions and retain the original invocation guards. The
 also exercise a failed lazy projection. The previous row plan and caller's
 version remain usable without touching the store.
 
+For a compiled tensor stage, the host can [select an embedded wrapper](../genai/MODEL_PACKAGE.md)
+against the original graph. Check its ordered ports, symbolic equalities and
+provider compatibility before dispatch. Preserve varying axes and the caller's
+resource group. Only immutable compiled resources can be reused this way.
+Each session still binds its own feedback and each writer still needs a ticket.
+An artifact grants no access to a live version or authority to publish it.
+
 An explicit checkpoint must cover every advancing cursor. The prepared
 tensor projection, guarded KV session and tensor feedback binding check
 the provider's logical state inventory before the first call. A seeded
