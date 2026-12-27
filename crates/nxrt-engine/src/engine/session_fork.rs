@@ -13,6 +13,8 @@ pub enum SessionForkParticipantKind {
     Kv,
     RecurrentOrConvolution,
     GenericFeatureState,
+    /// A declared slot whose representation stays private to its owner.
+    OpaqueSlot,
     KernelExecutionState,
     TokenContextHistory,
     RandomState,
@@ -410,7 +412,7 @@ impl Engine {
                 "failed to reserve the child workflow-session entry: {error}"
             ))
         })?;
-        let child = self.workflow_session_ids.mint();
+        let child = self.fresh_workflow_session_id();
         self.workflow
             .install_session_fork(&child.to_string(), prepared.snapshot)
             .map_err(|error| SessionForkError::Publication(format!("{error:#}")))?;
@@ -469,6 +471,18 @@ fn workflow_fork_participants(
         ),
     ];
     let mut roots = BTreeSet::new();
+    for (name, group) in state_plan.opaque_slots().groups() {
+        roots.insert(name.as_str());
+        for (id, slot) in &group.binding.slots {
+            let ty = &slot.value_type;
+            participants.push(SessionForkParticipant::new(
+                SessionForkParticipantKind::OpaqueSlot,
+                id,
+                format!("{}::{} in slot group {name}", ty.domain, ty.name),
+                backend,
+            ));
+        }
+    }
     for (_, cell) in state_plan
         .session_cells()
         .filter(|(_, cell)| cell.transaction.required)
@@ -505,27 +519,18 @@ fn workflow_fork_participants(
             backend,
         ));
     }
-    let groups = state_plan.recovery_groups(roots).map_err(|name| {
-        SessionForkError::UnsupportedParticipant {
-            participant: "workflow.state_service".to_string(),
-            state: name.to_string(),
-            state_type: "unresolved state-service group".to_string(),
-            backend: backend.to_string(),
-            reason: "declare every recovery dependency before preparing a session fork".to_string(),
-        }
-    })?;
-    for name in groups {
-        let service = state_plan
-            .tensor_group(name)
-            .ok_or_else(|| SessionForkError::UnsupportedParticipant {
-                participant: "workflow.state_service".to_owned(),
-                state: name.to_owned(),
-                state_type: "opaque group".to_owned(),
-                backend: backend.to_owned(),
-                reason: "tensor workflow forks cannot retain an opaque dependency, use a complete managed snapshot".to_owned(),
-            })?;
-        require_branch_access(name, service.binding.kind, &service.recovery, backend)?;
-        for to in &service.recovery.coordinate_with {
+    let unresolved = |name: &str| SessionForkError::UnsupportedParticipant {
+        participant: "workflow.state_service".to_string(),
+        state: name.to_string(),
+        state_type: "unresolved state-service group".to_string(),
+        backend: backend.to_string(),
+        reason: "declare every recovery dependency before preparing a session fork".to_string(),
+    };
+    for name in state_plan.recovery_groups(roots).map_err(unresolved)? {
+        let recovery = state_plan.recovery(name).ok_or_else(|| unresolved(name))?;
+        let kind = state_plan.tensor_group(name).map(|s| s.binding.kind);
+        require_branch_access(name, kind, recovery, backend)?;
+        for to in &recovery.coordinate_with {
             participants.push(SessionForkParticipant::new(
                 SessionForkParticipantKind::SpeculativeCascade,
                 format!("{name}->{to}"),
@@ -558,7 +563,7 @@ fn workflow_fork_participants(
 
 fn require_branch_access(
     name: &str,
-    kind: nxrt_metadata::StateKind,
+    kind: Option<nxrt_metadata::StateKind>,
     policy: &nxrt_metadata::StateRecovery,
     backend: &str,
 ) -> Result<(), SessionForkError> {
@@ -568,7 +573,7 @@ fn require_branch_access(
     Err(SessionForkError::UnsupportedParticipant {
         participant: "workflow.state_service".to_string(),
         state: name.to_string(),
-        state_type: format!("{kind:?} state service"),
+        state_type: kind.map_or_else(|| "opaque slot group".into(), |kind| format!("{kind:?} state service")),
         backend: backend.to_string(),
         reason: "recovery.branch_access denies an independent session. Require explicit authorization before preparing a fork".to_string(),
     })
