@@ -213,3 +213,132 @@ fn incompatible_sibling_appends_fail_before_binding() -> anyhow::Result<()> {
     assert!(err.contains("key width"), "{err}");
     Ok(())
 }
+
+#[test]
+fn prepared_kv_and_runtime_lowering_share_history_from_one_archive() -> anyhow::Result<()> {
+    use nxrt_ir::state::{lower_kv, uses_state_domain};
+    use nxrt_loader::{Model, encode_model, load_model_ir_bytes};
+    use onnx_model_package::{
+        PreparedSelection, PreparedTarget, SelectionRequest, archive::PackageWriter,
+    };
+    use std::fs;
+
+    let (source, binding) = reload()?;
+    let original = encode_model(&Model::new(&source))?;
+    let export = lower_kv(source, &[binding]).map_err(anyhow::Error::msg)?;
+    let prepared = encode_model(&Model::new(&export.graph))?;
+    let target = PreparedTarget {
+        graph: "two-readers-v1".into(),
+        weights: "none-v1".into(),
+        semantics: format!("kv-{VERSION}"),
+        provider_abi: "cpu-v1".into(),
+        compiler_abi: "lower-kv-v1".into(),
+        runtime_abi: "tensor-v1".into(),
+        device: "cpu".into(),
+        precision: "fp32".into(),
+        shape: "one-row".into(),
+        capacity: binding.capacity.to_string(),
+        options: "default".into(),
+    };
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schema_version":"1.0", "components":{"model":{"component_name":"model","variants":{
+            "cpu":{"variant_directory":"v","executor_info":{"nxrt":{
+                "model_file":"source.onnx",
+                "prepared_v1":[{"target":target,"file":"tensor.onnx"}]
+            }}}
+        }}}
+    }))?;
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("state.nxrtpackage");
+    let mut writer = PackageWriter::new(fs::File::create(&archive)?);
+    for (member, bytes) in [
+        ("manifest.json", &manifest),
+        ("v/source.onnx", &original),
+        ("v/tensor.onnx", &prepared),
+    ] {
+        fs::create_dir_all(dir.path().join(member).parent().unwrap())?;
+        fs::write(dir.path().join(member), bytes)?;
+        writer = writer.add_file(member, bytes.len() as u64, bytes.as_slice())?;
+    }
+    drop(writer.finish()?);
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let request = SelectionRequest::named("cpu");
+    for path in [dir.path(), archive.as_path()] {
+        let empty = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2])?;
+        let mut history = [empty.clone(), empty];
+        for (step, capacity) in [16, 32].into_iter().enumerate() {
+            let (graph, weights, selection) = nxrt_model_io::with_package_graph(
+                path,
+                None,
+                &request,
+                &limits,
+                None,
+                |graph, weights, artifacts| {
+                    assert!(uses_state_domain(&graph));
+                    assert!(graph.initializers().is_empty());
+                    assert_eq!(encode_model(&Model::new(&graph)).unwrap(), original);
+                    let profile = PreparedTarget {
+                        capacity: capacity.to_string(),
+                        ..target.clone()
+                    };
+                    // Keep the opened archive but replace its pathname before reading the plan.
+                    #[cfg(unix)]
+                    if path == archive && step == 0 {
+                        fs::rename(path, dir.path().join("pinned"))?;
+                        fs::write(path, b"replacement")?;
+                    }
+                    let selected = artifacts.load_prepared(
+                        &profile,
+                        prepared.len() as u64,
+                        |candidate, bytes| {
+                            assert_eq!(step, 0);
+                            candidate == &target && bytes == prepared
+                        },
+                    )?;
+                    Ok((graph, weights, selected))
+                },
+            )?;
+            #[cfg(unix)]
+            if path == archive && step == 0 {
+                fs::rename(dir.path().join("pinned"), path)?;
+            }
+            let input = NativeKvInput {
+                input: graph.inputs()[0],
+                capacity: capacity.try_into()?,
+            };
+            inspect_kv(&graph, &[input]).map_err(anyhow::Error::msg)?;
+            let tensor = match (step, selection) {
+                (0, PreparedSelection::Admitted(bytes)) => load_model_ir_bytes(&bytes, &limits)?,
+                (1, PreparedSelection::Incompatible) => {
+                    lower_kv(graph, &[input]).map_err(anyhow::Error::msg)?.graph
+                }
+                other => anyhow::bail!("unexpected prepared selection {other:?}"),
+            };
+            let names = tensor.inputs()[..2]
+                .iter()
+                .map(|&id| tensor.value(id).name.clone().unwrap())
+                .collect::<Vec<_>>();
+            let feedback = fixture_binding(&tensor, capacity);
+            let mut session = InferenceSession::builder()
+                .device(nxrt_session::DevicePreference::Cpu)
+                .build_kv_graph(tensor, weights, &[feedback])?;
+            let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+            let k = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?;
+            let v = Tensor::from_f32(&[1, 1, 1, 2], &[step as f32 * 2., 4.])?;
+            let result = session.run(&[
+                (names[0].as_str(), &history[0]),
+                (names[1].as_str(), &history[1]),
+                ("k", &k),
+                ("v", &v),
+                ("q", &q),
+                ("q2", &q),
+            ])?;
+            for context in &result[..2] {
+                assert_eq!(context.to_vec_f32(), [step as f32, 4., step as f32, 4.]);
+            }
+            history = [result[2].clone(), result[3].clone()];
+            assert_eq!(history[1].shape[2], step + 1);
+        }
+    }
+    Ok(())
+}

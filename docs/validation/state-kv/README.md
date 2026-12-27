@@ -272,6 +272,18 @@ latency belong to separate application experiments.
 |Device fixture|Check feedback bank ownership, replay eviction, recovery, cross-session staging and a local copy decline followed by explicit Host transfer. Check EPContext port order and plugin table compatibility.|
 |Rejected|Implicit draws in a closed loop, incompatible slot extents and incomplete API tables fail admission. A failed device copy or uncertain submission cannot be retried as a decline.|
 
+#### Prepared KV graph and runtime fallback
+
+The [package test](../../../crates/nxrt-engine/tests/state_kv_pages/native.rs)
+loads an opaque graph and an approved, pre-lowered tensor graph from the
+same variant. Repeat with a directory and a single ZIP. Two readers attend
+to the first row at capacity 16. At capacity 32 the target misses and the
+second session lowers the source at runtime. Check both contexts and the
+two-row successor. On Unix the test also replaces the archive path between
+source loading and artifact selection. Both reads use the original file.
+This exercises portable graph preparation. Hardware binary reload remains
+a separate check.
+
 #### Compiled feedback reuse
 
 When a cached wrapper includes a compatibility sidecar, a Device plugin

@@ -1,6 +1,6 @@
 //! Optional prepared artifacts for an already selected semantic variant.
 //! Runtime planning remains available without inspecting or loading a binary.
-use super::{PackageError, SelectedVariantIndex};
+use super::{ExecutorInfo, PackageError, SelectedVariantIndex};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Read};
 
@@ -67,27 +67,62 @@ pub enum PreparedSelection {
     Admitted(Vec<u8>),
 }
 
-impl SelectedVariantIndex<'_> {
-    pub(super) fn prepared_artifacts(&self) -> Result<Vec<PreparedArtifact>, PackageError> {
-        let Some(index) = self.executor_info.unknown_fields.get("prepared_v1") else {
+impl ExecutorInfo {
+    pub(super) fn prepared_artifacts(
+        &self,
+        variant: &str,
+    ) -> Result<Vec<PreparedArtifact>, PackageError> {
+        let Some(index) = self.unknown_fields.get("prepared_v1") else {
             return Ok(Vec::new());
         };
-        let candidates = Vec::<PreparedArtifact>::deserialize(index).map_err(|e| {
-            PackageError::Invalid(format!("variant {:?} prepared_v1: {e}", self.variant_name))
-        })?;
+        let candidates = Vec::<PreparedArtifact>::deserialize(index)
+            .map_err(|e| PackageError::Invalid(format!("variant {variant:?} prepared_v1: {e}")))?;
         let mut seen = std::collections::HashSet::new();
         for candidate in &candidates {
             candidate.target.validate()?;
             if !seen.insert(&candidate.target) {
                 return Err(PackageError::Invalid(format!(
-                    "ambiguous prepared_v1 target for variant {:?}",
-                    self.variant_name
+                    "ambiguous prepared_v1 target for variant {variant:?}"
                 )));
             }
         }
         Ok(candidates)
     }
 
+    pub(super) fn load_prepared(
+        &self,
+        variant: &str,
+        target: &PreparedTarget,
+        byte_limit: u64,
+        read: impl FnOnce(&str) -> Result<Vec<u8>, PackageError>,
+        approve: impl FnOnce(&PreparedTarget, &[u8]) -> bool,
+    ) -> Result<PreparedSelection, PackageError> {
+        target.validate()?;
+        let candidates = self.prepared_artifacts(variant)?;
+        if candidates.is_empty() {
+            return Ok(PreparedSelection::Absent);
+        }
+        let Some(PreparedArtifact { file, .. }) =
+            candidates.into_iter().find(|a| a.target == *target)
+        else {
+            return Ok(PreparedSelection::Incompatible);
+        };
+        let bytes = read(&file)?;
+        if bytes.is_empty() || bytes.len() as u64 > byte_limit {
+            return Err(PackageError::Invalid(format!(
+                "prepared artifact {file:?} requires 1..={byte_limit} bytes"
+            )));
+        }
+        if !approve(target, &bytes) {
+            return Err(PackageError::Invalid(format!(
+                "host rejected prepared artifact {file:?} for variant {variant:?}"
+            )));
+        }
+        Ok(PreparedSelection::Admitted(bytes))
+    }
+}
+
+impl SelectedVariantIndex<'_> {
     /// Resolve at most one exact candidate under the package path policy.
     /// The embedding host must approve the bytes *for this target* using its
     /// independent trust policy. A match alone conveys no trust. Selected file
@@ -98,38 +133,25 @@ impl SelectedVariantIndex<'_> {
         byte_limit: u64,
         approve: impl FnOnce(&PreparedTarget, &[u8]) -> bool,
     ) -> Result<PreparedSelection, PackageError> {
-        target.validate()?;
-        let candidates = self.prepared_artifacts()?;
-        if candidates.is_empty() {
-            return Ok(PreparedSelection::Absent);
-        }
-        let Some(PreparedArtifact { file, .. }) =
-            candidates.into_iter().find(|a| a.target == *target)
-        else {
-            return Ok(PreparedSelection::Incompatible);
-        };
-        let path = self.resolve_artifact(&file)?;
-        let io = |source| PackageError::Io {
-            path: path.clone(),
-            source,
-        };
-        let mut bytes = Vec::new();
-        File::open(&path)
-            .map_err(io)?
-            .take(byte_limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(io)?;
-        if bytes.is_empty() || bytes.len() as u64 > byte_limit {
-            return Err(PackageError::Invalid(format!(
-                "prepared artifact {file:?} requires 1..={byte_limit} bytes"
-            )));
-        }
-        if !approve(target, &bytes) {
-            return Err(PackageError::Invalid(format!(
-                "host rejected prepared artifact {file:?} for variant {:?}",
-                self.variant_name
-            )));
-        }
-        Ok(PreparedSelection::Admitted(bytes))
+        self.executor_info.load_prepared(
+            &self.variant_name,
+            target,
+            byte_limit,
+            |file| {
+                let path = self.resolve_artifact(file)?;
+                let io = |source| PackageError::Io {
+                    path: path.clone(),
+                    source,
+                };
+                let mut bytes = Vec::new();
+                File::open(&path)
+                    .map_err(io)?
+                    .take(byte_limit.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .map_err(io)?;
+                Ok(bytes)
+            },
+            approve,
+        )
     }
 }

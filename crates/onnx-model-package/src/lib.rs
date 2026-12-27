@@ -3,6 +3,7 @@
 pub mod archive;
 
 mod graph;
+pub use graph::ArchiveGraphIndex;
 mod prepared;
 pub use prepared::{PreparedArtifact, PreparedSelection, PreparedTarget};
 
@@ -592,7 +593,7 @@ impl ModelPackage {
             for (variant_name, variant) in &component.variants {
                 let index = self.describe_selected(component_name, variant_name, variant)?;
                 index.resolve()?;
-                for artifact in index.prepared_artifacts()? {
+                for artifact in index.executor_info.prepared_artifacts(variant_name)? {
                     index.resolve_artifact(&artifact.file)?;
                 }
             }

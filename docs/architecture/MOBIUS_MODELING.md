@@ -731,9 +731,11 @@ the original checkpoint and uses separate sessions for its two steps.
 A provider can still make its own packed copy.
 
 Applications may serialize an array of `onnx_model_package::PreparedArtifact`
-as `executor_info.nxrt.prepared_v1`. Use `ModelPackage::select_index` and
-`SelectedVariantIndex::load_prepared` only when the host has independently
-established the following identities from the admitted graph and live target.
+as `executor_info.nxrt.prepared_v1`. For both directory and ZIP packages,
+[`with_package_graph`](../genai/MODEL_PACKAGE.md#44-session-loading)
+binds the source and lets the caller request a prepared payload from
+that variant. The host independently establishes the following identities
+from the admitted graph and live target.
 
 |PreparedTarget fields|What must agree|
 |---|---|
@@ -753,7 +755,7 @@ The package library never infers compatibility from filenames or a provider name
   An index entry cannot grant either. Load the returned bytes, without
   reopening a filename. An ambiguous, missing, oversized or rejected matched
   artifact is an error.
-- Full package validation checks every indexed file. It cannot verify whether
+- Full directory package validation checks every indexed file. It cannot verify whether
   binary contents are suitable for a device. Default execution does not
   load prepared files. This API provides optional admission and fallback.
   Export and execution of native binaries belong to their providers.
