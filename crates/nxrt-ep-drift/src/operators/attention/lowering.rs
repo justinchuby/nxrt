@@ -1087,6 +1087,68 @@ pub(crate) fn softmax_with_bound<B: AttentionBuilder>(
     builder.emit_attention(&inputs, shape, Some([queries, heads, 1]), &code)
 }
 
+/// Bind the physical query and its shader coordinates together. An elided
+/// reshape can expose heads along width only for a single batch and token.
+fn decode_query(
+    query: crate::drift::builder::Value,
+) -> Result<(crate::drift::builder::Value, &'static str)> {
+    let [b, heads, q, depth] = query.shape();
+    let stored = query.storage_view()?;
+    if b == 1 && q == 1 && stored.shape() == [1, 1, heads, depth] {
+        Ok((stored, "args.query.Read(y, 0, d, 0)"))
+    } else {
+        Ok((query, "args.query.Read(0, y, d, 0)"))
+    }
+}
+
+fn decode_read(
+    tensor: &str,
+    lane: &str,
+    channels: i32,
+    keys: i32,
+    flat: Option<([i32; 4], super::FlatCache)>,
+) -> String {
+    match flat {
+        Some((_, storage)) => flat_cache_read(
+            tensor,
+            &format!("value_head * {keys} + token"),
+            lane,
+            channels,
+            storage,
+        ),
+        None => format!("args.{tensor}.Read(token, value_head, {lane}, 0)"),
+    }
+}
+
+#[test]
+fn decode_reads_keep_independent_cache_widths_and_lane_names() {
+    use super::FlatCache;
+    assert_eq!(
+        decode_read("key", "d", 64, 37, None),
+        "args.key.Read(token, value_head, d, 0)"
+    );
+    for lane in ["vl", "slice"] {
+        let read = decode_read(
+            "values",
+            lane,
+            96,
+            37,
+            Some(([1, 2, 37, 96], FlatCache::PackedF16)),
+        );
+        assert!(read.contains(&format!("(value_head * 37 + token) * 12 + {lane} / 2")));
+    }
+    assert_eq!(
+        decode_read(
+            "key",
+            "d",
+            64,
+            37,
+            Some(([1, 2, 37, 64], FlatCache::Float32))
+        ),
+        "args.key.Read(0, 0, (value_head * 37 + token) * 16 + d, 0)"
+    );
+}
+
 /// Single-query attention with scores and probabilities in workgroup storage.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score_softmax_value_decode(
@@ -1102,33 +1164,11 @@ pub(crate) fn score_softmax_value_decode(
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     let [b, heads, q, depth] = query.shape();
-    let stored_query = query.storage_view()?;
-    let width_major_query = b == 1 && q == 1 && stored_query.shape() == [1, 1, heads, depth];
-    let query_port = if width_major_query {
-        stored_query
-    } else {
-        query
-    };
-    let read_query = if width_major_query {
-        "args.query.Read(y, 0, d, 0)"
-    } else {
-        "args.query.Read(0, y, d, 0)"
-    };
+    let (query_port, read_query) = decode_query(query)?;
     let [_, kh, keys, width] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
     let root_scale = literal(scale.sqrt());
     let negative_infinity = literal(f32::NEG_INFINITY);
-    let read_key = flat_key.map_or_else(
-        || "args.key.Read(token, value_head, d, 0)".to_owned(),
-        |(_, storage)| {
-            flat_cache_read(
-                "key",
-                &format!("value_head * {keys} + token"),
-                "d",
-                depth,
-                storage,
-            )
-        },
-    );
+    let read_key = decode_read("key", "d", depth, keys, flat_key);
     let head_group = heads / kh;
     let d_slices = (depth / 4) as usize;
     let v_slices = (width / 4) as usize;
@@ -1146,18 +1186,7 @@ pub(crate) fn score_softmax_value_decode(
     } else {
         blocks.to_string()
     };
-    let read_value = flat_value.map_or_else(
-        || "args.values.Read(token, value_head, slice, 0)".to_owned(),
-        |(_, storage)| {
-            flat_cache_read(
-                "values",
-                &format!("value_head * {keys} + token"),
-                "slice",
-                width,
-                storage,
-            )
-        },
-    );
+    let read_value = decode_read("values", "slice", width, keys, flat_value);
     let q_sh_decl = if use_q_sh {
         format!("  threadgroup float4 q_sh[{d_slices}];\n")
     } else {
@@ -1384,45 +1413,10 @@ pub(crate) fn score_softmax_value_decode_split_k(
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     let [b, heads, q, depth] = query.shape();
-    let stored_query = query.storage_view()?;
-    let width_major_query = b == 1 && q == 1 && stored_query.shape() == [1, 1, heads, depth];
-    let query_port = if width_major_query {
-        stored_query
-    } else {
-        query
-    };
-    let read_query = if width_major_query {
-        "args.query.Read(y, 0, d, 0)"
-    } else {
-        "args.query.Read(0, y, d, 0)"
-    };
+    let (query_port, read_query) = decode_query(query)?;
     let [_, kh, keys, width] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
     let root_scale = literal(scale.sqrt());
     let negative_infinity = literal(f32::NEG_INFINITY);
-    let read_key = flat_key.map_or_else(
-        || "args.key.Read(token, value_head, d, 0)".to_owned(),
-        |(_, storage)| {
-            flat_cache_read(
-                "key",
-                &format!("value_head * {keys} + token"),
-                "d",
-                depth,
-                storage,
-            )
-        },
-    );
-    let read_value = flat_value.map_or_else(
-        || "args.values.Read(token, value_head, vl, 0)".to_owned(),
-        |(_, storage)| {
-            flat_cache_read(
-                "values",
-                &format!("value_head * {keys} + token"),
-                "vl",
-                width,
-                storage,
-            )
-        },
-    );
     let (read_key, read_value) = if tail.is_some() {
         let past = keys - 1;
         (
@@ -1436,7 +1430,10 @@ pub(crate) fn score_softmax_value_decode_split_k(
             ),
         )
     } else {
-        (read_key, read_value)
+        (
+            decode_read("key", "d", depth, keys, flat_key),
+            decode_read("values", "vl", width, keys, flat_value),
+        )
     };
     let head_group = heads / kh;
     let d_slices = (depth / 4) as usize;
@@ -2265,46 +2262,13 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
     flat_value: Option<([i32; 4], super::FlatCache)>,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
-    let [b, heads, q, depth] = query.shape();
-    let stored_query = query.storage_view()?;
-    let width_major_query = b == 1 && q == 1 && stored_query.shape() == [1, 1, heads, depth];
-    let query_port = if width_major_query {
-        stored_query
-    } else {
-        query
-    };
-    let read_query = if width_major_query {
-        "args.query.Read(y, 0, d, 0)"
-    } else {
-        "args.query.Read(0, y, d, 0)"
-    };
+    let [_, heads, _, depth] = query.shape();
+    let (query_port, read_query) = decode_query(query)?;
     let [_, kh, keys, width] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
     let root_scale = literal(scale.sqrt());
     let negative_infinity = literal(f32::NEG_INFINITY);
-    let read_key = flat_key.map_or_else(
-        || "args.key.Read(token, value_head, d, 0)".to_owned(),
-        |(_, storage)| {
-            flat_cache_read(
-                "key",
-                &format!("value_head * {keys} + token"),
-                "d",
-                depth,
-                storage,
-            )
-        },
-    );
-    let read_value = flat_value.map_or_else(
-        || "args.values.Read(token, value_head, vl, 0)".to_owned(),
-        |(_, storage)| {
-            flat_cache_read(
-                "values",
-                &format!("value_head * {keys} + token"),
-                "vl",
-                width,
-                storage,
-            )
-        },
-    );
+    let read_key = decode_read("key", "d", depth, keys, flat_key);
+    let read_value = decode_read("values", "vl", width, keys, flat_value);
     let head_group = heads / kh;
     let d_slices = (depth / 4) as usize;
     let v_slices = (width / 4) as usize;
