@@ -17,7 +17,7 @@ pub struct JointGrid<const N: usize = 3> {
     pub rows: usize,
     pub columns: usize,
     pub heads: usize,
-    /// Channel counts for frame, row, and column rotations, optionally followed by text.
+    /// Channel counts for rows and columns, optionally prefixed by frame and followed by text.
     pub axes: [usize; N],
 }
 
@@ -92,7 +92,11 @@ impl<const N: usize> JointGrid<N> {
                 _ => [0, (patch / columns) as i64, (patch % columns) as i64],
             };
             let text_index = if token < text { token as i64 } else { 0 };
-            [coords[0], coords[1], coords[2], text_index]
+            if N == 2 {
+                [coords[1], coords[2], 0, 0]
+            } else {
+                [coords[0], coords[1], coords[2], text_index]
+            }
         })
     }
 
@@ -126,7 +130,7 @@ impl<const N: usize> JointGrid<N> {
                 "expected positive joint grid extents and even rotary axis widths fitting the graph budget",
             )
         };
-        if !matches!(N, 3 | 4)
+        if !matches!(N, 2..=4)
             || [batch, sequence, heads].contains(&0)
             || axes.iter().any(|&d| d == 0 || !d.is_multiple_of(2))
         {
@@ -247,6 +251,14 @@ impl JointAttention {
         op.transpose(&y, &[0, 2, 1, 3])
     }
     fn rotate(&self, op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
+        self.rotate_layout(op, x, RotaryLayout::AdjacentPairs)
+    }
+    fn rotate_layout(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: &Value,
+        layout: RotaryLayout,
+    ) -> Result<Value> {
         let Some([cos, sin]) = &self.phases else {
             return Ok(x.clone());
         };
@@ -255,15 +267,7 @@ impl JointAttention {
             .and_then(|t| t.shape.get(1)?.as_const())
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| invalid("expected static rotary head count"))?;
-        Rotary::apply_phases(
-            op,
-            x,
-            cos,
-            sin,
-            heads,
-            self.width,
-            RotaryLayout::AdjacentPairs,
-        )
+        Rotary::apply_phases(op, x, cos, sin, heads, self.width, layout)
     }
 
     /// When supplied, the independent context projection precedes the main stream.
@@ -287,6 +291,21 @@ impl JointAttention {
             }
         }
         self.attend_projected(op, parts)
+    }
+    pub(super) fn split_half_attention(
+        &self,
+        op: &mut OpBuilder<'_>,
+        stream: &AttentionStream,
+        x: &Value,
+    ) -> Result<Value> {
+        let [q, k, v] = self.project(op, stream, x)?;
+        let q = self.rotate_layout(op, &q, RotaryLayout::SplitHalves)?;
+        let k = self.rotate_layout(op, &k, RotaryLayout::SplitHalves)?;
+        self.attend(op, &q, &k, &v, None)
+    }
+    pub(super) fn with_mask(mut self, mask: Option<Value>) -> Self {
+        self.mask = mask;
+        self
     }
     fn attend_projected(&self, op: &mut OpBuilder<'_>, [q, k, v]: [Value; 3]) -> Result<Value> {
         let q = self.rotate(op, &q)?;
@@ -686,6 +705,11 @@ mod tests {
 
     #[test]
     fn text_is_stationary_and_each_image_axis_restarts_frequencies() {
+        check_grid(false);
+        check_grid(true);
+    }
+
+    fn check_grid(spatial: bool) {
         let grid = JointGrid {
             batch: 2,
             text: 2,
@@ -719,11 +743,20 @@ mod tests {
         ] {
             assert!(bad.attention(&mut op, f).is_err());
         }
-        let y = grid
+        let attn = if spatial {
+            JointGrid {
+                batch: grid.batch,
+                text: grid.text,
+                rows: grid.rows,
+                columns: grid.columns,
+                heads: grid.heads,
+                axes: [4, 4],
+            }
             .attention(&mut op, f)
-            .unwrap()
-            .rotate(&mut op, &x)
-            .unwrap();
+        } else {
+            grid.attention(&mut op, f)
+        };
+        let y = attn.unwrap().rotate(&mut op, &x).unwrap();
         g.output("y", &y).unwrap();
         let mut session = InferenceSession::builder()
             .model_graph(
@@ -746,7 +779,12 @@ mod tests {
                 (1., 1.),
                 (1., 2.),
             ][i % 8];
-            for (pair, angle) in row.chunks_exact(2).zip([0f32, r, r * 0.01, c]) {
+            let angles = if spatial {
+                [r, r * 0.01, c, c * 0.01]
+            } else {
+                [0f32, r, r * 0.01, c]
+            };
+            for (pair, angle) in row.chunks_exact(2).zip(angles) {
                 assert!(
                     (pair[0] - angle.cos()).abs() < 1e-6 && (pair[1] - angle.sin()).abs() < 1e-6
                 );

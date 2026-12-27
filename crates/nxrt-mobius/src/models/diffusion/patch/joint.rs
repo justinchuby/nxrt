@@ -2,6 +2,7 @@
 use super::super::flow::{AttentionStream, JointAttention, JointGrid};
 use super::*;
 pub mod identity;
+pub mod view;
 
 pub struct ModulatedPair {
     pub norm: LayerNorm,
@@ -152,23 +153,12 @@ impl JointVideo {
                 // Broadcast three small axis banks over disjoint channel slices.
                 let widths = [d / 4, 3 * d / 8, 3 * d / 8];
                 let x = op.reshape_to(&x, &[0, f as i64, h as i64, w as i64, d as i64])?;
-                let mut parts = split_last(op, &x, &widths)?;
-                for (i, (axis, n, scale)) in [(1, f, temporal), (3, w, spatial), (2, h, spatial)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let mut shape = vec![1, 1, 1, 1, widths[i]];
-                    shape[axis] = n;
-                    op.check_inline_budget(n * widths[i] * 4)?;
-                    let bank = op.constant(&TensorData::from_raw(
-                        F,
-                        shape,
-                        position_bank(n, widths[i], scale),
-                    ))?;
-                    parts[i] = op.add(&parts[i], &bank)?;
-                }
-                let inputs = parts.iter().map(Input::from).collect::<Vec<_>>();
-                let x = op.onnx("Concat", &inputs, &[("axis", Attribute::Int(4))])?;
+                let x = axis_banks(
+                    op,
+                    x,
+                    widths,
+                    [(1, f, temporal), (3, w, spatial), (2, h, spatial)],
+                )?;
                 Ok((
                     op.reshape_to(&x, &[0, -1, d as i64])?,
                     JointAttention::without_positions(self.heads, width),
@@ -346,4 +336,31 @@ impl JointVideo {
         g.output("noise_pred", &y)?;
         g.finish()
     }
+}
+
+fn axis_banks<const N: usize>(
+    op: &mut OpBuilder<'_>,
+    x: Value,
+    widths: [usize; N],
+    axes: [(usize, usize, f32); N],
+) -> Result<Value> {
+    let mut parts = split_last(op, &x, &widths)?;
+    for (i, (axis, n, scale)) in axes.into_iter().enumerate() {
+        let mut shape = vec![1; N + 2];
+        shape[N + 1] = widths[i];
+        shape[axis] = n;
+        op.check_inline_budget(n * widths[i] * 4)?;
+        let bank = op.constant(&TensorData::from_raw(
+            F,
+            shape,
+            position_bank(n, widths[i], scale),
+        ))?;
+        parts[i] = op.add(&parts[i], &bank)?;
+    }
+    let inputs = parts.iter().map(Input::from).collect::<Vec<_>>();
+    op.onnx(
+        "Concat",
+        &inputs,
+        &[("axis", Attribute::Int((N + 1) as i64))],
+    )
 }

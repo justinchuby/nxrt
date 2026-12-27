@@ -1281,5 +1281,6 @@ mod ltx;
 mod lumina;
 mod refiners;
 mod sana;
+mod view;
 mod world;
 mod zimage;

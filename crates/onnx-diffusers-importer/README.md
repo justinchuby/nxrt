@@ -598,3 +598,20 @@ features to learned queries once and applies the checkpoint's cross-attention
 at its configured interval. Face detection, vision encoding and any keypoint
 preprocessing remain external. The scale count must divide extractor depth
 and the injection interval must divide video depth.
+
+### CogView3 Plus and CogView4
+
+Use `CogView` with the desired batch, text token count and latent
+`extent` [height, width]. Select `CogViewModel::Plus3` for the fixed
+sinusoidal grid or `CogViewModel::V4 { attention_mask }` for two-axis
+rotary positions. Both spatial dimensions must divide into whole patches.
+The Plus3 patch grid must fit within `pos_embed_max_size` on each axis.
+
+Package the imported component with `into_transformer()`. Supply FP32
+`sample` [batch, channels, height, width], `encoder_hidden_states`
+[batch, text tokens, text width], `timestep` [batch] and three [batch, 2]
+inputs named `original_size`, `crop_coords` and `target_size` in pipeline
+pixel coordinates. For masked V4 supply `attention_mask` [batch, text
+tokens] with 1 for real tokens and 0 for padding. The graph generates
+the position and conditioning embeddings and returns one NCHW prediction
+as `noise_pred`. Text encoding and scheduler steps are external.

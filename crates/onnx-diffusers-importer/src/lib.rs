@@ -202,8 +202,8 @@ pub use workflow::pixel::{PixelOptions, import_ddim};
 pub type BriaModel = PackedImageModel;
 mod patch;
 pub use patch::{
-    JointClip, JointVideoModel, LtxModel, LtxVideo, PatchImageModel, SanaImage, SanaVideo,
-    SanaWorld,
+    CogView, CogViewModel, JointClip, JointVideoModel, LtxModel, LtxVideo, PatchImageModel,
+    SanaImage, SanaVideo, SanaWorld,
 };
 mod audio;
 pub use audio::ace::import_ace_step;
