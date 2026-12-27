@@ -23,6 +23,9 @@ pub use tdt::{ImportedParakeetTdtStep, import_parakeet_tdt_step_checkpoint};
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("parakeet_tdt")
     .with_explicit_component("import_parakeet_encoder_checkpoint");
+pub(crate) const ENCODER_REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("parakeet_encoder")
+        .with_explicit_component("import_parakeet_encoder_checkpoint");
 
 #[derive(Deserialize)]
 struct Parent {
@@ -34,6 +37,7 @@ struct Parent {
 
 #[derive(Deserialize)]
 struct Encoder {
+    architectures: Option<Vec<String>>,
     model_type: String,
     hidden_size: NonZeroUsize,
     num_mel_bins: NonZeroUsize,
@@ -61,15 +65,22 @@ impl Parent {
                 && cfg.encoder_config.model_type == "parakeet_encoder",
             "Parakeet TDT import needs a ParakeetForTDT parent with nested parakeet_encoder config"
         );
-        let enc = &cfg.encoder_config;
-        let dtype = declared_dtype(enc.dtype.as_deref(), enc.torch_dtype.as_deref())?.or(
-            declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?,
-        );
+        cfg.encoder_config.require_float32(declared_dtype(
+            cfg.dtype.as_deref(),
+            cfg.torch_dtype.as_deref(),
+        )?)?;
+        Ok(cfg)
+    }
+}
+
+impl Encoder {
+    fn require_float32(&self, parent: Option<DataType>) -> Result<()> {
+        let dtype = declared_dtype(self.dtype.as_deref(), self.torch_dtype.as_deref())?.or(parent);
         ensure!(
             dtype == Some(DataType::Float32),
-            "Parakeet TDT import requires the original Float32 checkpoint, got {dtype:?}"
+            "Parakeet import requires the original Float32 checkpoint, got {dtype:?}"
         );
-        Ok(cfg)
+        Ok(())
     }
 }
 
@@ -87,7 +98,7 @@ pub fn import_parakeet_subsampler_checkpoint(
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let parent = Parent::parse(&bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let graph = bind_stem(&parent.encoder_config, &source)?
+    let graph = bind_stem(&parent.encoder_config, &source, "encoder.")?
         .build(options.graph_limits)
         .context("build the Parakeet TDT mel subsampler")?;
     bind_output("parakeet_subsampler", graph, &source, admission)
@@ -108,7 +119,11 @@ fn bind_output(
     Ok((artifact.into_parts().0, weights))
 }
 
-fn bind_stem(enc: &Encoder, source: &AdmittedSafeTensors) -> Result<DepthwiseMelSubsample> {
+fn bind_stem(
+    enc: &Encoder,
+    source: &AdmittedSafeTensors,
+    namespace: &str,
+) -> Result<DepthwiseMelSubsample> {
     let factor = enc.subsampling_factor.get();
     let channels = enc.subsampling_conv_channels.get();
     let kernel = enc.subsampling_conv_kernel_size.get();
@@ -133,12 +148,8 @@ fn bind_stem(enc: &Encoder, source: &AdmittedSafeTensors) -> Result<DepthwiseMel
         enc.subsampler_hidden_act.as_deref().unwrap_or("relu") == "relu",
         "Parakeet TDT subsampler expects the original ReLU configuration"
     );
-    let roles = Roles::in_namespace(
-        source,
-        "encoder.subsampling.",
-        "layers.0.weight",
-        Some(DataType::Float32),
-    )?;
+    let prefix = format!("{namespace}subsampling.");
+    let roles = Roles::in_namespace(source, &prefix, "layers.0.weight", Some(DataType::Float32))?;
     bind_depthwise_subsampler(
         roles,
         SubsamplingGeometry {

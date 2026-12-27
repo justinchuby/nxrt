@@ -36,9 +36,15 @@ pub fn import_parakeet_attention_checkpoint(
         .context("read original Parakeet TDT attention geometry")?
         .encoder_config;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let graph = bind_attention(&c, cfg.encoder_config.hidden_size.get(), &source, layer)?
-        .build(options.graph_limits)
-        .context("build the Parakeet TDT relative-attention branch")?;
+    let graph = bind_attention(
+        &c,
+        cfg.encoder_config.hidden_size.get(),
+        &source,
+        "encoder.",
+        layer,
+    )?
+    .build(options.graph_limits)
+    .context("build the Parakeet TDT relative-attention branch")?;
     bind_output("parakeet_attention", graph, &source, admission)
 }
 
@@ -46,6 +52,7 @@ pub(super) fn bind_attention(
     c: &AttentionFields,
     hidden: usize,
     source: &AdmittedSafeTensors,
+    namespace: &str,
     layer: usize,
 ) -> Result<RelativeFrameAttention> {
     let heads = c.num_attention_heads;
@@ -69,7 +76,7 @@ pub(super) fn bind_attention(
         .checked_mul(width.get())
         .filter(|&w| i64::try_from(w).is_ok())
         .context("Parakeet relative attention projection width exceeds Int64")?;
-    let name = format!("encoder.layers.{layer}.self_attn.");
+    let name = format!("{namespace}layers.{layer}.self_attn.");
     let mut roles = Roles::in_namespace(source, &name, "q_proj.weight", Some(DataType::Float32))?;
     let mut linear = |name, out, input, biased: bool| -> Result<_> {
         let weight = roles.take_parameter(&format!("{name}.weight"), &[out, input])?;
