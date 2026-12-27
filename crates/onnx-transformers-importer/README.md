@@ -856,6 +856,9 @@ detector and selected low-resolution tracker masks with the planner's
 Apply `clean_low_res_mask` to propagated logits before association and to
 new detector masks only for output; detection filtering and external-mask
 initialization still use the original detector logits.
+Use `output_masks` with the committed frame plan to select visible masks.
+It cleans newly admitted masks and uses the original matched detection for
+reconditioned output, even when the tracker mask is retained in memory.
 Use `import_sam3_video_associator` to compare accepted detections with
 existing tracks on a common mask raster. It keeps prompt groups separate
 and returns new detections, unmatched and empty tracks, and candidates
