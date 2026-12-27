@@ -86,7 +86,7 @@ use nxrt_session::state::FixedBundleProgram;
 
 let source = NativeStateGraph::new(graph, &[])?;
 let capacity = FeedbackCapacity { banks: 2, lanes: 1, max_buffer_bytes: surface_limit };
-let choice = FixedBundleProgram::select(&source, &[&provider], capacity)?;
+let choice = FixedBundleProgram::select(&source, &[&provider], capacity, &[])?;
 if let Some(mut plan) = choice.program {
     // For a single bundle with fields [h, c] in that order.
     let base = plan.seed(&[h, c])?;
@@ -100,6 +100,11 @@ With no accepted program the source remains available for an explicit
 fallback. ANE checks live inputs and minimum IOSurface sizes during the
 probe. Compilation checks final layout and actual allocations. A failure
 at this point propagates to the caller.
+
+For [cross-session recovery](../../docs/architecture/STATE_OPERATORS.md#fixed-bundle-checkpoints),
+replace `&[]` with a `FixedBundleBinding` for each opaque input. ANE preserves
+the original FP16 or FP32 field bits on upload and readback even when the
+graph allows FP16 arithmetic. Save a Host checkpoint before losing the device.
 
 Seed and read in opaque input order, then declared field order. State
 surfaces stay together in one immutable version. The caller chooses when

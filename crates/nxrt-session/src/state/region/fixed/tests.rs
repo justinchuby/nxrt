@@ -22,42 +22,48 @@ const STORAGE: FeedbackStorage = FeedbackStorage {
 };
 
 fn source() -> NativeStateGraph {
+    graph(&["prior"])
+}
+
+fn graph(names: &[&str]) -> NativeStateGraph {
     let mut g = Graph::new();
     g.ir_version = Some(14);
     g.set_opset_import("", 29);
     g.set_opset_import(state::DOMAIN, state::VERSION);
-    let [prior, next] = ["prior", "next"].map(|name| {
-        let id = g.create_named_value(name, Float32, vec![]);
-        g.value_mut(id)
-            .set_declared_type(Some(state::bundle_type()));
-        id
-    });
-    let shape = static_shape([4]);
-    let x = g.create_value(Float32, shape.clone());
-    let y = g.create_value(Float32, shape.clone());
-    let spec = state::BundleSpec {
-        schema: "counter.v1".into(),
-        fields: vec![state::BundleField {
-            name: "x".into(),
-            dtype: Float32,
-            shape,
-        }],
-    };
-    g.add_input(prior);
-    g.add_output(next);
-    g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
-    for n in [
-        Node::new(NodeId(0), "StateRead", vec![Some(prior)], vec![x]),
-        Node::new(
-            NodeId(0),
-            "StateReplace",
-            vec![Some(prior), Some(y)],
-            vec![next],
-        ),
-    ] {
-        let mut n = n.with_domain(state::DOMAIN);
-        n.attributes.extend(spec.attributes());
-        g.insert_node(n);
+    for &name in names {
+        let [prior, next] = [name.to_string(), format!("{name}_next")].map(|name| {
+            let id = g.create_named_value(name, Float32, vec![]);
+            g.value_mut(id)
+                .set_declared_type(Some(state::bundle_type()));
+            id
+        });
+        let shape = static_shape([4]);
+        let x = g.create_value(Float32, shape.clone());
+        let y = g.create_value(Float32, shape.clone());
+        let spec = state::BundleSpec {
+            schema: "counter.v1".into(),
+            fields: vec![state::BundleField {
+                name: "x".into(),
+                dtype: Float32,
+                shape,
+            }],
+        };
+        g.add_input(prior);
+        g.add_output(next);
+        g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+        for n in [
+            Node::new(NodeId(0), "StateRead", vec![Some(prior)], vec![x]),
+            Node::new(
+                NodeId(0),
+                "StateReplace",
+                vec![Some(prior), Some(y)],
+                vec![next],
+            ),
+        ] {
+            let mut n = n.with_domain(state::DOMAIN);
+            n.attributes.extend(spec.attributes());
+            g.insert_node(n);
+        }
     }
     NativeStateGraph::new(g, &[]).unwrap()
 }
@@ -66,11 +72,19 @@ enum Offer {
     Decline,
     Fail,
     Bind(FeedbackStorage),
+    Copy(FeedbackStorage),
     Unreachable,
 }
 
 impl FixedBundleCompiler for Offer {
+    fn supports_exact_transfer(&self) -> bool {
+        matches!(self, Self::Copy(_))
+    }
     fn probe(&self, graph: &FixedBundleFeedback, capacity: FeedbackCapacity) -> StateSupport {
+        if matches!(self, Self::Copy(_)) {
+            assert!(!graph.links.is_empty());
+            return StateSupport::Whole;
+        }
         assert_eq!(graph.links, [(0, 0)]);
         assert_eq!(capacity.max_buffer_bytes, LIMIT.max_buffer_bytes);
         match self {
@@ -85,26 +99,40 @@ impl FixedBundleCompiler for Offer {
         _: FeedbackCapacity,
     ) -> EpResult<Box<dyn FixedBundleKernel>> {
         match self {
-            Self::Bind(s) => Ok(Box::new(Driver(*s))),
+            Self::Bind(s) | Self::Copy(s) => Ok(Box::new(Driver(*s, None))),
             Self::Fail => Err(EpError::KernelFailed("compiler fault".into())),
             _ => panic!("compiled an unaccepted offer"),
         }
     }
 }
 
-struct Driver(FeedbackStorage);
-struct Snapshot;
+struct Driver(FeedbackStorage, Option<Box<dyn FnOnce() -> EpResult<()>>>);
+struct Snapshot(Vec<Vec<u8>>);
 impl FeedbackSnapshot for Snapshot {
-    fn read(&self, _: &mut [TensorMut]) -> EpResult<()> {
-        Err(EpError::KernelFailed("read fault".into()))
+    fn read(&self, out: &mut [TensorMut]) -> EpResult<()> {
+        if self.0.is_empty() {
+            return Err(EpError::KernelFailed("read fault".into()));
+        }
+        assert_eq!(out.len(), self.0.len());
+        for (tensor, bytes) in out.iter_mut().zip(&self.0) {
+            nxrt_ep_api::tensor::host::write_dense_bytes(tensor, bytes)?;
+        }
+        Ok(())
     }
 }
 impl FixedBundleKernel for Driver {
     fn storage(&self) -> FeedbackStorage {
         self.0
     }
-    fn seed(&mut self, _: &[TensorView]) -> EpResult<Box<dyn FeedbackSnapshot>> {
-        Ok(Box::new(Snapshot))
+    fn seed(&mut self, fields: &[TensorView]) -> EpResult<Box<dyn FeedbackSnapshot>> {
+        let bytes = fields
+            .iter()
+            .map(nxrt_ep_api::tensor::host::to_dense_bytes)
+            .collect::<EpResult<_>>()?;
+        if let Some(hook) = self.1.take() {
+            hook()?;
+        }
+        Ok(Box::new(Snapshot(bytes)))
     }
     fn stage(
         &mut self,
@@ -134,6 +162,7 @@ fn select(offers: &[Offer]) -> Result<StateSelection<FixedBundleProgram>> {
             )
         }),
         LIMIT,
+        &[],
     )
 }
 
@@ -141,7 +170,7 @@ fn select(offers: &[Offer]) -> Result<StateSelection<FixedBundleProgram>> {
 fn declines_allow_fallback_and_compile_failure_is_terminal() {
     let native = source();
     let cpu = CpuExecutionProvider::new().unwrap();
-    let none = FixedBundleProgram::select(&native, &[&cpu], LIMIT).unwrap();
+    let none = FixedBundleProgram::select(&native, &[&cpu], LIMIT, &[]).unwrap();
     assert!(none.program.is_none());
     assert!(none.declines[0].reason.contains("no fixed bundle"));
     assert_eq!(native.lower_fixed_feedback().unwrap().links, [(0, 0)]);
@@ -216,4 +245,170 @@ fn same_provider_and_shape_never_authorize_foreign_versions() {
             .to_string()
             .contains("read fault")
     );
+}
+
+use crate::{
+    HostTensorAllocator,
+    state::{BundleOwner, StateConflict, StateHandle, StateSlots},
+};
+use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+
+fn bound(names: &[&str], bindings: &[FixedBundleBinding<'_>]) -> Result<FixedBundleProgram> {
+    let ep = CpuExecutionProvider::new().unwrap();
+    let storage = FeedbackStorage {
+        state_bytes: 16 * names.len(),
+        bank_bytes: 32 * names.len(),
+        ..STORAGE
+    };
+    let offers = [Offer::Unreachable, Offer::Copy(storage)];
+    let choice = FixedBundleProgram::select_from(
+        &graph(names),
+        offers.iter().map(|c| {
+            (
+                &ep as &dyn ExecutionProvider,
+                Some(c as &dyn FixedBundleCompiler),
+            )
+        }),
+        FeedbackCapacity {
+            max_buffer_bytes: storage.bank_bytes,
+            ..LIMIT
+        },
+        bindings,
+    )?;
+    assert!(choice.declines[0].reason.contains("lossless"));
+    Ok(choice.program.unwrap())
+}
+
+fn view(data: &[u32; 4]) -> TensorView<'_> {
+    TensorView::new(
+        DevicePtr(data.as_ptr().cast()),
+        Float32,
+        &[4],
+        &[1],
+        DeviceId::cpu(),
+    )
+}
+fn output(data: &mut [u32; 4]) -> TensorMut<'_> {
+    TensorMut::new(
+        DevicePtrMut(data.as_mut_ptr().cast()),
+        Float32,
+        &[4],
+        &[1],
+        DeviceId::cpu(),
+    )
+}
+
+#[test]
+fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Result<()> {
+    let allocator = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new().unwrap()))?;
+    let owner = BundleOwner::new();
+    let a = FixedBundleBinding {
+        input: "a",
+        slot: "left",
+        owner: &owner,
+    };
+    let b = FixedBundleBinding {
+        input: "b",
+        slot: "right",
+        owner: &owner,
+    };
+    for bindings in [
+        vec![a],
+        vec![a, a],
+        vec![a, FixedBundleBinding { slot: "left", ..b }],
+        vec![a, b],
+    ] {
+        assert!(bound(&["a", "c"], &bindings).is_err());
+    }
+    let mut first = bound(&["a", "b"], &[b, a])?;
+    let left = [0x80000000, 0x7fc01234, 1, 0x7f800000];
+    let right = [0, 1, 2, 3];
+    let head = StateHandle::new(first.seed(&[view(&left), view(&right)])?);
+    let pin = head.pin()?;
+    drop(first);
+    let checkpoint = pin.host_checkpoint(&allocator, 32)?;
+    let wrong = BundleOwner::new();
+    let mut foreign = bound(&["a", "b"], &[a, FixedBundleBinding { owner: &wrong, ..b }])?;
+    let reason = foreign
+        .take_over_checkpoint(&head, &checkpoint, 32)
+        .err()
+        .unwrap();
+    assert!(
+        reason.to_string().contains("foreign TensorBundle"),
+        "{reason}"
+    );
+    let mut partial = bound(&["a"], &[a])?;
+    assert!(
+        partial
+            .take_over_checkpoint(&head, &checkpoint, 32)
+            .is_err()
+    );
+    let mut second = bound(&["z", "a"], &[a, FixedBundleBinding { input: "z", ..b }])?;
+    let writer = head.reserve(pin.version())?;
+    assert!(matches!(
+        second.take_over_checkpoint(&head, &checkpoint, 32),
+        Err(SessionError::StateConflict(StateConflict::Busy))
+    ));
+    drop(writer);
+    let moved = second.take_over_checkpoint(&head, &checkpoint, 32)?;
+    assert_eq!(moved.version()?, *pin.version());
+    assert_eq!(head.version(), Err(StateConflict::Revoked));
+    let mut x = [0; 4];
+    let mut y = [0; 4];
+    moved
+        .pin()?
+        .get()
+        .read(&mut [output(&mut x), output(&mut y)])?;
+    assert_eq!((x, y), (right, left));
+    Ok(())
+}
+
+#[test]
+fn failed_upload_and_commit_during_upload_leave_the_host_writer_intact() -> Result<()> {
+    let host = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new().unwrap()))?;
+    let owner = BundleOwner::new();
+    let mut receiver = bound(
+        &["a"],
+        &[FixedBundleBinding {
+            input: "a",
+            slot: "left",
+            owner: &owner,
+        }],
+    )?;
+    let snapshot = receiver.seed(&[view(&[1; 4])])?;
+    let fixed = StateHandle::new(snapshot);
+    let cut = fixed.pin()?.host_checkpoint(&host, 16)?;
+    let head: StateHandle<StateSlots> = cut.take_over_fixed(&fixed)?;
+    receiver.kernel = Box::new(Driver(
+        STORAGE,
+        Some(Box::new(|| {
+            Err(EpError::KernelFailed("upload fault".into()))
+        })),
+    ));
+    let err = receiver.take_over_host(&head, &cut, 16).err().unwrap();
+    assert!(err.to_string().contains("upload fault"), "{err}");
+    assert_eq!(head.version()?, *cut.version());
+    // Reenter from the EP between the preflight and the final move. The
+    // coordinator must hold no lock during upload and must recheck the pin.
+    let alias = head.clone();
+    receiver.kernel = Box::new(Driver(
+        STORAGE,
+        Some(Box::new(move || {
+            let old = alias.pin().unwrap();
+            alias
+                .reserve(old.version())
+                .unwrap()
+                .publish(old.get().clone())
+                .unwrap();
+            Ok(())
+        })),
+    ));
+    assert!(matches!(
+        receiver.take_over_host(&head, &cut, 16),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert_eq!(head.version()?.epoch(), 1);
+    let recovered = receiver.take_over_host(&head, &head.pin()?, 16)?;
+    assert_eq!(recovered.version()?.epoch(), 1);
+    Ok(())
 }

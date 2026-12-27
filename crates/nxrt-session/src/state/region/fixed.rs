@@ -1,6 +1,8 @@
 //! Ordered selection of a whole fixed-bank program. The session owns the
 //! identity check. Only the provider understands the state representation.
+mod checkpoint;
 use super::*;
+pub use checkpoint::FixedBundleBinding;
 use nxrt_ep_api::{
     EpError, TensorMut, TensorView,
     state_region::{
@@ -16,6 +18,7 @@ const PROFILE: &str = "fixed-bundle-feedback";
 struct Origin {
     provider: String,
     device: DeviceId,
+    slots: Option<checkpoint::Slots>,
 }
 
 impl Origin {
@@ -60,15 +63,19 @@ pub struct FixedBundleProgram {
 impl FixedBundleProgram {
     /// Opt into advancing all static bundles together. Project once on the
     /// first capable EP. All declines leave the supplied native graph intact.
+    /// Pass an empty binding list for local execution, or name every bundle
+    /// to require exact transfer with caller-authorized Host slots.
     pub fn select(
         source: &NativeStateGraph,
         providers: &[&dyn ExecutionProvider],
         capacity: FeedbackCapacity,
+        bindings: &[FixedBundleBinding<'_>],
     ) -> Result<StateSelection<Self>> {
         Self::select_from(
             source,
             providers.iter().map(|&ep| (ep, ep.fixed_bundle_compiler())),
             capacity,
+            bindings,
         )
     }
 
@@ -81,8 +88,10 @@ impl FixedBundleProgram {
             ),
         >,
         capacity: FeedbackCapacity,
+        bindings: &[FixedBundleBinding<'_>],
     ) -> Result<StateSelection<Self>> {
         capacity.validate().map_err(|e| rejected(e.to_string()))?;
+        let slots = checkpoint::Slots::bind(source, bindings)?;
         let mut declines = Vec::new();
         let mut projected = None;
         for (ep, compiler) in offers {
@@ -96,6 +105,12 @@ impl FixedBundleProgram {
                 declines.push(decline("no fixed bundle compiler"));
                 continue;
             };
+            if slots.is_some() && !compiler.supports_exact_transfer() {
+                declines.push(decline(
+                    "provider cannot guarantee lossless fixed bundle transfer",
+                ));
+                continue;
+            }
             let graph = match &projected {
                 Some(graph) => graph,
                 None => projected.insert(source.clone().lower_fixed_feedback().map_err(rejected)?),
@@ -107,12 +122,17 @@ impl FixedBundleProgram {
             let origin = Arc::new(Origin {
                 provider: ep.name().to_owned(),
                 device: ep.device_id(),
+                slots,
             });
             let kernel = compiler
                 .compile(graph, capacity)
                 .map_err(|e| origin.error("compile", e))?;
             let storage = kernel.storage();
-            if storage.banks != capacity.banks
+            if origin
+                .slots
+                .as_ref()
+                .is_some_and(|s| s.bytes != storage.state_bytes)
+                || storage.banks != capacity.banks
                 || storage.lanes != capacity.lanes
                 || storage
                     .bank_bytes
