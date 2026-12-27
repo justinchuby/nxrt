@@ -179,7 +179,11 @@ impl StateKernel<KvRowRegion> for Fault {
     fn run(&self, call: &mut KvRowDispatch<'_>) -> EpResult<Vec<Vec<f32>>> {
         let outputs = vec![vec![0.; 4]; 2];
         if matches!(self, Self::MissingAccess) {
-            return Ok(outputs);
+            return Ok(call
+                .rows()
+                .output_shapes()
+                .map(|shape| vec![0.; shape.into_iter().product()])
+                .collect());
         }
         let reader = call.acquire()?;
         if matches!(self, Self::QueryWidth) {
@@ -734,6 +738,87 @@ pub(super) fn fail_upload_after_copy(
         fail_upload: Some(armed),
         pause: None,
     }))
+}
+
+#[test]
+fn a_write_without_contexts_still_requires_one_successful_append() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let bank = g.kv_state_input("bank")?;
+    let x = g.input(
+        "x",
+        DataType::Float32,
+        vec![1.into(), 1.into(), 1.into(), 2.into()],
+    )?;
+    let next = bank.append(&mut g.ops(), &x, &x)?;
+    g.kv_state_output("next", &next)?;
+    let graph = g.finish()?;
+    let proof = || {
+        KvRowRegion::native(
+            &graph,
+            nxrt_ir::state::NativeKvInput {
+                input: graph.inputs()[0],
+                capacity: 2.try_into().unwrap(),
+            },
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let region = proof();
+    assert_eq!(region.readers(), 0);
+    assert_eq!(region.query_heads(), 0);
+    let feeds = [("x", &[1., 2.][..])];
+    let inputs = KvRowInputs::unmasked(&feeds);
+    let bound = region.bind(0, 1, 2, 2, inputs).unwrap();
+    let [k, v] = bound.step().unwrap();
+    assert!(std::ptr::eq(k, v));
+    assert!(region.bind(0, 1, 2, 3, inputs).is_err());
+    assert!(
+        region
+            .bind(0, 1, 2, 2, KvRowInputs::unmasked(&[feeds[0], feeds[0]]))
+            .is_err()
+    );
+    let mut cache = PagedKvCache::new_with_tensor_config(
+        PageTensorConfig {
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            page_size: 2,
+            dtype: KvDType::F32,
+        },
+        1,
+    );
+    let root = cache.create_sequence();
+    let cpu = CpuExecutionProvider::new()?;
+    for fault in [Fault::MissingAccess, Fault::QueryWidth] {
+        let ep = Mock {
+            inner: CpuExecutionProvider::new()?,
+            fault,
+            fail_upload: None,
+            pause: None,
+        };
+        let step = PagedKvStep::new(
+            StateProgram::select(proof(), &[&ep, &cpu])?
+                .program
+                .unwrap(),
+        );
+        let err = step.stage(&mut cache, root, inputs).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("one successful append"),
+            "{err:#}"
+        );
+        assert_eq!(cache.page_table.live_page_counts(), (0, 0));
+    }
+    let step = PagedKvStep::new(StateProgram::select(proof(), &[&cpu])?.program.unwrap());
+    let staged = step.stage(&mut cache, root, inputs)?;
+    assert!(staged.contexts().is_empty());
+    assert_eq!(staged.bytes_read(), 0);
+    let id = staged.commit();
+    assert_eq!(cache.len(id)?, 1);
+    assert_eq!(cache.len(root)?, 0);
+    Ok(())
 }
 
 #[test]

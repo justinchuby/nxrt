@@ -59,12 +59,17 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 "KV query profile changed, recompile the complete row region".into(),
             ));
         }
+        // Even a write with no attention output must acquire its private
+        // successor exactly once. No score storage or history read is needed.
+        let history = call.acquire()?;
+        if self.readers == 0 {
+            return Ok(Vec::new());
+        }
         let key_width = rows.key_width();
         let value_width = rows.value_width();
         let group = self.heads / rows.kv_heads();
         let default_scale = 1.0 / (key_width as f32).sqrt();
         let end = rows.read_len();
-        let history = call.acquire()?;
         // Reuse score storage across heads and readers. Sparse masks only
         // populate visible entries, and no per-head index list is needed.
         let mut scores = Vec::new();
