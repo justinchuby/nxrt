@@ -3,6 +3,8 @@
 use super::*;
 
 /// Contiguous [1, H or 1, U or 1, L] in chronological key order.
+/// Only a reader with explicit key broadcasting permits a stored
+/// last extent of one when L exceeds one.
 /// Boolean values use canonical bytes (0 hidden, 1 visible).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum KvRowMask<'a> {
@@ -23,6 +25,7 @@ impl<'a> KvRowMask<'a> {
         heads: usize,
         count: usize,
         length: usize,
+        may_repeat: impl FnOnce() -> bool,
     ) -> Result<(), String> {
         let (shape, len) = match self {
             Self::Coordinates(shape, data) => (shape, data.len()),
@@ -34,7 +37,8 @@ impl<'a> KvRowMask<'a> {
         if b != 1
             || (h != 1 && h != heads)
             || (u != 1 && u != count)
-            || l != length
+            // The plan checks authorization separately for every reader.
+            || (l != length && (l != 1 || !may_repeat()))
             || shape.into_iter().try_fold(1usize, usize::checked_mul) != Some(len)
         {
             return Err(error(format!(
@@ -69,9 +73,15 @@ impl<'a> KvRowMask<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvScoreKind {
     /// The head axis is shared only when the graph proves it is one.
-    Visibility { shared_heads: bool },
+    Visibility {
+        shared_heads: bool,
+        broadcast_keys: bool,
+    },
     /// FP32 terms after capping, with the same head broadcast contract.
-    Additive { shared_heads: bool },
+    Additive {
+        shared_heads: bool,
+        broadcast_keys: bool,
+    },
     /// Chronological key index times the query head's slope after capping.
     Linear { masked: bool, shared_heads: bool },
     /// Chronological keys in the trailing query's own chunk.
@@ -217,15 +227,21 @@ impl ScoreSource {
         let Some(id) = mask else {
             return Some(Self::Plain);
         };
-        let direct = |id| {
+        let direct = |id, broadcast_keys| {
             if !inputs.contains(&id) {
                 return None;
             }
             let operand = g.value(id);
             let shared_heads = plan.operand_axes(id)?[1].as_static() == Some(1);
             let kind = match operand.tensor_dtype()? {
-                DataType::Bool => KvScoreKind::Visibility { shared_heads },
-                DataType::Float32 => KvScoreKind::Additive { shared_heads },
+                DataType::Bool => KvScoreKind::Visibility {
+                    shared_heads,
+                    broadcast_keys,
+                },
+                DataType::Float32 => KvScoreKind::Additive {
+                    shared_heads,
+                    broadcast_keys,
+                },
                 _ => return None,
             };
             Some(Self::Mask {
@@ -234,7 +250,7 @@ impl ScoreSource {
             })
         };
         let Some(rule) = plan.score_rule(id) else {
-            return direct(id);
+            return direct(id, false);
         };
         let visible = match rule.visible {
             Some(id) if inputs.contains(&id) => Some(g.value(id).name.clone()?),
@@ -242,7 +258,9 @@ impl ScoreSource {
             None => None,
         };
         let term = match rule.term {
-            projection::ScoreTerm::Broadcast(input) => return direct(input),
+            projection::ScoreTerm::Broadcast(input, target) => {
+                return direct(input, target.repeats_keys());
+            }
             projection::ScoreTerm::SameChunk(size) => RowTerm::SameChunk(size.try_into().ok()?),
             projection::ScoreTerm::Positions(keys, rule) => {
                 if !inputs.contains(&keys) {

@@ -274,7 +274,7 @@ impl KvPlan {
                 (Role::Coordinates(_), &[b, l]) => [b, Dim::Static(1), Dim::Static(1), l],
                 (Role::Mask, dims)
                 | (Role::ScoreRule(projection::ScoreRule {
-                    term: projection::ScoreTerm::Broadcast(_), ..
+                    term: projection::ScoreTerm::Broadcast(..), ..
                 }), dims) => {
                     kv_mask_axes(dims, Dim::Static(1)).ok_or_else(|| error(format!(
                         "KVAttention mask {id:?} has shape {dims:?}, supply one to four axes ending in the exact key length"
@@ -299,7 +299,7 @@ impl KvPlan {
                 (Role::ScoreRule(rule), false) => Source::ScoreRule(rule),
                 (Role::Mask, false) => Source::Projected {
                     proof: projection::padding(g, id, shape).ok_or_else(|| error(format!(
-                        "KVAttention mask {id:?} needs public Boolean visibility, [B,L] padding, a constant Expand preserving key length, aligned position coordinates or a proven same-chunk mask from this query and KV version"
+                        "KVAttention mask {id:?} needs public Boolean visibility, [B,L] padding, Expand to the live query and key axes, aligned position coordinates or a proven same-chunk mask from this query and KV version"
                     )))?,
                     output: v.name.clone(),
                 },
@@ -389,7 +389,7 @@ impl KvPlan {
                                 term: projection::ScoreTerm::Positions(keys, term),
                                 visible,
                             })
-                        } else if let Some(rule) = projection::broadcast(g, mask) {
+                        } else if let Some(rule) = projection::broadcast(g, mask, query, state) {
                             Some(rule)
                         } else if dtype == DataType::Bool {
                             projection::same_chunk(g, mask, state, query)
@@ -397,13 +397,13 @@ impl KvPlan {
                             None
                         } else {
                             Some(projection::per_key(g, mask, state).ok_or_else(|| error(format!(
-                                "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias, a key-preserving Expand, Where(visibility, 0, -inf), aligned position coordinates or derive the range from this version with optional Where(visibility, bias, -inf)"
+                                "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias, Expand to the live query and key axes, Where(visibility, 0, -inf), aligned position coordinates or derive the range from this version with optional Where(visibility, bias, -inf)"
                             )))?)
                         };
                         if let Some(rule) = rule {
                             if let Some(input) = rule.operand() {
                                 let dtype = match rule.term {
-                                    projection::ScoreTerm::Broadcast(_) => {
+                                    projection::ScoreTerm::Broadcast(..) => {
                                         g.value(input).tensor_dtype().ok_or_else(|| {
                                             error(format!("declare the mask dtype for {input:?}"))
                                         })?
@@ -915,10 +915,15 @@ impl KvPlan {
                     }
                     // Check the compact operand and the authored result
                     // separately. Only leading singleton axes can broadcast.
-                    let keep = mask.and_then(|id| self.score_rule(id)?.operand());
+                    let rule = mask.and_then(|id| self.score_rule(id));
+                    let keep = rule.and_then(|r| r.operand());
+                    let target = rule.and_then(|r| match r.term {
+                        projection::ScoreTerm::Broadcast(_, target) => Some(target),
+                        _ => None,
+                    });
                     for id in keep.into_iter().chain(mask) {
-                        // A singleton batch, head or query axis broadcasts. Keep
-                        // the key axis exact because short masks pad missing keys.
+                        // Plain masks require exact key coverage. Only an
+                        // explicit expansion can repeat the last source axis.
                         let supplied = if keep.is_some() && Some(id) == mask {
                             self.ports[&id].shape.map(|dim| match dim {
                                 Dim::Static(n) => Some(n),
@@ -928,9 +933,25 @@ impl KvPlan {
                             facts[&id]
                         };
                         let mut expected = [q[0], q[1], q[2], k[2]];
-                        for (i, axis) in expected.iter_mut().enumerate() {
-                            if i != 3 && supplied[i] == Some(1) {
-                                *axis = Some(1);
+                        let grid = if let Some(projection::BroadcastTarget::LiveGrid {
+                            expanded,
+                            shape,
+                        }) = target
+                            && Some(id) == mask
+                        {
+                            if expanded != id {
+                                verify_axes(expanded, shape, expected, &mut symbols)?;
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        let repeat = Some(id) == keep && target.is_some_and(|t| t.repeats_keys());
+                        if !grid {
+                            for (i, axis) in expected.iter_mut().enumerate() {
+                                if (i != 3 || repeat) && supplied[i] == Some(1) {
+                                    *axis = Some(1);
+                                }
                             }
                         }
                         if matches!(
@@ -976,9 +997,18 @@ fn verify(
     expected: [Option<usize>; 4],
     symbols: &mut HashMap<crate::SymbolId, usize>,
 ) -> Result<(), String> {
+    verify_axes(id, port.shape, expected, symbols)
+}
+
+fn verify_axes(
+    id: ValueId,
+    shape: [Dim; 4],
+    expected: [Option<usize>; 4],
+    symbols: &mut HashMap<crate::SymbolId, usize>,
+) -> Result<(), String> {
     for (axis, extent) in expected.into_iter().enumerate() {
         let Some(extent) = extent else { continue };
-        let declared = match port.shape[axis] {
+        let declared = match shape[axis] {
             Dim::Static(n) => n,
             Dim::Symbolic(s) => *symbols.entry(s).or_insert(extent),
         };

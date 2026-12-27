@@ -568,6 +568,7 @@ pub fn sdpa_decode_row_accessor<'a>(
 /// Additive contribution after score capping, indexed by logical key.
 #[derive(Clone, Copy)]
 pub enum ScoreBias<'a> {
+    Constant(f32),
     Linear(f32),
     Distance {
         keys: &'a [[u8; 4]],
@@ -606,6 +607,7 @@ pub fn try_sdpa_decode_row_accessor<'a, E>(
             score = softcap * (score / softcap).tanh();
         }
         match bias {
+            Some(ScoreBias::Constant(value)) => score += value,
             Some(ScoreBias::Linear(slope)) => score += slope * ks as f32,
             Some(ScoreBias::Distance { keys, query, slope }) => {
                 score += -(query.abs_diff(i32::from_le_bytes(keys[ks])) as f32) * slope
