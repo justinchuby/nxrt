@@ -17,7 +17,7 @@ pub use replica::{
     PagedReplica, ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites,
 };
 
-use super::PagedKvStep;
+use super::{PagedKvStep, PagedRowOutputs, RowNormalizers};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::state::{KvRowInputs, KvRowRegion};
 use nxrt_kv::{KvCacheOps, MaterializedKv, PagedKvCache, SequenceId};
@@ -167,7 +167,7 @@ impl PagedKvSession {
         }
         let mut loan = self.store.write()?;
         let mut staged = self.step.stage(loan.cache(), base.sequence, inputs)?;
-        let contexts = std::mem::take(&mut staged.contexts);
+        let outputs = std::mem::take(&mut staged.outputs);
         let bytes_read = staged.bytes_read();
         let next = PagedHistory {
             store: self.store.clone(),
@@ -179,7 +179,7 @@ impl PagedKvSession {
         Ok(PendingPagedStep {
             ticket,
             next,
-            contexts,
+            outputs,
             bytes_read,
         })
     }
@@ -190,18 +190,22 @@ impl PagedKvSession {
 pub struct PendingPagedStep {
     ticket: WriteTicket<PagedHistory>,
     next: PagedHistory,
-    contexts: Vec<Vec<f32>>,
+    outputs: PagedRowOutputs,
     bytes_read: usize,
 }
 
 impl PendingPagedStep {
     pub fn contexts(&self) -> &[Vec<f32>] {
-        &self.contexts
+        &self.outputs.contexts
+    }
+    pub fn log_normalizer(&self, reader: usize) -> Option<&[f32]> {
+        self.outputs.log_normalizer(reader)
     }
     pub fn publish(self) -> Result<PagedStepResult, StateConflict> {
         Ok(PagedStepResult {
             state: self.ticket.publish_pinned(self.next)?,
-            contexts: self.contexts,
+            contexts: self.outputs.contexts,
+            normalizers: self.outputs.normalizers,
             bytes_read: self.bytes_read,
         })
     }
@@ -210,7 +214,14 @@ impl PendingPagedStep {
 pub struct PagedStepResult {
     pub state: VersionPin<PagedHistory>,
     pub contexts: Vec<Vec<f32>>,
+    normalizers: RowNormalizers,
     /// Bytes borrowed by KvRowReader callbacks. Replica paths report their
     /// batch writes separately and do not measure device memory traffic.
     pub bytes_read: usize,
+}
+
+impl PagedStepResult {
+    pub fn log_normalizer(&self, reader: usize) -> Option<&[f32]> {
+        self.normalizers.get(reader)
+    }
 }

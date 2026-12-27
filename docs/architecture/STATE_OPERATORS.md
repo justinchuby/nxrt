@@ -4008,10 +4008,20 @@ At dispatch the caller supplies a compatible sequence, FP32 page store and
 named contiguous rows. Batch, step and query length must be one.
 Probe `region.reader_options()` in context output order. Each item
 pairs visibility, scale and softcap with an optional `KvScoreKind` and
-a `log_normalizer` requirement. The invocation partition binds reductions
-via `bind_chunk`. Standalone steps accept contexts only. Each context
-[1,Hq,U,Dv] is immediately followed by its requested normalizer [1,Hq,U,1].
+a `log_normalizer` requirement. Each provider context [1,Hq,U,Dv] is
+immediately followed by its requested normalizer [1,Hq,U,1].
 `BoundKvRows::output_shapes()` defines the order for completion validation.
+Standalone graphs must expose the reduction directly after its context.
+Both standalone and partitioned graphs must prove a sole masked-score
+consumer reducing the key axis with dimensions retained.
+
+The [direct paged API](../../crates/nxrt-engine/tests/state_kv_pages/batch.rs)
+keeps context indices stable. Call `log_normalizer(reader)` on a staged
+or published step and `log_normalizer(token, reader)` on a pending chunk.
+`PagedLayerStep::run` returns `PagedRowOutputs` with `.contexts` and the
+same per-reader accessor. A requested reduction has one FP32 value per
+query head, including negative infinity for an empty row. The CPU provider
+uses the existing softmax pass. The compiled replica declines this output.
 Decline the region if any reader requires an unsupported combination.
 `mask_inputs()` only counts distinct explicit inputs. Linear bias or
 chunk membership can apply even when this count is zero.

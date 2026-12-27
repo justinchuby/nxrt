@@ -3,7 +3,7 @@
 mod sparse;
 pub use sparse::{RecoveredPrefix, SparsePagedLayers};
 
-use super::super::{Candidate, PagedKvStep, geometries};
+use super::super::{Candidate, PagedKvStep, PagedRowOutputs, geometries};
 use super::{PagedHistory, PagedKvStore};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::state::{KvRowInputs, KvRowRegion};
@@ -205,7 +205,7 @@ impl PagedLayerStep<'_> {
     }
 
     /// Every error invalidates this attempt, even if the caller catches it.
-    pub fn run(&mut self, layer: usize, inputs: KvRowInputs<'_>) -> Result<Vec<Vec<f32>>> {
+    pub fn run(&mut self, layer: usize, inputs: KvRowInputs<'_>) -> Result<PagedRowOutputs> {
         ensure!(
             !self.failed,
             "previous layer failed, retry the entire paged step"

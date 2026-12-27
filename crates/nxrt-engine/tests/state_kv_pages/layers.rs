@@ -90,7 +90,7 @@ pub(super) fn read(
     layer: usize,
     value: &[f32],
 ) -> anyhow::Result<Vec<f32>> {
-    let contexts = step.run(
+    let outputs = step.run(
         layer,
         KvRowInputs::unmasked(&[
             ("q", &[0.; 4]),
@@ -99,8 +99,9 @@ pub(super) fn read(
             ("v", value),
         ]),
     )?;
-    assert_eq!(contexts[0], contexts[1]);
-    Ok(contexts.into_iter().next().unwrap())
+    assert!(outputs.log_normalizer(0).is_none());
+    assert_eq!(outputs.contexts[0], outputs.contexts[1]);
+    Ok(outputs.contexts.into_iter().next().unwrap())
 }
 
 fn advance(
