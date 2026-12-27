@@ -14,6 +14,7 @@ use crate::spatial::{Bindings, SpatialProfile};
 use config::Config;
 
 pub type UnetGraph = ComponentGraph;
+impl crate::spatial::SourceProfile for Config {}
 impl SpatialProfile for Config {
     fn groups(&self) -> usize {
         self.groups

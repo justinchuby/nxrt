@@ -1,4 +1,4 @@
-//! Original parameter contracts shared by spatial components.
+//! Original parameter contracts shared by diffusion components.
 use super::*;
 use nxrt_ir::{DataType, Graph, WeightRef};
 use nxrt_loader::{AdmittedSafeTensors, ExternalMappingAdmission, InspectedSafeTensors};
@@ -17,12 +17,14 @@ pub struct ComponentGraph {
     pub graph: Graph,
     pub weights: AdmittedSafeTensors,
 }
-pub(crate) trait SpatialProfile {
+pub(crate) trait SpatialProfile: SourceProfile {
     fn groups(&self) -> usize;
     fn epsilon(&self) -> f32;
     fn time_width(&self) -> Option<usize> {
         None
     }
+}
+pub(crate) trait SourceProfile {
     fn skip(&self, _name: &str) -> bool {
         false
     }
@@ -36,7 +38,7 @@ pub(crate) struct Bindings<'a, C> {
     pub dtype: DataType,
 }
 
-impl<'a, C: SpatialProfile> Bindings<'a, C> {
+impl<'a, C: SourceProfile> Bindings<'a, C> {
     pub fn parameter(&self, name: String, shape: &[usize]) -> Result<Parameter> {
         let t = self
             .tensors
@@ -57,7 +59,8 @@ impl<'a, C: SpatialProfile> Bindings<'a, C> {
             .transpose()?;
         Ok(Linear::new(w, b, self.dtype)?)
     }
-
+}
+impl<C: SpatialProfile> Bindings<'_, C> {
     pub fn conv(
         &self,
         n: &str,
@@ -105,12 +108,13 @@ impl<'a, C: SpatialProfile> Bindings<'a, C> {
                 .transpose()?,
         })
     }
-
+}
+impl<'a, C: SourceProfile> Bindings<'a, C> {
     pub fn new(config: &'a C, inspected: &InspectedSafeTensors) -> Result<Self> {
         let dtype = inspected
             .tensors()
             .find(|(name, _)| !config.skip(name))
-            .context("empty spatial component")?
+            .context("empty diffusion component")?
             .1
             .dtype;
         ensure!(
@@ -118,7 +122,7 @@ impl<'a, C: SpatialProfile> Bindings<'a, C> {
                 dtype,
                 DataType::Float32 | DataType::Float16 | DataType::BFloat16
             ),
-            "unsupported spatial component dtype {dtype:?}"
+            "unsupported diffusion component dtype {dtype:?}"
         );
         let mut tensors = BTreeMap::new();
         for (name, t) in inspected.tensors() {
@@ -127,7 +131,7 @@ impl<'a, C: SpatialProfile> Bindings<'a, C> {
             }
             ensure!(
                 t.dtype == dtype,
-                "mixed spatial component precision at {name}, expected {dtype:?}"
+                "mixed diffusion component precision at {name}, expected {dtype:?}"
             );
             tensors.insert(
                 name.to_owned(),
@@ -160,7 +164,7 @@ impl<'a, C: SpatialProfile> Bindings<'a, C> {
             .count();
         ensure!(
             used == self.tensors.len(),
-            "spatial component consumed {used} of {} tensors, check for incompatible or extra parameters",
+            "diffusion component consumed {used} of {} tensors, check for incompatible or extra parameters",
             self.tensors.len()
         );
         Ok(ComponentGraph {

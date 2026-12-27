@@ -60,6 +60,8 @@ impl SpatialProfile for Config {
     fn epsilon(&self) -> f32 {
         1e-6
     }
+}
+impl crate::spatial::SourceProfile for Config {
     fn skip(&self, name: &str) -> bool {
         name.starts_with("encoder.")
             || (self.use_quant_conv && matches!(name, "quant_conv.weight" | "quant_conv.bias"))

@@ -140,3 +140,5 @@ pub use vae::DecoderGraph;
 
 mod workflow;
 pub use workflow::{TokenPipelineOptions, import_token_pipeline};
+mod flow;
+pub use flow::FlowGeometry;
