@@ -59,8 +59,9 @@ explicit shift. FP16 checkpoints requesting upcast use FP32 graph arithmetic
 while retaining FP16 source storage.
 
 The importer skips the encoder namespace and enabled encoder-side quantization
-projection. Every other weight must be used. Supported attention keys are
-`to_q`, `to_k`, `to_v` and `to_out.0`. Legacy aliases are not inferred.
+projection. Every other weight must be used. The decoder accepts either the complete
+`to_q`, `to_k`, `to_v`, `to_out.0` set or the original SD 1.5
+`query`, `key`, `value`, `proj_attn` set. Mixed layouts fail validation.
 
 ## Token-conditioned reference workflow
 

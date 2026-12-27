@@ -67,7 +67,12 @@ pub(super) fn decoder_fixture(pipeline: Pipeline, channels: usize) -> TempDir {
                 }
             }
             add("decoder.mid_block.attentions.0.group_norm", &[4]);
-            for n in ["to_q", "to_k", "to_v", "to_out.0"] {
+            let keys = if pipeline == Pipeline::StableDiffusionPipeline {
+                ["query", "key", "value", "proj_attn"]
+            } else {
+                ["to_q", "to_k", "to_v", "to_out.0"]
+            };
+            for n in keys {
                 add(&format!("decoder.mid_block.attentions.0.{n}"), &[4, 4]);
             }
             add("decoder.up_blocks.0.upsamplers.0.conv", &[4, 4, 3, 3]);
@@ -155,4 +160,36 @@ fn decode_only_profiles_preserve_latent_contracts() {
             json!(index == 1);
         assert!(import(&i).is_err());
     }
+}
+
+#[test]
+fn partial_legacy_projection_set_is_rejected() {
+    let root = decoder_fixture(Pipeline::StableDiffusionPipeline, 2);
+    let path = root.path().join("vae/diffusion_pytorch_model.safetensors");
+    let data = fs::read(&path).unwrap();
+    let length = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
+    let mut header: Value = serde_json::from_slice(&data[8..8 + length]).unwrap();
+    for suffix in ["weight", "bias"] {
+        let table = header.as_object_mut().unwrap();
+        let tensor = table
+            .remove(&format!("decoder.mid_block.attentions.0.key.{suffix}"))
+            .unwrap();
+        table.insert(
+            format!("decoder.mid_block.attentions.0.to_k.{suffix}"),
+            tensor,
+        );
+    }
+    let h = serde_json::to_vec(&header).unwrap();
+    fs::write(
+        path,
+        [
+            (h.len() as u64).to_le_bytes().as_slice(),
+            h.as_slice(),
+            &data[8 + length..],
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let inventory = inspect_diffusers(root.path(), Limits::default()).unwrap();
+    assert!(format!("{:#}", import(&inventory).err().unwrap()).contains("key.weight"));
 }
