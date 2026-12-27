@@ -1290,6 +1290,9 @@ to the decoder and carry its declared KV state into continuation; use
 empty image and video features for ordinary text steps.
 
 For the published image processor's resize geometry, use the
+program returned by `import_ovis25_transformers_image_program`, which reads
+`config.json` and `processor_config.json` without loading weights. For manual
+metadata, use the
 `nxrt-preprocess` image transform `mode: pixel_area_adjust_aspect`, with
 `min_pixels` and `max_pixels` from `processor_config.json` and
 `size_multiple` equal to `patch_size * merge_size`. It expands a short
