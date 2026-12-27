@@ -163,6 +163,26 @@ fn verify_ovis25_mixed_media_generation(
         .prepare_inputs(video_shape, &[clip_grid], 512, 64)
         .unwrap();
     assert_eq!(video_plan.encoder.frame_ids, [0, 0, 0, 0, 1, 1, 1, 1]);
+    assert!(
+        model
+            .prepare_inputs(video_shape, &[clip_grid], 512, 16)
+            .is_err()
+    );
+    let framewise = model
+        .prepare_video_frames(&video, video_shape, grids, 256, 16)
+        .unwrap();
+    assert_eq!(framewise.clip_grid, clip_grid);
+    assert_eq!(framewise.frame_patch_shape, [4, 3]);
+    assert!(
+        model
+            .prepare_video_frames(&video, [7, 3], grids, 256, 16)
+            .is_err()
+    );
+    assert!(
+        model
+            .prepare_video_frames(&video, video_shape, grids, 256, 15)
+            .is_err()
+    );
     let mut vision = session(model.graph, model.weights, "none");
     let mut run = |shape: [usize; 2], pixel: &[f32], plan: &Ovis25StandaloneVisionInputs| {
         let rows = shape[0];
@@ -191,13 +211,16 @@ fn verify_ovis25_mixed_media_generation(
     let video_features = run(video_shape, video_pixels_data, &video_plan);
     assert_eq!(video_features[2].shape, [8, width]);
     let video_rows = bf16_rows(video_features[2].as_bytes());
-    for (frame, expected) in [[1., -1., middle], [middle, 1., -1.]]
-        .into_iter()
+    let [frame_rows, patch_width] = framewise.frame_patch_shape;
+    for (frame, pixels) in video_pixels_data
+        .chunks_exact(frame_rows * patch_width)
         .enumerate()
     {
-        let isolated = run(shape, &expected.repeat(4), &plan);
+        let expected = [[1., -1., middle], [middle, 1., -1.]][frame];
+        assert_eq!(pixels, expected.repeat(frame_rows));
+        let isolated = run(framewise.frame_patch_shape, pixels, &framewise.frame);
         assert_eq!(
-            &video_rows[frame * 4 * width..(frame + 1) * 4 * width],
+            &video_rows[frame * frame_rows * width..(frame + 1) * frame_rows * width],
             bf16_rows(isolated[2].as_bytes())
         );
     }
