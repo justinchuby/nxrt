@@ -45,6 +45,12 @@ enum GenerationPassOutcome {
 }
 
 #[derive(Default)]
+pub(crate) struct ValueObservation {
+    receipt: Option<CausalStepReceipt>,
+    context: Option<LogicalContextReceipt>,
+}
+
+#[derive(Default)]
 pub(crate) struct WorkflowExecutionObservation {
     #[cfg(feature = "workflow-test-support")]
     pub(crate) test_observer: Option<crate::test_support::WorkflowProviderTestObserver>,
@@ -235,12 +241,23 @@ impl WorkflowExecutionObservation {
     /// An authored alias preserves identity. An absent source invalidates an
     /// overwritten destination; a previous loop iteration must never win.
     pub(crate) fn alias(&mut self, source: &str, destination: &str) {
-        if let Some(receipt) = self.receipts.get(source).cloned() {
+        self.publish_observation(destination, self.observation(source));
+    }
+
+    pub(crate) fn observation(&self, source: &str) -> ValueObservation {
+        ValueObservation {
+            receipt: self.receipts.get(source).cloned(),
+            context: self.contexts.get(source).copied(),
+        }
+    }
+
+    pub(crate) fn publish_observation(&mut self, destination: &str, value: ValueObservation) {
+        if let Some(receipt) = value.receipt {
             self.receipts.insert(destination.to_owned(), receipt);
         } else {
             self.receipts.remove(destination);
         }
-        if let Some(context) = self.contexts.get(source).copied() {
+        if let Some(context) = value.context {
             self.contexts.insert(destination.to_owned(), context);
         } else {
             self.contexts.remove(destination);
