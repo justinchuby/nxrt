@@ -373,8 +373,9 @@ pub use vision::sam3::{
     import_sam3_video_associator, import_sam3_video_detection_filter,
 };
 pub use vision::sam3::{
-    Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
-    Sam3VideoMemoryBatch, Sam3VideoObjectResult, Sam3VideoObjectScore, finish_sam3_video_results,
+    Sam3VideoFrame, Sam3VideoFrameObservation, Sam3VideoFramePlan, Sam3VideoFramePlanner,
+    Sam3VideoFrameState, Sam3VideoMemoryBatch, Sam3VideoObjectResult, Sam3VideoObjectScore,
+    Sam3VideoPreparedUpdate, Sam3VideoTrackPrediction, finish_sam3_video_results,
     import_sam3_video_frame_planner, import_sam3_video_frame_program,
 };
 pub use vision::sam3::{

@@ -18,11 +18,12 @@ use nxrt_session::{
 };
 use onnx_transformers_importer::{
     ImportedSam3TrackerVideoComponents, ImportedSam3TrackerVideoExternalMaskComponents,
-    ImportedSam3VideoParent, Sam3VideoAssociationTrack, Sam3VideoFrame, Sam3VideoFrameState,
+    ImportedSam3VideoParent, Sam3VideoFrameObservation, Sam3VideoFrameState,
+    Sam3VideoPreparedUpdate, Sam3VideoTrackPrediction,
     import_sam3_tracker_video_external_mask_components, import_sam3_video_parent,
 };
 use onnx_transformers_importer::{Sam3VideoFramePlan, finish_sam3_video_results};
-use std::{borrow::Cow, collections::BTreeMap, num::NonZeroUsize};
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
     let path = root.join("video_replay");
@@ -277,7 +278,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         .expect("combined output budget must reject three masks");
     assert!(error.to_string().contains("70-pixel output budget"));
     let mut complete_output =
-        |plan: &Sam3VideoFramePlan, visible: BTreeMap<usize, Cow<'_, [f32]>>, size| {
+        |plan: &Sam3VideoFramePlan, visible: BTreeMap<usize, Vec<f32>>, size| {
             let scores = plan.output_scores().collect::<Vec<_>>();
             assert!(
                 visible
@@ -293,14 +294,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             let binary = projector.project(&logits, size)?;
             let mut bytes = binary.try_as_host_bytes()?.to_vec();
             let regions = finish_sam3_video_results(size, &mut bytes, &scores)?;
-            Ok::<_, anyhow::Error>((
-                visible
-                    .into_iter()
-                    .map(|(id, row)| (id, row.into_owned()))
-                    .collect::<BTreeMap<_, _>>(),
-                regions,
-                bytes,
-            ))
+            Ok::<_, anyhow::Error>((visible, regions, bytes))
         };
     let skip_levels = detector.skip_levels;
     let detector = FrameDetector::new(session(detector.graph, detector.weights, "none")).unwrap();
@@ -797,23 +791,27 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         let detections = std::slice::from_ref(&detections[0].detection);
                         assert!(predictions.is_empty());
                         assert_eq!(prior.slots.object_history(0).len(), 0);
-                        let first = policy.plan(
+                        let Sam3VideoPreparedUpdate {
+                            plan: first,
+                            memory,
+                            initialization,
+                            visible,
+                        } = policy.prepare_update(
                             &prior.policy,
-                            Sam3VideoFrame {
+                            Sam3VideoFrameObservation {
                                 index: frame,
                                 reverse: false,
                                 streaming: true,
                                 mask_shape: [8, 8],
                                 detections,
-                                tracks: &[],
-                                tracker_scores: &Default::default(),
+                                predictions: &[],
                             },
                         )?;
                         assert_eq!(first.update.new_objects.len(), 1);
                         assert_eq!(first.update.new_objects[0].object_id, 0);
+                        assert!(memory.object_ids.is_empty());
                         let mut slots = prior.slots.clone();
-                        let external_masks = policy
-                            .initialization_masks(&first, detections)?
+                        let external_masks = initialization
                             .into_iter()
                             .map(|(object, mask)| {
                                 let slot = slots.place(
@@ -826,11 +824,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                                     .external_update(slot, Tensor::from_f32(&[1, 1, 8, 8], &mask)?))
                             })
                             .collect::<anyhow::Result<Vec<_>>>()?;
-                        let visible = complete_output(
-                            &first,
-                            policy.output_masks(&first, &[], detections)?,
-                            original_size,
-                        )?;
+                        let visible = complete_output(&first, visible, original_size)?;
                         Ok((
                             FrameUpdatePlan {
                                 propagated: vec![],
@@ -881,12 +875,12 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     let [1, 1, height, width] = raw_mask.shape.as_slice() else {
                         panic!("expected a single selected tracker mask");
                     };
-                    let mut mask_logits = raw_mask.to_vec_f32();
-                    policy.clean_low_res_mask([*height, *width], &mut mask_logits)?;
-                    let tracks = [Sam3VideoAssociationTrack {
+                    assert!(metadata.policy.active_objects().eq([(0, 7)]));
+                    let mask_logits = raw_mask.to_vec_f32();
+                    let tracks = [Sam3VideoTrackPrediction {
                         object_id: 0,
-                        prompt_id: 7,
                         mask_logits: &mask_logits,
+                        score_logit: raw.object_score_logits.to_vec_f32()[0],
                     }];
                     let detector_masks;
                     let selected_detections;
@@ -910,16 +904,20 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         assert!(prepared.detections.is_empty());
                         &[]
                     };
-                    let policy_frame = policy.plan(
+                    let Sam3VideoPreparedUpdate {
+                        plan: policy_frame,
+                        memory,
+                        initialization,
+                        visible,
+                    } = policy.prepare_update(
                         &metadata.policy,
-                        Sam3VideoFrame {
+                        Sam3VideoFrameObservation {
                             index: frame,
                             reverse: false,
                             streaming: true,
                             mask_shape: [*height, *width],
                             detections,
-                            tracks: &tracks,
-                            tracker_scores: &[(0, raw.object_score_logits.to_vec_f32()[0])].into(),
+                            predictions: &tracks,
                         },
                     )?;
                     assert_eq!(
@@ -927,12 +925,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         usize::from(frame == 4)
                     );
                     assert!(policy_frame.removed.is_empty());
-                    let memory = policy_frame.prepare_memory(&tracks, detections)?;
-                    let visible = complete_output(
-                        &policy_frame,
-                        policy.output_masks(&policy_frame, &tracks, detections)?,
-                        original_size,
-                    )?;
+                    let visible = complete_output(&policy_frame, visible, original_size)?;
                     assert_eq!(memory.object_ids, [0]);
                     assert!(memory.reconditioned.is_empty());
                     let mut next = metadata.clone();
@@ -943,8 +936,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         next.slots
                             .place(memory.object_ids[0], frame, FrameHistoryKind::Tracked)?;
                     assert_eq!(slot, expected_slot);
-                    let external_masks = policy
-                        .initialization_masks(&policy_frame, detections)?
+                    let external_masks = initialization
                         .into_iter()
                         .map(|(object, mask)| {
                             assert_eq!((object.object_id, object.prompt_id), (1, 2));
