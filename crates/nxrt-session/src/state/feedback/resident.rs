@@ -226,13 +226,6 @@ impl PluginExecutionProvider {
     }
 }
 
-// A borrowed seed may disappear when the call returns. Only a version pin
-// can outlive the caller if a Device copy loses completion.
-enum HostSeed<'a> {
-    Borrowed(&'a TensorState),
-    Pinned(&'a VersionPin<TensorState>),
-}
-
 impl VersionPin<TensorState> {
     fn retained_slot(&self, index: usize) -> nxrt_ep_api::HostOutputBytes {
         struct Slot(VersionPin<TensorState>, usize);
@@ -265,27 +258,7 @@ impl ResidentFeedbackSession {
 
     /// Upload a seed and bind publication checks for the new lineage.
     pub fn start(&self, source: &TensorState) -> Result<ResidentHandle> {
-        Ok(ResidentHandle::with_guard(
-            self.upload(HostSeed::Borrowed(source))?,
-        ))
-    }
-
-    fn check_seed(&self, source: &TensorState) -> Result<()> {
-        if !Arc::ptr_eq(&self.layout.spec.0, &source.spec.0) {
-            return Err(rejected(
-                "foreign Host state, use the spec that authorized this Device plan".into(),
-            ));
-        }
-        for (i, (_, dims)) in self.layout.slots.iter().enumerate() {
-            source.values[i].try_as_host_bytes()?;
-            if source.values[i].shape.as_slice() != dims.as_slice() {
-                return Err(rejected(format!(
-                    "resident seed {:?} requires {dims:?}, got {:?}. Choose a matching profile",
-                    source.spec.0.slots[i].name, source.values[i].shape
-                )));
-            }
-        }
-        Ok(())
+        Ok(ResidentHandle::with_guard(self.upload_seed(source)?))
     }
 
     fn upload_pinned_slot(
@@ -301,26 +274,19 @@ impl ResidentFeedbackSession {
         )
     }
 
-    fn upload(&self, seed: HostSeed<'_>) -> Result<ResidentState> {
-        let source = match seed {
-            HostSeed::Borrowed(source) => source,
-            HostSeed::Pinned(pin) => pin.get(),
-        };
-        self.check_seed(source)?;
+    // Only the borrowed startup seed needs a synchronous upload from
+    // caller storage. Handoffs retain a pin through provider completion.
+    fn upload_seed(&self, source: &TensorState) -> Result<ResidentState> {
+        self.host_payload(source)?;
         let mut values = Vec::with_capacity(source.values.len());
         for (i, ((pair, _), tensor)) in self.layout.slots.iter().zip(&source.values).enumerate() {
             values.push(
-                match seed {
-                    HostSeed::Borrowed(_) => {
-                        self.plan
-                            .upload_input(pair.input, tensor.try_as_host_bytes()?, None)
-                    }
-                    HostSeed::Pinned(pin) => self.upload_pinned_slot(pin, i),
-                }
-                .map_err(|source| crate::SessionError::ResidentHandoff {
-                    slot: self.layout.spec.0.slots[i].name.clone(),
-                    source,
-                })?,
+                self.plan
+                    .upload_input(pair.input, tensor.try_as_host_bytes()?, None)
+                    .map_err(|source| crate::SessionError::ResidentHandoff {
+                        slot: self.layout.spec.0.slots[i].name.clone(),
+                        source,
+                    })?,
             );
         }
         Ok(ResidentState {
