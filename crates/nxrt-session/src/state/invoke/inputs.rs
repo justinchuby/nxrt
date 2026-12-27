@@ -103,6 +103,13 @@ impl<'a> Arguments<'a> {
         Ok(())
     }
 
+    pub(super) fn state_inputs(&self) -> StateInputs<'_> {
+        match self {
+            Self::Tensors(args) => StateInputs::Tensors(args),
+            Self::Scoped(args) => StateInputs::ScopedHost(args),
+        }
+    }
+
     pub(super) fn region(&self) -> RegionInputs<'_> {
         match self {
             Self::Tensors(args) => RegionInputs::Tensors(args),

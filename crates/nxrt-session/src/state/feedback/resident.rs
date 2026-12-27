@@ -13,7 +13,7 @@ use crate::{
     state::{PublicationGuard, StateHandle},
 };
 use nxrt_ep_api::abi::FixedFeedbackRun;
-use std::{rc::Rc, sync::Arc};
+use std::{ops::ControlFlow, rc::Rc, sync::Arc};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
@@ -21,7 +21,9 @@ mod tests;
 mod growth;
 pub use growth::{ResidentGrowth, ResidentGrowthCost, StagedResidentGrowth};
 mod handoff;
-pub use handoff::{ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentTransfer};
+pub use handoff::{
+    PendingHostCheckpoint, ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentTransfer,
+};
 
 /// Per-transfer payload ceilings in bytes. The default permits sharing
 /// existing buffers only. Provider-private storage is outside these counts.
@@ -111,56 +113,87 @@ impl ResidentState {
         host: &HostTensorAllocator,
         check: impl Fn() -> Result<()>,
     ) -> Result<TensorState> {
-        let spec = &self.layout.spec;
-        let owner = host.provider();
-        let mut pending = Vec::with_capacity(self.values.len());
-        for (i, value) in self.values.iter().enumerate() {
-            check()?;
-            let slot = &spec.0.slots[i];
-            let dims = &self.layout.slots[i].1;
-            if nxrt_ir::checked_expected_bytes(slot.dtype, dims) != Some(value.byte_len()) {
-                return Err(rejected(format!(
-                    "resident slot {:?} has {} bytes for {:?} {dims:?}. Bind a matching Device profile before download",
-                    slot.name,
-                    value.byte_len(),
-                    slot.dtype
-                )));
+        let mut readback = self.readback(host);
+        loop {
+            match readback.advance(&check)? {
+                ControlFlow::Continue(next) => readback = next,
+                ControlFlow::Break(complete) => return Ok(complete),
             }
-            let mut bytes = self
-                .layout
-                .stream
-                .readback_in(value, owner)
-                .map_err(|source| crate::SessionError::ResidentHandoff {
-                    slot: slot.name.clone(),
-                    source,
-                })?;
-            let buffer = bytes.take_allocation(owner).ok_or_else(|| rejected(format!(
-                "resident slot {:?} readback lost exclusive Host ownership. Use the same allocation provider throughout the transfer",
-                slot.name
-            )))?;
-            // SAFETY: readback_in returned a completed, initialized, exact
-            // nonempty Host allocation for this value. take_allocation
-            // proves exclusive ownership by the same provider. The static
-            // profile and checked byte count above establish its geometry.
-            let tensor = unsafe {
-                Tensor::from_owned_buffer(owner.clone(), slot.dtype, dims.clone(), buffer)
-            };
-            pending.push(PendingHostTensor::new(tensor));
         }
-        check()?;
-        Ok(TensorState {
-            spec: spec.clone(),
-            values: pending
-                .into_iter()
-                .map(PendingHostTensor::publish)
-                .collect(),
-        })
+    }
+
+    fn readback<'a>(&'a self, host: &'a HostTensorAllocator) -> Readback<'a> {
+        Readback {
+            source: self,
+            host,
+            pending: Vec::with_capacity(self.values.len()),
+        }
     }
 
     /// Consume an exclusively retired bundle in schema order. Individual
     /// tensors may still have reader loans, checked by try_into_allocation.
     pub fn into_values(self) -> Vec<PluginDeviceTensor> {
         self.values
+    }
+}
+
+// Keep completed Host allocations provisional through the last authority
+// check. Dropping an incomplete readback refunds them without pooling.
+struct Readback<'a> {
+    source: &'a ResidentState,
+    host: &'a HostTensorAllocator,
+    pending: Vec<PendingHostTensor>,
+}
+
+impl Readback<'_> {
+    fn advance(mut self, check: impl Fn() -> Result<()>) -> Result<ControlFlow<TensorState, Self>> {
+        check()?;
+        let spec = &self.source.layout.spec;
+        let owner = self.host.provider();
+        let i = self.pending.len();
+        let value = &self.source.values[i];
+        let slot = &spec.0.slots[i];
+        let dims = &self.source.layout.slots[i].1;
+        if nxrt_ir::checked_expected_bytes(slot.dtype, dims) != Some(value.byte_len()) {
+            return Err(rejected(format!(
+                "resident slot {:?} has {} bytes for {:?} {dims:?}. Bind a matching Device profile before download",
+                slot.name,
+                value.byte_len(),
+                slot.dtype
+            )));
+        }
+        let mut bytes = self
+            .source
+            .layout
+            .stream
+            .readback_in(value, owner)
+            .map_err(|source| crate::SessionError::ResidentHandoff {
+                slot: slot.name.clone(),
+                source,
+            })?;
+        let buffer = bytes.take_allocation(owner).ok_or_else(|| rejected(format!(
+                "resident slot {:?} readback lost exclusive Host ownership. Use the same allocation provider throughout the transfer",
+                slot.name
+            )))?;
+        // SAFETY: readback_in returned a completed, initialized, exact
+        // nonempty Host allocation for this value. take_allocation
+        // proves exclusive ownership by the same provider. The static
+        // profile and checked byte count above establish its geometry.
+        let tensor =
+            unsafe { Tensor::from_owned_buffer(owner.clone(), slot.dtype, dims.clone(), buffer) };
+        self.pending.push(PendingHostTensor::new(tensor));
+        if self.pending.len() < self.source.values.len() {
+            return Ok(ControlFlow::Continue(self));
+        }
+        check()?;
+        Ok(ControlFlow::Break(TensorState {
+            spec: spec.clone(),
+            values: self
+                .pending
+                .into_iter()
+                .map(PendingHostTensor::publish)
+                .collect(),
+        }))
     }
 }
 
@@ -226,13 +259,6 @@ impl PluginExecutionProvider {
     }
 }
 
-// A borrowed seed may disappear when the call returns. Only a version pin
-// can outlive the caller if a Device copy loses completion.
-enum HostSeed<'a> {
-    Borrowed(&'a TensorState),
-    Pinned(&'a VersionPin<TensorState>),
-}
-
 impl VersionPin<TensorState> {
     fn retained_slot(&self, index: usize) -> nxrt_ep_api::HostOutputBytes {
         struct Slot(VersionPin<TensorState>, usize);
@@ -265,27 +291,7 @@ impl ResidentFeedbackSession {
 
     /// Upload a seed and bind publication checks for the new lineage.
     pub fn start(&self, source: &TensorState) -> Result<ResidentHandle> {
-        Ok(ResidentHandle::with_guard(
-            self.upload(HostSeed::Borrowed(source))?,
-        ))
-    }
-
-    fn check_seed(&self, source: &TensorState) -> Result<()> {
-        if !Arc::ptr_eq(&self.layout.spec.0, &source.spec.0) {
-            return Err(rejected(
-                "foreign Host state, use the spec that authorized this Device plan".into(),
-            ));
-        }
-        for (i, (_, dims)) in self.layout.slots.iter().enumerate() {
-            source.values[i].try_as_host_bytes()?;
-            if source.values[i].shape.as_slice() != dims.as_slice() {
-                return Err(rejected(format!(
-                    "resident seed {:?} requires {dims:?}, got {:?}. Choose a matching profile",
-                    source.spec.0.slots[i].name, source.values[i].shape
-                )));
-            }
-        }
-        Ok(())
+        Ok(ResidentHandle::with_guard(self.upload_seed(source)?))
     }
 
     fn upload_pinned_slot(
@@ -301,26 +307,19 @@ impl ResidentFeedbackSession {
         )
     }
 
-    fn upload(&self, seed: HostSeed<'_>) -> Result<ResidentState> {
-        let source = match seed {
-            HostSeed::Borrowed(source) => source,
-            HostSeed::Pinned(pin) => pin.get(),
-        };
-        self.check_seed(source)?;
+    // Only the borrowed startup seed needs a synchronous upload from
+    // caller storage. Handoffs retain a pin through provider completion.
+    fn upload_seed(&self, source: &TensorState) -> Result<ResidentState> {
+        self.host_payload(source)?;
         let mut values = Vec::with_capacity(source.values.len());
         for (i, ((pair, _), tensor)) in self.layout.slots.iter().zip(&source.values).enumerate() {
             values.push(
-                match seed {
-                    HostSeed::Borrowed(_) => {
-                        self.plan
-                            .upload_input(pair.input, tensor.try_as_host_bytes()?, None)
-                    }
-                    HostSeed::Pinned(pin) => self.upload_pinned_slot(pin, i),
-                }
-                .map_err(|source| crate::SessionError::ResidentHandoff {
-                    slot: self.layout.spec.0.slots[i].name.clone(),
-                    source,
-                })?,
+                self.plan
+                    .upload_input(pair.input, tensor.try_as_host_bytes()?, None)
+                    .map_err(|source| crate::SessionError::ResidentHandoff {
+                        slot: self.layout.spec.0.slots[i].name.clone(),
+                        source,
+                    })?,
             );
         }
         Ok(ResidentState {

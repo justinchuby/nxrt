@@ -9,7 +9,7 @@ use nxrt_mobius::state::{BundleField, BundleSpec};
 use nxrt_session::{
     SessionOutput,
     map_sequence::{MapKeys, MapValuesRef},
-    state::{BundleOwner, CollectionType},
+    state::{BundleOwner, CollectionType, TensorLink},
 };
 
 fn sequence(element: TypeProto) -> TypeProto {
@@ -121,6 +121,60 @@ fn verify(
     assert_eq!(seq.length(), 1);
     assert_eq!(seq.at(0)?.as_bytes()?, scores.as_bytes());
     Ok(())
+}
+
+#[test]
+fn chained_classifier_links_only_tensors_and_publishes_one_complete_cut() -> anyhow::Result<()> {
+    let owner = BundleOwner::new();
+    let session = open(DataType::String, &owner)?;
+    let seed = session.initial_fields(
+        "accumulator",
+        vec![("sum", Tensor::from_f32(&[2], &[1., 2.])?)],
+    )?;
+    let mut stage = session.bind_slots(&[binding("carry", "accumulator", Some("next"))])?;
+    let head = StateSlots::start(&[("carry", seed)])?;
+    let base = head.version()?;
+    let features = Tensor::from_f32(&[2], &[3., 5.])?;
+    let first = [("features", &features)];
+    let link = |output| {
+        [TensorLink {
+            output,
+            input: "features",
+        }]
+    };
+
+    for output in ["predictions", "vectors"] {
+        let pending = stage.stage(head.reserve(&base)?, &first)?;
+        let err = pending.then(&mut stage, &link(output), &[]).err().unwrap();
+        assert!(
+            err.to_string().contains(output) && err.to_string().contains("features"),
+            "{err}"
+        );
+        assert_eq!(head.version()?, base);
+    }
+    let first_pass = stage.stage(head.reserve(&base)?, &first)?;
+    let pair = first_pass.then(&mut stage, &link("scores"), &[])?;
+    // Retain the pair as one cut, advance, then recover the pair. Its
+    // second call reads the first call's state and ordinary scores.
+    let attempt = pair.retain(2.try_into()?);
+    assert_eq!(attempt.steps().get(), 1);
+    let selected = attempt
+        .advance(&mut stage, &first)?
+        .publish(1.try_into()?)?;
+    assert_eq!(selected.state.version().epoch(), 1);
+    assert_eq!(
+        selected.state.get().get("carry")?.export_fields()?[0]
+            .1
+            .to_vec_f32(),
+        [8., 14.]
+    );
+    let out = selected.outputs;
+    verify(
+        &out["predictions"],
+        &out["vectors"],
+        &out["scores"],
+        [8., 14.],
+    )
 }
 
 #[test]

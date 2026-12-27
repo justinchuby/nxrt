@@ -26,18 +26,18 @@ pub use invoke::{
     InvocationPort, InvocationSession, InvocationType, KvOwner, KvRowStore, PendingAppendChunk,
     PendingInvocation, RowAppend, RowRead, RowReplacement, SharedStateInput, SlotBinding,
     SlotRecovery, SlotResults, SlotTrajectory, StateMigration, StateOwner, StateRequirements,
-    StateSlots, StateValue, StoredKv, TensorKvBinding,
+    StateSlots, StateValue, StoredKv, TensorKvBinding, TensorLink,
 };
 mod conv_chain;
 pub use conv_chain::{ConvChain, ConvChainState, StagedConvChain};
 mod feedback;
 pub use feedback::growth::{FeedbackGrowth, GrowthCost, HostPrefixCopy, PrefixGrowth};
 pub use feedback::resident::{
-    PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
-    ResidentCycleRun, ResidentFeedbackCycle, ResidentFeedbackSession, ResidentGrowth,
-    ResidentGrowthCost, ResidentHandle, ResidentHandoff, ResidentPin, ResidentPrefetch,
-    ResidentReplica, ResidentState, ResidentTicket, ResidentTransfer, ResidentTransferLimits,
-    StagedResidentGrowth,
+    PendingHostCheckpoint, PendingResidentStep, PublishedResidentStep, ReadyResidentStep,
+    ResidentCandidate, ResidentCycleRun, ResidentFeedbackCycle, ResidentFeedbackSession,
+    ResidentGrowth, ResidentGrowthCost, ResidentHandle, ResidentHandoff, ResidentPin,
+    ResidentPrefetch, ResidentReplica, ResidentState, ResidentTicket, ResidentTransfer,
+    ResidentTransferLimits, StagedResidentGrowth,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,

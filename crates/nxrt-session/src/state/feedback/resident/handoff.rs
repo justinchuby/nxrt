@@ -1,8 +1,8 @@
 //! Transfer immutable fixed Device feedback independently of a graph step.
 use super::{
-    HostSeed, PluginDeviceTensor, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
-    ResidentFeedbackSession, ResidentHandle, ResidentPin, ResidentState, ResidentTransferLimits,
-    Result, StateDecision, VersionPin, rejected,
+    PluginDeviceTensor, PublishedResidentStep, Readback, ReadyResidentStep, ResidentCandidate,
+    ResidentFeedbackSession, ResidentHandle, ResidentPin, ResidentPublication, ResidentState,
+    ResidentTransferLimits, Result, StateDecision, VersionPin, rejected,
 };
 use crate::{
     HostTensorAllocator,
@@ -42,26 +42,34 @@ impl ResidentTransfer {
 }
 
 #[derive(Default)]
-struct Payload {
+pub(super) struct Payload {
     bytes: usize,
     peak: usize,
 }
 
-impl Payload {
-    fn admit_checkpoint(state: &ResidentState, host_limit: usize) -> Result<()> {
+impl ResidentState {
+    /// Retained Host payload for a complete checkpoint, excluding allocator overhead.
+    /// This query uses only the binding metadata and makes no Device calls.
+    pub fn checkpoint_bytes(&self) -> Result<usize> {
         let mut payload = Payload::default();
-        for value in &state.values {
+        for value in &self.values {
             payload.add(value.byte_len())?;
         }
-        if payload.bytes > host_limit {
+        Ok(payload.bytes)
+    }
+
+    fn admit_checkpoint(&self, host_limit: usize) -> Result<()> {
+        let bytes = self.checkpoint_bytes()?;
+        if bytes > host_limit {
             return Err(rejected(format!(
-                "resident checkpoint needs {} retained Host bytes, limit {host_limit}. Increase the budget or select a smaller profile",
-                payload.bytes
+                "resident checkpoint needs {bytes} retained Host bytes, limit {host_limit}. Increase the budget or select a smaller profile"
             )));
         }
         Ok(())
     }
+}
 
+impl Payload {
     fn add(&mut self, len: usize) -> Result<()> {
         self.bytes = self.bytes.checked_add(len).ok_or_else(|| {
             rejected("resident transfer exceeds addressable bytes. Select a smaller profile".into())
@@ -80,8 +88,69 @@ impl ResidentPin {
         host: &HostTensorAllocator,
         host_limit: usize,
     ) -> Result<VersionPin<TensorState>> {
-        Payload::admit_checkpoint(self.get(), host_limit)?;
+        self.get().admit_checkpoint(host_limit)?;
         Ok(self.verified_replica(self.get().download(host)?))
+    }
+
+    /// Start capturing the current head one slot at a time. A new commit,
+    /// revocation or same-epoch replacement stops further reads. To archive
+    /// a historical pin independently, use [Self::host_checkpoint].
+    pub fn prefetch_checkpoint<'a>(
+        &'a self,
+        head: &'a ResidentHandle,
+        host: &'a HostTensorAllocator,
+        host_limit: usize,
+    ) -> Result<PendingHostCheckpoint<'a>> {
+        head.check_replica_source(self)?;
+        self.get().admit_checkpoint(host_limit)?;
+        Ok(PendingHostCheckpoint {
+            head,
+            expected: self,
+            readback: self.get().readback(host),
+        })
+    }
+}
+
+/// Private progress toward a Host checkpoint. No writer is reserved.
+/// Drop between slots to cancel and release completed Host allocations.
+#[must_use = "advance the checkpoint or drop it to discard completed slots"]
+pub struct PendingHostCheckpoint<'a> {
+    head: &'a ResidentHandle,
+    expected: &'a ResidentPin,
+    readback: Readback<'a>,
+}
+
+impl PendingHostCheckpoint<'_> {
+    /// Next slot in schema order and its Host payload size in bytes.
+    pub fn next_slot(&self) -> (&str, usize) {
+        let i = self.readback.pending.len();
+        let state = self.expected.get();
+        (
+            &state.layout.spec.0.slots[i].name,
+            state.values[i].byte_len(),
+        )
+    }
+
+    /// Complete one synchronous read directly into its final Host tensor.
+    /// Only the final successful read can yield a recovery pin.
+    pub fn advance(self) -> Result<ControlFlow<VersionPin<TensorState>, Self>> {
+        let Self {
+            head,
+            expected,
+            readback,
+        } = self;
+        let next = readback.advance(|| {
+            head.check_replica_source(expected)?;
+            Ok(())
+        })?;
+        Ok(match next {
+            ControlFlow::Continue(readback) => ControlFlow::Continue(Self {
+                head,
+                expected,
+                readback,
+            }),
+            ControlFlow::Break(state) => ControlFlow::Break(expected.verified_replica(state)),
+        })
     }
 }
 
@@ -124,6 +193,12 @@ impl FeedbackSession {
 }
 
 impl ReadyResidentStep {
+    /// Host payload required to back this candidate before publication.
+    /// A profile change may make it larger than the committed state.
+    pub fn checkpoint_bytes(&self) -> Result<usize> {
+        self.state.checkpoint_bytes()
+    }
+
     /// Inspect the cost of backing this candidate on a separate runtime.
     /// Sharing one runtime would lose both copies on a single lost fence.
     /// Independent runtimes can still share a physical device.
@@ -176,7 +251,7 @@ impl ReadyResidentStep {
         let Some(ready) = self.accepted(decide)? else {
             return Ok(None);
         };
-        Payload::admit_checkpoint(&ready.state, host_limit)?;
+        ready.state.admit_checkpoint(host_limit)?;
         let host = ready.state.download_checked(host, || {
             ready.ticket.ensure_active()?;
             Ok(())
@@ -195,11 +270,12 @@ impl ReadyResidentStep {
 }
 
 /// Preflight tied to an immutable source and an exact destination plan.
-/// Planning makes no device calls and allocates no buffers.
-pub struct ResidentHandoff<'a> {
+/// Planning makes no device calls and allocates no buffers. The source
+/// type and guard follow the writer, even if a backup supplies the bytes.
+pub struct ResidentHandoff<'a, T = ResidentState, G = ResidentPublication> {
     // The expected representation controls installation. Only the selected
     // input supplies bytes. They can live on independent runtimes.
-    expected: &'a ResidentPin,
+    expected: &'a VersionPin<T, G>,
     target: &'a ResidentFeedbackSession,
     payload: Payload,
     input: HandoffInput<'a>,
@@ -288,8 +364,8 @@ impl HandoffInput<'_> {
 /// A complete, fenced representation of the original logical version.
 /// Drop to discard it. Installation verifies the exact source again.
 #[must_use = "install the replica, keep a read pin or discard the transfer"]
-pub struct ResidentReplica {
-    expected: ResidentPin,
+pub struct ResidentReplica<T = ResidentState, G = ResidentPublication> {
+    expected: VersionPin<T, G>,
     state: ResidentState,
 }
 
@@ -304,8 +380,8 @@ impl ResidentFeedbackSession {
         limits: ResidentTransferLimits,
     ) -> Result<ResidentHandle> {
         head.check_transfer(source)?;
-        let replica = self.upload_checkpoint(source, limits)?;
-        Ok(head.transfer_to(source, replica)?)
+        let replica = self.plan_upload(source)?.stage(head, limits)?;
+        replica.take_over(head)
     }
 
     /// Move an idle Host writer to a Device replica of its exact version.
@@ -341,14 +417,26 @@ impl ResidentFeedbackSession {
         checkpoint: &VersionPin<TensorState>,
         limits: ResidentTransferLimits,
     ) -> Result<ResidentPin> {
-        let mut payload = Payload::default();
-        for tensor in &checkpoint.get().values {
-            payload.add(tensor.try_as_host_bytes()?.len())?;
-        }
-        limits.check("checkpoint upload", 0, payload.bytes)?;
-        let replica = self.upload(HostSeed::Pinned(checkpoint))?;
-        self.stream().ensure_idle()?;
+        let route = self.plan_upload(checkpoint)?;
+        route.transfer().admit(limits)?;
+        let replica = route.input.replicate(self, 0, || Ok(()))?;
         Ok(checkpoint.verified_replica(replica))
+    }
+
+    /// Validate a Host snapshot and report its complete upload cost before
+    /// touching the Device. Prefetch may overlap Host execution. Only a
+    /// completed replica can take over an idle, unchanged Host writer.
+    pub fn plan_upload<'a>(
+        &'a self,
+        source: &'a VersionPin<TensorState>,
+    ) -> Result<ResidentHandoff<'a, TensorState, ()>> {
+        let payload = self.host_payload(source.get())?;
+        Ok(ResidentHandoff {
+            expected: source,
+            target: self,
+            payload,
+            input: HandoffInput::Host(source),
+        })
     }
 
     /// Repair a Device head from a Host pin of the same lineage and epoch.
@@ -377,6 +465,25 @@ impl ResidentFeedbackSession {
         })
     }
 
+    pub(super) fn host_payload(&self, source: &TensorState) -> Result<Payload> {
+        if !Arc::ptr_eq(&self.layout.spec.0, &source.spec.0) {
+            return Err(rejected(
+                "foreign Host state, use the spec that authorized this Device plan".into(),
+            ));
+        }
+        let mut payload = Payload::default();
+        for (i, (_, dims)) in self.layout.slots.iter().enumerate() {
+            payload.add(source.values[i].try_as_host_bytes()?.len())?;
+            if source.values[i].shape.as_slice() != dims.as_slice() {
+                return Err(rejected(format!(
+                    "resident seed {:?} requires {dims:?}, got {:?}. Choose a matching profile",
+                    source.spec.0.slots[i].name, source.values[i].shape
+                )));
+            }
+        }
+        Ok(payload)
+    }
+
     fn handoff_payload(&self, base: &ResidentState) -> Result<Payload> {
         if !Arc::ptr_eq(&base.layout.spec.0, &self.layout.spec.0) {
             return Err(rejected("foreign resident handoff spec. Bind both plans with the same TensorStateSpec and weight group".into()));
@@ -399,9 +506,9 @@ impl ResidentFeedbackSession {
 /// An interruptible, private replica. Between calls no provider command
 /// is outstanding. Drop to cancel without disturbing readers or writers.
 #[must_use = "advance the prefetch or drop it to discard completed slots"]
-pub struct ResidentPrefetch<'a> {
-    route: ResidentHandoff<'a>,
-    head: &'a ResidentHandle,
+pub struct ResidentPrefetch<'a, T = ResidentState, G = ResidentPublication> {
+    route: ResidentHandoff<'a, T, G>,
+    head: &'a StateHandle<T, G>,
     host_staging: usize,
     values: Vec<PluginDeviceTensor>,
 }
@@ -422,11 +529,13 @@ impl<'a> ResidentHandoff<'a> {
     /// not be readable. Only the destination receives provider calls.
     pub fn with_checkpoint(mut self, checkpoint: &'a VersionPin<TensorState>) -> Result<Self> {
         checkpoint.version().check(self.expected.version())?;
-        self.target.check_seed(checkpoint.get())?;
+        self.payload = self.target.host_payload(checkpoint.get())?;
         self.input = HandoffInput::Host(checkpoint);
         Ok(self)
     }
+}
 
+impl<'a, T, G> ResidentHandoff<'a, T, G> {
     pub fn transfer(&self) -> ResidentTransfer {
         self.input.transfer(self.target, &self.payload)
     }
@@ -435,9 +544,9 @@ impl<'a> ResidentHandoff<'a> {
     /// writer can still publish while individual slots are transferred.
     pub fn prefetch(
         self,
-        head: &'a ResidentHandle,
+        head: &'a StateHandle<T, G>,
         limits: ResidentTransferLimits,
-    ) -> Result<ResidentPrefetch<'a>> {
+    ) -> Result<ResidentPrefetch<'a, T, G>> {
         head.check_replica_source(self.expected)?;
         self.transfer().admit(limits)?;
         Ok(ResidentPrefetch {
@@ -452,9 +561,9 @@ impl<'a> ResidentHandoff<'a> {
     /// same transfers one slot at a time.
     pub fn stage(
         self,
-        head: &'a ResidentHandle,
+        head: &'a StateHandle<T, G>,
         limits: ResidentTransferLimits,
-    ) -> Result<ResidentReplica> {
+    ) -> Result<ResidentReplica<T, G>> {
         let mut pending = self.prefetch(head, limits)?;
         loop {
             match pending.advance()? {
@@ -465,19 +574,22 @@ impl<'a> ResidentHandoff<'a> {
     }
 }
 
-impl ResidentPrefetch<'_> {
+impl<T, G> ResidentPrefetch<'_, T, G> {
     /// Next schema slot and logical payload size in bytes. A shared route
     /// reuses the entire payload without copying it.
     pub fn next_slot(&self) -> (&str, usize) {
         let i = self.values.len();
-        let base = self.route.expected.get();
-        (&base.layout.spec.0.slots[i].name, base.values[i].byte_len())
+        let bytes = match self.route.input {
+            HandoffInput::Device(base) => base.values[i].byte_len(),
+            HandoffInput::Host(pin) => pin.get().values[i].as_bytes().len(),
+        };
+        (&self.route.target.layout.spec.0.slots[i].name, bytes)
     }
 
     /// Import exactly one slot synchronously. The caller may yield between
     /// slots. Only a complete replica has installation authority. A failure
     /// consumes the partial destination, including previously imported slots.
-    pub fn advance(mut self) -> Result<ControlFlow<ResidentReplica, Self>> {
+    pub fn advance(mut self) -> Result<ControlFlow<ResidentReplica<T, G>, Self>> {
         let expected = self.route.expected;
         self.head.check_replica_source(expected)?;
         let i = self.values.len();
@@ -500,7 +612,7 @@ impl ResidentPrefetch<'_> {
     }
 }
 
-impl ResidentReplica {
+impl<T, G> ResidentReplica<T, G> {
     /// Retain the fenced destination independently, without changing the
     /// head or keeping the old representation alive. A later handoff must
     /// recheck this pin against the then-current version.
@@ -508,7 +620,19 @@ impl ResidentReplica {
         self.state.layout.stream.ensure_not_quarantined()?;
         Ok(self.expected.verified_replica(self.state))
     }
+}
 
+impl ResidentReplica<TensorState, ()> {
+    /// Retire the Host aliases only if the exact uploaded version still
+    /// owns an idle writer. Reuse the completed Device buffers directly.
+    pub fn take_over(self, head: &StateHandle<TensorState>) -> Result<ResidentHandle> {
+        self.state.layout.stream.ensure_idle()?;
+        let replica = self.expected.verified_replica(self.state);
+        Ok(head.transfer_to(&self.expected, replica)?)
+    }
+}
+
+impl ResidentReplica {
     /// Keep the semantic epoch and existing readers. A writer that already
     /// reserved this version retains its base and may still commit.
     pub fn install(self, head: &ResidentHandle) -> Result<()> {

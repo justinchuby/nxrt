@@ -903,6 +903,53 @@ See the [multi-slot tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 for rollback on a second-slot allocation failure, read-only access,
 cross-session forks and explicit branch selection with a one-page budget.
 
+### Publish a chain of calls once
+
+Use [`PendingInvocation::then`](../../crates/nxrt-session/src/state/invoke/slots.rs)
+when only the final result of several calls is a valid recovery point.
+A stochastic solver needs the new random stream and the corresponding
+latent together. Committing after sampling alone would skip a draw on retry.
+
+```text
+committed n   {stream, latent, prior}
+                 │
+CPU sampler   stream′ ── sample ────┐
+                 │                  ▼
+                 │       solver + conditioning
+                 │             latent′, prior′ ──► readout
+                 ▼                  ▼                ▼
+publish n+1   {stream′, latent′, prior′}           result
+```
+
+```rust
+use nxrt_session::state::TensorLink;
+
+let noise = TensorLink { output: "sample", input: "noise" };
+let ticket = head.reserve(&head.version()?)?;
+let step = sampler.stage(ticket, &[])?
+    .then(&mut solver, &[noise], &[("conditioning", &conditioning)])?
+    .then(&mut readout, &[], &[])?;
+let committed = step.publish()?;
+```
+
+Each call sees the latest private slots through its own bindings. The
+first call must write state. Later calls can also read without replacing
+a slot. A link borrows an ordinary tensor from the immediately preceding
+call for one synchronous invocation. Additional inputs can be tensors or
+scoped Host views. All normal name, type and owner checks still apply.
+Only the last ordinary outputs survive, including sequences and maps.
+A missing link, downstream error, cancellation or drop aborts the ticket.
+
+No intermediate cut is recorded. Calling `retain` after a chain counts
+the whole chain as one boundary. To choose among earlier results, start
+a trajectory at the first selectable boundary instead.
+
+The [iteration test](../../crates/nxrt-mobius/src/state/tests/conformance/iteration.rs)
+runs an opaque solver on CPU or through an exclusive Drift Metal tensor
+projection, then resumes on CPU. `tensor_projection_graph()` inspects
+prepared placement without triggering lowering. The [classifier test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/collections.rs)
+feeds scores back into the same slot and recovers the matching collections.
+
 ### Promoting a fork
 
 Use an ordinary `fork()` for independent work. When several branches
@@ -2178,6 +2225,39 @@ repair.install(&head)?;
 assert_eq!(&head.version()?, saved.version());
 ```
 
+For a scheduled backup, first inspect the complete retained cost with
+`source.get().checkpoint_bytes()?`. To keep interactive work moving, yield
+between slots without reserving a writer. Each advance synchronously
+reads one slot into its final Host allocation.
+
+```rust
+let source = head.pin()?;
+let mut pending = source.prefetch_checkpoint(&head, &host, host_limit)?;
+let saved = loop {
+    let (slot, bytes) = pending.next_slot();
+    // The caller chooses when to proceed, or drops pending to cancel.
+    match pending.advance()? {
+        std::ops::ControlFlow::Continue(next) => pending = next,
+        std::ops::ControlFlow::Break(saved) => break saved,
+    }
+};
+assert_eq!(saved.version(), source.version());
+```
+
+Check the exact head before each read and again before exposing the
+checkpoint. A new commit, revocation or same-version replacement stops
+the capture and releases provisional Host storage. A complete checkpoint
+is an immutable pin. Taking over write authority still requires a separate
+[version check](#continue-on-host-when-no-replacement-device-is-available).
+For an intentional archive of an older pin, use `source.host_checkpoint`.
+A scheduled backup can lose its race with the next commit. If every commit
+needs a backup, [require one before publication](#require-a-checkpoint-before-publication).
+
+The [two-slot tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+share both upload and capture steps with the optional
+`cuda_growth_across_static_profiles` test. The fixture checks Host charges
+after cancellation and resumes on CPU after the Device session is gone.
+
 For an interruptible repair, use the same prefetch loop as an ordinary
 handoff. The current Device pin identifies the representation to replace.
 The saved pin supplies the data. Only the destination receives Device
@@ -2236,7 +2316,8 @@ The source failure is always injected.
 
 If a commit must be recoverable even when the next readback fails, keep
 the previous checkpoint and request a copy of the fenced candidate before
-advancing the head.
+advancing the head. Query `ready.checkpoint_bytes()?` for this candidate.
+After growth the committed layout can underestimate the new charge.
 
 ```rust
 use nxrt_session::state::StateDecision;
@@ -2345,6 +2426,33 @@ device. Validate the exact version, spec, fixed extents and shared symbols
 among feedback inputs. Ordinary feeds and invocation-specific guards
 remain checks on the next run. A fresh upload with `take_over_host`
 requires a compatible concrete profile and a budget for all Device inputs.
+
+For an interruptible upload, keep executing on Host until the destination
+is ready. The same [handoff planner](../../crates/nxrt-session/src/state/feedback/resident/handoff.rs)
+accepts a Host or Device head. Its source type controls the final action.
+Installing a Device representation keeps the original writer. Moving a Host
+writer to Device retires the old aliases and returns the new handle.
+
+```rust
+let pin = cpu_head.pin()?;
+let route = replacement.plan_upload(&pin)?;
+let cost = route.transfer(); // Checkpoint, zero extra Host staging
+let mut pending = route.prefetch(&cpu_head, limits)?;
+let active = loop {
+    // The caller can yield here or drop pending to cancel.
+    match pending.advance()? {
+        std::ops::ControlFlow::Continue(next) => pending = next,
+        std::ops::ControlFlow::Break(ready) => break ready.take_over(&cpu_head)?,
+    }
+};
+```
+
+Admission covers all slots. Before each upload, check that the pinned
+source still backs the head. Each call retains the source pin through
+completion. A Host commit after the first 4 bytes of a 20-byte pair
+prevents the remaining 16-byte upload. A later commit, an active writer
+or a lost destination fence prevents takeover. To keep a read replica
+without moving the writer, call `ready.into_pin()` instead.
 
 If the Host writer has yet to advance, a retained standby can resume the
 same version directly. This also lets a caller pre-upload a Host checkpoint

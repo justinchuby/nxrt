@@ -886,20 +886,63 @@ fn quarantine_only_the_runtime_that_lost_a_transfer_or_first_fence() {
     }
 }
 
+// The fixture and CUDA profiles use the same pair of slots. Exercise
+// both directions through public cursors, with no extra Host staging.
+fn upload_pair(plan: &ResidentFeedbackSession, spec: &TensorStateSpec) -> ResidentHandle {
+    let host = StateHandle::new(initial_bundle(spec));
+    let pin = host.pin().unwrap();
+    let pending = plan
+        .plan_upload(&pin)
+        .unwrap()
+        .prefetch(
+            &host,
+            ResidentTransferLimits {
+                host_staging: 0,
+                device_inputs: 20,
+            },
+        )
+        .unwrap();
+    assert_eq!(pending.next_slot(), ("v", 4));
+    let next = pending.advance().unwrap().continue_value().unwrap();
+    assert_eq!(next.next_slot(), ("x", 16));
+    let active = next
+        .advance()
+        .unwrap()
+        .break_value()
+        .unwrap()
+        .take_over(&host)
+        .unwrap();
+    assert_eq!(host.version(), Err(StateConflict::Revoked));
+    assert_eq!(&active.version().unwrap(), pin.version());
+    active
+}
+
+fn capture_pair(
+    head: &ResidentHandle,
+    pin: &ResidentPin,
+    host: &HostTensorAllocator,
+) -> VersionPin<TensorState> {
+    let pending = pin.prefetch_checkpoint(head, host, 20).unwrap();
+    let next = pending.advance().unwrap().continue_value().unwrap();
+    let saved = next.advance().unwrap().break_value().unwrap();
+    assert_eq!(pin.version(), saved.version());
+    saved
+}
+
 #[test]
 #[ignore = "requires NVIDIA hardware and a matching trusted NXRT_CUDA_PLUGIN_PATH"]
 fn cuda_growth_across_static_profiles() {
     let (group, spec) = profiles();
     let source = build_plan(cuda_plugin(), &group, &spec, 2);
     let target = build_plan(cuda_plugin(), &group, &spec, 4);
-    let head = start(&source, &spec);
+    let head = upload_pair(&source, &spec);
     let old = head.pin().unwrap();
     let branch = old.fork();
-    let checkpoint = branch
-        .pin()
-        .unwrap()
-        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
-        .unwrap();
+    let checkpoint = capture_pair(
+        &branch,
+        &branch.pin().unwrap(),
+        &HostTensorAllocator::standalone(),
+    );
     drop(source);
     let seed = initializer();
     let next = target
@@ -961,6 +1004,133 @@ fn a_later_lost_fence_cannot_replace_a_healthy_head_with_quarantined_storage() {
     assert_eq!(head.version().unwrap(), *pin.version());
     check_values(&head.pin().unwrap(), &[1., 91., -1., 92.], 2.);
     drop(reserve(&head));
+}
+
+#[test]
+fn incremental_checkpoint_refunds_incomplete_slots_and_stops_on_rebind() {
+    let (group, spec) = profiles();
+    let (_dir, f) = fixture("capture-rebind", "growth-source", &group, &spec, 2);
+    let head = start(&f.plan, &spec);
+    let pin = head.pin().unwrap();
+    let before = f.bytes();
+    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(20);
+    let host = HostTensorAllocator::new(cpu).unwrap();
+    assert_eq!(pin.get().checkpoint_bytes().unwrap(), 20);
+    let error = pin.prefetch_checkpoint(&head, &host, 19).err().unwrap();
+    assert!(
+        error.to_string().contains("20 retained Host bytes"),
+        "{error}"
+    );
+    assert!(matches!(
+        pin.prefetch_checkpoint(&pin.fork(), &host, 20),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    assert_eq!(f.bytes(), before);
+    let assert_released = || {
+        assert_eq!(memory.retained_bytes(), 0);
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    };
+    assert_released();
+    let partial = || {
+        let pending = pin.prefetch_checkpoint(&head, &host, 20).unwrap();
+        assert_eq!(pending.next_slot(), ("v", 4));
+        let pending = pending.advance().unwrap().continue_value().unwrap();
+        assert_eq!(pending.next_slot(), ("x", 16));
+        assert_eq!(governor.used(Tier::Host), 4);
+        f.plan.stream().ensure_idle().unwrap();
+        pending
+    };
+    drop(partial());
+    assert_released();
+    let pending = partial();
+    f.plan
+        .plan_handoff(&pin)
+        .unwrap()
+        .stage(&head, Default::default())
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    assert_eq!(&head.version().unwrap(), pin.version());
+    assert!(matches!(
+        pending.advance(),
+        Err(SessionError::StateConflict(StateConflict::Replaced))
+    ));
+    assert_released();
+    assert_eq!(f.bytes(), before + 8);
+
+    let current = head.pin().unwrap();
+    let pending = current
+        .prefetch_checkpoint(&head, &host, 20)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap();
+    head.revoke();
+    assert!(matches!(
+        pending.advance(),
+        Err(SessionError::StateConflict(StateConflict::Revoked))
+    ));
+    assert_eq!(f.bytes(), before + 12);
+    assert_released();
+    // A retained snapshot remains usable for an intentional historical read.
+    let saved = pin.host_checkpoint(&host, 20).unwrap();
+    assert_eq!(saved.version(), pin.version());
+    assert_eq!(saved.get().get("v").unwrap().to_vec_f32(), [2.]);
+}
+
+#[test]
+fn incremental_checkpoint_follows_one_version_through_host_takeover() {
+    let (group, spec) = profiles();
+    let (_dir, f) = fixture("capture-commit", "growth-source", &group, &spec, 2);
+    let head = upload_pair(&f.plan, &spec);
+    let pin = head.pin().unwrap();
+    let host = HostTensorAllocator::standalone();
+    let pending = pin
+        .prefetch_checkpoint(&head, &host, 20)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap();
+    // No writer is held across the yield. The stale cursor must not issue
+    // its second read or return a checkpoint for the new epoch.
+    let next = f
+        .plan
+        .warmup(reserve(&head), &[], &mut f.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    let before = f.bytes();
+    assert!(matches!(
+        pending.advance(),
+        Err(SessionError::StateConflict(StateConflict::Stale {
+            expected: 0,
+            actual: 1
+        }))
+    ));
+    assert_eq!(f.bytes(), before);
+    let saved = capture_pair(&head, &next, &host);
+    assert_eq!(f.bytes(), before + 20);
+    assert_eq!(
+        f.last_destination(),
+        saved.get().get("x").unwrap().as_bytes().as_ptr() as usize
+    );
+    let mut cpu = host_profile(&group, &spec, 2);
+    let active = cpu.take_over_checkpoint(&head, &saved).unwrap();
+    assert_eq!(head.version(), Err(StateConflict::Revoked));
+    drop((head, pin, next, f, host));
+    let resumed = cpu
+        .run(active.reserve(saved.version()).unwrap(), &[])
+        .unwrap();
+    assert_eq!(resumed.state.version().epoch(), 2);
+    assert_eq!(resumed.state.get().get("v").unwrap().to_vec_f32(), [8.]);
+    assert_eq!(
+        resumed.state.get().get("x").unwrap().to_vec_f32(),
+        [7., 97., 5., 98.]
+    );
 }
 
 #[test]
