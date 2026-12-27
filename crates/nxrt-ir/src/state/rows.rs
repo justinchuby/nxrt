@@ -269,8 +269,14 @@ impl KvRowRegion {
                     // Coordinate and chunk predicates depend on the query
                     // even when the key validity input is shared.
                     let visible = match plan.score_rule(id) {
-                        Some(rule) if matches!(rule.term, projection::ScoreTerm::Linear(_)) => {
-                            rule.visible
+                        Some(rule)
+                            if matches!(
+                                rule.term,
+                                projection::ScoreTerm::Linear(_)
+                                    | projection::ScoreTerm::Broadcast(_)
+                            ) =>
+                        {
+                            rule.operand()
                         }
                         Some(_) => return false,
                         None => Some(id),

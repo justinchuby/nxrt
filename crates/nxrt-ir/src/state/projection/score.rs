@@ -12,9 +12,92 @@ pub(in crate::state) struct ScoreRule {
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::state) enum ScoreTerm {
+    /// Read this smaller Boolean or FP32 operand with the same key axis.
+    Broadcast(ValueId),
     Linear(ValueId),
     Positions(ValueId, PositionRule),
     SameChunk(std::num::NonZeroU64),
+}
+
+impl ScoreRule {
+    /// The independently bound mask or bias before any score arithmetic.
+    pub(in crate::state) fn operand(self) -> Option<ValueId> {
+        match self.term {
+            ScoreTerm::Broadcast(input) => Some(input),
+            _ => self.visible,
+        }
+    }
+}
+
+/// Expand may repeat leading axes, but cannot create new keys. The
+/// original and expanded operands must *both* cover the live version.
+/// A private zero/-inf selection also preserves Boolean visibility.
+pub(in crate::state) fn broadcast(g: &Graph, mask: ValueId) -> Option<ScoreRule> {
+    let mut id = mask;
+    if let Some(input) = unexpand(g, id) {
+        id = input;
+    }
+    if let Some((keep, zero)) = restricted(g, id) {
+        let WeightRef::Inline(value) = immutable(g, zero)? else {
+            return None;
+        };
+        if value.dtype != DataType::Float32
+            || !value.dims.is_empty()
+            || value.data.as_slice() != 0f32.to_le_bytes()
+            || g.value(keep).tensor_shape()? != g.value(id).tensor_shape()?
+        {
+            return None;
+        }
+        id = unexpand(g, keep).unwrap_or(keep);
+    }
+    // Projections of integer padding are checked separately. No other
+    // derived source can stand in for a public bias or visibility input.
+    let src = g.value(id);
+    (id != mask && (src.is_graph_input() || src.tensor_dtype()? == DataType::Bool)).then_some(
+        ScoreRule {
+            term: ScoreTerm::Broadcast(id),
+            visible: None,
+        },
+    )
+}
+
+fn unexpand(g: &Graph, id: ValueId) -> Option<ValueId> {
+    let dst = g.value(id);
+    let expand = derived(g, id, "Expand", dst.tensor_dtype()?)?;
+    let [Some(input), Some(target)] = expand.inputs() else {
+        return None;
+    };
+    let WeightRef::Inline(shape) = immutable(g, *target)? else {
+        return None;
+    };
+    let [rank] = shape.dims[..] else {
+        return None;
+    };
+    let src = g.value(*input);
+    let before = src.tensor_shape()?;
+    let after = dst.tensor_shape()?;
+    if !expand.attributes.is_empty()
+        || src.tensor_dtype()? != dst.tensor_dtype()?
+        || shape.dtype != DataType::Int64
+        || !(1..=4).contains(&rank)
+        || shape.data.len() != rank * 8
+        || after.len() != rank.max(before.len())
+    {
+        return None;
+    }
+    let mut expected = kv_mask_axes(before, Dim::Static(1))?;
+    let target = read_vec_le::<i64>(&shape.data).ok()?;
+    for (axis, &extent) in expected[4 - rank..].iter_mut().zip(&target) {
+        let n = usize::try_from(extent).ok()?;
+        if n != 1 && *axis != Dim::Static(n) {
+            if n == 0 || *axis != Dim::Static(1) {
+                return None;
+            }
+            *axis = Dim::Static(n);
+        }
+    }
+    (before.last() == after.last() && expected == kv_mask_axes(after, Dim::Static(1))?)
+        .then_some(*input)
 }
 
 /// Only negative infinity excludes a key. A finite sentinel contributes

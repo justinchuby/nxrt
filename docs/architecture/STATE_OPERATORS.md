@@ -2228,6 +2228,30 @@ The [score tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs
 compare two readers with different numerical rules against scalar evaluation.
 They check which path exported the history and how many bytes moved.
 
+#### Broadcast masks in row plans
+
+Native and recognized tensor invocations can borrow the source of a
+private ONNX `Expand` for Boolean visibility or FP32 bias. The shape must
+be an immutable inline vector. Prove each repeated axis from the source
+and target, then check both operands against the live KV version. Only
+leading axes may repeat. The row reader still needs the exact key length.
+
+```text
+keep [L] → Expand [1,H,U,L] → Where(keep, 0, −∞) → KVAttention
+  └──────────────────────────────────────────────→ row reader
+```
+
+The selection may precede or follow expansion. Exact FP32 scalar zero
+and negative infinity let the reader use Boolean visibility directly.
+A finite sentinel still contributes to softmax. Keep observable outputs
+in the tensor graph. A provider must support the compact operand itself.
+
+The [32K test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/broadcast.rs)
+uses four heads and sixteen queries. Both contiguous and paged CPU readers
+bind 32 KiB of Boolean input. Materializing the intermediate grids would
+take 2 MiB for visibility and 8 MiB for bias. The test bounds calling-thread
+Rust allocation requests during invocation, excluding feeds and KV import.
+
 #### Expanded masks on CPU
 
 In the CPU tensor path, an explicit `Expand` can repeat a smaller mask
