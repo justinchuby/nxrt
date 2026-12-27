@@ -935,3 +935,20 @@ within each image according to the configured capacity. Expert matrices
 stay in their source layout. The graph supports grouped KV heads and
 both sigmoid and softmax routing. Caption encoding, scheduling and
 latent packing and decoding are external.
+
+### HiDream Image
+
+Use `import_hidream` with `HiDreamGeometry` and `into_transformer()`.
+The grid specifies patch rows, patch columns and T5 sequence length.
+Supply FP32 NCHW `hidden_states`, `timesteps` in scheduler units [batch],
+`pooled_embeds` [batch, text_emb_dim], `encoder_hidden_states_t5`
+[batch, T5 tokens, caption_channels[0]] and `encoder_hidden_states_llama3`
+[available states, batch, Llama tokens, caption_channels[1]].
+Read FP32 NCHW `noise_pred`.
+
+Provide the Llama hidden states in encoder order. The graph selects a
+state for every double and single block using `llama_layers`, including
+negative indices. This profile uses full-head three-axis rotary embeddings,
+dense or shared plus routed SwiGLU experts and the upstream padding
+capacity for rectangular images. Text encoders, scheduling and the
+image codec remain external.

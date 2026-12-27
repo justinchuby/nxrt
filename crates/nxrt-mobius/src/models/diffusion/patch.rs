@@ -218,14 +218,23 @@ impl PatchGrid {
         rows: Value,
         channels: usize,
     ) -> Result<Value> {
-        let [h, w] = self.extent.map(|n| n as i64);
-        let p = self.patch as i64;
-
-        let c = channels as i64;
-        let y = op.reshape_to(&rows, &[0, h / p, w / p, p, p, c])?;
-        let y = op.transpose(&y, &[0, 5, 1, 3, 2, 4])?;
-        op.reshape_to(&y, &[0, c, h, w])
+        restore_patches(op, rows, channels, self.extent, self.patch)
     }
+}
+pub(super) fn restore_patches(
+    op: &mut OpBuilder<'_>,
+    rows: Value,
+    channels: usize,
+    extent: [usize; 2],
+    patch: usize,
+) -> Result<Value> {
+    let [h, w] = extent.map(|n| n as i64);
+    let p = patch as i64;
+
+    let c = channels as i64;
+    let y = op.reshape_to(&rows, &[0, h / p, w / p, p, p, c])?;
+    let y = op.transpose(&y, &[0, 5, 1, 3, 2, 4])?;
+    op.reshape_to(&y, &[0, c, h, w])
 }
 
 pub struct PatchBlock {

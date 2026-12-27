@@ -1277,6 +1277,7 @@ mod fibo2;
 mod flux2;
 
 mod ernie;
+mod hidream;
 mod hunyuan_dit;
 mod ideogram;
 mod joint;

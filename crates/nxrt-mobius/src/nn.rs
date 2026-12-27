@@ -862,7 +862,7 @@ pub use routed::{
 pub use routed::{
     ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement, RouterScore,
 };
-pub(crate) use split_routed::{SplitExpert, SplitRoutedMlp};
+pub use split_routed::{SplitExpert, SplitRoutedMlp};
 
 mod mamba;
 pub(crate) use mamba::{MambaMixer, RawMambaFeedback};
