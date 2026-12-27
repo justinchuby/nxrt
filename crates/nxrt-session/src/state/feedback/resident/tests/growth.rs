@@ -15,22 +15,22 @@ fn profiles() -> (SharedWeightGroup, TensorStateSpec) {
 }
 
 fn schema_for(group: &SharedWeightGroup) -> TensorStateSpec {
-    TensorStateSpec::new(
-        group,
-        vec![
-            TensorSlot {
-                name: "v".into(),
-                dtype: DataType::Float32,
-                shape: vec![StateExtent::Fixed(1)],
-            },
-            TensorSlot {
-                name: "x".into(),
-                dtype: DataType::Float32,
-                shape: vec![StateExtent::Fixed(2), StateExtent::AtMost(4)],
-            },
-        ],
-    )
-    .unwrap()
+    TensorStateSpec::new(group, profile_slots()).unwrap()
+}
+
+fn profile_slots() -> Vec<TensorSlot> {
+    vec![
+        TensorSlot {
+            name: "v".into(),
+            dtype: DataType::Float32,
+            shape: vec![StateExtent::Fixed(1)],
+        },
+        TensorSlot {
+            name: "x".into(),
+            dtype: DataType::Float32,
+            shape: vec![StateExtent::Fixed(2), StateExtent::AtMost(4)],
+        },
+    ]
 }
 
 struct Fixture {
@@ -53,6 +53,15 @@ impl Fixture {
         unsafe {
             self.image
                 .get::<unsafe extern "C" fn() -> usize>(b"fixture_growth_bytes\0")
+                .unwrap()()
+        }
+    }
+
+    fn last_source(&self) -> usize {
+        // SAFETY: this fixture exports uintptr_t(void). Never dereference the result.
+        unsafe {
+            self.image
+                .get::<unsafe extern "C" fn() -> usize>(b"fixture_growth_from\0")
                 .unwrap()()
         }
     }
@@ -417,16 +426,8 @@ fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
     assert_eq!((a.bytes(), b.bytes()), (40, 36));
     // The growing slot is last in schema order. The two independent
     // runtimes see the same Host address with different payload lengths.
-    // SAFETY: both fixture exports are uintptr_t(void). Compare numbers only.
-    unsafe {
-        let read = a.last_destination();
-        let write = b
-            .image
-            .get::<unsafe extern "C" fn() -> usize>(b"fixture_growth_from\0")
-            .unwrap()();
-        assert_ne!(read, 0);
-        assert_eq!(read, write);
-    }
+    assert_ne!(a.last_destination(), 0);
+    assert_eq!(a.last_destination(), b.last_source());
     assert_eq!(head.version().unwrap(), *pin.version());
     let step = ready.warmup(&[], &mut b.outputs(), 65536).unwrap();
     assert_eq!(head.version().unwrap(), *pin.version());
@@ -599,7 +600,7 @@ fn quarantine_only_the_runtime_that_lost_a_transfer_or_first_fence() {
         } else {
             let error = staged.err().expect("fixture fails on the changing slot");
             assert!(
-                matches!(&error,SessionError::ResidentHandoff{slot,..} if slot=="x"),
+                matches!(&error, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
                 "{error}"
             );
             assert!(error.to_string().contains("quarantined"), "{error}");
@@ -759,7 +760,7 @@ fn refused_host_allocation_releases_partial_checkpoint_and_allows_retry() {
         .err()
         .expect("second slot exceeds actual Host funding");
     assert!(
-        matches!(&error,SessionError::ResidentHandoff{slot,..} if slot=="x"),
+        matches!(&error, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
         "{error}"
     );
     assert_eq!(f.bytes(), before + 4);
@@ -779,6 +780,91 @@ fn refused_host_allocation_releases_partial_checkpoint_and_allows_retry() {
         saved.get().get("x").unwrap().to_vec_f32(),
         [3., 93., 1., 94.]
     );
+}
+
+#[test]
+fn upload_releases_the_pin_only_after_proven_completion() {
+    let (group, spec) = profiles();
+    let (_s, source) = fixture("retained-source", "growth-source", &group, &spec, 2);
+    let base = start(&source.plan, &spec).pin().unwrap();
+    let limits = ResidentTransferLimits {
+        host_staging: 0,
+        device_inputs: 20,
+    };
+    for (name, failed) in [("growth-target", false), ("growth-upload-failure", true)] {
+        let label = format!("retained-{name}");
+        let (_d, dst) = fixture(&label, name, &group, &spec, 2);
+        let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(20);
+        let host = HostTensorAllocator::new(cpu).unwrap();
+        let saved = base.host_checkpoint(&host, 20).unwrap();
+        let result = dst.plan.upload_checkpoint(&saved, limits);
+        assert_eq!(
+            dst.last_source(),
+            saved.get().get("x").unwrap().as_bytes().as_ptr() as usize
+        );
+        assert_eq!(dst.bytes(), 20);
+        assert_eq!(
+            saved.get().get("x").unwrap().to_vec_f32(),
+            [1., 91., -1., 92.]
+        );
+        drop((saved, host));
+        memory.trim_idle(u64::MAX).unwrap();
+        if failed {
+            let error = result.err().unwrap();
+            assert!(
+                matches!(&error, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
+                "{error}"
+            );
+            assert!(dst.plan.stream().ensure_idle().is_err());
+            drop(dst);
+            // The Host version is one immutable bundle. An uncertain
+            // upload keeps its backing alive after every caller drops it.
+            assert_eq!(governor.used(Tier::Host), 20);
+            assert_eq!(manager.process_used(Tier::Host), 20);
+        } else {
+            let uploaded = result.unwrap();
+            assert_eq!(governor.used(Tier::Host), 0);
+            assert_eq!(manager.process_used(Tier::Host), 0);
+            assert_eq!(uploaded.version(), base.version());
+            check_values(&uploaded, &[1., 91., -1., 92.], 2.);
+        }
+    }
+}
+
+#[test]
+fn checkpoint_growth_uploads_unchanged_fields_from_the_same_pin() {
+    let group = SharedWeightGroup::new("checkpoint-growth");
+    // Put the unchanged scalar last so the C fixture exposes its address.
+    let mut slots = profile_slots();
+    slots.reverse();
+    let spec = TensorStateSpec::new(&group, slots).unwrap();
+    let (_a, a) = fixture("grow-direct-source", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("grow-direct-destination", "growth-target", &group, &spec, 4);
+    let head = start(&a.plan, &spec);
+    let saved = head
+        .pin()
+        .unwrap()
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
+        .unwrap();
+    let seed = initializer();
+    let staged = b
+        .plan
+        .plan_growth_from_checkpoint(reserve(&head), &saved, &[change(&seed)])
+        .unwrap()
+        .stage(LIMITS)
+        .unwrap();
+    assert_eq!(
+        b.last_source(),
+        saved.get().get("v").unwrap().as_bytes().as_ptr() as usize
+    );
+    assert_eq!(b.bytes(), 36);
+    drop(saved);
+    let step = staged
+        .warmup(&[], &mut b.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+    check_values(&step.state, &[3., 13., 14., 15., 1., 23., 24., 25.], 4.);
 }
 
 #[test]
@@ -811,33 +897,41 @@ fn checkpoint_repairs_a_lost_fence_without_replaying_the_committed_step() {
     drop(a);
 
     // The destination is a separate compiled runtime. Reject a wrong
-    // lineage or either insufficient budget before its first transfer.
+    // lineage or insufficient Device budget before its first transfer.
     let (_b, b) = fixture("repair-target", "growth-target", &group, &spec, 2);
     let limits = ResidentTransferLimits {
-        host_staging: 16,
+        host_staging: 0,
         device_inputs: 20,
     };
     assert!(matches!(
         b.plan.stage_repair(&first.fork(), &checkpoint, limits),
         Err(SessionError::StateConflict(StateConflict::Foreign))
     ));
-    for (host_staging, device_inputs) in [(15, 20), (16, 19)] {
-        assert!(
-            b.plan
-                .stage_repair(
-                    &head,
-                    &checkpoint,
-                    ResidentTransferLimits {
-                        host_staging,
-                        device_inputs
-                    }
-                )
-                .is_err()
-        );
-    }
+    let error = b
+        .plan
+        .stage_repair(
+            &head,
+            &checkpoint,
+            ResidentTransferLimits {
+                device_inputs: 19,
+                ..limits
+            },
+        )
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("0 Host staging bytes and 20 new Device input bytes"),
+        "{error}"
+    );
     assert_eq!(b.bytes(), 0);
     let repair = b.plan.stage_repair(&head, &checkpoint, limits).unwrap();
     assert_eq!(b.bytes(), 20);
+    assert_eq!(
+        b.last_source(),
+        checkpoint.get().get("x").unwrap().as_bytes().as_ptr() as usize
+    );
     assert!(head.pin().unwrap().get().download(&host).is_err());
     repair.install(&head).unwrap();
     assert_eq!(head.version().unwrap(), *first.version());
@@ -1349,6 +1443,10 @@ fn lost_device_continues_on_cpu_then_returns_without_replay_or_a_second_writer()
     assert_eq!(c.bytes(), 0);
     let returned = c.plan.take_over_host(&recovered, &second, LIMITS).unwrap();
     assert_eq!(c.bytes(), 20);
+    assert_eq!(
+        c.last_source(),
+        second.get().get("x").unwrap().as_bytes().as_ptr() as usize
+    );
     assert_eq!(returned.version().unwrap(), *second.version());
     assert_eq!(recovered.version(), Err(StateConflict::Revoked));
     assert_eq!(second.get().get("v").unwrap().to_vec_f32(), [8.]);

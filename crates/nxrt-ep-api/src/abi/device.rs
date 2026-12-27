@@ -2075,7 +2075,11 @@ impl SyncTransfers {
     }
 
     fn recycle_upload(&self, source: HostOrtValue, transfer: Transfer) {
-        self.staging.set(Some(HostStaging::reclaim(source)));
+        // Release the read-only upload lease on success. Only staging
+        // buffers belong to the reusable transfer workspace.
+        if !matches!(source.storage, HostOrtValueStorage::Upload(_)) {
+            self.staging.set(Some(HostStaging::reclaim(source)));
+        }
         self.upload.set(Some(transfer));
     }
 }
@@ -2127,6 +2131,41 @@ pub(super) fn upload_filled_input(
     )
 }
 
+fn checked_upload_spec(contract: &Partition, slot: usize, len: usize) -> Result<&TensorSpec> {
+    let spec = upload_spec(contract, slot)?;
+    if len != spec.len {
+        return Err(kernel_error(format!(
+            "cannot upload input {slot} ({:?} {:?}): expected {} native-endian bytes, got {}; supply the complete input",
+            spec.dtype, spec.shape, spec.len, len
+        )));
+    }
+    Ok(spec)
+}
+
+pub(super) fn upload_retained_input(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    slot: usize,
+    bytes: crate::HostOutputBytes,
+) -> Result<PluginDeviceTensor> {
+    let spec = checked_upload_spec(contract, slot, bytes.len())?;
+    let alignment = spec.dtype.byte_size();
+    if !bytes.is_empty() && !(bytes.as_ptr() as usize).is_multiple_of(alignment) {
+        return Err(kernel_error(format!(
+            "retained input {slot} needs {alignment}-byte alignment for {:?}, use upload_input for unaligned Host bytes",
+            spec.dtype
+        )));
+    }
+    upload_prepared(
+        shared,
+        spec,
+        slot,
+        ResidentUploadStorage::Allocate,
+        &SyncTransfers::default(),
+        |_| spec.value(HostOrtValueStorage::Upload(bytes)),
+    )
+}
+
 pub(super) fn upload_resident_input(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
@@ -2135,16 +2174,7 @@ pub(super) fn upload_resident_input(
     storage: ResidentUploadStorage<'_>,
     stream: Option<&PluginDeviceStream>,
 ) -> Result<PluginDeviceTensor> {
-    let spec = upload_spec(contract, slot)?;
-    if bytes.len() != spec.len {
-        return Err(kernel_error(format!(
-            "cannot upload input {slot} ({:?} {:?}): expected {} native-endian bytes, got {}; supply the complete input",
-            spec.dtype,
-            spec.shape,
-            spec.len,
-            bytes.len()
-        )));
-    }
+    let spec = checked_upload_spec(contract, slot, bytes.len())?;
     let transient = SyncTransfers::default();
     let transfers = match stream {
         Some(stream) => stream.transfers_for(shared)?,
@@ -3930,6 +3960,24 @@ mod tests {
         let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(invocation.upload_input(1, &seed, None).is_err());
         assert!(invocation.upload_input(0, &seed[..3], None).is_err());
+        assert!(
+            invocation
+                .upload_retained_input(0, seed[..3].to_vec().into(), None)
+                .is_err()
+        );
+        #[repr(align(4))]
+        struct Unaligned([u8; 5]);
+        impl AsRef<[u8]> for Unaligned {
+            fn as_ref(&self) -> &[u8] {
+                &self.0[1..]
+            }
+        }
+        let odd = crate::HostOutputBytes::retain(Unaligned([0; 5]));
+        let error = invocation
+            .upload_retained_input(0, odd, None)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("alignment"), "{error}");
         assert!(
             invocation
                 .upload_input_with(1, None, None, |_| unreachable!())

@@ -1,6 +1,6 @@
 //! Transfer immutable fixed Device feedback independently of a graph step.
 use super::{
-    PluginDeviceTensor, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
+    HostSeed, PluginDeviceTensor, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
     ResidentFeedbackSession, ResidentHandle, ResidentPin, ResidentState, ResidentTransferLimits,
     Result, StateDecision, VersionPin, rejected,
 };
@@ -169,12 +169,14 @@ impl ResidentFeedbackSession {
     /// Make a read-only Device replica of an exact Host version. Use this
     /// pin to fork or to promote a Host branch to its Device parent. This
     /// alone never moves write authority or installs a representation.
+    /// Uploads use the pin directly with zero Host staging. An uncertain
+    /// copy quarantines the entire source pin along with the destination.
     pub fn upload_checkpoint(
         &self,
         checkpoint: &VersionPin<TensorState>,
         limits: ResidentTransferLimits,
     ) -> Result<ResidentPin> {
-        let replica = self.upload_bounded(checkpoint.get(), limits)?;
+        let replica = self.upload_bounded(checkpoint, limits)?;
         Ok(checkpoint.verified_replica(replica))
     }
 
@@ -191,21 +193,21 @@ impl ResidentFeedbackSession {
         checkpoint.version().check(source.version())?;
         Ok(ResidentReplica {
             source,
-            state: self.upload_bounded(checkpoint.get(), limits)?,
+            state: self.upload_bounded(checkpoint, limits)?,
         })
     }
 
     fn upload_bounded(
         &self,
-        state: &TensorState,
+        checkpoint: &VersionPin<TensorState>,
         limits: ResidentTransferLimits,
     ) -> Result<ResidentState> {
         let mut payload = Payload::default();
-        for tensor in &state.values {
+        for tensor in &checkpoint.get().values {
             payload.add(tensor.try_as_host_bytes()?.len())?;
         }
-        limits.check("checkpoint upload", payload.peak, payload.bytes)?;
-        let replica = self.upload(state)?;
+        limits.check("checkpoint upload", 0, payload.bytes)?;
+        let replica = self.upload(HostSeed::Pinned(checkpoint))?;
         self.stream().ensure_idle()?;
         Ok(replica)
     }

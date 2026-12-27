@@ -332,7 +332,9 @@ fn resident_bindings_check_authority_before_consuming_loans() {
     let outside = provider
         .prepare_resident_feedback(&session, &unrelated, &[PORT])
         .unwrap();
-    let reset = outside.upload(&seed(&unrelated)).unwrap();
+    let reset = outside
+        .upload(HostSeed::Borrowed(&seed(&unrelated)))
+        .unwrap();
     let error = reserve(&head).publish(reset).unwrap_err();
     assert!(
         error.to_string().contains("foreign resident state"),
