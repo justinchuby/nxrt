@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     HostTensorAllocator,
-    state::{StateHandle, StateVersion, TensorState},
+    state::{FeedbackSession, StateHandle, StateVersion, TensorState},
 };
 use std::{ops::ControlFlow, sync::Arc};
 
@@ -33,7 +33,7 @@ impl Payload {
     fn admit_checkpoint(state: &ResidentState, host_limit: usize) -> Result<Self> {
         let mut payload = Payload::default();
         for value in &state.values {
-            payload.add(value)?;
+            payload.add(value.byte_len())?;
         }
         if payload
             .bytes
@@ -48,8 +48,7 @@ impl Payload {
         Ok(payload)
     }
 
-    fn add(&mut self, value: &PluginDeviceTensor) -> Result<()> {
-        let len = value.byte_len();
+    fn add(&mut self, len: usize) -> Result<()> {
         self.bytes = self.bytes.checked_add(len).ok_or_else(|| {
             rejected("resident transfer exceeds addressable bytes. Select a smaller profile".into())
         })?;
@@ -62,7 +61,7 @@ impl Payload {
 /// version. Contains no pin or Device plan. Capture before losing the device.
 pub struct ResidentCheckpoint {
     version: StateVersion,
-    host: TensorState,
+    host: Arc<TensorState>,
     payload: Payload,
 }
 
@@ -77,7 +76,7 @@ impl ResidentCheckpoint {
         let payload = Payload::admit_checkpoint(source.get(), host_limit)?;
         Ok(Self {
             version: source.version().clone(),
-            host: source.get().download(host)?,
+            host: Arc::new(source.get().download(host)?),
             payload,
         })
     }
@@ -105,6 +104,44 @@ impl ResidentCheckpoint {
     }
 }
 
+impl FeedbackSession {
+    /// Move this exact checkpoint's lineage to Host execution. No source
+    /// Device call or payload copy is required, even after quarantine.
+    /// Success retires all source handles. Use the returned handle for
+    /// subsequent steps. Existing pins and independent forks are unchanged.
+    pub fn take_over_checkpoint(
+        &self,
+        head: &StateHandle<ResidentState>,
+        checkpoint: &ResidentCheckpoint,
+    ) -> Result<StateHandle<TensorState>> {
+        let source = head.pin()?;
+        checkpoint.version.check(source.version())?;
+        let host = &checkpoint.host;
+        if !Arc::ptr_eq(&self.spec.0, &host.spec.0) {
+            return Err(rejected("foreign checkpoint spec. Bind the Host session with the source TensorStateSpec and weight group".into()));
+        }
+        // A slot can fit its own bounds but contradict a symbolic
+        // extent shared with another slot in this particular graph.
+        let mut symbols = std::collections::HashMap::new();
+        for (port, slot) in &self.inputs {
+            let value = &host.values[*slot];
+            self.spec.0.slots[*slot].check_profile(port, value)?;
+            for (axis, (dim, &actual)) in port.shape.iter().zip(&value.shape).enumerate() {
+                if let nxrt_ir::Dim::Symbolic(symbol) = dim {
+                    let expected = *symbols.entry(symbol).or_insert(actual);
+                    if actual != expected {
+                        return Err(rejected(format!(
+                            "checkpoint port {:?} axis {axis} has extent {actual}, expected {expected} for {symbol:?}. Select a compatible Host graph",
+                            port.name
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(head.transfer_verified(&source, host.clone())?)
+    }
+}
+
 impl ReadyResidentStep {
     /// Require an independent Host checkpoint for this commit. Decide first
     /// so a veto copies no state. Budget the new checkpoint independently
@@ -123,10 +160,10 @@ impl ReadyResidentStep {
             return Ok(None);
         };
         let payload = Payload::admit_checkpoint(&ready.state, host_limit)?;
-        let host = ready.state.download_checked(host, || {
+        let host = Arc::new(ready.state.download_checked(host, || {
             ready.ticket.ensure_active()?;
             Ok(())
-        })?;
+        })?);
         // Only the successful commit supplies a version. Never predict
         // an epoch or sample the latest head after releasing the ticket.
         let step = ready.publish()?;
@@ -156,6 +193,26 @@ pub struct ResidentReplica {
 }
 
 impl ResidentFeedbackSession {
+    /// Transfer an idle Host head to this Device plan at the same epoch.
+    /// On error the source stays live unless independently revoked or moved.
+    /// On success its aliases are retired and pins still own their Host data.
+    pub fn take_over_host(
+        &self,
+        head: &StateHandle<TensorState>,
+        source: &VersionPin<TensorState>,
+        limits: ResidentTransferLimits,
+    ) -> Result<StateHandle<ResidentState>> {
+        head.check_transfer(source)?;
+        let mut payload = Payload::default();
+        for tensor in &source.get().values {
+            payload.add(tensor.try_as_host_bytes()?.len())?;
+        }
+        limits.check("Host takeover", payload.peak, payload.bytes)?;
+        let replica = self.upload(source.get())?;
+        self.stream().ensure_idle()?;
+        Ok(head.transfer_verified(source, replica)?)
+    }
+
     /// Match slots by their shared schema, independently of the two graphs'
     /// port orders. Equal labels or a common device ordinal grant no access.
     pub fn plan_handoff<'a>(
@@ -175,7 +232,7 @@ impl ResidentFeedbackSession {
                     self.layout.spec.0.slots[i].name
                 )));
             }
-            payload.add(&base.values[i])?;
+            payload.add(base.values[i].byte_len())?;
         }
         let Payload { bytes, peak } = payload;
         let transfer = if self.stream().shares_runtime_with(&base.layout.stream) {
