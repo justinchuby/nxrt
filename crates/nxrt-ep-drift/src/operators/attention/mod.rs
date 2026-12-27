@@ -24,7 +24,8 @@ pub(super) struct Attention<'a> {
 pub(super) struct AttentionSpec {
     q_heads: Option<usize>,
     kv_heads: Option<usize>,
-    causal: bool,
+    // Inclusive distance from the original query position. Causality is zero.
+    right: Option<i64>,
     window: i32,
     scale: Option<f32>,
     softcap: f32,
@@ -68,8 +69,7 @@ impl AttentionSpec {
         let mut q_heads = None;
         let mut kv_heads = None;
         let mut causal = false;
-        let mut left = -1;
-        let mut right = -1;
+        let bounds = nxrt_ep_api::attention_window::AttentionWindow::from_node(node, opset).ok()?;
         let mut scale = None;
         let mut softcap = 0.0f32;
         for (name, value) in &node.attributes {
@@ -79,8 +79,7 @@ impl AttentionSpec {
                 "is_causal" if matches!(value.as_int(), Some(0 | 1)) => {
                     causal = value.as_int()? == 1
                 }
-                "left_window_size" if opset >= 25 => left = value.as_int()?,
-                "right_window_size" if opset >= 25 => right = value.as_int()?,
+                "left_window_size" | "right_window_size" => {} // validated above
                 "scale" => scale = Some(value.as_float()?),
                 "softcap" => softcap = value.as_float()?,
                 "softmax_precision" if matches!(value.as_int(), Some(0 | 1)) => {}
@@ -94,24 +93,17 @@ impl AttentionSpec {
         {
             return None;
         }
-        // A zero right extent and causality both end at the current
-        // key, aligned to the same live length. Positive lookahead
-        // still requires a different shader unless causality clips it.
-        if left < -1 || right < -1 || (!causal && right > 0) {
-            return None;
-        }
-        let causal = causal || right == 0;
+        let right = if causal { Some(0) } else { bounds.right };
         // The score shader counts the current key in its left window.
-        let window = if left < 0 {
-            -1
-        } else {
-            i32::try_from(left).ok()?.checked_add(1)?
+        let window = match bounds.left {
+            Some(left) => i32::try_from(left).ok()?.checked_add(1)?,
+            None => -1,
         };
         Some(Self {
             window,
             q_heads,
             kv_heads,
-            causal,
+            right,
             scale,
             softcap,
             mask_present,
@@ -197,8 +189,10 @@ impl AttentionSpec {
             scalar,
             _,
             window,
-            ..,
+            lookahead,
+            _,
         ] = geometry.geometry;
+        let right = (flags & 1 != 0).then_some(lookahead);
         let port = |slot: usize| inputs.get(slot).and_then(Option::as_ref).ok_or_else(fail);
         let bind =
             |builder: &mut crate::drift::builder::Builder, slot, heads, sequence, channels| {
@@ -300,7 +294,7 @@ impl AttentionSpec {
             && batch == 1
             && queries == 1
             && past == 0
-            && !self.causal
+            && right.is_none()
             && bool_mask
             && window <= 0
             && f32::from_bits(softcap as u32) == 0.0
@@ -326,7 +320,7 @@ impl AttentionSpec {
             && (4..=512).contains(&vd)
             && vd % 4 == 0
             && ((bool_mask
-                && !self.causal
+                && right.is_none()
                 && matches!(
                     geometry.mask,
                     Some([1, mh, mq, mk])
@@ -399,8 +393,8 @@ impl AttentionSpec {
                 key.clone(),
                 value.clone(),
                 mask_info,
-                self.causal,
-                past,
+                right.is_some(),
+                past + lookahead,
                 f32::from_bits(scale as u32),
                 key_layout,
                 value_layout,
@@ -414,7 +408,7 @@ impl AttentionSpec {
                     query_heads: qh,
                     lengths: None,
                     mask,
-                    causal: self.causal,
+                    right,
                     causal_offset: past,
                     scale: f32::from_bits(scale as u32),
                     softcap: f32::from_bits(softcap as u32),
@@ -474,7 +468,7 @@ impl AttentionSpec {
         expected_rows: usize,
         expected_keys: usize,
     ) -> bool {
-        if self.external_cache || self.causal || self.present {
+        if self.external_cache || self.right.is_some() || self.present {
             return false;
         }
         let Some(geometry) = self.geometry_with_options(shapes, false) else {
@@ -530,7 +524,7 @@ impl AttentionSpec {
             )
         };
         let geometry = self.geometry_with_options(shapes, false).ok_or_else(fail)?;
-        if self.external_cache || self.causal || self.present {
+        if self.external_cache || self.right.is_some() || self.present {
             return Err(fail());
         }
         let [
@@ -638,7 +632,7 @@ impl AttentionSpec {
             window,
             q_heads,
             kv_heads,
-            causal,
+            right,
             scale,
             softcap,
             mask_present,
@@ -765,7 +759,13 @@ impl AttentionSpec {
         } else {
             scale
         };
-        let flags = i32::from(causal)
+        // The last observable key is at most K-1 positions ahead of
+        // the first query for a fixed bank/append, or U-1 with live
+        // lengths (even if the first query position is negative). Clip
+        // in i64 before passing the distance to signed shader arithmetic.
+        let span = if external_cache { qseq } else { kseq };
+        let lookahead = right.map_or(0, |n| n.min(span as i64 - 1) as i32);
+        let flags = i32::from(right.is_some())
             | (i32::from(present) << 1)
             | (i32::from(sequence_first) << 2)
             | (i32::from(external_cache) << 3);
@@ -790,7 +790,7 @@ impl AttentionSpec {
                 i32::from(mask_present && inputs[3].is_empty()),
                 0,
                 window,
-                0,
+                lookahead,
                 0,
             ],
         })
@@ -1114,17 +1114,36 @@ fn standard_window_uses_inclusive_shader_width() {
         vec![Some(ValueId(0)); 3],
         vec![ValueId(1)],
     );
-    for (right, causal) in [(-2, None), (-1, Some(false)), (0, Some(true)), (1, None)] {
+    for (right, expected) in [
+        (-2, None),
+        (-1, Some(None)),
+        (0, Some(Some(0))),
+        (1, Some(Some(1))),
+        (i64::MAX, Some(Some(i64::MAX))),
+    ] {
         n.attributes
             .insert("right_window_size".into(), Attribute::Int(right));
         assert!(AttentionSpec::parse(&n, 24).is_none());
         for opset in [25, 29] {
-            assert_eq!(AttentionSpec::parse(&n, opset).map(|s| s.causal), causal);
+            assert_eq!(AttentionSpec::parse(&n, opset).map(|s| s.right), expected);
         }
     }
+    let mut spec = AttentionSpec::parse(&n, 29).unwrap();
+    let mut inputs = vec![vec![1, 1, 7, 4], vec![1, 1, 11, 4], vec![1, 1, 11, 4]];
+    assert_eq!(spec.geometry(&inputs).unwrap().geometry[14], 10);
+    spec.external_cache = true;
+    inputs.extend([vec![], vec![], vec![], vec![1]]);
+    assert_eq!(spec.geometry(&inputs).unwrap().geometry[14], 6);
+    // The first query may precede the first live key. Clipping to K-1
+    // here would incorrectly hide visible keys.
+    inputs[1][2] = 2;
+    inputs[2][2] = 2;
+    spec.right = Some(3);
+    assert_eq!(spec.geometry(&inputs).unwrap().geometry[14], 3);
+
     // A positive right extent cannot override an explicit causal bound.
     n.attributes.insert("is_causal".into(), Attribute::Int(1));
-    assert!(AttentionSpec::parse(&n, 29).unwrap().causal);
+    assert_eq!(AttentionSpec::parse(&n, 29).unwrap().right, Some(0));
     n.attributes.remove("right_window_size");
     for (left, width) in [
         (-2, None),
@@ -1140,4 +1159,74 @@ fn standard_window_uses_inclusive_shader_width() {
             assert_eq!(AttentionSpec::parse(&n, opset).map(|s| s.window), width);
         }
     }
+}
+
+#[test]
+#[ignore = "requires a built Drift Metal backend and a Metal device"]
+fn metal_append_lookahead() -> Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{Attribute, DeviceId, NodeId, ValueId, compute_contiguous_strides};
+
+    let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+    let backend = Arc::new(Backend::load(&path)?);
+    assert!(backend.builder_api.supports_subgroup());
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        (0..6).map(|i| (i != 3).then_some(ValueId(i))).collect(),
+        vec![ValueId(6)],
+    );
+    node.attributes
+        .insert("right_window_size".into(), Attribute::Int(2));
+    let spec = AttentionSpec::parse(&node, 29).unwrap();
+    let queries = 64;
+    let past = 3;
+    // Short scores and unmasked flash. Equal logits give the mean of the
+    // absolute key positions through past + query + 2, clipped at the end.
+    for keys in [11, 32768] {
+        let shapes = [queries, keys, keys, 0, past, past].map(|n| vec![1, 1, n, 4]);
+        let kernel = spec.geometry(&shapes).unwrap().compile(backend.clone())?;
+        let strides = shapes
+            .each_ref()
+            .map(|s| compute_contiguous_strides(s).unwrap());
+        let values = |start, n| {
+            (start..start + n)
+                .flat_map(|i| [i as f32; 4])
+                .collect::<Vec<_>>()
+        };
+        let data = [
+            vec![0f32; queries * 4],
+            vec![0.; keys * 4],
+            values(past, keys),
+            vec![],
+            vec![0.; past * 4],
+            values(0, past),
+        ];
+        let inputs = std::array::from_fn::<_, 6, _>(|i| {
+            TensorView::new(
+                DevicePtr(data[i].as_ptr().cast()),
+                DataType::Float32,
+                &shapes[i],
+                &strides[i],
+                DeviceId::cpu(),
+            )
+        });
+        let mut out = vec![f32::NAN; queries * 4];
+        let output = TensorMut::new(
+            DevicePtrMut(out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shapes[0],
+            &strides[0],
+            DeviceId::cpu(),
+        );
+        kernel.execute(&inputs, &mut [output])?;
+        for (i, row) in out.chunks_exact(4).enumerate() {
+            let expected = (past + (i + 2).min(keys - 1)) as f32 * 0.5;
+            assert!(
+                row.iter().all(|v| (v - expected).abs() < 1e-4),
+                "keys={keys}, row {i}: {row:?} vs {expected}"
+            );
+        }
+    }
+    Ok(())
 }

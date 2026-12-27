@@ -59,7 +59,7 @@ const SCORE_BOUNDS: &str = r#"
   for (int lane = 0; lane < 4; ++lane) {
     int kpos = slice * 4 + lane;
     if (kpos < args.output.Channels()) {
-      bool blocked = kpos >= valid || (args.causal != 0 && kpos - qpos > causal_frontier);
+      bool blocked = kpos >= valid || (args.bounded != 0 && kpos - qpos > causal_frontier + args.lookahead);
 "#;
 
 const SCORE_WINDOW: &str = r#"
@@ -529,7 +529,7 @@ pub(crate) struct ScoreOptions<V = Value> {
     pub query_heads: i32,
     pub lengths: Option<V>,
     pub mask: Option<Bias<V>>,
-    pub causal: bool,
+    pub right: Option<i32>,
     pub causal_offset: i32,
     pub scale: f32,
     pub softcap: f32,
@@ -766,7 +766,7 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         && key_width % 4 == 0
         && k % 4 == 0
         && o.lengths.is_none()
-        && !o.causal
+        && o.right.is_none()
         && !o.bfloat
         && !o.exporter_bias
         && !o.empty_external_bias
@@ -863,7 +863,7 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
     if o.window > 0 {
         code.push_str(SCORE_WINDOW);
     }
-    if o.exporter_bias && o.causal {
+    if o.exporter_bias && o.right.is_some() {
         code.push_str("{\n");
     } else {
         code.push_str(SCORE_BLOCKED);
@@ -917,7 +917,7 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
     if o.empty_external_bias {
         code.push_str(ADD_NEGATIVE_INFINITY);
     }
-    if o.exporter_bias && o.causal {
+    if o.exporter_bias && o.right.is_some() {
         code.push_str("if (blocked) {\n");
         code.push_str(ADD_NEGATIVE_INFINITY);
         code.push_str("} else { score += 0.0f; }\n");
@@ -941,7 +941,8 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
             ("head_group", h / kh),
             ("query_heads", o.query_heads),
             ("causal_offset", o.causal_offset),
-            ("causal", i32::from(o.causal)),
+            ("bounded", i32::from(o.right.is_some())),
+            ("lookahead", o.right.unwrap_or(0)),
             ("window", o.window),
         ],
     )
@@ -3070,10 +3071,10 @@ pub(super) fn compile_with_pages(
         scalar,
         capacity,
         window,
-        _,
+        lookahead,
         _,
     ] = d;
-    let causal = flags & 1 != 0;
+    let right = (flags & 1 != 0).then_some(lookahead);
     let present = flags & 2 != 0;
     let sequence_first = flags & 4 != 0;
     let external = flags & 8 != 0;
@@ -3139,8 +3140,8 @@ pub(super) fn compile_with_pages(
                 k.clone(),
                 v.clone(),
                 None,
-                causal,
-                past,
+                right.is_some(),
+                past + lookahead,
                 f32::from_bits(scale as u32),
                 None,
                 None,
@@ -3310,7 +3311,7 @@ pub(super) fn compile_with_pages(
             query_heads: qh,
             lengths,
             mask,
-            causal,
+            right,
             causal_offset: past,
             scale: f32::from_bits(scale as u32),
             softcap: f32::from_bits(softcap as u32),
@@ -3469,7 +3470,7 @@ pub(crate) fn compile_multi_head(
             query_heads: heads,
             lengths: None,
             mask,
-            causal: flags & 4 != 0 && queries > 1,
+            right: (flags & 4 != 0 && queries > 1).then_some(0),
             causal_offset: past,
             scale: f32::from_bits(scale as u32),
             softcap: 0.0,
@@ -3631,7 +3632,7 @@ pub(crate) fn compile_packed(
                 query_heads: heads,
                 lengths: None,
                 mask: bias,
-                causal: false,
+                right: None,
                 causal_offset: 0,
                 scale: f32::from_bits(scale as u32),
                 softcap: 0.0,
