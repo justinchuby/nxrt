@@ -2343,6 +2343,20 @@ storage. With a contiguous source row, the CPU reader borrows those 32 KiB
 directly. This counts mask storage alone. A consumer requiring dense input
 or an independently bound output still needs a copy.
 
+The Apple Accelerate path for dense ONNX `Attention` can also shorten the
+two matrix products without constructing a triangular mask. For each query
+block, intersect the last query's causal frontier with the padding limit
+and declared mask width in each lane. Take the widest lane and tighten it
+with the Boolean mask when present. The row operation still handles holes,
+earlier frontiers and fully masked rows. The physical KV stride stays fixed.
+
+For a causal prefill of 2,048 tokens with no past, the 32 blocks of 64
+queries cover 2,162,688 score elements per head across the two products'
+shared grids, compared with 4,194,304 for the full square. The largest
+FP32 score tile needs 512 KiB per worker. These are shape calculations.
+The existing cost and finite-product checks still apply. Score capture,
+softcap and the single-query path do not use this block optimization.
+
 CPU `FusedAttention` also collapses repeated axes before reading an
 additive bias. Its fused `Add` follows ordinary broadcasting, so a singleton
 key covers every key. For the same grid, a contiguous FP32 bias row
