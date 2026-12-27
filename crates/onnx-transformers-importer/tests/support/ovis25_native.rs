@@ -9,7 +9,7 @@ use onnx_transformers_importer::{
     import_ovis25_vision_encoder_checkpoint,
 };
 
-fn verify_ovis25_rgb_prompt(
+fn verify_ovis25_rgb_generation(
     config: &mut serde_json::Value,
     tensors: &mut Vec<SourceTensor>,
     admission: Arc<Admission>,
@@ -17,14 +17,20 @@ fn verify_ovis25_rgb_prompt(
 ) {
     use nxrt_preprocess::image::{ImagePreprocessor, ImageTensorData};
     use onnx_transformers_importer::{
-        import_ovis25_transformers_image_program,
+        import_ovis25_transformers_image_program, import_ovis25_transformers_text_checkpoint,
         import_ovis25_transformers_vision_embeddings_checkpoint,
-        import_ovis25_transformers_visual_prompt_checkpoint,
     };
 
     let root = tempfile::tempdir().unwrap();
     config["vision_config"]["num_channels"] = json!(3);
-    config["text_config"] = json!({"model_type":"qwen3", "hidden_size":2, "vocab_size":7});
+    let fixture = oracle::qwen(true, false);
+    let width = fixture.hidden;
+    let mut text = qwen_config(true, false);
+    text["tie_word_embeddings"] = json!(true);
+    text["dtype"] = json!("bfloat16");
+    text.as_object_mut().unwrap().remove("torch_dtype");
+    let vocab = text["vocab_size"].as_u64().unwrap() as usize;
+    config["text_config"] = text;
     for (key, id) in [
         ("image_token_id", 1),
         ("video_token_id", 2),
@@ -41,12 +47,29 @@ fn verify_ovis25_rgb_prompt(
         .unwrap();
     stem.shape = vec![4, 3, 1, 1];
     stem.bytes = voxtral_bf16_bytes(&[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 0., 0.]);
-    tensors.push(SourceTensor {
-        name: "llm.model.embed_tokens.weight".into(),
-        shape: vec![7, 2],
-        dtype: "BF16",
-        bytes: voxtral_bf16_bytes(&[3.; 14]),
-    });
+    let mut visual = vec![0.; 7 * width];
+    visual[0] = 1.;
+    visual[width + 1] = 1.;
+    visual[3 * width..4 * width].fill(0.5);
+    visual[4 * width..5 * width].fill(-0.5);
+    let vte = tensors
+        .iter_mut()
+        .find(|tensor| tensor.name == "vte.weight")
+        .unwrap();
+    vte.shape = vec![7, width];
+    vte.bytes = voxtral_bf16_bytes(&visual);
+    let mut language = hf_tensors(&fixture, false, "BF16");
+    language.retain(|tensor| tensor.name != HEAD_KEY);
+    let text_rows = language
+        .iter()
+        .find(|tensor| tensor.name == "model.embed_tokens.weight")
+        .unwrap();
+    let text_rows = bf16_rows(&text_rows.bytes);
+    for tensor in &mut language {
+        tensor.name = format!("llm.{}", tensor.name);
+    }
+    tensors.retain(|tensor| tensor.name != "llm.model.extra");
+    tensors.extend(language);
     write_checkpoint(root.path(), config, tensors, false);
     std::fs::write(
         root.path().join("processor_config.json"),
@@ -115,12 +138,18 @@ fn verify_ovis25_rgb_prompt(
     let expected_pixels = [-1., middle, 1.].repeat(4);
     assert_eq!(*pixels, expected_pixels);
     let expected = run(&Tensor::from_f32(&shape, &expected_pixels).unwrap());
-    assert_eq!(actual[2].shape, [4, 2]);
+    assert_eq!(actual[2].shape, [4, width]);
     assert_eq!(actual[2].as_bytes(), expected[2].as_bytes());
 
-    let (graph, weights) =
-        import_ovis25_transformers_visual_prompt_checkpoint(root.path(), admission, options)
-            .unwrap();
+    let model =
+        import_ovis25_transformers_text_checkpoint(root.path(), admission, options).unwrap();
+    let mut prompt = session(model.embeddings, model.embedding_weights, "none");
+    let mut decoder = session(model.decoder.model.graph, model.decoder.weights, "none");
+    let output_names = decoder
+        .outputs()
+        .iter()
+        .map(|port| port.name.clone())
+        .collect::<Vec<_>>();
     let count = prepared.images[0].image_token_count().unwrap().unwrap();
     assert_eq!(count, 4);
     let ids = [0, 3]
@@ -128,27 +157,106 @@ fn verify_ovis25_rgb_prompt(
         .chain(std::iter::repeat_n(1, count))
         .chain([4])
         .collect::<Vec<_>>();
-    let ids = Tensor::from_i64(&[1, ids.len()], &ids).unwrap();
-    let empty = Tensor::zeros(DataType::BFloat16, vec![0, 2]).unwrap();
-    let prompt = session(graph, weights, "none")
+    let sequence = ids.len();
+    let ids = Tensor::from_i64(&[1, sequence], &ids).unwrap();
+    let empty = Tensor::zeros(DataType::BFloat16, vec![0, width]).unwrap();
+    let embeds = prompt
         .run(&[
             ("input_ids", &ids),
             ("image_features", &actual[2]),
             ("video_features", &empty),
         ])
         .unwrap();
-    assert_eq!(prompt[0].shape, [1, 7, 2]);
-    assert_eq!(prompt[0].dtype, DataType::Float32);
+    assert_eq!(embeds[0].shape, [1, sequence, width]);
+    assert_eq!(embeds[0].dtype, DataType::Float32);
     assert_eq!(actual[2].dtype, DataType::BFloat16);
-    let rows = prompt[0].to_vec_f32();
-    let image_rows = actual[2]
-        .as_bytes()
+    let rows = embeds[0].to_vec_f32();
+    assert_eq!(&rows[..width], &text_rows[..width]);
+    assert_eq!(&rows[width..2 * width], &visual[3 * width..4 * width]);
+    assert_eq!(
+        &rows[2 * width..(sequence - 1) * width],
+        bf16_rows(actual[2].as_bytes())
+    );
+    assert_eq!(
+        &rows[(sequence - 1) * width..],
+        &visual[4 * width..5 * width]
+    );
+
+    let empty_cache: BTreeMap<_, _> = fixture
+        .head_dims
+        .iter()
+        .enumerate()
+        .flat_map(|(layer, &dim)| {
+            ["key", "value"].map(|role| {
+                (
+                    format!("past_key_values.{layer}.{role}"),
+                    Tensor::zeros(DataType::Float32, vec![1, fixture.kv_heads, 0, dim]).unwrap(),
+                )
+            })
+        })
+        .collect();
+    let mut run = |start, n: usize, input: &Tensor, cache: &BTreeMap<String, Tensor>| {
+        let pos =
+            Tensor::from_i64(&[1, n], &(start..start + n as i64).collect::<Vec<_>>()).unwrap();
+        let feeds = [("inputs_embeds", input), ("position_ids", &pos)]
+            .into_iter()
+            .chain(cache.iter().map(|(name, tensor)| (name.as_str(), tensor)))
+            .collect::<Vec<_>>();
+        decoder.run(&feeds).unwrap()
+    };
+    let prefill = run(0, sequence, &embeds[0], &empty_cache);
+    let prefill_logits = prefill[0].to_vec_f32();
+    assert_eq!(prefill[0].shape, [1, sequence, vocab]);
+    let logits = &prefill_logits[(sequence - 1) * vocab..];
+    // Select the highest-scoring text ID, excluding the six fixture media markers.
+    let token = (0..vocab)
+        .filter(|id| !(1..=6).contains(id))
+        .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+        .unwrap();
+    assert!(logits.iter().all(|logit| logit.is_finite()));
+    let continuation_id = Tensor::from_i64(&[1, 1], &[token as i64]).unwrap();
+    let continuation = prompt
+        .run(&[
+            ("input_ids", &continuation_id),
+            ("image_features", &empty),
+            ("video_features", &empty),
+        ])
+        .unwrap();
+    let mut cache = BTreeMap::new();
+    for (name, state) in output_names.iter().zip(prefill) {
+        let Some(suffix) = name.strip_prefix("present.") else {
+            continue;
+        };
+        assert_eq!(state.shape[2], sequence);
+        cache.insert(format!("past_key_values.{suffix}"), state);
+    }
+    assert_eq!(cache.len(), empty_cache.len());
+    let cached = run(sequence as i64, 1, &continuation[0], &cache);
+    let mut all = rows;
+    all.extend_from_slice(&text_rows[token * width..(token + 1) * width]);
+    let full_input = Tensor::from_f32(&[1, sequence + 1, width], &all).unwrap();
+    let full = run(0, sequence + 1, &full_input, &empty_cache);
+    assert_eq!(cached.len(), full.len());
+    near(
+        &cached[0].to_vec_f32(),
+        &full[0].to_vec_f32()[sequence * vocab..],
+        "cached image continuation",
+    );
+    for (name, (chunk, replay)) in output_names.iter().zip(cached.iter().zip(&full)) {
+        if !name.starts_with("present.") {
+            continue;
+        }
+        assert_eq!(chunk.shape, replay.shape);
+        assert_eq!(chunk.shape[2], sequence + 1);
+        near(&chunk.to_vec_f32(), &replay.to_vec_f32(), name);
+    }
+}
+
+fn bf16_rows(bytes: &[u8]) -> Vec<f32> {
+    bytes
         .chunks_exact(2)
         .map(|bits| half::bf16::from_le_bytes([bits[0], bits[1]]).to_f32())
-        .collect::<Vec<_>>();
-    assert_eq!(&rows[..4], [3., 3., 9., 9.]);
-    assert_eq!(&rows[4..12], image_rows);
-    assert_eq!(&rows[12..], [9., 9.]);
+        .collect()
 }
 
 #[test]
@@ -1034,7 +1142,7 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         .flat_map(|row| row[..4].iter().copied())
         .collect::<Vec<_>>();
     assert_eq!(projection[2].as_bytes(), expected);
-    verify_ovis25_rgb_prompt(
+    verify_ovis25_rgb_generation(
         &mut published_config,
         &mut published_tensors,
         admission.clone(),
