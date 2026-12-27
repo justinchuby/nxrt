@@ -86,8 +86,28 @@ pub struct ImportedOvis25VideoPreprocessing {
     /// Number of frames to select at the starts of equal intervals over the clip.
     pub frame_count: NonZeroU32,
     /// Emits frame-major `pixel_values_videos` and per-frame `frame_grid_thw`.
-    /// The caller combines equal spatial grids into one clip grid.
+    /// Use [`Self::clip_grid`] to combine the frame grids before vision execution.
     pub frame_program: VisionPreprocessingProgram,
+}
+
+impl ImportedOvis25VideoPreprocessing {
+    /// Combine this clip's frame grids without changing its frame-major patch order.
+    pub fn clip_grid(&self, frame_grids: &[[i64; 3]]) -> Result<[i64; 3]> {
+        let expected = self.frame_count.get() as usize;
+        ensure!(
+            frame_grids.len() == expected,
+            "Ovis2.5 expects {expected} sampled video frame grids, got {}; use this profile's fixed frame count",
+            frame_grids.len()
+        );
+        let [_, height, width] = frame_grids[0];
+        for (index, &grid) in frame_grids.iter().enumerate() {
+            ensure!(
+                height > 0 && width > 0 && grid == [1, height, width],
+                "Ovis2.5 video frame {index} has grid {grid:?}; all frames in one clip must share a positive spatial grid [1, {height}, {width}], so preprocess them together at a common size"
+            );
+        }
+        Ok([i64::from(self.frame_count.get()), height, width])
+    }
 }
 
 /// Read the published Ovis2.5 single-frame temporal-patch video profile without loading weights.
@@ -327,6 +347,10 @@ mod tests {
         let grid = result.tensor("frame_grid_thw").unwrap();
         assert_eq!(grid.shape, [3, 3]);
         assert_eq!(grid.data, ImageTensorData::Int64([1, 2, 4].repeat(3)));
+        assert_eq!(imported.clip_grid(&[[1, 2, 4]; 3]).unwrap(), [3, 2, 4]);
+        let different_grid = imported.clip_grid(&[[1, 2, 4], [1, 4, 2], [1, 2, 4]]);
+        assert!(different_grid.unwrap_err().to_string().contains("frame 1"));
+        assert!(imported.clip_grid(&[[1, 2, 4]; 2]).is_err());
         let patches = result.tensor("pixel_values_videos").unwrap();
         assert_eq!(patches.shape, [24, 12]);
         let ImageTensorData::Fp32(rows) = &patches.data else {
