@@ -46,6 +46,7 @@ pub use tracker_video_components::{
 mod video_association;
 mod video_detections;
 mod video_frame_plan;
+mod video_mask_cleanup;
 pub use video_frame_plan::{
     Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
     Sam3VideoMemoryBatch, import_sam3_video_frame_planner,
