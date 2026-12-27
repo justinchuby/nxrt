@@ -880,6 +880,9 @@ Float32 logits to the original frame dimensions before thresholding at zero.
 Pass the original height and width as a rank-one `output_size` tensor.
 `finish_sam3_video_results` assembles boxes and scores from projected masks,
 drops initially empty masks, and resolves overlap separately for each prompt.
+Pass the frame plan's `output_scores` in the same object-ID order as
+`output_masks`; detection probabilities persist from admission, while
+tracker probabilities come from the current frame.
 Boxes describe each mask before overlap resolution; `mask_row` identifies the
 updated mask in the caller's buffer.
 Use `initialization_masks` to build binary external-mask inputs from the
