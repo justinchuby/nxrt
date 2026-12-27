@@ -3,7 +3,8 @@
 use super::super::growth::{PrefixFill, PrefixGrowth};
 use super::{
     PendingResidentStep, PluginDeviceAllocation, PluginDeviceTensor, ReadyResidentStep,
-    ResidentFeedbackSession, ResidentState, ResidentTransferLimits, Result, WriteTicket, rejected,
+    ResidentFeedbackSession, ResidentState, ResidentTicket, ResidentTransferLimits, Result,
+    rejected,
 };
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ pub struct ResidentGrowthCost {
 #[must_use = "stage the growth or drop it to release the write ticket"]
 pub struct ResidentGrowth<'a> {
     target: &'a ResidentFeedbackSession,
-    ticket: WriteTicket<ResidentState>,
+    ticket: ResidentTicket,
     changes: Vec<Option<PrefixFill<'a>>>,
     cost: ResidentGrowthCost,
 }
@@ -30,7 +31,7 @@ pub struct ResidentGrowth<'a> {
 #[must_use = "run the first destination step or drop it to abort growth"]
 pub struct StagedResidentGrowth<'a> {
     target: &'a ResidentFeedbackSession,
-    ticket: WriteTicket<ResidentState>,
+    ticket: ResidentTicket,
     inputs: ResidentState,
 }
 
@@ -44,7 +45,7 @@ impl ResidentFeedbackSession {
     /// changed slot needs a caller-proven live length and destination seed.
     pub fn plan_growth<'a>(
         &'a self,
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
         prefixes: &[PrefixGrowth<'a>],
     ) -> Result<ResidentGrowth<'a>> {
         ticket.ensure_active()?;

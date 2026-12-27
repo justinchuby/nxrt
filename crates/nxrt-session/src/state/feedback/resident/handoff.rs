@@ -1,8 +1,8 @@
 //! Transfer immutable fixed Device feedback independently of a graph step.
 use super::{
     PluginDeviceTensor, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
-    ResidentFeedbackSession, ResidentState, ResidentTransferLimits, Result, StateDecision,
-    VersionPin, rejected,
+    ResidentFeedbackSession, ResidentHandle, ResidentPin, ResidentState, ResidentTransferLimits,
+    Result, StateDecision, VersionPin, rejected,
 };
 use crate::{
     HostTensorAllocator,
@@ -57,7 +57,7 @@ impl Payload {
     }
 }
 
-impl VersionPin<ResidentState> {
+impl ResidentPin {
     /// Download a complete Host replica of this version. Admit the retained
     /// bytes plus one temporary slot before readback. The resulting pin
     /// retains neither the source allocations nor the Device plan.
@@ -78,7 +78,7 @@ impl FeedbackSession {
     /// subsequent steps. Existing pins and independent forks are unchanged.
     pub fn take_over_checkpoint(
         &self,
-        head: &StateHandle<ResidentState>,
+        head: &ResidentHandle,
         checkpoint: &VersionPin<TensorState>,
     ) -> Result<StateHandle<TensorState>> {
         let source = head.pin()?;
@@ -142,7 +142,7 @@ impl ReadyResidentStep {
 /// Preflight tied to an immutable source and an exact destination plan.
 /// Planning makes no device calls and allocates no buffers.
 pub struct ResidentHandoff<'a> {
-    source: &'a VersionPin<ResidentState>,
+    source: &'a ResidentPin,
     target: &'a ResidentFeedbackSession,
     transfer: ResidentTransfer,
 }
@@ -151,7 +151,7 @@ pub struct ResidentHandoff<'a> {
 /// Drop to discard it. Installation verifies the exact source again.
 #[must_use = "install the replica or discard the transfer"]
 pub struct ResidentReplica {
-    source: VersionPin<ResidentState>,
+    source: ResidentPin,
     state: ResidentState,
 }
 
@@ -164,7 +164,7 @@ impl ResidentFeedbackSession {
         head: &StateHandle<TensorState>,
         source: &VersionPin<TensorState>,
         limits: ResidentTransferLimits,
-    ) -> Result<StateHandle<ResidentState>> {
+    ) -> Result<ResidentHandle> {
         head.check_transfer(source)?;
         let replica = self.upload_checkpoint(source, limits)?;
         Ok(head.transfer_to(source, replica)?)
@@ -177,7 +177,7 @@ impl ResidentFeedbackSession {
         &self,
         checkpoint: &VersionPin<TensorState>,
         limits: ResidentTransferLimits,
-    ) -> Result<VersionPin<ResidentState>> {
+    ) -> Result<ResidentPin> {
         let replica = self.upload_bounded(checkpoint.get(), limits)?;
         Ok(checkpoint.verified_replica(replica))
     }
@@ -187,7 +187,7 @@ impl ResidentFeedbackSession {
     /// Installation rechecks the current physical pin after the upload.
     pub fn stage_repair(
         &self,
-        head: &StateHandle<ResidentState>,
+        head: &ResidentHandle,
         checkpoint: &VersionPin<TensorState>,
         limits: ResidentTransferLimits,
     ) -> Result<ResidentReplica> {
@@ -216,10 +216,7 @@ impl ResidentFeedbackSession {
 
     /// Match slots by their shared schema, independently of the two graphs'
     /// port orders. Equal labels or a common device ordinal grant no access.
-    pub fn plan_handoff<'a>(
-        &'a self,
-        source: &'a VersionPin<ResidentState>,
-    ) -> Result<ResidentHandoff<'a>> {
+    pub fn plan_handoff<'a>(&'a self, source: &'a ResidentPin) -> Result<ResidentHandoff<'a>> {
         let base = source.get();
         if !Arc::ptr_eq(&base.layout.spec.0, &self.layout.spec.0) {
             return Err(rejected("foreign resident handoff spec. Bind both plans with the same TensorStateSpec and weight group".into()));
@@ -257,7 +254,7 @@ impl ResidentFeedbackSession {
 #[must_use = "advance the prefetch or drop it to discard completed slots"]
 pub struct ResidentPrefetch<'a> {
     route: ResidentHandoff<'a>,
-    head: &'a StateHandle<ResidentState>,
+    head: &'a ResidentHandle,
     host_staging: usize,
     values: Vec<PluginDeviceTensor>,
 }
@@ -271,7 +268,7 @@ impl<'a> ResidentHandoff<'a> {
     /// writer can still publish while individual slots are transferred.
     pub fn prefetch(
         self,
-        head: &'a StateHandle<ResidentState>,
+        head: &'a ResidentHandle,
         limits: ResidentTransferLimits,
     ) -> Result<ResidentPrefetch<'a>> {
         head.check_replica_source(self.source)?;
@@ -294,7 +291,7 @@ impl<'a> ResidentHandoff<'a> {
     /// same transfers one slot at a time.
     pub fn stage(
         self,
-        head: &'a StateHandle<ResidentState>,
+        head: &'a ResidentHandle,
         limits: ResidentTransferLimits,
     ) -> Result<ResidentReplica> {
         let mut pending = self.prefetch(head, limits)?;
@@ -349,7 +346,7 @@ impl ResidentPrefetch<'_> {
 impl ResidentReplica {
     /// Keep the semantic epoch and existing readers. A writer that already
     /// reserved this version retains its base and may still commit.
-    pub fn install(self, head: &StateHandle<ResidentState>) -> Result<()> {
+    pub fn install(self, head: &ResidentHandle) -> Result<()> {
         // A later, independent submission may have lost its fence after staging.
         self.state.layout.stream.ensure_idle()?;
         Ok(head.install_verified_replica(&self.source, self.state)?)

@@ -191,11 +191,11 @@ fn initial_bundle(spec: &TensorStateSpec) -> TensorState {
     .unwrap()
 }
 
-fn start(a: &ResidentFeedbackSession, spec: &TensorStateSpec) -> StateHandle<ResidentState> {
-    StateHandle::new(a.upload(&initial_bundle(spec)).unwrap())
+fn start(a: &ResidentFeedbackSession, spec: &TensorStateSpec) -> ResidentHandle {
+    a.start(&initial_bundle(spec)).unwrap()
 }
 
-fn check_values(pin: &VersionPin<ResidentState>, x: &[f32], v: f32) {
+fn check_values(pin: &ResidentPin, x: &[f32], v: f32) {
     let host = pin
         .get()
         .download(&HostTensorAllocator::standalone())

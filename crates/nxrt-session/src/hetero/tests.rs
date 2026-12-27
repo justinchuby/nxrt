@@ -35074,7 +35074,7 @@ fn ordinary_governed_rejects_cpu_only_and_propagates_capability_failure() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn ordinary_governed_feedback_preserves_group_and_publication() {
-    use crate::state::{GraphStateBinding, StateExtent, StateHandle, TensorSlot, TensorStateSpec};
+    use crate::state::{GraphStateBinding, StateExtent, TensorSlot, TensorStateSpec};
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "ordinary-feedback",
@@ -35149,7 +35149,7 @@ fn ordinary_governed_feedback_preserves_group_and_publication() {
     let seed = spec
         .initial(vec![("counter", Tensor::from_f32(&[1], &[4.]).unwrap())])
         .unwrap();
-    let head = StateHandle::new(feedback.upload(&seed).unwrap());
+    let head = feedback.start(&seed).unwrap();
     let version = head.version().unwrap();
     let before = stats();
     let step = || {

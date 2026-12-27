@@ -9,7 +9,7 @@ const BRIDGE: ResidentTransferLimits = ResidentTransferLimits {
     device_inputs: 8,
 };
 
-fn initial(plan: &ResidentFeedbackSession) -> StateHandle<ResidentState> {
+fn initial(plan: &ResidentFeedbackSession) -> ResidentHandle {
     let host = plan
         .layout
         .spec
@@ -18,17 +18,17 @@ fn initial(plan: &ResidentFeedbackSession) -> StateHandle<ResidentState> {
             ("x", Tensor::from_f32(&[1], &[1.]).unwrap()),
         ])
         .unwrap();
-    StateHandle::new(plan.upload(&host).unwrap())
+    plan.start(&host).unwrap()
 }
 
-fn advance(plan: &ResidentFeedbackSession, head: &StateHandle<ResidentState>) {
+fn advance(plan: &ResidentFeedbackSession, head: &ResidentHandle) {
     plan.warmup(reserve(head), &[], &mut loans(plan), 65536)
         .unwrap()
         .publish()
         .unwrap();
 }
 
-fn assert_pair(pin: &VersionPin<ResidentState>, x: f32, v: f32) {
+fn assert_pair(pin: &ResidentPin, x: f32, v: f32) {
     let host = pin
         .get()
         .download(&HostTensorAllocator::standalone())
@@ -183,7 +183,7 @@ fn migration_racing_writer_and_revocation_cannot_replace_newer_data() {
     };
     let from = bind(&spec);
     let to = bind(&spec);
-    let head = StateHandle::new(from.upload(&seed(&spec)).unwrap());
+    let head = from.start(&seed(&spec)).unwrap();
     let old = head.pin().unwrap();
     assert!(bind(&schema(&group)).plan_handoff(&old).is_err());
     let stage = || to.plan_handoff(&old).unwrap().stage(&head, SHARE);
@@ -244,12 +244,55 @@ fn quarantined_after_staging_cannot_displace_a_healthy_source() {
     };
     let from = bind(&a);
     let to = bind(&b);
-    let head = StateHandle::new(from.upload(&seed(&spec)).unwrap());
+    let head = from.start(&seed(&spec)).unwrap();
+    let old = head.pin().unwrap();
+    let checkpoint = old
+        .host_checkpoint(&HostTensorAllocator::standalone(), 8)
+        .unwrap();
+    let archived = to.upload_checkpoint(&checkpoint, BRIDGE).unwrap();
+    let other = to.start(&seed(&spec)).unwrap();
+    // Moving to another plan requires an idle target. A busy rejection
+    // spends neither the expected version nor the right to retry.
+    let pending = submit(&to, reserve(&other), 7);
+    let error = reserve(&head).restore(&archived).unwrap_err();
+    assert!(error.to_string().contains("PendingDispatch"), "{error}");
+    assert_eq!(head.version().unwrap(), *old.version());
+    drop(pending.finish().unwrap());
+    let restored = reserve(&head).restore(&archived).unwrap();
+    assert_eq!(restored.epoch(), 1);
+    check(&head.pin().unwrap(), 7.);
+    reserve(&head).restore(&old).unwrap();
+
+    // Prepare new candidates for the current parent epoch. A different
+    // submission loses its fence after their successful upload.
     let old = head.pin().unwrap();
     let replica = to.plan_handoff(&old).unwrap().stage(&head, BRIDGE).unwrap();
-    let other = StateHandle::new(to.upload(&seed(&spec)).unwrap());
+    let (child, point) = old.fork_for_promotion();
+    let selected = to
+        .upload_checkpoint(
+            &child
+                .pin()
+                .unwrap()
+                .host_checkpoint(&HostTensorAllocator::standalone(), 8)
+                .unwrap(),
+            BRIDGE,
+        )
+        .unwrap();
     assert!(submit(&to, reserve(&other), 14).finish().is_err());
     let error = replica.install(&head).unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    let writer = reserve(&head);
+    let receipt = writer.receipt();
+    let error = writer
+        .promote(&point, &selected)
+        .err()
+        .expect("unusable child");
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    let error = reserve(&head).restore(&archived).unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    let fork = archived.fork();
+    let error = reserve(&fork).restore(&fork.pin().unwrap()).unwrap_err();
     assert!(error.to_string().contains("Quarantined"), "{error}");
     assert_eq!(head.version().unwrap(), *old.version());
     let next = submit(&from, reserve(&head), 7)
@@ -276,7 +319,7 @@ fn variable_spec_does_not_authorize_a_different_concrete_slot_extent() {
     // Simulate a second static profile under the same AtMost(2) schema.
     // No kernel or transfer may see this deliberately inconsistent fixture.
     Rc::get_mut(&mut to.layout).unwrap().slots[0].1[1] = 2;
-    let head = StateHandle::new(from.upload(&seed(&spec)).unwrap());
+    let head = from.start(&seed(&spec)).unwrap();
     let old = head.pin().unwrap();
     let error = to.plan_handoff(&old).err().unwrap().to_string();
     assert!(
