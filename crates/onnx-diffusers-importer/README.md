@@ -533,3 +533,21 @@ graph computes interleaved rotary phases once per invocation. This profile
 uses ungated attention and a single window without cached history. The
 refiner's unused audio modules stay in the source checkpoint. The joint
 LTX2 audio-video transformer has a separate forward contract.
+
+### Joint LTX2 prediction
+
+Select `LtxModel::AudioVideo { audio_tokens, audio_text_tokens }` for
+`LTX2VideoTransformer3DModel`. Supply the video inputs above with absolute
+patch centers. Also supply `audio_sample` [batch, audio tokens, channels],
+`audio_coords` [batch, 1, audio tokens] in seconds, `audio_timestep`
+[batch, audio tokens], `audio_encoder_hidden_states` and the binary keep
+mask `audio_encoder_attention_mask`. The video and audio streams can have
+different sequence lengths, widths and attention head counts.
+
+Read both `noise_pred` and `audio_noise_pred` from one invocation.
+Both directions of cross-attention use the same pair of pre-update states.
+This profile covers the default coupled forward with each stream's own
+timesteps, projected captions, interleaved rotary embeddings, ungated
+attention and no prompt modulation. It excludes keyframe markers, modality
+isolation, perturbation and self-attention masks. The caller handles latent
+packing, scheduling and codecs.

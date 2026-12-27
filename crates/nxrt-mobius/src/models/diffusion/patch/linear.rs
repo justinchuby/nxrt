@@ -268,7 +268,7 @@ impl LinearPatchTransformer {
         } else {
             (grid.embed(op, x)?, None)
         };
-        let ([shift, scale], params) = patch_time(
+        let ([shift, scale], params, _) = patch_time(
             op,
             time,
             guidance,

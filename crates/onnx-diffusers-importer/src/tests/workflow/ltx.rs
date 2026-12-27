@@ -67,7 +67,7 @@ fn packed_video_matches_ltx_and_sana_refiner() -> Result<()> {
         let root = tempdir()?;
         let dir = root.path().join("transformer");
         let refiner = kind == LtxModel::SanaWmRefiner;
-        let mut cfg = json!({"_class_name":"LTXVideoTransformer3DModel","in_channels":4,"out_channels":3,"num_layers":2,"num_attention_heads":2,"attention_head_dim":8,"cross_attention_dim":16,"caption_channels":10,"activation_fn":"gelu-approximate","norm_elementwise_affine":false,"norm_eps":1e-6,"qk_norm":"rms_norm_across_heads","attention_bias":true,"attention_out_bias":true,"patch_size":1,"patch_size_t":1});
+        let mut cfg = config();
         if refiner {
             cfg["_class_name"] = json!("SanaWMLTX2RefinerTransformer3DModel");
             cfg["rope_type"] = json!("interleaved");
@@ -78,16 +78,7 @@ fn packed_video_matches_ltx_and_sana_refiner() -> Result<()> {
             named_weights(
                 &dir.join("diffusion_pytorch_model.safetensors"),
                 "F32",
-                |n, len| {
-                    let mut v = distinct_weights(n, len);
-                    if n.contains("norm_") {
-                        v.iter_mut().for_each(|f| *f += 1.);
-                    }
-                    if n.contains("timestep_embedder.linear_1") {
-                        v.iter_mut().for_each(|f| *f *= 0.25);
-                    }
-                    v
-                },
+                fixture,
                 |t| {
                     weights(t, refiner);
                     if extra {
@@ -182,6 +173,229 @@ fn packed_video_matches_ltx_and_sana_refiner() -> Result<()> {
         write(&dir, "config.json", cfg);
         save(true);
         assert!(build().is_err());
+    }
+    Ok(())
+}
+
+fn config() -> serde_json::Value {
+    json!({"_class_name":"LTXVideoTransformer3DModel","in_channels":4,"out_channels":3,"num_layers":2,"num_attention_heads":2,"attention_head_dim":8,"cross_attention_dim":16,"caption_channels":10,"activation_fn":"gelu-approximate","norm_elementwise_affine":false,"norm_eps":1e-6,"qk_norm":"rms_norm_across_heads","attention_bias":true,"attention_out_bias":true,"patch_size":1,"patch_size_t":1})
+}
+fn fixture(n: &str, len: usize) -> Vec<f32> {
+    let mut v = distinct_weights(n, len);
+    if n.contains("norm_") {
+        v.iter_mut().for_each(|f| *f += 1.);
+    }
+    if n.contains("timestep_embedder.linear_1") {
+        v.iter_mut().for_each(|f| *f *= 0.25);
+    }
+    v
+}
+
+fn joint_weights(t: &mut TensorWriter<'_>) {
+    weights(t, false);
+    linear(t, "audio_proj_in", 3, 12);
+    linear(t, "audio_proj_out", 12, 2);
+    t("audio_scale_shift_table", &[2, 12]);
+    linear(t, "audio_caption_projection.linear_1", 10, 12);
+    linear(t, "audio_caption_projection.linear_2", 12, 12);
+    for (key, d, count) in [
+        ("audio_time_embed", 12, 6),
+        ("av_cross_attn_video_scale_shift", 16, 4),
+        ("av_cross_attn_audio_scale_shift", 12, 4),
+        ("av_cross_attn_video_a2v_gate", 16, 1),
+        ("av_cross_attn_audio_v2a_gate", 12, 1),
+    ] {
+        linear(t, &format!("{key}.emb.timestep_embedder.linear_1"), 256, d);
+        linear(t, &format!("{key}.emb.timestep_embedder.linear_2"), d, d);
+        linear(t, &format!("{key}.linear"), d, count * d);
+    }
+    for i in 0..2 {
+        let n = format!("transformer_blocks.{i}");
+        t(&format!("{n}.audio_scale_shift_table"), &[6, 12]);
+        t(
+            &format!("{n}.video_a2v_cross_attn_scale_shift_table"),
+            &[5, 16],
+        );
+        t(
+            &format!("{n}.audio_a2v_cross_attn_scale_shift_table"),
+            &[5, 12],
+        );
+        for (name, q, k) in [
+            ("audio_attn1", 12, 12),
+            ("audio_attn2", 12, 12),
+            ("audio_to_video_attn", 16, 12),
+            ("video_to_audio_attn", 12, 16),
+        ] {
+            let key = format!("{n}.{name}");
+            for suffix in ["norm_q", "norm_k"] {
+                t(&format!("{key}.{suffix}.weight"), &[12]);
+            }
+            linear(t, &format!("{key}.to_q"), q, 12);
+            linear(t, &format!("{key}.to_k"), k, 12);
+            linear(t, &format!("{key}.to_v"), k, 12);
+            linear(t, &format!("{key}.to_out.0"), 12, q);
+        }
+        linear(t, &format!("{n}.audio_ff.net.0.proj"), 12, 48);
+        linear(t, &format!("{n}.audio_ff.net.2"), 48, 12);
+    }
+}
+
+#[test]
+fn ltx2_exchanges_both_modalities_before_updating_either() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path().join("transformer");
+    let mut cfg = config();
+    cfg.as_object_mut().unwrap().extend(json!({"_class_name":"LTX2VideoTransformer3DModel","audio_in_channels":3,"audio_out_channels":2,"audio_num_attention_heads":3,"audio_attention_head_dim":4,"audio_cross_attention_dim":12,"audio_pos_embed_max_pos":12,"cross_attn_timestep_scale_multiplier":500}).as_object().unwrap().clone());
+    write(&dir, "config.json", cfg.clone());
+    named_weights(
+        &dir.join("diffusion_pytorch_model.safetensors"),
+        "F32",
+        fixture,
+        |t| joint_weights(t),
+    );
+    let build = || {
+        LtxVideo {
+            model: LtxModel::AudioVideo {
+                audio_tokens: 3,
+                audio_text_tokens: 2,
+            },
+            batch: 1,
+            video_tokens: 4,
+            text_tokens: 3,
+        }
+        .import(
+            &dir,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    let model = build()?;
+    assert_eq!(
+        model
+            .graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "Attention")
+            .count(),
+        12
+    );
+    // Four coordinate banks plus two timestep banks and two scaled gates.
+    // The exchange projections reuse the stream timestep features.
+    assert_eq!(
+        model
+            .graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "Cos")
+            .count(),
+        8
+    );
+    let mut engine = package(root.path(), model.into_transformer()?)?;
+    // Diffusers 0fe91f03, FP32 eval. Perturb one stream at a time.
+    for (dv, da, video, audio) in [
+        (
+            0.,
+            0.,
+            [
+                -0.5393869, 1.5612426, -0.627761, -0.5946666, 1.5906295, -0.6585108, -0.6343652,
+                1.6113975, -0.6685801, -0.6383003, 1.6152414, -0.6655306,
+            ],
+            [
+                -0.0047624, 0.357102, -0.0156239, 0.2873519, -0.0303877, 0.2195523,
+            ],
+        ),
+        (
+            0.25,
+            0.,
+            [
+                -0.6289178, 1.5828253, -0.7072016, -0.6705418, 1.5959598, -0.6980671, -0.6964641,
+                1.5981975, -0.6853628, -0.6852281, 1.5722553, -0.6772453,
+            ],
+            [
+                -0.0098726, 0.3869629, -0.0215901, 0.3123513, -0.0376958, 0.2399392,
+            ],
+        ),
+        (
+            0.,
+            0.25,
+            [
+                -0.5769594, 1.5722404, -0.5554067, -0.6326696, 1.6087874, -0.5947256, -0.6726392,
+                1.634503, -0.6131833, -0.673869, 1.6402408, -0.6180893,
+            ],
+            [
+                -0.0158533, 0.2125489, -0.0133811, 0.1295502, -0.0156197, 0.0591322,
+            ],
+        ),
+    ] {
+        let shift = |n, delta: f32| values(n).into_iter().map(|x| x + delta).collect::<Vec<_>>();
+        let req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&shift(16, dv), &[1, 4, 4])?,
+        )
+        .with_input(
+            "audio_sample",
+            Tensor::from_slice_f32(&shift(9, da), &[1, 3, 3])?,
+        )
+        .with_input(
+            "timestep",
+            Tensor::from_slice_f32(&[0., 0.431, 0.731, 0.2], &[1, 4])?,
+        )
+        .with_input(
+            "audio_timestep",
+            Tensor::from_slice_f32(&[0.3, 0.1, 0.6], &[1, 3])?,
+        )
+        .with_input(
+            "video_coords",
+            Tensor::from_slice_f32(
+                &[0., 0., 0.5, 0.5, 0., 32., 0., 32., 32., 0., 64., 32.],
+                &[1, 3, 4],
+            )?,
+        )
+        .with_input(
+            "audio_coords",
+            Tensor::from_slice_f32(&[0.1, 0.2, 0.3], &[1, 1, 3])?,
+        )
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+        )
+        .with_input(
+            "audio_encoder_hidden_states",
+            Tensor::from_slice_f32(&values(20), &[1, 2, 10])?,
+        )
+        .with_input(
+            "encoder_attention_mask",
+            Tensor::from_slice_f32(&[1., 1., 0.], &[1, 3])?,
+        )
+        .with_input(
+            "audio_encoder_attention_mask",
+            Tensor::from_slice_f32(&[1., 0.], &[1, 2])?,
+        );
+        let result = engine.run_pipeline_outputs(req)?;
+        for (key, reference) in [("noise_pred", &video[..]), ("audio_noise_pred", &audio[..])] {
+            let y = result.aggregate(key).unwrap().to_vec_f32()?;
+            assert_eq!(y.len(), reference.len());
+            for (i, (a, b)) in y.iter().zip(reference).enumerate() {
+                assert!((a - b).abs() < 3e-5, "{key} {i}: {a} vs {b}");
+            }
+        }
+    }
+    for (key, value) in [
+        ("audio_num_attention_heads", json!(2)),
+        ("audio_gated_attn", json!(true)),
+        ("timestep_scale_multiplier", json!(0)),
+        ("audio_pos_embed_max_pos", json!(0)),
+    ] {
+        let mut bad = cfg.clone();
+        bad[key] = value;
+        write(&dir, "config.json", bad);
+        assert!(build().is_err(), "{key}");
     }
     Ok(())
 }
