@@ -206,7 +206,10 @@ fn grow_stereo_recording_with_the_first_step_or_keep_the_original_bundle() {
         large
             .plan_growth(next.base().get(), &changes)
             .unwrap()
-            .stage_scoped_host_inputs(&[("frame", borrowed.borrow_host().unwrap())], 80)
+            .stage(
+                StateInputs::ScopedHost(&[("frame", borrowed.borrow_host().unwrap())]),
+                80,
+            )
             .unwrap()
     };
     let committed = next.publish_pinned(staged.state).unwrap();

@@ -157,7 +157,10 @@ fn collections_follow_the_selected_step_without_becoming_feedback() -> anyhow::R
     let attempt = step
         .stage(head.reserve(&base)?, &feeds)?
         .retain(2.try_into()?)
-        .advance(&mut step, &feeds)?;
+        .advance(
+            &mut step,
+            StateInputs::ScopedHost(&[("features", x.borrow_host()?)]),
+        )?;
     assert_eq!(
         attempt.inspect(2.try_into()?)?["predictions"]
             .as_map_sequence()

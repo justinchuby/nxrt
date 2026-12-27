@@ -1495,7 +1495,7 @@ as staging returns, even if it has yet to decide whether to commit.
 let ticket = head.reserve(&head.version()?)?;
 let candidate = {
     let view = HostTensorRef::new(dtype, &shape, &frame_bytes)?;
-    feedback.stage_scoped_host_inputs(ticket.base().get(), &[("frame", view)])?
+    feedback.stage(ticket.base().get(), StateInputs::ScopedHost(&[("frame", view)]))?
 };
 drop(frame_bytes);
 if accept(&candidate.outputs) {
@@ -1504,14 +1504,25 @@ if accept(&candidate.outputs) {
 }
 ```
 
-Use `run_scoped_host_inputs` for immediate publication or
-`run_scoped_host_inputs_with_decision` to inspect all validated results
-before committing. `FeedbackGrowth::stage_scoped_host_inputs` accepts the
-first frame at a new capacity under the same destination budget.
-`StateSession::run_scoped_host_inputs` also supports bare guarded KV calls.
-Every mode rechecks data-dependent masks and write addresses.
+Use one `nxrt_session::state::StateInputs` per call. Pass named tensor
+references directly or choose `ScopedHost` for contiguous fixed-width
+inputs. Use `Tensor::borrow_host()` to include an existing Host tensor
+in a borrowed batch. The same choice applies to guarded calls, feedback
+(including growth), raw opaque invocations, bound slots and direct
+`ManagedComponents` calls. A staged chunk or trajectory can outlive each
+step’s input buffers. Each step rechecks its masks and write addresses.
 
-These APIs follow the executor's synchronous Host loan contract. An
+```rust,ignore
+let feeds = [("q", query), ("k", keys), ("v", values)];
+let outputs = session.invoke(StateInputs::ScopedHost(&feeds), &[("past", &history)])?;
+```
+
+Direct KV rows and additive masks need aligned, little-endian FP32
+storage on a little-endian host. A rejected loan leaves the prior version
+available for retry. A feed retained as a replacement field in a row plan
+gets an independent copy funded by the selected Host provider.
+
+Tensor fragments follow the executor’s synchronous Host loan contract. An
 aligned read-only input can bypass staging. A misaligned buffer or an input
 returned directly as a graph output requires independent storage. No
 external pointer enters a retained signature or candidate. This does not

@@ -204,7 +204,12 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     assert!(cancelled.publish(2.try_into()?).is_err());
     assert_eq!(state.version()?, base);
     assert_eq!(store.live_page_counts()?, live);
-    let proposal = p.stage_kv_chunk("populate", &state, &base, &feeds)?;
+    let proposal = p.stage_kv_chunk(
+        "populate",
+        &state,
+        &base,
+        StateInputs::ScopedHost(&[("x", x.borrow_host()?), ("y", y.borrow_host()?)]),
+    )?;
     assert_eq!(proposal.rows().get(), 4);
     assert!(proposal.inspect()?.is_empty());
     let saved = proposal.publish(2.try_into()?)?;

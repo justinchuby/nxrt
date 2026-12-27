@@ -4,10 +4,10 @@ pub(super) mod growth;
 pub(super) mod resident;
 
 use super::{
-    InferenceSession, Result, StateHandle, StateInput, StateSession, Tensor, VersionPin,
-    WriteTicket, rejected,
+    InferenceSession, Result, StateFeed, StateHandle, StateInputs, StateSession, Tensor,
+    VersionPin, WriteTicket, rejected,
 };
-use crate::{HostTensorRef, IoMeta, SharedWeightGroup};
+use crate::{IoMeta, SharedWeightGroup};
 use nxrt_ir::DataType;
 use std::{collections::HashSet, sync::Arc};
 
@@ -320,13 +320,6 @@ impl StateSession {
     }
 }
 
-// Reborrow the external feeds for the shorter lifetime of a ticket
-// or private growth candidate, then bind all slots in the same mode.
-enum Feeds<'a> {
-    Tensors(&'a [(&'a str, &'a Tensor)]),
-    Scoped(&'a [(&'a str, HostTensorRef<'a>)]),
-}
-
 /// A checked graph-specific mapping. Does not retain a request's current head.
 pub struct FeedbackSession {
     program: Program,
@@ -383,64 +376,28 @@ impl FeedbackSession {
         })
     }
 
-    pub fn run(
+    /// Lend external inputs for one synchronous step. Outputs and the
+    /// published state own their storage.
+    pub fn run<'a>(
         &mut self,
         ticket: WriteTicket<TensorState>,
-        inputs: &[(&str, &Tensor)],
+        inputs: impl Into<StateInputs<'a>>,
     ) -> Result<PublishedStep> {
-        self.run_accepted(ticket, Feeds::Tensors(inputs))
-    }
-
-    /// Lend external fixed-width Host inputs and the pinned slots for one
-    /// synchronous step. Outputs and the published state own their storage.
-    pub fn run_scoped_host_inputs(
-        &mut self,
-        ticket: WriteTicket<TensorState>,
-        inputs: &[(&str, HostTensorRef<'_>)],
-    ) -> Result<PublishedStep> {
-        self.run_accepted(ticket, Feeds::Scoped(inputs))
-    }
-
-    fn run_accepted(
-        &mut self,
-        ticket: WriteTicket<TensorState>,
-        inputs: Feeds<'_>,
-    ) -> Result<PublishedStep> {
-        self.decide(ticket, inputs, |_| Ok(StateDecision::Publish))?
+        self.run_with_decision(ticket, inputs, |_| Ok(StateDecision::Publish))?
             .ok_or_else(|| rejected("missing publication for an accepted step".into()))
     }
 
     /// Decide once on complete graph outputs in original order, outside the
     /// coordinator lock. Do not perform external effects in this callback.
     /// Errors, unwind and Abort leave the whole previous bundle visible.
-    pub fn run_with_decision(
+    pub fn run_with_decision<'a>(
         &mut self,
         ticket: WriteTicket<TensorState>,
-        inputs: &[(&str, &Tensor)],
-        decide: impl FnOnce(&[Tensor]) -> Result<StateDecision>,
-    ) -> Result<Option<PublishedStep>> {
-        self.decide(ticket, Feeds::Tensors(inputs), decide)
-    }
-
-    /// Like [Self::run_with_decision], with scoped Host inputs. The
-    /// executor releases all input loans before calling the decision maker.
-    pub fn run_scoped_host_inputs_with_decision(
-        &mut self,
-        ticket: WriteTicket<TensorState>,
-        inputs: &[(&str, HostTensorRef<'_>)],
-        decide: impl FnOnce(&[Tensor]) -> Result<StateDecision>,
-    ) -> Result<Option<PublishedStep>> {
-        self.decide(ticket, Feeds::Scoped(inputs), decide)
-    }
-
-    fn decide(
-        &mut self,
-        ticket: WriteTicket<TensorState>,
-        inputs: Feeds<'_>,
+        inputs: impl Into<StateInputs<'a>>,
         decide: impl FnOnce(&[Tensor]) -> Result<StateDecision>,
     ) -> Result<Option<PublishedStep>> {
         ticket.ensure_active()?;
-        let result = self.evaluate(ticket.base().get(), inputs)?;
+        let result = self.evaluate(ticket.base().get(), inputs.into())?;
         ticket.ensure_active()?;
         if matches!(decide(&result)?, StateDecision::Abort) {
             return Ok(None);
@@ -455,27 +412,17 @@ impl FeedbackSession {
 
     /// Compose feedback with other work under one outer write ticket. This
     /// computes an owned successor without publishing any intermediate head.
-    pub fn stage(
+    /// Input storage may be recycled before the publication decision.
+    pub fn stage<'a>(
         &mut self,
         base: &TensorState,
-        inputs: &[(&str, &Tensor)],
+        inputs: impl Into<StateInputs<'a>>,
     ) -> Result<StagedFeedback> {
-        let result = self.evaluate(base, Feeds::Tensors(inputs))?;
+        let result = self.evaluate(base, inputs.into())?;
         self.collect_feedback(result)
     }
 
-    /// Stage an owned candidate under the caller's outer ticket. The
-    /// caller can recycle input storage before deciding whether to publish.
-    pub fn stage_scoped_host_inputs(
-        &mut self,
-        base: &TensorState,
-        inputs: &[(&str, HostTensorRef<'_>)],
-    ) -> Result<StagedFeedback> {
-        let result = self.evaluate(base, Feeds::Scoped(inputs))?;
-        self.collect_feedback(result)
-    }
-
-    fn evaluate(&mut self, base: &TensorState, inputs: Feeds<'_>) -> Result<Vec<Tensor>> {
+    fn evaluate(&mut self, base: &TensorState, inputs: StateInputs<'_>) -> Result<Vec<Tensor>> {
         if !Arc::ptr_eq(&self.spec.0, &base.spec.0) {
             return Err(rejected(
                 "foreign state spec, use the same authorized spec across sibling sessions".into(),
@@ -486,16 +433,16 @@ impl FeedbackSession {
 
     fn evaluate_slots<'a>(
         &mut self,
-        inputs: Feeds<'a>,
+        inputs: StateInputs<'a>,
         value_at: impl Fn(usize) -> &'a Tensor,
     ) -> Result<Vec<Tensor>> {
         match inputs {
-            Feeds::Tensors(inputs) => self.execute(inputs, value_at),
-            Feeds::Scoped(inputs) => self.execute(inputs, value_at),
+            StateInputs::Tensors(inputs) => self.execute(inputs, value_at),
+            StateInputs::ScopedHost(inputs) => self.execute(inputs, value_at),
         }
     }
 
-    fn execute<'a, I: StateInput<'a>>(
+    fn execute<'a, I: StateFeed<'a>>(
         &mut self,
         inputs: &[(&str, I)],
         value_at: impl Fn(usize) -> &'a Tensor,

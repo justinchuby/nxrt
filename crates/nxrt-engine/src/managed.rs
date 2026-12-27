@@ -9,8 +9,8 @@ use nxrt_session::{
     SessionOutput, Tensor,
     state::{
         BoundInvocation, InvocationSession, InvocationType, PendingKvChunk, SharedStateInput,
-        SlotBinding, SlotTrajectory, StateHandle, StateSlots, StateValue, StateVersion, VersionPin,
-        WriteCancellation,
+        SlotBinding, SlotTrajectory, StateHandle, StateInputs, StateSlots, StateValue,
+        StateVersion, VersionPin, WriteCancellation,
     },
 };
 use std::{
@@ -364,12 +364,12 @@ impl ManagedComponents {
 
     /// Select a synchronized row prefix inside one invocation. The caller
     /// determines row correspondence across all selected KV appends.
-    pub fn stage_kv_chunk(
+    pub fn stage_kv_chunk<'a>(
         &mut self,
         component: &str,
         state: &ManagedState,
         expected: &StateVersion,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<ManagedKvChunk> {
         let invocation = self.invocation(component, &state.policy)?;
         let staged = invocation
@@ -383,13 +383,13 @@ impl ManagedComponents {
 
     /// Begin an optional bounded trajectory. Dropping it selects the
     /// unchanged base without creating a new epoch.
-    pub fn stage(
+    pub fn stage<'a>(
         &mut self,
         component: &str,
         state: &ManagedState,
         expected: &StateVersion,
         limit: NonZeroUsize,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<ManagedTrajectory> {
         let invocation = self.invocation(component, &state.policy)?;
         let ticket = state.head.reserve(expected)?;
@@ -405,11 +405,11 @@ impl ManagedComponents {
 
     /// Run another writer against the previous private outcome. On any error
     /// the entire attempt retires and the committed head remains unchanged.
-    pub fn advance(
+    pub fn advance<'a>(
         &mut self,
         component: &str,
         trajectory: ManagedTrajectory,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<ManagedTrajectory> {
         let invocation = self.invocation(component, &trajectory.policy)?;
         let staged = trajectory
@@ -438,11 +438,11 @@ impl ManagedComponents {
 
     /// Readers pin one cut. A writer publishes every selected successor
     /// together before exposing any tensor output.
-    pub fn run(
+    pub fn run<'a>(
         &mut self,
         component: &str,
         state: &ManagedState,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<HashMap<String, SessionOutput>> {
         let invocation = self.invocation(component, &state.policy)?;
         let base = state.head.pin()?;

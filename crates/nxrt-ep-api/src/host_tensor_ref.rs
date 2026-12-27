@@ -122,6 +122,29 @@ impl<'a> HostTensorRef<'a> {
         Ok(&self.backing[..self.logical_bytes])
     }
 
+    /// Borrow only the logical elements, with no copy or endian conversion.
+    /// Check the original owner's completion before exposing any bytes.
+    pub fn try_as_slice_f32(&self) -> Result<&[f32]> {
+        if self.dtype != DataType::Float32 || cfg!(target_endian = "big") {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "cannot borrow {:?} as a native FP32 slice, supply little-endian FP32 storage on a little-endian host",
+                    self.dtype
+                ),
+            });
+        }
+        let bytes = self.try_as_bytes()?;
+        // SAFETY: Every f32 bit pattern is valid. align_to borrows only
+        // initialized, aligned elements within this immutable byte slice.
+        let (prefix, values, tail) = unsafe { bytes.align_to::<f32>() };
+        if !prefix.is_empty() || !tail.is_empty() {
+            return Err(EpError::InvalidTensorView {
+                reason: "unaligned Host FP32 input, provide storage aligned for f32 or copy it into an owned tensor".into(),
+            });
+        }
+        Ok(values)
+    }
+
     pub fn backing_len(&self) -> usize {
         self.backing.len()
     }
@@ -130,6 +153,27 @@ impl<'a> HostTensorRef<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn typed_loan_excludes_padding_and_rejects_misalignment_and_wrong_types() {
+        let mut data = [0u8; 12];
+        let offset = data.as_ptr().align_offset(align_of::<f32>());
+        data[offset..offset + 4].copy_from_slice(&2.5f32.to_le_bytes());
+        let bytes = &data[offset..];
+        let view = HostTensorRef::new(DataType::Float32, &[1], bytes).unwrap();
+        let values = view.try_as_slice_f32().unwrap();
+        assert_eq!(values, [2.5]);
+        assert_eq!(values.as_ptr().cast::<u8>(), bytes.as_ptr());
+        for (dtype, input) in [(DataType::Float32, &bytes[1..]), (DataType::Int32, bytes)] {
+            assert!(
+                HostTensorRef::new(dtype, &[1], input)
+                    .unwrap()
+                    .try_as_slice_f32()
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn borrowed_host_view_checks_layout_without_owning_or_copying_payload() {

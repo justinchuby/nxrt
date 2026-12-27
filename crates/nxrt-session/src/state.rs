@@ -3,6 +3,23 @@
 //! [StateHandle] optionally coordinates publication across executors.
 //! Use immutable bundles that own their backing and allocation credits.
 //! Providers must retain each in-flight use until completion, even on abort.
+
+/// Ordinary inputs to a stateful call. Borrowed Host inputs are valid
+/// only for synchronous execution. State values have separate owners.
+/// Pass a slice of named tensor references directly, or explicitly choose
+/// `StateInputs::ScopedHost` to lend fixed-width Host buffers.
+#[derive(Clone, Copy)]
+pub enum StateInputs<'a> {
+    Tensors(&'a [(&'a str, &'a Tensor)]),
+    ScopedHost(&'a [(&'a str, HostTensorRef<'a>)]),
+}
+
+impl<'a, T: AsRef<[(&'a str, &'a Tensor)]> + ?Sized> From<&'a T> for StateInputs<'a> {
+    fn from(inputs: &'a T) -> Self {
+        Self::Tensors(inputs.as_ref())
+    }
+}
+
 mod invoke;
 pub use invoke::{
     BoundInvocation, BundleOwner, CollectionType, ExactKvPrefixes, InvocationOutputs,
@@ -211,13 +228,13 @@ impl SessionBuilder {
 // The external feeds and the pinned state use the same executor path.
 // Views exist only during the synchronous call. Neither a signature nor
 // a feedback successor can keep an address from the call.
-trait StateInput<'a>: nxrt_tensor::input::RunInput + Copy {
+trait StateFeed<'a>: nxrt_tensor::input::RunInput + Copy {
     fn slot(value: &'a Tensor) -> Result<Self>;
     fn guard_bytes(&self) -> Option<&[u8]>;
     fn execute(session: &mut InferenceSession, inputs: &[(&str, Self)]) -> Result<Vec<Tensor>>;
 }
 
-impl<'a> StateInput<'a> for &'a Tensor {
+impl<'a> StateFeed<'a> for &'a Tensor {
     fn slot(value: &'a Tensor) -> Result<Self> {
         Ok(value)
     }
@@ -229,7 +246,7 @@ impl<'a> StateInput<'a> for &'a Tensor {
     }
 }
 
-impl<'a> StateInput<'a> for HostTensorRef<'a> {
+impl<'a> StateFeed<'a> for HostTensorRef<'a> {
     fn slot(value: &'a Tensor) -> Result<Self> {
         Ok(value.borrow_host()?)
     }
@@ -275,20 +292,15 @@ impl StateSession {
 
     /// No state is retained across calls. Dropping an unsuccessful candidate
     /// leaves the caller's previous version available for retry.
-    pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
-        self.run_checked(inputs)
+    /// Use [StateInputs::ScopedHost] to lend fixed-width inputs synchronously.
+    pub fn run<'a>(&mut self, inputs: impl Into<StateInputs<'a>>) -> Result<Vec<Tensor>> {
+        match inputs.into() {
+            StateInputs::Tensors(ts) => self.run_checked(ts),
+            StateInputs::ScopedHost(ts) => self.run_checked(ts),
+        }
     }
 
-    /// Preserve the source KV guards while lending fixed-width Host inputs
-    /// under [InferenceSession::run_scoped_host_inputs]. Outputs are owned.
-    pub fn run_scoped_host_inputs(
-        &mut self,
-        inputs: &[(&str, HostTensorRef<'_>)],
-    ) -> Result<Vec<Tensor>> {
-        self.run_checked(inputs)
-    }
-
-    fn run_checked<'a, I: StateInput<'a>>(&mut self, inputs: &[(&str, I)]) -> Result<Vec<Tensor>> {
+    fn run_checked<'a, I: StateFeed<'a>>(&mut self, inputs: &[(&str, I)]) -> Result<Vec<Tensor>> {
         if !self.signature.is_empty()
             && self.signature.len() == inputs.len()
             && self.signature.iter().zip(inputs).all(|(sig, &(name, t))| {

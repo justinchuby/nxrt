@@ -37,12 +37,12 @@ impl InvocationPort {
     pub(super) fn prior<'a, 'b>(
         &self,
         value: &'a StateValue,
-        feed: impl Fn(&str) -> Option<&'b Tensor>,
+        feed: impl Fn(&str) -> Option<Input<'b>>,
     ) -> Result<Prior<'a>> {
         let fields = value.dense().expect("validated bundle");
         let append = if let Some((axis, name)) = &self.append {
             let length = feed(name)
-                .and_then(|t| t.shape.get(*axis))
+                .and_then(|t| t.shape().get(*axis))
                 .and_then(|n| fields[0].shape[*axis].checked_add(*n))
                 .ok_or_else(|| {
                     rejected(format!(
@@ -109,25 +109,30 @@ impl BundleBinding {
 
     pub(super) fn check<'a>(
         &self,
-        fields: impl ExactSizeIterator<Item = &'a Tensor>,
+        fields: impl ExactSizeIterator<Item = Input<'a>>,
         prior: Option<Prior<'_>>,
     ) -> Result<()> {
         self.check_count(fields.len())?;
         for (i, (f, t)) in self.spec.fields.iter().zip(fields).enumerate() {
-            if t.dtype != f.dtype
-                || t.shape.len() != f.shape.len()
+            if t.dtype() != f.dtype
+                || t.shape().len() != f.shape.len()
                 || f.shape
                     .iter()
-                    .zip(&t.shape)
+                    .zip(t.shape())
                     .any(|(&d, &n)| d.as_static().is_some_and(|k| k != n))
             {
                 return Err(rejected(format!(
                     "bundle {:?} field {:?} requires {:?} {:?}, got {:?} {:?}",
-                    self.spec.schema, f.name, f.dtype, f.shape, t.dtype, t.shape
+                    self.spec.schema,
+                    f.name,
+                    f.dtype,
+                    f.shape,
+                    t.dtype(),
+                    t.shape()
                 )));
             }
             if let Some(old) = &prior {
-                for (axis, &actual) in t.shape.iter().enumerate() {
+                for (axis, &actual) in t.shape().iter().enumerate() {
                     let expected = match old.append {
                         Some((a, n)) if a == axis => n,
                         _ => old.fields[i].shape[axis],
@@ -135,12 +140,15 @@ impl BundleBinding {
                     if actual != expected {
                         return Err(rejected(format!(
                             "bundle {:?} field {:?} changed shape from {:?} to {:?}, axis {axis} requires {expected}, preserve all extents except a declared append",
-                            self.spec.schema, f.name, old.fields[i].shape, t.shape
+                            self.spec.schema,
+                            f.name,
+                            old.fields[i].shape,
+                            t.shape()
                         )));
                     }
                 }
             }
-            t.try_as_host_bytes()?;
+            t.bytes()?;
         }
         Ok(())
     }
@@ -153,7 +161,7 @@ impl BundleBinding {
         prior: Option<Prior<'_>>,
     ) -> Result<StateValue> {
         let initial = prior.is_none();
-        self.check(fields.iter(), prior)?;
+        self.check(fields.iter().map(Input::Tensor), prior)?;
         if initial {
             bind_symbols(&self.spec, &fields, &mut HashMap::new())?;
         }
