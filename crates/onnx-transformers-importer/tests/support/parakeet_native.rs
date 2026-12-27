@@ -1,4 +1,95 @@
 use super::*;
+
+#[test]
+fn parakeet_preprocessing_matches_pinned_feature_values_and_masks() {
+    use nxrt_preprocess::audio::{
+        AudioDecodeLimits, AudioProgram, AudioTensorData, encode_wav_f32,
+    };
+    use onnx_transformers_importer::import_parakeet_preprocessing;
+
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("config.json"),
+        json!({
+            "model_type": "parakeet_ctc", "architectures": ["ParakeetForCTC"],
+            "encoder_config": {"model_type": "parakeet_encoder", "hidden_size": 2,
+                "num_mel_bins": 80, "subsampling_factor": 8, "subsampling_conv_channels": 1,
+                "subsampling_conv_kernel_size": 3, "subsampling_conv_stride": 2}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = json!({
+        "feature_extractor_type": "ParakeetFeatureExtractor",
+        "feature_size": 80, "sampling_rate": 16000, "n_fft": 512,
+        "win_length": 400, "hop_length": 160, "preemphasis": 0.97,
+        "padding_side": "right", "padding_value": 0.
+    });
+    let feature_path = root.path().join("preprocessor_config.json");
+    fs::write(&feature_path, config.to_string()).unwrap();
+    let recipe = import_parakeet_preprocessing(root.path()).unwrap();
+    let program = AudioProgram::from_program(&recipe).unwrap();
+    let wav = |n| {
+        let waveform = (0..n)
+            .map(|i| ((i * 37 % 127) as f32 - 63.) / 64.)
+            .collect::<Vec<_>>();
+        encode_wav_f32(&waveform, 16_000, 1).unwrap()
+    };
+    let [long, short] = [wav(641), wav(479)];
+    let output = program
+        .run(&[&long, &short], AudioDecodeLimits::APPLICATION_POLICY)
+        .unwrap();
+    assert_eq!(output[0].shape, [2, 80, 5]);
+    assert_eq!(output[1].shape, [2, 5]);
+    let AudioTensorData::Fp32(values) = &output[0].data else {
+        panic!("expected float32 features");
+    };
+    let AudioTensorData::Int64(mask) = &output[1].data else {
+        panic!("expected int64 validity mask");
+    };
+    assert_eq!(mask, &[1, 1, 1, 1, 0, 1, 1, 0, 0, 0]);
+    // Transformers 5.27.1 ParakeetFeatureExtractor, bands 0, 23 and 79.
+    let reference = [
+        [
+            [0.6541144, -1.4968296, -1.4994141],
+            [-1.0473088, 0.41398892, 0.46291843],
+            [-0.63940197, 0.5689273, 0.51398516],
+            [1.032607, 0.5139185, 0.52251154],
+        ],
+        [
+            [0.70709157, -0.70707756, -0.70708424],
+            [-0.70708936, 0.70707947, 0.70708424],
+            [0.; 3],
+            [0.; 3],
+        ],
+    ];
+    for (batch, rows) in reference.into_iter().enumerate() {
+        for (frame, expected) in rows.into_iter().enumerate() {
+            for (bin, expected) in [0, 23, 79].into_iter().zip(expected) {
+                let actual = values[(batch * 80 + bin) * 5 + frame];
+                assert!(
+                    (actual - expected).abs() <= 5e-4,
+                    "row {batch} frame {frame} band {bin}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+    assert!(
+        program
+            .run(&[&wav(319)], AudioDecodeLimits::APPLICATION_POLICY)
+            .unwrap_err()
+            .to_string()
+            .contains("statistics require more frames")
+    );
+    config["feature_size"] = json!(81);
+    fs::write(feature_path, config.to_string()).unwrap();
+    let error = import_parakeet_preprocessing(root.path()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("feature_size 81 disagrees with encoder num_mel_bins 80")
+    );
+}
 use onnx_transformers_importer::import_parakeet_subsampler_checkpoint;
 
 #[test]
