@@ -11,49 +11,78 @@ fn data(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i % 17) as f32 - 8.) / 32.).collect()
 }
 
-fn snapshot() -> TempDir {
-    let root = unet::checkpoint(false, "F32");
+fn snapshot(xl: bool) -> TempDir {
+    let root = unet::checkpoint(xl, "F32");
     let p = root.path();
-    let decoder = vae::decoder_fixture(Pipeline::StableDiffusionPipeline, 4);
+    let decoder = vae::decoder_fixture(
+        if xl {
+            Pipeline::StableDiffusionXLPipeline
+        } else {
+            Pipeline::StableDiffusionPipeline
+        },
+        4,
+    );
     for name in ["config.json", "diffusion_pytorch_model.safetensors"] {
         let relative = Path::new("vae").join(name);
         fs::rename(decoder.path().join(&relative), p.join(&relative)).unwrap();
     }
+    let scheduler = if xl {
+        "EulerDiscreteScheduler"
+    } else {
+        "DDIMScheduler"
+    };
     let mut index: Value = read_json(&p.join("model_index.json"), Limits::default()).unwrap();
-    index["scheduler"] = json!(["diffusers", "DDIMScheduler"]);
+    index["scheduler"] = json!(["diffusers", scheduler]);
     write(p, "model_index.json", index);
     write(
         p,
         "scheduler/scheduler_config.json",
-        json!({"_class_name":"DDIMScheduler","num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"timestep_spacing":"leading"}),
+        json!({"_class_name":scheduler,"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"timestep_spacing":"leading"}),
     );
-    write(
-        p,
-        "text_encoder/config.json",
-        json!({"model_type":"clip_text_model","architectures":["CLIPTextModel"],"dtype":"float32","vocab_size":16,"max_position_embeddings":3,"hidden_size":8,"num_attention_heads":2,"intermediate_size":16,"num_hidden_layers":1,"projection_dim":8,"eos_token_id":2,"hidden_act":"quick_gelu"}),
-    );
-    component_weights(
-        &p.join("text_encoder/model.safetensors"),
-        "F32",
-        data,
-        |pair| {
-            pair("text_model.embeddings.token_embedding", &[16, 8], false);
-            pair("text_model.embeddings.position_embedding", &[3, 8], false);
-            pair("text_model.final_layer_norm", &[8], true);
-            for key in ["layer_norm1", "layer_norm2"] {
-                pair(&format!("text_model.encoder.layers.0.{key}"), &[8], true);
-            }
-            for key in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+    let layers = if xl { 2 } else { 1 };
+    for (folder, width, projected) in [("text_encoder", 8, false), ("text_encoder_2", 16, true)]
+        .into_iter()
+        .take(if xl { 2 } else { 1 })
+    {
+        let class = if projected {
+            "CLIPTextModelWithProjection"
+        } else {
+            "CLIPTextModel"
+        };
+        write(
+            p,
+            &format!("{folder}/config.json"),
+            json!({"model_type":"clip_text_model","architectures":[class],"dtype":"float32","vocab_size":16,"max_position_embeddings":3,"hidden_size":width,"num_attention_heads":2,"intermediate_size":width*2,"num_hidden_layers":layers,"projection_dim":width,"eos_token_id":2,"hidden_act":if projected{"gelu"}else{"quick_gelu"}}),
+        );
+        component_weights(
+            &p.join(folder).join("model.safetensors"),
+            "F32",
+            data,
+            |pair| {
+                pair("text_model.embeddings.token_embedding", &[16, width], false);
                 pair(
-                    &format!("text_model.encoder.layers.0.self_attn.{key}"),
-                    &[8, 8],
-                    true,
+                    "text_model.embeddings.position_embedding",
+                    &[3, width],
+                    false,
                 );
-            }
-            pair("text_model.encoder.layers.0.mlp.fc1", &[16, 8], true);
-            pair("text_model.encoder.layers.0.mlp.fc2", &[8, 16], true);
-        },
-    );
+                pair("text_model.final_layer_norm", &[width], true);
+                for j in 0..layers {
+                    let n = format!("text_model.encoder.layers.{j}");
+                    for key in ["layer_norm1", "layer_norm2"] {
+                        pair(&format!("{n}.{key}"), &[width], true);
+                    }
+                    for key in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                        pair(&format!("{n}.self_attn.{key}"), &[width, width], true);
+                    }
+                    pair(&format!("{n}.mlp.fc1"), &[width * 2, width], true);
+                    pair(&format!("{n}.mlp.fc2"), &[width, width * 2], true);
+                }
+                if projected {
+                    pair("text_projection", &[width, width], false);
+                }
+            },
+        );
+    }
     root
 }
 
@@ -61,7 +90,7 @@ fn snapshot() -> TempDir {
 fn native_token_pipeline() -> Result<()> {
     // Diffusers 0.35.2 DDIM eta=0 and Transformers 4.56.2 CLIPTextModel,
     // identical synthetic parameters and noise, two DDIM steps or five PNDM steps with six evaluations.
-    let references: [[f32; 180]; 3] = [
+    let references: [[f32; 180]; 4] = [
         [
             0.38386, 0.401976, 0.378911, 0.376963, 0.388933, 0.389135, 0.387089, 0.392742,
             0.386293, 0.382908, 0.363457, 0.375241, 0.375651, 0.386602, 0.399986, 0.399231,
@@ -134,12 +163,41 @@ fn native_token_pipeline() -> Result<()> {
             0.437221, 0.43283, 0.45864, 0.508102, 0.491076, 0.522459, 0.45368, 0.435143, 0.491487,
             0.503507, 0.502677, 0.504675, 0.512426, 0.503739, 0.495213, 0.451811, 0.438751,
         ],
+        [
+            0.407193, 0.427313, 0.392436, 0.377349, 0.384538, 0.383274, 0.379948, 0.386421,
+            0.383057, 0.380447, 0.360675, 0.347519, 0.344776, 0.357062, 0.379129, 0.382248,
+            0.375313, 0.377533, 0.362438, 0.336858, 0.22586, 0.187252, 0.277058, 0.359425,
+            0.384842, 0.375044, 0.375197, 0.373483, 0.356644, 0.368401, 0.333775, 0.416997,
+            0.453401, 0.434417, 0.410813, 0.411441, 0.424963, 0.424821, 0.392466, 0.39849,
+            0.431242, 0.4867, 0.460264, 0.459108, 0.463248, 0.475255, 0.483127, 0.494624, 0.467014,
+            0.408075, 0.417288, 0.428918, 0.348841, 0.324356, 0.350652, 0.366169, 0.352157,
+            0.334348, 0.341845, 0.312189, 0.374338, 0.346224, 0.337545, 0.377216, 0.404932,
+            0.396981, 0.40308, 0.388682, 0.379056, 0.384341, 0.223352, 0.300246, 0.378395, 0.40805,
+            0.360046, 0.354225, 0.378861, 0.370194, 0.381028, 0.397183, 0.500851, 0.554109,
+            0.476817, 0.385587, 0.354071, 0.372575, 0.382954, 0.371418, 0.379149, 0.390567,
+            0.438301, 0.417716, 0.404078, 0.392669, 0.404455, 0.41289, 0.420685, 0.41617, 0.405779,
+            0.388631, 0.356512, 0.26305, 0.206177, 0.232754, 0.266669, 0.236688, 0.222564,
+            0.210317, 0.219315, 0.280173, 0.294206, 0.262237, 0.379601, 0.426659, 0.366689,
+            0.346778, 0.378072, 0.417988, 0.418567, 0.409682, 0.359918, 0.421809, 0.42963,
+            0.361134, 0.313588, 0.331478, 0.325881, 0.323027, 0.360808, 0.360235, 0.491325,
+            0.498922, 0.426668, 0.383596, 0.390414, 0.398627, 0.38498, 0.378592, 0.39043, 0.389191,
+            0.381471, 0.325496, 0.31414, 0.362091, 0.392058, 0.380485, 0.37511, 0.376436, 0.356249,
+            0.348324, 0.334107, 0.27375, 0.301566, 0.373515, 0.370314, 0.338811, 0.336022,
+            0.345924, 0.358996, 0.344884, 0.351947, 0.421239, 0.505321, 0.457382, 0.405005,
+            0.418773, 0.45123, 0.459866, 0.471327, 0.409598, 0.439819, 0.485217, 0.469237,
+            0.446523, 0.435031, 0.448651, 0.458056, 0.453487, 0.427068, 0.425996,
+        ],
     ];
-    for ((guided, steps, count), expected) in [(true, 2, 13), (false, 2, 11), (true, 5, 35)]
-        .into_iter()
-        .zip(references)
+    for ((xl, guided, steps, count), expected) in [
+        (false, true, 2, 13),
+        (false, false, 2, 11),
+        (false, true, 5, 35),
+        (true, true, 2, 15),
+    ]
+    .into_iter()
+    .zip(references)
     {
-        let root = snapshot();
+        let root = snapshot(xl);
         let path = root.path();
         if steps == 5 {
             let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
@@ -183,7 +241,10 @@ fn native_token_pipeline() -> Result<()> {
             ("clip", "text_encoder/model.safetensors"),
             ("unet", "unet/diffusion_pytorch_model.safetensors"),
             ("vae", "vae/diffusion_pytorch_model.safetensors"),
-        ] {
+        ]
+        .into_iter()
+        .chain(xl.then_some(("clip2", "text_encoder_2/model.safetensors")))
+        {
             let source = path.join(file).canonicalize()?;
             let target = format!("{name}.safetensors");
             fs::hard_link(&source, variant.join(&target))?;
@@ -232,6 +293,14 @@ fn native_token_pipeline() -> Result<()> {
             },
         )
         .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+        let request = if xl {
+            request.with_input(
+                "input_ids_2",
+                Tensor::from_slice_i64(&[1, 3, 2, 1, 8, 2], &[2, 3])?,
+            )
+        } else {
+            request
+        };
         let outputs = engine.run_pipeline_outputs(request)?;
         let image = outputs.aggregate("image").unwrap();
         assert_eq!(image.shape(), [1, 3, 6, 10]);
@@ -249,7 +318,7 @@ fn native_token_pipeline() -> Result<()> {
 
 #[test]
 fn over_budget_requests_fail_before_mapping() {
-    let root = snapshot();
+    let root = snapshot(false);
     fs::remove_file(root.path().join("text_encoder/model.safetensors")).unwrap();
     let err = import_token_pipeline(
         root.path(),
