@@ -256,6 +256,7 @@ mod tests {
     }
 }
 
+pub mod flow;
 pub mod policy;
 #[cfg(test)]
 mod residual_tests;
