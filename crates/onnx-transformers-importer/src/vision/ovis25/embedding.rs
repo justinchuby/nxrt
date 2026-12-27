@@ -38,6 +38,23 @@ pub(super) struct PublishedPromptGeometry {
     text_vocab: usize,
     atoms: [i64; 2],
     indicators: [(i64, i64); 4],
+    merge: usize,
+}
+
+/// Expand unadorned image and video placeholders in one tokenized prompt
+/// using the published processor's boundary IDs and merge geometry.
+/// Pass each modality's prepared grids in the order its placeholders appear.
+/// Does not tokenize text, run a chat template, or open weights.
+pub fn prepare_ovis25_transformers_prompt_ids(
+    directory: &Path,
+    input_ids: &[i64],
+    image_grids: &[[i64; 3]],
+    video_grids: &[[i64; 3]],
+    max_tokens: NonZeroUsize,
+) -> Result<Vec<i64>> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let geometry = PublishedPromptGeometry::read(&bytes)?;
+    geometry.expand_ids(input_ids, [image_grids, video_grids], max_tokens)
 }
 
 /// Import prompt assembly for the published Transformers parent. Supply
@@ -107,6 +124,14 @@ impl PublishedPromptGeometry {
             config.video_end_token_id.unwrap_or(151673),
         ];
         let indicators = std::array::from_fn::<_, 4, _>(|i| (indicators[i], (start + i) as i64));
+        let marker_ids = atoms.into_iter().chain(indicators.map(|(id, _)| id));
+        let mut seen = std::collections::BTreeSet::new();
+        ensure!(
+            marker_ids.into_iter().all(|id| usize::try_from(id)
+                .is_ok_and(|id| id < text.vocab_size.get())
+                && seen.insert(id)),
+            "Ovis2.5 image/video markers must be distinct IDs within text_config.vocab_size; restore the original model config"
+        );
         let text_dtype =
             declared_dtype(text.dtype.as_deref(), text.torch_dtype.as_deref())?.or(declared);
         Ok(Self {
@@ -117,7 +142,82 @@ impl PublishedPromptGeometry {
             text_vocab: text.vocab_size.get(),
             atoms,
             indicators,
+            merge: vision.merge(),
         })
+    }
+
+    fn expand_ids(
+        &self,
+        input_ids: &[i64],
+        grids: [&[[i64; 3]]; 2],
+        max_tokens: NonZeroUsize,
+    ) -> Result<Vec<i64>> {
+        ensure!(
+            !input_ids.is_empty(),
+            "Ovis2.5 prompt is empty; supply tokenized text or a visual placeholder"
+        );
+        let mut expanded = Vec::new();
+        let mut consumed = [0; 2];
+        for (position, &id) in input_ids.iter().enumerate() {
+            ensure!(
+                usize::try_from(id).is_ok_and(|id| id < self.text_vocab),
+                "Ovis2.5 prompt ID {id} at position {position} is outside the text vocabulary; use the checkpoint tokenizer"
+            );
+            ensure!(
+                !self.indicators.iter().any(|&(boundary, _)| boundary == id),
+                "Ovis2.5 prompt already contains a visual boundary at position {position}; pass unexpanded placeholders"
+            );
+            let media = self.atoms.iter().position(|&atom| atom == id);
+            let mut count = 1;
+            if let Some(media) = media {
+                let index = consumed[media];
+                let grid = grids[media].get(index).with_context(|| {
+                    format!("Ovis2.5 placeholder {id} at position {position} has no prepared grid; supply one grid per placeholder")
+                })?;
+                let [t, h, w] = grid.map(|n| usize::try_from(n).unwrap_or(0));
+                ensure!(
+                    t > 0
+                        && h > 0
+                        && w > 0
+                        && h.is_multiple_of(self.merge)
+                        && w.is_multiple_of(self.merge),
+                    "Ovis2.5 grid {grid:?} at placeholder {id} needs positive dimensions and spatial axes divisible by merge size {}",
+                    self.merge
+                );
+                count = t
+                    .checked_mul(h / self.merge)
+                    .and_then(|n| n.checked_mul(w / self.merge))
+                    .and_then(|n| n.checked_add(2))
+                    .context("Ovis2.5 expanded grid size overflows; use smaller media grids")?;
+                consumed[media] += 1;
+            }
+            ensure!(
+                expanded
+                    .len()
+                    .checked_add(count)
+                    .is_some_and(|total| total <= max_tokens.get()),
+                "Ovis2.5 expanded prompt exceeds {max_tokens} tokens at position {position}; shorten the prompt or reduce media size"
+            );
+            expanded
+                .try_reserve(count)
+                .context("allocate Ovis2.5 prompt IDs; reduce the prompt budget")?;
+            if let Some(media) = media {
+                expanded.push(self.indicators[2 * media].0);
+                expanded.extend(std::iter::repeat_n(id, count - 2));
+                expanded.push(self.indicators[2 * media + 1].0);
+            } else {
+                expanded.push(id);
+            }
+        }
+        ensure!(
+            consumed == grids.map(|grids| grids.len()),
+            "Ovis2.5 prompt uses {} image and {} video grids but received {} and {}; supply one grid per placeholder",
+            consumed[0],
+            consumed[1],
+            grids[0].len(),
+            grids[1].len()
+        );
+        Ok(expanded)
     }
 
     pub(super) fn build(

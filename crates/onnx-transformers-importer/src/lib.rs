@@ -305,7 +305,7 @@ pub use vision::ovis25::{
     import_ovis25_transformers_visual_tokenizer_checkpoint, import_ovis25_vision_block_checkpoint,
     import_ovis25_vision_checkpoint, import_ovis25_vision_encoder_checkpoint,
     import_ovis25_visual_embedding_checkpoint, import_ovis25_visual_prompt_checkpoint,
-    import_ovis25_visual_tokenizer_checkpoint,
+    import_ovis25_visual_tokenizer_checkpoint, prepare_ovis25_transformers_prompt_ids,
 };
 pub use vision::qianfan_projector::{
     ImportedQianfanOcrProjector, import_qianfan_ocr_projector_checkpoint,
