@@ -1696,6 +1696,7 @@ impl Executor {
                 .iter()
                 .any(|id| self.output_positions.contains(id))
                 && kernel.may_produce_views(&step.input_dtypes)
+                && !kernel.can_materialize_bound_views()
             {
                 return Err(unsupported("may produce an aliased/view output".into()));
             }
