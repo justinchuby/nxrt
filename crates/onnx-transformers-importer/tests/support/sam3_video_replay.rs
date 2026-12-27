@@ -476,15 +476,17 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         assert_eq!(encoded[0].shape, [4, 1, 4]);
         assert!(decoded[3].to_vec_f32()[0] > 0.);
         let write = |writer: &mut InvocationSession, slot, bank: &StateValue| {
-            writer.invoke(
-                &[
-                    ("write_slot", &Tensor::from_i64(&[1], &[slot]).unwrap()),
-                    ("frame_features", &encoded[0]),
-                    ("frame_positions", &encoded[1]),
-                    ("frame_pointer", &selected[2]),
-                ],
-                &[("prior_frames", bank)],
-            )
+            writer
+                .invoke(
+                    &[
+                        ("write_slot", &Tensor::from_i64(&[1], &[slot]).unwrap()),
+                        ("frame_features", &encoded[0]),
+                        ("frame_positions", &encoded[1]),
+                        ("frame_pointer", &selected[2]),
+                    ],
+                    &[("prior_frames", bank)],
+                )
+                .map_err(Box::new)
         };
         let ticket = state.reserve(prior.version()).unwrap();
         let update = write(&mut writer, frame as i64, &committed.bank).unwrap();
