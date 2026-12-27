@@ -1390,6 +1390,10 @@ For one tokenized prompt with unexpanded image/video placeholders, use
 `prepare_ovis25_transformers_prompt_ids` with the prepared grids in
 per-modality order and an explicit token budget. It inserts the checkpoint's
 boundary IDs and repeats each visual placeholder once per merged feature row.
+With the original tokenizer and processor at the revision above, one
+video-first mixed prompt matched all 1,788 IDs from Transformers 5.27.1,
+including 196 image and 1,568 video placeholders. This checks prompt IDs,
+not the associated media features or generated text.
 `import_ovis25_transformers_text_checkpoint` imports that prompt assembly
 together with the tied Qwen3 decoder. Feed `inputs_embeds` and positions
 to the decoder and carry its declared KV state into continuation; use
