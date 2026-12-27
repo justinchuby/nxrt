@@ -380,7 +380,7 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
 pub(super) fn long_bank(
     store: &PagedKvStore,
     pin: &PagedHistory,
-    plugin: Option<Arc<PluginExecutionProvider>>,
+    plugin: Option<&Arc<PluginExecutionProvider>>,
 ) -> anyhow::Result<()> {
     let n = pin.rows();
     assert_eq!(n, 32768);
@@ -439,26 +439,17 @@ pub(super) fn long_bank(
         };
         let budget = pages * (16 * 16 + 4) + mask_bytes + length_bytes + queries * 2 * 2 * 4 * 2;
         let compile = |limit| {
-            store.compile_bound_rows(
+            boundary_reader(
+                store,
+                plugin,
                 layout,
                 bank(score, repeated.then_some(queries), &[rule])?,
-                match &plugin {
-                    Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
-                    None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
-                },
                 limit,
-                false,
             )
         };
         let error = compile(budget - 1).err().expect("one byte short");
         assert!(error.to_string().contains("binding bytes"), "{error:#}");
         let mut reader = compile(budget)?;
-        if plugin.is_some() {
-            assert!(
-                reader.graph().num_nodes() > 0
-                    && reader.graph().nodes().values().all(is_plugin_fused_node)
-            );
-        }
         let mut keep = vec![u8::from(local); n];
         keep[n - 1] = 1;
         let visible = (0..queries * 2)
@@ -542,7 +533,68 @@ pub(super) fn long_bank(
         }
         assert_eq!(stats["blocks"].host_upload_bytes, (pages * 4) as u64);
     }
+    sparse_bias_updates(store, pin, plugin)?;
     padded_chunks(store, pin, plugin)
+}
+
+// A gap of two full query strides separates two point edits on one head.
+// The third edit touches the last edit across the head boundary.
+fn sparse_bias_updates(
+    store: &PagedKvStore,
+    pin: &PagedHistory,
+    plugin: Option<&Arc<PluginExecutionProvider>>,
+) -> anyhow::Result<()> {
+    let n = pin.rows();
+    let layout = ReplicaLayout {
+        blocks: n / 16,
+        blocks_per_sequence: n / 16,
+        queries: 3,
+        batch: 1,
+    };
+    let mut reader = boundary_reader(
+        store,
+        plugin,
+        layout,
+        bank(Score::Bias, Some(3), &[KvVisibility::default()])?,
+        2 * 1024 * 1024,
+    )?;
+    let mut bias = vec![f32::NEG_INFINITY; 6 * n];
+    for row in bias.chunks_exact_mut(n) {
+        row[n - 1] = 0.;
+    }
+    for pass in 0..3 {
+        if pass == 1 {
+            bias[n - 1] = f32::NEG_INFINITY;
+            bias[3 * n - 1] = f32::NEG_INFINITY;
+            bias[3 * n] = 0.;
+        }
+        let inputs = KvRowInputs {
+            rows: &[("q", &[0.; 12])],
+            masks: &[("bias", KvRowMask::Additive([1, 2, 3, n], &bias))],
+        };
+        let (result, writes) = reader.read(&[(pin, inputs)])?;
+        let expected = if pass == 0 {
+            [17.; 6]
+        } else {
+            [0., 17., 0., 9., 17., 17.]
+        };
+        assert_eq!(
+            result.contexts[0][0].as_slice(),
+            expected.map(|x| [x, -x]).as_flattened()
+        );
+        if pass > 0 {
+            assert_eq!(writes, ReplicaWrites::default());
+        }
+        let stats = reader
+            .binding_transfers()
+            .find(|(name, _)| *name == "mask")
+            .unwrap()
+            .1;
+        let edits = u64::from(pass > 0);
+        assert_eq!(stats.host_upload_bytes, (6 * n * 4) as u64 + 12 * edits);
+        assert_eq!(stats.host_upload_calls, 1 + 2 * edits);
+    }
+    Ok(())
 }
 
 // Each head has a different set of holes. Swap them on the second
@@ -550,7 +602,7 @@ pub(super) fn long_bank(
 fn padded_chunks(
     store: &PagedKvStore,
     pin: &PagedHistory,
-    plugin: Option<Arc<PluginExecutionProvider>>,
+    plugin: Option<&Arc<PluginExecutionProvider>>,
 ) -> anyhow::Result<()> {
     let n = pin.rows();
     let queries = 18;
@@ -562,31 +614,21 @@ fn padded_chunks(
         batch: 1,
     };
     let rule = KvVisibility::default();
-    let placement = || match &plugin {
-        Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
-        None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
-    };
     let padding = 2 * n;
     let bounds = queries * 8;
     let budget = pages * (16 * 16 + 4) + 8 + queries * 2 * 2 * 4 * 2 + padding + bounds;
     let compile = |limit| {
-        store.compile_bound_rows(
+        boundary_reader(
+            store,
+            plugin,
             layout,
             build_bank(Score::Chunk(n - 8), Some(queries), &[rule], Some(true))?,
-            placement(),
             limit,
-            false,
         )
     };
     let err = compile(budget - 1).err().expect("one byte short");
     assert!(err.to_string().contains("binding bytes"), "{err:#}");
     let mut reader = compile(budget)?;
-    if plugin.is_some() {
-        assert!(
-            reader.graph().num_nodes() > 0
-                && reader.graph().nodes().values().all(is_plugin_fused_node)
-        );
-    }
     let mut keep = vec![0u8; padding];
     // Head 0 sees an isolated early key, then two keys averaging 9.
     // Head 1 sees only the very last key, with value 17.
@@ -634,30 +676,35 @@ fn partial_mask_upload_requires_full_rebind() -> anyhow::Result<()> {
     let pin = append(&cpu, &head, 3.)?;
     let version = head.version()?;
     let armed = Arc::new(AtomicBool::new(false));
-    let ep = super::super::super::negotiation::fail_upload_after_copy(armed.clone(), Some(4))?;
+    let ep = super::super::super::negotiation::fail_upload_after_copy(
+        armed.clone(),
+        Some(2 * 16 * 4 + 4),
+    )?;
     let mut reader = store.compile_bound_rows(
         ReplicaLayout {
             blocks: 1,
             blocks_per_sequence: 1,
-            batch: 1,
-            queries: 1,
+            batch: 2,
+            queries: 2,
         },
         bank(Score::Bias, None, &[KvVisibility::default()])?,
         InferenceSession::builder().execution_provider(ep),
         1024,
         false,
     )?;
-    let mut read = |bias: &[f32]| {
-        let feeds = KvRowInputs {
-            rows: &[("q", &[0.; 4][..])],
-            masks: &[("bias", KvRowMask::Additive([1, 2, 1, 2], bias))],
-        };
-        reader.read(&[(pin.get(), feeds)])
-    };
     let both = [0.; 4];
+    let rows = [("q", &[0.; 4][..])];
+    let mut read = |bias: &[f32]| {
+        let masks = [&both[..], bias].map(|b| [("bias", KvRowMask::Additive([1, 2, 1, 2], b))]);
+        reader.read(
+            &masks
+                .each_ref()
+                .map(|masks| (pin.get(), KvRowInputs { rows: &rows, masks })),
+        )
+    };
     assert_eq!(read(&both)?.0.contexts[0][0], [2., -2., 2., -2.]);
-    // Fail after updating head zero at byte 4. Head one still has
-    // its old bias even though the Host mirror holds both new rows.
+    // Leave lane zero clean. Fail after the first edit in lane one,
+    // before the second head has caught up with its Host mirror.
     let split = [0., f32::NEG_INFINITY, f32::NEG_INFINITY, 0.];
     armed.store(true, Ordering::Relaxed);
     let err = read(&split).expect_err("partial mask upload");
@@ -667,16 +714,17 @@ fn partial_mask_upload_requires_full_rebind() -> anyhow::Result<()> {
     );
     let (retry, writes) = read(&split)?;
     assert_eq!(writes.pages, 0);
-    assert_eq!(retry.contexts[0][0], [1., -1., 3., -3.]);
+    assert_eq!(retry.contexts[0][0], [2., -2., 2., -2.]);
+    assert_eq!(retry.contexts[1][0], [1., -1., 3., -3.]);
     for _ in 0..2 {
-        assert_eq!(read(&both)?.0.contexts[0][0], [2., -2., 2., -2.]);
+        assert_eq!(read(&both)?.0.contexts[1][0], [2., -2., 2., -2.]);
     }
     assert_eq!(head.version()?, version);
     let stats = reader
         .binding_transfers()
         .collect::<std::collections::HashMap<_, _>>();
     // Two full uploads and two separate FP32 edits on the next change.
-    assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 16 * 4 + 8);
+    assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 2 * 16 * 4 + 8);
     assert_eq!(stats["mask"].host_upload_calls, 4);
     Ok(())
 }

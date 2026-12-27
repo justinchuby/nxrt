@@ -895,11 +895,17 @@ impl PluginDeviceStream {
     /// Explicit synchronous readback of a completed allocation from this
     /// runtime. It is not part of dispatch or completion.
     pub fn readback(&self, tensor: &PluginDeviceTensor) -> Result<Vec<u8>> {
-        self.with_readback(tensor, <[u8]>::to_vec)
+        self.snapshot(&tensor.0)
     }
 
-    /// Borrow the completed Host staging range directly for the duration of
-    /// `consume`. A failed or pending transfer never exposes its destination.
+    // Keep one-off owned snapshots out of the stream's reusable workspace.
+    fn snapshot(&self, value: &HostOrtValue) -> Result<Vec<u8>> {
+        Ok(StagedReadback.finish(self.readback_staging(value, StagedReadback)?))
+    }
+
+    /// Borrow the completed Host range for the duration of `consume`.
+    /// The stream reuses one workspace across synchronous refills and reads.
+    /// A failed or pending transfer never exposes its destination.
     pub fn with_readback<T>(
         &self,
         tensor: &PluginDeviceTensor,
@@ -922,15 +928,13 @@ impl PluginDeviceStream {
         value: &HostOrtValue,
         consume: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
-        let host = self.readback_staging(value, StagedReadback)?;
-        let HostOrtValueStorage::Staging(bytes) = host.storage else {
-            unreachable!("explicit Host staging");
-        };
-        // SAFETY: the Native Device copy without a stream completes before
-        // returning; HostStaging owns this initialized range.
-        Ok(consume(unsafe {
-            std::slice::from_raw_parts(bytes.ptr(), bytes.len())
-        }))
+        let workspace = WorkspaceReadback(&self.transfers);
+        let bytes = workspace.finish(self.readback_staging(value, workspace)?);
+        // Keep the owner out of the stream during the callback. Reentrant
+        // transfers need separate storage, and unwinding drops this loan.
+        let result = consume(bytes.as_bytes());
+        self.transfers.staging.set(Some(bytes));
+        Ok(result)
     }
 
     // Keep ownership through any subsequent Device upload, including
@@ -1403,7 +1407,7 @@ impl FixedDeviceSequence {
     /// Read an owned snapshot of one output after a successful run. No
     /// reference to the writable backing escapes the sequence.
     pub fn readback(&self, call: usize, output: usize) -> Result<Vec<u8>> {
-        self.with_readback(call, output, <[u8]>::to_vec)
+        self.stream.snapshot(self.completed_output(call, output)?)
     }
 
     /// Borrow a Host snapshot after completion. Only the transfer destination

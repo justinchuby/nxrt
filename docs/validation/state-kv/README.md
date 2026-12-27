@@ -271,11 +271,19 @@ The optional `metal_chain_commits_solver_and_draws_together` case uses
 the trusted Drift Metal setup and exclusive lock described below. Run the
 ignored case in `bazel-bin/_nxrt-mobius-test` with
 `NXRT_DRIFT_COMPILE_PARTITION=0` and `1`. The sampler and readout run on CPU.
-All solver nodes must run on Metal for the first two committed iterations.
-The last two iterations use a freshly loaded CPU session. The test checks
-the exact FP32 recurrence and Philox counter after each commit, including
-a cancelled first attempt. The plugin uses Host I/O. This checks continuity
-and placement without claiming Device-resident state or transfer overlap.
+The CPU encoder exits before the first iteration. The same conditioning
+tensor feeds every branch. After a cancelled attempt, the solver runs on
+Metal for steps 1–2 and a fresh CPU session for steps 3–15. Four children
+then share the exact step-15 slot snapshot. The parent is dropped and
+the sampler, solver and readout sessions are replaced. The solver returns
+to Metal for steps 16–17, with a different gain per child and reversed
+execution order on the second step.
+
+Each child starts at epoch zero while its Philox counter continues from
+15. Compare every draw with an uninterrupted sampler and every latent,
+prior and image with the FP32 recurrence. The ordinary CPU case runs the
+same checks. The plugin uses Host I/O. This checks state continuity and
+placement without claiming Device residency or allocation-free execution.
 
 For interoperability, [the two-step comparison](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/portable.rs)
 checks managed slots against explicit tensor feedback. Both paths use NXRT.
@@ -912,12 +920,23 @@ use 512 bytes, two table entries use 8, lengths use 16, Q uses 32 and
 the two outputs use 64. There is no mask port. The test also covers
 three-row chunks, per-head holes and a windowed FP32 bias.
 
-The CPU test `two_slots_span_a_32k_boundary` repeats the aligned case
-with 32,767 committed rows. It checks the same 632-byte binding budget
+The CPU test `two_slots_span_a_32k_boundary` and the exclusive Metal test
+`metal_reads_committed_32k_bank` repeat the aligned case with 32,767
+committed rows. Both check the same 632-byte binding budget
 and 272 live bytes copied. Both rows are scored before accepting just
 the first. The original pin and the new 32,768-row version share 2,047
 complete pages. Each has its own tail. These counts exclude the source
 store, page metadata and workspace.
+
+At 32,768 committed rows the [grouped bias check](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
+binds two heads with three FP32 query rows each (786,432 bytes). Hiding
+the final key in rows zero and two and revealing the first key in row
+three used to upload 262,152 bytes. Row-level tracking uploads 12 bytes
+in two writes. The last two edits touch across the head boundary.
+Repeating the input uploads zero mask bytes. Both rebinds leave KV pages
+and indices untouched. These are Host binding counters, excluding the
+Host scan, provider packing and workspace. The test checks the contexts
+on CPU and Metal with partition compilation both enabled and disabled.
 
 The [position tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/positions.rs)
 reuse one compiled reader for prefixes of 31 and 5 rows. Both two-query
@@ -931,7 +950,9 @@ fit 1,288 or 1,672 binding bytes respectively. One byte less fails.
 These are binding counters, excluding provider packing and workspace.
 
 Use the Metal environment and lock above, with timing disabled. Repeat the
-first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control.
+first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control,
+adding `--skip metal_reduced_logit_preserves_the_original_column` because
+that score reduction requires whole-partition compilation.
 
 ```sh
 cargo test --locked -p nxrt-engine --test state_kv_pages -- \

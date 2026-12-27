@@ -224,7 +224,7 @@ impl FixedDeviceFeedback {
             )));
         }
         sequence.stream.ensure_idle()?;
-        let workspace = RefillReadback(&sequence.stream.transfers);
+        let workspace = WorkspaceReadback(&sequence.stream.transfers);
         let staging = workspace.finish(source.readback_staging(&tensor.0, workspace)?);
         Ok(StagedDeviceRefill { target, staging })
     }

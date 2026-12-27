@@ -168,27 +168,12 @@ impl BoundPools {
                     port.write_bytes(span.start, &bytes[span])
                         .with_context(|| format!("upload paged input {}", input.name))
                 };
-                if input.changes.is_empty() {
+                if let Some(spans) = &input.changes {
+                    for span in spans {
+                        upload(span.clone())?;
+                    }
+                } else {
                     upload(0..bytes.len())?;
-                    continue;
-                }
-                let stride = bytes.len() / input.changes.len();
-                let mut pending = 0..0;
-                for (i, span) in input.changes.iter().enumerate() {
-                    if span.is_empty() {
-                        continue;
-                    }
-                    let start = i * stride + span.start;
-                    if pending.end != start {
-                        if !pending.is_empty() {
-                            upload(pending.clone())?;
-                        }
-                        pending.start = start;
-                    }
-                    pending.end = i * stride + span.end;
-                }
-                if !pending.is_empty() {
-                    upload(pending)?;
                 }
             }
         }
