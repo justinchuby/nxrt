@@ -39,6 +39,7 @@ struct Append {
 struct Reader {
     id: ValueId,
     query: String,
+    alignment: KvAlignment,
     valid_lengths: Option<String>,
     score_source: Option<ValueId>,
     score: ScoreSource,
@@ -62,8 +63,7 @@ pub enum KvScoreRows {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KvReaderOptions {
     pub attention: KvAttentionOptions,
-    /// The caller supplies this reader's key limit and alignment at dispatch.
-    pub external_lengths: bool,
+    pub alignment: KvAlignment,
     pub score: Option<KvScoreKind>,
     /// Broadcast proof before applying the reader window.
     pub score_rows: KvScoreRows,
@@ -82,6 +82,8 @@ pub struct KvQueryRow<'a> {
     /// Valid chronological prefix for this reader. Keep score strides and
     /// the store extent physical even when this prefix is shorter or empty.
     pub valid_keys: usize,
+    /// First logical query position. Can be negative for a short prefix.
+    pub query_start: i64,
     pub options: KvAttentionOptions,
     pub score: KvScore<'a>,
     pub log_normalizer: bool,
@@ -249,7 +251,7 @@ impl KvRowRegion {
             let KvOp::Attention {
                 query,
                 mask,
-                valid_lengths,
+                alignment,
                 options,
                 ..
             } = op
@@ -257,7 +259,7 @@ impl KvRowRegion {
                 continue;
             };
             row_ports.insert(*query);
-            mask_ports.extend(*valid_lengths);
+            mask_ports.extend(alignment.lengths());
             let Some(id) = *mask else { continue };
             mask_ports.extend(plan.score_inputs(id));
             if let Some(rule) = plan.score_rule(id)
@@ -268,7 +270,7 @@ impl KvRowRegion {
                 // Preserve padding and the original plan's input checks.
                 let effective = prefix_masks.entry(id).or_insert(rule.visible);
                 let window = options.visibility;
-                if !window.causal && window.right != Some(0) {
+                if !alignment.end_aligned() || (!window.causal && window.right != Some(0)) {
                     // Keep one shared grid if any sibling needs lookahead.
                     *effective = Some(id);
                 }
@@ -325,18 +327,18 @@ impl KvRowRegion {
             return None;
         }
         for &output in &outputs[..readers] {
-            let (query, mask, valid_lengths, options, log_normalizer) =
+            let (query, mask, alignment, options, log_normalizer) =
                 reads.iter().find_map(|op| match op {
                     KvOp::Attention {
                         state,
                         query,
                         mask,
-                        valid_lengths,
+                        alignment,
                         options,
                         scores,
                         output: y,
                     } if state == observed && *y == output => {
-                        Some((*query, *mask, *valid_lengths, *options, scores.is_some()))
+                        Some((*query, *mask, *alignment, *options, scores.is_some()))
                     }
                     _ => None,
                 })?;
@@ -349,7 +351,8 @@ impl KvRowRegion {
             queries.push(Reader {
                 id: query,
                 query: name(query)?,
-                valid_lengths: match valid_lengths {
+                alignment,
+                valid_lengths: match alignment.lengths() {
                     Some(id) => Some(name(id)?),
                     None => None,
                 },
@@ -533,7 +536,7 @@ impl KvRowRegion {
     pub fn reader_options(&self) -> impl Iterator<Item = KvReaderOptions> + '_ {
         self.queries.iter().map(|q| KvReaderOptions {
             attention: q.options,
-            external_lengths: q.valid_lengths.is_some(),
+            alignment: q.alignment,
             score: q.score.kind(),
             score_rows: q.score_rows,
             log_normalizer: q.log_normalizer,
@@ -847,6 +850,11 @@ impl KvRowRegion {
                         count,
                         context_len,
                         valid_keys,
+                        query_start: match reader.alignment {
+                            KvAlignment::Start => 0,
+                            KvAlignment::AfterPast => prefix as i64,
+                            KvAlignment::End | KvAlignment::External(_) => valid_keys as i64 - count as i64,
+                        },
                         values: row(&reader.query)?,
                         options: reader.options,
                         log_normalizer: reader.log_normalizer,

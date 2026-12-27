@@ -64,13 +64,13 @@ impl RowGroup {
                         KvOp::Attention {
                             query,
                             mask,
-                            valid_lengths,
+                            alignment,
                             scores,
                             output,
                             ..
                         } => {
                             group.inputs.push(query);
-                            group.inputs.extend(valid_lengths);
+                            group.inputs.extend(alignment.lengths());
                             if let Some(id) = mask {
                                 if plan.score_rule(id).is_some() {
                                     group.rules.push(id);

@@ -365,6 +365,18 @@ fn portable_recognition_is_structural_and_never_rewrites_on_miss() -> Result<()>
     g.node_mut(reader)
         .attributes_mut()
         .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
+    // A standalone reader of the Concat result has no past *operands*.
+    // Its first query aligns to key zero even though this bank just grew.
+    let original = bytes(&g);
+    let proof = recognize_kv(&g, &[binding]).unwrap();
+    assert!(proof.operations().iter().any(|op| matches!(op,
+        nxrt_ir::state::KvOp::Attention {
+            alignment: nxrt_ir::state::KvAlignment::Start, output, ..
+        } if Some(*output) == g.node(reader).outputs()[0])));
+    assert_eq!(bytes(&g), original);
+    g.node_mut(reader)
+        .attributes_mut()
+        .insert("is_causal".into(), nxrt_ir::Attribute::Int(2));
     assert!(recognize_kv(&g, &[binding]).is_none());
     Ok(())
 }
@@ -420,7 +432,7 @@ fn repeated_signatures_do_not_cache_payloads_or_bypass_length_checks() -> Result
 }
 
 #[test]
-fn attention_past_present_is_one_append_and_one_read_only_when_equivalent() -> Result<()> {
+fn attention_past_present_preserves_query_alignment() -> Result<()> {
     use nxrt_ir::state::{KvOp, recognize_kv};
     let mut g = builder();
     let p = g.symbol("prefix")?;
@@ -471,7 +483,14 @@ fn attention_past_present_is_one_append_and_one_read_only_when_equivalent() -> R
     shifted.value_mut(q).set_shape(shape.clone());
     let y = shifted.node(id).outputs()[0].unwrap();
     shifted.value_mut(y).set_shape(shape);
-    assert!(recognize_kv(&shifted, &[binding]).is_none());
+    let proof = recognize_kv(&shifted, &[binding]).expect("past-aligned read");
+    assert!(matches!(
+        proof.operations().last(),
+        Some(KvOp::Attention {
+            alignment: nxrt_ir::state::KvAlignment::AfterPast,
+            ..
+        })
+    ));
     graph.node_mut(id).attributes_mut().remove("is_causal");
     let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
     let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();

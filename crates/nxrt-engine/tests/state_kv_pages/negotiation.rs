@@ -150,7 +150,7 @@ impl ExecutionProvider for Mock {
 impl StateCompiler<KvRowRegion> for Mock {
     fn probe(&self, region: &KvRowRegion) -> StateSupport {
         if region.reader_options().any(|rule| {
-            rule.external_lengths
+            rule.alignment != nxrt_ir::state::KvAlignment::End
                 || rule.log_normalizer
                 || rule.score.is_some()
                 || rule.attention != Default::default()

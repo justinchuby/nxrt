@@ -210,7 +210,7 @@ fn project_kv(
                 state: KvSource::Native(state),
                 query,
                 mask,
-                valid_lengths: None,
+                alignment: KvAlignment::End,
                 options,
                 scores,
                 output,
