@@ -144,7 +144,6 @@ impl ExecutionProvider for WeightSharingCpuEp {
         _constant_inputs: &[bool],
         constants: &[Option<KernelConstantInput<'_>>],
         weight_ids: &[Option<WeightId>],
-        group: &SharedWeightGroup,
         session: &SharedWeightSessionGuard,
     ) -> EpResult<Option<Arc<dyn Any + Send + Sync>>> {
         let ns = self.shared_weight_namespace();
@@ -154,14 +153,13 @@ impl ExecutionProvider for WeightSharingCpuEp {
                 continue;
             };
             let bytes = c.bytes.len();
-            let (art, _hit) =
-                group.get_or_compile_ep_weight::<_, EpError>(session, &ns, *wid, || {
-                    self.compile_calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(Arc::new(SharedRepackedWeight {
-                        bytes,
-                        drops: Arc::clone(&self.artifact_drops),
-                    }))
-                })?;
+            let (art, _hit) = session.get_or_compile_ep_weight::<_, EpError>(&ns, *wid, || {
+                self.compile_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(SharedRepackedWeight {
+                    bytes,
+                    drops: Arc::clone(&self.artifact_drops),
+                }))
+            })?;
             last = Some(art as Arc<dyn Any + Send + Sync>);
         }
         Ok(last)
@@ -533,6 +531,57 @@ fn placement_planner_handles_sparse_gather_kv_policy_phase_overrides_and_governo
 }
 
 #[test]
+fn repeated_placement_preferences_credit_only_live_members_of_the_same_group() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ep = WeightSharingCpuEp::new(Arc::default(), builds.clone(), drops.clone());
+    let control = PlacementControl::new().require_exclusive(EpId(0));
+    let build = |group: &SharedWeightGroup, credit| {
+        let session = SessionBuilder::new()
+            .model_graph(
+                make_linear_graph(1, &[1.; 16], None),
+                Arc::new(WeightStore::new()),
+            )
+            .execution_provider(ep.clone())
+            .placement_control(control.clone())
+            .weight_sharing_group(group)
+            .build()
+            .unwrap();
+        let plan = session.placement_plan().unwrap();
+        assert_eq!(plan.ep_summaries[0].shared_weight_bytes_saved, credit);
+        assert_eq!(plan.partitions[0].shared_weight_bytes_saved, credit);
+        session
+    };
+    let a = SharedWeightGroup::new("same label");
+    let b = SharedWeightGroup::new("same label");
+    let first = build(&a, 0);
+    let sibling = build(&a.clone(), 64);
+    let isolated = build(&b, 0);
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+    drop(first);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(sibling);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(a.stats().ep_weight_artifacts, 0);
+    assert_eq!(b.stats().ep_weight_artifacts, 1);
+    drop(build(&a, 0));
+    drop(isolated);
+    assert_eq!(builds.load(Ordering::SeqCst), 3);
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
+    for group in [a, b] {
+        let stats = group.stats();
+        assert_eq!(
+            (
+                stats.active_sessions,
+                stats.unique_weights,
+                stats.ep_weight_artifacts
+            ),
+            (0, 0, 0)
+        );
+    }
+}
+
+#[test]
 fn session_builder_validates_placement_control_and_exposes_plan() {
     let mut cpu = CpuExecutionProvider::new().unwrap();
     cpu.initialize(&EpConfig::default()).unwrap();
@@ -707,7 +756,6 @@ fn session_execution_honors_hard_placement_constraints_and_shares_weights_across
             _constant_inputs: &[bool],
             constants: &[Option<KernelConstantInput<'_>>],
             weight_ids: &[Option<WeightId>],
-            group: &SharedWeightGroup,
             session: &SharedWeightSessionGuard,
         ) -> EpResult<Option<Arc<dyn Any + Send + Sync>>> {
             let ns = self.shared_weight_namespace();
@@ -717,14 +765,13 @@ fn session_execution_honors_hard_placement_constraints_and_shares_weights_across
                     continue;
                 };
                 let bytes = c.bytes.len();
-                let (art, _) =
-                    group.get_or_compile_ep_weight::<_, EpError>(session, &ns, *wid, || {
-                        self.compile_calls.fetch_add(1, Ordering::SeqCst);
-                        Ok(Arc::new(SharedRepackedWeight {
-                            bytes,
-                            drops: Arc::clone(&self.artifact_drops),
-                        }))
-                    })?;
+                let (art, _) = session.get_or_compile_ep_weight::<_, EpError>(&ns, *wid, || {
+                    self.compile_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(SharedRepackedWeight {
+                        bytes,
+                        drops: Arc::clone(&self.artifact_drops),
+                    }))
+                })?;
                 last = Some(art as Arc<dyn Any + Send + Sync>);
             }
             Ok(last)
