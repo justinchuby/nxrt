@@ -26,6 +26,8 @@ pub enum NoiseInput {
     FrameWalk,
     /// Supplied noise and a clean, scaled NCHW source_latent in scheduler space.
     Edit { strength: f64 },
+    /// FP32 source_image in [0,1] and supplied noise. Use the VAE posterior mode.
+    ImageEdit { strength: f64 },
     /// A request-local UINT32[6] Philox stream. One normal draw covers the batch.
     Philox,
 }
@@ -62,12 +64,15 @@ impl Stage {
         }
     }
     fn learned(name: &'static str, component: ComponentGraph) -> Result<Self> {
-        let (graph, weights) = bind_graph_keyed_weights(
-            component.graph,
-            &component.weights.keyed_files(),
-            None,
-            &Default::default(),
-        )?;
+        Self::bind(name, component.graph, &component.weights)
+    }
+    fn bind(
+        name: &'static str,
+        graph: Graph,
+        source: &nxrt_loader::AdmittedSafeTensors,
+    ) -> Result<Self> {
+        let (graph, weights) =
+            bind_graph_keyed_weights(graph, &source.keyed_files(), None, &Default::default())?;
         Ok(Self {
             name,
             graph,
@@ -273,7 +278,9 @@ fn assemble(
     let assets = with_assets.then(|| i.tokenizers(&o)).transpose()?;
     let mut schedule = i.schedule(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
     let edit = match o.noise {
-        NoiseInput::Edit { strength } => Some(schedule.start_from_source(strength)?),
+        NoiseInput::Edit { strength } | NoiseInput::ImageEdit { strength } => {
+            Some(schedule.start_from_source(strength)?)
+        }
         _ => None,
     };
     let evaluations = schedule.rows.len();
@@ -289,7 +296,13 @@ fn assemble(
             i.import_unet(None, o.weight_limits, limits, admission.clone())?,
         )?
     };
-    let decoder = i.import_decoder(None, o.weight_limits, limits, admission.clone())?;
+    let (decoder, encoder) = i.autoencoder(
+        None,
+        o.weight_limits,
+        limits,
+        admission.clone(),
+        matches!(o.noise, NoiseInput::ImageEdit { .. }),
+    )?;
     let factor = decoder.spatial_factor;
     let image = [
         b,
@@ -298,6 +311,9 @@ fn assemble(
         w.checked_mul(factor).context("image width overflow")?,
     ];
 
+    let encoder = encoder
+        .map(|g| Stage::bind("encoder", g, &decoder.component.weights))
+        .transpose()?;
     let vae = Stage::learned("vae", decoder.component)?;
     ensure!(
         denoiser
@@ -449,7 +465,7 @@ fn assemble(
         [("next_state", "updated")],
     ));
     workflow = match o.noise {
-        NoiseInput::Supplied | NoiseInput::Edit { .. } => {
+        NoiseInput::Supplied | NoiseInput::Edit { .. } | NoiseInput::ImageEdit { .. } => {
             workflow.application_input("noise", "noise", contract("float32", &latent)?)
         }
         NoiseInput::FrameWalk => {
@@ -506,17 +522,49 @@ fn assemble(
             "add_noise",
             mix_latents(limits, latent, &[gains])?,
         ));
-        workflow = workflow
-            .application_input(
+        workflow = if let Some(encoder) = encoder {
+            let scale = decoder.scaling_factor;
+            stages.extend([
+                transform("scale_rgb", limits, &image, 2., -1., false)?,
+                encoder,
+                transform(
+                    "scale_source",
+                    limits,
+                    &latent,
+                    scale,
+                    -decoder.shift_factor * scale,
+                    false,
+                )?,
+            ]);
+            workflow
+                .application_input("source_image", "source_image", contract("float32", &image)?)
+                .step(invoke(
+                    "scale_rgb",
+                    [("x", "source_image")],
+                    [("y", "normalized_rgb")],
+                ))
+                .step(invoke(
+                    "encoder",
+                    [("rgb", "normalized_rgb")],
+                    [("mean", "posterior_mean")],
+                ))
+                .step(invoke(
+                    "scale_source",
+                    [("x", "posterior_mean")],
+                    [("y", "source_latent")],
+                ))
+        } else {
+            workflow.application_input(
                 "source_latent",
                 "source_latent",
                 contract("float32", &latent)?,
             )
-            .step(invoke(
-                "add_noise",
-                [("source", "source_latent"), ("noise", "noise")],
-                [("mixed", if flow { "noised" } else { "initial" })],
-            ));
+        }
+        .step(invoke(
+            "add_noise",
+            [("source", "source_latent"), ("noise", "noise")],
+            [("mixed", if flow { "noised" } else { "initial" })],
+        ));
     }
     if let Some(graph) = initial {
         ensure!(

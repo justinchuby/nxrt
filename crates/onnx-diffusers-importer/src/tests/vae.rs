@@ -45,17 +45,24 @@ pub(super) fn decoder_fixture(pipeline: Pipeline, channels: usize) -> TempDir {
         |pair| {
             let mut add = |n: &str, dims: &[usize]| pair(n, dims, true);
             add("encoder.conv_in", &[2, 3, 3, 3]);
+            add("encoder.down_blocks.0.downsamplers.0.conv", &[2, 2, 3, 3]);
+            add("encoder.conv_norm_out", &[4]);
+            add("encoder.conv_out", &[2 * channels, 4, 3, 3]);
+            add("quant_conv", &[2 * channels, 2 * channels, 1, 1]);
             if post {
                 add("post_quant_conv", &[channels, channels, 1, 1]);
             }
             add("decoder.conv_in", &[4, channels, 3, 3]);
-            for (block, i, o) in [
-                ("mid_block", 4, 4),
-                ("up_blocks.0", 4, 4),
-                ("up_blocks.1", 4, 2),
+            for (block, i, o, count) in [
+                ("encoder.mid_block", 4, 4, 2),
+                ("encoder.down_blocks.0", 2, 2, 1),
+                ("encoder.down_blocks.1", 2, 4, 1),
+                ("decoder.mid_block", 4, 4, 2),
+                ("decoder.up_blocks.0", 4, 4, 2),
+                ("decoder.up_blocks.1", 4, 2, 2),
             ] {
-                for j in 0..2 {
-                    let n = format!("decoder.{block}.resnets.{j}");
+                for j in 0..count {
+                    let n = format!("{block}.resnets.{j}");
                     let input = if j == 0 { i } else { o };
                     add(&format!("{n}.norm1"), &[input]);
                     add(&format!("{n}.norm2"), &[o]);
@@ -66,14 +73,16 @@ pub(super) fn decoder_fixture(pipeline: Pipeline, channels: usize) -> TempDir {
                     }
                 }
             }
-            add("decoder.mid_block.attentions.0.group_norm", &[4]);
-            let keys = if pipeline == Pipeline::StableDiffusionPipeline {
-                ["query", "key", "value", "proj_attn"]
-            } else {
-                ["to_q", "to_k", "to_v", "to_out.0"]
-            };
-            for n in keys {
-                add(&format!("decoder.mid_block.attentions.0.{n}"), &[4, 4]);
+            for side in ["encoder", "decoder"] {
+                add(&format!("{side}.mid_block.attentions.0.group_norm"), &[4]);
+                let keys = if pipeline == Pipeline::StableDiffusionPipeline {
+                    ["query", "key", "value", "proj_attn"]
+                } else {
+                    ["to_q", "to_k", "to_v", "to_out.0"]
+                };
+                for n in keys {
+                    add(&format!("{side}.mid_block.attentions.0.{n}"), &[4, 4]);
+                }
             }
             add("decoder.up_blocks.0.upsamplers.0.conv", &[4, 4, 3, 3]);
             add("decoder.conv_norm_out", &[2]);

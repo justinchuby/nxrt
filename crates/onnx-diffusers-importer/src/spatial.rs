@@ -157,6 +157,14 @@ impl<'a, C: SourceProfile> Bindings<'a, C> {
         inspected: InspectedSafeTensors,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ComponentGraph> {
+        self.validate_usage(&graph)?;
+        Ok(ComponentGraph {
+            graph,
+            weights: inspected.admit(admission)?,
+        })
+    }
+
+    pub fn validate_usage(&self, graph: &Graph) -> Result<()> {
         let used = graph
             .initializers()
             .values()
@@ -167,9 +175,6 @@ impl<'a, C: SourceProfile> Bindings<'a, C> {
             "diffusion component consumed {used} of {} tensors, check for incompatible or extra parameters",
             self.tensors.len()
         );
-        Ok(ComponentGraph {
-            graph,
-            weights: inspected.admit(admission)?,
-        })
+        Ok(())
     }
 }

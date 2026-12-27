@@ -1,4 +1,4 @@
-//! Decode-only AutoencoderKL. The workflow owns inverse latent scaling.
+//! AutoencoderKL. The workflow owns inverse latent scaling.
 use super::*;
 use crate::spatial::{Bindings, SpatialProfile};
 use nxrt_ir::DataType;
@@ -6,7 +6,9 @@ use nxrt_loader::ExternalMappingAdmission;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits as GraphLimits},
     models::{
-        diffusion::{DecoderStage, LatentDecoder, SpatialContext},
+        diffusion::{
+            DecoderStage, EncoderStage, GroupNorm, LatentDecoder, LatentEncoder, SpatialContext,
+        },
         spatial_prompt_encoder::PromptAttention,
     },
 };
@@ -23,6 +25,8 @@ pub struct DecoderGraph {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(skip)]
+    encoding: bool,
     _class_name: String,
     _diffusers_version: Option<String>,
     _name_or_path: Option<String>,
@@ -63,6 +67,11 @@ impl SpatialProfile for Config {
 }
 impl crate::spatial::SourceProfile for Config {
     fn skip(&self, name: &str) -> bool {
+        if self.encoding {
+            return name.starts_with("decoder.")
+                || (self.use_post_quant_conv
+                    && matches!(name, "post_quant_conv.weight" | "post_quant_conv.bias"));
+        }
         name.starts_with("encoder.")
             || (self.use_quant_conv && matches!(name, "quant_conv.weight" | "quant_conv.bias"))
     }
@@ -83,11 +92,25 @@ impl Inventory {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<DecoderGraph> {
+        Ok(self
+            .autoencoder(variant, limits, budget, admission, false)?
+            .0)
+    }
+
+    pub(super) fn autoencoder(
+        &self,
+        variant: Option<&str>,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        encode: bool,
+    ) -> Result<(DecoderGraph, Option<nxrt_ir::Graph>)> {
         let source = self
             .components
             .get(&Role::Autoencoder)
             .context("missing VAE")?;
-        let c: Config = serde_json::from_value(source.config.clone()).context("vae/config.json")?;
+        let mut c: Config =
+            serde_json::from_value(source.config.clone()).context("vae/config.json")?;
         let n = c.block_out_channels.len();
         ensure!(
             c._class_name == "AutoencoderKL"
@@ -136,6 +159,34 @@ impl Inventory {
             "invalid VAE latent transform"
         );
         let inspected = self.inspect_weights(Role::Autoencoder, variant, limits)?;
+        let encoder = if encode {
+            c.encoding = true;
+            let b = Bindings::new(&c, &inspected)?;
+            ensure!(
+                b.dtype == DataType::Float32,
+                "RGB editing requires FP32 encoder arithmetic"
+            );
+            let mut g = GraphBuilder::new(budget);
+            let dims = vec![
+                g.symbol("batch")?,
+                3.into(),
+                g.symbol("height")?,
+                g.symbol("width")?,
+            ];
+            let rgb = g.input("rgb", b.dtype, dims)?;
+            let ctx = SpatialContext {
+                tensors: &b.tensors,
+                dtype: b.dtype,
+            };
+            let z = b.encoder()?.forward(&mut g.ops(), &ctx, &rgb)?;
+            g.output("mean", &z)?;
+            let graph = g.finish()?;
+            b.validate_usage(&graph)?;
+            c.encoding = false;
+            Some(graph)
+        } else {
+            None
+        };
         let bindings = Bindings::new(&c, &inspected)?;
         let decoder = bindings.decoder()?;
         let mut g = GraphBuilder::new(budget);
@@ -153,12 +204,15 @@ impl Inventory {
         };
         let y = decoder.forward(&mut g.ops(), &ctx, &x)?;
         g.output("image", &y)?;
-        Ok(DecoderGraph {
-            component: bindings.finish(g.finish()?, inspected, admission)?,
-            scaling_factor,
-            shift_factor,
-            spatial_factor: 1 << (n - 1),
-        })
+        Ok((
+            DecoderGraph {
+                component: bindings.finish(g.finish()?, inspected, admission)?,
+                scaling_factor,
+                shift_factor,
+                spatial_factor: 1 << (n - 1),
+            },
+            encoder,
+        ))
     }
 }
 
@@ -183,8 +237,29 @@ impl Bindings<'_, Config> {
                     .transpose()?,
             });
         }
+        let attention = self.vae_attention("decoder", c)?;
+        Ok(LatentDecoder {
+            latent_channels: latent,
+            post_quant: cfg
+                .use_post_quant_conv
+                .then(|| self.conv("post_quant_conv", latent, latent, 1, 1))
+                .transpose()?,
+            input: self.conv("decoder.conv_in", latent, c, 3, 1)?,
+            middle: [
+                self.residual("decoder.mid_block.resnets.0", c, c)?,
+                self.residual("decoder.mid_block.resnets.1", c, c)?,
+            ],
+            attention,
+            stages,
+            norm: self.norm("decoder.conv_norm_out", cfg.epsilon()),
+            output: self.conv("decoder.conv_out", width, cfg.out_channels, 3, 1)?,
+        })
+    }
+
+    fn vae_attention(&self, side: &str, c: usize) -> Result<Option<(GroupNorm, PromptAttention)>> {
+        let cfg = self.config;
         let attention = if cfg.mid_block_add_attention {
-            let n = "decoder.mid_block.attentions.0";
+            let n = format!("{side}.mid_block.attentions.0");
             let [q, k, v, out] = if self.tensors.contains_key(&format!("{n}.query.weight")) {
                 ["query", "key", "value", "proj_attn"]
             } else {
@@ -203,21 +278,50 @@ impl Bindings<'_, Config> {
         } else {
             None
         };
-        Ok(LatentDecoder {
-            latent_channels: latent,
-            post_quant: cfg
-                .use_post_quant_conv
-                .then(|| self.conv("post_quant_conv", latent, latent, 1, 1))
-                .transpose()?,
-            input: self.conv("decoder.conv_in", latent, c, 3, 1)?,
-            middle: [
-                self.residual("decoder.mid_block.resnets.0", c, c)?,
-                self.residual("decoder.mid_block.resnets.1", c, c)?,
-            ],
-            attention,
+        Ok(attention)
+    }
+    fn encoder(&self) -> Result<LatentEncoder> {
+        let cfg = self.config;
+        let first = *cfg
+            .block_out_channels
+            .first()
+            .context("empty VAE encoder")?;
+        let mut width = first;
+        let mut stages = vec![];
+        for (i, &out) in cfg.block_out_channels.iter().enumerate() {
+            let n = format!("encoder.down_blocks.{i}");
+            let mut layers = vec![];
+            for j in 0..cfg.layers_per_block {
+                layers.push(self.residual(&format!("{n}.resnets.{j}"), width, out)?);
+                width = out;
+            }
+            let downsample = if i + 1 < cfg.block_out_channels.len() {
+                let mut conv = self.conv(&format!("{n}.downsamplers.0.conv"), out, out, 3, 2)?;
+                conv.padding = 0;
+                Some(conv)
+            } else {
+                None
+            };
+            stages.push(EncoderStage { layers, downsample });
+        }
+        let moments = cfg
+            .latent_channels
+            .checked_mul(2)
+            .context("VAE moment width overflow")?;
+        Ok(LatentEncoder {
+            input: self.conv("encoder.conv_in", 3, first, 3, 1)?,
             stages,
-            norm: self.norm("decoder.conv_norm_out", cfg.epsilon()),
-            output: self.conv("decoder.conv_out", width, cfg.out_channels, 3, 1)?,
+            middle: [
+                self.residual("encoder.mid_block.resnets.0", width, width)?,
+                self.residual("encoder.mid_block.resnets.1", width, width)?,
+            ],
+            attention: self.vae_attention("encoder", width)?,
+            norm: self.norm("encoder.conv_norm_out", cfg.epsilon()),
+            output: self.conv("encoder.conv_out", width, moments, 3, 1)?,
+            quant: cfg
+                .use_quant_conv
+                .then(|| self.conv("quant_conv", moments, moments, 1, 1))
+                .transpose()?,
         })
     }
 }

@@ -55,11 +55,8 @@ struct Flow {
 
 impl Schedule {
     pub(super) fn start_from_source(&mut self, strength: f64) -> Result<[f32; 2]> {
-        ensure!(
-            !self.linear_multistep,
-            "latent editing requires DDIM, Euler or flow matching. PNDM startup history cannot be sliced"
-        );
-        let steps = self.rows.len();
+        // Skipped-PRK PNDM adds one startup evaluation to the requested steps.
+        let steps = self.rows.len() - usize::from(self.linear_multistep);
         let keep = (strength * steps as f64).floor() as usize;
         ensure!(
             strength <= 1. && keep > 0,
@@ -71,6 +68,19 @@ impl Schedule {
             mix.iter().all(|v| v.is_finite()),
             "nonfinite edit gains at row {skip}"
         );
+        if self.linear_multistep && skip > 0 {
+            // At counter 0 the model advances from the actual retained coordinate.
+            // Counter 1 always retries from one training stride above its coordinate.
+            // When skipping exactly one row both coordinates are the duplicated t1.
+            let mut retry = if skip == 1 {
+                self.rows[skip] = self.rows[skip + 1];
+                self.rows[0]
+            } else {
+                self.rows[skip]
+            };
+            retry[0] = self.rows[skip + 1][0];
+            self.rows[skip + 1] = retry;
+        }
         self.rows.drain(..skip);
         self.source_noise.drain(..skip);
         Ok(mix)
