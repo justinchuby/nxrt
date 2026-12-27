@@ -260,3 +260,6 @@ mod tests {
 
 #[cfg(test)]
 mod spatial_tests;
+
+mod unet;
+pub use unet::{ConditionalUnet, ConditionedLayer, ResolutionStage};

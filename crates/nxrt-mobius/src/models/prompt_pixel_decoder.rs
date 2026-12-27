@@ -120,27 +120,31 @@ impl PromptPixelDecoder {
     }
 }
 
+pub(super) fn nearest_like(op: &mut OpBuilder<'_>, x: &Value, skip: &Value) -> Result<Value> {
+    let shape = op.shape(skip)?;
+    let sizes = op.onnx(
+        "Slice",
+        &[(&shape).into(), Input::Ints(&[2]), Input::Ints(&[4])],
+        &[],
+    )?;
+    op.onnx(
+        "Resize",
+        &[x.into(), Input::Missing, Input::Missing, (&sizes).into()],
+        &[
+            ("axes", Attribute::Ints(vec![2, 3])),
+            ("mode", Attribute::String(b"nearest".to_vec())),
+            (
+                "coordinate_transformation_mode",
+                Attribute::String(b"asymmetric".to_vec()),
+            ),
+            ("nearest_mode", Attribute::String(b"floor".to_vec())),
+        ],
+    )
+}
+
 impl PixelDecoderStage {
     fn forward(&self, op: &mut OpBuilder<'_>, x: &Value, skip: &Value) -> Result<Value> {
-        let shape = op.shape(skip)?;
-        let sizes = op.onnx(
-            "Slice",
-            &[(&shape).into(), Input::Ints(&[2]), Input::Ints(&[4])],
-            &[],
-        )?;
-        let x = op.onnx(
-            "Resize",
-            &[x.into(), Input::Missing, Input::Missing, (&sizes).into()],
-            &[
-                ("axes", Attribute::Ints(vec![2, 3])),
-                ("mode", Attribute::String(b"nearest".to_vec())),
-                (
-                    "coordinate_transformation_mode",
-                    Attribute::String(b"asymmetric".to_vec()),
-                ),
-                ("nearest_mode", Attribute::String(b"floor".to_vec())),
-            ],
-        )?;
+        let x = nearest_like(op, x, skip)?;
         let x = op.add(&x, skip)?;
         let x = conv(op, &x, &self.conv, 1)?;
         let scale = read_parameter(op, &self.norm[0], FLOAT)?;
