@@ -6,7 +6,9 @@ use nxrt_ir::{
     graph_rewrite::{self, OptimizationPass, PassContext},
 };
 
-pub(crate) struct Fuse;
+pub(crate) struct Fuse {
+    pub(crate) subgroup: bool,
+}
 const OP: &str = "IndexedAttention";
 
 pub(crate) struct Plan {
@@ -171,7 +173,7 @@ struct Candidate {
     fused: Node,
 }
 
-fn group(g: &Graph, n: &Node) -> Option<Candidate> {
+fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     if n.op_type != "Attention" || !n.overload.is_empty() || n.has_runtime_artifact() {
         return None;
     }
@@ -189,8 +191,7 @@ fn group(g: &Graph, n: &Node) -> Option<Candidate> {
         return None;
     }
     let mut ports = vec![q, k.pool, v.pool];
-    // Indexed attention materializes scores. Preserve the tiled path for
-    // multi-row queries unless live lengths already rule it out.
+    // Preserve tiled attention for multi-row queries without live lengths.
     let query = shape(g, q, DataType::Float32)?;
     let &[_, _, rows, _] = query.as_slice() else {
         return None;
@@ -217,7 +218,15 @@ fn group(g: &Graph, n: &Node) -> Option<Candidate> {
         inputs.push(shape(g, lengths, DataType::Int64)?);
         ports.push(lengths);
     }
-    let attention = spec.geometry(&inputs)?;
+    // Only the streaming shader can admit a logical score matrix larger
+    // than a Drift tensor. Every actual port, including masks, passed shape().
+    let attention = spec.geometry(&inputs).or_else(|| {
+        if !subgroup || !spec.external_cache {
+            return None;
+        }
+        let a = spec.geometry_with_options(&inputs, false)?;
+        lowering::stream::eligible(a.geometry).then_some(a)
+    })?;
     let output = n.outputs()[0]?;
     let result = shape(g, output, DataType::Float32)?;
     if attention.outputs[0] != result {
@@ -272,7 +281,7 @@ impl OptimizationPass for Fuse {
         let candidates = g
             .nodes()
             .values()
-            .filter_map(|n| group(g, n))
+            .filter_map(|n| group(g, n, self.subgroup))
             .collect::<Vec<_>>();
         if !candidates.is_empty() {
             // A logical pair can serve several differently windowed readers.
@@ -385,14 +394,18 @@ mod tests {
     }
 
     fn with_pages(heads: usize, queries: usize, size: usize) -> Graph {
+        with_depth(heads, queries, size, 4)
+    }
+
+    fn with_depth(heads: usize, queries: usize, size: usize, depth: usize) -> Graph {
         let keys = 3 * size;
         let mut g = Graph::new();
         g.set_opset_import("", 29);
-        let q = g.create_value(DataType::Float32, static_shape([2, queries, 1, 4]));
+        let q = g.create_value(DataType::Float32, static_shape([2, queries, 1, depth]));
         let table = g.create_value(DataType::Int32, static_shape([2, 3]));
         g.add_input(q);
         g.add_input(table);
-        let [k, v] = [4, 3].map(|width| {
+        let [k, v] = [depth, 3].map(|width| {
             let pool = g.create_value(DataType::Float32, static_shape([3, size, heads, width]));
             g.add_input(pool);
             let x = g.create_value(DataType::Float32, static_shape([2, 3, size, heads, width]));
@@ -438,7 +451,9 @@ mod tests {
     }
 
     fn rewrite(g: &mut Graph) {
-        Fuse.run(g, &PassContext::new()).unwrap();
+        Fuse { subgroup: false }
+            .run(g, &PassContext::new())
+            .unwrap();
         g.validate().unwrap();
     }
 
@@ -702,6 +717,27 @@ mod tests {
     }
 
     #[test]
+    fn only_streaming_can_exceed_the_materialized_score_limit() {
+        // The logical score count exceeds i32::MAX. All ports still fit.
+        for (subgroup, depth, fused) in [(false, 4, false), (true, 4, true), (true, 129, false)] {
+            let mut g = with_depth(1, 2, 65536, depth);
+            let (q, y) = (g.inputs()[0], g.outputs()[0]);
+            g.value_mut(q).set_shape(static_shape([2, 2, 4096, depth]));
+            g.value_mut(y).set_shape(static_shape([2, 2, 4096, 3]));
+            let id = g.value(y).producer().unwrap();
+            let mut inputs = g.node(id).inputs().to_vec();
+            inputs.resize(6, None);
+            let lengths = g.create_value(DataType::Int64, static_shape([2]));
+            g.add_input(lengths);
+            inputs.push(Some(lengths));
+            g.set_node_inputs(id, inputs);
+            Fuse { subgroup }.run(&mut g, &PassContext::new()).unwrap();
+            g.validate().unwrap();
+            assert_eq!(g.num_nodes() == 1, fused);
+        }
+    }
+
+    #[test]
     fn multi_row_without_lengths_remains_eligible_for_tiling() {
         let mut g = with_rows(4);
         let before = g.num_nodes();
@@ -885,3 +921,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod stream_tests;
