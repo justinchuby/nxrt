@@ -9,7 +9,7 @@ use crate::{
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 
 mod visual_prompt;
-pub use visual_prompt::build_visual_token_prompt;
+pub use visual_prompt::{build_projected_visual_prompt, build_visual_token_prompt};
 
 /// Alternative inputs to an original vocabulary table.
 #[derive(Clone, Copy)]

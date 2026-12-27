@@ -29,8 +29,8 @@ mod tokenizer;
 mod vision_pipeline;
 pub use block::import_ovis25_vision_block_checkpoint;
 pub use embedding::{
-    Ovis25VisualEmbeddingInput, import_ovis25_visual_embedding_checkpoint,
-    import_ovis25_visual_prompt_checkpoint,
+    Ovis25VisualEmbeddingInput, import_ovis25_transformers_visual_prompt_checkpoint,
+    import_ovis25_visual_embedding_checkpoint, import_ovis25_visual_prompt_checkpoint,
 };
 pub use encoder::{
     ImportedOvis25VisionEncoder, Ovis25VisionEncoderInputs, import_ovis25_vision_encoder_checkpoint,

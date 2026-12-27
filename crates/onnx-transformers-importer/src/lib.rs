@@ -294,6 +294,7 @@ pub use vision::ovis25::{
     import_ovis25_transformers_vision_checkpoint,
     import_ovis25_transformers_vision_embeddings_checkpoint,
     import_ovis25_transformers_vision_tokens_checkpoint,
+    import_ovis25_transformers_visual_prompt_checkpoint,
     import_ovis25_transformers_visual_tokenizer_checkpoint, import_ovis25_vision_block_checkpoint,
     import_ovis25_vision_checkpoint, import_ovis25_vision_encoder_checkpoint,
     import_ovis25_visual_embedding_checkpoint, import_ovis25_visual_prompt_checkpoint,
