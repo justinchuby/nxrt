@@ -230,6 +230,23 @@ used to offset both image axes. Only the single-image raster layout is supported
 LongCat records a pooled dimension in its config but consumes no pooled input.
 Ovis normalizes text before projection and uses value-first SwiGLU weights.
 
+### Qwen Image and Qwen Image 2.1
+
+Select `PackedImageModel::QwenImage` or `PackedImageModel::QwenImage21`,
+import the transformer directory with `FlowGeometry` and package via
+`into_transformer()`. Both profiles accept one raster target, unpadded
+`encoder_hidden_states` [batch, text_tokens, context_width], normalized
+`timestep` [batch] and packed `sample` [batch, rows × columns, packed_width].
+The original uses `in_channels` directly. Version 2.1 multiplies it by
+`patch_size²` and requires four target tokens per image slot.
+
+The original returns target rows only. The 2.1 `noise_pred` follows the
+upstream full forward pass with text rows first. Use the final rows × columns
+rows for denoising. The graph derives the target layout from the grid and
+runs separate causal prefix and full target attention. It does not cache
+prefix state between calls. Condition images, layered positions and extra
+time conditions are outside these single-target profiles.
+
 ### DiT and PixArt predictions
 
 Call `PatchImageModel::DiT.import(...)` or
