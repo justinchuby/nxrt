@@ -396,3 +396,18 @@ Supply FP32 NCHW `sample`, `encoder_hidden_states` of shape
 [batch, text_tokens, joint_attention_dim] and normalized FP32 `timestep`
 of shape [batch]. One prediction returns NCHW `noise_pred`. Prompt encoding,
 scheduler updates and VAE decoding remain external.
+
+### FLUX.2
+
+Call `import_flux2` on a transformer directory, then `into_transformer()`.
+Set `FlowGeometry.rows` and `columns` to the packed latent grid dimensions.
+Supply FP32 `sample` [batch, rows * columns, in_channels], unpadded
+`encoder_hidden_states` [batch, text_tokens, joint_attention_dim] and
+normalized `timestep` [batch]. Supply `guidance` [batch] when
+`guidance_embeds` is true. The graph multiplies both scalars by 1000.
+
+The graph derives four-axis positions from the text sequence and raster grid
+and returns one packed `noise_pred`. This profile covers patch size 1,
+epsilon 1e-6 and both dual and single blocks. Reference images and KV cache
+modes are outside this profile. Encoding, latent packing, sampling and
+decoding remain external.

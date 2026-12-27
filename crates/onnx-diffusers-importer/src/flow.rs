@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub struct FlowGeometry {
     pub batch: usize,
     pub text_tokens: usize,
-    /// Number of 2x2 patches vertically.
+    /// Number of packed tokens or patches vertically.
     pub rows: usize,
     pub columns: usize,
 }
@@ -343,14 +343,24 @@ impl<C: SourceProfile> Bindings<'_, C> {
         })
     }
     fn flow_time(&self, stem: &str, d: usize, period: f32, bias: bool) -> Result<TimeEmbedding> {
+        self.flow_time_features(stem, d, period, bias, 256)
+    }
+    fn flow_time_features(
+        &self,
+        stem: &str,
+        d: usize,
+        period: f32,
+        bias: bool,
+        width: usize,
+    ) -> Result<TimeEmbedding> {
         Ok(TimeEmbedding {
             features: TimeFeatures {
-                width: 256,
+                width,
                 frequency_shift: 0.,
                 max_period: period,
                 cosine_first: true,
             },
-            input: self.linear(&format!("{stem}.linear_1"), 256, d, bias)?,
+            input: self.linear(&format!("{stem}.linear_1"), width, d, bias)?,
             output: self.linear(&format!("{stem}.linear_2"), d, d, bias)?,
             dtype: self.dtype,
         })
@@ -392,6 +402,7 @@ impl<C: SourceProfile> Bindings<'_, C> {
 pub mod sd3;
 
 pub mod aura;
+pub mod flux2;
 
 use nxrt_mobius::models::diffusion::patch::{PatchGrid, PatchPositions};
 enum PatchStorage {

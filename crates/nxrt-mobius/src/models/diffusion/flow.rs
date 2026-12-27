@@ -11,14 +11,14 @@ use nxrt_ir::{Attribute, DataType};
 
 /// Image tokens follow the text in raster order.
 #[derive(Clone, Copy)]
-pub struct JointGrid {
+pub struct JointGrid<const N: usize = 3> {
     pub batch: usize,
     pub text: usize,
     pub rows: usize,
     pub columns: usize,
     pub heads: usize,
-    /// Channel counts for frame, row, and column rotations respectively.
-    pub axes: [usize; 3],
+    /// Channel counts for frame, row, and column rotations, optionally followed by text.
+    pub axes: [usize; N],
 }
 
 /// Three-axis rotary coordinate conventions for a joint text and image sequence.
@@ -40,7 +40,7 @@ pub struct JointAttention {
     width: i64,
 }
 
-impl JointGrid {
+impl<const N: usize> JointGrid<N> {
     /// Build one shared phase table for all dual and single stream blocks.
     pub fn attention(self, op: &mut OpBuilder<'_>, dtype: DataType) -> Result<JointAttention> {
         self.positioned_attention(op, dtype, 10000., JointPositions::StationaryText)
@@ -68,7 +68,8 @@ impl JointGrid {
                 "expected positive joint grid extents and even rotary axis widths fitting the graph budget",
             )
         };
-        if [batch, text, rows, columns, heads].contains(&0)
+        if !matches!(N, 3 | 4)
+            || [batch, text, rows, columns, heads].contains(&0)
             || axes.iter().any(|&d| d == 0 || !d.is_multiple_of(2))
         {
             return Err(bad());
@@ -114,7 +115,8 @@ impl JointGrid {
                 ],
                 _ => [0, (patch / columns) as i64, (patch % columns) as i64],
             };
-            for (axis, dim) in coords.into_iter().zip(axes) {
+            let text_index = if token < text { token as i64 } else { 0 };
+            for (axis, dim) in coords.into_iter().chain([text_index]).zip(axes) {
                 for index in (0..dim).step_by(2) {
                     let angle = (axis as f64) * base.powf(-(index as f64) / dim as f64);
                     let (s, c) = angle.sin_cos();
@@ -157,13 +159,7 @@ impl JointAttention {
                 ));
             }
             let y = linear.forward(op, x.clone())?;
-            let y = op.reshape_to(&y, &[0, 0, self.heads as i64, self.width])?;
-            let y = match (&stream.norms, index) {
-                (Some(HeadNorm::Rms(norm)), Some(i)) => norm[i].forward(op, y)?,
-                (Some(HeadNorm::Layer(norm)), Some(_)) => norm.forward(op, y)?,
-                _ => y,
-            };
-            op.transpose(&y, &[0, 2, 1, 3])
+            self.prepare(op, y, stream.norms.as_ref(), index)
         };
         Ok([
             project(&stream.query, Some(0))?,
@@ -172,6 +168,21 @@ impl JointAttention {
         ])
     }
 
+    fn prepare(
+        &self,
+        op: &mut OpBuilder<'_>,
+        y: Value,
+        norms: Option<&HeadNorm>,
+        index: Option<usize>,
+    ) -> Result<Value> {
+        let y = op.reshape_to(&y, &[0, 0, self.heads as i64, self.width])?;
+        let y = match (norms, index) {
+            (Some(HeadNorm::Rms(norm)), Some(i)) => norm[i].forward(op, y)?,
+            (Some(HeadNorm::Layer(norm)), Some(_)) => norm.forward(op, y)?,
+            _ => y,
+        };
+        op.transpose(&y, &[0, 2, 1, 3])
+    }
     fn rotate(&self, op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
         let Some([cos, sin]) = &self.phases else {
             return Ok(x.clone());
@@ -207,7 +218,9 @@ impl JointAttention {
                 )?;
             }
         }
-        let [q, k, v] = parts;
+        self.attend_projected(op, parts)
+    }
+    fn attend_projected(&self, op: &mut OpBuilder<'_>, [q, k, v]: [Value; 3]) -> Result<Value> {
         let q = self.rotate(op, &q)?;
         let k = self.rotate(op, &k)?;
         Self::attend(op, &q, &k, &v, None, self.heads as i64 * self.width)
@@ -250,31 +263,36 @@ use nxrt_ir::Graph;
 pub enum FlowActivation {
     GeluTanh,
     SwiGlu,
+    SwiGluGateFirst,
 }
 impl FlowActivation {
     pub(super) fn apply(&self, op: &mut OpBuilder<'_>, x: Value, width: usize) -> Result<Value> {
         match self {
             Self::GeluTanh => Activation::GeluTanh.forward(op, x),
-            Self::SwiGlu => {
+            Self::SwiGlu | Self::SwiGluGateFirst => {
                 let [up, gate]: [Value; 2] = split_last(op, &x, &[width, width])?
                     .try_into()
                     .map_err(|_| invalid("expected value and gate"))?;
-                Activation::Silu.gated(op, gate, up)
+                if matches!(self, Self::SwiGluGateFirst) {
+                    Activation::Silu.gated(op, up, gate)
+                } else {
+                    Activation::Silu.gated(op, gate, up)
+                }
             }
         }
     }
 }
 
-pub struct DualStream {
-    pub modulation: Linear,
+pub struct DualStream<M = Linear> {
+    pub modulation: M,
     pub attention: AttentionStream,
     pub output: Linear,
     pub up: Linear,
     pub down: Linear,
 }
-pub struct DualBlock {
-    pub text: DualStream,
-    pub image: DualStream,
+pub struct DualBlock<M = Linear> {
+    pub text: DualStream<M>,
+    pub image: DualStream<M>,
 }
 pub struct SingleBlock {
     pub modulation: Linear,
@@ -329,7 +347,7 @@ fn slice_axis(op: &mut OpBuilder<'_>, x: &Value, start: i64, end: i64, axis: i64
     )
 }
 
-impl DualStream {
+impl<M> DualStream<M> {
     fn finish(
         &self,
         op: &mut OpBuilder<'_>,
@@ -351,6 +369,60 @@ impl DualStream {
         let y = self.down.forward(op, y)?;
         residual(op, &x, &ff_gate, y)
     }
+}
+
+impl<M> DualBlock<M> {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        attention: &JointAttention,
+        [text, image]: [Value; 2],
+        [t, i]: [[Value; 6]; 2],
+        split: i64,
+        activation: &FlowActivation,
+    ) -> Result<[Value; 2]> {
+        let a = affine(op, &text, &t[0], &t[1], 1e-6)?;
+        let z = affine(op, &image, &i[0], &i[1], 1e-6)?;
+        let joined = attention.forward(
+            op,
+            &self.image.attention,
+            &z,
+            Some((&self.text.attention, &a)),
+        )?;
+        let left = slice(op, &joined, 0, split)?;
+        let right = slice(op, &joined, split, i64::MAX)?;
+        let text = self.text.finish(op, text, left, t, activation, None)?;
+        let image = self.image.finish(op, image, right, i, activation, None)?;
+        Ok([text, image])
+    }
+}
+
+fn time_condition(
+    g: &mut GraphBuilder,
+    b: usize,
+    embedding: &TimeEmbedding,
+    guidance: Option<&TimeEmbedding>,
+    normalized: bool,
+) -> Result<Value> {
+    let time = g.input("timestep", F, vec![b.into()])?;
+    let guidance = guidance
+        .map(|layer| g.input("guidance", F, vec![b.into()]).map(|x| (layer, x)))
+        .transpose()?;
+    let op = &mut g.ops();
+    let mut embed = |layer: &TimeEmbedding, x: Value| {
+        let scaled = if normalized {
+            op.onnx("Mul", &[(&x).into(), Input::F32(1000.)], &[])?
+        } else {
+            x
+        };
+        layer.forward(op, scaled)
+    };
+    let mut cond = embed(embedding, time)?;
+    if let Some((layer, v)) = guidance {
+        let extra = embed(layer, v)?;
+        cond = op.add(&cond, &extra)?;
+    }
+    Ok(cond)
 }
 
 impl FlowTransformer {
@@ -422,12 +494,13 @@ impl FlowTransformer {
                 )
             }
         };
-        let time = g.input("timestep", F, vec![b.into()])?;
-        let guidance = self
-            .guidance
-            .as_ref()
-            .map(|layer| g.input("guidance", F, vec![b.into()]).map(|x| (layer, x)))
-            .transpose()?;
+        let mut cond = time_condition(
+            &mut g,
+            b,
+            &self.time,
+            self.guidance.as_ref(),
+            !matches!(self.conditioning, FlowConditioning::RawTime { .. }),
+        )?;
         let op = &mut g.ops();
         let mut image = self.image.forward(op, image)?;
         let text = match &self.conditioning {
@@ -437,19 +510,6 @@ impl FlowTransformer {
             _ => text,
         };
         let mut text = self.text.forward(op, text)?;
-        let mut embed = |layer: &TimeEmbedding, x: Value| {
-            let scaled = if !matches!(self.conditioning, FlowConditioning::RawTime { .. }) {
-                op.onnx("Mul", &[(&x).into(), Input::F32(1000.)], &[])?
-            } else {
-                x
-            };
-            layer.forward(op, scaled)
-        };
-        let mut cond = embed(&self.time, time)?;
-        if let Some((layer, v)) = guidance {
-            let extra = embed(layer, v)?;
-            cond = op.add(&cond, &extra)?;
-        }
         if let Some((layers, pooled)) = pooled {
             let pooled = layers[0].forward(op, pooled)?;
             let pooled = Activation::Silu.forward(op, pooled)?;
@@ -484,22 +544,14 @@ impl FlowTransformer {
             text = inject(op, text, index)?;
             let t = modulate::<6>(op, &block.text.modulation, &cond, width)?;
             let i = modulate::<6>(op, &block.image.modulation, &cond, width)?;
-            let a = affine(op, &text, &t[0], &t[1], 1e-6)?;
-            let z = affine(op, &image, &i[0], &i[1], 1e-6)?;
-            let joined = attention.forward(
+            [text, image] = block.forward(
                 op,
-                &block.image.attention,
-                &z,
-                Some((&block.text.attention, &a)),
+                &attention,
+                [text, image],
+                [t, i],
+                split,
+                &self.activation,
             )?;
-            let left = slice(op, &joined, 0, split)?;
-            let right = slice(op, &joined, split, i64::MAX)?;
-            text = block
-                .text
-                .finish(op, text, left, t, &self.activation, None)?;
-            image = block
-                .image
-                .finish(op, image, right, i, &self.activation, None)?;
         }
         let image = if self.single.is_empty() {
             image
@@ -627,3 +679,5 @@ pub mod prefix;
 pub mod multimodal;
 
 pub mod registers;
+
+pub mod shared;
