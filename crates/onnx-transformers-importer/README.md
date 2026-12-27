@@ -1549,6 +1549,17 @@ released tokenizer. Relative L2 error was `5.23e-7` for mel features and
 `1.80e-7` for valid-frame logits. This is a single-clip comparison, not
 corpus-level transcription validation.
 
+Run the local CPU example with an original Parakeet CTC checkpoint directory
+and a short audio file:
+
+```text
+cargo run -p onnx-transformers-importer --example parakeet_ctc -- CHECKPOINT_DIRECTORY AUDIO_FILE
+```
+
+The example uses the checkpoint tokenizer and greedy CTC collapse. It needs
+neither ONNX Runtime nor a separate feature-generation step, and does not
+support RNN-T or TDT checkpoints.
+
 The released `nvidia/parakeet-tdt-0.6b-v3` checkpoint at revision
 `541d1f99c6b0c3cd0b11a95167540bb8edefd82b` uses the nested processor file.
 On the same speech clip, the Native CPU encoder and lowered predictor
