@@ -106,3 +106,12 @@ patch grid. Rows and columns count 2×2 latent patches. Supply FP32 packed
 `pooled_projections`. For checkpoints declaring `guidance_embeds`, provide
 one `guidance` value per batch row. This reference graph uses FP32 arithmetic
 with the original weight storage. Its `noise_pred` is the flow velocity.
+
+For a FLUX token workflow, set `t5_tokens` to an explicit nonzero sequence
+length up to 512. Supply padded CLIP and T5 rows as `input_ids` and
+`input_ids_2` respectively. The two context lengths are independent. Set
+`guidance_scale` only for checkpoints declaring a guidance embedding.
+Use the original batch for both text inputs and even latent height and width
+for the NCHW noise. The workflow packs once before FlowMatch Euler sampling
+and unpacks once before scaling and shifting the decoder input. For SD and
+SDXL, leave `t5_tokens` unset.

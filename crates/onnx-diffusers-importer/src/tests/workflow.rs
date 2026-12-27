@@ -220,6 +220,7 @@ fn native_token_pipeline() -> Result<()> {
             path,
             Arc::new(Admission),
             TokenPipelineOptions {
+                t5_tokens: None,
                 config_limits: Limits::default(),
                 weight_limits: WeightLimits::default(),
                 graph_limits: nxrt_mobius::builder::Limits {
@@ -234,52 +235,7 @@ fn native_token_pipeline() -> Result<()> {
                 guidance_scale: guided.then_some(2.),
             },
         )?;
-        let variant = path.join("portable");
-        fs::create_dir(&variant)?;
-        let mut locations = BTreeMap::new();
-        for (name, file) in [
-            ("clip", "text_encoder/model.safetensors"),
-            ("unet", "unet/diffusion_pytorch_model.safetensors"),
-            ("vae", "vae/diffusion_pytorch_model.safetensors"),
-        ]
-        .into_iter()
-        .chain(xl.then_some(("clip2", "text_encoder_2/model.safetensors")))
-        {
-            let source = path.join(file).canonicalize()?;
-            let target = format!("{name}.safetensors");
-            fs::hard_link(&source, variant.join(&target))?;
-            locations.insert(source, target);
-        }
-        for (name, component) in model.components() {
-            let graph = Model::new(component.component().graph()).with_weights(component.weights());
-            fs::write(
-                variant.join(format!("{name}.onnx")),
-                encode_model_with_external_data(&graph, &locations)?,
-            )?;
-        }
-        fs::write(
-            variant.join("assembly.json"),
-            serde_json::to_vec(model.metadata().unwrap())?,
-        )?;
-        write(
-            &variant,
-            "tokenizer.json",
-            json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}}),
-        );
-        write(
-            path,
-            "manifest.json",
-            json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":"clip.onnx","inference_metadata":"assembly.json"}}}}}}}),
-        );
-        let mut engine = Engine::from_dir(
-            path,
-            EngineConfig {
-                decode_backend: EngineDecodeBackend::Native,
-                native_device: Some(NativeDecodeDevice::Cpu),
-                package_variant: Some("portable".into()),
-                ..Default::default()
-            },
-        )?;
+        let mut engine = package(path, model)?;
         let request = PipelineGenerateRequest::new(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(Vec::new()),
             options: Default::default(),
@@ -324,6 +280,7 @@ fn over_budget_requests_fail_before_mapping() {
         root.path(),
         Arc::new(Admission),
         TokenPipelineOptions {
+            t5_tokens: None,
             config_limits: Limits::default(),
             weight_limits: WeightLimits::default(),
             graph_limits: nxrt_mobius::builder::Limits {
@@ -341,4 +298,185 @@ fn over_budget_requests_fail_before_mapping() {
     .err()
     .unwrap();
     assert!(err.to_string().contains("60 output pixels"), "{err:#}");
+}
+
+fn package(
+    path: &Path,
+    model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
+) -> Result<Engine> {
+    let flow = model.components().any(|(name, _)| name == "transformer");
+    let xl = model.components().any(|(name, _)| name == "clip2");
+    let variant = path.join("portable");
+    fs::create_dir(&variant)?;
+    let mut locations = BTreeMap::new();
+    for (name, file) in [
+        ("clip", "text_encoder/model.safetensors"),
+        if flow {
+            (
+                "transformer",
+                "transformer/diffusion_pytorch_model.safetensors",
+            )
+        } else {
+            ("unet", "unet/diffusion_pytorch_model.safetensors")
+        },
+        ("vae", "vae/diffusion_pytorch_model.safetensors"),
+    ]
+    .into_iter()
+    .chain((xl || flow).then_some((
+        if flow { "t5" } else { "clip2" },
+        "text_encoder_2/model.safetensors",
+    ))) {
+        let source = path.join(file).canonicalize()?;
+        let target = format!("{name}.safetensors");
+        fs::hard_link(&source, variant.join(&target))?;
+        locations.insert(source, target);
+    }
+    for (name, component) in model.components() {
+        let graph = Model::new(component.component().graph()).with_weights(component.weights());
+        fs::write(
+            variant.join(format!("{name}.onnx")),
+            encode_model_with_external_data(&graph, &locations)?,
+        )?;
+    }
+    fs::write(
+        variant.join("assembly.json"),
+        serde_json::to_vec(model.metadata().unwrap())?,
+    )?;
+    write(
+        &variant,
+        "tokenizer.json",
+        json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}}),
+    );
+    write(
+        path,
+        "manifest.json",
+        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":"clip.onnx","inference_metadata":"assembly.json"}}}}}}}),
+    );
+    Engine::from_dir(
+        path,
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            package_variant: Some("portable".into()),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
+    let root = flow::checkpoint(true);
+    let path = root.path();
+    let decoder = vae::decoder_fixture(Pipeline::FluxPipeline, 4);
+    let text = snapshot(false);
+    for (folder, src, file) in [
+        ("vae", decoder.path(), "diffusion_pytorch_model.safetensors"),
+        ("text_encoder", text.path(), "model.safetensors"),
+    ] {
+        for name in ["config.json", file] {
+            let relative = Path::new(folder).join(name);
+            fs::rename(src.join(&relative), path.join(&relative))?;
+        }
+    }
+    write(
+        path,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,"shift":1.0,"use_dynamic_shifting":false}),
+    );
+    write(
+        path,
+        "text_encoder_2/config.json",
+        json!({"architectures":["T5EncoderModel"],"model_type":"t5","d_model":32,"d_ff":48,"num_layers":1,"num_heads":4,"d_kv":8,"relative_attention_num_buckets":8,"layer_norm_epsilon":1e-6,"dtype":"float32","vocab_size":16}),
+    );
+    component_weights(
+        &path.join("text_encoder_2/model.safetensors"),
+        "F32",
+        data,
+        |pair| {
+            pair("shared", &[16, 32], false);
+            pair(
+                "encoder.block.0.layer.0.SelfAttention.relative_attention_bias",
+                &[8, 4],
+                false,
+            );
+            for name in ["q", "k", "v", "o"] {
+                pair(
+                    &format!("encoder.block.0.layer.0.SelfAttention.{name}"),
+                    &[32, 32],
+                    false,
+                );
+            }
+            for name in [
+                "encoder.block.0.layer.0.layer_norm",
+                "encoder.block.0.layer.1.layer_norm",
+                "encoder.final_layer_norm",
+            ] {
+                pair(name, &[32], false);
+            }
+            pair(
+                "encoder.block.0.layer.1.DenseReluDense.wi",
+                &[48, 32],
+                false,
+            );
+            pair(
+                "encoder.block.0.layer.1.DenseReluDense.wo",
+                &[32, 48],
+                false,
+            );
+        },
+    );
+    let model = import_token_pipeline(
+        path,
+        Arc::new(Admission),
+        TokenPipelineOptions {
+            config_limits: Limits::default(),
+            weight_limits: WeightLimits::default(),
+            graph_limits: nxrt_mobius::builder::Limits {
+                max_nodes: 2048,
+                max_inline_bytes: 65536,
+            },
+            max_output_pixels: 32,
+            batch: 1,
+            latent_height: 2,
+            latent_width: 4,
+            steps: 2,
+            guidance_scale: Some(3.5),
+            t5_tokens: std::num::NonZeroUsize::new(4),
+        },
+    )?;
+    let mut engine = package(path, model)?;
+    let expected: [f32; 96] = [
+        0.3878819, 0.4105275, 0.3994103, 0.4025663, 0.4046324, 0.4054267, 0.3888898, 0.3903219,
+        0.3698282, 0.3845214, 0.3889931, 0.3907103, 0.3807544, 0.3643329, 0.355327, 0.3245616,
+        0.2835999, 0.2663035, 0.3088635, 0.3317705, 0.3248267, 0.3175523, 0.3634885, 0.4042024,
+        0.3702661, 0.4139265, 0.4104465, 0.3959767, 0.4058473, 0.4172641, 0.4078598, 0.3753893,
+        0.3999073, 0.3918667, 0.3935023, 0.3942237, 0.3789355, 0.3595661, 0.3542612, 0.3562963,
+        0.2521858, 0.3166139, 0.3298314, 0.3238994, 0.3343133, 0.3690377, 0.4130539, 0.4411105,
+        0.437849, 0.4312598, 0.3697407, 0.3553972, 0.360528, 0.3606708, 0.3341542, 0.3309082,
+        0.3959609, 0.3561458, 0.3723729, 0.3787416, 0.3737831, 0.3753543, 0.3726355, 0.3573958,
+        0.3549862, 0.3752812, 0.3434728, 0.3279375, 0.3435471, 0.3639841, 0.3967913, 0.3531718,
+        0.4568039, 0.4531923, 0.4236006, 0.422683, 0.4246241, 0.4148884, 0.3948246, 0.3687102,
+        0.4050991, 0.3986859, 0.4142228, 0.4220225, 0.412488, 0.4004297, 0.3770786, 0.3494349,
+        0.3900799, 0.4032789, 0.4034608, 0.4093326, 0.4073046, 0.407195, 0.4136515, 0.4277472,
+    ];
+    for invocation in 1..=2 {
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(Vec::new()),
+            options: Default::default(),
+        })
+        .with_input("input_ids", Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?)
+        .with_input(
+            "input_ids_2",
+            Tensor::from_slice_i64(&[1, 8, 2, 0], &[1, 4])?,
+        )
+        .with_input("noise", Tensor::from_slice_f32(&data(32), &[1, 4, 2, 4])?);
+        let outputs = engine.run_pipeline_outputs(request)?;
+        let image = outputs.aggregate("image").unwrap();
+        assert_eq!(image.shape(), [1, 3, 4, 8]);
+        assert_eq!(engine.native_component_run_count(), Some(13 * invocation));
+        for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
+            assert!((a - b).abs() < 2e-5, "flow pixel {j}: {a} vs {b}");
+        }
+    }
+    Ok(())
 }
