@@ -9,9 +9,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 mod recipe;
+mod schedule;
 mod weights;
 pub use recipe::{Pipeline, Role};
+pub use schedule::Schedule;
 pub use weights::WeightLimits;
+
 
 /// Bounds each JSON document. The recipe limits the number of documents.
 #[derive(Debug, Clone, Copy)]
