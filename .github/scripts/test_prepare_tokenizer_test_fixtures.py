@@ -42,6 +42,21 @@ class FixturePreparationTests(unittest.TestCase):
         fixtures.prepare([self.entry], self.cache, self.output, self.opener)
         self.assertEqual((self.output / "small.txt").read_bytes(), self.payload)
 
+    def test_interrupted_copy_keeps_verified_cache_for_offline_retry(self):
+        def interrupt(source, target, length):
+            target.write(source.read(1))
+            raise OSError("interrupted")
+
+        with mock.patch.object(fixtures.shutil, "copyfileobj", interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                fixtures.prepare([self.entry], self.cache, self.output, self.opener)
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual((self.cache / "small.txt").read_bytes(), self.payload)
+
+        self.opener.open.side_effect = AssertionError("retry must use verified cache")
+        fixtures.prepare([self.entry], self.cache, self.output, self.opener)
+        self.assertEqual((self.output / "small.txt").read_bytes(), self.payload)
+
     def test_llama_vocabulary_uses_pinned_public_source(self):
         self.entry["name"] = "ggml-vocab-qwen35.gguf"
         fixtures.prepare([self.entry], self.cache, self.output, self.opener)

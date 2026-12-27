@@ -228,6 +228,20 @@ class PublishOrderTests(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertEqual(edges, 0)
 
+    def test_release_order_resolves_transformers_engine_dev_dependency(self):
+        engine = "nxrt-engine"
+        importer = "onnx-transformers-importer"
+        order = [name for name in check_publish_order.published_order()
+                 if name in {engine, importer}]
+        graph = metadata([
+            package(engine, f"/repo/{engine}/Cargo.toml"),
+            package(importer, f"/repo/{importer}/Cargo.toml", dependencies=[(engine, "dev")]),
+        ])
+        self.assertEqual(
+            check_publish_order.validate_publish_order(order, graph, frozenset()),
+            ([], 1),
+        )
+
     def test_versioned_dev_dependency_must_be_published_first(self):
         packages = [
             package(
