@@ -83,10 +83,15 @@ impl Bindings<'_, Config> {
         };
         let h = g.symbol("height")?;
         let w = g.symbol("width")?;
-        let seq = g.symbol("sequence")?;
+
         let x = g.input("sample", dtype, vec![b, c.channels.into(), h, w])?;
         let t = g.input("timestep", DataType::Float32, vec![b])?;
-        let text = g.input("encoder_hidden_states", dtype, vec![b, seq, c.cross.into()])?;
+        let text = if let Some(cross) = c.cross {
+            let seq = g.symbol("sequence")?;
+            Some(g.input("encoder_hidden_states", dtype, vec![b, seq, cross.into()])?)
+        } else {
+            None
+        };
         let extra = if let Some((dim, pooled)) = c.extra {
             let p = g.input("text_embeds", dtype, vec![b, pooled.into()])?;
             let ids = g.input("time_ids", DataType::Float32, vec![b, 6.into()])?;
@@ -115,8 +120,25 @@ impl Bindings<'_, Config> {
             tensors: &self.tensors,
             dtype,
         };
-        let out = model.forward(&mut g.ops(), &ctx, &x, t, &text, extra.as_ref())?;
+        let out = model.forward(&mut g.ops(), &ctx, &x, t, text.as_ref(), extra.as_ref())?;
         g.output("noise_pred", &out)?;
         Ok(g.finish()?)
     }
+}
+
+pub(super) fn pixel(
+    component: &Component,
+    limits: WeightLimits,
+    budget: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<UnetGraph> {
+    let config = Config::pixel(&component.config).context("unet/config.json")?;
+    let size = component.dimension("sample_size")?;
+    ensure!(
+        size.is_multiple_of(1 << (config.widths.len() - 1)),
+        "sample_size {size} must divide evenly across UNet downsampling levels"
+    );
+    let inspected = component.inspect_weights(Role::Denoiser, None, limits)?;
+    let bindings = Bindings::new(&config, &inspected)?;
+    bindings.finish(bindings.graph(budget)?, inspected, admission)
 }

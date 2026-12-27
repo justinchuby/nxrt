@@ -379,7 +379,7 @@ fn package_with_trace(
     model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
     estimate: Option<&str>,
 ) -> Result<Engine> {
-    let audio = !model.components().any(|(n, _)| n == "clip");
+    let standalone_unet = !model.components().any(|(n, _)| n == "clip");
     let flow = model.components().any(|(name, _)| name == "transformer");
     let xl = model.components().any(|(name, _)| name == "clip2");
     let variant = path.join("portable");
@@ -408,7 +408,7 @@ fn package_with_trace(
         if flow { "t5" } else { "clip2" },
         "text_encoder_2/model.safetensors",
     ))) {
-        if audio && name != "unet" {
+        if standalone_unet && name != "unet" {
             continue;
         }
         let source = path.join(file).canonicalize()?;
@@ -460,7 +460,7 @@ fn package_with_trace(
     write(
         path,
         "manifest.json",
-        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":if audio {"unet.onnx"} else {"clip.onnx"},"inference_metadata":"assembly.json"}}}}}}}),
+        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":if standalone_unet {"unet.onnx"} else {"clip.onnx"},"inference_metadata":"assembly.json"}}}}}}}),
     );
     open_engine(path)
 }
@@ -1087,5 +1087,58 @@ fn anchored_walk_only_uses_first_frame_as_reference() -> Result<()> {
             .zip(&bb[180..])
             .any(|(x, y)| (x - y).abs() > 1e-6)
     );
+    Ok(())
+}
+
+// Diffusers 0.35.2 UNet2DModel + DDIMScheduler with eta zero.
+// Parameters and initial noise use the same independent unet::data sequence.
+#[test]
+fn native_pixel_ddim_matches_three_steps() -> Result<()> {
+    let root = unet::pixel_checkpoint();
+    let build = |max_pixels| {
+        import_ddim(
+            root.path(),
+            Arc::new(Admission),
+            PixelOptions {
+                batch: 1,
+                steps: 3,
+                max_pixels,
+                config_limits: Limits::default(),
+                weight_limits: WeightLimits::default(),
+                graph_limits: dance::limits(),
+            },
+        )
+    };
+    assert!(build(15).err().unwrap().to_string().contains("16 pixels"));
+    let mut engine = package(root.path(), build(16)?)?;
+    let req = PipelineGenerateRequest::new(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(vec![]),
+        options: Default::default(),
+    })
+    .with_input(
+        "noise",
+        Tensor::from_slice_f32(&unet::data(48), &[1, 3, 4, 4])?,
+    );
+    let pixels = engine
+        .run_pipeline_outputs(req)?
+        .aggregate("image")
+        .unwrap()
+        .to_vec_f32()?;
+    let expected: [f32; 48] = [
+        0.4241205, 0.4326029, 0.4552293, 0.4709548, 0.4481823, 0.434053, 0.4513472, 0.4941622,
+        0.5108666, 0.4877875, 0.5032236, 0.5500063, 0.5882061, 0.5690123, 0.585703, 0.6361669,
+        0.6877962, 0.6765006, 0.6992031, 0.3626865, 0.3905492, 0.3918034, 0.4046992, 0.4691792,
+        0.4605827, 0.4576351, 0.4701819, 0.5418413, 0.5588345, 0.5728776, 0.5907669, 0.6524848,
+        0.5926533, 0.6169192, 0.639303, 0.6874529, 0.693655, 0.728619, 0.3672829, 0.4039911,
+        0.4039049, 0.4379884, 0.4487959, 0.489456, 0.5170358, 0.5760858, 0.5997909, 0.6239861,
+    ];
+    assert_eq!(pixels.len(), expected.len());
+    for (i, (x, y)) in pixels.into_iter().zip(expected).enumerate() {
+        assert!((x - y).abs() < 2e-5, "pixel {i}: {x} vs {y}");
+    }
+    let mut cfg: Value = read_json(&root.path().join("unet/config.json"), Limits::default())?;
+    cfg["attention_head_dim"] = json!(3);
+    write(root.path(), "unet/config.json", cfg);
+    assert!(format!("{:#}", build(16).err().unwrap()).contains("head"));
     Ok(())
 }

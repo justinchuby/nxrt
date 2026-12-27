@@ -151,3 +151,41 @@ mod checker;
 
 mod dance;
 pub use dance::{DanceDiffusion, inspect_dance_diffusion};
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnetIndex {
+    _class_name: String,
+    _diffusers_version: Option<String>,
+    scheduler: Declaration,
+    unet: Declaration,
+}
+
+fn read_unet_pair(
+    root: &Path,
+    limits: Limits,
+    pipeline: &str,
+    model: &str,
+    solver: &str,
+) -> Result<(Component, Component)> {
+    let index: UnetIndex = read_json(&root.join("model_index.json"), limits)?;
+    let declares = |d: &Declaration, name: &str| {
+        d.0.as_deref() == Some("diffusers") && d.1.as_deref() == Some(name)
+    };
+    ensure!(
+        index._class_name == pipeline
+            && declares(&index.scheduler, solver)
+            && declares(&index.unet, model),
+        "model_index.json must declare {pipeline}, {model} and {solver}"
+    );
+    Ok((
+        Component::read(root.join("unet"), Role::Denoiser, model.into(), limits)?,
+        Component::read(
+            root.join("scheduler"),
+            Role::Scheduler,
+            solver.into(),
+            limits,
+        )?,
+    ))
+}
+
+pub use workflow::pixel::{PixelOptions, import_ddim};

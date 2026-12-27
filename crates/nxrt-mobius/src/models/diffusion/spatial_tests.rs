@@ -465,12 +465,12 @@ fn unet_resizes_to_odd_skip_extents_and_consumes_each_skip_once() {
     model.up[0].layers.pop();
     assert!(
         model
-            .forward(&mut graph.ops(), &ctx, &x, t.clone(), &text, None)
+            .forward(&mut graph.ops(), &ctx, &x, t.clone(), Some(&text), None)
             .is_err()
     );
     model.up[0].layers.push(layer(true));
     let out = model
-        .forward(&mut graph.ops(), &ctx, &x, t, &text, None)
+        .forward(&mut graph.ops(), &ctx, &x, t, Some(&text), None)
         .unwrap();
     graph.output("prediction", &out).unwrap();
     let (_dir, mut session) = session(graph, &tensors, values);

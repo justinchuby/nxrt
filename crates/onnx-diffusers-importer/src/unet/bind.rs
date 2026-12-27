@@ -29,7 +29,10 @@ impl Bindings<'_, Config> {
             heads: heads.try_into()?,
             norms: [norm(1)?, norm(2)?, norm(3)?],
             spatial: attention(1, c)?,
-            context: attention(2, self.config.cross)?,
+            context: attention(
+                2,
+                self.config.cross.context("missing cross attention width")?,
+            )?,
             value_gate: ProjectionPair::concatenated(
                 self.linear(&format!("{n}.ff.net.0.proj"), c, c * 8, true)?,
                 [c * 4; 2],
@@ -62,6 +65,17 @@ impl Bindings<'_, Config> {
         })
     }
 
+    fn attention(&self, n: &str, j: usize) -> Result<UnetAttention> {
+        if self.config.cross.is_some() {
+            return Ok(UnetAttention::Context(Box::new(self.transformer(n, j)?)));
+        }
+        let (norm, attention) = self.raster_attention(n, self.config.widths[j], self.config.eps)?;
+        Ok(UnetAttention::Raster {
+            norm,
+            attention: Box::new(attention),
+            heads: i64::try_from(self.config.heads[j])?,
+        })
+    }
     fn stages(&self, up: bool) -> Result<Vec<ResolutionStage>> {
         let cfg = self.config;
         let kind = if up { "up" } else { "down" };
@@ -95,7 +109,7 @@ impl Bindings<'_, Config> {
                             out,
                         )?,
                         attention: attend
-                            .then(|| self.transformer(&format!("{name}.attentions.{k}"), j))
+                            .then(|| self.attention(&format!("{name}.attentions.{k}"), j))
                             .transpose()?,
                     });
                     width = out;
@@ -134,7 +148,10 @@ impl Bindings<'_, Config> {
             middle: vec![
                 ConditionedLayer {
                     residual: self.residual("mid_block.resnets.0", last, last)?,
-                    attention: Some(self.transformer("mid_block.attentions.0", j)?),
+                    attention: c
+                        .mid_attention
+                        .then(|| self.attention("mid_block.attentions.0", j))
+                        .transpose()?,
                 },
                 ConditionedLayer {
                     residual: self.residual("mid_block.resnets.1", last, last)?,

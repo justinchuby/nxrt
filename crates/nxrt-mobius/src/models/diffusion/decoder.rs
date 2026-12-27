@@ -87,21 +87,7 @@ fn bottleneck(
 ) -> Result<(Value, usize)> {
     let (mut x, c) = middle[0].forward(op, ctx, &x, c, None)?;
     if let Some((norm, attention)) = attention {
-        for p in [
-            &attention.query,
-            &attention.key,
-            &attention.value,
-            &attention.output,
-        ] {
-            if p.input_width() != c || p.output_width() != c {
-                return Err(invalid("VAE attention must preserve channel width"));
-            }
-        }
-        let normalized = norm.forward(op, ctx, &x, c)?;
-        let (rows, shape) = raster_rows(op, &normalized, c)?;
-        let attended = attention.forward(op, [&rows; 3], 1, None)?;
-        let update = restore_raster(op, &attended, &shape)?;
-        x = op.add(&x, &update)?;
+        x = raster_attention(op, ctx, &x, c, norm, attention, 1)?;
     }
     middle[1].forward(op, ctx, &x, c, None)
 }
@@ -180,4 +166,33 @@ impl LatentEncoder {
             &[],
         )
     }
+}
+
+pub(super) fn raster_attention(
+    op: &mut OpBuilder<'_>,
+    ctx: &SpatialContext<'_>,
+    x: &Value,
+    c: usize,
+    norm: &GroupNorm,
+    attention: &PromptAttention,
+    heads: i64,
+) -> Result<Value> {
+    if heads <= 0 || !c.is_multiple_of(heads as usize) {
+        return Err(invalid("raster attention heads must divide channels"));
+    }
+    for p in [
+        &attention.query,
+        &attention.key,
+        &attention.value,
+        &attention.output,
+    ] {
+        if p.input_width() != c || p.output_width() != c {
+            return Err(invalid("raster attention must preserve channel width"));
+        }
+    }
+    let normalized = norm.forward(op, ctx, x, c)?;
+    let (rows, shape) = raster_rows(op, &normalized, c)?;
+    let attended = attention.forward(op, [&rows; 3], heads, None)?;
+    let update = restore_raster(op, &attended, &shape)?;
+    op.add(x, &update)
 }

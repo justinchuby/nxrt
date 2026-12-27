@@ -8,9 +8,18 @@ use crate::{
 };
 use nxrt_ir::Attribute;
 
+pub enum UnetAttention {
+    Context(Box<SpatialTransformer>),
+    Raster {
+        norm: GroupNorm,
+        attention: Box<crate::models::spatial_prompt_encoder::PromptAttention>,
+        heads: i64,
+    },
+}
+
 pub struct ConditionedLayer {
     pub residual: ResidualBlock,
-    pub attention: Option<SpatialTransformer>,
+    pub attention: Option<UnetAttention>,
 }
 
 pub struct ResolutionStage {
@@ -34,7 +43,7 @@ type Map = (Value, usize);
 struct Condition<'a> {
     ctx: &'a SpatialContext<'a>,
     time: Value,
-    text: &'a Value,
+    text: Option<&'a Value>,
 }
 
 impl Condition<'_> {
@@ -43,7 +52,24 @@ impl Condition<'_> {
             .residual
             .forward(op, self.ctx, &x, c, Some(&self.time))?;
         if let Some(attn) = &layer.attention {
-            y = attn.forward(op, self.ctx, &y, width, self.text)?;
+            y = match attn {
+                UnetAttention::Context(layer) => layer.forward(
+                    op,
+                    self.ctx,
+                    &y,
+                    width,
+                    self.text.ok_or_else(|| {
+                        invalid("UNet cross attention requires text conditioning")
+                    })?,
+                )?,
+                UnetAttention::Raster {
+                    norm,
+                    attention,
+                    heads,
+                } => super::decoder::raster_attention(
+                    op, self.ctx, &y, width, norm, attention, *heads,
+                )?,
+            };
         }
         Ok((y, width))
     }
@@ -81,7 +107,7 @@ impl ConditionalUnet {
         ctx: &SpatialContext<'_>,
         sample: &Value,
         timestep: Value,
-        text: &Value,
+        text: Option<&Value>,
         extra: Option<&Value>,
     ) -> Result<Value> {
         self.validate()?;

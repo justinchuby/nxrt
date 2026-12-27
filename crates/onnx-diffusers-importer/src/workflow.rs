@@ -300,7 +300,7 @@ fn assemble(
         }
         _ => None,
     };
-    let evaluations = schedule.rows.len();
+
     let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);
     let denoiser = if let Some(grid) = geometry {
         Stage::learned(
@@ -347,18 +347,7 @@ fn assemble(
             && vae.graph.value(vae.graph.inputs()[0]).tensor_dtype() == Some(f),
         "this reference workflow requires FP32 graph inputs"
     );
-    let steps = contract("int64", &[])?;
-    let cell = nxrt_metadata::WorkflowStateCell {
-        contract: contract("float32", &state_shape)?,
-        class: Default::default(),
-        scope: nxrt_metadata::WorkflowStateScope::Invocation,
-        initializer: "initial".into(),
-        recurrence: nxrt_metadata::ShapeRecurrence::Invariant,
-        management: Default::default(),
-        release_boundary: None,
-        service_group: None,
-        session: None,
-    };
+    let cell = state_cell(contract("float32", &state_shape)?, "initial");
     let mut carried = vec![WorkflowCarry {
         cell: "state".into(),
         initial: Some("initial".into()),
@@ -396,35 +385,11 @@ fn assemble(
     )];
     let (conditioned, clip, prediction) =
         conditioning(root, &i, &o, admission, image, geometry, &mut stages)?;
-    let mut workflow = conditioned
-        .state("state", cell.clone())
-        .literal_input(
-            "schedule",
-            contract("float32", &[evaluations, 4])?,
-            LiteralValue::Elements(
-                schedule
-                    .rows
-                    .into_iter()
-                    .flatten()
-                    .map(|v| ScalarValue::Float(v.into()))
-                    .collect(),
-            ),
-        )
-        .literal_input(
-            "count",
-            steps.clone(),
-            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(evaluations)?)),
-        )
-        .literal_input(
-            "repeat",
-            contract("bool", &[])?,
-            LiteralValue::Scalar(ScalarValue::Bool(true)),
-        )
-        .output(
-            "image",
-            WorkflowOutputRole::Tensor,
-            contract("float32", &image)?,
-        );
+    let mut workflow = scheduled(conditioned.state("state", cell.clone()), schedule.rows)?.output(
+        "image",
+        WorkflowOutputRole::Tensor,
+        contract("float32", &image)?,
+    );
     body.push(prediction);
     let estimate = if let Some(scale) = o.guidance_scale.filter(|_| guided) {
         workflow = workflow.literal_input(
@@ -613,20 +578,7 @@ fn assemble(
         workflow = workflow.step(invoke("initialize", [("x", "noise")], [("y", "initial")]));
     }
     let (mut workflow, mut model) = register_stages(workflow, clip, stages)?;
-    workflow = workflow.step(WorkflowStep::Loop {
-        setup: vec![],
-        steps: body,
-        continue_when: "repeat".into(),
-        max_iterations: "count".into(),
-        termination: Default::default(),
-        iteration: Some(Box::new(WorkflowLoopIteration {
-            locality_group: None,
-            value: "index".into(),
-            contract: steps,
-        })),
-        carried,
-        carried_groups: vec![],
-    });
+    workflow = workflow.step(sampling_loop(body, carried)?);
     let source = if flow {
         workflow = workflow.step(invoke(
             "unpack",
@@ -936,4 +888,59 @@ fn register_stages(
         )?;
     }
     Ok((workflow, model))
+}
+
+pub(super) mod pixel;
+fn scheduled(workflow: WorkflowBuilder, rows: Vec<[f32; 4]>) -> Result<WorkflowBuilder> {
+    let evaluations = rows.len();
+    Ok(workflow
+        .literal_input(
+            "schedule",
+            contract("float32", &[evaluations, 4])?,
+            LiteralValue::Elements(
+                rows.into_iter()
+                    .flatten()
+                    .map(|v| ScalarValue::Float(v.into()))
+                    .collect(),
+            ),
+        )
+        .literal_input(
+            "count",
+            contract("int64", &[])?,
+            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(evaluations)?)),
+        )
+        .literal_input(
+            "repeat",
+            contract("bool", &[])?,
+            LiteralValue::Scalar(ScalarValue::Bool(true)),
+        ))
+}
+fn state_cell(contract: TensorContract, initial: &str) -> nxrt_metadata::WorkflowStateCell {
+    nxrt_metadata::WorkflowStateCell {
+        contract,
+        class: Default::default(),
+        scope: nxrt_metadata::WorkflowStateScope::Invocation,
+        initializer: initial.into(),
+        recurrence: nxrt_metadata::ShapeRecurrence::Invariant,
+        management: Default::default(),
+        release_boundary: None,
+        service_group: None,
+        session: None,
+    }
+}
+fn sampling_loop(body: Vec<WorkflowStep>, carried: Vec<WorkflowCarry>) -> Result<WorkflowStep> {
+    Ok(WorkflowStep::Loop {
+        setup: vec![],
+        steps: body,
+        continue_when: "repeat".into(),
+        max_iterations: "count".into(),
+        termination: Default::default(),
+        iteration: Some(Box::new(WorkflowLoopIteration {
+            locality_group: None,
+            value: "index".into(),
+            contract: contract("int64", &[])?,
+        })),
+        carried,
+        carried_groups: vec![],
+    })
 }

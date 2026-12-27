@@ -8,6 +8,7 @@ use nxrt_mobius::{
     models::{
         diffusion::{GroupNorm, ResidualBlock},
         spatial_conv::SpatialProjection,
+        spatial_prompt_encoder::PromptAttention,
     },
     nn::Linear,
 };
@@ -61,6 +62,28 @@ impl<'a, C: SourceProfile> Bindings<'a, C> {
     }
 }
 impl<C: SpatialProfile> Bindings<'_, C> {
+    pub fn raster_attention(
+        &self,
+        n: &str,
+        c: usize,
+        epsilon: f32,
+    ) -> Result<(GroupNorm, PromptAttention)> {
+        let [q, k, v, out] = if self.tensors.contains_key(&format!("{n}.query.weight")) {
+            ["query", "key", "value", "proj_attn"]
+        } else {
+            ["to_q", "to_k", "to_v", "to_out.0"]
+        };
+        let project = |key: &str| self.linear(&format!("{n}.{key}"), c, c, true);
+        Ok((
+            self.norm(&format!("{n}.group_norm"), epsilon),
+            PromptAttention {
+                query: project(q)?,
+                key: project(k)?,
+                value: project(v)?,
+                output: project(out)?,
+            },
+        ))
+    }
     pub fn conv(
         &self,
         n: &str,

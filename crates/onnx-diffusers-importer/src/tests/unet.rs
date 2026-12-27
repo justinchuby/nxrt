@@ -4,7 +4,7 @@ use super::*;
 use nxrt_mobius::builder::Limits as GraphLimits;
 use nxrt_session::{InferenceSession, Tensor};
 use std::sync::Arc;
-fn data(n: usize) -> Vec<f32> {
+pub(super) fn data(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i % 19) as f32 - 9.) / 32.).collect()
 }
 
@@ -42,32 +42,10 @@ pub(super) fn checkpoint(xl: bool, dtype: &str) -> TempDir {
             for name in ["conv_in", "conv_out", "down_blocks.0.downsamplers.0.conv"] {
                 add(name, &[4, 4, 3, 3]);
             }
-            add("conv_norm_out", &[4]);
-            add("up_blocks.0.upsamplers.0.conv", &[8, 8, 3, 3]);
-            add("time_embedding.linear_1", &[16, 4]);
-            add("time_embedding.linear_2", &[16, 16]);
+            residuals(&mut add);
             if xl {
                 add("add_embedding.linear_1", &[16, 40]);
                 add("add_embedding.linear_2", &[16, 16]);
-            }
-            for (n, i, o) in [
-                ("down_blocks.0.resnets.0", 4, 4),
-                ("down_blocks.1.resnets.0", 4, 8),
-                ("mid_block.resnets.0", 8, 8),
-                ("mid_block.resnets.1", 8, 8),
-                ("up_blocks.0.resnets.0", 16, 8),
-                ("up_blocks.0.resnets.1", 12, 8),
-                ("up_blocks.1.resnets.0", 12, 4),
-                ("up_blocks.1.resnets.1", 8, 4),
-            ] {
-                add(&format!("{n}.norm1"), &[i]);
-                add(&format!("{n}.norm2"), &[o]);
-                add(&format!("{n}.conv1"), &[o, i, 3, 3]);
-                add(&format!("{n}.conv2"), &[o, o, 3, 3]);
-                add(&format!("{n}.time_emb_proj"), &[o, 16]);
-                if i != o {
-                    add(&format!("{n}.conv_shortcut"), &[o, i, 1, 1]);
-                }
             }
             for (n, d) in [
                 ("down_blocks.0.attentions.0", 4),
@@ -272,4 +250,133 @@ fn frame_attention_uses_separate_guidance_anchors() -> Result<()> {
         assert!((x - y).abs() < 4e-6, "sample {i}: {x} vs {y}");
     }
     Ok(())
+}
+
+fn residuals(add: &mut dyn FnMut(&str, &[usize])) {
+    add("conv_norm_out", &[4]);
+    add("up_blocks.0.upsamplers.0.conv", &[8, 8, 3, 3]);
+    add("time_embedding.linear_1", &[16, 4]);
+    add("time_embedding.linear_2", &[16, 16]);
+    for (n, i, o) in [
+        ("down_blocks.0.resnets.0", 4, 4),
+        ("down_blocks.1.resnets.0", 4, 8),
+        ("mid_block.resnets.0", 8, 8),
+        ("mid_block.resnets.1", 8, 8),
+        ("up_blocks.0.resnets.0", 16, 8),
+        ("up_blocks.0.resnets.1", 12, 8),
+        ("up_blocks.1.resnets.0", 12, 4),
+        ("up_blocks.1.resnets.1", 8, 4),
+    ] {
+        add(&format!("{n}.norm1"), &[i]);
+        add(&format!("{n}.norm2"), &[o]);
+        add(&format!("{n}.conv1"), &[o, i, 3, 3]);
+        add(&format!("{n}.conv2"), &[o, o, 3, 3]);
+        add(&format!("{n}.time_emb_proj"), &[o, 16]);
+        if i != o {
+            add(&format!("{n}.conv_shortcut"), &[o, i, 1, 1]);
+        }
+    }
+}
+pub(super) fn pixel_checkpoint() -> TempDir {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    write(
+        p,
+        "model_index.json",
+        json!({"_class_name":"DDIMPipeline","unet":["diffusers","UNet2DModel"],"scheduler":["diffusers","DDIMScheduler"]}),
+    );
+    write(
+        p,
+        "unet/config.json",
+        json!({
+          "_class_name": "UNet2DModel",
+          "_diffusers_version": "0.35.2",
+          "act_fn": "silu",
+          "add_attention": true,
+          "attention_head_dim": 2,
+          "attn_norm_num_groups": null,
+          "block_out_channels": [
+            4,
+            8
+          ],
+          "center_input_sample": false,
+          "class_embed_type": null,
+          "down_block_types": [
+            "AttnDownBlock2D",
+            "DownBlock2D"
+          ],
+          "downsample_padding": 1,
+          "downsample_type": "conv",
+          "dropout": 0.0,
+          "flip_sin_to_cos": true,
+          "freq_shift": 0,
+          "in_channels": 3,
+          "layers_per_block": 1,
+          "mid_block_scale_factor": 1,
+          "mid_block_type": "UNetMidBlock2D",
+          "norm_eps": 1e-05,
+          "norm_num_groups": 1,
+          "num_class_embeds": null,
+          "num_train_timesteps": null,
+          "out_channels": 3,
+          "resnet_time_scale_shift": "default",
+          "sample_size": 4,
+          "time_embedding_dim": null,
+          "time_embedding_type": "positional",
+          "up_block_types": [
+            "UpBlock2D",
+            "AttnUpBlock2D"
+          ],
+          "upsample_type": "conv"
+        }
+        ),
+    );
+    write(
+        p,
+        "scheduler/scheduler_config.json",
+        json!({
+          "_class_name": "DDIMScheduler",
+          "_diffusers_version": "0.35.2",
+          "beta_end": 0.02,
+          "beta_schedule": "linear",
+          "beta_start": 0.0001,
+          "clip_sample": false,
+          "clip_sample_range": 1.0,
+          "dynamic_thresholding_ratio": 0.995,
+          "num_train_timesteps": 100,
+          "prediction_type": "epsilon",
+          "rescale_betas_zero_snr": false,
+          "sample_max_value": 1.0,
+          "set_alpha_to_one": true,
+          "steps_offset": 0,
+          "thresholding": false,
+          "timestep_spacing": "leading",
+          "trained_betas": null
+        }
+        ),
+    );
+    component_weights(
+        &p.join("unet/diffusion_pytorch_model.safetensors"),
+        "F32",
+        data,
+        |pair| {
+            let mut add = |n: &str, d: &[usize]| pair(n, d, true);
+            add("conv_in", &[4, 3, 3, 3]);
+            add("conv_out", &[3, 4, 3, 3]);
+            add("down_blocks.0.downsamplers.0.conv", &[4, 4, 3, 3]);
+            residuals(&mut add);
+            for (n, d) in [
+                ("down_blocks.0.attentions.0", 4),
+                ("mid_block.attentions.0", 8),
+                ("up_blocks.1.attentions.0", 4),
+                ("up_blocks.1.attentions.1", 4),
+            ] {
+                add(&format!("{n}.group_norm"), &[d]);
+                for suffix in ["to_q", "to_k", "to_v", "to_out.0"] {
+                    add(&format!("{n}.{suffix}"), &[d, d]);
+                }
+            }
+        },
+    );
+    tmp
 }

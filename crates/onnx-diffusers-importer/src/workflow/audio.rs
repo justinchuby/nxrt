@@ -104,7 +104,7 @@ impl DanceDiffusion {
             )
             .literal_input(
                 "count",
-                integer.clone(),
+                integer,
                 LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(count)?)),
             )
             .literal_input(
@@ -120,20 +120,7 @@ impl DanceDiffusion {
             ("older", "previous"),
             ("oldest", "older"),
         ] {
-            wf = wf.state(
-                name,
-                nxrt_metadata::WorkflowStateCell {
-                    contract: wave.clone(),
-                    class: Default::default(),
-                    scope: nxrt_metadata::WorkflowStateScope::Invocation,
-                    initializer: "noise".into(),
-                    recurrence: nxrt_metadata::ShapeRecurrence::Invariant,
-                    management: Default::default(),
-                    release_boundary: None,
-                    service_group: None,
-                    session: None,
-                },
-            );
+            wf = wf.state(name, state_cell(wave.clone(), "noise"));
             carried.push(WorkflowCarry {
                 cell: name.into(),
                 initial: Some("noise".into()),
@@ -184,20 +171,7 @@ impl DanceDiffusion {
             ),
         ];
         wf = wf
-            .step(WorkflowStep::Loop {
-                setup: vec![],
-                steps,
-                continue_when: "repeat".into(),
-                max_iterations: "count".into(),
-                termination: Default::default(),
-                iteration: Some(Box::new(WorkflowLoopIteration {
-                    locality_group: None,
-                    value: "index".into(),
-                    contract: integer,
-                })),
-                carried,
-                carried_groups: vec![],
-            })
+            .step(sampling_loop(steps, carried)?)
             .step(invoke("clip_audio", [("raw", "wave")], [("audio", "pcm")]))
             .emit("audio", "pcm", WorkflowEmitMode::Replace);
         let metadata = MetadataBuilder::new().workflow(wf.build()?).build()?;

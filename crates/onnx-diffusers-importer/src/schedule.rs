@@ -26,6 +26,10 @@ struct Discrete {
     prediction_type: Option<String>,
     set_alpha_to_one: Option<bool>,
     clip_sample: Option<bool>,
+    #[serde(rename = "clip_sample_range")]
+    _clip_sample_range: Option<f64>,
+    #[serde(rename = "dynamic_thresholding_ratio")]
+    _threshold_ratio: Option<f64>,
     thresholding: Option<bool>,
     rescale_betas_zero_snr: Option<bool>,
     interpolation_type: Option<String>,
@@ -91,14 +95,20 @@ impl Inventory {
     /// Deterministic DDIM, leading Euler, PNDM with skipped PRK, or FLUX flow matching.
     /// For dynamic FLUX shifting pass the packed image sequence length.
     pub fn schedule(&self, steps: usize, packed_tokens: Option<usize>) -> Result<Schedule> {
-        ensure!(
-            (1..=10000).contains(&steps),
-            "expected 1 to 10000 inference steps, got {steps}"
-        );
         let s = self
             .components
             .get(&Role::Scheduler)
             .context("missing scheduler")?;
+        s.schedule(steps, packed_tokens)
+    }
+}
+impl Component {
+    pub(super) fn schedule(&self, steps: usize, packed_tokens: Option<usize>) -> Result<Schedule> {
+        ensure!(
+            (1..=10000).contains(&steps),
+            "expected 1 to 10000 inference steps, got {steps}"
+        );
+        let s = self;
         let result = match s.class.as_str() {
             "PNDMScheduler" => {
                 let mut cfg: Discrete = serde_json::from_value(s.config.clone())

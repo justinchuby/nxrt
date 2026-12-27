@@ -264,7 +264,7 @@ pub mod policy;
 mod spatial_tests;
 
 mod unet;
-pub use unet::{ConditionalUnet, ConditionedLayer, ResolutionStage};
+pub use unet::{ConditionalUnet, ConditionedLayer, ResolutionStage, UnetAttention};
 
 mod decoder;
 pub use decoder::{DecoderStage, EncoderStage, LatentDecoder, LatentEncoder};
