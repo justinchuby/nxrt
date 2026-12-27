@@ -94,11 +94,14 @@ impl AttentionSpec {
         {
             return None;
         }
-        // Causal attention already excludes all future keys. The score
-        // shader counts the current key in its window, ONNX does not.
-        if left < -1 || right < -1 || (!causal && right >= 0) {
+        // A zero right extent and causality both end at the current
+        // key, aligned to the same live length. Positive lookahead
+        // still requires a different shader unless causality clips it.
+        if left < -1 || right < -1 || (!causal && right > 0) {
             return None;
         }
+        let causal = causal || right == 0;
+        // The score shader counts the current key in its left window.
         let window = if left < 0 {
             -1
         } else {
@@ -1108,7 +1111,18 @@ fn standard_window_uses_inclusive_shader_width() {
         vec![Some(ValueId(0)); 3],
         vec![ValueId(1)],
     );
+    for (right, causal) in [(-2, None), (-1, Some(false)), (0, Some(true)), (1, None)] {
+        n.attributes
+            .insert("right_window_size".into(), Attribute::Int(right));
+        assert!(AttentionSpec::parse(&n, 24).is_none());
+        for opset in [25, 29] {
+            assert_eq!(AttentionSpec::parse(&n, opset).map(|s| s.causal), causal);
+        }
+    }
+    // A positive right extent cannot override an explicit causal bound.
     n.attributes.insert("is_causal".into(), Attribute::Int(1));
+    assert!(AttentionSpec::parse(&n, 29).unwrap().causal);
+    n.attributes.remove("right_window_size");
     for (left, width) in [
         (-2, None),
         (-1, Some(-1)),
