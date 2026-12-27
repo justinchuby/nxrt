@@ -30,6 +30,7 @@ pub struct FrameBankRead {
     pub pointers: Tensor,
 }
 
+#[derive(Clone, Copy)]
 pub struct FrameBankEntry<'a> {
     pub slot: usize,
     pub features: &'a Tensor,
@@ -328,6 +329,7 @@ mod tests {
             .commit_batch(
                 &mut bank,
                 &prior,
+                &[],
                 &[frame(0, &a, &rows), frame(1, &b, &invalid)],
                 1,
             )
@@ -342,6 +344,7 @@ mod tests {
             .commit_batch(
                 &mut bank,
                 &prior,
+                &[],
                 &[frame(1, &b, &rows), frame(0, &a, &rows)],
                 2,
             )
@@ -363,5 +366,52 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(rows.features.try_as_host_bytes().unwrap(), expected);
         assert_eq!(rows.pointers.to_vec_f32(), [3., 2.]);
+
+        let prior = committed.version;
+        let raw_rows = Tensor::from_f32(&[1; 3], &[10.]).unwrap();
+        let features = Tensor::zeros(DataType::BFloat16, vec![1; 3]).unwrap();
+        let positions = Tensor::from_f32(&[1; 3], &[29.]).unwrap();
+        let pointer = Tensor::from_f32(&[1; 2], &[13.]).unwrap();
+        let propagated = [FrameBankEntry {
+            slot: 1,
+            features: &features,
+            positions: &positions,
+            pointer: &pointer,
+        }];
+        let conflict = initializer
+            .commit_batch(
+                &mut bank,
+                &prior,
+                &propagated,
+                &[frame(1, &a, &raw_rows)],
+                3,
+            )
+            .err()
+            .expect("propagated and initialized entries cannot replace the same slot");
+        assert!(format!("{conflict:#}").contains("duplicate frame-bank slot 1"));
+        assert_eq!(bank.pin().unwrap().version(), prior.version());
+        let failure = initializer
+            .commit_batch(&mut bank, &prior, &propagated, &[frame(0, &b, &invalid)], 3)
+            .err()
+            .expect("initialization failure must also discard propagated entries");
+        assert!(format!("{failure:#}").contains("encode the external prediction"));
+        assert_eq!(bank.pin().unwrap().version(), prior.version());
+        let mixed = initializer
+            .commit_batch(
+                &mut bank,
+                &prior,
+                &propagated,
+                &[frame(0, &b, &raw_rows)],
+                4,
+            )
+            .unwrap();
+        assert_eq!(*mixed.version.get().metadata(), 4);
+        assert_eq!(mixed.version.version().epoch(), prior.version().epoch() + 1);
+        assert_eq!(mixed.predictions.len(), 1);
+        let rows = bank
+            .read(&mixed.version, &[0, 1], &[0, 0], &[0, 1])
+            .unwrap();
+        assert_eq!(rows.positions.to_vec_f32(), [19., 29.]);
+        assert_eq!(rows.pointers.to_vec_f32(), [3., 13.]);
     }
 }

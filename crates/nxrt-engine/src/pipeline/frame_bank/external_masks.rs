@@ -68,21 +68,26 @@ impl ExternalMaskFrameInitializer {
         })
     }
 
-    /// Commit all detector-seeded entries and caller metadata together.
+    /// Commit precomputed propagation entries, detector-seeded entries, and
+    /// caller metadata in one version. Each replacement needs its own slot.
     /// A failed prediction, encoding, or write publishes no new version.
     pub fn commit_batch<M>(
         &mut self,
         bank: &mut FrameBankRuntime<M>,
         prior: &VersionPin<FrameBankSnapshot<M>>,
+        propagated: &[FrameBankEntry<'_>],
         frames: &[ExternalMaskFrame<'_>],
         metadata: M,
     ) -> Result<InitializedExternalMaskBatch<M>> {
-        let mut slots = HashSet::with_capacity(frames.len());
-        for frame in frames {
+        let mut slots = HashSet::new();
+        for slot in propagated
+            .iter()
+            .map(|entry| entry.slot)
+            .chain(frames.iter().map(|frame| frame.slot))
+        {
             ensure!(
-                slots.insert(frame.slot),
-                "duplicate external-mask frame-bank slot {}; assign each prediction its own slot",
-                frame.slot
+                slots.insert(slot),
+                "duplicate frame-bank slot {slot}; assign each propagated or initialized entry its own slot",
             );
         }
         let mut predictions = Vec::with_capacity(frames.len());
@@ -94,15 +99,20 @@ impl ExternalMaskFrameInitializer {
             predictions.push(prediction);
             fields.push(memory);
         }
-        let entries = predictions
+        let initialized =
+            predictions
+                .iter()
+                .zip(&fields)
+                .map(|(prediction, [features, positions])| FrameBankEntry {
+                    slot: prediction.slot,
+                    features,
+                    positions,
+                    pointer: &prediction.object_pointer,
+                });
+        let entries = propagated
             .iter()
-            .zip(&fields)
-            .map(|(prediction, [features, positions])| FrameBankEntry {
-                slot: prediction.slot,
-                features,
-                positions,
-                pointer: &prediction.object_pointer,
-            })
+            .copied()
+            .chain(initialized)
             .collect::<Vec<_>>();
         let version = bank.commit(prior, &entries, metadata)?;
         Ok(InitializedExternalMaskBatch {
