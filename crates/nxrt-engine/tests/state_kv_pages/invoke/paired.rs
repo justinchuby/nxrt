@@ -51,6 +51,137 @@ fn open(g: Graph, b: TensorKvBinding<'_>) -> anyhow::Result<InvocationSession> {
 }
 
 #[test]
+fn optional_ports_preserve_standard_attention_versions() -> anyhow::Result<()> {
+    use nxrt_ir::state::{KvBinding, recognize_kv};
+    let capacity = 8.try_into()?;
+    let (g, binding) = fused(KvOwner::dense(capacity), false);
+    let node = g.value(g.outputs()[1]).producer().unwrap();
+    let past = binding.past;
+    let mut feedback = KvBinding {
+        past,
+        present: binding.present.map(|(_, pair)| pair),
+        capacity,
+    };
+    for append in [true, false] {
+        let mut graph = g.clone();
+        if !append {
+            let q = graph.inputs()[1];
+            let y = graph.outputs()[1];
+            graph.set_node_inputs(node, vec![Some(q), Some(past[0]), Some(past[1])]);
+            graph.set_node_outputs(node, vec![Some(y)]);
+            graph.set_inputs(vec![q, past[0], past[1]]);
+            graph.set_outputs(vec![y]);
+            feedback.present = None;
+        }
+        let original = recognize_kv(&graph, &[feedback]).expect("compact ports");
+        let inputs = graph.node(node).inputs();
+        let outputs = graph.node(node).outputs();
+        let pad = |ni, no| {
+            let mut padded = graph.clone();
+            let mut ins = inputs.to_vec();
+            let mut outs = outputs.to_vec();
+            ins.resize(ni, None);
+            outs.resize(no, None);
+            padded.set_node_inputs(node, ins);
+            padded.set_node_outputs(node, outs);
+            padded
+        };
+        for ni in inputs.len()..=7 {
+            for no in outputs.len()..=4 {
+                let padded = pad(ni, no);
+                let proof = recognize_kv(&padded, &[feedback])
+                    .unwrap_or_else(|| panic!("append={append}, {ni} inputs, {no} outputs"));
+                assert_eq!(proof.operations(), original.operations());
+                assert_eq!(padded.node(node).inputs().len(), ni);
+                assert_eq!(padded.node(node).outputs().len(), no);
+            }
+        }
+        for mode in -1..=4 {
+            let mut padded = pad(7, 4);
+            padded.node_mut(node).attributes_mut().insert(
+                "qk_matmul_output_mode".into(),
+                nxrt_ir::Attribute::Int(mode),
+            );
+            let proof = recognize_kv(&padded, &[feedback]);
+            if (0..=3).contains(&mode) {
+                assert_eq!(proof.unwrap().operations(), original.operations());
+            } else {
+                assert!(proof.is_none());
+            }
+        }
+        assert!(recognize_kv(&pad(8, 4), &[feedback]).is_none());
+        assert!(recognize_kv(&pad(7, 5), &[feedback]).is_none());
+        // A single past lane cannot denote either a read or an append.
+        let mut partial = pad(7, 4);
+        let mut ins = partial.node(node).inputs().to_vec();
+        ins[4] = None;
+        ins[5] = Some(past[1]);
+        partial.set_node_inputs(node, ins);
+        assert!(recognize_kv(&partial, &[feedback]).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn serialized_optional_ports_keep_causal_alignment_and_mask_on_pages() -> anyhow::Result<()> {
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(6)?));
+    let (mut graph, mut binding) = fused(owner, false);
+    let id = graph.value(graph.outputs()[1]).producer().unwrap();
+    let mask = graph.create_named_value("mask", DataType::Bool, static_shape([1, 1, 2, 3]));
+    graph.add_input(mask);
+    let mut inputs = graph.node(id).inputs().to_vec();
+    inputs[3] = Some(mask);
+    inputs.push(None);
+    graph.set_node_inputs(id, inputs);
+    let mut outputs = graph.node(id).outputs().to_vec();
+    outputs.push(None);
+    graph.set_node_outputs(id, outputs);
+    for (attr, value) in [("is_causal", 1), ("qk_matmul_output_mode", 3)] {
+        graph
+            .node_mut(id)
+            .attributes_mut()
+            .insert(attr.into(), nxrt_ir::Attribute::Int(value));
+    }
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?;
+    let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    let id = graph.value(graph.outputs()[1]).producer().unwrap();
+    assert_eq!(graph.node(id).inputs().get(6), Some(&None));
+    assert_eq!(graph.node(id).outputs().get(3), Some(&None));
+    // Reloading creates a fresh ID space. Port order is the fixture contract.
+    binding.past = [graph.inputs()[2], graph.inputs()[0]];
+    binding.present = Some(("updated", [graph.outputs()[2], graph.outputs()[0]]));
+    let mut reference = binding.clone();
+    reference.owner = KvOwner::dense(8.try_into()?);
+    let mut dense = open(graph.clone(), reference)?;
+    let mut paged = open(graph, binding)?;
+    assert!(paged.row_provider().is_some());
+    for session in [&mut dense, &mut paged] {
+        let prior = session.initial(
+            "bank",
+            [
+                Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?,
+                Tensor::from_f32(&[1, 1, 1, 2], &[2., 1.])?,
+            ],
+        )?;
+        let chunk = Tensor::zeros(DataType::Float32, vec![1, 1, 2, 2])?;
+        let v = Tensor::from_f32(&chunk.shape, &[4., 1., 12., 1.])?;
+        let keep = Tensor::from_raw(DataType::Bool, vec![1, 1, 2, 3], &[0, 1, 1, 1, 0, 1])?;
+        let result = session.invoke(
+            &[("q", &chunk), ("k", &chunk), ("v", &v), ("mask", &keep)],
+            &[("bank", &prior)],
+        )?;
+        // First query sees the middle key only. The second sees both ends.
+        assert_eq!(result.tensor("y")?.to_vec_f32(), [4., 1., 7., 1.]);
+        assert_eq!(result.state("updated")?.history()?.length, 3);
+        assert_eq!(prior.history()?.length, 1);
+    }
+    assert!(!paged.has_tensor_projection());
+    assert_eq!(counts.calls(), (1, 0, 1));
+    Ok(())
+}
+
+#[test]
 fn standard_attention_binds_one_row_per_distinct_operand() -> anyhow::Result<()> {
     for roles in [[0, 0, 2], [0, 1, 0], [0, 1, 1], [0, 0, 0]] {
         let counts = StoreCounts::chunks();
