@@ -357,6 +357,60 @@ fn transfer_checks_both_source_version_and_representation() {
 }
 
 #[test]
+fn typed_transfer_rechecks_the_pin_and_moves_write_admission_once() {
+    let head = StateHandle::new(5u32);
+    let old = head.pin().unwrap();
+    head.check_transfer(&old).unwrap();
+    head.install_replica(&old, 5).unwrap();
+    assert!(matches!(
+        head.transfer_verified::<u64>(&old, 5u64),
+        Err(StateConflict::Replaced)
+    ));
+    let current = head.pin().unwrap();
+    head.check_transfer(&current).unwrap();
+    let writer = head.reserve(current.version()).unwrap();
+    assert!(matches!(
+        head.transfer_verified::<u64>(&current, 5u64),
+        Err(StateConflict::Busy)
+    ));
+    writer.publish(7).unwrap();
+    assert!(matches!(
+        head.transfer_verified::<u64>(&current, 5u64),
+        Err(StateConflict::Stale { .. })
+    ));
+
+    let source = head.pin().unwrap();
+    let both = Barrier::new(2);
+    let take = || {
+        head.check_transfer(&source).unwrap();
+        both.wait();
+        head.transfer_verified::<u64>(&source, u64::from(*source.get()))
+    };
+    let attempts = std::thread::scope(|s| {
+        let other = s.spawn(take);
+        (take(), other.join().unwrap())
+    });
+    let owner = match attempts {
+        (Ok(owner), Err(StateConflict::Revoked)) | (Err(StateConflict::Revoked), Ok(owner)) => {
+            owner
+        }
+        _ => panic!("exactly one destination must retain write authority"),
+    };
+    assert_eq!(owner.version().unwrap(), *source.version());
+    assert_eq!(head.version(), Err(StateConflict::Revoked));
+    assert_eq!(
+        owner
+            .reserve(source.version())
+            .unwrap()
+            .publish(9)
+            .unwrap()
+            .epoch(),
+        2
+    );
+    assert_eq!(*source.get(), 7);
+}
+
+#[test]
 fn racing_replica_installation_never_moves_a_committed_writer_back() {
     for i in 1..=64 {
         let head = StateHandle::new(vec![0u8]);
