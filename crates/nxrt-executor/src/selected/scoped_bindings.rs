@@ -94,7 +94,7 @@ impl KvTail {
 
 /// One slot per caller binding, including ordinary ports. Projection
 /// borrows the proof before grouping bindings into private region order.
-pub struct KvTails(SmallVec<[Option<KvTail>; 2]>);
+pub struct KvTails(SmallVec<Option<KvTail>, 2>);
 
 impl KvTails {
     pub fn get(&self, binding: usize) -> Option<&KvTail> {
