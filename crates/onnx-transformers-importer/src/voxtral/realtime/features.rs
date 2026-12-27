@@ -47,7 +47,7 @@ pub fn import_voxtral_realtime_input_profile(
     directory: &Path,
 ) -> Result<VoxtralRealtimeInputProfile> {
     let model = Config::read(directory)?;
-    let padding = padding::read_padding(directory, &model)?;
+    let (padding, tokenizer_window) = padding::read_padding(directory, &model)?;
     let bytes = read_checkpoint_metadata(directory, "processor_config.json", 1024 * 1024)?;
     let processor: Processor = serde_json::from_slice(&bytes)
         .context("read Voxtral Realtime feature_extractor from processor_config.json")?;
@@ -72,6 +72,17 @@ pub fn import_voxtral_realtime_input_profile(
     let (projector_group, _, _) = model.projector_geometry()?;
     let mel_frames_per_token = projector_group.get().checked_mul(super::STEM_STRIDE)
         .context("Voxtral Realtime mel frames per token overflow; restore the original projector geometry")?;
+    ensure!(
+        cfg.win_length == tokenizer_window,
+        "Voxtral Realtime processor window {} disagrees with Tekken window_size {}; use processor_config.json and tekken.json from the same revision",
+        cfg.win_length,
+        tokenizer_window
+    );
+    ensure!(
+        cfg.sampling_rate == 16_000,
+        "Voxtral Realtime processor rate {} is unsupported: its fixed 8 kHz mel limit must equal Nyquist; use the original 16 kHz processor",
+        cfg.sampling_rate
+    );
     ensure!(
         cfg.feature_size.get() == model.mel_bins()
             && usize::try_from(cfg.sampling_rate).ok() == Some(padding.sample_rate)

@@ -1763,7 +1763,10 @@ placeholder order; pass zero rows for text-only steps. The resulting
 `inputs_embeds` feed the decoder with ordinary positions and explicit KV.
 `import_voxtral_realtime_input_profile` cross-checks the original processor,
 Tekken tokenizer, and model metadata before opening weights. Apply its
-`padding.offline_plan` to mono PCM at the declared sample rate. Extract
+`padding.offline_plan` to mono PCM at the declared sample rate. To match the
+offline reference processor, apply `roundtrip_pcm16_floor` to finite PCM
+before padding; it reproduces the processor's default PCM16 WAV conversion
+without serializing. Extract
 centered, periodic-Hann Slaney log-mel features with the declared FFT and hop,
 dropping the final centered frame. Use `LogMelExtractor::extract_with_log_reference`
 for a fixed reference (1.5 in the released processor) or `extract` for clip-peak

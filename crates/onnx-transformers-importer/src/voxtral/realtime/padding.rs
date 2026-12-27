@@ -27,6 +27,7 @@ struct Audio {
 struct Spectrogram {
     num_mel_bins: NonZeroUsize,
     hop_length: NonZeroUsize,
+    window_size: NonZeroUsize,
 }
 
 #[derive(Deserialize)]
@@ -88,10 +89,13 @@ impl VoxtralRealtimePadding {
 /// Read the realtime audio timing and special-token IDs, without opening weights.
 pub fn import_voxtral_realtime_padding(directory: &Path) -> Result<VoxtralRealtimePadding> {
     let model = Config::read(directory)?;
-    read_padding(directory, &model)
+    Ok(read_padding(directory, &model)?.0)
 }
 
-pub(super) fn read_padding(directory: &Path, model: &Config) -> Result<VoxtralRealtimePadding> {
+pub(super) fn read_padding(
+    directory: &Path,
+    model: &Config,
+) -> Result<(VoxtralRealtimePadding, NonZeroUsize)> {
     let bytes = read_checkpoint_metadata(directory, "tekken.json", 32 * 1024 * 1024)?;
     let tekken: Tekken = serde_json::from_slice(&bytes)
         .context("read Voxtral Realtime audio timing and special tokens from tekken.json")?;
@@ -145,14 +149,17 @@ pub(super) fn read_padding(directory: &Path, model: &Config) -> Result<VoxtralRe
         bos_id != streaming_pad_id,
         "Voxtral Realtime BOS and streaming-pad IDs must be distinct; restore the original tekken.json"
     );
-    Ok(VoxtralRealtimePadding {
-        sample_rate,
-        samples_per_token,
-        delay_tokens: delay_tokens as usize,
-        left_pad_tokens: audio.streaming_n_left_pad_tokens,
-        bos_id,
-        streaming_pad_id,
-    })
+    Ok((
+        VoxtralRealtimePadding {
+            sample_rate,
+            samples_per_token,
+            delay_tokens: delay_tokens as usize,
+            left_pad_tokens: audio.streaming_n_left_pad_tokens,
+            bos_id,
+            streaming_pad_id,
+        },
+        audio.audio_encoding_config.window_size,
+    ))
 }
 
 #[cfg(test)]
@@ -172,7 +179,7 @@ mod tests {
         let mut tekken = json!({
             "audio": {
                 "sampling_rate": 16000, "frame_rate": 12.5,
-                "audio_encoding_config": {"num_mel_bins": 128, "hop_length": 160},
+                "audio_encoding_config": {"num_mel_bins": 128, "hop_length": 160, "window_size": 400},
                 "transcription_delay_ms": 480,
                 "streaming_n_left_pad_tokens": 32, "transcription_format": "streaming"
             },

@@ -1911,7 +1911,7 @@ fn voxtral_realtime_encoder_replays_beyond_the_sliding_window() {
 fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_state() {
     use nxrt_preprocess::audio::{
         AnalysisFrameCount, AnalysisWindow, CenterPadding, LogMelConfig, LogMelExtractor,
-        MelLogarithm, SpectrumProjection, WindowFunction, WindowSampling,
+        MelLogarithm, SpectrumProjection, WindowFunction, WindowSampling, roundtrip_pcm16_floor,
     };
     use onnx_transformers_importer::{
         import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
@@ -1947,7 +1947,7 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
         "processor_class": "VoxtralRealtimeProcessor",
         "feature_extractor": {
             "feature_extractor_type": "VoxtralRealtimeFeatureExtractor",
-            "feature_size": 1, "sampling_rate": 1600, "hop_length": 16,
+            "feature_size": 1, "sampling_rate": 16000, "hop_length": 16,
             "n_fft": 40, "win_length": 40, "padding_value": 0,
             "padding_side": "right", "global_log_mel_max": 1.5
         }
@@ -1958,9 +1958,9 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
         root.path().join("tekken.json"),
         json!({
             "audio": {
-                "sampling_rate": 1600, "frame_rate": 25,
-                "audio_encoding_config": {"num_mel_bins": 1, "hop_length": 16},
-                "transcription_delay_ms": 80,
+                "sampling_rate": 16000, "frame_rate": 250,
+                "audio_encoding_config": {"num_mel_bins": 1, "hop_length": 16, "window_size": 40},
+                "transcription_delay_ms": 8,
                 "streaming_n_left_pad_tokens": 1, "transcription_format": "streaming"
             },
             "special_tokens": [
@@ -1979,9 +1979,40 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
         panic!("an inconsistent processor hop was accepted");
     };
     assert!(mismatch.to_string().contains("hop 8"));
-    let waveform = (0..65)
+    let features = &mut mismatched["feature_extractor"];
+    features["hop_length"] = json!(16);
+    features["n_fft"] = json!(48);
+    features["win_length"] = json!(48);
+    std::fs::write(
+        root.path().join("processor_config.json"),
+        mismatched.to_string(),
+    )
+    .unwrap();
+    let Err(mismatch) = import_voxtral_realtime_input_profile(root.path()) else {
+        panic!("an inconsistent processor window was accepted");
+    };
+    assert!(
+        mismatch
+            .to_string()
+            .contains("processor window 48 disagrees with Tekken window_size 40")
+    );
+    let features = &mut mismatched["feature_extractor"];
+    features["n_fft"] = json!(40);
+    features["win_length"] = json!(40);
+    features["sampling_rate"] = json!(8000);
+    std::fs::write(
+        root.path().join("processor_config.json"),
+        mismatched.to_string(),
+    )
+    .unwrap();
+    let Err(mismatch) = import_voxtral_realtime_input_profile(root.path()) else {
+        panic!("a sample rate with a different Nyquist frequency was accepted");
+    };
+    assert!(mismatch.to_string().contains("fixed 8 kHz mel limit"));
+    let mut waveform = (0..65)
         .map(|i| ((i * 31 % 101) - 50) as f32 / 100.)
         .collect::<Vec<_>>();
+    roundtrip_pcm16_floor(&mut waveform).unwrap();
     let plan = profile
         .padding
         .offline_plan(waveform.len().try_into().unwrap())
@@ -2013,7 +2044,26 @@ fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_st
     assert_eq!(waveform_features.shape(), [1, 1, 64]);
     assert_eq!(profile.mel_frames_per_token, 4);
     assert_eq!(waveform_features.data[0], -0.625);
-    assert!(waveform_features.data[4..9].iter().any(|&x| x > -0.625));
+    // Transformers 5.27.1 after the reference PCM16 WAV round trip and padding.
+    for (frame, expected) in [
+        -0.29075003,
+        0.33293605,
+        0.37232977,
+        0.37176287,
+        0.3714124,
+        0.29020733,
+        -0.48233438,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let actual = waveform_features.data[3 + frame];
+        assert!(
+            (actual - expected).abs() <= 5e-5,
+            "log-mel frame {}: {actual} vs {expected}",
+            3 + frame
+        );
+    }
     let admission = Arc::new(Admission::default());
     let opts = ImportOptions::default();
     let (whole, weights) =
