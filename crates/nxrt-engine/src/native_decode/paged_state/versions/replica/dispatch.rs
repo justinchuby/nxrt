@@ -53,7 +53,10 @@ pub(super) enum Refresh {
 
 #[derive(Clone, Copy)]
 pub(super) enum Operand {
-    Lengths,
+    Lengths {
+        index: usize,
+        shared: bool,
+    },
     Query {
         index: usize,
         shared: bool,
@@ -63,6 +66,7 @@ pub(super) enum Operand {
     },
     Linear(usize),
     Mask {
+        align_in_graph: bool,
         repeated: bool,
         rows: usize,
         index: usize,
@@ -75,10 +79,10 @@ impl Operand {
     pub(super) fn active(self, refresh: Refresh) -> bool {
         match self {
             Self::Linear(_) => matches!(refresh, Refresh::Initial),
-            Self::Lengths | Self::PackedQueries { .. } => !matches!(refresh, Refresh::Reader),
-            Self::Query { shared, .. } | Self::Mask { shared, .. } => {
-                !shared || !matches!(refresh, Refresh::Reader)
-            }
+            Self::PackedQueries { .. } => !matches!(refresh, Refresh::Reader),
+            Self::Lengths { shared, .. }
+            | Self::Query { shared, .. }
+            | Self::Mask { shared, .. } => !shared || !matches!(refresh, Refresh::Reader),
         }
     }
 }
@@ -98,9 +102,12 @@ impl Staged {
     ) -> Result<()> {
         let bytes = self.tensor.unique_host_bytes_mut()?;
         match self.source {
-            Operand::Lengths => {
-                for (dst, range) in bytes.chunks_exact_mut(8).zip(ranges) {
-                    dst.copy_from_slice(&(range.len() as i64).to_le_bytes());
+            Operand::Lengths { index, .. } => {
+                for ((dst, row), range) in bytes.chunks_exact_mut(8).zip(rows).zip(ranges) {
+                    // An empty reader may precede the first page of its siblings.
+                    let end = row.queries()[base + index].valid_keys;
+                    let relative = end.saturating_sub(range.start);
+                    dst.copy_from_slice(&(relative as i64).to_le_bytes());
                 }
             }
             Operand::PackedQueries { kv_heads } => {
@@ -147,6 +154,7 @@ impl Staged {
                 }
             }
             Operand::Mask {
+                align_in_graph,
                 repeated,
                 index,
                 heads,
@@ -159,13 +167,19 @@ impl Staged {
                         fill_repeated(dst, heads, mask_rows, row.queries()[base + index].score)?;
                         continue;
                     }
+                    let mut query = row.queries()[base + index];
+                    if align_in_graph {
+                        query.options.visibility = Default::default();
+                        query.valid_keys = range.end;
+                    }
                     fill_mask(
                         dst,
                         heads,
                         mask_rows,
                         range,
                         row.row_count(),
-                        row.queries()[base + index],
+                        row.read_len(),
+                        query,
                     )?;
                 }
             }
@@ -383,7 +397,7 @@ impl ReplicaRowSession {
     }
 
     /// Read a uniform number of queries per borrowed, nonempty history.
-    /// The last query of each group aligns to its last key. Within each
+    /// Each reader aligns its final query to its own valid end. Within each
     /// group Q and contexts use head, query, component order. The result
     /// groups follow batch order, then graph reader order. No writer or successor is created.
     /// ReplicaWrites counts changes to the replica alone.
@@ -591,19 +605,20 @@ impl QueryBatch for [PendingPagedChunk] {
 }
 
 impl RowReader {
-    // The observed version determines the last key both for a borrowed bank
-    // and for each cut of a private append. Keep absolute coordinates for
-    // mask strides and skip only whole pages excluded by every reader.
+    // Project a contiguous span covering every nonempty reader. Its first
+    // page determines the local origin. Masks retain their physical strides.
     fn project(&self, row: &BoundKvRows<'_>, index: usize) -> Result<Range<usize>> {
         let page = self.page_size;
         let capacity = page * self.layout.blocks_per_sequence;
-        let end = row.read_len();
-        let first = row
-            .queries()
-            .iter()
-            .map(|q| AttentionWindow::reader_range(q, end, row.row_count()).0)
-            .min()
-            .unwrap_or(0);
+        let mut first = row.read_len();
+        let mut end = 0;
+        for query in row.queries().iter().filter(|q| q.valid_keys > 0) {
+            let (start, _) = AttentionWindow::reader_range(query, row.read_len(), row.row_count());
+            first = first.min(start.min(query.valid_keys));
+            end = end.max(query.valid_keys);
+        }
+        // Empty readers need neither a dummy page nor a write slot.
+        let first = first.min(end);
         let range = first - first % page..end;
         ensure!(
             range.len() <= capacity,
@@ -795,14 +810,28 @@ fn reader_graph(
                 vec![blocks, size, kv, width],
             )
         });
-    let lengths = policies.iter().any(Policy::needs_lengths).then(|| {
-        ports.stages.push(Operand::Lengths);
-        input("lengths".into(), DataType::Int64, vec![batch])
-    });
     // A single program can be executed serially for several readers.
     // Keep an input live across those executions only if all sources and
     // the staging transformation agree. Every new batch refreshes it.
     let serial = matches!(schedule, Schedule::Serial);
+    let shared_lengths = serial && identical(region.reader_length_sources());
+    let mut lengths = std::collections::HashMap::new();
+    for (i, (policy, source)) in policies
+        .iter()
+        .zip(region.reader_length_sources())
+        .enumerate()
+    {
+        if policy.needs_lengths() {
+            let number = lengths.len();
+            lengths.entry(source).or_insert_with(|| {
+                ports.stages.push(Operand::Lengths {
+                    index: i,
+                    shared: shared_lengths,
+                });
+                input(port_name("lengths", number), DataType::Int64, vec![batch])
+            });
+        }
+    }
     let shared_query = serial && identical(region.reader_queries());
     let shared_mask = serial
         && identical(
@@ -835,6 +864,7 @@ fn reader_graph(
             ScorePort::Rows(dtype, heads) | ScorePort::Repeated(dtype, heads) => {
                 let repeated = matches!(policy.score, ScorePort::Repeated(..));
                 ports.stages.push(Operand::Mask {
+                    align_in_graph: policy.align_in_graph,
                     repeated,
                     rows: policy.mask_rows,
                     index: i,
@@ -927,7 +957,11 @@ fn reader_graph(
             g.insert_node(transpose);
             out
         });
-    for (i, &(q, mask, policy)) in readers.iter().enumerate() {
+    for (i, (&(q, mask, policy), source)) in readers
+        .iter()
+        .zip(region.reader_length_sources())
+        .enumerate()
+    {
         let mask = match policy.score {
             ScorePort::Shared { reader } => Some(
                 readers[reader]
@@ -939,7 +973,7 @@ fn reader_graph(
         let mut inputs = vec![Some(q), Some(key), Some(value)];
         inputs.push(mask);
         if policy.needs_lengths() {
-            inputs.extend([None, None, lengths]);
+            inputs.extend([None, None, Some(lengths[&source])]);
         }
         let name = port_name("context", i);
         let shape = vec![batch, heads, width, layer.value_width];

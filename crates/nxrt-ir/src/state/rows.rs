@@ -403,6 +403,12 @@ impl KvRowRegion {
         self.queries.iter().map(|q| q.score_source)
     }
 
+    /// Length controls in context order. Equal sources in this region
+    /// share a binding. None denotes the full observed version.
+    pub fn reader_length_sources(&self) -> impl Iterator<Item = Option<&str>> + '_ {
+        self.queries.iter().map(|q| q.valid_lengths.as_deref())
+    }
+
     /// One requirement per context output. A provider must implement the
     /// complete set, including any reduced score outputs.
     pub fn reader_options(&self) -> impl Iterator<Item = KvReaderOptions> + '_ {

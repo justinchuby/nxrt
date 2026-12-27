@@ -1,6 +1,6 @@
 //! Choose score bindings from the graph proof. Dynamic rows are evaluated
 //! at absolute key positions, then written into the projected page view.
-use super::ReplicaLayout;
+use super::{ReplicaLayout, identical};
 use anyhow::{Result, ensure};
 use nxrt_ep_api::attention_window::AttentionWindow;
 use nxrt_ir::{
@@ -16,7 +16,7 @@ use std::{num::NonZeroUsize, ops::Range};
 pub(super) struct Policy {
     pub(super) score: ScorePort,
     pub(super) mask_rows: usize,
-    grouped: bool,
+    pub(super) align_in_graph: bool,
     pub(super) attention: KvAttentionOptions,
 }
 
@@ -37,7 +37,7 @@ impl Policy {
     // The private graph aligns its causal reads to the live end of
     // each row. Only fully staged masks can omit this input.
     pub(super) fn needs_lengths(&self) -> bool {
-        self.grouped || self.attention.visibility.causal
+        self.align_in_graph || self.attention.visibility.causal
     }
 }
 
@@ -57,6 +57,12 @@ pub(super) fn bounded_layout(
     page: usize,
 ) -> Result<ReplicaLayout> {
     let preceding = layout.query_width(region, page)?.get() - 1;
+    // The widest window bounds the union only with a common end.
+    // Independent prefixes can put two narrow windows many pages apart.
+    if !identical(region.reader_length_sources()) {
+        layout.blocks = layout.blocks.min(layout.batch * layout.blocks_per_sequence);
+        return Ok(layout);
+    }
     let width = region
         .reader_options()
         .map(|rule| {
@@ -93,12 +99,7 @@ impl Policy {
         page_size: usize,
         width: usize,
     ) -> Result<Vec<Self>> {
-        // Replica trimming and shared length lanes use the physical end.
-        // A per-reader frontier needs independent rebasing before that is safe.
-        ensure!(
-            !region.reader_options().any(|r| r.external_lengths),
-            "replica rows cannot rebase per-reader nonpad_kv_seqlen, use direct rows or tensor execution"
-        );
+        let common_end = identical(region.reader_length_sources());
         // A page boundary enforces a chunk boundary only when every
         // reader can drop the earlier pages. A global sibling prevents it.
         let mut chunks = region.reader_options().map(|r| chunk_size(r.score));
@@ -130,13 +131,13 @@ impl Policy {
                     KvScoreKind::Visibility { shared_heads, .. }
                     | KvScoreKind::MaskedChunk { shared_heads, .. },
                 ) => ScorePort::Rows(DataType::Bool, heads(shared_heads)),
-                // An unbounded left edge forces every projected table to
-                // start at zero. Only then is a key ramp invariant across
-                // queries, even after rebinding to a different history.
+                // An unbounded reader with a common end pins the origin at
+                // zero. An independent empty reader cannot guarantee that
+                // for a sibling sharing the ramp. Stage absolute keys then.
                 Some(KvScoreKind::Linear {
                     masked: false,
                     shared_heads,
-                }) if rule.attention.visibility.left.is_none() => ScorePort::Linear {
+                }) if common_end && rule.attention.visibility.left.is_none() => ScorePort::Linear {
                     index,
                     heads: heads(shared_heads),
                 },
@@ -156,14 +157,13 @@ impl Policy {
                 }
             };
             let mut attention = rule.attention;
-            // For a group, ONNX aligns every query to the live end.
-            // Stage the original score operand without baking in a window
-            // that would turn broadcast key padding into a dense mask.
-            if width > 1 {
+            // Keep a shared mask independent of the visibility frontier.
+            // ONNX applies each reader's lengths and window in the graph.
+            if width > 1 || !common_end {
                 policies.push(Policy {
                     score,
                     attention,
-                    grouped: true,
+                    align_in_graph: true,
                     mask_rows: if rule.shared_score_rows { 1 } else { width },
                 });
                 continue;
@@ -183,7 +183,7 @@ impl Policy {
             policies.push(Policy {
                 score,
                 attention,
-                grouped: false,
+                align_in_graph: false,
                 mask_rows: 1,
             });
         }
@@ -194,10 +194,9 @@ impl Policy {
         Ok(policies)
     }
 
-    // All queries end at the last live key. For a given score edge the
-    // widest reader therefore stages a superset of every sibling's keys.
-    // Reuse that binding and let narrower readers intersect it with their
-    // own ONNX window, aligned using the projected prefix length.
+    // With a common end the widest reader covers every sibling's keys.
+    // Otherwise staging preserves the raw operand across the union and
+    // each ONNX reader applies its own bounds.
     pub(super) fn share_scores(region: &KvRowRegion, policies: &mut [Self]) {
         let sources = || {
             region
@@ -226,7 +225,7 @@ impl Policy {
             let lengths = policies[reader].needs_lengths() || left != span.1;
             let policy = &mut policies[index];
             policy.score = ScorePort::Shared { reader };
-            if lengths && !policy.grouped {
+            if lengths && !policy.align_in_graph {
                 policy.attention.visibility = KvVisibility {
                     causal: true,
                     left,
@@ -277,12 +276,9 @@ pub(super) fn fill_mask(
     mask_rows: usize,
     range: &Range<usize>,
     width: usize,
-    mut query: KvQueryRow<'_>,
+    length: usize,
+    query: KvQueryRow<'_>,
 ) -> Result<()> {
-    if width > 1 {
-        query.options.visibility = KvVisibility::default();
-    }
-    let length = range.end;
     for (index, out) in dst
         .chunks_exact_mut(dst.len() / heads / mask_rows)
         .enumerate()
@@ -291,8 +287,8 @@ pub(super) fn fill_mask(
         let row = index % mask_rows;
         let remaining = width - row;
         let (start, end) = AttentionWindow::reader_range(&query, length, remaining);
-        let start = start.max(range.start);
-        let end = end.max(start);
+        let start = start.clamp(range.start, range.end);
+        let end = end.clamp(start, range.end);
         let span = start - range.start..end - range.start;
         let offset = |h, u, width| {
             let i = if h == 1 { 0 } else { head };
