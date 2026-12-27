@@ -433,7 +433,10 @@ pub mod zimage;
 
 use nxrt_mobius::models::diffusion::patch::{PatchGrid, PatchPositions};
 enum PatchStorage {
-    Convolution,
+    Convolution {
+        projection: &'static str,
+        bank: &'static str,
+    },
     Flattened,
 }
 impl<C: SourceProfile> Bindings<'_, C> {
@@ -463,14 +466,18 @@ impl<C: SourceProfile> Bindings<'_, C> {
                 && text_tokens > 0,
             "expected complete patches within the stored position grid"
         );
-        let (shape, origin) = match storage {
-            PatchStorage::Convolution => (
+        let (shape, origin, projection, bank) = match storage {
+            PatchStorage::Convolution { projection, bank } => (
                 vec![d, channels, p, p],
                 [(side - rows) / 2, (side - columns) / 2],
+                projection,
+                bank,
             ),
             PatchStorage::Flattened => (
                 vec![d, channels * p * p],
                 [side / 2 - rows / 2, side / 2 - columns / 2],
+                "pos_embed.proj",
+                "pos_embed.pos_embed",
             ),
         };
         Ok(PatchGrid {
@@ -482,10 +489,10 @@ impl<C: SourceProfile> Bindings<'_, C> {
             positions: PatchPositions::Cropped {
                 side,
                 origin,
-                bank: self.parameter("pos_embed.pos_embed".into(), &[1, side * side, d])?,
+                bank: self.parameter(bank.into(), &[1, side * side, d])?,
             },
-            kernel: self.parameter("pos_embed.proj.weight".into(), &shape)?,
-            bias: self.parameter("pos_embed.proj.bias".into(), &[d])?,
+            kernel: self.parameter(format!("{projection}.weight"), &shape)?,
+            bias: self.parameter(format!("{projection}.bias"), &[d])?,
         })
     }
 }
@@ -493,5 +500,6 @@ pub mod ernie;
 pub mod hunyuan_dit;
 pub mod ideogram;
 pub mod krea;
+pub mod omnigen;
 pub mod prior;
 pub mod prx;

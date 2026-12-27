@@ -900,3 +900,23 @@ The graph fuses encoder layers at each token, refines the caption and
 runs joint attention with the pipeline's rectangular grid coordinates.
 Text positions are at the origin. Text encoding, image packing, sampling
 and decoding remain external.
+
+### OmniGen
+
+Call `import_omnigen` with target `FlowGeometry` and an ordered slice of
+`OmniReference` entries. Rows and columns count patches. Each
+`after_tokens` counts only the original text IDs before that reference.
+For example, offsets 1 and 3 with four IDs produce one text token, the
+first reference, two text tokens, the second reference and the last
+text token. Pass an empty slice for text-only conditioning.
+
+Use `into_transformer()` with int64 `input_ids` shaped [batch, text
+tokens] without padding or placeholders, FP32 `timestep` per row and
+FP32 NCHW `hidden_states`. Supply each reference as an NCHW FP32
+latent named `reference_0`, `reference_1`, and so on. All batch rows
+use the same layout. The graph adds the time token and derives rotary
+positions and attention boundaries. Read NCHW `noise_pred`.
+
+The profile supports equal query and KV head counts, SiLU timestep
+embeddings and short and long Su rotary factors. Tokenization, image
+encoding, scheduling and decoding are external.

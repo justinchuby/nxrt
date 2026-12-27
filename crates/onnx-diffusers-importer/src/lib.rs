@@ -219,6 +219,7 @@ pub use flow::ernie::import_ernie_image;
 pub use flow::hunyuan_dit::import_hunyuan_dit;
 pub use flow::ideogram::{Ideogram, IdeogramOptions, import_ideogram};
 pub use flow::krea::import_krea2;
+pub use flow::omnigen::{OmniReference, import_omnigen};
 pub use flow::prior::{PriorOptions, import_prior};
 pub use flow::prx::import_prx;
 pub use video::VideoDenoiser;
