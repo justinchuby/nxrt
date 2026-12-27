@@ -1,18 +1,28 @@
 use super::*;
 
-fn snapshot(caption: bool) -> TempDir {
+fn snapshot(kind: PatchImageModel) -> TempDir {
+    let caption = !matches!(kind, PatchImageModel::DiT);
+    let video = matches!(kind, PatchImageModel::Latte { .. });
     let root = tempdir().unwrap();
     let p = root.path();
     let mut cfg = json!({"num_attention_heads":2,"attention_head_dim":8,"in_channels":2,"out_channels":4,"num_layers":2,"attention_bias":true,"sample_size":4,"patch_size":2,"activation_fn":"gelu-approximate","num_embeds_ada_norm":10,"upcast_attention":false,"norm_elementwise_affine":false,"dropout":0.0,"norm_num_groups":32});
     if caption {
-        cfg["_class_name"] = json!("PixArtTransformer2DModel");
         cfg["cross_attention_dim"] = json!(16);
         cfg["caption_channels"] = json!(12);
         cfg["norm_type"] = json!("ada_norm_single");
         cfg["norm_eps"] = json!(1e-6);
-        cfg["interpolation_scale"] = json!(2);
-        cfg["use_additional_conditions"] = json!(false);
-        cfg["attention_type"] = json!("default");
+        if video {
+            cfg["_class_name"] = json!("LatteTransformer3DModel");
+            cfg["video_length"] = json!(3);
+            cfg["num_embeds_ada_norm"] = json!(null);
+            cfg.as_object_mut().unwrap().remove("upcast_attention");
+            cfg.as_object_mut().unwrap().remove("norm_num_groups");
+        } else {
+            cfg["_class_name"] = json!("PixArtTransformer2DModel");
+            cfg["interpolation_scale"] = json!(2);
+            cfg["use_additional_conditions"] = json!(false);
+            cfg["attention_type"] = json!("default");
+        }
     } else {
         cfg["_class_name"] = json!("DiTTransformer2DModel");
         cfg["norm_type"] = json!("ada_norm_zero");
@@ -24,7 +34,7 @@ fn snapshot(caption: bool) -> TempDir {
         "F32",
         |name, n| {
             let mut values = flow::weights(n);
-            if name.starts_with("transformer_blocks.1.") {
+            if name.contains("transformer_blocks.1.") {
                 for v in &mut values {
                     *v *= -0.75;
                 }
@@ -37,15 +47,20 @@ fn snapshot(caption: bool) -> TempDir {
                 tensor(&format!("{name}.bias"), &dims[..1]);
             };
             pair("pos_embed.proj", &[16, 2, 2, 2]);
-            for i in 0..2 {
-                let n = format!("transformer_blocks.{i}");
-                for j in 1..=if caption { 2 } else { 1 } {
+            let mut block = |n: String, cross: bool| {
+                for j in 1..=if cross { 2 } else { 1 } {
                     for key in ["to_q", "to_k", "to_v", "to_out.0"] {
                         pair(&format!("{n}.attn{j}.{key}"), &[16, 16]);
                     }
                 }
                 pair(&format!("{n}.ff.net.0.proj"), &[64, 16]);
                 pair(&format!("{n}.ff.net.2"), &[16, 64]);
+            };
+            for i in 0..2 {
+                block(format!("transformer_blocks.{i}"), caption);
+                if video {
+                    block(format!("temporal_transformer_blocks.{i}"), false);
+                }
             }
             for n in if caption {
                 vec!["adaln_single"]
@@ -62,6 +77,12 @@ fn snapshot(caption: bool) -> TempDir {
                 pair("proj_out", &[16, 16]);
                 tensor("scale_shift_table", &[2, 16]);
                 for i in 0..2 {
+                    if video {
+                        tensor(
+                            &format!("temporal_transformer_blocks.{i}.scale_shift_table"),
+                            &[6, 16],
+                        );
+                    }
                     tensor(
                         &format!("transformer_blocks.{i}.scale_shift_table"),
                         &[6, 16],
@@ -121,7 +142,7 @@ fn native_patch_transformers_match_diffusers() -> Result<()> {
     .zip(golden)
     {
         let caption = matches!(kind, PatchImageModel::PixArt { .. });
-        let root = snapshot(caption);
+        let root = snapshot(kind);
         let dir = root.path().join("transformer");
         let build = |batch| {
             kind.import(
@@ -170,5 +191,115 @@ fn native_patch_transformers_match_diffusers() -> Result<()> {
         write(&dir, "config.json", cfg);
         assert!(build(1).is_err());
     }
+    Ok(())
+}
+
+// Diffusers 0fe91f0 LatteTransformer3DModel with temporal attention enabled.
+// Two independent clips, three frames each and four spatial tokens per frame.
+#[test]
+fn native_latte_mixes_frames_within_each_clip() -> Result<()> {
+    let kind = PatchImageModel::Latte { text_tokens: 3 };
+    let root = snapshot(kind);
+    let dir = root.path().join("transformer");
+    let build = || {
+        kind.import(
+            &dir,
+            2,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    let mut engine = package(root.path(), build()?.into_transformer()?)?;
+    let mut run = |x: &[f32]| -> Result<Vec<f32>> {
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input("sample", Tensor::from_slice_f32(x, &[2, 2, 3, 4, 4])?)
+        .with_input("timestep", Tensor::from_slice_f32(&[731., 127.], &[2])?)
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&flow::weights(72), &[2, 3, 12])?,
+        );
+        Ok(engine
+            .run_pipeline_outputs(request)?
+            .aggregate("noise_pred")
+            .unwrap()
+            .to_vec_f32()?)
+    };
+    let mut x = flow::weights(192);
+    let baseline = run(&x)?;
+    let expected: [f32; 384] = [
+        0.967629, -0.696625, 0.892072, -0.775541, -0.773859, 1.144763, -0.767457, 1.070777,
+        0.932247, -0.500386, 0.863425, -0.590032, -0.816728, 1.098805, -0.822812, 1.030576,
+        0.88052, -0.865627, 0.732675, -0.892863, -0.627825, 1.063614, -0.589256, 0.915776,
+        0.869711, -0.684711, 0.728522, -0.729125, -0.708974, 1.044701, -0.659231, 0.903721,
+        0.78572, -0.92333, 0.63983, -0.955034, -0.460292, 0.97475, -0.422537, 0.827348, 0.83313,
+        -0.84935, 0.67665, -0.859582, -0.590255, 1.016989, -0.529655, 0.860249, -0.392473,
+        0.684026, -0.176323, 0.613518, -0.688255, 0.746192, -0.719585, 0.958913, -0.455296,
+        0.64988, -0.226705, 0.583433, -0.752912, 0.686866, -0.794981, 0.914341, -0.169806, 0.6016,
+        0.046915, 0.479729, -0.611805, 0.921951, -0.595514, 1.094031, -0.253626, 0.571516,
+        -0.012512, 0.458298, -0.705873, 0.90361, -0.69875, 1.088921, -0.066113, 0.518463, 0.146889,
+        0.405891, -0.436348, 0.859726, -0.416983, 1.023263, -0.11337, 0.517168, 0.119745, 0.403318,
+        -0.538666, 0.912737, -0.533936, 1.088681, -0.783923, 1.056196, -0.792828, 0.981425,
+        -0.676899, -0.556578, -0.759241, -0.359459, -0.842856, 1.015526, -0.860059, 0.947001,
+        -0.486124, -0.632147, -0.562779, -0.427578, -0.672643, 0.972067, -0.64091, 0.824225,
+        -0.823342, -0.38322, -0.852794, -0.155382, -0.752343, 0.957206, -0.720525, 0.816121,
+        -0.644553, -0.490472, -0.699361, -0.244476, -0.501039, 0.880235, -0.466232, 0.733589,
+        -0.916739, -0.252821, -0.931667, -0.023464, -0.613833, 0.92506, -0.573148, 0.768449,
+        -0.80932, -0.336185, -0.85193, -0.097166, -0.766919, 0.213664, -0.809236, 0.446859,
+        0.442236, -0.547821, 0.355269, -0.562593, -0.615262, 0.138819, -0.662859, 0.378121,
+        0.42991, -0.616499, 0.333961, -0.648717, -0.847323, 0.437252, -0.840211, 0.652614, 0.29836,
+        -0.458083, 0.20306, -0.437068, -0.690737, 0.393725, -0.706218, 0.623949, 0.312505,
+        -0.54602, 0.204299, -0.521018, -0.936834, 0.486448, -0.90795, 0.684112, 0.230279,
+        -0.273277, 0.113679, -0.25823, -0.812283, 0.520042, -0.822489, 0.729185, 0.230853,
+        -0.379638, 0.124123, -0.361684, 1.083862, -0.837215, 0.994607, -0.92237, -0.808338,
+        1.285095, -0.775561, 1.204858, 1.040503, -0.619951, 0.956896, -0.703401, -0.874745,
+        1.235872, -0.849417, 1.161458, 0.99351, -1.027181, 0.809582, -1.060702, -0.641562,
+        1.204644, -0.567646, 1.026568, 0.978621, -0.814005, 0.810735, -0.87033, -0.745788,
+        1.184506, -0.665663, 1.024224, 0.880548, -1.132829, 0.714577, -1.149931, -0.436047,
+        1.093372, -0.372699, 0.932776, 0.939661, -1.021103, 0.752975, -1.046033, -0.588914,
+        1.152213, -0.486006, 0.971579, -0.389024, 0.726284, -0.185751, 0.653541, -0.745012,
+        0.827823, -0.764334, 1.03982, -0.455137, 0.701254, -0.253611, 0.632175, -0.838784,
+        0.765279, -0.867549, 0.98231, -0.153316, 0.643924, 0.060274, 0.497449, -0.651956, 1.013294,
+        -0.617261, 1.185539, -0.259369, 0.617352, -0.010691, 0.496574, -0.780465, 0.989308,
+        -0.753942, 1.175015, 0.007751, 0.535624, 0.203295, 0.418695, -0.422334, 0.950084,
+        -0.395774, 1.104667, -0.085997, 0.546002, 0.149709, 0.421876, -0.570213, 1.001022,
+        -0.538796, 1.177152, -0.883039, 1.184478, -0.866596, 1.099733, -0.74727, -0.55756,
+        -0.831331, -0.37531, -0.961805, 1.138187, -0.953149, 1.059177, -0.520077, -0.636259,
+        -0.601514, -0.45875, -0.748566, 1.099077, -0.672159, 0.918075, -0.916428, -0.368348,
+        -0.943821, -0.141372, -0.852772, 1.081563, -0.787525, 0.91748, -0.704835, -0.493335,
+        -0.750945, -0.245802, -0.532645, 0.98696, -0.479613, 0.823677, -1.040874, -0.181006,
+        -1.052338, 0.024125, -0.678321, 1.045937, -0.593319, 0.862277, -0.91272, -0.309267,
+        -0.944169, -0.076263, -0.747052, 0.27119, -0.783332, 0.503897, 0.345885, -0.649068,
+        0.250471, -0.643956, -0.57989, 0.179076, -0.614325, 0.413202, 0.343389, -0.748733,
+        0.248839, -0.752183, -0.85089, 0.513246, -0.830058, 0.739631, 0.183147, -0.539723,
+        0.083871, -0.480987, -0.667739, 0.456976, -0.678252, 0.686235, 0.219654, -0.65301,
+        0.090062, -0.610764, -0.957066, 0.586008, -0.924813, 0.783812, 0.074005, -0.316056,
+        -0.036253, -0.280412, -0.816885, 0.614263, -0.819472, 0.81743, 0.106799, -0.449029,
+        -0.024296, -0.40522,
+    ];
+    assert_eq!(baseline.len(), expected.len());
+    for (i, (a, b)) in baseline.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < 2e-5, "{i}: {a} vs {b}");
+    }
+    for channel in x[..96].chunks_exact_mut(48) {
+        for pixel in &mut channel[32..] {
+            *pixel += 0.25;
+        }
+    }
+    let changed = run(&x)?;
+    assert_eq!(&changed[192..], &baseline[192..]);
+    assert!(
+        (0..192)
+            .filter(|i| i % 48 < 16)
+            .any(|i| (changed[i] - baseline[i]).abs() > 1e-4)
+    );
+    let mut cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
+    cfg["video_length"] = json!(0);
+    write(&dir, "config.json", cfg);
+    assert!(build().is_err());
     Ok(())
 }
