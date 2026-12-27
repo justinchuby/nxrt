@@ -28,7 +28,7 @@ impl OpBuilder<'_> {
             && !self.type_info(mask)?.is_some_and(|ty| {
                 matches!(ty.dtype, DataType::Bool | DataType::Float32)
                     && kv_mask_axes(&ty.shape, Dim::Static(1).into()).is_some_and(|axes| {
-                        axes[3] == target[3]
+                        (ty.rank() == 0 || axes[3] == target[3])
                             && axes[..3]
                                 .iter()
                                 .zip(&target)
@@ -37,7 +37,7 @@ impl OpBuilder<'_> {
             })
         {
             return Err(invalid(format!(
-                "KV attention mask or bias {:?} must be Boolean or FP32 with one to four axes right-aligned to [batch, query heads, queries, keys] {target:?} with exact key length and optional singleton batch/head/query axes. Use [B,1,1,K] for key padding",
+                "KV attention mask or bias {:?} must be a Boolean or FP32 scalar or have one to four axes right-aligned to [batch, query heads, queries, keys] {target:?} with exact key length and optional singleton batch/head/query axes. Use [B,1,1,K] for key padding",
                 self.type_info(mask)?
             )));
         }
@@ -171,12 +171,16 @@ impl OpBuilder<'_> {
         let boolean = ty.dtype == DataType::Bool;
         let rank = ty.rank();
         let axes = kv_mask_axes(&ty.shape, Dim::Static(1).into())
-            .ok_or_else(|| invalid("ring mask requires one to four axes"))?;
+            .ok_or_else(|| invalid("ring mask allows at most four axes"))?;
         // A mask shared by lanes needs only [B,C] gather indices even
         // when every head and query supplies a different score.
         let shared = axes[0].as_const() == Some(1);
         let per_key = axes[1..3].iter().all(|x| x.as_const() == Some(1));
-        let physical = if shared && per_key {
+        let physical = if rank == 0 {
+            // No chronological key axis to permute. And/Where broadcasts
+            // the scalar directly over the ring's existing visibility.
+            mask.clone()
+        } else if shared && per_key {
             let keys = if rank == 1 {
                 mask.clone()
             } else {

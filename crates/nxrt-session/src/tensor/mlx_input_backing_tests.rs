@@ -627,6 +627,34 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
     let make = || Tensor::from_raw(dtype, shape.to_vec(), &original).unwrap();
     let history = allocator.prepare_retained_host_cache(make(), page).unwrap();
     let address = history.as_bytes().as_ptr();
+    let sessions = |graph: Graph, mixed: bool| {
+        let reference = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+        let placement = if mixed {
+            PluginPlacement::AllowCpuFallback
+        } else {
+            PluginPlacement::Exclusive
+        };
+        let plugin = crate::PluginExecutionProvider::new(
+            NativePluginSpec::host(
+                path.clone().into(),
+                None,
+                "mlx",
+                "metal",
+                Default::default(),
+                placement,
+            )
+            .unwrap(),
+            cpu.clone(),
+        )
+        .unwrap();
+        let session = crate::InferenceSession::builder()
+            .model_graph(graph, Arc::new(WeightStore::new()))
+            .execution_provider(Arc::new(plugin))
+            .build()
+            .unwrap();
+        assert_eq!(session.heterogeneous_placement_report().is_some(), mixed);
+        (reference, session)
+    };
     let mut writes = Vec::new();
     for (gather, mixed, rows) in [
         (true, false, 1),
@@ -653,31 +681,7 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
         } else {
             ("patch", dtype)
         };
-        let mut reference = crate::InferenceSession::from_graph(graph.clone()).unwrap();
-        let placement = if mixed {
-            PluginPlacement::AllowCpuFallback
-        } else {
-            PluginPlacement::Exclusive
-        };
-        let plugin = crate::PluginExecutionProvider::new(
-            NativePluginSpec::host(
-                path.clone().into(),
-                None,
-                "mlx",
-                "metal",
-                Default::default(),
-                placement,
-            )
-            .unwrap(),
-            cpu.clone(),
-        )
-        .unwrap();
-        let mut session = crate::InferenceSession::builder()
-            .model_graph(graph, Arc::new(WeightStore::new()))
-            .execution_provider(Arc::new(plugin))
-            .build()
-            .unwrap();
-        assert_eq!(session.heterogeneous_placement_report().is_some(), mixed);
+        let (mut reference, mut session) = sessions(graph, mixed);
         let writer = session
             .host_alias_writer("history", "next", "positions")
             .unwrap();
@@ -695,7 +699,25 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
         assert_eq!(output.physical_shape(), patch_shape);
         let mut expected = vec![0xa5; n];
         output.write_bytes(0, &expected).unwrap();
-        for (base, valid) in [(0, true), (5, false), (5 - rows, true)] {
+        let feed = session
+            .allocate_device_binding(
+                name,
+                None::<String>,
+                patch_type,
+                patch_shape.to_vec(),
+                patch_shape.to_vec(),
+            )
+            .unwrap();
+        let mut bindings = [output, feed];
+        // Keep the original Host-feed case, then put the compact destination
+        // on either side of another binding. In mixed plans they belong to
+        // different regions, so the local index can differ from the caller's.
+        for (base, valid, output_slot) in [
+            (0, true, 0),
+            (5, false, 1),
+            (5 - rows, true, 1),
+            (1, true, 0),
+        ] {
             let mut positions: Vec<_> = (base..base + rows).map(|p| p as i64).collect();
             if !valid && rows == 2 {
                 positions = vec![1, 3];
@@ -712,26 +734,52 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
                 })
                 .collect();
             let patch = Tensor::from_raw(patch_type, patch_shape.to_vec(), &patch_bytes).unwrap();
+            if bindings[output_slot].output_name().is_none() {
+                bindings.swap(0, 1);
+            }
+            bindings[1 - output_slot]
+                .write_bytes(0, patch.as_bytes())
+                .unwrap();
             let invoke = |session: &mut crate::InferenceSession,
                           history: &Tensor,
-                          output: &mut DeviceIoBinding| {
+                          bindings: &mut [DeviceIoBinding],
+                          pairs: &[(&str, &str)]| {
+                let feeds = [
+                    ("history", history.borrow_host().unwrap()),
+                    ("positions", slot.borrow_host().unwrap()),
+                    (name, patch.borrow_host().unwrap()),
+                ];
+                let host_patch = base == 0;
                 session.run_host_inputs_with_retained_kv_tails(
-                    &[
-                        ("history", history.borrow_host().unwrap()),
-                        ("positions", slot.borrow_host().unwrap()),
-                        (name, patch.borrow_host().unwrap()),
-                    ],
-                    std::slice::from_mut(output),
-                    &[("history", "next")],
+                    if host_patch { &feeds } else { &feeds[..2] },
+                    if host_patch {
+                        &mut bindings[..1]
+                    } else {
+                        bindings
+                    },
+                    pairs,
                     "positions",
                 )
             };
+            let pair = ("history", "next");
             if base == 0 {
-                let error = invoke(&mut session, &make(), &mut output).unwrap_err();
+                let error = invoke(&mut session, &make(), &mut bindings, &[pair]).unwrap_err();
                 assert!(error.to_string().contains("live original"), "{error}");
-                assert_eq!(output.read_bytes_range(0, n).unwrap(), expected);
+                assert_eq!(
+                    bindings[output_slot].read_bytes_range(0, n).unwrap(),
+                    expected
+                );
             }
-            let result = invoke(&mut session, &history, &mut output);
+            if output_slot == 1 && valid {
+                let error =
+                    invoke(&mut session, &history, &mut bindings, &[pair, pair]).unwrap_err();
+                assert!(error.to_string().contains("requested twice"), "{error}");
+                assert_eq!(
+                    bindings[output_slot].read_bytes_range(0, n).unwrap(),
+                    expected
+                );
+            }
+            let result = invoke(&mut session, &history, &mut bindings, &[pair]);
             if valid {
                 assert!(result.unwrap()[0].is_none());
                 let full = reference
@@ -759,11 +807,88 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
                     "{error}"
                 );
             }
-            assert_eq!(output.read_bytes_range(0, n).unwrap(), expected);
+            assert_eq!(
+                bindings[output_slot].read_bytes_range(0, n).unwrap(),
+                expected
+            );
             assert_eq!(history.as_bytes().as_ptr(), address);
             assert_eq!(history.as_bytes(), original);
         }
     }
+    let mut expected_copies = vec![60; writes.len()];
+    let (mut reference, mut session) = sessions(paired_scatter_graph(shape, dtype), true);
+    let pairs = [("history", "next"), ("history_v", "next_v")];
+    let [k, v] = pairs.map(|(input, output)| {
+        session
+            .allocate_retained_kv_tail(input, output, "positions", dtype, shape, 2)
+            .unwrap()
+    });
+    // Logits are consumed by another region, so only bind the terminal outputs.
+    let mut bindings = [v, k];
+    let history_v = allocator.prepare_retained_host_cache(make(), page).unwrap();
+    let patch = Tensor::from_raw(
+        dtype,
+        vec![1, 2, 2, 3],
+        &(0x4000u16..0x400c)
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let raw = Tensor::from_raw(
+        DataType::Float8E4M3FN,
+        vec![1, 2, 2, 2],
+        &[0x38, 0x40, 0x40, 0x38, 0x38, 0x38, 0x40, 0x40],
+    )
+    .unwrap();
+    for (base, k_index) in [(1usize, 1), (3, 0)] {
+        let projection = Tensor::from_f32(&[2, 3], &[base as f32, 2., 3., 4., 5., 6.]).unwrap();
+        let slot = Tensor::from_i64(&[1, 2], &[base as i64, base as i64 + 1]).unwrap();
+        let feeds = [
+            ("history", &history),
+            ("history_v", &history_v),
+            ("positions", &slot),
+            ("patch", &patch),
+            ("raw", &raw),
+            ("projection", &projection),
+        ];
+        let full = reference.run(&feeds).unwrap();
+        let inputs = feeds.map(|(name, t)| (name, t.borrow_host().unwrap()));
+        // A bad second declaration must fail before either writer runs.
+        for binding in &mut bindings {
+            binding.write_bytes(0, &[0xa5; 24]).unwrap();
+        }
+        let err = session
+            .run_host_inputs_with_retained_kv_tails(
+                &inputs,
+                &mut bindings,
+                &[pairs[0], ("history", "next_v")],
+                "positions",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("next_v"), "{err}");
+        for binding in &mut bindings {
+            assert_eq!(binding.read_bytes_range(0, 24).unwrap(), [0xa5; 24]);
+        }
+        let outputs = session
+            .run_host_inputs_with_retained_kv_tails(&inputs, &mut bindings, &pairs, "positions")
+            .unwrap();
+        assert!(outputs[0].is_none() && outputs[2].is_none());
+        assert_eq!(outputs[1].as_ref().unwrap().as_bytes(), full[1].as_bytes());
+        for (port, idx) in [(k_index, 0), (1 - k_index, 2)] {
+            let expected: Vec<_> = full[idx]
+                .as_bytes()
+                .chunks_exact(30)
+                .flat_map(|head| head[base * 6..base * 6 + 12].iter().copied())
+                .collect();
+            assert_eq!(bindings[port].read_bytes_range(0, 24).unwrap(), expected);
+        }
+        assert_eq!(history.as_bytes(), original);
+        assert_eq!(history_v.as_bytes(), original);
+        bindings.swap(0, 1);
+        writes.extend([24, 24]);
+        expected_copies.push(48);
+    }
+    drop(session);
     let events: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
     let actual: Vec<_> = events
@@ -772,17 +897,84 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
         .map(|e| e["args"]["bytes"].as_u64().unwrap())
         .collect();
     assert_eq!(actual, writes);
-    // Only the paired ordinary calls evaluate MLX and copy full results.
+    // Only the ordinary calls and projections evaluate MLX.
     let full: Vec<_> = events
         .iter()
         .filter(|e| e["name"] == "mlx.copyout_bytes")
         .filter_map(|e| e["args"]["full"].as_u64())
         .collect();
-    assert_eq!(full, vec![60; writes.len()]);
+    assert_eq!(full, expected_copies);
     assert_eq!(
         events.iter().filter(|e| e["name"] == "mlx.eval").count(),
-        writes.len()
+        expected_copies.len()
     );
+}
+
+fn paired_scatter_graph(shape: [usize; 4], dtype: DataType) -> Graph {
+    // Two terminal TensorScatter writers share positions and have independent histories.
+    // The projected values are both an ordinary output and the source
+    // of V updates. FP8 casts keep the MLX projection between CPU regions.
+    use nxrt_ir::{Attribute, static_shape};
+    let mut graph = scatter_positions_graph(true, true, dtype, 2);
+    let positions = graph.inputs()[2];
+    let history_v = graph.create_named_value("history_v", dtype, static_shape(shape));
+    let patch_v = graph.create_named_value("patch_v", dtype, static_shape([1, 2, 2, 3]));
+    let next_v = graph.create_named_value("next_v", dtype, static_shape(shape));
+    graph.add_input(history_v);
+
+    let index = graph.create_value(DataType::Int64, static_shape([]));
+    graph.set_initializer(
+        index,
+        nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+            DataType::Int64,
+            vec![],
+            0i64.to_le_bytes().to_vec(),
+        ))),
+    );
+    let start = graph.create_value(DataType::Int64, static_shape([1]));
+    let mut gather = Node::new(
+        NodeId(3),
+        "Gather",
+        vec![Some(positions), Some(index)],
+        vec![start],
+    );
+    gather.attributes.insert("axis".into(), Attribute::Int(1));
+    graph.insert_node(gather);
+    let mut scatter = Node::new(
+        NodeId(4),
+        "TensorScatter",
+        vec![Some(history_v), Some(patch_v), Some(start)],
+        vec![next_v],
+    );
+    scatter.attributes.insert("axis".into(), Attribute::Int(2));
+    graph.insert_node(scatter);
+    let raw = graph.create_named_value("raw", DataType::Float8E4M3FN, static_shape([1, 2, 2, 2]));
+    let projection =
+        graph.create_named_value("projection", DataType::Float32, static_shape([2, 3]));
+    graph.add_input(raw);
+    graph.add_input(projection);
+    let x = graph.create_value(DataType::Float32, static_shape([1, 2, 2, 2]));
+    let logits = graph.create_named_value("logits", DataType::Float32, static_shape([1, 2, 2, 3]));
+    let narrow = graph.create_value(DataType::Float8E4M3FN, static_shape([1, 2, 2, 3]));
+    for (id, src, dst, to) in [
+        (5, raw, x, DataType::Float32),
+        (7, logits, narrow, DataType::Float8E4M3FN),
+        (8, narrow, patch_v, dtype),
+    ] {
+        let mut cast = Node::new(NodeId(id), "Cast", vec![Some(src)], vec![dst]);
+        cast.attributes
+            .insert("to".into(), Attribute::Int(i64::from(to.to_onnx())));
+        graph.insert_node(cast);
+    }
+    graph.insert_node(Node::new(
+        NodeId(6),
+        "MatMul",
+        vec![Some(x), Some(projection)],
+        vec![logits],
+    ));
+    graph.add_output(logits);
+    graph.add_output(next_v);
+    graph
 }
 
 fn scatter_positions_graph(gather: bool, eligible: bool, dtype: DataType, count: usize) -> Graph {

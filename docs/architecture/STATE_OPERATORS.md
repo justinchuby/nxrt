@@ -1989,7 +1989,7 @@ Concrete shapes must agree with all declared symbols.
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
 |`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Identity edges from that version. Flat graphs omit an unused V alias.|
-|`KVAttention(Q,S,mask?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional Boolean mask or FP32 additive bias with one to four axes. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
+|`KVAttention(Q,S,mask?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional Boolean mask or FP32 additive bias of rank zero through four. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
 State defines what persists. Operators define what it means. EPs decide how to execute it.
@@ -2158,6 +2158,7 @@ Only the row adapter fills in missing leading axes, borrowing the same data.
 
 |Graph input|Meaning|
 |---|---|
+|`[]`|One Boolean gate or FP32 bias shared by the whole score grid|
 |`[L]`|One key row shared by all queries and heads|
 |`[U,L]`|A different row per query|
 |`[Hq,1,L]`|A different row per head|
@@ -2166,13 +2167,19 @@ Only the row adapter fills in missing leading axes, borrowing the same data.
 
 A two-axis operand always indexes queries and keys. For per-lane
 `[B,L]` validity use `kv_padding`, even when B happens to equal U.
-A scalar has no key axis. Every key extent must equal L.
+A scalar has no key axis. A false scalar hides all keys. A finite scalar
+bias shifts the masked scores after softcap, including when the caller
+observes mode 2. A scalar or its private zero/negative-infinity selection
+uses one stored value. A vector `[1]` supplies an actual key axis. As with
+any other non-scalar mask, supply exactly L keys or explicitly expand
+the operand to L before the read.
 The tensor builders `kv_attention_with_options` (append),
 `kv_cross_attention_with_options` (immutable bank) and
 `kv_indexed_attention` (fixed bank) share this convention. Use capacity C
 in place of L for a fixed bank. A bounded prefix slices the last axis
-of each operand. A circular bank rotates the chronological columns for
-each lane, preserving all head and query broadcasts.
+of each non-scalar operand. A circular bank rotates the chronological
+columns for each lane, preserving all head and query broadcasts. Scalars
+pass through both operations unchanged.
 
 An immutable bank has no feedback edge. With a window or causal rule,
 append and immutable tensor readers derive [B] lengths from the observed
