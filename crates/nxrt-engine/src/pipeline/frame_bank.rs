@@ -15,6 +15,11 @@ mod memory;
 pub use memory::{EncodedFrameMemory, FrameMemoryEncoder, PlannedFrameMemory};
 mod propagation;
 pub use propagation::{FrameHistory, FramePropagation, FramePropagationInput, PropagatedFrame};
+mod update;
+pub use update::{
+    FramePredictionRequest, FrameUpdatePlan, FrameUpdateResult, FrameUpdateRuntime,
+    PropagatedFrameUpdate,
+};
 
 fn output_indices<const N: usize>(
     session: &InferenceSession,
@@ -282,8 +287,7 @@ mod tests {
         assert_eq!(*runtime.pin().unwrap().get().metadata(), 2);
     }
 
-    #[test]
-    fn frame_bank_runtime_external_mask_batch_publishes_only_after_encoding() {
+    pub(super) fn external_mask_fixture() -> (ExternalMaskFrameInitializer, FrameMemoryEncoder) {
         let limits = Limits {
             max_nodes: 32,
             max_inline_bytes: 1024,
@@ -336,13 +340,18 @@ mod tests {
         memory.output("memory_features", &features).unwrap();
         memory.output("memory_positions", &positions).unwrap();
         let memory = memory.finish().unwrap();
-        let mut propagation_encoder =
-            FrameMemoryEncoder::new(tensor_session(memory.clone())).unwrap();
-        let mut initializer = ExternalMaskFrameInitializer::new(
+        let propagation_encoder = FrameMemoryEncoder::new(tensor_session(memory.clone())).unwrap();
+        let initializer = ExternalMaskFrameInitializer::new(
             tensor_session(prediction.finish().unwrap()),
             tensor_session(memory),
         )
         .unwrap();
+        (initializer, propagation_encoder)
+    }
+
+    #[test]
+    fn frame_bank_runtime_external_mask_batch_publishes_only_after_encoding() {
+        let (mut initializer, mut propagation_encoder) = external_mask_fixture();
         let mut bank = bank_fixture();
         let prior = bank.pin().unwrap();
         let coarse = Tensor::zeros(DataType::Float32, vec![1; 4]).unwrap();

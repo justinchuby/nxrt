@@ -203,7 +203,11 @@ impl FramePropagation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::frame_bank::{FrameBankEntry, tests::bank_fixture};
+    use crate::pipeline::frame_bank::{
+        ExternalMaskFrame, FrameBankEntry, FramePredictionRequest, FrameUpdatePlan,
+        FrameUpdateRuntime, PropagatedFrameUpdate,
+        tests::{bank_fixture, external_mask_fixture},
+    };
     use nxrt_ir::DataType;
     use nxrt_mobius::builder::{GraphBuilder, Limits};
 
@@ -366,5 +370,79 @@ mod tests {
             [10.]
         );
         assert_eq!(bank.pin().unwrap().version(), prior.version());
+
+        let (initializer, encoder) = external_mask_fixture();
+        let mut driver = FrameUpdateRuntime::new(runtime, encoder, initializer);
+        let requests = || {
+            vec![FramePredictionRequest {
+                history: FrameHistory {
+                    slots: &[0],
+                    relative_offsets: &[0],
+                    pointer_slots: &[0],
+                    normalized_pointer_offsets: Some(&[0.5]),
+                },
+                input: FramePropagationInput {
+                    vision_features: &vision,
+                    vision_positions: &vision,
+                    fine_features: &skip,
+                    middle_features: &skip,
+                },
+            }]
+        };
+        let mask = Tensor::from_f32(&[1; 4], &[2.]).unwrap();
+        let external = [ExternalMaskFrame {
+            slot: 1,
+            mask: &mask,
+            image_embeddings: &skip,
+            vision_features: &vision,
+            fine_features: &skip,
+            middle_features: &skip,
+        }];
+        let apply_policy = |index, metadata: &i32, predictions: &[PropagatedFrame]| {
+            assert_eq!(*metadata, 1);
+            assert_eq!(predictions[0].high_res_mask_logits.to_vec_f32(), [35.5]);
+            Ok(FrameUpdatePlan {
+                propagated: vec![PropagatedFrameUpdate {
+                    prediction_index: index,
+                    slot: 0,
+                    mask_logits: Tensor::from_f32(&[1; 4], &[-10.])?,
+                    object_score_logits: Tensor::from_f32(&[1; 2], &[-2.])?,
+                }],
+                external_masks: &external,
+                metadata: 2,
+            })
+        };
+        let error = driver
+            .update(&mut bank, requests(), |metadata, predictions| {
+                apply_policy(1, metadata, predictions)
+            })
+            .err()
+            .expect("an invalid prediction reference must not publish");
+        assert!(format!("{error:#}").contains("references prediction 1"));
+        assert_eq!(bank.pin().unwrap().version(), prior.version());
+
+        let error = driver
+            .update(&mut bank, requests(), |metadata, predictions| {
+                let mut plan = apply_policy(0, metadata, predictions)?;
+                plan.propagated[0].mask_logits = Tensor::zeros(DataType::Int64, vec![1; 4])?;
+                Ok(plan)
+            })
+            .err()
+            .expect("a memory encoding failure must not publish");
+        assert!(format!("{error:#}").contains("encode propagated memory at frame-bank slot 0"));
+        assert_eq!(bank.pin().unwrap().version(), prior.version());
+
+        let result = driver
+            .update(&mut bank, requests(), |metadata, predictions| {
+                apply_policy(0, metadata, predictions)
+            })
+            .unwrap();
+        let next = result.initialized.version;
+        assert_eq!(next.version().epoch(), prior.version().epoch() + 1);
+        assert_eq!(*next.get().metadata(), 2);
+        assert_eq!(result.propagated[0].object_pointer.to_vec_f32(), [29.5]);
+        let memory = bank.read(&next, &[0, 1], &[0, 0], &[0, 1]).unwrap();
+        assert_eq!(memory.positions.to_vec_f32(), [-10., 8.]);
+        assert_eq!(memory.pointers.to_vec_f32(), [29.5, 2.]);
     }
 }
