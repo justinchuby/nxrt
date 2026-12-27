@@ -5007,13 +5007,16 @@ The planner chooses one page order for allocation and execution.
 
 - A single reader or readers with a common trailing frontier use one
   contiguous range.
-- Ordinary independent windows can sit next to each other in the private
-  table. Removing a whole gap shifts each trailing window and its valid
-  end equally. A leading window still starts at zero. Map each mask or
+- Independent windows can sit next to each other in the private table.
+  Removing a gap shifts each trailing window and its valid end equally.
+  A leading window still starts at zero. Map each mask or
   dynamic bias column back to its **original** key before staging.
-- Intrinsic index rules and potentially pinned linear ramps keep their
-  original offsets. A gap uses the ordinary in-range padding index.
-  The gap still costs no KV slots.
+- Compute chunk and prefix bounds against the original history. Map both
+  endpoints through the same projection as the valid length. A chunk
+  outside the valid prefix stays empty even if a sibling reads earlier keys.
+- Only a fixed linear ramp needs the original column offsets. Its gaps use
+  the ordinary in-range padding index and cost no KV slots. If a binding
+  budget forces a dynamic ramp, reconsider compaction before allocation.
 
 ```text
 16 keys per page     0..15       16..31       32..47
@@ -5177,7 +5180,7 @@ Attention input still needs `Expand` to distinguish a repeated gate
 from a short mask that hides the remaining keys.
 
 A linear bias multiplies each slope by the **absolute** key index. When
-every nonempty projection starts at key zero, the column index suffices.
+the table starts at zero and preserves offsets, the column index suffices.
 Even a local reader can then reuse an immutable ramp and let Attention
 apply its window. Distinct score edges retain separate biases.
 
@@ -5191,6 +5194,9 @@ ending at 35 may start on page 2. Column 0 then represents key 32 for
 Persistent bindings upload the ramp once, retrying after failed
 initialization. If the additional ports would exceed the binding budget,
 plan again with dynamic staging for the affected readers before compiling.
+The [mixed reader test](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+pairs a chunk with a dynamic ramp and checks a single visible logit via
+`ReduceLogSumExp`. A uniform bias error would disappear under softmax.
 The [position tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/positions.rs)
 check transfer counts and compare both schedules to direct CPU reads.
 
