@@ -1,22 +1,29 @@
 //! Bind an original conditional UNet checkpoint to a portable prediction graph.
 use super::*;
-use nxrt_ir::{Attribute, DataType, Graph, WeightRef};
-use nxrt_loader::{AdmittedSafeTensors, ExternalMappingAdmission};
+use nxrt_ir::{Attribute, DataType, Graph};
+use nxrt_loader::ExternalMappingAdmission;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits as GraphLimits, Module},
-    component::TensorBinding,
     models::diffusion::*,
-    nn::{Activation, Linear},
+    nn::Activation,
 };
 use std::sync::Arc;
 mod bind;
 mod config;
-use bind::Bindings;
+use crate::spatial::{Bindings, SpatialProfile};
 use config::Config;
 
-pub struct UnetGraph {
-    pub graph: Graph,
-    pub weights: AdmittedSafeTensors,
+pub type UnetGraph = ComponentGraph;
+impl SpatialProfile for Config {
+    fn groups(&self) -> usize {
+        self.groups
+    }
+    fn epsilon(&self) -> f32 {
+        self.eps
+    }
+    fn time_width(&self) -> Option<usize> {
+        Some(self.time)
+    }
 }
 
 fn features(width: usize) -> TimeFeatures {
@@ -40,55 +47,13 @@ impl Inventory {
     ) -> Result<UnetGraph> {
         let config = Config::parse(self).context("unet/config.json")?;
         let inspected = self.inspect_weights(Role::Denoiser, variant, limits)?;
-        let dtype = inspected.tensors().next().context("empty UNet")?.1.dtype;
-        ensure!(
-            matches!(
-                dtype,
-                DataType::Float32 | DataType::Float16 | DataType::BFloat16
-            ),
-            "unsupported UNet dtype {dtype:?}"
-        );
-        let mut tensors = BTreeMap::new();
-        for (name, t) in inspected.tensors() {
-            ensure!(
-                t.dtype == dtype,
-                "mixed UNet precision at {name}, expected {dtype:?}"
-            );
-            tensors.insert(
-                name.to_owned(),
-                TensorBinding {
-                    name: name.to_owned(),
-                    storage_dtype: dtype,
-                    storage_shape: t.shape.clone(),
-                    logical_shape: t.shape.clone(),
-                    packed_format: None,
-                },
-            );
-        }
-        let bindings = Bindings {
-            config: &config,
-            tensors,
-            dtype,
-        };
+        let bindings = Bindings::new(&config, &inspected)?;
         let graph = bindings.graph(budget)?;
-        let used = graph
-            .initializers()
-            .values()
-            .filter(|w| matches!(w, WeightRef::Unresolved { .. }))
-            .count();
-        ensure!(
-            used == bindings.tensors.len(),
-            "UNet consumed {used} of {} tensors, check for incompatible or extra parameters",
-            bindings.tensors.len()
-        );
-        Ok(UnetGraph {
-            graph,
-            weights: inspected.admit(admission)?,
-        })
+        bindings.finish(graph, inspected, admission)
     }
 }
 
-impl Bindings<'_> {
+impl Bindings<'_, Config> {
     fn graph(&self, budget: GraphLimits) -> Result<Graph> {
         let model = self.model()?;
         let c = self.config;
