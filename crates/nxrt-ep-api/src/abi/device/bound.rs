@@ -220,6 +220,30 @@ pub struct FixedDeviceSequence {
     completed: bool,
 }
 
+// Only the sequence may lend this address for writing. The mutable borrow
+// prevents a replay or a new reader until the refill completes or is dropped.
+struct RefillTarget<'a> {
+    sequence: &'a mut FixedDeviceSequence,
+    index: usize,
+    destination: HostOrtValue,
+    alignment: usize,
+}
+
+/// A completed readback for one exclusive, fixed-address feed. Neither
+/// runtime has a stream transaction outstanding on behalf of this refill.
+#[must_use = "finish the refill or drop it to keep the old input"]
+pub struct StagedDeviceRefill<'a> {
+    target: RefillTarget<'a>,
+    staging: HostStaging,
+}
+
+impl StagedDeviceRefill<'_> {
+    /// Upload synchronously without rebinding the input or recapturing.
+    pub fn finish(self) -> Result<()> {
+        self.target.upload(|_, _| Ok(self.staging))
+    }
+}
+
 // The executable must outlive all submitted work, even on a failed fence.
 // Release it before the addresses captured in its calls.
 struct CapturedCalls {
@@ -1150,16 +1174,17 @@ impl FixedDeviceSequence {
     /// Forwarded inputs cannot be refilled. A successful refill invalidates the
     /// previous outputs; an unproven transfer quarantines the sequence.
     pub fn refill_input(&mut self, call: usize, input: usize, bytes: &[u8]) -> Result<()> {
-        self.refill(call, input, bytes, &[])
+        self.refill_target(call, input, bytes.len(), &[])?
+            .write(bytes)
     }
 
-    fn refill(
+    fn refill_target(
         &mut self,
         call: usize,
         input: usize,
-        bytes: &[u8],
+        len: usize,
         idle_companions: &[BoundCall],
-    ) -> Result<()> {
+    ) -> Result<RefillTarget<'_>> {
         let calls = self.calls.as_ref().ok_or_else(|| {
             kernel_error("fixed Device sequence no longer owns its prepared calls; prepare a new sequence before refilling")
         })?;
@@ -1200,41 +1225,59 @@ impl FixedDeviceSequence {
         let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| {
             kernel_error("fixed Device refill requires a compiled numeric input dtype")
         })?;
-        if bytes.is_empty() || bytes.len() != buffer.len {
+        if len == 0 || len != buffer.len {
             return Err(kernel_error(format!(
-                "fixed Device sequence call {call} input {input} ({dtype:?} {:?}) requires {} nonempty native-endian bytes, got {}; supply the complete input",
+                "fixed Device sequence call {call} input {input} ({dtype:?} {:?}) requires {} nonempty native-endian bytes, got {len}; supply the complete input",
                 value.tensor.dims.as_deref(),
                 buffer.len,
-                bytes.len(),
             )));
         }
-        let runtime = &self.stream.stream.runtime;
+        Ok(RefillTarget {
+            index: bound.state.shared.index,
+            destination: HostOrtValue {
+                tensor: value.tensor.clone(),
+                storage: HostOrtValueStorage::BoundDeviceOutput(buffer.clone()),
+            },
+            alignment: dtype.byte_size(),
+            sequence: self,
+        })
+    }
+}
+
+impl RefillTarget<'_> {
+    fn write(self, bytes: &[u8]) -> Result<()> {
+        self.upload(|transfers, alignment| {
+            HostStaging::refill(transfers.staging.take(), bytes, alignment)
+        })
+    }
+
+    fn upload(
+        self,
+        prepare: impl FnOnce(&SyncTransfers, usize) -> Result<HostStaging>,
+    ) -> Result<()> {
+        let Self {
+            sequence,
+            index,
+            mut destination,
+            alignment,
+        } = self;
+        let runtime = &sequence.stream.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
         let action = "fixed Device input refill";
-        let transfer = self.stream.transfers.take_upload(runtime, action)?;
+        let transfers = &sequence.stream.transfers;
+        let transfer = transfers.take_upload(runtime, action)?;
         let source = HostOrtValue {
-            tensor: value.tensor.clone(),
-            storage: HostOrtValueStorage::Staging(HostStaging::refill(
-                self.stream.transfers.staging.take(),
-                bytes,
-                dtype.byte_size(),
-            )?),
+            tensor: destination.tensor.clone(),
+            storage: HostOrtValueStorage::Staging(prepare(transfers, alignment)?),
         };
-        // Every reader belongs to the idle sequence. Only this temporary
-        // destination grants write access while the reservation blocks dispatch.
-        let mut destination = HostOrtValue {
-            tensor: value.tensor.clone(),
-            storage: HostOrtValueStorage::BoundDeviceOutput(buffer.clone()),
-        };
-        let index = bound.state.shared.index;
-        self.completed = false;
+        sequence.completed = false;
         if let Err(error) = transfer.copy(index, action, &source, &mut destination) {
             return Err(reservation.quarantine(
                 (
-                    self.executable.take(),
-                    self.calls.take(),
+                    sequence.executable.take(),
+                    sequence.calls.take(),
                     source,
                     destination,
                     transfer,
@@ -1242,10 +1285,12 @@ impl FixedDeviceSequence {
                 error,
             ));
         }
-        self.stream.transfers.recycle_upload(source, transfer);
+        transfers.recycle_upload(source, transfer);
         Ok(())
     }
+}
 
+impl FixedDeviceSequence {
     /// Run in order on the retained stream and fence once. A submitted
     /// failure invalidates the sequence, including any previous outputs.
     pub fn run(&mut self) -> Result<()> {

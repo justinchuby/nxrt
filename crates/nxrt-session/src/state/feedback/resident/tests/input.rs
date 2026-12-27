@@ -1,20 +1,16 @@
 //! Ordinary feed edges between independently published recurrences.
 use super::*;
 
+mod fixed;
+
 const COPY: ResidentTransferLimits = ResidentTransferLimits {
     host_staging: 4,
     device_inputs: 4,
 };
 
 fn counter(plugin: &StrictDevicePluginSpec) -> impl Fn() -> usize + use<> {
-    // SAFETY: pair_fixture builds this image locally. Its no-argument C
-    // accessor returns size_t and we retain the image for every call.
-    let image = unsafe { libloading::Library::new(plugin.spec().library()).unwrap() };
-    move || unsafe {
-        image
-            .get::<unsafe extern "C" fn() -> usize>(b"fixture_feedback_copies\0")
-            .unwrap()()
-    }
+    let stats = fixed::probe(plugin);
+    move || stats().copies
 }
 
 fn produce(plan: &ResidentFeedbackSession, head: &ResidentHandle) -> PublishedResidentStep {
