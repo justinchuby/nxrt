@@ -268,40 +268,15 @@ impl LinearPatchTransformer {
         } else {
             (grid.embed(op, x)?, None)
         };
-        let features = TimeFeatures {
-            width: 256,
-            frequency_shift: 0.,
-            max_period: 10000.,
-            cosine_first: true,
-        };
-        let encode = |op: &mut OpBuilder<'_>, input: Value| -> Result<Value> {
-            let input = if per_patch {
-                op.reshape_to(&input, &[-1])?
-            } else {
-                input
-            };
-            features.forward(op, input)
-        };
-        let t = encode(op, time)?;
-        let mut emb = self.time.forward(op, t)?;
-        if let Some((m, input)) = guidance {
-            let f = encode(op, input)?;
-            let y = m.forward(op, f)?;
-            emb = op.add(&emb, &y)?;
-        }
-        let rows = if per_patch {
-            op.reshape_to(&emb, &[b as i64, -1, 1, d as i64])?
-        } else {
-            unsqueeze(op, &emb, &[1])?
-        };
-        let [shift, scale] = table(op, &self.output_table, &rows, d, false)?;
-        let emb = Activation::Silu.forward(op, emb)?;
-        let params = self.modulation.forward(op, emb)?;
-        let params = if per_patch {
-            op.reshape_to(&params, &[b as i64, -1, 6, d as i64])?
-        } else {
-            op.reshape_to(&params, &[0, 6, d as i64])?
-        };
+        let ([shift, scale], params) = patch_time(
+            op,
+            time,
+            guidance,
+            per_patch.then_some(b),
+            &self.time,
+            &self.modulation,
+            &self.output_table,
+        )?;
         let text = self.caption.forward(op, text)?;
         let text = self.norm.forward(op, text)?;
         for layer in &self.layers {

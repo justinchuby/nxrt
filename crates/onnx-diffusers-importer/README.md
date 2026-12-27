@@ -515,3 +515,21 @@ time, row, column order. For image conditioning, set the reference patch
 times to zero and provide the conditioned latents in the sample. Optional
 guidance uses the same shape as time. This component predicts a single
 step with external conditioning and does not encode or decode video.
+
+### Packed LTX video and Sana WM refinement
+
+Use `LtxVideo { model, batch, video_tokens, text_tokens }.import(...)`
+with `LtxModel::Video` for `LTXVideoTransformer3DModel` or
+`LtxModel::SanaWmRefiner` for `SanaWMLTX2RefinerTransformer3DModel`.
+Package the prediction with `into_transformer()`. Supply packed `sample`
+rows [batch, video tokens, channels], one already scaled `timestep` per
+token, `encoder_hidden_states` and a binary `encoder_attention_mask`.
+The output `noise_pred` retains the packed token order.
+
+Pass `video_coords` [batch, 3, video tokens] in time, height, width order.
+LTX takes its explicit coordinates. For the refiner use absolute patch
+centers in seconds and pixels, after VAE scaling and causal offset. The
+graph computes interleaved rotary phases once per invocation. This profile
+uses ungated attention and a single window without cached history. The
+refiner's unused audio modules stay in the source checkpoint. The joint
+LTX2 audio-video transformer has a separate forward contract.

@@ -48,6 +48,7 @@ pub(super) fn residual(op: &mut OpBuilder<'_>, x: &Value, gate: &Value, y: Value
 }
 
 pub mod linear;
+pub mod packed;
 mod rotary;
 pub mod video;
 use rotary::VolumeRotation;
@@ -604,4 +605,55 @@ fn caption_bias(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
     let delta = op.onnx("Sub", &[mask.into(), Input::F32(1.)], &[])?;
     let bias = op.onnx("Mul", &[(&delta).into(), Input::F32(10000.)], &[])?;
     unsqueeze(op, &bias, &[1, 2])
+}
+
+/// Shared six-way block modulation and final affine parameters. Per-patch
+/// timesteps flatten for the sinusoid projection, then recover the batch axis.
+fn patch_time(
+    op: &mut OpBuilder<'_>,
+    time: Value,
+    guidance: Option<(&Mlp, Value)>,
+    patch_batch: Option<usize>,
+    embedding: &Mlp,
+    modulation: &Linear,
+    output_table: &Parameter,
+) -> Result<([Value; 2], Value)> {
+    let d = modulation.input_width();
+    let per_patch = patch_batch.is_some();
+    let b = patch_batch.unwrap_or(1);
+    let features = TimeFeatures {
+        width: 256,
+        frequency_shift: 0.,
+        max_period: 10000.,
+        cosine_first: true,
+    };
+    let encode = |op: &mut OpBuilder<'_>, input: Value| -> Result<Value> {
+        let input = if per_patch {
+            op.reshape_to(&input, &[-1])?
+        } else {
+            input
+        };
+        features.forward(op, input)
+    };
+    let t = encode(op, time)?;
+    let mut emb = embedding.forward(op, t)?;
+    if let Some((m, input)) = guidance {
+        let f = encode(op, input)?;
+        let y = m.forward(op, f)?;
+        emb = op.add(&emb, &y)?;
+    }
+    let rows = if per_patch {
+        op.reshape_to(&emb, &[b as i64, -1, 1, d as i64])?
+    } else {
+        unsqueeze(op, &emb, &[1])?
+    };
+    let [shift, scale] = table(op, output_table, &rows, d, false)?;
+    let emb = Activation::Silu.forward(op, emb)?;
+    let params = modulation.forward(op, emb)?;
+    let params = if per_patch {
+        op.reshape_to(&params, &[b as i64, -1, 6, d as i64])?
+    } else {
+        op.reshape_to(&params, &[0, 6, d as i64])?
+    };
+    Ok(([shift, scale], params))
 }
