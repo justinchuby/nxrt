@@ -1222,6 +1222,25 @@ preprocessing:
 }
 
 #[test]
+fn adjusted_pixel_area_resize_matches_pinned_processor_geometry() {
+    use crate::image::transform::{adjusted_pixel_area_dimensions, pixel_area_dimensions};
+
+    for (width, height, min_pixels, expected) in [
+        (16, 256, 200704, (128, 1792)),
+        (8000, 32, 200704, (6400, 32)),
+        (80, 48, 1, (64, 64)),
+        (149, 100, 200704, (576, 384)),
+        (3000, 2000, 200704, (1888, 1248)),
+    ] {
+        assert_eq!(
+            adjusted_pixel_area_dimensions(width, height, min_pixels, 2408448, 32).unwrap(),
+            expected,
+        );
+    }
+    assert!(pixel_area_dimensions(8000, 32, 200704, 2408448, 32).is_err());
+}
+
+#[test]
 fn qwen_area_resize_and_temporal_patch_packing_are_executable() {
     const PROGRAM: &str = r#"
 preprocessing:
