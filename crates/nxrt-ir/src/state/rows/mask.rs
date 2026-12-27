@@ -89,6 +89,16 @@ pub enum KvMaskKeys {
     FullOrSingleton,
 }
 
+/// Chronological predicates use the observed key count L and trailing
+/// query position q = L - U + i, independent of pages and position IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvIndexRule {
+    /// Integer division truncates toward zero, including for negative queries.
+    SameChunk { size: NonZeroUsize },
+    /// Keep k < length or k <= q, then intersect with any other constraints.
+    BidirectionalPrefix { length: usize },
+}
+
 /// Required score capabilities in addition to scale, softcap and visibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvScoreKind {
@@ -104,11 +114,9 @@ pub enum KvScoreKind {
     },
     /// Chronological key index times the query head's slope after capping.
     Linear { masked: bool, shared_heads: bool },
-    /// Chronological keys in the trailing query's own chunk.
-    SameChunk { size: NonZeroUsize },
-    /// Same-chunk membership intersected with Boolean visibility.
-    MaskedChunk {
-        size: NonZeroUsize,
+    Indices {
+        rule: KvIndexRule,
+        masked: bool,
         shared_heads: bool,
     },
     /// A coordinate rule, optionally intersected with compact key validity.
@@ -162,8 +170,8 @@ pub enum KvScore<'a> {
         rule: KvPositionRule<&'a [f32]>,
     },
     Mask(KvRowMask<'a>),
-    SameChunk {
-        size: NonZeroUsize,
+    Indices {
+        rule: KvIndexRule,
         visible: Option<([usize; 4], &'a [u8])>,
     },
     Linear {
@@ -174,7 +182,7 @@ pub enum KvScore<'a> {
 
 pub(super) enum RowTerm {
     Linear(Box<[f32]>),
-    SameChunk(NonZeroUsize),
+    Indices(KvIndexRule),
     Positions {
         name: String,
         rule: KvPositionRule<Box<[f32]>>,
@@ -216,11 +224,11 @@ impl ScoreSource {
                         masked,
                         shared_heads,
                     },
-                    RowTerm::SameChunk(size) if masked => KvScoreKind::MaskedChunk {
-                        size: *size,
+                    RowTerm::Indices(rule) => KvScoreKind::Indices {
+                        rule: *rule,
+                        masked,
                         shared_heads,
                     },
-                    RowTerm::SameChunk(size) => KvScoreKind::SameChunk { size: *size },
                 })
             }
         }
@@ -281,7 +289,14 @@ impl ScoreSource {
             projection::ScoreTerm::Broadcast(input, target) => {
                 return direct(input, plan.scalar_score(id) || target.repeats_keys());
             }
-            projection::ScoreTerm::SameChunk(size) => RowTerm::SameChunk(size.try_into().ok()?),
+            projection::ScoreTerm::SameChunk(size) => RowTerm::Indices(KvIndexRule::SameChunk {
+                size: size.try_into().ok()?,
+            }),
+            projection::ScoreTerm::BidirectionalPrefix(length) => {
+                RowTerm::Indices(KvIndexRule::BidirectionalPrefix {
+                    length: length.try_into().ok()?,
+                })
+            }
             projection::ScoreTerm::Positions(keys, rule) => {
                 if !inputs.contains(&keys) {
                     return None;

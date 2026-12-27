@@ -82,7 +82,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 KvScore::Mask(KvRowMask::Boolean(shape, data)) => Some((shape, data)),
                 KvScore::Positions { visible, .. }
                 | KvScore::Linear { visible, .. }
-                | KvScore::SameChunk { visible, .. } => visible,
+                | KvScore::Indices { visible, .. } => visible,
                 KvScore::Plain | KvScore::Mask(KvRowMask::Additive(..)) => None,
                 KvScore::Mask(KvRowMask::Coordinates(..) | KvRowMask::ValidLength(_)) => {
                     return Err(EpError::KernelFailed(
@@ -194,7 +194,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                         slopes[if slopes.len() == 1 { 0 } else { head }],
                     )),
                     KvScore::Plain
-                    | KvScore::SameChunk { .. }
+                    | KvScore::Indices { .. }
                     | KvScore::Mask(
                         KvRowMask::Coordinates(..)
                         | KvRowMask::ValidLength(_)

@@ -1,7 +1,7 @@
 //! Single-lane reads, functional appends, or both at one history version.
 mod group;
 mod mask;
-pub use mask::{KvMaskKeys, KvPositionRule, KvRowMask, KvScore, KvScoreKind};
+pub use mask::{KvIndexRule, KvMaskKeys, KvPositionRule, KvRowMask, KvScore, KvScoreKind};
 use mask::{RowTerm, ScoreSource};
 mod schedule;
 pub use schedule::KvRowWave;
@@ -307,7 +307,7 @@ impl KvRowRegion {
                 },
                 score_source: mask,
                 shared_score_rows: mask.is_none_or(|id| {
-                    // Coordinate and chunk predicates depend on the query
+                    // Coordinate and index predicates depend on the query
                     // even when the key validity input is shared.
                     let visible = match plan.score_rule(id) {
                         Some(rule)
@@ -759,8 +759,8 @@ impl KvRowRegion {
                                     }
                                 }
                                 RowTerm::Linear(slopes) => KvScore::Linear { slopes, visible },
-                                RowTerm::SameChunk(size) => KvScore::SameChunk {
-                                    size: *size,
+                                RowTerm::Indices(rule) => KvScore::Indices {
+                                    rule: *rule,
                                     visible,
                                 },
                             }

@@ -560,6 +560,19 @@ visibility or `None`. The predicate compares chunk membership. Set
 `causal_options.visibility.causal` to exclude later keys in that chunk.
 See [chunk membership](STATE_OPERATORS.md#chunk-membership) for costs.
 
+For a bidirectional prompt and causal suffix, put the prompt in the
+history before reading it. A prefix of four lets query 0 see keys 0–3
+and query 5 see keys 0–5. Leave the reader's causal flag off.
+
+```rust
+let mask = nxrt_mobius::nn::prefix_lm_mask(op, &q, &next, 4, Some(&keep))?;
+let context = next.attention_with_options(op, &q, Default::default(), Some(&mask))?;
+```
+
+The length counts chronological slots, including padding. See
+[bidirectional prefixes](STATE_OPERATORS.md#bidirectional-prefixes) for
+the proof and the cost of each execution path.
+
 For append-order ALiBi, derive the bias from the same version the query
 reads. Share the resulting value among readers with identical slopes.
 

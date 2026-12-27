@@ -2800,12 +2800,50 @@ The CPU paged path requires the two exact length sources, axes, positive
 identical constant divisors and unit steps. It intersects each chunk
 with the reader window and optional causal bound. Integer division truncates
 toward zero even when U exceeds L. Direct reads avoid materializing both
-the U × L predicate and the full KV tensors. `SameChunk` needs no mask
-input. `MaskedChunk` also consumes Boolean visibility. An observable
+the U × L predicate and the full KV tensors. `KvScoreKind::Indices`
+describes the index rule, whether it consumes Boolean visibility and
+whether heads share that operand. An observable
 intermediate or an EP without support for this rule can require
 tensor execution, including the full predicate and a history export.
 The [chunk tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/chunk.rs)
 compare direct, decomposed and reloaded tensor graphs on the same inputs.
+
+#### Bidirectional prefixes
+
+Prefix LM gives each query access to the whole prompt and to causal
+history. For a fixed prefix length P, key k is visible when
+`k < P || k <= q`. A causal sliding window with a retained prefix
+would still hide later prompt tokens. The two rules differ at query 0.
+
+```text
+P = 3, L = 5, U = 5      keys 0 1 2 3 4
+                 query 0      + + + . .
+                 query 1      + + + . .
+                 query 2      + + + . .
+                 query 3      + + + + .
+                 query 4      + + + + +
+```
+
+Mobius emits `Or(Less(k,P), LessOrEqual(k,q))` with the same trailing
+indices as chunk membership. The proof requires a nonnegative inline
+INT64 scalar, the same key range in both comparisons and the actual
+query and observed KV version. It survives tensor export and reload.
+Per-request lengths can still use an explicit Boolean mask.
+
+The direct CPU row path clips the exclusive end to `max(P, q + 1)`
+within the observed history. Padding, reader windows and an explicit
+causal flag further restrict this interval. Padding never renumbers the
+prefix. For U > L, queries preceding key zero can still see prefix keys.
+No query can read keys absent from the selected version. Supply the
+complete prompt before computing representations that need it.
+
+The [32K case](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/chunk.rs)
+gives 32 queries a single 32 KiB padding row and bounds calling-thread
+allocations during the read below the 1 MiB Boolean grid alone. A tensor
+fallback may construct that grid. The compiled replica stages per-query
+rows for grouped reads. For a single trailing query without padding,
+all present keys satisfy the predicate, so the replica binds lengths
+without uploading a mask. Neither path shortens the underlying history.
 
 #### Explicit position history
 
