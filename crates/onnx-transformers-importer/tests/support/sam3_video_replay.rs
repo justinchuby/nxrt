@@ -6,6 +6,10 @@ use nxrt_engine::pipeline::frame_bank::{
     FramePropagationInput, FrameUpdatePlan, FrameUpdateRuntime, PropagatedFrameUpdate,
     PyramidFrameDetector,
 };
+use nxrt_preprocess::{
+    image::{ImagePreprocessor, ImageTensorData},
+    video_input::{SampledVideo, VideoStreamInfo},
+};
 use nxrt_session::{
     ExecutionProviderOrder,
     state::{BundleOwner, InvocationSession, StateHandle, StateValue},
@@ -18,7 +22,9 @@ use onnx_transformers_importer::{
     import_sam3_tracker_video_external_mask_components, import_sam3_video_detection_filter,
     import_sam3_video_detector_vision_checkpoint, import_sam3_video_frame_planner,
 };
-use onnx_transformers_importer::{Sam3VideoFramePlan, finish_sam3_video_results};
+use onnx_transformers_importer::{
+    Sam3VideoFramePlan, finish_sam3_video_results, import_sam3_video_frame_program,
+};
 use std::{borrow::Cow, collections::BTreeMap, num::NonZeroUsize};
 
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
@@ -164,7 +170,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let admission = Arc::new(Admission::default());
     let vision = import_sam3_tracker_video_vision_checkpoint(&path, admission.clone(), options)
         .unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(vision.image_shape, [1, 4, 4]);
+    assert_eq!(vision.image_shape, [3, 4, 4]);
     let path = root.join("wrapped_video_replay");
     fs::create_dir(&path).unwrap();
     for weight in &mut tensors {
@@ -219,6 +225,23 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         "tracker_config": config,
     });
     write_checkpoint(&path, &config, &tensors, true);
+    fs::write(
+        path.join("processor_config.json"),
+        json!({
+            "processor_class": "Sam3VideoProcessor",
+            "image_processor": {
+                "image_processor_type": "Sam3ImageProcessor",
+                "size": {"height": 4, "width": 4},
+                "rescale_factor": 1. / 128.,
+                "image_mean": [0., 0., 0.],
+                "image_std": [1., 1., 1.],
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let program = import_sam3_video_frame_program(&path, options).unwrap();
+    let preprocessor = ImagePreprocessor::from_input_and_program(&[1, 3, 4, 4], &program).unwrap();
     let policy = import_sam3_video_frame_planner(&path, options).unwrap();
     let projection = policy
         .build_output_mask_projection(options.graph_limits)
@@ -240,7 +263,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         .expect("combined output budget must reject two masks");
     assert!(error.to_string().contains("35-pixel output budget"));
     let mut complete_output =
-        |plan: &Sam3VideoFramePlan, visible: BTreeMap<usize, Cow<'_, [f32]>>| {
+        |plan: &Sam3VideoFramePlan, visible: BTreeMap<usize, Cow<'_, [f32]>>, size| {
             let scores = plan.output_scores().collect::<Vec<_>>();
             assert!(
                 visible
@@ -459,10 +482,35 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     for frame in 0..3 {
         let prior = state.pin().unwrap();
         let committed = prior.get();
-        let pixels = (0..16)
-            .map(|pixel| 0.5 + frame as f32 * 0.25 + pixel as f32 * 0.0625)
+        let rgb = (0..35)
+            .flat_map(|pixel| [(64 + frame * 32 + pixel * 3) as u8, 17, 237])
             .collect::<Vec<_>>();
-        let pixels = Tensor::from_f32(&[1, 1, 4, 4], &pixels).unwrap();
+        let prepared = preprocessor
+            .preprocess_sampled_video_frames(SampledVideo {
+                info: VideoStreamInfo {
+                    width: 7,
+                    height: 5,
+                    fps: 24.,
+                    frame_count: 3,
+                },
+                indices: vec![frame as u32],
+                frames: vec![rgb],
+            })
+            .unwrap();
+        let original = prepared.tensor("original_sizes").unwrap();
+        let ImageTensorData::Int64(hw) = &original.data else {
+            panic!("expected original frame dimensions as Int64 [height, width]");
+        };
+        assert_eq!(hw, &[5, 7]);
+        let [height, width]: [i64; 2] = hw.as_slice().try_into().unwrap();
+        let original_size =
+            [height, width].map(|n| NonZeroUsize::new(usize::try_from(n).unwrap()).unwrap());
+        let prepared = prepared.tensor("pixel_values").unwrap();
+        assert_eq!(prepared.shape, [1, 3, 4, 4]);
+        let ImageTensorData::Fp32(nchw) = &prepared.data else {
+            panic!("expected Float32 normalized frame");
+        };
+        let pixels = Tensor::from_f32(&[1, 3, 4, 4], nchw).unwrap();
         let features = parent_vision.run(&[("pixel_values", &pixels)]).unwrap();
         let standalone = vision_session.run(&[("pixel_values", &pixels)]).unwrap();
         assert_eq!(features.len(), standalone.len());
@@ -706,8 +754,11 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                             })
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
-                    let visible =
-                        complete_output(&first, policy.output_masks(&first, &[], detections)?)?;
+                    let visible = complete_output(
+                        &first,
+                        policy.output_masks(&first, &[], detections)?,
+                        original_size,
+                    )?;
                     Ok((
                         FrameUpdatePlan {
                             propagated: vec![],
@@ -772,7 +823,11 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 assert!(policy_frame.update.new_objects.is_empty());
                 assert!(policy_frame.removed.is_empty());
                 let memory = policy_frame.prepare_memory(&tracks, &[], pixels)?;
-                let visible = complete_output(&policy_frame, policy.output_masks(&policy_frame, &tracks, &[])?)?;
+                let visible = complete_output(
+                    &policy_frame,
+                    policy.output_masks(&policy_frame, &tracks, &[])?,
+                    original_size,
+                )?;
                 assert_eq!(memory.object_ids, [0]);
                 assert!(memory.reconditioned.is_empty());
                 let mut next = metadata.clone();
@@ -916,15 +971,17 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         backbone["image_size"] = json!(4);
         backbone["patch_size"] = json!(2);
         backbone["pretrain_image_size"] = json!(6);
+        backbone["num_channels"] = json!(3);
         for tensor in &mut tensors {
             if tensor.name.ends_with("patch_embeddings.projection.weight") {
-                tensor.shape = vec![4, 1, 2, 2];
-                tensor.bytes = [
-                    1_f32, 0., 0., 0., -1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
-                ]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect();
+                tensor.shape = vec![4, 3, 2, 2];
+                let mut coefficients = [0f32; 48];
+                coefficients[0] = 1.;
+                coefficients[12] = -1.;
+                tensor.bytes = coefficients
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
             } else if tensor.name.ends_with(".proj1.weight") {
                 let input = tensor.shape[1];
                 let mut weights = vec![0_f32; 8 * input];
