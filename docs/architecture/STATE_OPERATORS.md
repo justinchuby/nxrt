@@ -2234,14 +2234,37 @@ let captured = cycle.captured_count(); // 0, 1 or 2 directions
   stable addresses. To change one, release its original uploaded tensor and
   other readers, then call `cycle.refill_input(graph_index, bytes)`.
 - A retained fork, candidate, output or prepared reader blocks overwriting
-  its allocation. Release the reader or explicitly use fresh storage with
-  `enqueue`. After switching to a different bank, prepare a new cycle.
-  A submitted error never advances the head. Discard an invalidated cycle.
-  Failed fences still quarantine the runtime.
+  its allocation. Strict `run` aborts that reservation. Use `try_run` to
+  keep the same writer, base version, receipt and cancellation handle.
+  Only a pinned destination can return the ticket, before any submission.
+  An invalid binding, replay error or failed fence is an error even if a
+  retry might seem safe. Discard an invalidated cycle. An unproven fence
+  quarantines the runtime, including other cycles with pinned outputs.
 - The [ABI wrapper](../../crates/nxrt-ep-api/src/abi/device/bound/feedback.rs)
   privately owns both sequences. Each backing appears once in each call.
   Any additional owner prevents writing. No public mutable alias, state
   pointer embedded in the model or new plugin extension is required.
+
+For example, a child reading A can encounter B pinned by its parent.
+The child can run A → C with fresh output loans. The parent keeps its
+executables and can run B → A once all readers of A retire.
+
+```rust
+let ready = match cycle.try_run(ticket)? {
+    ResidentCycleRun::Ready(step) => step,
+    ResidentCycleRun::Pinned { ticket, .. } => {
+        // Supply this step's ordinary feeds and independent output storage.
+        plan.enqueue(ticket, &feeds, &mut spare, &mut scratch)?.finish()?
+    }
+};
+let committed = ready.publish()?;
+```
+
+Prepare a new cycle for the child after committing C. If spare storage
+is unavailable, release the readers and retry the original ticket on the
+same cycle, or drop it to abort. Holding a ticket excludes other writers
+on that branch. Feed contents are caller-managed, so keep them stable
+across retries of the same computation.
 
 The C fixture exercises both captured directions and checks the final
 position and velocity against eight reference steps. It rejects extra

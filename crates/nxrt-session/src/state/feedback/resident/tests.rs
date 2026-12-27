@@ -649,19 +649,29 @@ fn cycle_history(plugin: StrictDevicePluginSpec, capture: bool, expected: usize)
     // Retry A -> B. Direction must not have advanced on the aborted call.
     cycle.run(reserve(&head)).unwrap().publish().unwrap();
     assert_eq!(head.version().unwrap().epoch(), 1);
-    assert!(cycle.run(reserve(&head)).is_err());
+    let ticket = reserve(&head);
+    let receipt = ticket.receipt();
+    let ResidentCycleRun::Pinned { output: 0, ticket } = cycle.try_run(ticket).unwrap() else {
+        panic!("fork must protect the first bank")
+    };
     drop(fork);
-    assert!(
-        cycle
-            .run(reserve(&head))
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("still pinned")
-    );
+    let ResidentCycleRun::Pinned { ticket, .. } = cycle.try_run(ticket).unwrap() else {
+        panic!("prepared reader still owns the first bank")
+    };
+    assert_eq!(cycle.captured_count(), expected.min(1));
+    assert_eq!(receipt.outcome(), None);
+    assert!(matches!(
+        head.reserve(ticket.base().version()),
+        Err(StateConflict::Busy)
+    ));
     drop(reader);
-    let (mut x, mut v) = (4., 3.);
-    for _ in 1..8 {
+    cycle.run(ticket).unwrap().publish().unwrap();
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(head.version().unwrap()))
+    );
+    let (mut x, mut v) = (11., 7.);
+    for _ in 2..8 {
         cycle.run(reserve(&head)).unwrap().publish().unwrap();
         v += x;
         x += v;
@@ -676,6 +686,46 @@ fn cycle_history(plugin: StrictDevicePluginSpec, capture: bool, expected: usize)
         .unwrap();
     assert_eq!(host.get("x").unwrap().to_vec_f32(), [x]);
     assert_eq!(host.get("v").unwrap().to_vec_f32(), [v]);
+}
+
+#[test]
+fn pinned_cycle_can_diverge_with_independent_loans_on_the_same_attempt() {
+    let (_dir, plugin) = pair_fixture("branch", "feedback-pair");
+    let (plan, parent) = paired_plan(plugin, false);
+    let fork = parent.pin().unwrap().fork();
+    let mut cycle = plan
+        .prepare_cycle(parent.pin().unwrap().get(), &[], &mut loans(&plan), true)
+        .unwrap();
+    cycle.run(reserve(&parent)).unwrap().publish().unwrap();
+
+    // The fork reads A. Its destination B belongs to the parent.
+    let ticket = reserve(&fork);
+    let receipt = ticket.receipt();
+    let ResidentCycleRun::Pinned { ticket, .. } = cycle.try_run(ticket).unwrap() else {
+        panic!("parent must keep its committed bank")
+    };
+    let ready = plan
+        .enqueue(ticket, &[], &mut loans(&plan), &mut Vec::new())
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!(receipt.outcome(), None);
+    ready.publish().unwrap();
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(fork.version().unwrap()))
+    );
+
+    // A is now free. The original cycle can run B -> A without rebinding.
+    assert_eq!(cycle.captured_count(), 1);
+    cycle.run(reserve(&parent)).unwrap().publish().unwrap();
+    assert_eq!(cycle.captured_count(), 2);
+    let host = HostTensorAllocator::standalone();
+    for (head, x, v) in [(parent, 11., 7.), (fork, 4., 3.)] {
+        let state = head.pin().unwrap().get().download(&host).unwrap();
+        assert_eq!(state.get("x").unwrap().to_vec_f32(), [x]);
+        assert_eq!(state.get("v").unwrap().to_vec_f32(), [v]);
+    }
 }
 
 #[test]
@@ -728,7 +778,7 @@ fn cycle_rejects_uncertified_calls_incomplete_mappings_and_unrelated_banks() {
         .unwrap()
         .publish()
         .unwrap();
-    let error = cycle.run(reserve(&head)).err().unwrap();
+    let error = cycle.try_run(reserve(&head)).err().unwrap();
     assert!(error.to_string().contains("complete input bank"));
     assert_eq!(cycle.captured_count(), 0);
     assert_eq!(head.version().unwrap().epoch(), 1);
@@ -802,8 +852,18 @@ fn fixed_feedback_refill_and_submission_failure_preserve_the_head() {
             3f32.to_ne_bytes()
         );
         // The ordinary output is common to both directions.
-        assert!(cycle.run(reserve(&head)).is_err());
+        let ticket = reserve(&head);
+        let cancel = ticket.cancellation();
+        let ResidentCycleRun::Pinned { output: 0, ticket } = cycle.try_run(ticket).unwrap() else {
+            panic!("ordinary output must remain pinned")
+        };
         drop(first);
+        assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+        assert!(matches!(
+            cycle.try_run(ticket),
+            Err(SessionError::StateConflict(StateConflict::Cancelled))
+        ));
+        assert_eq!(cycle.captured_count(), 1);
         cycle.refill_input(1, &5f32.to_ne_bytes()).unwrap();
         let second = cycle.run(reserve(&head)).unwrap().publish().unwrap();
         assert_eq!(
@@ -813,8 +873,24 @@ fn fixed_feedback_refill_and_submission_failure_preserve_the_head() {
         drop(second);
         assert_eq!(cycle.captured_count(), 2);
         let previous = head.version().unwrap();
+        // A sibling on the same runtime wants to write back to the
+        // parent's current bank. A lost fence must supersede contention.
+        let sibling = head.pin().unwrap().fork();
+        let input = plan.upload_input(1, &2f32.to_ne_bytes()).unwrap();
+        let mut other = plan
+            .prepare_cycle(
+                sibling.pin().unwrap().get(),
+                &[&input],
+                &mut loans(&plan),
+                false,
+            )
+            .unwrap();
+        other.run(reserve(&sibling)).unwrap().publish().unwrap();
         cycle.refill_input(1, &control.to_ne_bytes()).unwrap();
-        let error = cycle.run(reserve(&head)).err().unwrap().to_string();
+        let ticket = reserve(&head);
+        let receipt = ticket.receipt();
+        let error = cycle.try_run(ticket).err().unwrap().to_string();
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
         assert!(error.contains("fixture replay error"), "{error}");
         assert_eq!(
             error.contains("fixture replay fence failed"),
@@ -823,9 +899,15 @@ fn fixed_feedback_refill_and_submission_failure_preserve_the_head() {
         );
         assert_eq!(head.version().unwrap(), previous);
         assert!(cycle.run(reserve(&head)).is_err());
+        let blocked = other.try_run(reserve(&sibling));
         if control == -2. {
+            assert!(blocked.err().unwrap().to_string().contains("Quarantined"));
             assert!(plan.stream().allocate(4).is_err());
         } else {
+            assert!(matches!(
+                blocked,
+                Ok(ResidentCycleRun::Pinned { output: 1, .. })
+            ));
             let pin = head.pin().unwrap();
             assert_eq!(
                 plan.stream().readback(pin.get().get("x").unwrap()).unwrap(),

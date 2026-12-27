@@ -1,7 +1,7 @@
 use super::*;
 mod feedback;
 mod queue;
-pub use feedback::FixedDeviceFeedback;
+pub use feedback::{FixedDeviceFeedback, FixedFeedbackRun};
 use queue::QueueEdge;
 
 /// Caller-owned stream and allocator from one exact compiled Device runtime.
