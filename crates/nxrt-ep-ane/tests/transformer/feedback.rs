@@ -1,6 +1,6 @@
 //! Direct ANE bank execution under the shared session publication protocol.
 use super::*;
-use nxrt_ep_ane::{AneExecutionProvider, AneFeedbackState};
+use nxrt_ep_ane::{AneExecutionProvider, AneFeedbackState, FeedbackCapacity};
 use nxrt_ep_api::{DevicePtr, DevicePtrMut, EpConfig, ExecutionProvider, TensorMut, TensorView};
 use nxrt_ir::DeviceId;
 use nxrt_session::state::{StateConflict, StateHandle, WriteOutcome};
@@ -34,11 +34,34 @@ fn feedback_rejects_invalid_ports_and_size_before_device_access() {
     let mut g = graph(Float16);
     let check = |g: &Graph, links: &[(usize, usize)], count, limit, msg: &str| {
         let e = ep
-            .compile_feedback(g, links, count, limit)
+            .compile_feedback(
+                g,
+                links,
+                FeedbackCapacity {
+                    banks: count,
+                    lanes: 1,
+                    max_surface_bytes: limit,
+                },
+            )
             .err()
             .expect("must reject");
         assert!(e.to_string().contains(msg), "{e}");
     };
+    for lanes in [0, 2, usize::MAX] {
+        let err = ep
+            .compile_feedback(
+                &g,
+                &LINKS,
+                FeedbackCapacity {
+                    banks: 2,
+                    lanes,
+                    max_surface_bytes: 4096,
+                },
+            )
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("lanes"), "{err}");
+    }
     check(&g, &[], 2, 4096, "at least one");
     check(&g, &LINKS, 1, 4096, "two banks");
     check(&g, &[(2, 0), (2, 2)], 2, 4096, "duplicate feedback input");
@@ -55,6 +78,25 @@ fn feedback_rejects_invalid_ports_and_size_before_device_access() {
     check(&g, &LINKS, 2, 4096, "equal fixed");
 }
 
+fn input<T>(data: &[T; 16], dtype: DataType) -> TensorView<'_> {
+    TensorView::new(
+        DevicePtr(data.as_ptr().cast()),
+        dtype,
+        &SHAPE,
+        &STRIDES,
+        DeviceId::cpu(),
+    )
+}
+fn output<T>(data: &mut [T; 16], dtype: DataType) -> TensorMut<'_> {
+    TensorMut::new(
+        DevicePtrMut(data.as_mut_ptr().cast()),
+        dtype,
+        &SHAPE,
+        &STRIDES,
+        DeviceId::cpu(),
+    )
+}
+
 fn exercise<T: Copy + std::fmt::Debug + PartialEq>(
     dtype: DataType,
     encode: fn(f32) -> T,
@@ -64,7 +106,17 @@ fn exercise<T: Copy + std::fmt::Debug + PartialEq>(
         options: [("allow_fp16_compute".into(), "1".into())].into(),
     })?;
     let g = graph(dtype);
-    let make = |banks, limit| ep.compile_feedback(&g, &LINKS, banks, limit);
+    let make = |banks, limit| {
+        ep.compile_feedback(
+            &g,
+            &LINKS,
+            FeedbackCapacity {
+                banks,
+                lanes: 1,
+                max_surface_bytes: limit,
+            },
+        )
+    };
     let mut plan = make(3, 1 << 20)?;
     let storage = plan.storage();
     assert_eq!(storage.state_bytes, 32 * std::mem::size_of::<T>());
@@ -82,24 +134,6 @@ fn exercise<T: Copy + std::fmt::Debug + PartialEq>(
             .contains("budget")
     );
     let mut other = make(3, total)?;
-    fn input<T>(data: &[T; 16], dtype: DataType) -> TensorView<'_> {
-        TensorView::new(
-            DevicePtr(data.as_ptr().cast()),
-            dtype,
-            &SHAPE,
-            &STRIDES,
-            DeviceId::cpu(),
-        )
-    }
-    fn output<T>(data: &mut [T; 16], dtype: DataType) -> TensorMut<'_> {
-        TensorMut::new(
-            DevicePtrMut(data.as_mut_ptr().cast()),
-            dtype,
-            &SHAPE,
-            &STRIDES,
-            DeviceId::cpu(),
-        )
-    }
     let vals =
         |factor: f32, offset: f32| std::array::from_fn(|i| encode(i as f32 * factor + offset));
     let a = vals(1., 0.);
@@ -205,4 +239,115 @@ fn resident_feedback_keeps_pinned_versions_across_abort_and_reuse() -> Result<()
     lock.lock()?;
     exercise(Float16, f16::from_f32)?;
     exercise(DataType::Float32, |v| v)
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine and IOSurfaces"]
+fn async_feedback_isolates_cancelled_and_replacement_writers() -> Result<()> {
+    use std::time::Duration;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+
+    let mut ep = AneExecutionProvider::default();
+    ep.initialize(&EpConfig {
+        options: [("allow_fp16_compute".into(), "1".into())].into(),
+    })?;
+    let dtype = DataType::Float32;
+    let g = graph(dtype);
+    let build = |lanes, max_surface_bytes| {
+        ep.compile_feedback(
+            &g,
+            &LINKS,
+            FeedbackCapacity {
+                banks: 3,
+                lanes,
+                max_surface_bytes,
+            },
+        )
+    };
+    let single = build(1, 1 << 20)?.storage();
+    let required = single.bank_bytes + 2 * single.staging_bytes;
+    assert!(
+        build(2, required - 1)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("budget")
+    );
+    let mut plan = build(2, required)?;
+    let storage = plan.storage();
+    assert_eq!(storage.lanes, 2);
+    assert_eq!(storage.bank_bytes, single.bank_bytes);
+    assert_eq!(storage.staging_bytes, single.staging_bytes * 2);
+    println!("async {storage:?}");
+    let seed = [input(&[1f32; 16], dtype), input(&[4f32; 16], dtype)];
+    let head = StateHandle::new(plan.seed(&seed)?);
+    let first = head.reserve(&head.version()?)?;
+    let mut data = [2f32; 16];
+    let old = plan.submit(first.base().get(), &[input(&data, dtype)])?;
+    assert_eq!(first.cancellation().cancel(), WriteOutcome::Aborted);
+    let retry = head.reserve(&head.version()?)?;
+    data.fill(3.);
+    let fresh = plan.submit(retry.base().get(), &[input(&data, dtype)])?;
+    data.fill(-100.);
+    // Even completed requests own their ordinary outputs until consumed.
+    assert!(fresh.wait_timeout(Duration::from_secs(30)));
+    assert!(fresh.is_finished());
+    let busy = plan
+        .submit(retry.base().get(), &[input(&data, dtype)])
+        .err()
+        .unwrap();
+    assert!(busy.to_string().contains("lanes are busy"), "{busy}");
+    assert!(
+        plan.seed(&seed)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("pinned")
+    );
+    let mut y = [-1f32; 16];
+    assert!(
+        plan.stage(
+            retry.base().get(),
+            &[input(&data, dtype)],
+            &mut [output(&mut y, dtype)]
+        )
+        .is_err()
+    );
+    assert_eq!(y, [-1.; 16]);
+    let accepted = fresh.finish(&mut [output(&mut y, dtype)])?;
+    assert_eq!(y, [11.; 16]);
+    retry.publish(accepted)?;
+    let stale = old.finish(&mut [output(&mut y, dtype)])?;
+    assert_eq!(y, [9.; 16]);
+    assert_eq!(first.publish(stale), Err(StateConflict::Cancelled));
+    let committed = head.pin()?;
+    assert_eq!(committed.version().epoch(), 1);
+    let x = [input(&[1f32; 16], dtype)];
+    // Repeatedly recycle both lanes after abandoning or rejecting a result.
+    for _ in 0..8 {
+        let a = plan.submit(committed.get(), &x)?;
+        let b = plan.submit(committed.get(), &x)?;
+        drop(a);
+        b.discard()?;
+    }
+    assert!(plan.submit(committed.get(), &x)?.finish(&mut []).is_err());
+    let completed = plan.stage(committed.get(), &x, &mut [output(&mut y, dtype)])?;
+    assert_eq!(y, [14.; 16]);
+    drop(completed);
+    let final_job = plan.submit(committed.get(), &x)?;
+    drop(committed);
+    drop(head);
+    drop(plan);
+    let state = final_job.finish(&mut [output(&mut y, dtype)])?;
+    assert_eq!(y, [14.; 16]);
+    let mut a = [0f32; 16];
+    let mut b = a;
+    state.read(&mut [output(&mut a, dtype), output(&mut b, dtype)])?;
+    assert_eq!(a, [5.; 16]);
+    assert_eq!(b, [13.; 16]);
+    Ok(())
 }

@@ -336,7 +336,7 @@ across widths 2, 1 and 2. Require one successful lookup across these calls.
 
 The in-process [feedback plan](../../../crates/nxrt-ep-ane/src/feedback.rs)
 binds the previous bank directly as inputs and a free bank as outputs.
-The caller seeds the first version, runs synchronous steps and can read
+The caller seeds the first version, stages or submits steps and can read
 any immutable version back explicitly. The tests below take the Darwin
 host lock and require Apple Silicon with ANE and IOSurface access.
 
@@ -344,9 +344,11 @@ host lock and require Apple Silicon with ANE and IOSurface access.
 export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort RUST_MIN_STACK=16777216
 bazelisk build //:_nxrt-ep-ane-test //:_nxrt-ep-ane-test-transformer
 bazel-bin/_nxrt-ep-ane-test --ignored --exact --test-threads=1 --nocapture \
-  specialize::tests::resident_history_and_linear_attention_match_host_feedback
+  specialize::tests::resident_history_and_linear_attention_match_host_feedback \
+  feedback::pending::tests::delayed_completion_holds_both_banks
 bazel-bin/_nxrt-ep-ane-test-transformer --ignored --exact --test-threads=1 --nocapture \
-  feedback::resident_feedback_keeps_pinned_versions_across_abort_and_reuse
+  feedback::resident_feedback_keeps_pinned_versions_across_abort_and_reuse \
+  feedback::async_feedback_isolates_cancelled_and_replacement_writers
 ```
 
 On Apple M5 Ultra, build `26B131`, the following are allocation sizes
@@ -359,6 +361,7 @@ ordinary I/O. Neither column counts the compiled model or driver storage.
 |LinearAttention gated delta FP32|1,024|2|32,768|98,304|
 |Two linked additions and a reader FP16|64|3|98,304|32,768|
 |Two linked additions and a reader FP32|128|3|98,304|32,768|
+|Same FP32 graph with two staging lanes|128|3|98,304|65,536|
 
 For the first two graphs compare eight successive outputs and the final
 state to separate ANE calls that read and upload the history each step.
@@ -373,6 +376,16 @@ Reject a budget one byte below the allocation. Cancel a completed candidate,
 advance two branches, exhaust the pool, release a pin and resume. Destroy
 the program and use a saved pin to restore explicitly into a different
 plan. Direct use of a foreign bank must fail before dispatch.
+
+For asynchronous execution, cancel the first ticket, resubmit from the
+same version and overwrite host inputs. Collect the replacement before the
+old result. Only the replacement can publish. Exercise exhaustion, discard,
+abandonment and completion after plan destruction. Separately, delay an FP16
+request with an IOSurface shared event and verify that a timed wait leaves
+both banks pinned after the caller releases the base. The hardware-free
+`failed_fence_refuses_candidate_and_returns_leases` test injects a completion
+error. These checks establish ownership and ordering, with no assumption
+about concurrent device execution.
 
 #### ANE system compiler cache
 

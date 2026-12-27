@@ -2450,7 +2450,15 @@ fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
         };
         let inputs = g.inputs().iter().map(layout).collect::<Vec<_>>();
         let outputs = g.outputs().iter().map(layout).collect::<Vec<_>>();
-        let mut plan = ep.compile_feedback(&g, &[(slot, 1)], 2, 1 << 20)?;
+        let mut plan = ep.compile_feedback(
+            &g,
+            &[(slot, 1)],
+            crate::FeedbackCapacity {
+                banks: 2,
+                lanes: 1,
+                max_surface_bytes: 1 << 20,
+            },
+        )?;
         let mut data = inputs
             .iter()
             .map(|(d, _)| vec![0f32; d.iter().product()])

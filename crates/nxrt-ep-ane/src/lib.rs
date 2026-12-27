@@ -7,7 +7,9 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DataType, DeviceId, DeviceType, Graph, Node, Shape, TensorLayout};
 mod feedback;
-pub use feedback::{AneFeedback, AneFeedbackState, FeedbackStorage};
+pub use feedback::{
+    AneFeedback, AneFeedbackState, FeedbackCapacity, FeedbackStorage, PendingAneFeedback,
+};
 mod lower;
 mod replicas;
 pub use replicas::{AneProgramCache, AneReplicas, Invocation};
