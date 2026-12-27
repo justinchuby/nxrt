@@ -357,6 +357,33 @@ complete Host cover proves placement on the original graph. The EP must
 preserve its boundary and execute every claimed source operation.
 Export suppresses optional upgrades even in mixed partitions.
 
+## Native compiled graph replay
+
+A compiled partition belongs to the session graph that uses it. Two sessions
+can bind different binaries with identical graph names through one provider.
+
+```text
+EPContext occurrences -> resolve and group by source and bytes
+                      -> EP.bind_context(graph, context)
+                      -> one private node per occurrence
+                      -> normal preparation and kernel dispatch
+```
+
+The executor checks ordered ports and stages every replacement before
+rewriting the graph. References inherit their primary's target and require
+an unambiguous source and partition name. The explicit provider-level
+`load_context` API can change the active context. Session binding keeps this
+state untouched. ORT plugin providers continue to own their compile passes.
+
+For QNN, select one compiled node from `session.graph()` per exported
+partition and pass its `qnn_graph_name` as `partition_name`. Export reads
+the pinned kernel's context. Restore requires QnnSystem metadata to verify
+the backend, named graph, positional tensor types and static dimensions.
+Provider validation outputs stay internal. Each executable holds the
+restored context until its last use. The vendor still checks device support.
+This path requires a matching compiled artifact. Automatic replanning on
+a cache miss requires a separately available source graph.
+
 ## Verification and retained paths
 
 Direct kernels and plugins which keep the original revision validate it.

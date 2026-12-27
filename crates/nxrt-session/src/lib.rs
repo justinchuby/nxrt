@@ -2749,12 +2749,8 @@ impl InferenceSession {
             }
             (inputs, outputs)
         };
-        // EPContext consume path: restore any pre-compiled EP contexts
-        // before building the executor. Dispatch is a pure `source`-key lookup
-        // over the session's selected EP, so a model carrying EPContext nodes
-        // for an unloaded compiled EP fails with a clear `NoEpForContext`. The
-        // executor then bypasses these nodes (they are pre-compiled, never run
-        // as ordinary kernels).
+        // Native providers bind graph-local kernels before placement. Plugin
+        // providers restore their own nodes while compiling the candidate.
         let ep = &providers.primary;
         if ep.handles_ep_context_in_custom_passes() {
             epcontext::validate_ep_context_nodes_before_plugin(&graph, model_dir)?;
@@ -2762,7 +2758,7 @@ impl InferenceSession {
             let eps: [(nxrt_ep_api::EpId, &dyn nxrt_ep_api::ExecutionProvider); 1] =
                 [(nxrt_ep_api::EpId(0), ep.as_ref())];
             let mut span = trace_span("session.epcontext_restore", "session");
-            epcontext::load_ep_context_nodes(&graph, model_dir, &eps)?;
+            nxrt_executor::bind_ep_context_nodes(&mut graph, model_dir, &eps)?;
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
@@ -3853,23 +3849,18 @@ impl InferenceSession {
     /// `partitions` are the EP-compiled partitions to serialise — each names the
     /// [`ExecutionProvider`](nxrt_ep_api::ExecutionProvider) that
     /// compiled it, so the driver pulls the blob + SDK version via
-    /// [`save_context`](nxrt_ep_api::ExecutionProvider::save_context) and
+    /// [`save_partition_context`](nxrt_ep_api::ExecutionProvider::save_partition_context) and
     /// the `source` key via
     /// [`context_source_keys`](nxrt_ep_api::ExecutionProvider::context_source_keys)
     /// (nothing is hardcoded).
     ///
     /// When `ep.context_enable` is `false` (the default) this is a **no-op**: no
-    /// EP `save_context` is called and no files are written; it returns the path
+    /// EP `save_partition_context` is called and no files are written; it returns the path
     /// it *would* have written to.
     ///
-    /// # Compiler-integration seam
-    ///
-    /// The Phase-1 CPU EP has **no compile step**, so no real EP yet yields
-    /// [`CompiledPartition`]s — `partitions` is therefore supplied by the
-    /// caller (proven end-to-end with a mock compiling EP in the crate tests).
-    /// TODO(compiler): when a real compiling EP lands, collect its partitions
-    /// from the compile/placement stage and call this internally at build time
-    /// so a session created with `ep.context_enable=1` dumps automatically.
+    /// Select partitions from [`Self::graph`] after optimization. A provider
+    /// can require its exact compiled node and graph name so re-export uses
+    /// the same binary as execution even when sessions share a provider.
     pub fn export_ep_context(
         &self,
         orig_path: &Path,
