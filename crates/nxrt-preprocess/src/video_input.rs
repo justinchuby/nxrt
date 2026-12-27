@@ -10,6 +10,7 @@ use anyhow::{Context, bail, ensure};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -216,6 +217,24 @@ impl FfmpegVideoDecoder {
         Ok(())
     }
 
+    /// Decode exactly `count` evenly spaced frames using left endpoints of
+    /// equal intervals over the source frame count, starting at frame zero.
+    /// A clip with fewer than `count` frames is rejected, not padded.
+    pub fn decode_uniform_frame_count(
+        &self,
+        encoded: &[u8],
+        count: NonZeroU32,
+    ) -> anyhow::Result<SampledVideo> {
+        ensure!(
+            count.get() as usize <= self.limits.max_sampled_frames,
+            "requested {count} uniformly sampled frames, above the {}-frame decode limit; lower the requested frame count or configure a larger limit",
+            self.limits.max_sampled_frames
+        );
+        self.decode_sampled(encoded, |info| {
+            uniform_frame_indices(info.frame_count, count)
+        })
+    }
+
     /// Decode every source frame in order and keep exactly the frames named by
     /// `select(info)`, which must be strictly increasing and in range.
     pub fn decode_sampled(
@@ -286,6 +305,17 @@ impl FfmpegVideoDecoder {
             frames,
         })
     }
+}
+
+fn uniform_frame_indices(source_frames: u32, count: NonZeroU32) -> anyhow::Result<Vec<u32>> {
+    let n = count.get();
+    ensure!(
+        n <= source_frames,
+        "uniform video sampling needs {n} frames, but the video declares {source_frames}; supply a longer clip or request fewer frames"
+    );
+    Ok((0..n)
+        .map(|i| (u64::from(i) * u64::from(source_frames) / u64::from(n)) as u32)
+        .collect())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -602,6 +632,45 @@ mod tests {
         sample_fps: 2.,
         max_frames: 600,
     };
+
+    #[test]
+    fn fixed_count_sampling_uses_interval_starts_and_rejects_short_clips() {
+        let eight = NonZeroU32::new(8).unwrap();
+        assert_eq!(
+            uniform_frame_indices(19, eight).unwrap(),
+            [0, 2, 4, 7, 9, 11, 14, 16]
+        );
+        assert_eq!(
+            uniform_frame_indices(8, eight).unwrap(),
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            uniform_frame_indices(u32::MAX, NonZeroU32::new(3).unwrap()).unwrap(),
+            [0, 1_431_655_765, 2_863_311_530]
+        );
+        let error = uniform_frame_indices(7, eight).unwrap_err().to_string();
+        assert!(
+            error.contains("needs 8 frames") && error.contains("declares 7"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn fixed_count_sampling_checks_decode_limit_before_invoking_codec() {
+        let decoder = FfmpegVideoDecoder {
+            ffmpeg: PathBuf::new(),
+            ffprobe: PathBuf::new(),
+            limits: VideoDecodeLimits {
+                max_sampled_frames: 7,
+                ..Default::default()
+            },
+        };
+        let error = decoder
+            .decode_uniform_frame_count(&[], NonZeroU32::new(8).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("above the 7-frame decode limit"), "{error}");
+    }
 
     #[test]
     fn even_linspace_matches_oracle_sampling() {
