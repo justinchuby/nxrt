@@ -79,11 +79,9 @@ impl RowGroup {
                             }
                             group.outputs.push(output);
                             if let Some((id, mode)) = scores {
-                                if mode != KvScoreMode::Masked {
-                                    return None;
-                                }
                                 group.views.push(id);
-                                group.outputs.push(log_normalizer(g, id)?);
+                                let (z, _) = log_normalizer(g, id, mode)?;
+                                group.outputs.push(z);
                             }
                         }
                         _ => unreachable!(),
@@ -202,8 +200,12 @@ impl RowGroup {
 /// The softmax denominator describes the masked scores only. Its log
 /// reduction can replace the whole score matrix exactly when the key axis
 /// is the sole reduction and nobody observes the unreduced scores.
-fn log_normalizer(g: &Graph, scores: ValueId) -> Option<ValueId> {
-    if g.value(scores).is_graph_output() {
+pub(super) fn log_normalizer(
+    g: &Graph,
+    scores: ValueId,
+    mode: KvScoreMode,
+) -> Option<(ValueId, ValueId)> {
+    if mode != KvScoreMode::Masked || g.value(scores).is_graph_output() {
         return None;
     }
     let [(id, 0)] = g.uses(scores)[..] else {
@@ -213,5 +215,6 @@ fn log_normalizer(g: &Graph, scores: ValueId) -> Option<ValueId> {
     let [Some(output)] = n.outputs() else {
         return None;
     };
-    (projection::reduced_scores(g, *output)? == scores).then_some(*output)
+    let axis = n.inputs().get(1).copied().flatten()?;
+    (projection::reduced_scores(g, *output)? == scores).then_some((*output, axis))
 }

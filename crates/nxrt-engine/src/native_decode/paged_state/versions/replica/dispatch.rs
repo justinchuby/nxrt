@@ -532,7 +532,10 @@ impl ReplicaRowSession {
             .map(|mut chunk| PendingPagedStep {
                 ticket: chunk.ticket,
                 next: chunk.next,
-                contexts: chunk.contexts.pop().expect("one row per step"),
+                outputs: super::super::PagedRowOutputs {
+                    contexts: chunk.contexts.pop().expect("one row per step"),
+                    ..Default::default()
+                },
                 bytes_read: chunk.bytes_read,
             })
             .collect();
@@ -615,6 +618,7 @@ impl ReplicaRowSession {
                 contexts: (0..count)
                     .map(|_| Vec::with_capacity(self.region.readers()))
                     .collect(),
+                normalizers: Vec::new(),
                 bytes_read: 0,
             });
         }

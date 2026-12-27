@@ -1,6 +1,6 @@
 //! Ragged causal chunks. One ticket and one private page fork per lineage,
 //! even when several one-token invocations run against the same candidate.
-use super::super::{Candidate, geometry};
+use super::super::{Candidate, RowNormalizers, geometry};
 use super::{PagedHistory, PagedKvSession, PagedKvStore};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::state::{BoundKvRows, KvRowInputs, KvRowRegion};
@@ -146,14 +146,18 @@ impl Member<'_> {
         let base = ticket.base().get();
         let mut candidate = Candidate::fork(cache, base.sequence, base.length)?;
         let mut contexts = Vec::with_capacity(rows.len());
+        let mut normalizers = Vec::new();
         for row in rows {
             ticket.ensure_active()?;
-            contexts.push(
-                session
-                    .step
-                    .dispatch(&row, &mut candidate)
-                    .with_context(|| format!("stage paged token at position {}", row.prefix()))?,
-            );
+            let outputs = session
+                .step
+                .dispatch(&row, &mut candidate)
+                .with_context(|| format!("stage paged token at position {}", row.prefix()))?;
+            contexts.push(outputs.contexts);
+            // Every token uses the same region and reduction signature.
+            if outputs.normalizers.0.is_some() {
+                normalizers.push(outputs.normalizers);
+            }
         }
         ticket.ensure_active()?;
         let bytes_read = candidate.bytes_read.get();
@@ -166,6 +170,7 @@ impl Member<'_> {
             ticket,
             next,
             contexts,
+            normalizers,
             bytes_read,
         })
     }
@@ -185,12 +190,18 @@ pub struct PendingPagedChunk {
     pub(super) ticket: WriteTicket<PagedHistory>,
     pub(super) next: PagedHistory,
     pub(super) contexts: Vec<Vec<Vec<f32>>>,
+    pub(super) normalizers: Vec<RowNormalizers>,
     pub(super) bytes_read: usize,
 }
 
 impl PendingPagedChunk {
     pub fn contexts(&self) -> &[Vec<Vec<f32>>] {
         &self.contexts
+    }
+
+    /// One value per query head for this tentative token and reader.
+    pub fn log_normalizer(&self, token: usize, reader: usize) -> Option<&[f32]> {
+        self.normalizers.get(token)?.get(reader)
     }
 
     /// Includes reads made for subsequently rejected tokens.
