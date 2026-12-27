@@ -356,6 +356,9 @@ Use [`ManagedWorkflow::open_package_group`](../architecture/STATE_OPERATORS.md#h
 to load related stages from one directory or archive. Only requested programs
 resolve their dependencies. They share external weight mappings, a single
 budget for package input tensors, and one owner for each common slot ID.
+Callers can choose different provider orders, weight groups and prepared
+context resolvers per entry or invoked ONNX component with `ManagedEntrypoint`.
+These choices stay outside the package.
 Each program still needs its own initial state or an explicit handoff.
 Open unrelated programs separately when the same slot name has different
 meanings.

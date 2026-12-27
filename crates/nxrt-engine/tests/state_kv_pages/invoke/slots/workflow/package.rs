@@ -1,7 +1,7 @@
 //! Move a closed package and compare its published values with explicit calls.
 use super::weights::with_bias;
 use super::*;
-use nxrt_engine::managed::ManagedLoadOptions;
+use nxrt_engine::managed::{ManagedEntrypoint, ManagedLoadOptions};
 use nxrt_loader::proto::onnx::StringStringEntryProto;
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use prost::Message;
@@ -95,6 +95,64 @@ fn with_consumer(root: &Path) -> anyhow::Result<serde_json::Value> {
     Ok(doc)
 }
 
+fn bias_id() -> nxrt_session::WeightId {
+    nxrt_session::WeightId::from_digest(nxrt_loader::WeightStore::compute_content_digest(
+        DataType::Float32,
+        &[2],
+        &[0.5f32, 1.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn stages<'a>() -> [ManagedEntrypoint<'a>; 2] {
+    [
+        ManagedEntrypoint::default(),
+        ManagedEntrypoint::new(Some("next")),
+    ]
+}
+
+#[test]
+fn component_resources_are_scoped_to_invoked_graphs_in_one_entry() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("group");
+    with_consumer(&root)?;
+    let grants = Arc::new(Mappings::default());
+    let mut opts = options(grants.clone())?;
+    let base = nxrt_session::SharedWeightGroup::new("base");
+    let selected = nxrt_session::SharedWeightGroup::new("selected");
+    let writer = nxrt_session::SharedWeightGroup::new("writer");
+    let next = opts.resources.clone().weight_sharing_group(&selected);
+    let component = opts.resources.clone().weight_sharing_group(&writer);
+    opts.resources = opts.resources.weight_sharing_group(&base);
+    let mut entries = stages();
+    entries[1].resources = Some(&next);
+    // "sum" exists in the package, but only the first workflow invokes it.
+    entries[1].components.insert("sum", &component);
+    let err = ManagedWorkflow::open_package_group(&root, &entries, options(grants.clone())?)
+        .err()
+        .expect("unused component");
+    assert!(format!("{err:#}").contains("sum"), "{err:#}");
+    assert_eq!(grants.0.load(Ordering::Relaxed), 0);
+
+    entries[1].components.clear();
+    entries[1].components.insert("populate", &component);
+    let programs = ManagedWorkflow::open_package_group(&root, &entries, opts)?;
+    assert_eq!(grants.0.load(Ordering::Relaxed), 1);
+    let bias = bias_id();
+    assert_eq!(base.weight_record(bias).unwrap().ref_count, 2);
+    assert_eq!(selected.weight_record(bias).unwrap().ref_count, 1);
+    assert_eq!(writer.weight_record(bias).unwrap().ref_count, 1);
+    drop(programs);
+    for group in [&base, &selected, &writer] {
+        assert_eq!(group.stats().active_sessions, 0);
+        assert_eq!(group.stats().unique_weights, 0);
+    }
+    assert_eq!(Arc::strong_count(&grants.1), 1);
+    Ok(())
+}
+
 #[test]
 fn package_group_shares_mappings_but_transfers_history_only_on_install() -> anyhow::Result<()> {
     for zip in [false, true] {
@@ -120,21 +178,13 @@ fn package_group_shares_mappings_but_transfers_history_only_on_install() -> anyh
             KvOwner::with_store(16.try_into()?, Arc::new(pages.clone())).into(),
         );
         let [mut producer, mut consumer]: [_; 2] =
-            ManagedWorkflow::open_package_group(&path, &[None, Some("next")], opts)?
+            ManagedWorkflow::open_package_group(&path, &stages(), opts)?
                 .try_into()
                 .ok()
                 .expect("two requested programs");
         assert_eq!(grants.0.load(Ordering::Relaxed), 1);
         // Both ordinary sum graphs and both opaque writers reference bias.bin.
-        let bias =
-            nxrt_session::WeightId::from_digest(nxrt_loader::WeightStore::compute_content_digest(
-                DataType::Float32,
-                &[2],
-                &[0.5f32, 1.]
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect::<Vec<_>>(),
-            ));
+        let bias = bias_id();
         assert_eq!(group.weight_record(bias).unwrap().ref_count, 4);
         let mut state = producer.start(&[])?;
         producer.run_tensors(&mut state, inputs(1.)?)?;
@@ -294,16 +344,22 @@ fn package_group_releases_all_mappings_if_later_binding_fails() -> anyhow::Resul
     let doc = with_consumer(&root)?;
     let grants = Arc::new(Mappings::default());
     let group = nxrt_session::SharedWeightGroup::new("rollback");
-    let load = |keys: &[Option<&str>]| {
+    let load = |keys: &[ManagedEntrypoint<'_>]| {
         let mut opts = options(grants.clone())?;
         opts.resources = opts.resources.weight_sharing_group(&group);
         ManagedWorkflow::open_package_group(&root, keys, opts)
     };
     assert!(load(&[]).is_err());
-    assert!(load(&[None, Some("missing")]).is_err());
+    assert!(
+        load(&[
+            ManagedEntrypoint::default(),
+            ManagedEntrypoint::new(Some("missing"))
+        ])
+        .is_err()
+    );
     let mut limited = options(grants.clone())?;
     limited.limits.inline_tensor_bytes = 15.try_into()?;
-    let error = ManagedWorkflow::open_package_group(&root, &[None, Some("next")], limited)
+    let error = ManagedWorkflow::open_package_group(&root, &stages(), limited)
         .err()
         .expect("two writable eight-byte inputs");
     assert!(
@@ -316,23 +372,34 @@ fn package_group_releases_all_mappings_if_later_binding_fails() -> anyhow::Resul
     next["slot_groups"]["history"]["binding"]["slots"]["left"]["value_type"]["name"] =
         json!("TensorBundle");
     save(&root, &incompatible)?;
-    let err = load(&[None, Some("next")])
-        .err()
-        .expect("conflicting owners");
+    let err = load(&stages()).err().expect("conflicting owners");
     assert!(format!("{err:#}").contains("conflicting types"), "{err:#}");
     assert_eq!(grants.0.load(Ordering::Relaxed), 0);
     save(&root, &doc)?;
-    fs::write(root.join("next.onnx"), [0xff])?;
-    let err = load(&[None, Some("next")])
-        .err()
-        .expect("corrupt second program");
-    assert!(format!("{err:#}").contains("next.onnx"), "{err:#}");
+    let denied = options(grants.clone())?
+        .resources
+        .ep_context_resolver(|_, _| Err("untrusted target".into()));
+    let mut entries = stages();
+    entries[1].components.insert("next_sum", &denied);
+    let err = load(&entries).err().expect("resolver failure");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("next_sum") && text.contains("untrusted target"),
+        "{text}"
+    );
+    assert_eq!(group.stats().active_sessions, 0);
+    assert_eq!(group.stats().unique_weights, 0);
     assert_eq!(grants.0.load(Ordering::Relaxed), 1);
+    assert_eq!(Arc::strong_count(&grants.1), 1);
+    fs::write(root.join("next.onnx"), [0xff])?;
+    let err = load(&stages()).err().expect("corrupt second program");
+    assert!(format!("{err:#}").contains("next.onnx"), "{err:#}");
+    assert_eq!(grants.0.load(Ordering::Relaxed), 2);
     assert_eq!(Arc::strong_count(&grants.1), 1);
     assert!(group.stats().total_registrations > 0);
     assert_eq!(group.stats().active_sessions, 0);
     assert_eq!(group.stats().unique_weights, 0);
-    let programs = load(&[None])?;
+    let programs = load(&stages()[..1])?;
     assert_eq!(programs.len(), 1);
     Ok(())
 }

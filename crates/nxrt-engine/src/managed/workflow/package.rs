@@ -6,10 +6,31 @@ use nxrt_model_io::PipelineAssets;
 use nxrt_session::{ExecutionProviderOrder, SessionResources, state::StateOwner};
 use std::path::Path;
 
+/// One occurrence of a workflow in a package load. The caller can bind
+/// the same workflow multiple times with different session resources.
+#[derive(Default)]
+pub struct ManagedEntrypoint<'a> {
+    /// None selects the package's default workflow.
+    pub name: Option<&'a str>,
+    /// Replace the load's entire resource choice for this workflow.
+    pub resources: Option<&'a SessionResources>,
+    /// Replace the workflow choice for specific invoked ONNX component IDs.
+    pub components: BTreeMap<&'a str, &'a SessionResources>,
+}
+
+impl<'a> ManagedEntrypoint<'a> {
+    pub fn new(name: Option<&'a str>) -> Self {
+        Self {
+            name,
+            ..Self::default()
+        }
+    }
+}
+
 /// Runtime choices for an immutable package. No provider, cache layout or
 /// capacity comes from graph names or package-supplied code.
 pub struct ManagedLoadOptions {
-    /// EP order and optional immutable weight sharing across all components.
+    /// Default EP order, weight group and prepared context resolver.
     pub resources: SessionResources,
     pub allocator: HostTensorAllocator,
     pub scope: crate::ProcessorAllocationScope,
@@ -184,8 +205,14 @@ impl PreparedWorkflowPackage {
         // KV storage enforces its own capacity for every graph invocation.
         // Only an explicit generation ceiling requires a host selection clock.
         let limit = self.config.context_limit;
-        let program =
-            ManagedWorkflow::bind_package(self.assets, self.source, options, Driver::Engine)?;
+        let program = ManagedWorkflow::bind_packages(
+            [(self.assets, &ManagedEntrypoint::default())],
+            self.source,
+            options,
+            Driver::Engine,
+        )?
+        .pop()
+        .expect("one bound workflow");
         let mut runtime = program.plan.worker();
         runtime.bind_managed_backend(ManagedBackend {
             program,
@@ -235,15 +262,17 @@ impl ManagedWorkflow {
         entrypoint: Option<&str>,
         options: ManagedLoadOptions,
     ) -> Result<Self> {
-        let (assets, root_source) =
-            PipelineAssets::load_entrypoint(root, entrypoint, &options.limits).with_context(
-                || format!("load workflow {entrypoint:?} under '{}'", root.display()),
-            )?;
-        Self::bind_package(assets, root_source, options, Driver::Explicit)
+        Ok(
+            Self::open_package_group(root, &[ManagedEntrypoint::new(entrypoint)], options)?
+                .pop()
+                .expect("one bound workflow"),
+        )
     }
 
-    /// Load related workflows together in request order. None denotes the
-    /// default workflow. The caller asserts that equal slot IDs identify the
+    /// Load related workflows together in request order. Each occurrence
+    /// can select its own providers, weight group and resolver. Component
+    /// overrides take precedence over entry defaults and then load defaults.
+    /// The caller asserts that equal slot IDs identify the
     /// same logical resource across these programs. They share an owner and
     /// allocation scope, never a cursor or a mutable state value. Use
     /// [Self::plan_handoff] to transfer a committed history explicitly.
@@ -252,14 +281,21 @@ impl ManagedWorkflow {
     /// External mappings are shared, EP-specific prepared weights may differ.
     pub fn open_package_group(
         root: &Path,
-        entrypoints: &[Option<&str>],
+        entrypoints: &[ManagedEntrypoint<'_>],
         options: ManagedLoadOptions,
     ) -> Result<Vec<Self>> {
-        let (programs, source) =
-            PipelineAssets::load_entrypoints(root, entrypoints, &options.limits).with_context(
-                || format!("load workflows {entrypoints:?} under '{}'", root.display()),
-            )?;
-        Self::bind_packages(programs, source, options, Driver::Explicit)
+        let names = entrypoints
+            .iter()
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>();
+        let (programs, source) = PipelineAssets::load_entrypoints(root, &names, &options.limits)
+            .with_context(|| format!("load workflows {names:?} under '{}'", root.display()))?;
+        Self::bind_packages(
+            programs.into_iter().zip(entrypoints),
+            source,
+            options,
+            Driver::Explicit,
+        )
     }
 
     fn prepare_package(assets: &PipelineAssets, driver: Driver) -> Result<PackagePlan> {
@@ -314,31 +350,28 @@ impl ManagedWorkflow {
         })
     }
 
-    fn bind_package(
-        assets: PipelineAssets,
-        root_source: nxrt_loader::PackageRoot,
-        options: ManagedLoadOptions,
-        driver: Driver,
-    ) -> Result<Self> {
-        let mut programs = Self::bind_packages(vec![assets], root_source, options, driver)?;
-        Ok(programs.pop().expect("one bound workflow"))
-    }
-
-    fn bind_packages(
-        programs: Vec<PipelineAssets>,
+    fn bind_packages<'a>(
+        programs: impl IntoIterator<Item = (PipelineAssets, &'a ManagedEntrypoint<'a>)>,
         root_source: nxrt_loader::PackageRoot,
         mut options: ManagedLoadOptions,
         driver: Driver,
     ) -> Result<Vec<Self>> {
         let plans = programs
             .into_iter()
-            .map(|assets| {
+            .map(|(assets, entry)| {
+                for id in entry.components.keys() {
+                    ensure!(
+                        assets.directory.model_paths.contains_key(*id),
+                        "workflow {:?} has no invoked ONNX component {id:?}, remove its resource override or select a graph in this workflow",
+                        entry.name
+                    );
+                }
                 let plan = Self::prepare_package(&assets, driver)?;
-                Ok((assets, plan))
+                Ok((assets, plan, entry))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut types = BTreeMap::new();
-        for (_, plan) in &plans {
+        for (_, plan, _) in &plans {
             for group in plan.compiled.state_plan().opaque_slots().groups().values() {
                 for (id, slot) in &group.binding.slots {
                     let ty = &slot.value_type;
@@ -372,7 +405,9 @@ impl ManagedWorkflow {
         let mut source = PackageGraphs::new(root_source, options.mapping_admission.take());
         plans
             .into_iter()
-            .map(|(assets, plan)| Self::bind_program(assets, plan, &owners, &mut source, &options))
+            .map(|(assets, plan, entry)| {
+                Self::bind_program(assets, plan, &owners, &mut source, &options, entry)
+            })
             .collect()
     }
 
@@ -382,6 +417,7 @@ impl ManagedWorkflow {
         owners: &BTreeMap<String, StateOwner>,
         source: &mut PackageGraphs,
         options: &ManagedLoadOptions,
+        entry: &ManagedEntrypoint<'_>,
     ) -> Result<Self> {
         let PackagePlan {
             workflow: w,
@@ -401,13 +437,24 @@ impl ManagedWorkflow {
                 .bindings(id)
                 .map(|(slot, b)| (b.input.as_str(), owners[slot].clone()))
                 .collect::<Vec<_>>();
-            let context = || format!("bind component {id:?} at '{}'", path.display());
+            let context = || {
+                format!(
+                    "bind component {id:?} in workflow {:?} at '{}'",
+                    entry.name,
+                    path.display()
+                )
+            };
+            let resources = entry
+                .components
+                .get(id.as_str())
+                .copied()
+                .or(entry.resources)
+                .unwrap_or(&options.resources);
             if inputs.is_empty() {
                 let (graph, store) = source
                     .executable(path, files, &options.limits)
                     .with_context(context)?;
-                let session = options
-                    .resources
+                let session = resources
                     .builder()
                     .model_graph_in(
                         graph,
@@ -421,9 +468,8 @@ impl ManagedWorkflow {
                 let (graph, store) = source
                     .source(path, files, &options.limits)
                     .with_context(context)?;
-                let session =
-                    InvocationSession::new(graph, store, options.resources.clone(), &inputs)
-                        .with_context(context)?;
+                let session = InvocationSession::new(graph, store, resources.clone(), &inputs)
+                    .with_context(context)?;
                 opaque.insert(id.clone(), session);
             }
         }

@@ -256,7 +256,7 @@ fn token_major_gather_and_reordered_index_reuse() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn metal() -> anyhow::Result<Arc<PluginExecutionProvider>> {
+pub(crate) fn metal() -> anyhow::Result<Arc<PluginExecutionProvider>> {
     let path = std::env::var_os("NXRT_TEST_PLUGIN_PATH").expect("set NXRT_TEST_PLUGIN_PATH");
     let spec = NativePluginSpec::host(
         path.into(),
