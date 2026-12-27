@@ -1,4 +1,4 @@
-//! Graph-only selection over portable archive members.
+//! Select a source graph and optional prepared payload from portable members.
 use std::io::{Read, Seek};
 
 use super::{archive::PackageArchive, *};
@@ -31,12 +31,12 @@ impl<R: Read + Seek> PackageArchive<R> {
 
     /// Resolve one graph member without fetching its bytes or optional assets.
     /// The limit applies independently to each selected JSON document.
-    pub fn select_graph(
+    pub fn select_graph_index(
         &mut self,
         component: Option<&str>,
         request: &SelectionRequest,
         limit: u64,
-    ) -> Result<String, PackageError> {
+    ) -> Result<ArchiveGraphIndex, PackageError> {
         let manifest: Manifest = self.document(MANIFEST_FILE, limit)?;
         manifest.validate_index()?;
         let name = match component {
@@ -61,6 +61,46 @@ impl<R: Read + Seek> PackageArchive<R> {
                 "missing model_file member '{graph}' for variant '{name}'"
             )));
         }
-        Ok(graph)
+        Ok(ArchiveGraphIndex {
+            model: graph,
+            variant: name.to_owned(),
+            base,
+            executor,
+            manifest,
+        })
+    }
+}
+
+/// One archive variant. Use the same immutable member source for the model,
+/// external data and any prepared payload.
+pub struct ArchiveGraphIndex {
+    model: String,
+    base: String,
+    variant: String,
+    executor: ExecutorInfo,
+    manifest: Manifest,
+}
+
+impl ArchiveGraphIndex {
+    pub fn model_member(&self) -> &str {
+        &self.model
+    }
+
+    /// Read at most one matched member. Supply the original archive's checked
+    /// read operation, then independently authorize the returned bytes.
+    pub fn load_prepared(
+        &self,
+        target: &PreparedTarget,
+        byte_limit: u64,
+        read: impl FnOnce(&str, u64) -> Result<Vec<u8>, PackageError>,
+        approve: impl FnOnce(&PreparedTarget, &[u8]) -> bool,
+    ) -> Result<PreparedSelection, PackageError> {
+        self.executor.load_prepared(
+            &self.variant,
+            target,
+            byte_limit,
+            |file| read(&self.manifest.member(&self.base, file)?, byte_limit),
+            approve,
+        )
     }
 }

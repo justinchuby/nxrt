@@ -342,7 +342,9 @@ fn graph_selection_reads_only_selected_descriptors_and_excludes_host_paths() {
     }
     let mut archive = open(writer.finish().unwrap().into_inner()).unwrap();
     let mut select = |name: &str, limit| {
-        archive.select_graph(Some("image"), &crate::SelectionRequest::named(name), limit)
+        archive
+            .select_graph_index(Some("image"), &crate::SelectionRequest::named(name), limit)
+            .map(|i| i.model_member().to_owned())
     };
     assert_eq!(select("cpu", 4096).unwrap(), "assets/model.onnx");
     assert!(
@@ -363,4 +365,93 @@ fn graph_selection_reads_only_selected_descriptors_and_excludes_host_paths() {
             .to_string()
             .contains("executor schema")
     );
+}
+
+#[test]
+fn prepared_selection_checks_only_the_exact_member_before_approval() {
+    use crate::{PreparedSelection, PreparedTarget, SelectionRequest};
+    let target = PreparedTarget {
+        graph: "g1".into(),
+        weights: "w1".into(),
+        semantics: "s1".into(),
+        provider_abi: "p1".into(),
+        compiler_abi: "c1".into(),
+        runtime_abi: "r1".into(),
+        device: "d1".into(),
+        precision: "fp32".into(),
+        shape: "row".into(),
+        capacity: "8".into(),
+        options: "opt1".into(),
+    };
+    let other = PreparedTarget {
+        capacity: "16".into(),
+        ..target.clone()
+    };
+    let digest = "e".repeat(64);
+    let doc = serde_json::json!({
+        "schema_version":"1.0","shared_assets":{(digest.clone()):"assets"},
+        "components":{"model":{"component_name":"model","variants":{
+            "live":{"variant_directory":"v","executor_info":{"nxrt":{
+                "model_file":"source.onnx","prepared_v1":[
+                    {"target":target,"file":format!("sha256:{digest}/plan")},
+                    {"target":other,"file":"../escape"}
+                ]}}}
+        }}}
+    })
+    .to_string();
+    let mut writer = PackageWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in [
+        ("assets/plan", "plan"),
+        ("manifest.json", &doc),
+        ("v/source.onnx", "graph"),
+    ] {
+        writer = writer
+            .add_file(name, bytes.len() as u64, bytes.as_bytes())
+            .unwrap();
+    }
+    let mut bytes = writer.finish().unwrap().into_inner();
+    let mut archive = open(bytes.clone()).unwrap();
+    let index = archive
+        .select_graph_index(None, &SelectionRequest::default(), 4096)
+        .unwrap();
+    let miss = PreparedTarget {
+        device: "d2".into(),
+        ..target.clone()
+    };
+    let skip = |t| {
+        index.load_prepared(
+            t,
+            4,
+            |_, _| panic!("unexpected read"),
+            |_, _| panic!("unexpected approval"),
+        )
+    };
+    assert_eq!(skip(&miss).unwrap(), PreparedSelection::Incompatible);
+    assert!(skip(&other).unwrap_err().to_string().contains("escapes"));
+    let load = |a: &mut PackageArchive<Cursor<Vec<u8>>>,
+                limit,
+                approve: fn(&PreparedTarget, &[u8]) -> bool| {
+        index.load_prepared(&target, limit, |name, bound| a.read(name, bound), approve)
+    };
+    assert!(
+        load(&mut archive, 3, |_, _| panic!("oversize"))
+            .unwrap_err()
+            .to_string()
+            .contains("read limit")
+    );
+    assert!(
+        load(&mut archive, 4, |_, _| false)
+            .unwrap_err()
+            .to_string()
+            .contains("host rejected")
+    );
+    assert_eq!(
+        load(&mut archive, 4, |_, b| b == b"plan").unwrap(),
+        PreparedSelection::Admitted(b"plan".to_vec())
+    );
+    let span = archive.stored_range_unverified_full("assets/plan").unwrap();
+    bytes[span.start as usize] ^= 1;
+    let mut corrupt = open(bytes).unwrap();
+    let error = load(&mut corrupt, 4, |_, _| panic!("corrupt payload")).unwrap_err();
+    assert!(error.to_string().contains("assets/plan"), "{error}");
 }

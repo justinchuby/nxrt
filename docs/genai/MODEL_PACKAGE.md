@@ -728,6 +728,31 @@ session options. Workflow metadata and tokenizers are optional and unused on
 this path. Keep the directory or ZIP immutable while mapped views are live.
 ZIP weights must use STORE and pass CRC verification before mapping.
 
+For optional [prepared artifacts](../architecture/MOBIUS_MODELING.md),
+use the same arguments and a callback. Build the target from trusted
+configuration and the bound graph. Approve the exact bytes for that
+target before passing them to the relevant provider.
+
+```rust,ignore
+let (graph, weights, selection) = nxrt_model_io::with_package_graph(
+    path, None, &request, &limits, admission,
+    |graph, weights, artifacts| {
+        let target = host.target_for(&graph, &weights)?;
+        let selection = artifacts.load_prepared(&target, max_bytes,
+            |profile, bytes| host.approves(profile, bytes))?;
+        Ok((graph, weights, selection))
+    },
+)?;
+```
+
+The callback runs after source loading. The ZIP reader uses the same open
+archive for the selected graph, external weights and matched member. It
+checks size and CRC before releasing the read lock and calling the host.
+The variant may use a relative member or a shared asset. A missing index
+or incompatible target leaves runtime planning available without reading
+any prepared member. Propagate a selected member's read or approval error.
+The application owns authorization and the provider owns executable loading.
+
 The following higher-level session builder integration remains a proposal.
 
 ```rust,ignore

@@ -5,7 +5,11 @@ use nxrt_loader::{
     PackageRoot, WeightStore,
 };
 use onnx_model_package::archive::{Limits, PackageArchive};
-use onnx_model_package::{ModelPackage, SelectionRequest};
+use onnx_model_package::{
+    ArchiveGraphIndex, ModelPackage, PackageError, PreparedSelection, PreparedTarget,
+    SelectedVariantIndex, SelectionRequest,
+};
+use onnx_std::ir::Graph;
 use std::{
     fs::File,
     path::Path,
@@ -22,47 +26,111 @@ pub fn open_package_graph(
     request: &SelectionRequest,
     limits: &OnnxLoadLimits,
     admission: Option<Arc<dyn ExternalMappingAdmission>>,
-) -> Result<(onnx_std::ir::Graph, Arc<WeightStore>)> {
+) -> Result<(Graph, Arc<WeightStore>)> {
+    with_package_graph(
+        path,
+        component,
+        request,
+        limits,
+        admission,
+        |graph, weights, _| Ok((graph, weights)),
+    )
+}
+
+/// Optional prepared artifacts from the exact variant that supplied a graph.
+pub struct GraphArtifacts<'a>(Source<'a>);
+
+enum Source<'a> {
+    Directory(&'a SelectedVariantIndex<'a>),
+    Archive(&'a ArchiveGraphIndex, &'a Members),
+}
+
+impl GraphArtifacts<'_> {
+    /// Derive the target independently from the graph, weights and live
+    /// configuration. The host must authorize the exact bytes for this target.
+    pub fn load_prepared(
+        &self,
+        target: &PreparedTarget,
+        byte_limit: u64,
+        approve: impl FnOnce(&PreparedTarget, &[u8]) -> bool,
+    ) -> Result<PreparedSelection> {
+        match self.0 {
+            Source::Directory(index) => index.load_prepared(target, byte_limit, approve),
+            Source::Archive(index, source) => index.load_prepared(
+                target,
+                byte_limit,
+                |name, limit| {
+                    source
+                        .lock()
+                        .map_err(|e| PackageError::Invalid(e.to_string()))?
+                        .read(name, limit)
+                },
+                approve,
+            ),
+        }
+        .map_err(|e| ModelIoError::InvalidArgument(format!("load prepared graph artifact: {e}")))
+    }
+}
+
+/// Bind the selected source first. The callback can inspect the graph and
+/// weights before opting into any prepared artifact. No archive lock spans
+/// the callback or host approval. Keep mapped sources immutable.
+pub fn with_package_graph<T>(
+    path: &Path,
+    component: Option<&str>,
+    request: &SelectionRequest,
+    limits: &OnnxLoadLimits,
+    admission: Option<Arc<dyn ExternalMappingAdmission>>,
+    bind: impl FnOnce(Graph, Arc<WeightStore>, GraphArtifacts<'_>) -> Result<T>,
+) -> Result<T> {
     let root = path.canonicalize()?;
     let limit = limits.text_bytes.get() as u64;
     let invalid = |e: onnx_model_package::PackageError| {
         ModelIoError::InvalidArgument(format!("select graph in {}: {e}", path.display()))
     };
-    let (source, model) = if root.is_dir() {
+    let load = |source, model: &Path| {
+        PackageGraphs::new(source, admission)
+            .source(model, &[], limits)
+            .map_err(|e| ModelIoError::InvalidArgument(format!("load {}: {e}", model.display())))
+    };
+    if root.is_dir() {
         let package = ModelPackage::open_bounded(&root, limit).map_err(invalid)?;
         let name = match component {
             Some(name) => name,
             None => package.manifest().model_component_name().map_err(invalid)?,
         };
         let selected = package.select_index(name, request).map_err(invalid)?;
-        (
+        let (graph, weights) = load(
             PackageRoot::Directory(root.into()),
-            selected.model_path().map_err(invalid)?,
-        )
+            &selected.model_path().map_err(invalid)?,
+        )?;
+        bind(graph, weights, GraphArtifacts(Source::Directory(&selected)))
     } else if root.is_file() {
-        let members = Members::open(File::open(&root)?)?;
-        let member = members
+        let members = Arc::new(Members::open(File::open(&root)?)?);
+        let selected = members
             .lock()
             .map_err(|e| ModelIoError::InvalidArgument(e.to_string()))?
-            .select_graph(component, request, limit)
+            .select_graph_index(component, request, limit)
             .map_err(invalid)?;
-        let model = root.join(member);
-        (
+        let model = root.join(selected.model_member());
+        let (graph, weights) = load(
             PackageRoot::Members {
                 label: root.into(),
-                source: Arc::new(members),
+                source: members.clone(),
             },
-            model,
+            &model,
+        )?;
+        bind(
+            graph,
+            weights,
+            GraphArtifacts(Source::Archive(&selected, &members)),
         )
     } else {
-        return Err(ModelIoError::InvalidArgument(format!(
+        Err(ModelIoError::InvalidArgument(format!(
             "expected a package directory or regular archive file at {}",
             path.display()
-        )));
-    };
-    PackageGraphs::new(source, admission)
-        .source(&model, &[], limits)
-        .map_err(|e| ModelIoError::InvalidArgument(format!("load {}: {e}", model.display())))
+        )))
+    }
 }
 
 pub(crate) struct Members {

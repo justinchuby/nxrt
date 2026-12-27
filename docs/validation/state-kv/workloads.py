@@ -51,6 +51,7 @@ CASES = {
         "state::tests::conformance::native_scan::chunked_scan_retries_the_whole_sequence_and_hands_off_the_final_carry",
     ],
     "nxrt-engine-test-state_kv_pages": [
+        "native::prepared_kv_and_runtime_lowering_share_history_from_one_archive",
         "batch::agents::eight_agents_share_full_pages_and_split_only_partial_tails",
         "invoke::paired::replacements::unsupported_read_width_falls_back_before_writes_then_resumes_rows",
         "invoke::projected::traffic::projected_decode_borrows_rows_without_flat_history_allocations",
