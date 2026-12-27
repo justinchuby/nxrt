@@ -82,7 +82,7 @@ pub fn inspect_diffusers(root: &Path, limits: Limits) -> Result<Inventory> {
     index.inspect(root, limits)
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limits: Limits) -> Result<T> {
+fn read_bytes(path: &Path, limits: Limits) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path).with_context(|| {
         format!(
             "missing {}; supply a complete local snapshot",
@@ -111,7 +111,10 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limits: Limits) -> Res
         "{} grew beyond the configuration limit; use an immutable snapshot",
         path.display()
     );
-    serde_json::from_slice(&bytes).with_context(|| {
+    Ok(bytes)
+}
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limits: Limits) -> Result<T> {
+    serde_json::from_slice(&read_bytes(path, limits)?).with_context(|| {
         format!(
             "invalid {}; supply a supported Diffusers configuration",
             path.display()
@@ -138,9 +141,10 @@ pub use spatial::ComponentGraph;
 mod vae;
 pub use vae::DecoderGraph;
 
+mod tokenizer;
 mod workflow;
 pub use nxrt_mobius::state::PhiloxSeed;
-pub use workflow::{NoiseInput, TokenPipelineOptions, import_token_pipeline};
+pub use workflow::{NoiseInput, TokenPipelineOptions, import_diffusers, import_token_pipeline};
 mod flow;
 pub use flow::FlowGeometry;
 mod checker;
