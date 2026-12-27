@@ -1,4 +1,7 @@
-use super::{FrameBankEntry, FrameBankRuntime, FrameBankSnapshot, clone_output, output_indices};
+use super::{
+    EncodedFrameMemory, FrameBankEntry, FrameBankRuntime, FrameBankSnapshot, FrameMemoryEncoder,
+    clone_output, output_indices,
+};
 use anyhow::{Context, Result, ensure};
 use nxrt_session::{InferenceSession, Tensor, state::VersionPin};
 use std::collections::HashSet;
@@ -35,9 +38,7 @@ pub struct InitializedExternalMaskBatch<M> {
 pub struct ExternalMaskFrameInitializer {
     prediction: InferenceSession,
     prediction_outputs: [usize; 5],
-    memory: InferenceSession,
-    memory_outputs: [usize; 2],
-    encode_presence: bool,
+    memory: FrameMemoryEncoder,
 }
 
 impl ExternalMaskFrameInitializer {
@@ -53,18 +54,10 @@ impl ExternalMaskFrameInitializer {
             ],
         )
         .context("validate outputs of the external-mask prediction graph")?;
-        let memory_outputs = output_indices(&memory, ["memory_features", "memory_positions"])
-            .context("validate outputs of the spatial memory-entry graph")?;
-        let encode_presence = memory
-            .inputs()
-            .iter()
-            .any(|port| port.name == "object_score_logits");
         Ok(Self {
             prediction,
             prediction_outputs,
-            memory,
-            memory_outputs,
-            encode_presence,
+            memory: FrameMemoryEncoder::new(memory)?,
         })
     }
 
@@ -99,16 +92,10 @@ impl ExternalMaskFrameInitializer {
             predictions.push(prediction);
             fields.push(memory);
         }
-        let initialized =
-            predictions
-                .iter()
-                .zip(&fields)
-                .map(|(prediction, [features, positions])| FrameBankEntry {
-                    slot: prediction.slot,
-                    features,
-                    positions,
-                    pointer: &prediction.object_pointer,
-                });
+        let initialized = predictions
+            .iter()
+            .zip(&fields)
+            .map(|(prediction, memory)| memory.entry(prediction.slot, &prediction.object_pointer));
         let entries = propagated
             .iter()
             .copied()
@@ -124,7 +111,7 @@ impl ExternalMaskFrameInitializer {
     fn prepare(
         &mut self,
         frame: &ExternalMaskFrame<'_>,
-    ) -> Result<(ExternalMaskPrediction, [Tensor; 2])> {
+    ) -> Result<(ExternalMaskPrediction, EncodedFrameMemory)> {
         let prediction = self
             .prediction
             .run(&[
@@ -143,39 +130,14 @@ impl ExternalMaskFrameInitializer {
             object_score_logits: clone_output(&prediction, score)?,
             object_pointer: clone_output(&prediction, pointer)?,
         };
-        let score = if self.encode_presence {
-            let score = &prediction.object_score_logits;
-            let [batch, 1, 1] = score.shape.as_slice() else {
-                anyhow::bail!(
-                    "external prediction object_score_logits has shape {:?}; expected [batch, 1, 1] for the memory encoder",
-                    score.shape,
-                );
-            };
-            Some(
-                Tensor::from_raw(score.dtype, vec![*batch, 1], score.try_as_host_bytes()?)
-                    .context("bind the external object presence to the memory encoder")?,
-            )
-        } else {
-            None
-        };
-        let mut feeds = vec![
-            ("vision_features", frame.vision_features),
-            ("mask_logits", &prediction.high_res_mask_logits),
-        ];
-        if let Some(score) = &score {
-            feeds.push(("object_score_logits", score));
-        }
         let memory = self
             .memory
-            .run(&feeds)
+            .encode(
+                frame.vision_features,
+                &prediction.high_res_mask_logits,
+                &prediction.object_score_logits,
+            )
             .context("encode the external prediction with the raw frame features")?;
-        let [features, positions] = self.memory_outputs;
-        Ok((
-            prediction,
-            [
-                clone_output(&memory, features)?,
-                clone_output(&memory, positions)?,
-            ],
-        ))
+        Ok((prediction, memory))
     }
 }

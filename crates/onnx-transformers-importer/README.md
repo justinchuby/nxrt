@@ -825,6 +825,10 @@ and sigmoid memory-entry graphs, commits their slot replacements and
 caller metadata together, and returns predictions only after publication.
 Pass any already encoded propagation entries to the same batch to publish
 new and continuing tracks in one version. Each entry must target a distinct slot.
+Use `FrameMemoryEncoder` with raw raster features and the frame planner's
+final logits and object scores to prepare those propagation entries.
+Encoding alone does not change the bank; bind the result and the associated
+pointer to a slot with `EncodedFrameMemory::entry`.
 The tracker prompt, decoder, memory, pointer, and frame-bank imports also
 accept the nested `tracker_config` and original `tracker_model.*` weights
 from a built-in `Sam3VideoModel` checkpoint.
