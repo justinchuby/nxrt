@@ -410,6 +410,16 @@ fn paired_session(
         )
         .unwrap(),
     );
+    let session = InferenceSession::builder()
+        .model_graph(paired_graph(), Default::default())
+        .execution_provider(provider.clone())
+        .weight_sharing_group(group)
+        .build()
+        .unwrap();
+    (provider, session)
+}
+
+fn paired_graph() -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let [x, v, v1, x1] = ["x", "v", "v1", "x1"]
@@ -419,13 +429,7 @@ fn paired_session(
     for (a, b, y) in [(v, x, v1), (x, v1, x1)] {
         graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(a), Some(b)], vec![y]));
     }
-    let session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .execution_provider(provider.clone())
-        .weight_sharing_group(group)
-        .build()
-        .unwrap();
-    (provider, session)
+    graph
 }
 
 fn paired_schema(feed: bool) -> (SharedWeightGroup, TensorStateSpec) {
@@ -591,6 +595,96 @@ fn captured_dispatch_pins_outputs_through_independent_work() {
 fn paired_history_uses_one_ticket_across_reversed_ports() {
     let (_dir, plugin) = pair_fixture("pair", "feedback-pair");
     paired_feedback(plugin);
+}
+
+#[test]
+fn cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch() {
+    use crate::epcontext_cache::{EpContextDiskCache, publish_context};
+    for (info, hit) in [
+        (" gpu:7 ", true),
+        ("gpu:8", false),
+        ("callback-error", false),
+    ] {
+        let (_dir, plugin) = pair_fixture("context-pair", "validate-pair");
+        let cache = EpContextDiskCache::new(plugin.spec().library().parent().unwrap());
+        let (group, spec) = paired_schema(false);
+        let graph = paired_graph();
+        let key = cache
+            .compute_fingerprint_with_group(
+                &graph,
+                &Default::default(),
+                plugin.spec(),
+                Some(&group),
+            )
+            .unwrap();
+        let entry = cache.entry(&key);
+        // The fixture implements the two additions for both source and
+        // cached execution. Replace the first with an embedded partition.
+        let mut cached = graph.clone();
+        cached.set_opset_import("com.microsoft", 1);
+        let first = cached.topological_order().unwrap()[0];
+        let mut node = cached.node_mut(first);
+        node.set_op_type("EPContext");
+        node.set_domain("com.microsoft");
+        node.attributes_mut()
+            .insert("embed_mode".into(), Attribute::Int(1));
+        node.attributes_mut()
+            .insert("source".into(), Attribute::String(b"fixture".to_vec()));
+        node.attributes_mut().insert(
+            "ep_cache_context".into(),
+            Attribute::String(b"add".to_vec()),
+        );
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&cached)).unwrap();
+        let writer = entry.try_read().unwrap().try_replace().unwrap();
+        publish_context(&entry.ctx_onnx_path, &bytes, Some(info)).unwrap();
+        drop(writer);
+
+        let provider = Arc::new(
+            PluginExecutionProvider::new(
+                plugin,
+                Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+            )
+            .unwrap(),
+        );
+        let session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(provider.clone())
+            .weight_sharing_group(&group)
+            .ep_context_cache_dir(cache.root())
+            .build()
+            .unwrap();
+        // The fixture never emits a replacement. Only a successful reload
+        // keeps the wrapper and publishes it in the shared group manifest.
+        assert_eq!(entry.ctx_onnx_path.exists(), hit, "{info}");
+        assert_eq!(
+            cache
+                .load_group_manifest(group.group_id())
+                .unwrap()
+                .is_some(),
+            hit
+        );
+        let plan = bind_pair(&provider, &session, &spec, false);
+        let seed = spec
+            .initial(vec![
+                ("x", Tensor::from_f32(&[1], &[1.]).unwrap()),
+                ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
+            ])
+            .unwrap();
+        let head = plan.start(&seed).unwrap();
+        let step = plan
+            .warmup(reserve(&head), &[], &mut loans(&plan), 65536)
+            .unwrap();
+        assert_eq!(head.version().unwrap().epoch(), 0);
+        step.publish().unwrap();
+        let state = head.pin().unwrap();
+        assert_eq!(state.version().epoch(), 1);
+        let host = state
+            .get()
+            .download(&HostTensorAllocator::standalone())
+            .unwrap();
+        assert_eq!(host.get("v").unwrap().to_vec_f32(), [3.]);
+        assert_eq!(host.get("x").unwrap().to_vec_f32(), [4.]);
+    }
 }
 
 fn cuda_plugin() -> StrictDevicePluginSpec {

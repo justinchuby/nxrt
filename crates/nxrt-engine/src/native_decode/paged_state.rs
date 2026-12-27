@@ -19,7 +19,8 @@ pub use versions::{
     BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedForkCost, PagedHistory,
     PagedKvSession, PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica, PagedStepResult,
     PagedStoreBusy, PendingPagedChunk, PendingPagedLayers, PendingPagedStep, RecoveredPrefix,
-    ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites, SparsePagedLayers,
+    ReplicaInput, ReplicaLayout, ReplicaRowGroup, ReplicaRowSession, ReplicaView, ReplicaWrites,
+    SparsePagedLayers,
 };
 
 pub struct PagedKvStep {

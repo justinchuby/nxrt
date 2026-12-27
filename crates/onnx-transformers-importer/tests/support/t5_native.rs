@@ -544,3 +544,55 @@ fn t5_rejects_unproven_config_and_tied_aliases() {
         config[key] = prior;
     }
 }
+
+#[test]
+fn standalone_encoder_matches_masked_reference_and_rejects_decoder_tensors() {
+    for gated in [false, true] {
+        let mut cfg = config();
+        cfg["architectures"] = json!(["T5EncoderModel"]);
+        cfg["gradient_checkpointing"] = json!(false);
+        cfg["feed_forward_proj"] = json!(if gated { "gated-gelu" } else { "relu" });
+        let mut weights = weights(gated, false);
+        weights.retain(|key, _| !key.starts_with("decoder."));
+        let root = tempfile::tempdir().unwrap();
+        let import = |dir: &std::path::Path| {
+            onnx_transformers_importer::import_t5_encoder_checkpoint(
+                dir,
+                Arc::new(Admission),
+                ImportOptions::default(),
+            )
+        };
+        write_mapped_checkpoint(root.path(), &weights, &cfg, |key| Some(key.into()), &[]);
+        let model = import(root.path()).unwrap();
+        let ids = [1, 3, 0];
+        let mask = [1, 1, 0];
+        let expected = stack(&weights, &ids, &mask, None);
+        for optimization in ["none", "all"] {
+            let output = InferenceSession::builder()
+                .model_graph(model.encoder.graph.clone(), model.encoder_weights.clone())
+                .execution_provider(crate::cpu_for_test(optimization))
+                .build()
+                .unwrap()
+                .run(&[
+                    ("input_ids", &Tensor::from_i64(&[1, 3], &ids).unwrap()),
+                    ("attention_mask", &Tensor::from_i64(&[1, 3], &mask).unwrap()),
+                ])
+                .unwrap();
+            close(
+                &output[0].to_vec_f32(),
+                &expected.iter().flatten().copied().collect::<Vec<_>>(),
+            );
+        }
+        let shared = &weights["shared.weight"];
+        let extra = tempfile::tempdir().unwrap();
+        write_mapped_checkpoint(
+            extra.path(),
+            &weights,
+            &cfg,
+            |key| Some(key.into()),
+            &[("lm_head.weight", &shared.shape, &shared.values)],
+        );
+        let err = import(extra.path()).err().unwrap();
+        assert!(format!("{err:#}").contains("unexpected T5 tensor"));
+    }
+}
