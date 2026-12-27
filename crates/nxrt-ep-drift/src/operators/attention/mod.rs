@@ -927,7 +927,8 @@ impl Kernel for AttentionKernel {
                     if self.pages.is_some() {
                         // Skip masked keys before the dot product, even when
                         // invisible rows contain non-finite data.
-                        visibility = values.iter().copied().map(i32::from).collect::<Vec<_>>();
+                        let keys = mask.shape.last().copied().unwrap_or(1);
+                        visibility = indexed::pack_visibility(values, keys);
                         sources.push(visibility.as_ptr().cast());
                     } else {
                         mask_bias = values

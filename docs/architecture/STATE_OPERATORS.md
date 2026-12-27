@@ -3389,8 +3389,10 @@ The first query can straddle a different page from the last. These are
 input payloads. Provider-private score or KV temporaries depend on the EP.
 Drift can index the physical pages directly for multiple queries per
 lane when the graph supplies `nonpad_kv_seqlen`. Without lengths the
-multi-row case stays eligible for tiled attention. The indexed path
-still materializes scores and probabilities.
+multi-row case stays eligible for tiled attention. Drift packs each
+Boolean row into 32-bit words for indexed reads. At 32,768 keys the
+shader input is 4,096 bytes per row. The engine binding remains byte
+addressed. The indexed path still materializes scores and probabilities.
 
 For a graph with an append, reserve a writer per lineage. The engine
 appends each row to a private fork before serving the readers from a

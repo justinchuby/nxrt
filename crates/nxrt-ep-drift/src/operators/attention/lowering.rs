@@ -139,6 +139,24 @@ const MASK_COORDINATES: &str = r#"
         if (args.scalar_mask != 0) { mk = 0; }
 "#;
 
+// A score slice covers four keys in one word. Decode their visibility
+// once for both dot loops. A scalar broadcasts, a short vector zero-extends.
+const MASK_PACKED: &str = r#"
+  int4 visible = ucl::Init<int4>(0);
+  int word = slice / 8;
+  if (args.scalar_mask != 0) {
+    visible = ucl::Init<int4>(args.mask.Read(0, 0, 0, 0).x);
+  } else if (word < args.mask.Channels()) {
+    int mb = args.mask_batches == 1 ? 0 : batch;
+    int mh = args.mask_heads == 1 ? 0 : head % args.query_heads;
+    int mq = args.mask.Width() == 1 ? 0 : qpos;
+    int4 words = args.mask.Read(mq, mb * args.mask_heads + mh, word / 4, 0);
+    uint bits = ucl::Reinterpret<int, uint>(words[word % 4]);
+    int flags = ucl::Convert<int>((bits >> ucl::Convert<uint>((slice % 8) * 4)) & 15u);
+    visible = ucl::Init<int4>(flags & 1, flags & 2, flags & 4, flags & 8);
+  }
+"#;
+
 const MASK_BOOLEAN_EARLY: &str = r#"
         if (mk >= args.mask.Channels()) {
           result[lane] = negative_infinity;
@@ -703,6 +721,7 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
 ) -> Result<B::Port> {
     let [b, h, q, _] = B::shape(&query);
     let physical = B::shape(&key);
+    let packed = matches!(&layout, CacheLayout::Indexed { pages, .. } if pages.boolean_mask);
     let mut inputs = vec![(c"query", query), (c"key", key)];
     let ([_, kh, k, key_width], read_key) =
         layout.bind(physical, &mut inputs, ["key", "kpos", "key_head", "d"]);
@@ -724,10 +743,13 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         inputs.push((c"limit", limit));
         code.push_str("if (slice >= args.limit.Read(0, 0, 0, 0).x) return;\n");
     }
+    if packed {
+        code.push_str(MASK_PACKED);
+    }
     if reuse_query
-        && o.mask
-            .as_ref()
-            .is_some_and(|mask| mask.boolean && !mask.scalar && B::shape(&mask.tensor)[3] == k)
+        && o.mask.as_ref().is_some_and(|mask| {
+            mask.boolean && !mask.scalar && (packed || B::shape(&mask.tensor)[3] == k)
+        })
     {
         let mask = o.mask.expect("reuse query requires a boolean mask");
         inputs.push((c"mask", mask.tensor));
@@ -743,9 +765,13 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         let read_key = read_key
             .as_deref()
             .unwrap_or("args.key.Read(kpos, key_head, d, 0)");
+        if !packed {
+            code.push_str(&format!(
+                "int4 visible = args.mask.Read(0, {mb} * args.mask_heads + {mh}, slice, 0);\n"
+            ));
+        }
         code.push_str(&format!(
             r#"
-  int4 visible = args.mask.Read(0, {mb} * args.mask_heads + {mh}, slice, 0);
   float4 result = ucl::Init<float4>(0.0f);
   if (visible.x != 0 || visible.y != 0 || visible.z != 0 || visible.w != 0) {{
     for (int d = 0; d < args.query.Slices(); ++d) {{
@@ -773,6 +799,8 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
                 ("query_heads", o.query_heads),
                 ("head_group", h / kh),
                 ("causal_offset", 0),
+                ("mask_batches", mask.batches),
+                ("scalar_mask", 0),
                 ("mask_heads", mask.heads),
             ],
         );
@@ -797,7 +825,9 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         && !o.exporter_bias
         && !o.empty_external_bias
         && o.padding.is_none();
-    if early_boolean {
+    if packed {
+        code.push_str("if (visible[lane] == 0) { result[lane] = negative_infinity; continue; }\n");
+    } else if early_boolean {
         code.push_str(MASK_COORDINATES);
         code.push_str(MASK_BOOLEAN_EARLY);
     }
@@ -812,7 +842,7 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
     }
     if let Some(mask) = o.mask {
         inputs.push((c"mask", mask.tensor));
-        if !early_boolean {
+        if !packed && !early_boolean {
             code.push_str(MASK_COORDINATES);
             code.push_str("if (mk >= args.mask.Channels()) {\n");
             code.push_str(if o.exporter_bias {
@@ -3168,7 +3198,8 @@ pub(super) fn compile_with_pages(
         let shape = [1, batches * heads, q, k];
         let boolean = pages.is_some_and(|p| p.boolean_mask);
         let tensor = if boolean {
-            builder.word_input(shape)?
+            // Positive validated channel extent. Round each row independently.
+            builder.word_input([1, batches * heads, q, 1 + (k - 1) / 32])?
         } else {
             builder.float_input(shape)?
         };
