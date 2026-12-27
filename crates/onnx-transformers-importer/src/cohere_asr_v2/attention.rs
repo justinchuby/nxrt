@@ -55,7 +55,7 @@ pub fn import_cohere_asr_v2_attention_checkpoint(
         "Cohere ASR v2 attention layer {layer} is outside encoder depth {depth}"
     );
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let graph = bind_attention(&cfg, &fields, &source, layer)?
+    let graph = bind_attention(&cfg, &fields, &source, layer, &PARENT_ENCODER)?
         .build(options.graph_limits)
         .context("build Cohere ASR v2 bidirectional attention")?;
     let (artifact, weights) = bind_component(
@@ -72,6 +72,7 @@ pub(super) fn bind_attention(
     fields: &AttentionFields,
     source: &AdmittedSafeTensors,
     layer: usize,
+    layout: &EncoderLayout,
 ) -> Result<ConformerAttention> {
     let hidden = cfg.encoder_config.hidden_size.get();
     let heads = fields.num_attention_heads;
@@ -98,8 +99,9 @@ pub(super) fn bind_attention(
         .filter(|&w| i64::try_from(w).is_ok())
         .context("Cohere ASR v2 attention projected width exceeds Int64")?;
     let rotary = SplitRotary::new(width, fields.rope_parameters.rope_theta, None)?;
-    let name = format!("encoder.layers.{layer}.self_attn.");
-    let mut roles = Roles::in_namespace(source, &name, "linear_q.weight", cfg.dtype()?)?;
+    let name = format!("{}layers.{layer}.self_attn.", layout.root);
+    let [q, k, v, out] = layout.attention_projections;
+    let mut roles = Roles::in_namespace(source, &name, &format!("{q}.weight"), cfg.dtype()?)?;
     let mut linear = |name, out, input, bias: bool| -> Result<_> {
         Ok(Linear::new(
             roles.take_parameter(&format!("{name}.weight"), &[out, input])?,
@@ -110,12 +112,12 @@ pub(super) fn bind_attention(
     };
     let qkv_bias = fields.attention_bias.unwrap_or(false);
     let qkv = Projection3::separate(
-        linear("linear_q", lanes, hidden, qkv_bias)?,
-        linear("linear_k", lanes, hidden, qkv_bias)?,
-        linear("linear_v", lanes, hidden, qkv_bias)?,
+        linear(q, lanes, hidden, qkv_bias)?,
+        linear(k, lanes, hidden, qkv_bias)?,
+        linear(v, lanes, hidden, qkv_bias)?,
     )?;
     let readout = linear(
-        "linear_out",
+        out,
         hidden,
         lanes,
         fields.attention_output_bias.unwrap_or(true),
