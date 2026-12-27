@@ -4419,11 +4419,13 @@ uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py targe
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
 Python checks the native opaque signature and adds a control graph using standard Attention's past and
-present ports directly. ONNX checks the three indexed graphs, append
-projection and direct control. ReferenceEvaluator runs five steps per graph
+present ports directly. ONNX checks the three indexed graphs, both append
+projections and the direct control. ReferenceEvaluator runs five steps per graph
 against an independent FP64 NumPy reference. Each indexed step checks both
 explicit holes and a causal two-key reader with scale, softcap and shared
-key bias. The optional vectors include 25 KV datasets across five
+key bias. The [paired readers](../validation/state-kv/onnx-feedback.md#two-readers-of-one-successor)
+check that a local read can hide rows without shortening a sibling read
+or the next call's history. The optional vectors include 30 KV datasets across six
 models plus three Philox cases covering three known blocks,
 five loop invocations and six symbolic tensor draws. Native schema validation,
 direct page execution and tensor lowering have separate Rust tests in
