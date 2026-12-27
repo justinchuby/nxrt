@@ -65,6 +65,12 @@ pub fn register_all(registry: &mut InferenceRegistry) {
         1,
         storage_attention::infer,
     );
+    registry.register(
+        nxrt_ir::RUNTIME_DOMAIN,
+        nxrt_ir::storage_attention::WITH_LOG_NORMALIZER,
+        1,
+        linalg::attention,
+    );
     norm::register(registry);
     packed_routed::register(registry);
     movement::register(registry);
