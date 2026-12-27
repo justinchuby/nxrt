@@ -390,6 +390,52 @@ dense owner uses tensor execution. This can materialize full histories.
 A failed dispatch or allocation returns an error and drops the candidate.
 It cannot trigger another execution or change a retained value.
 
+#### Contiguous Host rows
+
+For a bounded history with infrequent branches, the same row program
+can append directly into a [contiguous bank](../../crates/nxrt-engine/src/native_decode/contiguous_kv.rs).
+Use a Host memory governor and a holder for the caller's KV budget.
+
+```rust,ignore
+let store = ContiguousKvStore::new(capacity, governor, holder);
+let owner = store.owner();
+let prefill = InvocationSession::new(prefill_graph, weights.clone(), cpu()?,
+    &[("history", owner.clone())])?;
+let decode = InvocationSession::new(decode_graph, weights, cpu()?,
+    &[("history", owner)])?;
+```
+
+Each `owner()` creates an independent authority. Clone one owner to
+authorize sharing. `KvOwner::dense` still selects the tensor reference path.
+
+A new bank reserves `4 × heads × capacity × (Dk + Dv)` Host bytes before
+allocation, even for an empty history. Each head has a contiguous range.
+Only the pinned length is visible. The provider sees logical rows and
+cannot access the unused tail. One bank supports a single FP32 batch lane.
+
+```text
+checkpoint  [ A B C ]               visible through C
+successor   [ A B C D E ]           same bank, private append
+branch      [ A B C X ]             second bank if D or E is still pinned
+```
+
+An append takes an exclusive loan. A competing loan returns an error
+without waiting. Keep every pin until its last use. If a longer version is
+live, funding a new bank must succeed before copying the selected prefix.
+Dropping the last longer pin makes the tail reusable. A failed dispatch
+leaves any unpinned tail hidden until overwritten. Explicit export allocates
+only the logical K and V tensors. Prefer pages for many divergent branches.
+
+The [32K test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs)
+reloads one opaque graph and compares the contiguous and paged CPU programs
+with tensor lowering over three successive calls. It checks context,
+logits, selected score and exported KV. Both direct programs report row
+reads separately from prefix copies. Neither exports or reimports the
+history during the call. The allocation probe observes Rust requests on
+the calling thread only. Each request is smaller than one history field,
+and after preparation the sum is also smaller. This excludes feed creation,
+explicit inspection, other threads and provider-internal foreign allocators.
+
 The [executable examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
 cover different session lifetimes, paged forks, a tensor-only provider,
 alternating dynamic chunk sizes, nonzero read-only inputs and page limits.

@@ -1,7 +1,9 @@
 //! Execute a Mobius-authored artifact solely through public named ports.
 use super::*;
-use nxrt_engine::native_decode::PagedKvStore;
+use nxrt_engine::native_decode::{ContiguousKvStore, PagedKvStore};
 use nxrt_ir::{Graph, state::KvEmptyError};
+use nxrt_memory_api::{DeviceKey, Tier};
+use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
 use nxrt_session::{
     ExecutionProviderOrder,
     state::{InvocationOutputs, InvocationSession, InvocationType, KvOwner, StateValue},
@@ -11,6 +13,23 @@ fn cpu() -> anyhow::Result<ExecutionProviderOrder> {
     Ok(ExecutionProviderOrder::new(Arc::new(
         CpuExecutionProvider::new()?,
     )))
+}
+
+fn contiguous(capacity: usize, budget: u64) -> (ContiguousKvStore, Arc<LedgerGovernor>) {
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        budget,
+        0,
+    )));
+    (
+        ContiguousKvStore::new(
+            capacity.try_into().unwrap(),
+            books.clone(),
+            HolderId::new(1),
+        ),
+        books,
+    )
 }
 
 fn pool(pages: usize) -> anyhow::Result<PagedKvStore> {
@@ -378,6 +397,118 @@ fn chunk(
         &[("q", &q), ("k", &k), ("v", &v)],
         &[("kv_tensor_0", history)],
     )?)
+}
+
+#[test]
+fn contiguous_import_guards_shape_and_forks_exact_strided_prefixes() -> anyhow::Result<()> {
+    use nxrt_ir::state::KvHistory;
+    use nxrt_session::state::KvRowStore;
+    let (store, books) = contiguous(4, 96);
+    let h = KvHistory {
+        batch: 1,
+        heads: 2,
+        length: 2,
+        key_width: 1,
+        value_width: 2,
+    };
+    for bad in [
+        KvHistory { batch: 2, ..h },
+        KvHistory { length: 5, ..h },
+        KvHistory { key_width: 0, ..h },
+        KvHistory {
+            heads: usize::MAX,
+            ..h
+        },
+    ] {
+        assert!(store.check_exact_import(bad).is_err());
+    }
+    let k = Tensor::from_f32(&[1, 2, 2, 1], &[-0., 1., 2., 3.])?;
+    let v = Tensor::from_f32(&[1, 2, 2, 2], &[0., 1., 2., 3., 4., 5., 6., 7.])?;
+    assert!(store.import(h, &[v.clone(), k.clone()]).is_err());
+    assert_eq!(books.used(Tier::Host), 0);
+    let value = store.import(h, &[k, v])?;
+    let cuts = value.exact_prefixes().unwrap();
+    assert!(cuts.fork_prefix(3).is_err());
+    let prefix = cuts.fork_prefix(1)?;
+    drop(value);
+    assert_eq!(books.used(Tier::Host), 96);
+    let [key, val] = prefix.export()?;
+    assert_eq!(
+        key.as_bytes(),
+        Tensor::from_f32(&[1, 2, 1, 1], &[-0., 2.])?.as_bytes()
+    );
+    assert_eq!(val.to_vec_f32(), [0., 1., 4., 5.]);
+    drop(prefix);
+    assert_eq!(books.used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
+fn contiguous_branches_copy_only_the_pinned_prefix_and_reuse_retired_rows() -> anyhow::Result<()> {
+    // Two heads, asymmetric K and V. A retired extension must stop
+    // protecting its tail even when older checkpoints remain live.
+    const ROW: u64 = 2 * (2 + 3) * 4;
+    const BANK: u64 = 8 * ROW;
+    let (store, books) = contiguous(8, 2 * BANK);
+    let owner = store.owner();
+    let graph = dynamic()?;
+    let mut prefill = session(graph.clone(), cpu()?, &owner)?;
+    let empty = prefill.empty("kv_tensor_0")?;
+    let parent = chunk(&mut prefill, &empty, 3, 0.)?.state("next")?.clone();
+    drop((empty, prefill));
+    let saved = parent.export()?;
+    let mut decode = session(graph.clone(), cpu()?, &owner)?;
+    let first = chunk(&mut decode, &parent, 2, 100.)?;
+    assert_eq!(books.used(Tier::Host), BANK);
+    assert_eq!(store.fork_bytes_copied(), 0);
+    let second = chunk(&mut decode, &parent, 1, -10.)?;
+    assert_eq!(books.used(Tier::Host), 2 * BANK);
+    assert_eq!(store.fork_bytes_copied(), 3 * ROW);
+    let err = chunk(&mut decode, &parent, 1, 20.)
+        .err()
+        .expect("third bank exceeds the budget");
+    assert!(
+        format!("{err:#}").contains("reserving a contiguous Host KV bank"),
+        "{err:#}"
+    );
+    assert!(!decode.has_tensor_projection());
+    assert_eq!(store.fork_bytes_copied(), 3 * ROW);
+    for (actual, expected) in parent.export()?.iter().zip(&saved) {
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
+    let mut reference = session(graph, cpu()?, &KvOwner::dense(8.try_into()?))?;
+    let source = reference.initial("kv_tensor_0", saved)?;
+    let check = |actual: &InvocationOutputs, expected: InvocationOutputs| -> anyhow::Result<()> {
+        for (a, b) in actual
+            .state("next")?
+            .export()?
+            .iter()
+            .zip(expected.state("next")?.export()?)
+        {
+            assert_eq!(a.shape, b.shape);
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+        for (a, b) in actual
+            .tensor("y")?
+            .to_vec_f32()
+            .iter()
+            .zip(expected.tensor("y")?.to_vec_f32())
+        {
+            assert!((a - b).abs() < 2e-5);
+        }
+        Ok(())
+    };
+    check(&first, chunk(&mut reference, &source, 2, 100.)?)?;
+    drop(first);
+    let retry = chunk(&mut decode, &parent, 1, 20.)?;
+    check(&retry, chunk(&mut reference, &source, 1, 20.)?)?;
+    check(&second, chunk(&mut reference, &source, 1, -10.)?)?;
+    assert_eq!(store.fork_bytes_copied(), 3 * ROW);
+    drop((parent, retry));
+    assert_eq!(books.used(Tier::Host), BANK);
+    drop(second);
+    assert_eq!(books.used(Tier::Host), 0);
+    Ok(())
 }
 
 #[test]

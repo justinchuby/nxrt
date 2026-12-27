@@ -92,6 +92,33 @@ fn a_chunk_reads_both_parent_and_successor_with_distinct_mask_rows() -> anyhow::
     let write_store = pool(4)?;
     let source = KvOwner::with_store(3.try_into()?, counts.observe(bank_store.clone()));
     let target = KvOwner::with_store(5.try_into()?, counts.observe(write_store.clone()));
+    check_chunk(&counts, source, target)?;
+    // Two invocations, two query heads. Cross visibility selects 1 + 2
+    // rows. The decoder reads one old and three new rows for each query.
+    assert_eq!(bank_store.invocation_bytes_read(), 2 * 2 * (1 + 2) * 16);
+    assert_eq!(
+        write_store.invocation_bytes_read(),
+        2 * 2 * 2 * (1 + 3) * 16
+    );
+    Ok(())
+}
+
+#[test]
+fn contiguous_readers_respect_their_own_extents() -> anyhow::Result<()> {
+    let (bank, books) = contiguous(5, 2 * 5 * 16);
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(5.try_into()?, counts.observe(bank.clone()));
+    check_chunk(&counts, owner.clone(), owner)?;
+    assert_eq!(
+        bank.invocation_bytes_read(),
+        2 * 2 * (1 + 2 + 2 * (1 + 3)) * 16
+    );
+    assert_eq!(bank.fork_bytes_copied(), 0);
+    assert_eq!(books.used(Tier::Host), 0);
+    Ok(())
+}
+
+fn check_chunk(counts: &StoreCounts, source: KvOwner, target: KvOwner) -> anyhow::Result<()> {
     let mut native = open(source.clone(), target.clone(), false)?;
     let mut paired = open(source, target, true)?;
     let bank = native.initial(
@@ -132,13 +159,6 @@ fn a_chunk_reads_both_parent_and_successor_with_distinct_mask_rows() -> anyhow::
     }
     assert_eq!(counts.calls(), (2, 0, 2));
     assert_eq!(counts.reads(), 4);
-    // Two invocations, two query heads. Cross visibility selects 1 + 2
-    // rows. The decoder reads one old and three new rows for each query.
-    assert_eq!(bank_store.invocation_bytes_read(), 2 * 2 * (1 + 2) * 16);
-    assert_eq!(
-        write_store.invocation_bytes_read(),
-        2 * 2 * 2 * (1 + 3) * 16
-    );
     Ok(())
 }
 

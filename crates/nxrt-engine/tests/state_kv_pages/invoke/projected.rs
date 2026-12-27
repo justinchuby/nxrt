@@ -186,6 +186,7 @@ fn projected_prefix_matches_a_shorter_run_and_resumes_in_a_second_session() -> a
     for owner in [
         KvOwner::dense(8.try_into()?),
         KvOwner::with_store(8.try_into()?, Arc::new(store.clone())),
+        contiguous(8, 256).0.owner(),
     ] {
         let open = || -> anyhow::Result<_> {
             Ok(InvocationSession::new(
