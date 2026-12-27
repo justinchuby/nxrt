@@ -13,6 +13,33 @@ pub struct PackedBicubicPositions {
 }
 
 impl PackedBicubicPositions {
+    /// Add positions from explicit bicubic taps. Unlike resizing the whole
+    /// table, this path rounds coefficients and products in the source dtype.
+    pub fn build_from_taps(&self, limits: Limits) -> Result<Graph> {
+        let (width, dtype) = self.geometry()?;
+        let mut graph = GraphBuilder::new(limits);
+        let rows = graph.symbol("packed_patches")?;
+        let patches = graph.input("patch_hidden_states", dtype, vec![rows, width.into()])?;
+        let indices = graph.input("interp_indices", DataType::Int64, vec![rows, 16.into()])?;
+        let weights = graph.input("interp_weights", DataType::Float32, vec![rows, 16.into()])?;
+        let mut op = graph.ops();
+        let table = read_parameter(&mut op, &self.table, dtype)?;
+        let taps = op.onnx("Gather", &[(&table).into(), (&indices).into()], &[])?;
+        let weights = op.cast(&weights, dtype)?;
+        let weights = op.onnx("Unsqueeze", &[(&weights).into(), Input::Ints(&[-1])], &[])?;
+        let weighted = op.mul(&taps, &weights)?;
+        let weighted = op.cast(&weighted, DataType::Float32)?;
+        let positions = op.onnx(
+            "ReduceSum",
+            &[(&weighted).into(), Input::Ints(&[1])],
+            &[("keepdims", Attribute::Int(0))],
+        )?;
+        let positions = op.cast(&positions, dtype)?;
+        let positioned = op.add(&patches, &positions)?;
+        graph.output("patch_embeddings", &positioned)?;
+        graph.finish()
+    }
+
     /// `grid_hw` resizes one spatial grid; `position_order` indexes it in
     /// processor order and may repeat the same grid for multiple frames.
     pub fn build(&self, limits: Limits) -> Result<Graph> {

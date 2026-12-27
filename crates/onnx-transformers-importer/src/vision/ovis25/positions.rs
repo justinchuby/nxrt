@@ -1,4 +1,5 @@
 use super::*;
+use crate::resolver::checkpoint_identity;
 use nxrt_mobius::models::packed_bicubic_positions::PackedBicubicPositions;
 
 const NAMESPACE: &str = "visual_tokenizer.vit.vision_model.embeddings.position_embedding.";
@@ -17,6 +18,139 @@ pub struct ImportedOvis25Positions {
 pub struct Ovis25PositionInputs {
     pub grid_hw: [i64; 2],
     pub position_order: Vec<i64>,
+}
+
+pub struct ImportedOvis25PositionTaps {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub dtype: DataType,
+    side: usize,
+    hidden: usize,
+    merge: usize,
+}
+
+pub struct Ovis25PositionTaps {
+    pub indices: Vec<[i64; 16]>,
+    pub weights: Vec<[f32; 16]>,
+}
+
+impl ImportedOvis25PositionTaps {
+    /// Derive taps for one grid in processor merge-block order.
+    /// The budget counts gathered scalar activations across all 16 taps.
+    pub fn prepare_inputs(
+        &self,
+        patch_shape: [usize; 2],
+        grid_thw: [usize; 3],
+        max_elements: usize,
+    ) -> Result<Ovis25PositionTaps> {
+        ensure!(
+            patch_shape[0]
+                .checked_mul(self.hidden)
+                .and_then(|n| n.checked_mul(16))
+                .is_some_and(|n| n <= max_elements),
+            "Ovis2.5 gathered position taps exceed the {max_elements}-element budget; split the input or reduce its grid"
+        );
+        let order = prepare_inputs(patch_shape, grid_thw, self.hidden, self.merge, usize::MAX)?;
+        let [_, h, w] = grid_thw;
+        let mut indices = Vec::with_capacity(order.position_order.len());
+        let mut weights = Vec::with_capacity(order.position_order.len());
+        for raster in order.position_order {
+            let raster = raster as usize;
+            let y = axis_taps(self.side, h, raster / w);
+            let x = axis_taps(self.side, w, raster % w);
+            indices.push(std::array::from_fn(|i| {
+                (y[i / 4].0 * self.side + x[i % 4].0) as i64
+            }));
+            weights.push(std::array::from_fn(|i| y[i / 4].1 * x[i % 4].1));
+        }
+        Ok(Ovis25PositionTaps { indices, weights })
+    }
+}
+
+fn axis_taps(side: usize, target: usize, position: usize) -> [(usize, f32); 4] {
+    let source = (position as f32 + 0.5) * side as f32 / target as f32 - 0.5;
+    let base = source.floor();
+    std::array::from_fn(|i| {
+        let offset = i as i64 - 1;
+        let index = (base as i64 + offset).clamp(0, side as i64 - 1) as usize;
+        let d = (source - base - offset as f32).abs();
+        let weight = if d <= 1. {
+            (1.25 * d - 2.25) * d * d + 1.
+        } else if d < 2. {
+            ((-0.75 * d + 3.75) * d - 6.) * d + 3.
+        } else {
+            0.
+        };
+        (index, weight)
+    })
+}
+
+#[derive(Deserialize)]
+struct StandalonePositions {
+    architectures: Option<Vec<String>>,
+    hidden_size: Option<NonZeroUsize>,
+    image_size: Option<NonZeroUsize>,
+    patch_size: Option<NonZeroUsize>,
+    spatial_merge_size: Option<NonZeroUsize>,
+    dtype: Option<String>,
+    torch_dtype: Option<String>,
+}
+
+/// Import the pinned standalone Ovis2.5 vision table and its explicit
+/// source-precision tap arithmetic. This does not import the encoder.
+pub fn import_ovis25_position_taps_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedOvis25PositionTaps> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Ovis2.5 vision positions do not take a text context_limit"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    ensure!(
+        checkpoint_identity(&bytes)?.model_type == "ovis2_5_vision",
+        "Ovis2.5 position taps require a standalone ovis2_5_vision checkpoint"
+    );
+    let cfg: StandalonePositions = serde_json::from_slice(&bytes)
+        .context("read standalone Ovis2.5 vision position geometry")?;
+    ensure!(
+        cfg.architectures
+            .as_deref()
+            .is_none_or(|a| a == ["Ovis2_5VisionModel"]),
+        "Ovis2.5 position taps require Ovis2_5VisionModel, got {:?}",
+        cfg.architectures
+    );
+    let image = cfg.image_size.map_or(512, NonZeroUsize::get);
+    let patch = cfg.patch_size.map_or(16, NonZeroUsize::get);
+    let side = image / patch;
+    let rows = side.checked_mul(side).filter(|&n| n > 0 && i64::try_from(n).is_ok())
+        .context("Ovis2.5 position table needs a positive Int64 grid area; check image_size and patch_size")?;
+    let hidden = cfg.hidden_size.map_or(1152, NonZeroUsize::get);
+    let merge = cfg.spatial_merge_size.map_or(2, NonZeroUsize::get);
+    let namespace = "embeddings.position_embedding.";
+    let key = "embeddings.position_embedding.weight";
+    let source = open_component_weights(directory, namespace, &[key], admission.clone())?;
+    let mut roles = Roles::in_namespace(
+        &source,
+        namespace,
+        "weight",
+        declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?,
+    )?;
+    let table = roles.take_parameter("weight", &[rows, hidden])?;
+    let model = PackedBicubicPositions { table, side };
+    let graph = model
+        .build_from_taps(options.graph_limits)
+        .context("build pinned Ovis2.5 position tap arithmetic")?;
+    let (graph, weights) = bind_graph("ovis25_position_taps", graph, &source, admission)?;
+    Ok(ImportedOvis25PositionTaps {
+        graph,
+        weights,
+        dtype: roles.dtype,
+        side,
+        hidden,
+        merge,
+    })
 }
 
 impl ImportedOvis25Positions {

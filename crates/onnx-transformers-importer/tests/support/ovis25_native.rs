@@ -827,3 +827,92 @@ fn ovis25_positions_match_bicubic_resize_in_repeated_merge_order() {
         assert_eq!(output[0].as_bytes(), voxtral_bf16_bytes(&expected));
     }
 }
+
+#[test]
+fn ovis25_standalone_position_taps_round_before_reduction() {
+    use onnx_transformers_importer::import_ovis25_position_taps_checkpoint;
+
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type": "ovis2_5_vision", "architectures": ["Ovis2_5VisionModel"],
+        "dtype": "bfloat16", "hidden_size": 1, "patch_size": 2, "image_size": 4,
+        "spatial_merge_size": 2
+    });
+    let table = [0.25, 4.5, 1.5, -2.];
+    let key = "embeddings.position_embedding.weight";
+    write_checkpoint(
+        root.path(),
+        &config,
+        &[SourceTensor {
+            name: key.into(),
+            shape: vec![4, 1],
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&table),
+        }],
+        false,
+    );
+    let model = import_ovis25_position_taps_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let binding = model.weights.named_initializer(key).unwrap();
+    assert!(
+        model
+            .weights
+            .external_mmap_provenance(binding.weight())
+            .is_some()
+    );
+    assert!(model.prepare_inputs([16, 1], [2, 2, 4], 255).is_err());
+    let taps = model.prepare_inputs([16, 1], [2, 2, 4], 256).unwrap();
+    assert_eq!(taps.indices[..8], taps.indices[8..]);
+    assert_eq!(taps.weights[..8], taps.weights[8..]);
+    assert_eq!(
+        taps.indices[0],
+        [0, 0, 0, 1, 0, 0, 0, 1, 2, 2, 2, 3, 2, 2, 2, 3]
+    );
+    assert_eq!(&taps.weights[0][..4], &[0.; 4]);
+    assert_eq!(&taps.weights[0][8..], &[0.; 8]);
+    assert_eq!(
+        &taps.weights[0][4..8],
+        &[-0.03515625, 0.26171875, 0.87890625, -0.10546875]
+    );
+    let input = Tensor::zeros(DataType::BFloat16, vec![16, 1]).unwrap();
+    let indices = Tensor::from_i64(&[16, 16], taps.indices.as_flattened()).unwrap();
+    let coefficients = Tensor::from_f32(&[16, 16], taps.weights.as_flattened()).unwrap();
+    let out = session(model.graph, model.weights, "none")
+        .run(&[
+            ("patch_hidden_states", &input),
+            ("interp_indices", &indices),
+            ("interp_weights", &coefficients),
+        ])
+        .unwrap();
+    let rounded = |x| half::bf16::from_f32(x).to_f32();
+    let mut differs_from_wide = false;
+    let expected = taps
+        .indices
+        .iter()
+        .zip(taps.weights)
+        .map(|(indices, weights)| {
+            let narrow = rounded(
+                indices
+                    .iter()
+                    .zip(weights)
+                    .map(|(&i, w)| rounded(table[i as usize] * rounded(w)))
+                    .sum(),
+            );
+            let wide = rounded(
+                indices
+                    .iter()
+                    .zip(weights)
+                    .map(|(&i, w)| table[i as usize] * w)
+                    .sum(),
+            );
+            differs_from_wide |= narrow != wide;
+            narrow
+        })
+        .collect::<Vec<_>>();
+    assert!(differs_from_wide);
+    assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&expected));
+}
