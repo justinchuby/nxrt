@@ -505,8 +505,8 @@ mod bound;
 mod replay;
 pub use bound::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
-    PendingDeviceDispatch, PluginDeviceAllocation, PluginDevicePorts, PluginDeviceStream,
-    PreparedBudgetedDispatch, PreparedDeviceDispatch,
+    FixedFeedbackRun, PendingDeviceDispatch, PluginDeviceAllocation, PluginDevicePorts,
+    PluginDeviceStream, PreparedBudgetedDispatch, PreparedDeviceDispatch,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
