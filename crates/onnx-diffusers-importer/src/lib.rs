@@ -1,0 +1,129 @@
+//! Inspect an immutable local Diffusers snapshot without loading model weights.
+//! Component declarations are data. No Python or custom pipeline code is run.
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+mod recipe;
+mod weights;
+pub use recipe::{Pipeline, Role};
+pub use weights::WeightLimits;
+
+/// Bounds each JSON document. The recipe limits the number of documents.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_config_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_config_bytes: 2 << 20,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Component {
+    pub class: String,
+    pub config_path: PathBuf,
+    pub config: Value,
+}
+
+/// Configuration inventory only. This does not admit weights or authorize execution.
+#[derive(Debug)]
+pub struct Inventory {
+    pub pipeline: Pipeline,
+    pub diffusers_version: Option<String>,
+    pub components: BTreeMap<Role, Component>,
+    pub latent_channels: u64,
+    pub conditioning_width: u64,
+    pub force_zeros_for_empty_prompt: Option<bool>,
+    pub add_watermarker: Option<bool>,
+    pub requirements: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    #[serde(rename = "_class_name")]
+    pipeline: Pipeline,
+    #[serde(rename = "_diffusers_version")]
+    version: Option<String>,
+    #[serde(rename = "_name_or_path")]
+    _source: Option<String>,
+    scheduler: Declaration,
+    vae: Declaration,
+    tokenizer: Declaration,
+    text_encoder: Declaration,
+    tokenizer_2: Option<Declaration>,
+    text_encoder_2: Option<Declaration>,
+    unet: Option<Declaration>,
+    transformer: Option<Declaration>,
+    safety_checker: Option<Declaration>,
+    feature_extractor: Option<Declaration>,
+    requires_safety_checker: Option<bool>,
+    force_zeros_for_empty_prompt: Option<bool>,
+    add_watermarker: Option<bool>,
+}
+
+type Declaration = (Option<String>, Option<String>);
+
+/// Inspect a caller-owned, immutable directory. Symlinked component directories
+/// and files require a materialized snapshot in this profile.
+pub fn inspect_diffusers(root: &Path, limits: Limits) -> Result<Inventory> {
+    let index: Index = read_json(&root.join("model_index.json"), limits)?;
+    index.inspect(root, limits)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limits: Limits) -> Result<T> {
+    let meta = fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "missing {}; supply a complete local snapshot",
+            path.display()
+        )
+    })?;
+    ensure!(
+        meta.is_file(),
+        "{} must be a regular local file; materialize the snapshot",
+        path.display()
+    );
+    let limit = limits.max_config_bytes as u64;
+    ensure!(
+        meta.len() <= limit,
+        "{} exceeds the {limit} byte configuration limit; check the file or raise max_config_bytes",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    File::open(path)
+        .with_context(|| format!("cannot open {}; check snapshot permissions", path.display()))?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {}; check snapshot permissions", path.display()))?;
+    ensure!(
+        bytes.len() <= limits.max_config_bytes,
+        "{} grew beyond the configuration limit; use an immutable snapshot",
+        path.display()
+    );
+    serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "invalid {}; supply a supported Diffusers configuration",
+            path.display()
+        )
+    })
+}
+
+impl Component {
+    fn dimension(&self, key: &str) -> Result<u64> {
+        self.config[key].as_u64().filter(|n| *n > 0).with_context(|| format!(
+            "{}: expected a positive integer for {key}, got {}; check component compatibility",
+            self.config_path.display(), self.config[key]))
+    }
+}
+
+#[cfg(test)]
+mod tests;

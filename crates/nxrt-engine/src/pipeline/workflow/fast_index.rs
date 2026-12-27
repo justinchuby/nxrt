@@ -24,6 +24,7 @@ pub(crate) static EMPTY_SYMBOL_SET: LazyLock<HashSet<String>> = LazyLock::new(Ha
 pub(crate) struct CompiledCarryFlags {
     pub(crate) unique_next_when_all_active: bool,
     pub(crate) input_shared_in_body: bool,
+    pub(crate) defer_publication: bool,
     pub(crate) drop_stale_body_output_when_all_active: bool,
     pub(crate) can_move_output_when_all_active: bool,
     pub(crate) drop_body_input_before_move: bool,
@@ -223,15 +224,23 @@ pub(crate) fn analyze_loop(
                 .state
                 .get(&carry.cell)
                 .is_some_and(|s| s.service_group.is_some());
-            let unique_next_when_all_active = next_counts.get(carry.next.as_str()).copied()
-                == Some(1)
+            let unique_next_when_all_active = !output_counts.contains_key(carry.next.as_str())
+                && next_counts.get(carry.next.as_str()).copied() == Some(1)
                 && !body_uses.contains_key(carry.next.as_str())
                 && !outside_uses.contains(carry.next.as_str());
             let input_reads = body_uses
                 .get(carry.body_input.as_str())
                 .copied()
                 .unwrap_or(0);
-            let input_shared_in_body = input_reads > 1
+            // A sibling carry can read this input after the body finishes.
+            // Retain its old value through body execution and simultaneous assignment.
+            let sibling_reads = |name: &str| {
+                output_counts.get(name).copied().unwrap_or(0)
+                    > usize::from(carry.body_output == name)
+            };
+            let defer_publication = sibling_reads(&carry.next);
+            let input_shared_in_body = sibling_reads(&carry.body_input)
+                || input_reads > 1
                 || input_counts.get(carry.body_input.as_str()).copied() != Some(1)
                 || (carry.body_input != carry.next && body_uses.contains_key(carry.next.as_str()));
             let body_defines_output = body_defines.contains(carry.body_output.as_str());
@@ -245,13 +254,15 @@ pub(crate) fn analyze_loop(
                 && !outside_reads_output;
             let can_move_output_when_all_active =
                 body_defines_output && unique_output && !outside_reads_output;
-            let drop_body_input_before_move = carry.body_input != carry.next
+            let drop_body_input_before_move = !sibling_reads(&carry.body_input)
+                && carry.body_input != carry.next
                 && carry.body_input != carry.body_output
                 && input_counts.get(carry.body_input.as_str()).copied() == Some(1)
                 && !outside_uses.contains(carry.body_input.as_str());
             CompiledCarryFlags {
                 unique_next_when_all_active,
                 input_shared_in_body,
+                defer_publication,
                 drop_stale_body_output_when_all_active,
                 can_move_output_when_all_active,
                 drop_body_input_before_move,

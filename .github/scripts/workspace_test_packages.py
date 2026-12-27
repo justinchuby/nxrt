@@ -561,6 +561,7 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-symphonia-mkv",
         "nxrt-symphonia-ogg",
         "nxrt-toktrie-hf-tokenizers",
+        "onnx-diffusers-importer",
         "onnx-gguf-importer",
         "onnx-transformers-importer",
     }
@@ -571,6 +572,7 @@ INGRESS_LAYER_PACKAGES = frozenset(
         "nxrt-loader",
         "nxrt-mobius",
         "nxrt-model-io",
+        "onnx-diffusers-importer",
         "onnx-gguf-importer",
         "onnx-model-package",
         "onnx-transformers-importer",
@@ -605,11 +607,11 @@ def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
         if package in CONCRETE_EP_PACKAGES and dep in CONCRETE_EP_PACKAGES:
             return True
         if package == "nxrt-mobius" and (
-            dep in {"nxrt-loader", "onnx-gguf-importer", "onnx-transformers-importer", "onnx-torch-importer"}
+            dep in {"nxrt-loader", "onnx-diffusers-importer", "onnx-gguf-importer", "onnx-transformers-importer", "onnx-torch-importer"}
             or dep.startswith("nxrt-ep-")
         ):
             return True
-        if package in {"onnx-gguf-importer", "onnx-transformers-importer"} and dep.startswith("nxrt-ep-"):
+        if package in {"onnx-diffusers-importer", "onnx-gguf-importer", "onnx-transformers-importer"} and dep.startswith("nxrt-ep-"):
             return True
         if package in {"onnx-torch-importer", "onnx-transformers-importer"} and dep == "onnx-gguf-importer":
             return True
