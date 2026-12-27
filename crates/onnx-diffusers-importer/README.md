@@ -290,3 +290,15 @@ projections and their biases. Both profiles support ordinary and differential
 attention at patch size one, with the checkpoint's own rotary frequencies.
 The graphs emit a single latent prediction. Prompt preparation, sampling
 and waveform decoding remain external.
+
+### ACE-Step latent velocity
+
+Use `import_ace_step` on the ACE-Step transformer directory and call
+`into_transformer()` to package one velocity prediction. FP32 `sample` and
+`context_latents` use [batch, frames, channels] order. Supply source latents
+and chunk masks together as context. The graph concatenates context first,
+right-pads partial patches and crops `velocity` to the original length.
+Supply `encoder_hidden_states` [batch, tokens, encoder width] and vectors
+`timestep` and `timestep_r`. The latter may equal the current timestep.
+The graph uses the configured per-layer attention schedule. Condition
+encoding, guidance, sampling and waveform decoding remain external.

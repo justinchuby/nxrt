@@ -3,7 +3,7 @@ use super::{flow::FlowActivation, invalid, unsqueeze};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    functional::{SdpaLayout, SdpaOptions, sdpa},
+    functional::{SdpaLayout, SdpaOptions, sdpa_with_window},
     models::{
         absolute_seq2seq::sequence_positions,
         dense::{Rotary, RotaryLayout},
@@ -110,8 +110,9 @@ fn attend(
     v: &Value,
     heads: usize,
     kv: usize,
+    window: Option<[usize; 2]>,
 ) -> Result<Value> {
-    sdpa(
+    sdpa_with_window(
         op,
         q,
         k,
@@ -125,6 +126,7 @@ fn attend(
             scale: None,
             right_aligned_causal: None,
         },
+        window,
     )
 }
 
@@ -204,7 +206,7 @@ impl AudioTransformer {
             let q = cross.query.forward(op, norm)?;
             let k = cross.key.forward(op, text.clone())?;
             let v = cross.value.forward(op, text.clone())?;
-            let y = attend(op, &q, &k, &v, self.heads, self.kv_heads)?;
+            let y = attend(op, &q, &k, &v, self.heads, self.kv_heads, None)?;
             let y = cross.output.forward(op, y)?;
             x = op.add(&x, &y)?;
             let norm = layer.norms[2].forward(op, x.clone())?;
@@ -218,3 +220,4 @@ impl AudioTransformer {
     }
 }
 pub mod adaptive;
+pub mod dual_time;

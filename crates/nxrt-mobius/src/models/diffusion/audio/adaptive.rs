@@ -76,7 +76,7 @@ impl NormalizedAttention {
         let mut branch = |i: usize| -> Result<Value> {
             let q = normalize(op, &parts[i], &self.query_norm)?;
             let k = normalize(op, &parts[i + count], &self.key_norm)?;
-            attend(op, &q, &k, &parts[count * 2], heads, heads)
+            attend(op, &q, &k, &parts[count * 2], heads, heads, None)
         };
         let y = branch(0)?;
         let y = if count == 2 {
@@ -117,7 +117,7 @@ pub struct AdaptiveAudio {
     pub blocks: Vec<AdaptiveBlock>,
 }
 
-fn normalized(
+pub(super) fn normalized(
     op: &mut OpBuilder<'_>,
     norm: &RmsNorm,
     x: &Value,

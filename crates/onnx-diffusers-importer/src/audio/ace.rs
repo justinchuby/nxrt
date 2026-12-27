@@ -1,0 +1,194 @@
+//! ACE-Step 1.5 latent velocity model.
+use super::*;
+use dual_time::*;
+use nxrt_mobius::{
+    models::diffusion::{TimeEmbedding, TimeFeatures},
+    nn::{GatedMlp, ProjectionPair, RmsNorm},
+};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Layer {
+    SlidingAttention,
+    FullAttention,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    _class_name: String,
+    _diffusers_version: Option<String>,
+    _name_or_path: Option<String>,
+    hidden_size: usize,
+    intermediate_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    in_channels: usize,
+    audio_acoustic_hidden_dim: usize,
+    patch_size: usize,
+    rope_theta: f64,
+    attention_bias: bool,
+    #[serde(rename = "attention_dropout")]
+    _attention_dropout: Option<f32>,
+    rms_norm_eps: f32,
+    sliding_window: usize,
+    layer_types: Option<Vec<Layer>>,
+    encoder_hidden_size: Option<usize>,
+    #[serde(rename = "is_turbo")]
+    _is_turbo: Option<bool>,
+    #[serde(rename = "model_version")]
+    _model_version: Option<String>,
+}
+impl SourceProfile for Config {
+    fn compute_dtype(&self, _: DataType) -> DataType {
+        DataType::Float32
+    }
+}
+
+/// Import a standalone ACE-Step transformer for variable-length latent sequences.
+/// Supply the encoder outputs, source context and the two original timesteps.
+pub fn import_ace_step(
+    dir: &Path,
+    config: Limits,
+    limits: WeightLimits,
+    budget: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<ComponentGraph> {
+    let source = Component::read(
+        dir.into(),
+        Role::Denoiser,
+        "AceStepTransformer1DModel".into(),
+        config,
+    )?;
+    let c: Config =
+        serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
+    let d = c.hidden_size;
+    let ff = c.intermediate_size;
+    let heads = c.num_attention_heads;
+    let kv_heads = c.num_key_value_heads;
+    let head = c.head_dim;
+    let channels = c.audio_acoustic_hidden_dim;
+    let encoder = c.encoder_hidden_size.unwrap_or(d);
+    let patch = c.patch_size;
+    ensure!(
+        (1..=65536).contains(&d)
+            && heads.checked_mul(head) == Some(d)
+            && head.is_multiple_of(2)
+            && kv_heads > 0
+            && heads.is_multiple_of(kv_heads),
+        "invalid ACE-Step head geometry"
+    );
+    ensure!(
+        channels > 0
+            && c.in_channels > channels
+            && encoder > 0
+            && patch > 0
+            && ff > 0
+            && c.rope_theta.is_finite()
+            && c.rope_theta > 1.
+            && c.rms_norm_eps.is_finite()
+            && c.rms_norm_eps > 0.,
+        "invalid ACE-Step projection or normalization"
+    );
+    ensure!(
+        (1..=256).contains(&c.num_hidden_layers)
+            && c.layer_types
+                .as_ref()
+                .is_none_or(|v| v.len() == c.num_hidden_layers),
+        "invalid ACE-Step layer schedule"
+    );
+    let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
+    let b = Bindings::new(&c, &inspected)?;
+    let norm = |name: &str, n| -> Result<_> {
+        Ok(RmsNorm::new(
+            b.parameter(format!("{name}.weight"), &[n])?,
+            c.rms_norm_eps,
+            b.dtype,
+        )?)
+    };
+    let branch = |name: &str| -> Result<_> {
+        Ok(TimeBranch {
+            embedding: TimeEmbedding {
+                features: TimeFeatures {
+                    width: 256,
+                    frequency_shift: 0.,
+                    max_period: 10000.,
+                    cosine_first: true,
+                },
+                input: b.linear(&format!("{name}.linear_1"), 256, d, true)?,
+                output: b.linear(&format!("{name}.linear_2"), d, d, true)?,
+                dtype: b.dtype,
+            },
+            modulation: b.linear(&format!("{name}.time_proj"), d, 6 * d, true)?,
+        })
+    };
+    let blocks = (0..c.num_hidden_layers)
+        .map(|i| {
+            let n = format!("layers.{i}");
+            let attention = |key: &str| -> Result<_> {
+                let prefix = format!("{n}.{key}");
+                let linear = |suffix: &str, out| {
+                    b.linear(&format!("{prefix}.{suffix}"), d, out, c.attention_bias)
+                };
+                Ok(GroupedAttention {
+                    projection: PromptAttention {
+                        query: linear("to_q", d)?,
+                        key: linear("to_k", kv_heads * head)?,
+                        value: linear("to_v", kv_heads * head)?,
+                        output: linear("to_out.0", d)?,
+                    },
+                    norms: [
+                        norm(&format!("{prefix}.norm_q"), head)?,
+                        norm(&format!("{prefix}.norm_k"), head)?,
+                    ],
+                })
+            };
+            let up = |key: &str| b.linear(&format!("{n}.mlp.{key}_proj"), d, ff, false);
+            Ok(DualTimeBlock {
+                norms: [
+                    norm(&format!("{n}.self_attn_norm"), d)?,
+                    norm(&format!("{n}.cross_attn_norm"), d)?,
+                    norm(&format!("{n}.mlp_norm"), d)?,
+                ],
+                attention: attention("self_attn")?,
+                cross: attention("cross_attn")?,
+                mlp: GatedMlp::new(
+                    ProjectionPair::separate(up("gate")?, up("up")?)?,
+                    b.linear(&format!("{n}.mlp.down_proj"), ff, d, false)?,
+                    Activation::Silu,
+                )?,
+                modulation: b.parameter(format!("{n}.scale_shift_table"), &[1, 6, d])?,
+                windowed: c.layer_types.as_ref().map_or(i % 2 == 0, |layers| {
+                    matches!(layers[i], Layer::SlidingAttention)
+                }),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let conv = |name: &str, input, output| -> Result<_> {
+        Ok([
+            b.parameter(format!("{name}.weight"), &[d, input, patch])?,
+            b.parameter(format!("{name}.bias"), &[output])?,
+        ])
+    };
+    let graph = DualTimeAudio {
+        channels,
+        context_channels: c.in_channels - channels,
+        heads,
+        kv_heads,
+        head_dim: head,
+        theta: c.rope_theta,
+        window: c.sliding_window,
+        patch,
+        encode: conv("proj_in_conv", c.in_channels, d)?,
+        decode: conv("proj_out_conv", channels, channels)?,
+        times: [branch("time_embed")?, branch("time_embed_r")?],
+        condition: b.linear("condition_embedder", encoder, d, true)?,
+        blocks,
+        norm: norm("norm_out", d)?,
+        modulation: b.parameter("scale_shift_table".into(), &[1, 2, d])?,
+    }
+    .build(budget)?;
+    b.finish(graph, inspected, admission)
+}
