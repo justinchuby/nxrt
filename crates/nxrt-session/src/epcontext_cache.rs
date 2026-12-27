@@ -175,9 +175,9 @@ fn sanitize_group_filename(group_id: &str) -> String {
     }
 }
 
-/// Write `json` to a unique temporary sibling file and atomically replace `path`.
+/// Write to a unique temporary sibling file and atomically replace `path`.
 /// Caller must hold the manifest lock when performing read-merge-write updates.
-fn atomic_write_json(path: &Path, json: &str) -> Result<()> {
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -197,7 +197,8 @@ fn atomic_write_json(path: &Path, json: &str) -> Result<()> {
         Some(p) => p.join(tmp_name),
         None => PathBuf::from(tmp_name),
     };
-    std::fs::write(&tmp, json).map_err(|e| {
+    std::fs::write(&tmp, bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
         SessionError::Internal(format!(
             "failed to write temporary EPContext cache file '{}': {e}",
             tmp.display()
@@ -263,6 +264,102 @@ pub struct EpContextCacheEntry {
     pub compat_path: PathBuf,
 }
 
+fn remove_optional(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// The wrapper is the publication point. A plugin that supplies compatibility
+/// data must never publish a wrapper after its sidecar failed to commit.
+pub(super) fn publish_context(
+    path: &Path,
+    bytes: &[u8],
+    compatibility: Option<&str>,
+) -> Result<()> {
+    let sidecar = compat_sidecar_path(path);
+    if let Some(info) = compatibility {
+        if !valid_compatibility(info) {
+            return Err(SessionError::Internal(format!(
+                "invalid plugin compatibility data for '{}': expected a nonempty string without NUL",
+                path.display()
+            )));
+        }
+        atomic_write(&sidecar, info.as_bytes())?;
+    } else {
+        remove_optional(&sidecar).map_err(|e| {
+            SessionError::Internal(format!(
+                "could not clear stale EPContext compatibility file '{}': {e}",
+                sidecar.display()
+            ))
+        })?;
+    }
+    atomic_write(path, bytes)
+}
+
+fn valid_compatibility(info: &str) -> bool {
+    !info.trim().is_empty() && !info.contains('\0')
+}
+
+pub(super) struct CacheReader<'a> {
+    entry: &'a EpContextCacheEntry,
+    file: std::fs::File,
+}
+
+impl CacheReader<'_> {
+    /// Only a reader that actually probed this entry can attempt replacement.
+    /// Withdraw the wrapper before the EP can replace any external blobs.
+    /// Keep the exclusive file open through compilation and publication.
+    pub(super) fn try_replace(self) -> Option<std::fs::File> {
+        self.file.unlock().ok()?;
+        self.file.try_lock().ok()?;
+        remove_optional(&self.entry.ctx_onnx_path).ok()?;
+        Some(self.file)
+    }
+}
+
+impl EpContextCacheEntry {
+    /// Lock a stable sibling: both the wrapper and its sidecar are replaced.
+    /// Contention or unavailable locking bypasses this optional cache.
+    pub(super) fn try_read(&self) -> Option<CacheReader<'_>> {
+        let dir = self.ctx_onnx_path.parent()?;
+        std::fs::create_dir_all(dir).ok()?;
+        let path = dir.join("context.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .or_else(|_| std::fs::File::open(path))
+            .ok()?;
+        file.try_lock_shared().ok()?;
+        Some(CacheReader { entry: self, file })
+    }
+
+    fn compatible(&self, validate: impl FnOnce(&str) -> Option<PluginModelCompatibility>) -> bool {
+        match std::fs::symlink_metadata(&self.compat_path) {
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+            Ok(meta) if !meta.is_file() => return false,
+            Ok(_) => {}
+        }
+        let Ok(info) = std::fs::read_to_string(&self.compat_path) else {
+            return false;
+        };
+        // The EP owns the string. Preserve its bytes, including whitespace.
+        valid_compatibility(&info)
+            && matches!(
+                validate(&info),
+                Some(
+                    PluginModelCompatibility::Optimal
+                        | PluginModelCompatibility::PreferRecompilation
+                        | PluginModelCompatibility::Unavailable
+                )
+            )
+    }
+}
+
 /// Outcome of probing [`EpContextDiskCache`] before compiling a session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EpContextCacheLookup {
@@ -310,6 +407,9 @@ impl EpContextDiskCache {
     /// Probe the cache for `key`. When a `.compat` sidecar is present and
     /// `plugin` implements `ValidateCompiledModelCompatibilityInfo`, delegates
     /// hardware/driver/SDK compatibility checks directly to the EP.
+    /// A present sidecar requires a plugin and readable compatibility data.
+    /// A missing validator on a loaded EP defers to its compile callback.
+    /// This path is a snapshot. SessionBuilder holds the entry through reload.
     pub fn lookup(
         &self,
         key: &EpContextCacheKey,
@@ -318,32 +418,17 @@ impl EpContextDiskCache {
         device_type: nxrt_ir::DeviceType,
     ) -> EpContextCacheLookup {
         let entry = self.entry(key);
-        if !entry.ctx_onnx_path.is_file() {
-            return EpContextCacheLookup::Miss(entry);
-        }
-        if entry.compat_path.is_file()
-            && let Some(plugin) = plugin
-            && let Ok(compat_info) = std::fs::read_to_string(&entry.compat_path)
+        if entry.ctx_onnx_path.is_file()
+            && entry.compatible(|info| {
+                plugin?
+                    .validate_compiled_model_compatibility(registration, device_type, info)
+                    .ok()
+            })
         {
-            let compat_info = compat_info.trim();
-            if !compat_info.is_empty() {
-                match plugin.validate_compiled_model_compatibility(
-                    registration,
-                    device_type,
-                    compat_info,
-                ) {
-                    Ok(
-                        PluginModelCompatibility::Optimal
-                        | PluginModelCompatibility::PreferRecompilation
-                        | PluginModelCompatibility::Unavailable,
-                    ) => {}
-                    Ok(PluginModelCompatibility::Unsupported) | Err(_) => {
-                        return EpContextCacheLookup::Miss(entry);
-                    }
-                }
-            }
+            EpContextCacheLookup::Hit(entry.ctx_onnx_path)
+        } else {
+            EpContextCacheLookup::Miss(entry)
         }
-        EpContextCacheLookup::Hit(entry.ctx_onnx_path)
     }
 
     /// Path to the on-disk JSON manifest for a [`SharedWeightGroup`].
@@ -428,7 +513,7 @@ impl EpContextDiskCache {
                 "failed to serialize EPContext group manifest for '{group_id}': {e}"
             ))
         })?;
-        let commit_res = atomic_write_json(&manifest_path, &json);
+        let commit_res = atomic_write(&manifest_path, json.as_bytes());
         let _ = lock_file.unlock();
         commit_res?;
         Ok(manifest)
@@ -1125,6 +1210,76 @@ mod tests {
         assert_eq!(hit_path, entry.ctx_onnx_path);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecars_require_a_usable_validation_path_and_preserve_plugin_bytes() {
+        let dir = std::env::temp_dir().join(format!("nxrt-context-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = EpContextDiskCache::new(&dir);
+        let spec = make_spec(&[]);
+        let key =
+            compute_model_fingerprint(&make_graph(1, 1.0), &WeightStore::new(), &spec).unwrap();
+        let entry = cache.entry(&key);
+        let lookup = || cache.lookup(&key, None, None, spec.device_type());
+        let info = " device=7\n";
+        publish_context(&entry.ctx_onnx_path, b"model", Some(info)).unwrap();
+        assert!(matches!(lookup(), EpContextCacheLookup::Miss(_)));
+        for result in [
+            PluginModelCompatibility::Optimal,
+            PluginModelCompatibility::PreferRecompilation,
+            PluginModelCompatibility::Unavailable,
+        ] {
+            assert!(entry.compatible(|bytes| {
+                assert_eq!(bytes, info);
+                Some(result)
+            }));
+        }
+        assert!(!entry.compatible(|_| Some(PluginModelCompatibility::Unsupported)));
+        assert!(!entry.compatible(|_| None));
+        for invalid in [b"".as_slice(), b" \t", b"\xff", b"a\0b"] {
+            std::fs::write(&entry.compat_path, invalid).unwrap();
+            assert!(!entry.compatible(|_| panic!("malformed data reached the EP")));
+        }
+        publish_context(&entry.ctx_onnx_path, b"other", None).unwrap();
+        assert!(!entry.compat_path.exists());
+        assert!(matches!(lookup(), EpContextCacheLookup::Hit(_)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readers_exclude_replacement_and_failed_sidecar_commit_leaves_a_miss() {
+        let dir = std::env::temp_dir().join(format!("nxrt-context-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = EpContextDiskCache::new(&dir);
+        let spec = make_spec(&[]);
+        let key =
+            compute_model_fingerprint(&make_graph(1, 1.0), &WeightStore::new(), &spec).unwrap();
+        let entry = cache.entry(&key);
+        publish_context(&entry.ctx_onnx_path, b"old", None).unwrap();
+        let reader = entry.try_read().unwrap();
+        let sibling = entry.try_read().unwrap();
+        assert!(entry.try_read().unwrap().try_replace().is_none());
+        assert!(reader.try_replace().is_none());
+        assert_eq!(std::fs::read(&entry.ctx_onnx_path).unwrap(), b"old");
+        let writer = sibling.try_replace().unwrap();
+        assert!(entry.try_read().is_none());
+        assert!(!entry.ctx_onnx_path.exists());
+        std::fs::create_dir(&entry.compat_path).unwrap();
+        let err = publish_context(&entry.ctx_onnx_path, b"new", Some("device")).unwrap_err();
+        assert!(err.to_string().contains("model_ctx.onnx.compat"));
+        assert!(!entry.ctx_onnx_path.exists());
+        drop(writer);
+        std::fs::remove_dir(&entry.compat_path).unwrap();
+        let retry = entry.try_read().unwrap().try_replace().unwrap();
+        publish_context(&entry.ctx_onnx_path, b"new", Some("device")).unwrap();
+        drop(retry);
+        assert_eq!(std::fs::read(&entry.ctx_onnx_path).unwrap(), b"new");
+        assert!(entry.compatible(|info| {
+            assert_eq!(info, "device");
+            Some(PluginModelCompatibility::Optimal)
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

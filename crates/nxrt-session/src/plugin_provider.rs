@@ -3511,40 +3511,8 @@ fn write_plugin_ep_context_model(
 
     let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&ctx_graph))
         .map_err(|e| format!("encode EPContext model '{}': {e}", out_path.display()))?;
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
-    }
-    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let unique_tmp = |target: &std::path::Path| -> std::path::PathBuf {
-        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut os = target.as_os_str().to_os_string();
-        os.push(format!(".tmp.{}.{seq}", std::process::id()));
-        std::path::PathBuf::from(os)
-    };
-    // Publish `.compat` atomically BEFORE publishing `*_ctx.onnx` so any reader
-    // that observes `*_ctx.onnx` sees its matching compatibility metadata.
-    if let Some(compat) = compatibility_info.filter(|s| !s.is_empty()) {
-        let compat_path = crate::epcontext_cache::compat_sidecar_path(&out_path);
-        let compat_tmp = unique_tmp(&compat_path);
-        if std::fs::write(&compat_tmp, compat.as_bytes()).is_ok()
-            && std::fs::rename(&compat_tmp, &compat_path).is_err()
-        {
-            let _ = std::fs::remove_file(&compat_tmp);
-        }
-    }
-    let tmp_path = unique_tmp(&out_path);
-    std::fs::write(&tmp_path, bytes)
-        .map_err(|e| format!("write temp '{}': {e}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, &out_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!(
-            "rename '{}' -> '{}': {e}",
-            tmp_path.display(),
-            out_path.display()
-        )
-    })?;
-    Ok(())
+    crate::epcontext_cache::publish_context(&out_path, &bytes, compatibility_info)
+        .map_err(|e| e.to_string())
 }
 
 fn annotate_plugin_fusion_decisions(

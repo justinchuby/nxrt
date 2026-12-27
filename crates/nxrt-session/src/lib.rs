@@ -1778,6 +1778,7 @@ impl SessionBuilder {
             (None, Default::default())
         };
 
+        let mut cache_writer = None;
         let mut pending_manifest_profile: Option<(PathBuf, String, EpContextProfileEntry)> = None;
 
         let plan_allows_primary_plugin_cache = placement_plan.as_ref().is_none_or(|plan| {
@@ -1796,6 +1797,7 @@ impl SessionBuilder {
                 .as_any()
                 .and_then(|any| any.downcast_ref::<PluginExecutionProvider>())
             && plugin.spec().options().get("ep.context_enable") != Some("1")
+            && let Ok(library) = plugin.library()
         {
             let cache = epcontext_cache::EpContextDiskCache::new(cache_dir);
             let key = cache.compute_fingerprint_with_group(
@@ -1804,12 +1806,7 @@ impl SessionBuilder {
                 plugin.spec(),
                 self.weight_sharing_group.as_ref(),
             )?;
-            let lookup = cache.lookup(
-                &key,
-                plugin.library().ok(),
-                plugin.spec().registration(),
-                plugin.spec().device_type(),
-            );
+            let entry = cache.entry(&key);
             let make_manifest_profile =
                 |target_path: &Path| -> Result<Option<(PathBuf, String, EpContextProfileEntry)>> {
                     let Some(group) = &self.weight_sharing_group else {
@@ -1840,72 +1837,67 @@ impl SessionBuilder {
                         },
                     )))
                 };
-            let write_target = match lookup {
-                epcontext_cache::EpContextCacheLookup::Hit(ctx_path) => {
-                    if let Ok(reload_ep) = plugin.without_ep_context_dump() {
-                        let mut reload_providers = providers.clone();
-                        reload_providers.primary = std::sync::Arc::new(reload_ep);
-                        let mut reload_builder = SessionBuilder::new()
-                            .model(&ctx_path)
-                            .execution_providers(reload_providers)
-                            .load_limits(self.load_limits)
-                            .runtime_policy(self.runtime_policy)
-                            .warmup(self.warmup_shapes.clone());
-                        for (port, axis, extent) in &self.dimension_overrides {
-                            reload_builder =
-                                reload_builder.dimension_override(port.clone(), *axis, *extent);
-                        }
-                        if let Some(storage) = self.sibling_storage.clone() {
-                            reload_builder = reload_builder.sibling_executor_storage(storage);
-                        }
-                        if let Some(cpu) = self.cpu_fallback_provider.clone() {
-                            reload_builder = reload_builder.cpu_fallback_provider(cpu);
-                        }
-                        if let Some(group) = &self.weight_sharing_group {
-                            reload_builder = reload_builder.weight_sharing_group(group);
-                        }
-                        if let Some(profile_name) = &self.weight_sharing_profile_name {
-                            reload_builder =
-                                reload_builder.weight_sharing_profile_name(profile_name.clone());
-                        }
-                        reload_builder.execution_resources = self.execution_resources.clone();
-                        reload_builder.external_mapping_admission =
-                            self.external_mapping_admission.clone();
-                        if let Ok((mut cached_session, _)) =
-                            reload_builder.build_prepared(None, Some(&graph))
-                        {
-                            // The wrapper describes the compiled graph, not the caller's model.
-                            cached_session.model_metadata = model_metadata;
-                            cached_session.placement_plan = placement_plan;
-                            if let Some((dir, group_id, profile_entry)) =
-                                make_manifest_profile(&ctx_path)?
-                            {
-                                let manifest_cache = epcontext_cache::EpContextDiskCache::new(dir);
-                                manifest_cache.register_group_profile(
-                                    &group_id,
-                                    profile_entry,
-                                    None,
-                                )?;
-                            }
-                            return Ok((cached_session, parameter_inputs));
-                        }
-                    }
-                    // Cached entry failed to load (e.g. corrupt file or driver
-                    // upgrade rejected it); fall back to fresh compile.
-                    let _ = std::fs::remove_file(&ctx_path);
-                    let _ = std::fs::remove_file(epcontext_cache::compat_sidecar_path(&ctx_path));
-                    ctx_path
+            let reader = entry.try_read();
+            if reader.is_some()
+                && let epcontext_cache::EpContextCacheLookup::Hit(ctx_path) = cache.lookup(
+                    &key,
+                    Some(library),
+                    plugin.spec().registration(),
+                    plugin.spec().device_type(),
+                )
+                && let Ok(reload_ep) = plugin.without_ep_context_dump()
+            {
+                let mut reload_providers = providers.clone();
+                reload_providers.primary = std::sync::Arc::new(reload_ep);
+                let mut reload_builder = SessionBuilder::new()
+                    .model(&ctx_path)
+                    .execution_providers(reload_providers)
+                    .load_limits(self.load_limits)
+                    .runtime_policy(self.runtime_policy)
+                    .warmup(self.warmup_shapes.clone());
+                for (port, axis, extent) in &self.dimension_overrides {
+                    reload_builder =
+                        reload_builder.dimension_override(port.clone(), *axis, *extent);
                 }
-                epcontext_cache::EpContextCacheLookup::Miss(entry) => entry.ctx_onnx_path,
-            };
-            if let Some(parent) = write_target.parent().filter(|p| !p.as_os_str().is_empty()) {
-                let _ = std::fs::create_dir_all(parent);
+                if let Some(storage) = self.sibling_storage.clone() {
+                    reload_builder = reload_builder.sibling_executor_storage(storage);
+                }
+                if let Some(cpu) = self.cpu_fallback_provider.clone() {
+                    reload_builder = reload_builder.cpu_fallback_provider(cpu);
+                }
+                if let Some(group) = &self.weight_sharing_group {
+                    reload_builder = reload_builder.weight_sharing_group(group);
+                }
+                if let Some(profile_name) = &self.weight_sharing_profile_name {
+                    reload_builder =
+                        reload_builder.weight_sharing_profile_name(profile_name.clone());
+                }
+                reload_builder.execution_resources = self.execution_resources.clone();
+                reload_builder.external_mapping_admission = self.external_mapping_admission.clone();
+                if let Ok((mut cached_session, _)) =
+                    reload_builder.build_prepared(None, Some(&graph))
+                {
+                    // The wrapper describes the compiled graph, not the caller's model.
+                    cached_session.model_metadata = model_metadata;
+                    cached_session.placement_plan = placement_plan;
+                    if let Some((dir, group_id, profile_entry)) = make_manifest_profile(&ctx_path)?
+                    {
+                        let manifest_cache = epcontext_cache::EpContextDiskCache::new(dir);
+                        manifest_cache.register_group_profile(&group_id, profile_entry, None)?;
+                    }
+                    return Ok((cached_session, parameter_inputs));
+                }
             }
-            pending_manifest_profile = make_manifest_profile(&write_target)?;
-            let dump_ep = plugin
-                .with_ep_context_cache_target(&write_target)
-                .map_err(SessionError::Ep)?;
-            providers.primary = std::sync::Arc::new(dump_ep);
+            // Release the read lease before attempting replacement. Another
+            // user of the entry can finish undisturbed while we compile locally.
+            if let Some(writer) = reader.and_then(|guard| guard.try_replace()) {
+                cache_writer = Some(writer);
+                pending_manifest_profile = make_manifest_profile(&entry.ctx_onnx_path)?;
+                let dump_ep = plugin
+                    .with_ep_context_cache_target(&entry.ctx_onnx_path)
+                    .map_err(SessionError::Ep)?;
+                providers.primary = std::sync::Arc::new(dump_ep);
+            }
         }
 
         let original_weights = std::sync::Arc::clone(&weights);
@@ -1935,6 +1927,7 @@ impl SessionBuilder {
             let cache = epcontext_cache::EpContextDiskCache::new(cache_dir);
             cache.register_group_profile(&group_id, profile_entry, None)?;
         }
+        drop(cache_writer);
         // Packed overlay capabilities are published only after the actual
         // provider has compiled the base without expanding its original matrix.
         for ports in &parameter_inputs {
