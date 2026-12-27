@@ -143,9 +143,17 @@ enum Route {
 }
 
 fn cpu_engine(dir: &Path) -> anyhow::Result<Engine> {
+    cpu_engine_with_files(dir, crate::NativeStateFilePolicy::Disabled)
+}
+
+fn cpu_engine_with_files(
+    dir: &Path,
+    files: crate::NativeStateFilePolicy,
+) -> anyhow::Result<Engine> {
     Engine::from_dir(
         dir,
         EngineConfig {
+            native_state_files: files,
             decode_backend: EngineDecodeBackend::Native,
             native_device: Some(crate::NativeDecodeDevice::Cpu),
             ..EngineConfig::default()
@@ -412,6 +420,102 @@ fn assert_causal_state(engine: &Engine, id: SessionId, prompt: &[TokenId], token
         assert_eq!(k[i], t as f32, "key row {i}");
         assert_eq!(v[i], sum as f32, "causal value row {i}");
     }
+}
+
+// The caller's clock advances once per completed peer request. The decoder
+// has one lane. It knows nothing about the wait, the tool or file retention.
+#[test]
+fn dormant_export_preserves_the_live_peer_and_resumes_only_the_pending_delta() -> anyhow::Result<()>
+{
+    use std::io::Seek;
+    let dir = long_fixture(causal_graph)?;
+    let mut prompt = vec![0; INITIAL];
+    prompt[0] = 1;
+    for offload in [false, true] {
+        let mut engine = cpu_engine_with_files(dir.path(), crate::NativeStateFilePolicy::Required)?;
+        let waiting = engine.create_session()?;
+        let peer = engine.create_session()?;
+        engine.generate_in_session(waiting, request(prompt.clone(), SessionPromptMode::Full))?;
+        let version = engine.native_session_version(waiting)?;
+        assert_causal_state(&engine, waiting, &prompt, 0);
+
+        let mut saved = None;
+        let mut peer_history = Vec::new();
+        for second in 0..60 {
+            let delta = [1, second % 2];
+            let result = engine
+                .generate_in_session(peer, request(delta.to_vec(), SessionPromptMode::Append))?;
+            peer_history.extend(delta);
+            let sample = u32::from(second > 0);
+            assert_eq!(result.token_ids.as_slice(), [sample]);
+            assert_causal_state(&engine, peer, &peer_history, sample);
+            peer_history.push(sample);
+            if second == 0 && offload {
+                let peer_version = engine.native_session_version(peer)?;
+                let stamp = engine.native_access_counter;
+                let mut file = tempfile::tempfile()?;
+                let report =
+                    engine.write_native_session_state(waiting, &mut file, Default::default())?;
+                assert_eq!(report.bytes, file.stream_position()?);
+                assert_eq!(report.logical_tokens, INITIAL + 1);
+                assert_eq!(report.materialized_tokens, INITIAL);
+                assert_eq!(engine.native_active_session, Some(peer));
+                assert_eq!(engine.native_access_counter, stamp);
+                assert_eq!(engine.native_session_version(peer)?, peer_version);
+                assert_eq!(engine.native_session_version(waiting)?, version);
+                assert_causal_state(&engine, peer, &delta, sample);
+                let memory = engine.governor.memory().clone();
+                let used = || {
+                    nxrt_memory_governor::MemoryGovernor::used(&memory, nxrt_memory_api::Tier::Host)
+                };
+                let before = used();
+                engine.close_session(waiting)?;
+                let released = before - used();
+                assert!(released >= (INITIAL * 2 * size_of::<f32>()) as u64);
+                stale(&mut engine, version);
+                eprintln!(
+                    "idle file bytes={} released Host grant={released}",
+                    report.bytes
+                );
+                saved = Some((file, report));
+            }
+        }
+
+        let peer_stamp = engine.native_session_version(peer)?;
+        let base = if let Some((mut file, report)) = saved {
+            file.rewind()?;
+            let restored = engine.create_session()?;
+            assert_eq!(
+                engine.restore_native_session_state(restored, &mut file, Default::default())?,
+                report
+            );
+            assert_causal_state(&engine, restored, &prompt, 0);
+            engine.native_session_version(restored)?
+        } else {
+            assert_eq!(engine.native_session_version(waiting)?, version);
+            version
+        };
+        let result = engine.generate_native_at_version(
+            base,
+            request(vec![1], SessionPromptMode::Append),
+            None,
+        )?;
+        let timing = result.timings.context("missing resume timings")?;
+        assert_eq!(timing.cached_prompt_tokens, INITIAL);
+        assert_eq!(timing.prompt_tokens, 2);
+        assert_eq!(result.token_ids.as_slice(), [1]);
+        let mut expected = prompt.clone();
+        expected.extend([0, 1]);
+        assert_causal_state(&engine, base.session_id(), &expected, 1);
+        engine.generate_native_at_version(
+            peer_stamp,
+            request(vec![0], SessionPromptMode::Append),
+            None,
+        )?;
+        peer_history.push(0);
+        assert_causal_state(&engine, peer, &peer_history, 1);
+    }
+    Ok(())
 }
 
 #[test]

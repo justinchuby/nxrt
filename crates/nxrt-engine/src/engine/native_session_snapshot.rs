@@ -574,7 +574,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Write a bounded, checksummed Native state file. The writer must be
+    /// Write a bounded, checksummed Native state file from the active decoder
+    /// or an exact retained Host boundary. Saving a dormant session leaves the
+    /// current owner installed and never executes tokens. The writer must be
     /// staged/atomically published by the transport; an I/O error can leave a
     /// partial output. Load with `native_state_files=Required` to enable identity.
     pub fn write_native_session_state(
@@ -595,17 +597,34 @@ impl Engine {
         if let Some(context) = self.effective_max_context(&GenerateOptions::default()) {
             limits.max_tokens = limits.max_tokens.min(context);
         }
-        let capture = self.capture_native_session(session)?;
-        let bytes = self.write_native_boundary(
-            &capture.state,
-            &capture.proposer,
-            &capture.tokens,
-            writer,
-            limits,
-        )?;
+        let capture;
+        let (state, proposer, tokens) = if self.native_active_session == Some(session) {
+            capture = self.capture_native_session(session)?;
+            (&capture.state, &capture.proposer, &capture.tokens)
+        } else {
+            // The immutable capsule already owns its storage grant. Borrow it
+            // through the write so a peer need not give up its decoder lane.
+            let logical = self.native_sessions.get(&session).with_context(|| {
+                format!("cannot save Native session {session}: session not found; save before closing it")
+            })?;
+            require_healthy(session, logical)?;
+            let retained = logical.retained_execution.as_ref().with_context(|| {
+                format!("cannot save dormant Native session {session}: no retained executable Host boundary; save while active or restore an exact checkpoint first")
+            })?;
+            let native = self.native_session.as_mut().context(
+                "cannot validate dormant Native state without its decoder; reload the model",
+            )?;
+            retained
+                .prepare_host_cut(native, logical.tokens.len())
+                .with_context(|| {
+                    format!("validate retained boundary of Native session {session} before saving")
+                })?;
+            (retained.snapshot(), retained.proposer(), &logical.tokens)
+        };
+        let bytes = self.write_native_boundary(state, proposer, tokens, writer, limits)?;
         Ok(NativeStateFileSummary {
-            logical_tokens: capture.tokens.len(),
-            materialized_tokens: capture.state.len(),
+            logical_tokens: tokens.len(),
+            materialized_tokens: state.len(),
             bytes,
         })
     }

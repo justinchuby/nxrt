@@ -9,8 +9,11 @@ load-time SHA-256 content identity; the default remains disabled and does not
 hash model weights for this feature. Model package artifacts must remain
 immutable during loading, as required by the runtime's weight mappings.
 
-`Engine::write_native_session_state(session, writer, limits)` writes the active
-conversation's complete executable cache and logical history.
+`Engine::write_native_session_state(session, writer, limits)` writes the
+selected conversation's complete executable cache and logical history.
+It can also borrow a dormant session's retained Host state while a different
+conversation owns the decoder. The synchronous write leaves that owner
+installed and preserves both versions and access stamps.
 `Engine::restore_native_session_state(destination, reader, limits)` verifies a
 file and restores it into an existing destination. Both return
 `NativeStateFileSummary` with separate logical and materialized token counts and
@@ -71,7 +74,20 @@ The optional `GenerationControl` can cancel the buffered turn before commit.
 A conflict requires reconciling the input with the current conversation
 even if the old and new histories have identical lengths. Tool execution
 and durable result delivery stay with the caller.
-See the [100-turn and middle-edit traces](validation/state-kv/delta.md).
+See the [100-turn, wait and middle-edit traces](validation/state-kv/delta.md).
+
+For a longer wait, an application can save a dormant session without
+interrupting the peer's history. Check the expected version while holding
+exclusive access. Stage and publish the file before closing the saved
+session. If publishing happens after releasing the engine, recheck the
+version under exclusive access before closing. On return, restore into a
+new named session, reconcile the waiting result with the saved boundary
+and obtain a new stamp. Closing invalidates the old stamp.
+
+If the Host budget prevented retention during the switch, export fails
+before writing. Save while active when the caller requires a guaranteed
+opportunity to export. The file writer borrows a retained boundary directly.
+The separate `capture_native_session` API still copies from the active owner.
 
 ### Replacing or restoring a history
 
