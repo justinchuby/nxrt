@@ -4,7 +4,7 @@ use nxrt_mobius::{
     models::embedding::{VocabularyInput, build_visual_token_prompt, build_vocabulary_projection},
 };
 
-const VISUAL_TABLE: &str = "vte.weight";
+pub(super) const VISUAL_TABLE: &str = "vte.weight";
 const TEXT_TABLE: &str = "llm.model.embed_tokens.weight";
 
 /// Select the input port for the released visual embedding table.
@@ -55,7 +55,16 @@ fn bind_visual_table(cfg: &Parent, source: &nxrt_loader::AdmittedSafeTensors) ->
         vocab > super::tokenizer::RESERVED_INDICATORS.get(),
         "Ovis2.5 visual_vocab_size must exceed its four reserved indicator lanes"
     );
-    let mut roles = Roles::in_namespace(source, "vte.", "weight", cfg.dtype()?)?;
+    bind_visual_rows(source, cfg.dtype()?, vocab, width)
+}
+
+pub(super) fn bind_visual_rows(
+    source: &AdmittedSafeTensors,
+    declared: Option<DataType>,
+    vocab: usize,
+    width: usize,
+) -> Result<Parameter> {
+    let mut roles = Roles::in_namespace(source, "vte.", "weight", declared)?;
     let table = roles.take_parameter("weight", &[vocab, width])?;
     ensure!(
         roles.source.is_empty(),
