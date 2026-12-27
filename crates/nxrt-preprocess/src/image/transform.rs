@@ -218,6 +218,9 @@ pub(super) fn resize_rgb(
     interpolation: Interpolation,
 ) -> anyhow::Result<RgbImage> {
     validate_image_dimensions(width, height, "resized image")?;
+    if interpolation == Interpolation::BilinearFloatAntialias {
+        return resize_bilinear_float(rgb, width, height);
+    }
     if interpolation == Interpolation::PillowBicubic {
         return super::pillow::resize(rgb, width, height, super::pillow::PillowFilter::Bicubic);
     }
@@ -225,7 +228,9 @@ pub(super) fn resize_rgb(
         return super::pillow::resize(rgb, width, height, super::pillow::PillowFilter::Lanczos);
     }
     let filter = match interpolation {
-        Interpolation::PillowBicubic | Interpolation::PillowLanczos => {
+        Interpolation::PillowBicubic
+        | Interpolation::PillowLanczos
+        | Interpolation::BilinearFloatAntialias => {
             unreachable!("handled above")
         }
         Interpolation::Bicubic => FilterType::CatmullRom,
@@ -233,6 +238,69 @@ pub(super) fn resize_rgb(
         Interpolation::Lanczos3 => FilterType::Lanczos3,
     };
     Ok(image::imageops::resize(rgb, width, height, filter))
+}
+
+fn resize_bilinear_float(rgb: &RgbImage, width: u32, height: u32) -> anyhow::Result<RgbImage> {
+    fn weights(input: u32, output: u32, index: u32) -> (u32, Vec<f32>) {
+        let scale = input as f32 / output as f32;
+        let support = scale.max(1.);
+        let center = (index as f32 + 0.5) * scale;
+        let start = ((center - support + 0.5) as u32).min(input - 1);
+        let end = ((center + support + 0.5) as u32).min(input);
+        let inv_support = support.recip();
+        let mut weights: Vec<_> = (start..end)
+            .map(|i| (1. - ((i as f32 - center + 0.5) * inv_support).abs()).max(0.))
+            .collect();
+        let sum = weights.iter().sum::<f32>();
+        for weight in &mut weights {
+            *weight /= sum;
+        }
+        (start, weights)
+    }
+
+    anyhow::ensure!(
+        rgb.width() > 0 && rgb.height() > 0,
+        "bilinear_float_antialias requires a nonempty source image"
+    );
+    validate_image_dimensions(width, rgb.height(), "bilinear Float32 intermediate")?;
+    let elements = checked_image_elements(
+        width as usize,
+        rgb.height() as usize,
+        "bilinear Float32 intermediate",
+    )?;
+    let stride = width as usize * 3;
+    let mut horizontal = vec![0.; elements];
+    for x in 0..width {
+        let (start, weights) = weights(rgb.width(), width, x);
+        for (y, row) in horizontal.chunks_exact_mut(stride).enumerate() {
+            let offset = x as usize * 3;
+            for (i, &weight) in weights.iter().enumerate() {
+                let pixel = rgb.get_pixel(start + i as u32, y as u32);
+                for c in 0..3 {
+                    row[offset + c] += f32::from(pixel[c]) * weight;
+                }
+            }
+        }
+    }
+    let mut output = RgbImage::new(width, height);
+    for y in 0..height {
+        let (start, weights) = weights(rgb.height(), height, y);
+        for x in 0..width {
+            let mut pixel = [0.; 3];
+            for (i, &weight) in weights.iter().enumerate() {
+                let offset = (start as usize + i) * stride + x as usize * 3;
+                for c in 0..3 {
+                    pixel[c] += horizontal[offset + c] * weight;
+                }
+            }
+            output.put_pixel(
+                x,
+                y,
+                Rgb(pixel.map(|v| v.round_ties_even().clamp(0., 255.) as u8)),
+            );
+        }
+    }
+    Ok(output)
 }
 
 pub(super) fn resize_image_to(
