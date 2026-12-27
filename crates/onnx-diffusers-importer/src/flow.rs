@@ -85,15 +85,21 @@ pub enum PackedImageModel {
     LongCat,
     /// Normalized sigma and unnormalized text features.
     Ovis,
+    /// Centered target patches with independent text and image streams.
+    QwenImage,
+    /// Full joint prediction with a causal text prefix before target rows.
+    QwenImage21,
 }
 
 impl PackedImageModel {
-    fn class(self) -> &'static str {
+    pub(super) fn class(self) -> &'static str {
         match self {
             Self::Flux => "FluxTransformer2DModel",
             Self::Bria => "BriaTransformer2DModel",
             Self::Fibo => "BriaFiboTransformer2DModel",
             Self::LongCat => "LongCatImageTransformer2DModel",
+            Self::QwenImage => "QwenImageTransformer2DModel",
+            Self::QwenImage21 => "QwenImage21Transformer2DModel",
             Self::Ovis => "OvisImageTransformer2DModel",
         }
     }
@@ -108,8 +114,12 @@ impl PackedImageModel {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ComponentGraph> {
-        Component::read(dir.into(), Role::Denoiser, self.class().into(), config)?
-            .packed_flow(self, geometry, None, limits, budget, admission)
+        let source = Component::read(dir.into(), Role::Denoiser, self.class().into(), config)?;
+        if matches!(self, Self::QwenImage | Self::QwenImage21) {
+            source.qwen_flow(self, geometry, limits, budget, admission)
+        } else {
+            source.packed_flow(self, geometry, None, limits, budget, admission)
+        }
     }
 }
 impl Component {
@@ -136,25 +146,16 @@ impl Component {
             (1..=256).contains(&c.num_layers) && (1..=256).contains(&c.num_single_layers),
             "expected 1..=256 dual and single blocks"
         );
-        ensure!(
-            c.axes_dims_rope
-                .iter()
-                .all(|&n| n > 0 && n.is_multiple_of(2))
-                && c.axes_dims_rope
-                    .iter()
-                    .try_fold(0usize, |acc, &d| acc.checked_add(d))
-                    == Some(c.attention_head_dim),
-            "invalid rotary axis widths"
-        );
-        let width = c
-            .attention_head_dim
-            .checked_mul(c.num_attention_heads)
-            .filter(|&w| (1..=65536).contains(&w))
-            .context("invalid flow hidden width")?;
+        let width = hidden_width(
+            c.axes_dims_rope,
+            c.attention_head_dim,
+            c.num_attention_heads,
+        )?;
         use PackedImageModel::*;
         let standard =
             c.time_theta.is_none() && c.rope_theta.is_none() && c.text_encoder_dim.is_none();
         let valid = match kind {
+            QwenImage | QwenImage21 => false,
             Flux => {
                 standard
                     && c.pooled_projection_dim.is_some_and(|n| n > 0)
@@ -195,42 +196,10 @@ impl Bindings<'_, Config> {
                 _ => "time_embed.",
             };
             let stem = format!("{prefix}{name}_embedder");
-            Ok(TimeEmbedding {
-                features: TimeFeatures {
-                    width: 256,
-                    frequency_shift: 0.,
-                    max_period: c.time_theta.unwrap_or(10000.),
-                    cosine_first: true,
-                },
-                input: linear(&format!("{stem}.linear_1"), 256, d)?,
-                output: linear(&format!("{stem}.linear_2"), d, d)?,
-                dtype: self.dtype,
-            })
+            self.flow_time(&stem, d, c.time_theta.unwrap_or(10000.), true)
         };
-        let stream = |stem: &str, text: bool| -> Result<_> {
-            let projection = |axis: &str| {
-                let key = if text {
-                    format!("add_{axis}_proj")
-                } else {
-                    format!("to_{axis}")
-                };
-                linear(&format!("{stem}.attn.{key}"), d, d)
-            };
-            let norm = |axis: &str| -> Result<_> {
-                let prefix = if text { "norm_added" } else { "norm" };
-                let param = self.parameter(
-                    format!("{stem}.attn.{prefix}_{axis}.weight"),
-                    &[c.attention_head_dim],
-                )?;
-                Ok(RmsNorm::new(param, 1e-6, self.dtype)?)
-            };
-            Ok(AttentionStream {
-                query: projection("q")?,
-                key: projection("k")?,
-                value: projection("v")?,
-                query_norm: norm("q")?,
-                key_norm: norm("k")?,
-            })
+        let stream = |stem: &str, text: bool| {
+            self.flow_stream(stem, text, d, c.attention_head_dim, 1e-6, true)
         };
         let (activation, expanded) = if kind == Ovis {
             (FlowActivation::SwiGlu, 8 * d)
@@ -336,6 +305,65 @@ impl Bindings<'_, Config> {
             single,
             final_modulation: linear("norm_out.linear", d, 2 * d)?,
             output: linear("proj_out", d, c.in_channels)?,
+        })
+    }
+}
+
+mod qwen;
+fn hidden_width(axes: [usize; 3], head: usize, heads: usize) -> Result<usize> {
+    ensure!(
+        axes.iter().all(|&n| n > 0 && n.is_multiple_of(2))
+            && axes.iter().try_fold(0usize, |acc, &d| acc.checked_add(d)) == Some(head),
+        "invalid rotary axis widths"
+    );
+    let width = head
+        .checked_mul(heads)
+        .filter(|&w| (1..=65536).contains(&w))
+        .context("invalid flow hidden width")?;
+    Ok(width)
+}
+impl<C: SourceProfile> Bindings<'_, C> {
+    fn flow_time(&self, stem: &str, d: usize, period: f32, bias: bool) -> Result<TimeEmbedding> {
+        Ok(TimeEmbedding {
+            features: TimeFeatures {
+                width: 256,
+                frequency_shift: 0.,
+                max_period: period,
+                cosine_first: true,
+            },
+            input: self.linear(&format!("{stem}.linear_1"), 256, d, bias)?,
+            output: self.linear(&format!("{stem}.linear_2"), d, d, bias)?,
+            dtype: self.dtype,
+        })
+    }
+    fn flow_stream(
+        &self,
+        stem: &str,
+        text: bool,
+        d: usize,
+        head: usize,
+        eps: f32,
+        bias: bool,
+    ) -> Result<AttentionStream> {
+        let projection = |axis: &str| {
+            let key = if text {
+                format!("add_{axis}_proj")
+            } else {
+                format!("to_{axis}")
+            };
+            self.linear(&format!("{stem}.attn.{key}"), d, d, bias)
+        };
+        let norm = |axis: &str| -> Result<_> {
+            let prefix = if text { "norm_added" } else { "norm" };
+            let param = self.parameter(format!("{stem}.attn.{prefix}_{axis}.weight"), &[head])?;
+            Ok(RmsNorm::new(param, eps, self.dtype)?)
+        };
+        Ok(AttentionStream {
+            query: projection("q")?,
+            key: projection("k")?,
+            value: projection("v")?,
+            query_norm: norm("q")?,
+            key_norm: norm("k")?,
         })
     }
 }

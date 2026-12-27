@@ -12,17 +12,11 @@ pub(super) fn checkpoint(guided: bool) -> TempDir {
 }
 
 pub(super) fn packed_checkpoint(guided: bool, kind: PackedImageModel) -> TempDir {
-    let (root, _) = fixture(Pipeline::FluxPipeline);
     let mut cfg = json!({"num_layers":1,"num_single_layers":1,"attention_head_dim":8,"num_attention_heads":2,"patch_size":1,"in_channels":16,"joint_attention_dim":32,"axes_dims_rope":[2,2,4],"guidance_embeds":guided});
     use PackedImageModel::*;
-    cfg["_class_name"] = json!(match kind {
-        Flux => "FluxTransformer2DModel",
-        Bria => "BriaTransformer2DModel",
-        Fibo => "BriaFiboTransformer2DModel",
-        LongCat => "LongCatImageTransformer2DModel",
-        Ovis => "OvisImageTransformer2DModel",
-    });
+    cfg["_class_name"] = json!(kind.class());
     match kind {
+        QwenImage | QwenImage21 => return qwen_checkpoint(kind == QwenImage21),
         Flux => cfg["pooled_projection_dim"] = json!(8),
         LongCat | Ovis => {
             cfg.as_object_mut().unwrap().remove("guidance_embeds");
@@ -40,6 +34,7 @@ pub(super) fn packed_checkpoint(guided: bool, kind: PackedImageModel) -> TempDir
             }
         }
     }
+    let (root, _) = fixture(Pipeline::FluxPipeline);
     write(root.path(), "transformer/config.json", cfg);
     component_weights(
         &root
@@ -259,4 +254,88 @@ fn reject_mismatched_axes_and_embedding_declarations() {
             .unwrap()
             .config = original;
     }
+}
+
+fn qwen_checkpoint(prefix: bool) -> TempDir {
+    use super::workflow::weight_values;
+    let root = tempdir().unwrap();
+    let mut cfg = json!({"num_layers":2,"attention_head_dim":8,"num_attention_heads":2,"axes_dims_rope":[2,2,4],"patch_size":2,"out_channels":1});
+    let extra = if prefix {
+        json!({"_class_name":"QwenImage21Transformer2DModel","in_channels":1,"context_in_dim":10,"mlp_ratio":3,"eps":1e-6,"causal_condition":true})
+    } else {
+        json!({"_class_name":"QwenImageTransformer2DModel","in_channels":4,"joint_attention_dim":10,"guidance_embeds":false,"zero_cond_t":false,"use_additional_t_cond":false,"use_layer3d_rope":false})
+    };
+    cfg.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    write(root.path(), "transformer/config.json", cfg);
+    named_weights(
+        &root
+            .path()
+            .join("transformer/diffusion_pytorch_model.safetensors"),
+        "F32",
+        |key, n| {
+            // Distinguish same-shaped projections, including SwiGLU gate and value.
+            let mut data = weight_values(key, n);
+            data.rotate_right((key.bytes().map(usize::from).sum::<usize>() % 13) % n);
+            data
+        },
+        |tensor| {
+            tensor(
+                if prefix {
+                    "txt_in.text_norm.weight"
+                } else {
+                    "txt_norm.weight"
+                },
+                &[10],
+            );
+            for i in 0..2 {
+                for key in ["norm_q", "norm_k", "norm_added_q", "norm_added_k"] {
+                    if prefix && key.contains("added") {
+                        continue;
+                    }
+                    tensor(&format!("transformer_blocks.{i}.attn.{key}.weight"), &[8]);
+                }
+            }
+            let mut linear = |key: &str, input, output| {
+                tensor(&format!("{key}.weight"), &[output, input]);
+                if !prefix {
+                    tensor(&format!("{key}.bias"), &[output]);
+                }
+            };
+            linear("time_text_embed.timestep_embedder.linear_1", 256, 16);
+            linear("time_text_embed.timestep_embedder.linear_2", 16, 16);
+            linear("img_in", 4, 16);
+            linear("proj_out", 16, 4);
+            linear("norm_out.linear", 16, if prefix { 16 } else { 32 });
+            if prefix {
+                linear("txt_in.in_layer", 10, 16);
+                linear("txt_in.out_layer", 16, 16);
+                linear("modulation.1", 16, 64);
+            } else {
+                linear("txt_in", 10, 16);
+            }
+            for i in 0..2 {
+                let n = format!("transformer_blocks.{i}");
+                for key in ["to_q", "to_k", "to_v", "to_out.0"] {
+                    linear(&format!("{n}.attn.{key}"), 16, 16);
+                }
+                if prefix {
+                    linear(&format!("{n}.img_mlp.proj"), 16, 48);
+                    linear(&format!("{n}.img_mlp.gate_layer"), 16, 48);
+                    linear(&format!("{n}.img_mlp.out"), 48, 16);
+                } else {
+                    for key in ["add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"] {
+                        linear(&format!("{n}.attn.{key}"), 16, 16);
+                    }
+                    for key in ["img", "txt"] {
+                        linear(&format!("{n}.{key}_mod.1"), 16, 96);
+                        linear(&format!("{n}.{key}_mlp.net.0.proj"), 16, 64);
+                        linear(&format!("{n}.{key}_mlp.net.2"), 64, 16);
+                    }
+                }
+            }
+        },
+    );
+    root
 }

@@ -25,6 +25,10 @@ pub struct JointGrid {
 #[derive(Clone, Copy)]
 pub enum JointPositions {
     StationaryText,
+    /// Text advances on all axes from half the longer grid side.
+    CenteredImage,
+    /// Text starts at zero and the image freezes time at the text length.
+    CenteredAfterText,
     DiagonalText,
     /// Image tokens start at (1, text length, text length).
     SequentialModalities,
@@ -89,12 +93,27 @@ impl JointGrid {
         for token in 0..sequence {
             let patch = token.saturating_sub(text);
             let coords = match positions {
-                JointPositions::StationaryText if token < text => [0, 0, 0],
-                _ if token < text => [0, token, token],
-                JointPositions::SequentialModalities => {
-                    [1, text + patch / columns, text + patch % columns]
+                JointPositions::CenteredImage | JointPositions::CenteredAfterText => {
+                    let after = matches!(positions, JointPositions::CenteredAfterText);
+                    if token < text {
+                        let start = if after { 0 } else { rows.max(columns) / 2 };
+                        [(start + token) as i64; 3]
+                    } else {
+                        [
+                            if after { text as i64 } else { 0 },
+                            (patch / columns) as i64 - rows.div_ceil(2) as i64,
+                            (patch % columns) as i64 - columns.div_ceil(2) as i64,
+                        ]
+                    }
                 }
-                _ => [0, patch / columns, patch % columns],
+                JointPositions::StationaryText if token < text => [0, 0, 0],
+                _ if token < text => [0, token as i64, token as i64],
+                JointPositions::SequentialModalities => [
+                    1,
+                    (text + patch / columns) as i64,
+                    (text + patch % columns) as i64,
+                ],
+                _ => [0, (patch / columns) as i64, (patch % columns) as i64],
             };
             for (axis, dim) in coords.into_iter().zip(axes) {
                 for index in (0..dim).step_by(2) {
@@ -186,20 +205,30 @@ impl JointAttention {
         let [q, k, v] = parts;
         let q = self.rotate(op, &q)?;
         let k = self.rotate(op, &k)?;
+        Self::attend(op, &q, &k, &v, None, self.heads as i64 * self.width)
+    }
+    fn attend(
+        op: &mut OpBuilder<'_>,
+        q: &Value,
+        k: &Value,
+        v: &Value,
+        causal: Option<bool>,
+        width: i64,
+    ) -> Result<Value> {
         let y = sdpa(
             op,
-            &q,
-            &k,
-            &v,
+            q,
+            k,
+            v,
             SdpaOptions {
                 layout: SdpaLayout::ExplicitHeads,
                 mask: None,
                 scale: None,
-                right_aligned_causal: None,
+                right_aligned_causal: causal,
             },
         )?;
         let y = op.transpose(&y, &[0, 2, 1, 3])?;
-        op.reshape_to(&y, &[0, 0, self.heads as i64 * self.width])
+        op.reshape_to(&y, &[0, 0, width])
     }
 }
 
@@ -280,13 +309,16 @@ pub struct FlowTransformer {
 const F: DataType = DataType::Float32;
 
 fn slice(op: &mut OpBuilder<'_>, x: &Value, start: i64, end: i64) -> Result<Value> {
+    slice_axis(op, x, start, end, 1)
+}
+fn slice_axis(op: &mut OpBuilder<'_>, x: &Value, start: i64, end: i64, axis: i64) -> Result<Value> {
     op.onnx(
         "Slice",
         &[
             x.into(),
             Input::Ints(&[start]),
             Input::Ints(&[end]),
-            Input::Ints(&[1]),
+            Input::Ints(&[axis]),
         ],
         &[],
     )
@@ -320,13 +352,12 @@ impl FlowTransformer {
             grid.positioned_attention(&mut g.ops(), F, self.rotary_base, self.positions)?;
         let width = attention.heads * attention.width as usize;
         if self.dual.is_empty()
-            || self.single.is_empty()
             || self.image.output_width() != width
             || self.text.output_width() != width
             || self.output.output_width() != self.image.input_width()
         {
             return Err(invalid(
-                "flow transformer requires matching stream widths, packed channels and both block types",
+                "flow transformer requires matching stream widths, packed channels and dual blocks",
             ));
         }
         let b = grid.batch;
@@ -457,36 +488,40 @@ impl FlowTransformer {
             text = block.text.finish(op, text, left, t, &self.activation)?;
             image = block.image.finish(op, image, right, i, &self.activation)?;
         }
-        let join = |op: &mut OpBuilder<'_>, text: &Value, image: &Value| {
-            op.onnx(
-                "Concat",
-                &[text.into(), image.into()],
-                &[("axis", Attribute::Int(1))],
-            )
-        };
-        text = inject(op, text, self.dual.len())?;
-        let mut x = join(op, &text, &image)?;
-        for (index, block) in self.single.iter().enumerate() {
-            if captions.is_some() && index > 0 {
-                let prefix = slice(op, &x, 0, split)?;
-                let tail = slice(op, &x, split, i64::MAX)?;
-                let prefix = inject(op, prefix, self.dual.len() + index)?;
-                x = join(op, &prefix, &tail)?;
+        let image = if self.single.is_empty() {
+            image
+        } else {
+            let join = |op: &mut OpBuilder<'_>, text: &Value, image: &Value| {
+                op.onnx(
+                    "Concat",
+                    &[text.into(), image.into()],
+                    &[("axis", Attribute::Int(1))],
+                )
+            };
+            text = inject(op, text, self.dual.len())?;
+            let mut x = join(op, &text, &image)?;
+            for (index, block) in self.single.iter().enumerate() {
+                if captions.is_some() && index > 0 {
+                    let prefix = slice(op, &x, 0, split)?;
+                    let tail = slice(op, &x, split, i64::MAX)?;
+                    let prefix = inject(op, prefix, self.dual.len() + index)?;
+                    x = join(op, &prefix, &tail)?;
+                }
+                let [shift, scale, gate] = modulate(op, &block.modulation, &cond, width)?;
+                let norm = affine(op, &x, &shift, &scale, 1e-6)?;
+                let attended = attention.forward(op, &block.attention, &norm, None)?;
+                let up = block.up.forward(op, norm)?;
+                let up = self.activation.apply(op, up, width * 4)?;
+                let joined = op.onnx(
+                    "Concat",
+                    &[(&attended).into(), (&up).into()],
+                    &[("axis", Attribute::Int(2))],
+                )?;
+                let y = block.output.forward(op, joined)?;
+                x = residual(op, &x, &gate, y)?;
             }
-            let [shift, scale, gate] = modulate(op, &block.modulation, &cond, width)?;
-            let norm = affine(op, &x, &shift, &scale, 1e-6)?;
-            let attended = attention.forward(op, &block.attention, &norm, None)?;
-            let up = block.up.forward(op, norm)?;
-            let up = self.activation.apply(op, up, width * 4)?;
-            let joined = op.onnx(
-                "Concat",
-                &[(&attended).into(), (&up).into()],
-                &[("axis", Attribute::Int(2))],
-            )?;
-            let y = block.output.forward(op, joined)?;
-            x = residual(op, &x, &gate, y)?;
-        }
-        let image = slice(op, &x, split, i64::MAX)?;
+            slice(op, &x, split, i64::MAX)?
+        };
         // The output modulation stores scale first, unlike the block projections.
         let [scale, shift] = modulate(op, &self.final_modulation, &cond, width)?;
         let image = affine(op, &image, &shift, &scale, 1e-6)?;
@@ -573,3 +608,5 @@ mod tests {
         }
     }
 }
+
+pub mod prefix;
