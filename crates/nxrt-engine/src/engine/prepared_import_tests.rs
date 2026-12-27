@@ -112,15 +112,10 @@ fn config() -> EngineConfig {
         ..Default::default()
     }
 }
-fn near(actual: &[f32], expected: &[f32], label: &str) {
-    assert_eq!(actual.len(), expected.len(), "{label}");
-    for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
-        assert!(
-            a.is_finite() && (a - b).abs() <= 0.0001 * (1.0 + b.abs()),
-            "{label}[{i}] actual={a} scalar={b}"
-        );
-    }
-}
+#[path = "../../tests/support/gguf_cache_oracle.rs"]
+mod gguf_cache_oracle;
+use gguf_cache_oracle::near;
+
 fn cache_oracle(engine: &mut Engine, expected: &std::collections::BTreeMap<String, Vec<f32>>) {
     let memory = engine.governor.memory().clone();
     let session = engine.native_decode_session_mut().unwrap();
@@ -158,7 +153,7 @@ fn cache_oracle(engine: &mut Engine, expected: &std::collections::BTreeMap<Strin
                 _ => unreachable!(),
             })
             .collect::<Vec<_>>();
-        actual.insert(name.to_owned(), values);
+        actual.insert(name.to_owned(), (dtype, values));
     };
     for spec in description["past"].as_array().unwrap() {
         tensor(
@@ -188,8 +183,9 @@ fn cache_oracle(engine: &mut Engine, expected: &std::collections::BTreeMap<Strin
         expected_count,
         "every actual cache must participate in the independent byte-value oracle"
     );
-    for (name, values) in actual {
-        near(&values, expected.get(&name).unwrap(), &name);
+    for (name, (dtype, values)) in actual {
+        let storage = DataType::from_onnx(dtype as i32).unwrap();
+        gguf_cache_oracle::compare(&values, expected.get(&name).unwrap(), &name, storage);
     }
 }
 
