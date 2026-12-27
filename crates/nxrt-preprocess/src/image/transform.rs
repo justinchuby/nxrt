@@ -221,6 +221,14 @@ pub(super) fn resize_rgb(
     if interpolation == Interpolation::BilinearFloatAntialias {
         return resize_bilinear_float(rgb, width, height);
     }
+    if interpolation == Interpolation::BilinearUint8Antialias {
+        return super::pillow::resize(
+            rgb,
+            width,
+            height,
+            super::pillow::PillowFilter::BilinearUint8,
+        );
+    }
     if interpolation == Interpolation::PillowBicubic {
         return super::pillow::resize(rgb, width, height, super::pillow::PillowFilter::Bicubic);
     }
@@ -230,7 +238,8 @@ pub(super) fn resize_rgb(
     let filter = match interpolation {
         Interpolation::PillowBicubic
         | Interpolation::PillowLanczos
-        | Interpolation::BilinearFloatAntialias => {
+        | Interpolation::BilinearFloatAntialias
+        | Interpolation::BilinearUint8Antialias => {
             unreachable!("handled above")
         }
         Interpolation::Bicubic => FilterType::CatmullRom,

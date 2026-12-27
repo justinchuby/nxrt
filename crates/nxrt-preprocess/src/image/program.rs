@@ -1603,6 +1603,7 @@ fn parse_interpolation(value: Option<&str>) -> anyhow::Result<Interpolation> {
         "pillow_lanczos" => Ok(Interpolation::PillowLanczos),
         "bilinear" => Ok(Interpolation::Bilinear),
         "bilinear_float_antialias" => Ok(Interpolation::BilinearFloatAntialias),
+        "bilinear_uint8_antialias" => Ok(Interpolation::BilinearUint8Antialias),
         "lanczos" | "lanczos3" => Ok(Interpolation::Lanczos3),
         other => anyhow::bail!("unsupported image interpolation '{other}'"),
     }
@@ -1666,6 +1667,7 @@ fn preprocessing_from_metadata(
         "pillow_lanczos" => Interpolation::PillowLanczos,
         "bilinear" => Interpolation::Bilinear,
         "bilinear_float_antialias" => Interpolation::BilinearFloatAntialias,
+        "bilinear_uint8_antialias" => Interpolation::BilinearUint8Antialias,
         "lanczos" | "lanczos3" => Interpolation::Lanczos3,
         other => anyhow::bail!("unsupported image interpolation '{other}'"),
     };
