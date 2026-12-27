@@ -78,6 +78,9 @@ impl KvAttentionOptions {
                 ))
             };
             match name.as_str() {
+                // Both native and recognized tensor rows are FP32. An
+                // explicit FLOAT cast is identical to their default.
+                "softmax_precision" => crate::storage_attention::validate_f32_softmax(node)?,
                 "qk_matmul_output_mode" => {
                     mode = match value.as_int() {
                         Some(0) => KvScoreMode::Raw,

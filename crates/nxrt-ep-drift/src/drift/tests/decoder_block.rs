@@ -984,6 +984,8 @@ fn check_whole_graph_onnx_attention(past: i32, left: Option<usize>) -> anyhow::R
     if let Some(left) = left {
         node.attributes
             .insert("left_window_size".into(), Attribute::Int(left as i64));
+        node.attributes
+            .insert("softmax_precision".into(), Attribute::Int(1));
     }
     graph.insert_node(node);
     graph.insert_node(Node::new(

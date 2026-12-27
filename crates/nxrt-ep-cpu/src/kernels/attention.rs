@@ -104,6 +104,7 @@ fn attributes_from_node(
     since_version: u32,
     q_rank: Option<usize>,
 ) -> Result<AttentionKernel> {
+    nxrt_ir::storage_attention::validate_f32_softmax(node).map_err(EpError::KernelFailed)?;
     validate_attention_head_attributes(
         u64::from(since_version),
         q_rank,
@@ -238,6 +239,27 @@ impl KernelFactory for AttentionFactory {
             self.since_version,
             input_shapes.first().map(Vec::len),
         )?))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn softmax_precision_agrees_at_claim_and_creation() {
+    let mut node = Node::new(nxrt_ir::NodeId(0), "Attention", vec![], vec![]);
+    for precision in [0, 1, 10, 11, 16] {
+        node.attributes.insert(
+            "softmax_precision".into(),
+            nxrt_ir::Attribute::Int(precision),
+        );
+        for since_version in [23, 24, 25] {
+            let factory = AttentionFactory { since_version };
+            let denial = factory.unsupported_reason(&node, since_version.into(), &[], &[]);
+            assert_eq!(denial.is_none(), precision == 1);
+            if let Some(reason) = denial {
+                assert!(reason.contains("softmax_precision"), "{reason}");
+            }
+            assert_eq!(factory.create(&node, &[]).is_ok(), precision == 1);
+        }
     }
 }
 

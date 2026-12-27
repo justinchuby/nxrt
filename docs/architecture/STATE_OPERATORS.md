@@ -611,6 +611,14 @@ Both paths validate concrete lengths, masks, symbols and capacity before a
 write. Recognition carries scale, softcap, Boolean masks, additive bias and
 optional score outputs. Causal and windowed reads require a proven alignment.
 
+An explicit [ONNX softmax precision](https://onnx.ai/onnx/operators/onnx__Attention.html)
+is a computation requirement independent of K/V storage. For FP32 rows,
+`softmax_precision=1` requests FLOAT and leaves the logical plan unchanged.
+Native `KVAttention` can omit that redundant cast on export. A different
+requested precision blocks FP32 row recognition and CPU log-normalizer
+fusion. Keep the original standard graph for a capable provider. The native
+FP32 schema rejects the unsupported request before dispatch.
+
 For standard ONNX Attention, omitted trailing slots and explicit empty
 slots have identical meaning. Match by position within seven inputs and
 four outputs. Never compact holes or rewrite the source graph. Validate
@@ -3239,6 +3247,20 @@ slice must read this exact version through `KVRead`, the corresponding
 tensor key or its identity projection. GQA uses the query head count.
 Check the declared grid against the live shapes even if a dimension
 was assigned a new symbol on reload.
+
+In Mobius, use [`KvState::broadcast_mask`](../../crates/nxrt-mobius/src/builder/kv_state.rs)
+when the operand intentionally repeats along the key axis. For example,
+a Boolean `[U,1]` gate can disable entire queries for every head and lane.
+
+```rust
+let mask = history.broadcast_mask(&mut op, &query, &gate)?;
+let context = history.attention(&mut op, &query, Some(&mask))?;
+```
+
+This emits the shape computation and expansion above. A compatible
+reader consumes the U flags. A tensor fallback can materialize the grid.
+Pass a scalar or a complete key row directly to `attention` to avoid
+adding these nodes. Use `kv_padding` for per-lane validity.
 
 The expanded operand always covers the full key axis. A target ending
 in one only preserves the supplied key length. A target supplying the

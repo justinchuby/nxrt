@@ -109,6 +109,19 @@ fn optional_ports_preserve_standard_attention_versions() -> anyhow::Result<()> {
                 assert!(proof.is_none());
             }
         }
+        for precision in [0, 1, 10, 11, 16] {
+            let mut padded = pad(7, 4);
+            padded.node_mut(node).attributes_mut().insert(
+                "softmax_precision".into(),
+                nxrt_ir::Attribute::Int(precision),
+            );
+            let proof = recognize_kv(&padded, &[feedback]);
+            if precision == 1 {
+                assert_eq!(proof.unwrap().operations(), original.operations());
+            } else {
+                assert!(proof.is_none());
+            }
+        }
         assert!(recognize_kv(&pad(8, 4), &[feedback]).is_none());
         assert!(recognize_kv(&pad(7, 5), &[feedback]).is_none());
         // A single past lane cannot denote either a read or an append.
@@ -137,7 +150,11 @@ fn serialized_optional_ports_keep_causal_alignment_and_mask_on_pages() -> anyhow
     let mut outputs = graph.node(id).outputs().to_vec();
     outputs.push(None);
     graph.set_node_outputs(id, outputs);
-    for (attr, value) in [("is_causal", 1), ("qk_matmul_output_mode", 3)] {
+    for (attr, value) in [
+        ("is_causal", 1),
+        ("qk_matmul_output_mode", 3),
+        ("softmax_precision", 1),
+    ] {
         graph
             .node_mut(id)
             .attributes_mut()
