@@ -21,7 +21,9 @@ pub use mask_projection::FrameMaskProjector;
 pub use memory::{EncodedFrameMemory, FrameMemoryEncoder, PlannedFrameMemory};
 mod propagation;
 pub use propagation::{FrameHistory, FramePropagation, FramePropagationInput, PropagatedFrame};
+mod slots;
 mod update;
+pub use slots::FrameBankSlots;
 mod vision;
 pub use update::{
     ExternalFrameUpdate, FramePredictionRequest, FrameUpdatePlan, FrameUpdateResult,

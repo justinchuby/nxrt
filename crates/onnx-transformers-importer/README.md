@@ -864,6 +864,9 @@ Pass no detector prompts on a tracker-only frame.
 `TrackingFrameRuntime` combines that preparation with the transactional
 frame update. Supply selected histories in track order and use the policy
 callback to filter detections, choose writes, and prepare visible results.
+Keep a `FrameBankSlots` map in committed metadata to assign distinct slots
+to retained object/frame pairs. Retire or evict entries only in the candidate
+metadata, and publish the map with the corresponding bank writes.
 `import_sam3_prompt_checkpoint` also accepts the video parent. Its
 `pooler_output` contains per-token detector features. Use the engine's
 `FramePromptEncoder` to pair them with the matching Boolean keep mask and

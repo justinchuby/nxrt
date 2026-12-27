@@ -1,11 +1,11 @@
 use super::*;
-use nxrt_engine::pipeline::frame_bank::FrameMaskProjector;
 use nxrt_engine::pipeline::frame_bank::{
     ExternalMaskFrameInitializer, FrameBankRuntime, FrameDetector, FrameHistory,
     FrameMemoryEncoder, FramePromptEncoder, FramePropagation, FrameUpdatePlan, FrameUpdateRuntime,
     PreparedTrackingFrame, PropagatedFrameUpdate, PyramidFrameDetector, TrackingFrameRequest,
     TrackingFrameRuntime, TrackingFrameVision,
 };
+use nxrt_engine::pipeline::frame_bank::{FrameBankSlots, FrameMaskProjector};
 use nxrt_preprocess::{
     image::{ImagePreprocessor, ImageTensorData},
     video_input::{SampledVideo, VideoStreamInfo},
@@ -405,17 +405,23 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             ),
         ]
     };
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct History {
         conditioning: Vec<Sam3TrackerStoredFrame>,
         tracked: Vec<Sam3TrackerStoredFrame>,
         policy: Sam3VideoFrameState,
+        slots: FrameBankSlots,
     }
     let mut bank = FrameBankRuntime::new(
         native(reader.graph.clone(), reader.weights.clone()),
         native(writer.graph.clone(), writer.weights.clone()),
         seed_fields(),
-        History::default(),
+        History {
+            conditioning: vec![],
+            tracked: vec![],
+            policy: Sam3VideoFrameState::default(),
+            slots: FrameBankSlots::new(NonZeroUsize::new(3).unwrap()),
+        },
     )
     .unwrap();
     let update = FrameUpdateRuntime::new(
@@ -771,13 +777,15 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                         )?;
                         assert_eq!(first.update.new_objects.len(), 1);
                         assert_eq!(first.update.new_objects[0].object_id, 0);
+                        let mut slots = prior.slots.clone();
                         let external_masks = policy
                             .initialization_masks(&first, detections)?
                             .into_iter()
                             .map(|(object, mask)| {
-                                assert_eq!(object.object_id, 0);
+                                let slot = slots.place(object.object_id, frame)?;
+                                assert_eq!(slot as i64, stored.slot);
                                 Ok(prepared_frame
-                                    .external_update(0, Tensor::from_f32(&[1, 1, 8, 8], &mask)?))
+                                    .external_update(slot, Tensor::from_f32(&[1, 1, 8, 8], &mask)?))
                             })
                             .collect::<anyhow::Result<Vec<_>>>()?;
                         let visible = complete_output(
@@ -793,6 +801,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                                     conditioning: vec![stored],
                                     tracked: vec![],
                                     policy: first.next,
+                                    slots,
                                 },
                             },
                             visible,
@@ -815,7 +824,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     normalized_pointer_offsets: None,
                 }],
             };
-            let mut plan = |slot, metadata: &History, predictions: &[nxrt_engine::pipeline::frame_bank::PropagatedFrame]| {
+            let mut plan = |force_bad_slot, metadata: &History, predictions: &[nxrt_engine::pipeline::frame_bank::PropagatedFrame]| {
                 let raw = &predictions[0];
                 let raw_mask = &raw.selected_mask_logits;
                 let [1, 1, height, width] = raw_mask.shape.as_slice() else {
@@ -851,12 +860,14 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 assert_eq!(memory.object_ids, [0]);
                 assert!(memory.reconditioned.is_empty());
                 let mut next = metadata.clone();
+                let slot = next.slots.place(memory.object_ids[0], frame)?;
+                assert_eq!(slot as i64, stored.slot);
                 next.tracked.push(stored);
                 next.policy = policy_frame.next;
                 Ok((FrameUpdatePlan {
                     propagated: vec![PropagatedFrameUpdate {
                         prediction_index: 0,
-                        slot,
+                        slot: if force_bad_slot { 3 } else { slot },
                         mask_logits: Tensor::from_f32(&raw_mask.shape, &memory.mask_logits)?,
                         object_score_logits: Tensor::from_f32(&[1, 1], &memory.object_score_logits)?,
                     }],
@@ -868,7 +879,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 let error = driver
                     .run(&mut bank, request(), |metadata, prepared, predictions| {
                         assert!(prepared.detections.is_empty());
-                        plan(3, metadata, predictions)
+                        plan(true, metadata, predictions)
                     })
                     .err()
                     .expect("an out-of-range write must fail");
@@ -876,12 +887,13 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 let unchanged = bank.pin().unwrap();
                 assert_eq!(unchanged.version(), driver_prior.version());
                 assert!(unchanged.get().metadata().tracked.is_empty());
+                assert_eq!(unchanged.get().metadata().slots.slot(0, frame), None);
             }
             driver
                 .run(&mut bank, request(), |metadata, prepared, predictions| {
                     assert_prepared(prepared);
                     assert!(prepared.detections.is_empty());
-                    plan(frame as usize, metadata, predictions)
+                    plan(false, metadata, predictions)
                 })
                 .unwrap()
         };
@@ -891,6 +903,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             driver_prior.version().epoch() + 1
         );
         assert_eq!(version.get().metadata().conditioning.len(), 1);
+        assert_eq!(version.get().metadata().slots.slot(0, frame), Some(frame));
         assert_eq!(version.get().metadata().tracked.len(), frame as usize);
         assert_eq!(visible.len(), 1);
         let expected_visible = if frame == 0 {
