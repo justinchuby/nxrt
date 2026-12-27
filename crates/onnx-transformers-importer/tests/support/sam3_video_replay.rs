@@ -1,11 +1,13 @@
 use super::*;
 use nxrt_engine::pipeline::frame_bank::{
+    EncodedTrackingFrameRequest, FrameBankSlots, FrameMaskProjector,
+};
+use nxrt_engine::pipeline::frame_bank::{
     ExternalMaskFrameInitializer, FrameBankRuntime, FrameDetector, FrameHistory,
     FrameMemoryEncoder, FramePromptEncoder, FramePropagation, FrameUpdatePlan, FrameUpdateRuntime,
     PreparedTrackingFrame, PropagatedFrameUpdate, PyramidFrameDetector, TrackingFrameRequest,
     TrackingFrameRuntime, TrackingFrameVision,
 };
-use nxrt_engine::pipeline::frame_bank::{FrameBankSlots, FrameMaskProjector};
 use nxrt_preprocess::{
     image::{ImagePreprocessor, ImageTensorData},
     video_input::{SampledVideo, VideoStreamInfo},
@@ -720,6 +722,38 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             bank.read(&driver_prior, &[1], &[0], &[1]).unwrap()
         });
         let (result, (visible, regions, binary)) = if frame == 0 {
+            // Lossless encoding of the first staged 7x5 RGB frame.
+            let png = [
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 7, 0, 0, 0,
+                5, 8, 2, 0, 0, 0, 6, 248, 97, 143, 0, 0, 0, 96, 73, 68, 65, 84, 120, 156, 13, 200,
+                225, 6, 131, 80, 0, 128, 209, 251, 10, 223, 27, 141, 17, 49, 198, 136, 24, 17, 35,
+                98, 140, 17, 17, 17, 35, 70, 140, 17, 17, 35, 122, 187, 239, 29, 118, 207, 207, 19,
+                14, 120, 196, 4, 83, 60, 225, 25, 47, 24, 50, 204, 241, 138, 5, 150, 120, 195, 42,
+                110, 141, 119, 124, 224, 19, 27, 108, 177, 139, 219, 227, 128, 47, 28, 241, 141,
+                19, 126, 226, 126, 113, 198, 5, 87, 252, 225, 134, 59, 254, 1, 67, 203, 50, 116,
+                83, 173, 125, 134, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+            ];
+            let error = driver
+                .run_encoded(
+                    &mut bank,
+                    &preprocessor,
+                    EncodedTrackingFrameRequest {
+                        image: &png[..20],
+                        prompts: &prompts,
+                        histories: vec![],
+                    },
+                    |_, _, _, _| -> anyhow::Result<(_, ())> {
+                        panic!("invalid frame must not reach policy")
+                    },
+                )
+                .err()
+                .expect("truncated PNG must fail before execution");
+            assert!(
+                error
+                    .to_string()
+                    .contains("preprocess the encoded tracking frame")
+            );
+            assert_eq!(bank.pin().unwrap().version(), driver_prior.version());
             let repeated = [prompt.as_prompt(), prompt.as_prompt()];
             let error = driver
                 .run(
@@ -738,14 +772,16 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             assert!(error.to_string().contains("duplicate detector prompt ID 7"));
             assert_eq!(bank.pin().unwrap().version(), driver_prior.version());
             driver
-                .run(
+                .run_encoded(
                     &mut bank,
-                    TrackingFrameRequest {
-                        pixels: &pixels,
+                    &preprocessor,
+                    EncodedTrackingFrameRequest {
+                        image: &png,
                         prompts: &prompts,
                         histories: vec![],
                     },
-                    |prior, prepared_frame, predictions| {
+                    |prior, prepared_frame, predictions, source_size| {
+                        assert_eq!(source_size, original_size);
                         assert_prepared(prepared_frame);
                         let detected = &prepared_frame.detections;
                         assert_eq!(

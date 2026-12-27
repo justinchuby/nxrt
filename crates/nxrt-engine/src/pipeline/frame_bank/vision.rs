@@ -3,8 +3,10 @@ use super::{
     FramePredictionRequest, FramePropagationInput, FrameUpdatePlan, FrameUpdateResult,
     FrameUpdateRuntime, PropagatedFrame, PyramidFrameDetector, clone_output, output_indices,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use nxrt_preprocess::image::{ImagePreprocessor, ImageTensorData};
 use nxrt_session::{InferenceSession, Tensor};
+use std::num::NonZeroUsize;
 
 /// One frame's tracker features and unfiltered detector results.
 pub struct PreparedTrackingFrame {
@@ -81,6 +83,13 @@ pub struct TrackingFrameRequest<'a> {
     pub histories: Vec<FrameHistory<'a>>,
 }
 
+/// One encoded image frame and its selected detector prompts and track histories.
+pub struct EncodedTrackingFrameRequest<'a> {
+    pub image: &'a [u8],
+    pub prompts: &'a [FrameDetectorPrompt<'a>],
+    pub histories: Vec<FrameHistory<'a>>,
+}
+
 /// Run prepared frame vision, tracking and atomic publication without making
 /// model-specific association or history-placement decisions.
 pub struct TrackingFrameRuntime {
@@ -91,6 +100,71 @@ pub struct TrackingFrameRuntime {
 impl TrackingFrameRuntime {
     pub fn new(vision: TrackingFrameVision, update: FrameUpdateRuntime) -> Self {
         Self { vision, update }
+    }
+
+    /// Decode and preprocess one image before executing the frame. The policy
+    /// sees source height and width for mask projection. Decode and validation
+    /// failures never reach policy or publish state.
+    pub fn run_encoded<M, O>(
+        &mut self,
+        bank: &mut FrameBankRuntime<M>,
+        preprocessor: &ImagePreprocessor,
+        request: EncodedTrackingFrameRequest<'_>,
+        plan: impl for<'frame> FnOnce(
+            &M,
+            &'frame PreparedTrackingFrame,
+            &[PropagatedFrame],
+            [NonZeroUsize; 2],
+        ) -> Result<(FrameUpdatePlan<'frame, M>, O)>,
+    ) -> Result<(FrameUpdateResult<M>, O)> {
+        let bundle = preprocessor
+            .preprocess_encoded([request.image])
+            .context("preprocess the encoded tracking frame")?;
+        let original = bundle.tensor("original_sizes").context(
+            "tracking frame preprocessing must emit Int64 original_sizes in height-width order",
+        )?;
+        let ImageTensorData::Int64(size) = &original.data else {
+            anyhow::bail!("tracking frame original_sizes must contain Int64 height and width");
+        };
+        ensure!(
+            original.shape == [1, 2],
+            "tracking frame original_sizes has shape {:?}; expected [1, 2]",
+            original.shape
+        );
+        let &[height, width] = size.as_slice() else {
+            anyhow::bail!("tracking frame original_sizes must contain exactly two values");
+        };
+        let dimension = |n| usize::try_from(n).ok().and_then(NonZeroUsize::new);
+        let original_size = [
+            dimension(height)
+                .context("tracking frame original height must be a positive platform dimension")?,
+            dimension(width)
+                .context("tracking frame original width must be a positive platform dimension")?,
+        ];
+        let pixels = bundle
+            .tensor("pixel_values")
+            .context("tracking frame preprocessing must emit Float32 NCHW pixel_values")?;
+        let ImageTensorData::Fp32(data) = &pixels.data else {
+            anyhow::bail!("tracking frame pixel_values must contain Float32 pixels");
+        };
+        let &[1, 3, h, w] = pixels.shape.as_slice() else {
+            anyhow::bail!(
+                "tracking frame pixel_values has shape {:?}; expected one RGB frame [1, 3, height, width]",
+                pixels.shape
+            );
+        };
+        let h = dimension(h).context("tracking frame pixel_values height must be positive")?;
+        let w = dimension(w).context("tracking frame pixel_values width must be positive")?;
+        let pixels = Tensor::from_f32(&[1, 3, h.get(), w.get()], data)?;
+        self.run(
+            bank,
+            TrackingFrameRequest {
+                pixels: &pixels,
+                prompts: request.prompts,
+                histories: request.histories,
+            },
+            |metadata, frame, predictions| plan(metadata, frame, predictions, original_size),
+        )
     }
 
     /// Return the prepared frame output only after its bank update commits.
