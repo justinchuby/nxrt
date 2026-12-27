@@ -106,7 +106,7 @@ pub fn import_ovis25_standalone_vision_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedOvis25StandaloneVision> {
-    import_vision(directory, admission, options, false)
+    import_vision(directory, admission, options, VisionOutput::Standalone)
 }
 
 /// Import only the vision tower from a published Transformers Ovis2.5 parent.
@@ -116,20 +116,37 @@ pub fn import_ovis25_transformers_vision_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedOvis25StandaloneVision> {
-    import_vision(directory, admission, options, true)
+    import_vision(directory, admission, options, VisionOutput::Published)
+}
+
+/// Import published Ovis2.5 vision features and soft visual tokens.
+/// The tokenizer consumes pre-norm patch rows inside the graph.
+pub fn import_ovis25_transformers_vision_tokens_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedOvis25StandaloneVision> {
+    import_vision(directory, admission, options, VisionOutput::PublishedTokens)
+}
+
+enum VisionOutput {
+    Standalone,
+    Published,
+    PublishedTokens,
 }
 
 fn import_vision(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
-    parent: bool,
+    output: VisionOutput,
 ) -> Result<ImportedOvis25StandaloneVision> {
     ensure!(
         options.context_limit.is_none(),
         "standalone Ovis2.5 vision does not take a text context_limit"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let parent = !matches!(output, VisionOutput::Standalone);
     let (cfg, prefix, declared) = if parent {
         let (cfg, declared) = read_published_vision(&bytes)?;
         (cfg, PUBLISHED_PREFIX, declared)
@@ -154,14 +171,29 @@ fn import_vision(
     let names = encoder::standalone_keys(&namespaces, &norm);
     let patch_namespace = format!("{prefix}{STANDALONE_PATCH_NS}");
     let position_namespace = format!("{prefix}embeddings.position_embedding.");
-    let weights = STANDALONE_PATCH_KEYS
+    let mut weights = STANDALONE_PATCH_KEYS
         .into_iter()
         .chain([positions::STANDALONE_POSITION_KEY])
         .map(|key| format!("{prefix}{key}"))
         .chain(names)
         .collect::<Vec<_>>();
+    let tokenizer = matches!(output, VisionOutput::PublishedTokens)
+        .then(|| tokenizer::TokenizerGeometry::published(&cfg))
+        .transpose()?;
+    if tokenizer.is_some() {
+        weights.extend(tokenizer::KEYS.map(str::to_owned));
+    }
     let keys = weights.iter().map(String::as_str).collect::<Vec<_>>();
-    let source = open_component_weights(directory, prefix, &keys, admission.clone())?;
+    let source = open_component_weights(
+        directory,
+        if tokenizer.is_some() {
+            "visual_tokenizer."
+        } else {
+            prefix
+        },
+        &keys,
+        admission.clone(),
+    )?;
     let stem = bind_patch_projection(&source, &patch_namespace, declared, cfg.width(), shape)?;
     let positions = positions::bind_standalone(&cfg, &source, &position_namespace, declared)?;
     let (encoder, mut layout, dtype) = encoder::bind_standalone_encoder(
@@ -173,8 +205,11 @@ fn import_vision(
         declared,
     )?;
     layout.patch_width = stem.patch_width();
+    let tokenizer = tokenizer
+        .map(|head| head.bind_declared(&source, declared))
+        .transpose()?;
     let graph = positions
-        .build_frame_tower(&stem, &encoder, options.graph_limits)
+        .build_frame_tower(&stem, &encoder, tokenizer.as_ref(), options.graph_limits)
         .context("compose the standalone Ovis2.5 patch, position, and frame encoder stages")?;
     let (graph, weights) = bind_graph("ovis25_standalone_vision", graph, &source, admission)?;
     Ok(ImportedOvis25StandaloneVision {

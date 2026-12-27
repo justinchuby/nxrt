@@ -3,6 +3,7 @@
 use super::grid_rotary_vision::{
     frame_encoder::AffineFrameEncoder, patch_projection::VideoPatchProjection,
 };
+use super::soft_patch_tokens::SoftPatchTokens;
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, OpBuilder, Parameter, Value},
@@ -30,12 +31,13 @@ impl PackedBicubicPositions {
         graph.finish()
     }
 
-    /// Compose a patch projection, source-precision position taps, and full
-    /// frame attention without exposing intermediate patch tensors.
+    /// Compose patch projection, position taps, and frame attention.
+    /// An optional tokenizer consumes the final block's pre-norm rows.
     pub fn build_frame_tower(
         &self,
         stem: &VideoPatchProjection,
         encoder: &AffineFrameEncoder,
+        tokenizer: Option<&SoftPatchTokens>,
         limits: Limits,
     ) -> Result<Graph> {
         let (width, dtype) = self.geometry()?;
@@ -47,6 +49,11 @@ impl PackedBicubicPositions {
         {
             return Err(invalid(
                 "patch stem, position table and frame encoder must share hidden width and dtype",
+            ));
+        }
+        if tokenizer.is_some_and(|head| head.hidden.get() != width || head.dtype != dtype) {
+            return Err(invalid(
+                "frame encoder and tokenizer must share hidden width and dtype",
             ));
         }
         let mut graph = GraphBuilder::new(limits);
@@ -68,9 +75,15 @@ impl PackedBicubicPositions {
         let mut op = graph.ops();
         let patches = stem.forward(&mut op, pixels)?;
         let patches = self.forward_taps(&mut op, &patches, &indices, &weights)?;
-        let (normalized, _) =
+        let (normalized, pre_norm) =
             encoder.forward(&mut op, &patches, &positions, &frames, windows.as_ref())?;
+        let tokens = tokenizer
+            .map(|head| head.forward(&mut op, &pre_norm))
+            .transpose()?;
         graph.output("last_hidden_state", &normalized)?;
+        if let Some(tokens) = tokens {
+            graph.output("visual_tokens", &tokens)?;
+        }
         graph.finish()
     }
 

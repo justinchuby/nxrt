@@ -729,6 +729,7 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
     let published = tempfile::tempdir().unwrap();
     let mut vision_config = bare_config.clone();
     vision_config["rope_parameters"]["rope_type"] = json!("default");
+    vision_config["vocab_size"] = json!(7);
     let published_config = json!({
         "model_type": "ovis2_5", "architectures": ["Ovis2_5ForConditionalGeneration"],
         "vision_config": vision_config,
@@ -755,6 +756,22 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         bytes: vec![0; 2],
         dtype: "BF16",
     });
+    for (role, shape, data) in [
+        (
+            "0.weight",
+            vec![3, 4],
+            vec![1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
+        ),
+        ("1.weight", vec![3], vec![1.; 3]),
+        ("1.bias", vec![3], vec![0.; 3]),
+    ] {
+        published_tensors.push(SourceTensor {
+            name: format!("visual_tokenizer.head.{role}"),
+            shape,
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&data),
+        });
+    }
     write_checkpoint(
         published.path(),
         &published_config,
@@ -795,6 +812,40 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         ])
         .unwrap();
     assert_eq!(parent[0].as_bytes(), actual[0].as_bytes());
+    let composed = onnx_transformers_importer::import_ovis25_transformers_vision_tokens_checkpoint(
+        published.path(),
+        admission.clone(),
+        options,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let (graph, weights_store) =
+        onnx_transformers_importer::import_ovis25_transformers_visual_tokenizer_checkpoint(
+            published.path(),
+            admission.clone(),
+            options,
+        )
+        .unwrap();
+    let mut tokenizer = session(graph, weights_store, "none");
+    let staged = tokenizer
+        .run(&[("pre_norm_hidden_states", &reference[1])])
+        .unwrap();
+    let wrong = tokenizer
+        .run(&[("pre_norm_hidden_states", &reference[0])])
+        .unwrap();
+    assert_ne!(staged[0].as_bytes(), wrong[0].as_bytes());
+    let result = session(composed.graph, composed.weights, "none")
+        .run(&[
+            ("pixel_values", &pixels),
+            ("interp_indices", &indices),
+            ("interp_weights", &weights),
+            ("position_yx", &coordinates),
+            ("frame_ids", &frames),
+        ])
+        .unwrap();
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].as_bytes(), parent[0].as_bytes());
+    assert_eq!(result[1].shape, [4, 7]);
+    assert_eq!(result[1].as_bytes(), staged[0].as_bytes());
     let windowed = tempfile::tempdir().unwrap();
     let mut window_config = bare_config.clone();
     window_config["window_size"] = json!(1);

@@ -22,13 +22,7 @@ pub fn import_ovis25_transformers_visual_tokenizer_checkpoint(
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let (cfg, declared) = standalone::read_published_vision(&bytes)?;
-    let geometry = TokenizerGeometry::new(
-        cfg.width(),
-        cfg.merge(),
-        cfg.vocab_size.map_or(65536, NonZeroUsize::get),
-        cfg.num_visual_indicator_tokens
-            .unwrap_or(RESERVED_INDICATORS),
-    )?;
+    let geometry = TokenizerGeometry::published(&cfg)?;
     let source = open_component_weights(directory, NAMESPACE, &KEYS, admission.clone())?;
     let graph = geometry
         .bind_declared(&source, declared)?
@@ -72,6 +66,15 @@ pub(super) struct TokenizerGeometry {
 }
 
 impl TokenizerGeometry {
+    pub(super) fn published(cfg: &StandaloneVision) -> Result<Self> {
+        Self::new(
+            cfg.width(),
+            cfg.merge(),
+            cfg.vocab_size.map_or(65536, NonZeroUsize::get),
+            cfg.num_visual_indicator_tokens
+                .unwrap_or(RESERVED_INDICATORS),
+        )
+    }
     pub(super) fn read(cfg: &Parent) -> Result<Self> {
         let vision = &cfg.vit_config;
         let merge = vision.hidden_stride.context("missing Ovis2.5 vit_config.hidden_stride; restore the original tokenizer merge geometry")?.get();
@@ -117,7 +120,7 @@ impl TokenizerGeometry {
         self.bind_declared(source, cfg.dtype()?)
     }
 
-    fn bind_declared(
+    pub(super) fn bind_declared(
         &self,
         source: &AdmittedSafeTensors,
         declared: Option<DataType>,
