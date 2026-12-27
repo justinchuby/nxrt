@@ -1409,14 +1409,16 @@ metadata, use the
 axis below one merge block and caps extreme aspect ratios before applying
 the pixel budget. Set `interpolation: bilinear_uint8_antialias` for the
 published processor's batched RGB resize, which rounds to uint8 after each axis.
-For the published 2B image profile, follow resize with `rescale` at `1/255`,
-`normalize` with mean and standard deviation `[0.5, 0.5, 0.5]`, then
+For the published 2B image profile, normalize the resized pixel codes with
+mean and standard deviation `[127.5, 127.5, 127.5]`, then
 `patchify` with `patch_size: 16`, `temporal_patch_size: 1`, `merge_size: 2`,
 `channel_order: channels_first`, `patch_order: merge_groups`, and
 `flatten: true`. Emit Float32 `pixel_values` and Int64 `image_grid_thw`
 using the `pixels` and `grid_dimensions` outputs. Pass those patch rows
 and grids to the vision import's `prepare_inputs`; the patch count divided
 by `merge_size²` is the number of image placeholders for each image.
+The image and video programs fold the rescale coefficient into mean and
+standard deviation to match Torchvision's Float32 rounding before BF16 conversion.
 
 `import_ovis25_transformers_video_preprocessing` reads the published
 single-frame temporal-patch video profile. Compile its spatial program and pass

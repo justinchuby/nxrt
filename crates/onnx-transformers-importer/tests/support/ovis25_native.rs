@@ -182,7 +182,7 @@ fn verify_ovis25_mixed_media_generation(
             .unwrap()
     };
     let actual = run(shape, pixels, &plan);
-    let middle = (128. * (1. / 255.) - 0.5) * 2.;
+    let middle = 0.5 / 127.5;
     let expected_pixels = [-1., middle, 1.].repeat(4);
     assert_eq!(*pixels, expected_pixels);
     let expected = run(shape, &expected_pixels, &plan);
