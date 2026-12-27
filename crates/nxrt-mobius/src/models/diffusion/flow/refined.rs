@@ -30,9 +30,9 @@ pub struct Injection {
     pub attention: Projection,
     pub gate: Parameter,
 }
-pub struct Refiner {
+pub struct Refiner<A = Projection> {
     pub modulation: Option<Linear>,
-    pub attention: Projection,
+    pub attention: A,
     pub attn_norm: [RmsNorm; 2],
     pub injection: Option<Box<Injection>>,
     pub mlp: GatedMlp,
@@ -61,14 +61,29 @@ impl Refiner {
         &self,
         op: &mut OpBuilder<'_>,
         attn: &JointAttention,
-        mut x: Value,
+        x: Value,
         time: &Value,
         indices: Option<&Value>,
         memory: Option<&Memory>,
     ) -> Result<Value> {
+        self.forward_with(op, x, time, indices, memory, |op, y| {
+            self.attention.forward(op, attn, y, None)
+        })
+    }
+}
+impl<A> Refiner<A> {
+    fn forward_with(
+        &self,
+        op: &mut OpBuilder<'_>,
+        mut x: Value,
+        time: &Value,
+        indices: Option<&Value>,
+        memory: Option<&Memory>,
+        attend: impl FnOnce(&mut OpBuilder<'_>, Value) -> Result<Value>,
+    ) -> Result<Value> {
         let params = if let Some(layer) = &self.modulation {
             let params = layer.forward(op, time.clone())?;
-            let d = self.attention.output.output_width();
+            let d = layer.output_width() / 4;
             let vectors: [Value; 4] = split_last(op, &params, &[d; 4])?
                 .try_into()
                 .map_err(|_| invalid("invalid modulation"))?;
@@ -105,7 +120,7 @@ impl Refiner {
         };
         let y = self.attn_norm[0].forward(op, x.clone())?;
         let y = apply(op, y, 0)?;
-        let y = self.attention.forward(op, attn, y, None)?;
+        let y = attend(op, y)?;
         let y = self.attn_norm[1].forward(op, y)?;
         x = gated_add(op, &x, y, 1)?;
         if let Some(layer) = &self.injection {
@@ -395,3 +410,6 @@ fn final_projection(
 
 mod padded;
 pub use padded::{Alignment, PaddedFlow};
+
+mod mixed;
+pub use mixed::{MixedAttention, MixedFlow};

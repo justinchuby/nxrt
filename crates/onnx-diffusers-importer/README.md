@@ -473,3 +473,20 @@ caption lengths in one batch and retains the configured KV head count.
 
 The output is a single NCHW `noise_pred` with the configured output
 channel count. Prompt encoding, scheduling and decoding remain external.
+
+### Lumina NextDiT
+
+Call `import_lumina_next` with the transformer directory, latent patch grid
+and `LuminaNextOptions`, then `into_transformer()`. Supply FP32 NCHW
+`sample`, `encoder_hidden_states` [batch, text_tokens, cross_attention_dim],
+`encoder_attention_mask` [batch, text_tokens] and `timestep` [batch].
+Use a binary mask with at least one valid token per row. The mask controls
+both pooling and cross-attention. Transformer time runs from noise at 0
+towards the clean image at 1.
+
+The default options enable proportional self-attention. The graph uses the
+first timestep in the batch to select linear rotary interpolation below
+`scaling_watershed` (default 1) and NTK scaling at or above it. The ratio
+comes from the configured sample size and requested latent grid. One NCHW
+`noise_pred` includes the extra channels when `learn_sigma` is enabled.
+Encoding, scheduler updates, sigma selection and decoding remain external.

@@ -108,20 +108,8 @@ pub fn import_lumina2(
         (0..depth)
             .map(|i| {
                 let n = format!("{name}.{i}");
-                let norm = |key: &str| r.norm(&format!("{n}.{key}"), d);
-                Ok(Refiner {
-                    attention: r.grouped_proj(&format!("{n}.attn"), d, c.num_kv_heads * head)?,
-                    modulation: modulated
-                        .then(|| b.linear(&format!("{n}.norm1.linear"), t, 4 * d, true))
-                        .transpose()?,
-                    attn_norm: [
-                        norm(if modulated { "norm1.norm" } else { "norm1" })?,
-                        norm("norm2")?,
-                    ],
-                    ff_norm: [norm("ffn_norm1")?, norm("ffn_norm2")?],
-                    mlp: r.gated_projections(&format!("{n}.feed_forward.linear_"))?,
-                    injection: None,
-                })
+                let attention = r.grouped_proj(&format!("{n}.attn"), d, c.num_kv_heads * head)?;
+                block(&r, &n, modulated, attention)
             })
             .collect::<Result<Vec<_>>>()
     };
@@ -160,3 +148,30 @@ pub fn import_lumina2(
     .build(budget)?;
     b.finish(graph, inspected, admission)
 }
+
+fn block<C: SourceProfile, A>(
+    r: &RefinerWeights<'_, C>,
+    n: &str,
+    modulated: bool,
+    attention: A,
+) -> Result<Refiner<A>> {
+    let d = r.d;
+    let t = d.min(1024);
+    let b = r.b;
+    let norm = |key: &str| r.norm(&format!("{n}.{key}"), d);
+    Ok(Refiner {
+        attention,
+        modulation: modulated
+            .then(|| b.linear(&format!("{n}.norm1.linear"), t, 4 * d, true))
+            .transpose()?,
+        attn_norm: [
+            norm(if modulated { "norm1.norm" } else { "norm1" })?,
+            norm("norm2")?,
+        ],
+        ff_norm: [norm("ffn_norm1")?, norm("ffn_norm2")?],
+        mlp: r.gated_projections(&format!("{n}.feed_forward.linear_"))?,
+        injection: None,
+    })
+}
+
+pub mod next;
