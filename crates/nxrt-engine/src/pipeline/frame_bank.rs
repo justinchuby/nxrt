@@ -30,7 +30,8 @@ pub use update::{
     FrameUpdateRuntime, PropagatedFrameUpdate,
 };
 pub use vision::{
-    PreparedTrackingFrame, TrackingFrameRequest, TrackingFrameRuntime, TrackingFrameVision,
+    EncodedTrackingFrameRequest, PreparedTrackingFrame, TrackingFrameRequest, TrackingFrameRuntime,
+    TrackingFrameVision,
 };
 
 fn output_indices<const N: usize>(

@@ -864,6 +864,8 @@ Pass no detector prompts on a tracker-only frame.
 `TrackingFrameRuntime` combines that preparation with the transactional
 frame update. Supply selected histories in track order and use the policy
 callback to filter detections, choose writes, and prepare visible results.
+For one encoded image frame, `run_encoded` executes the portable frame
+preprocessor first and passes the original height and width to the callback.
 Keep a `FrameBankSlots` map in committed metadata to assign distinct slots
 to retained object/frame pairs. Retire or evict entries only in the candidate
 metadata, and publish the map with the corresponding bank writes.
