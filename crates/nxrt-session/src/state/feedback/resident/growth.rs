@@ -1,10 +1,11 @@
 //! Change a static profile and run its first step in one transaction.
 //! The intermediate inputs never become a published representation.
 use super::super::growth::{PrefixFill, PrefixGrowth, PrefixSource};
+use super::handoff::HandoffInput;
 use super::{
     PendingResidentStep, PluginDeviceAllocation, PluginDeviceTensor, ReadyResidentStep,
-    ResidentFeedbackSession, ResidentState, ResidentTicket, ResidentTransferLimits, Result,
-    TensorState, VersionPin, rejected,
+    ResidentFeedbackSession, ResidentPin, ResidentState, ResidentTicket, ResidentTransferLimits,
+    Result, TensorState, VersionPin, rejected,
 };
 use std::sync::Arc;
 
@@ -24,9 +25,27 @@ pub struct ResidentGrowthCost {
 pub struct ResidentGrowth<'a> {
     target: &'a ResidentFeedbackSession,
     ticket: ResidentTicket,
-    checkpoint: Option<VersionPin<TensorState>>,
+    source: GrowthSource,
     changes: Vec<Option<PrefixFill<'a>>>,
     cost: ResidentGrowthCost,
+}
+
+// Ordinary growth borrows the ticket's own pin. Only an explicit alternate
+// source needs an additional owner between planning and staging.
+enum GrowthSource {
+    Ticket,
+    Replica(ResidentPin),
+    Checkpoint(VersionPin<TensorState>),
+}
+
+impl GrowthSource {
+    fn input<'a>(&'a self, ticket: &'a ResidentTicket) -> HandoffInput<'a> {
+        match self {
+            Self::Ticket => HandoffInput::Device(ticket.base().get()),
+            Self::Replica(pin) => HandoffInput::Device(pin.get()),
+            Self::Checkpoint(pin) => HandoffInput::Host(pin),
+        }
+    }
 }
 
 #[must_use = "run the first destination step or drop it to abort growth"]
@@ -49,7 +68,18 @@ impl ResidentFeedbackSession {
         ticket: ResidentTicket,
         prefixes: &[PrefixGrowth<'a>],
     ) -> Result<ResidentGrowth<'a>> {
-        self.plan_growth_from(ticket, None, prefixes)
+        self.plan_growth_from(ticket, GrowthSource::Ticket, prefixes)
+    }
+
+    /// Grow directly from a verified Device replica. Keep the original
+    /// writer and publish only the first completed destination step.
+    pub fn plan_growth_from_replica<'a>(
+        &'a self,
+        ticket: ResidentTicket,
+        replica: &ResidentPin,
+        prefixes: &[PrefixGrowth<'a>],
+    ) -> Result<ResidentGrowth<'a>> {
+        self.plan_growth_from(ticket, GrowthSource::Replica(replica.clone()), prefixes)
     }
 
     /// Use one exact Host checkpoint for every slot, including unchanged
@@ -61,20 +91,27 @@ impl ResidentFeedbackSession {
         checkpoint: &VersionPin<TensorState>,
         prefixes: &[PrefixGrowth<'a>],
     ) -> Result<ResidentGrowth<'a>> {
-        self.plan_growth_from(ticket, Some(checkpoint), prefixes)
+        self.plan_growth_from(
+            ticket,
+            GrowthSource::Checkpoint(checkpoint.clone()),
+            prefixes,
+        )
     }
 
     fn plan_growth_from<'a>(
         &'a self,
         ticket: ResidentTicket,
-        checkpoint: Option<&VersionPin<TensorState>>,
+        source: GrowthSource,
         prefixes: &[PrefixGrowth<'a>],
     ) -> Result<ResidentGrowth<'a>> {
         ticket.ensure_active()?;
-        if let Some(saved) = checkpoint {
-            // Only verified replicas retain the version across storage
-            // types. This proves the schema, slot order and old extents.
-            saved.version().check(ticket.base().version())?;
+        // Only verified replicas retain the version across storage
+        // types. This proves the schema, slot order and old extents.
+        let expected = ticket.base().version();
+        match &source {
+            GrowthSource::Ticket => {}
+            GrowthSource::Replica(pin) => pin.version().check(expected)?,
+            GrowthSource::Checkpoint(pin) => pin.version().check(expected)?,
         }
         let base = ticket.base().get();
         let spec = &self.layout.spec;
@@ -110,11 +147,12 @@ impl ResidentFeedbackSession {
                 prefix.live,
             )?);
         }
-        let shared = checkpoint.is_none() && self.stream().shares_runtime_with(&base.layout.stream);
+        let input = source.input(&ticket);
+        let shared = input.shares_with(self);
         let mut cost = ResidentGrowthCost::default();
         for (i, (_, shape)) in self.layout.slots.iter().enumerate() {
-            let source = &base.layout.slots[i].1;
-            let actual = changes[i].as_ref().map_or(source, |p| &p.seed().shape);
+            let previous = &base.layout.slots[i].1;
+            let actual = changes[i].as_ref().map_or(previous, |p| &p.seed().shape);
             if actual != shape {
                 return Err(rejected(format!(
                     "resident growth slot {:?} would supply {actual:?}, expected {shape:?}. Declare every changed prefix with the exact destination initializer",
@@ -122,36 +160,31 @@ impl ResidentFeedbackSession {
                 )));
             }
             let old = base.values[i].byte_len();
-            let (download, upload) = match &changes[i] {
-                Some(p) => {
-                    let download = if checkpoint.is_some() || p.copied_bytes() == 0 {
-                        0
-                    } else {
-                        old
-                    };
-                    (download, p.destination_bytes())
+            let (download, upload, staging) = match (&changes[i], input) {
+                (Some(p), source) => {
+                    let read = matches!(source, HandoffInput::Device(_)) && p.copied_bytes() != 0;
+                    let bytes = p.destination_bytes();
+                    (if read { old } else { 0 }, bytes, bytes)
                 }
-                None if checkpoint.is_some() => (0, old),
-                None if shared => {
+                // An unchanged Host slot already owns its upload bytes.
+                (None, HandoffInput::Host(_)) => (0, old, 0),
+                (None, _) if shared => {
                     cost.shared_bytes = cost.shared_bytes.checked_add(old).ok_or_else(overflow)?;
                     continue;
                 }
-                None => (old, old),
+                (None, HandoffInput::Device(_)) => (old, old, old),
             };
             cost.readback_bytes = cost
                 .readback_bytes
                 .checked_add(download)
                 .ok_or_else(overflow)?;
             cost.upload_bytes = cost.upload_bytes.checked_add(upload).ok_or_else(overflow)?;
-            // Unchanged checkpoint slots already own their upload bytes.
-            if changes[i].is_some() || checkpoint.is_none() {
-                cost.peak_staging_bytes = cost.peak_staging_bytes.max(upload);
-            }
+            cost.peak_staging_bytes = cost.peak_staging_bytes.max(staging);
         }
         Ok(ResidentGrowth {
             target: self,
             ticket,
-            checkpoint: checkpoint.cloned(),
+            source,
             changes,
             cost,
         })
@@ -173,34 +206,31 @@ impl<'a> ResidentGrowth<'a> {
             self.cost.peak_staging_bytes,
             self.cost.upload_bytes,
         )?;
-        let host_staging_limit = limits.host_staging;
-        let base = self.ticket.base().get();
-        let source = &base.layout.stream;
+        let source = self.source.input(&self.ticket);
         let target = self.target;
-        if self.checkpoint.is_none() {
-            source.ensure_idle()?;
+        if let HandoffInput::Device(state) = source {
+            state.layout.stream.ensure_idle()?;
         }
         target.stream().ensure_idle()?;
-        let mut values = Vec::with_capacity(base.values.len());
-        for (i, (value, change)) in base.values.iter().zip(self.changes).enumerate() {
+        let mut values = Vec::with_capacity(self.changes.len());
+        for (i, change) in self.changes.into_iter().enumerate() {
             self.ticket.ensure_active()?;
             let input = target.layout.slots[i].0.input;
-            let transfer = match (change, self.checkpoint.as_ref()) {
-                (None, Some(pin)) => target.upload_pinned_slot(pin, i),
-                (None, None) => target
-                    .stream()
-                    .import_resident(source, value, host_staging_limit),
-                (Some(fill), saved) => {
+            let transfer = match change {
+                None => source.import(target, i, limits.host_staging),
+                Some(fill) => {
                     let seed = fill.seed().try_as_host_bytes()?;
-                    let (initial, data) = match saved {
-                        Some(pin) => (
+                    let (initial, data) = match source {
+                        HandoffInput::Host(pin) => (
                             None,
                             PrefixSource::Borrowed(pin.get().values[i].try_as_host_bytes()?),
                         ),
-                        None if fill.copied_bytes() == 0 => (None, PrefixSource::Borrowed(&[])),
-                        None => (
-                            Some((source, value)),
-                            PrefixSource::Staged(value.byte_len()),
+                        HandoffInput::Device(_) if fill.copied_bytes() == 0 => {
+                            (None, PrefixSource::Borrowed(&[]))
+                        }
+                        HandoffInput::Device(state) => (
+                            Some((&state.layout.stream, &state.values[i])),
+                            PrefixSource::Staged(state.values[i].byte_len()),
                         ),
                     };
                     target.plan.upload_input_with(input, None, initial, |out| {
